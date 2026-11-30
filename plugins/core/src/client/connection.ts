@@ -62,11 +62,12 @@ export interface Clock {
   clearTimeout(handle: unknown): void;
 }
 
+/** Timers on Obsidian's window (popout-window safe). Code outside Obsidian passes its own Clock. */
 export const defaultClock = (): Clock => ({
   now: () => Date.now(),
   monotonic: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
-  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
-  clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (handle) => window.clearTimeout(handle as number),
 });
 
 export function randomNonce(): string {
@@ -84,7 +85,7 @@ class Cancelled extends Error {}
 export type Outcome = Pick<ConnectionSnapshot, 'kind' | 'message' | 'hint' | 'requestId'>;
 
 const TOKEN_HINT =
-  "Check that the secret selected under Settings → Learning Suite Core → Access token holds this device's current token. " +
+  "Check that the secret selected under Settings → Akashic Records → Access token holds this device's current token. " +
   'A revoked token must be replaced with a new one from the server operator.';
 
 export class ConnectionService {
@@ -152,7 +153,7 @@ export class ConnectionService {
         kind: 'not_configured',
         baseUrl: url.url,
         message: 'No access token set for this device',
-        hint: 'Settings → Learning Suite Core → Access token: choose or create a secret holding this device’s token.',
+        hint: 'Settings → Akashic Records → Access token: choose or create a secret holding this device’s token.',
         lastSuccess,
       });
       return Promise.resolve(this.snapshot);
@@ -404,7 +405,7 @@ export function describeHttpFailure(response: HttpResponse): Outcome {
 
 function redact(text: string | undefined, token: string): string | undefined {
   if (text === undefined) return undefined;
-  // eslint-disable-next-line no-control-regex
+  // eslint-disable-next-line no-control-regex -- stripping control characters from server text is the point
   const cleaned = text.split(token).join('[redacted]').replace(/[\u0000-\u001f\u007f]/g, ' ');
   return cleaned.length > 400 ? `${cleaned.slice(0, 399)}…` : cleaned;
 }

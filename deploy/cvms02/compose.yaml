@@ -1,10 +1,10 @@
-# learning-suite (knowledge-api) on cvms02. Copied to /srv/prod/stacks/learning-suite/compose.yaml.
-# Image is built from /srv/dev/worktrees/learning-suite/main/backend and tagged with the commit
+# akashic-records (knowledge-api) on cvms02. Copied to /srv/prod/stacks/akashic-records/compose.yaml.
+# Image is built from /srv/dev/worktrees/akashic-records/main/backend and tagged with the commit
 # (`docker build -t knowledge-api:<sha> backend`); bump KAPI_TAG in .env to roll.
 # No published ports: the gateway caddy (edge network) is the only way in, behind the Cloudflare
 # tunnel hostname knowledge-api.chronovortex.dev. The server reads /data read-only; device tokens
 # are managed with: docker compose run --rm tokens tokens create --name <device>
-name: learning-suite
+name: akashic-records
 
 x-hardening: &hardening
   read_only: true
@@ -22,7 +22,7 @@ services:
       KAPI_INSTANCE_NAME: ${KAPI_INSTANCE_NAME:-cvms02}
       KAPI_LOG_LEVEL: ${KAPI_LOG_LEVEL:-INFO}
     volumes:
-      - /srv/prod/data/learning-suite:/data:ro
+      - /srv/prod/data/akashic-records:/data:ro
     networks:
       edge:
         aliases:
@@ -42,7 +42,7 @@ services:
     entrypoint: ["python", "-m", "knowledge_api.cli"]
     network_mode: none
     volumes:
-      - /srv/prod/data/learning-suite:/data
+      - /srv/prod/data/akashic-records:/data
     <<: *hardening
 
 networks:

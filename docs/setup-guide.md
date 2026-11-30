@@ -1,14 +1,12 @@
-# Setup guide — Learning Suite Core
+# Setup guide — Akashic Records
 
-Connect Obsidian on each of your devices to your knowledge service. You do this **once per device**; after
-that, new builds of the plugin arrive inside Obsidian on their own.
+Connect Obsidian on each of your devices to your knowledge service. You do this **once per device**.
 
 **You need:**
 - Obsidian **1.11.4 or newer** (Settings → About).
-- The service URL: `https://knowledge-api.chronovortex.dev`.
+- Your knowledge service's URL, e.g. `https://knowledge-api.chronovortex.dev` (run your own: see the README's
+  *Self-hosting*).
 - A **device token** for each device (step 1).
-- The plugin zip from the newest release on the [Releases page](https://github.com/ChronoVortex07/learning-suite/releases).
-  The repository is private, so sign in to GitHub in the browser first.
 
 ---
 
@@ -17,7 +15,7 @@ that, new builds of the plugin arrive inside Obsidian on their own.
 One token per device, so a lost phone can be revoked on its own:
 
 ```bash
-cd /srv/prod/stacks/learning-suite
+cd /srv/prod/stacks/akashic-records        # or deploy/ for a local install
 docker compose run --rm tokens tokens create --name ipad      # or: windows-desktop, android-phone, iphone
 ```
 
@@ -26,45 +24,39 @@ note, a chat or a screenshot. To list or revoke tokens: `… tokens list`, `… 
 
 ## 2. Install the plugin
 
-The zip contains a folder `learning-suite-core` (with `manifest.json`, `main.js`, `styles.css`) and `INSTALL.txt`.
-The folder has to end up at:
+Pick **one** route per device. All three install the same files, from the GitHub release.
 
-```
-<your vault>/.obsidian/plugins/learning-suite-core/
-```
+### A. Community plugins (once the listing is live): every platform
 
-### Windows (or macOS / Linux desktop)
+Settings → **Community plugins** → *Turn on community plugins* if asked → **Browse** → search
+**Akashic Records** → *Install* → *Enable*. Updates then arrive through Obsidian's normal *Check for updates*.
 
-1. Download `learning-suite-core-<release>.zip` and extract it.
-2. Find the vault folder: in Obsidian, open the vault switcher (bottom-left vault name → *Manage vaults*) and
-   use *Reveal in Explorer*. Open `.obsidian`, then `plugins` (create `plugins` if it doesn't exist).
-3. Move the extracted `learning-suite-core` folder into `plugins`.
-4. Obsidian → Settings → **Community plugins** → *Turn on community plugins* if asked → refresh the installed list
-   → enable **Learning Suite Core**.
+### B. BRAT (works today): every platform, including iPad and iPhone
 
-### Android
+1. Settings → Community plugins → Browse → install and enable **BRAT** ("Beta Reviewers Auto-update Tester").
+2. Command palette → *BRAT: Add a beta plugin for testing* → enter `ChronoVortex07/akashic-records` → *Add plugin*.
+3. Enable **Akashic Records** under Community plugins. BRAT keeps it updated from new releases.
 
-1. Download the zip in the browser, then open it in a file manager (e.g. *Files by Google*) and **extract** it.
-2. In the file manager's settings, turn on **Show hidden files** (`.obsidian` starts with a dot).
-3. Move the `learning-suite-core` folder into `<vault>/.obsidian/plugins/`. The vault usually lives under
-   *Internal storage → Documents → <vault name>*. Obsidian shows the path in the vault switcher.
-4. Force-close and reopen Obsidian → Settings → Community plugins → enable **Learning Suite Core**.
+When the directory listing goes live you can remove the plugin from BRAT and keep it installed; the plugin ID
+is the same either way.
 
-### iPad / iPhone
+### C. Manually from the zip: desktop and Android
 
-The iOS Files app **cannot show `.obsidian`**, so the zip can't be dropped in directly. Use the sync you already
-have, and install on a desktop first:
+Download `akashic-records-<version>.zip` from the
+[Releases page](https://github.com/ChronoVortex07/akashic-records/releases). It contains a folder
+`akashic-records` that has to end up at `<your vault>/.obsidian/plugins/akashic-records/`.
 
-| Your vault syncs with… | Do this |
-|---|---|
-| **Obsidian Sync** | On the desktop: Settings → Sync → turn on *Installed community plugins* and *Active community plugin list*. Install there (above). On the iPad, wait for the sync, then enable the plugin under Community plugins. |
-| **iCloud Drive** | Install on a Mac or Windows PC with iCloud Drive into the iCloud vault folder (`iCloud Drive/Obsidian/<vault>/.obsidian/plugins/`). It syncs to the iPad. |
-| **Syncthing / Möbius Sync / other folder sync** | Make sure `.obsidian` is included in the sync, install on the desktop, and let it sync. |
-| **Nothing (vault only on the iPad)** | No convenient route yet. The community-directory listing (in progress) will allow installing from inside Obsidian. Until then, an app that can write hidden folders (e.g. *a-Shell* with `pickFolder`, then `unzip`) is the fallback. |
+- **Windows / macOS / Linux:** extract it, find the vault folder (vault switcher → *Manage vaults* → *Reveal in
+  Explorer*), and move the folder into `.obsidian/plugins/` (create `plugins` if missing). Then Settings →
+  Community plugins → refresh → enable **Akashic Records**.
+- **Android:** extract it with a file manager, turn on *Show hidden files*, and move the folder into
+  `<vault>/.obsidian/plugins/` (vaults usually live under *Internal storage → Documents*). Reopen Obsidian and
+  enable it.
+- **iPad / iPhone:** the Files app can't open `.obsidian`. Use route A or B.
 
 ## 3. Configure (every device)
 
-Settings → **Learning Suite Core**:
+Settings → **Akashic Records**:
 
 1. **Service URL**: `https://knowledge-api.chronovortex.dev`
 2. **Access token**: choose *create a secret*, name it e.g. `knowledge-api-token`, and paste this device's token.
@@ -73,19 +65,13 @@ Settings → **Learning Suite Core**:
 3. Click **Test connection**. You should see **Connected**, the service name, your device's token name and the
    round-trip time.
 
-The plug icon in the left ribbon (or the command *Learning Suite Core: Open connection status*) opens the status
+The plug icon in the left ribbon (or the command *Akashic Records: Open connection status*) opens the status
 view at any time.
 
 ## 4. Updates
 
-When Obsidian starts, the plugin asks the service once whether a newer build exists. If one does, a notice
-appears with **Install**. The plugin checks the build's signature and every file before replacing anything, then
-reloads itself. If a reload isn't possible, the notice asks you to restart Obsidian.
-
-- *Check for plugin updates* (command palette) checks immediately.
-- Settings → *Install updates automatically on this device* skips the notice on this device only.
-- If vault sync already carried the new files to this device, the notice says **Reload** and nothing is
-  downloaded.
+Updates come from new GitHub releases, through Obsidian itself (route A: Settings → Community plugins → *Check
+for updates*) or through BRAT (route B, automatic). A manual install (route C) is updated by repeating it.
 
 ## Troubleshooting
 
@@ -96,5 +82,4 @@ reloads itself. If a reload isn't possible, the notice asks you to restart Obsid
 | **Offline** / no response | Check the device's connection; Obsidian keeps working offline. Try again |
 | **Cloudflare could not get a response (HTTP 520)** | A transient tunnel problem: try again. If it keeps happening, the server's tunnel needs a look |
 | **Request blocked before reaching the service** | Something in front of the server (a login or bot challenge) intercepted the request |
-| Update **refused** (signature/hash) | Nothing was installed. The build on the server isn't one you signed. Tell the operator |
-| Plugin not in the list after copying | The folder must be exactly `.obsidian/plugins/learning-suite-core/` with the three files directly inside. Restart Obsidian |
+| Plugin not in the list after copying | The folder must be exactly `.obsidian/plugins/akashic-records/` with `manifest.json`, `main.js` and `styles.css` directly inside. Restart Obsidian |

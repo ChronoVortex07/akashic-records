@@ -13,8 +13,6 @@ export interface HttpResponse {
   /** Header names lower-cased. */
   headers: Record<string, string>;
   text: string;
-  /** Raw body, when the transport can provide it (needed for release file downloads). */
-  body?: ArrayBuffer;
 }
 
 /** The request never produced an HTTP response (DNS, refused, TLS, offline, ...). */

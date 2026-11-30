@@ -4,10 +4,9 @@
 // logic — not requestUrl or TLS on a device (see docs/test-matrix.md).
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { ConnectionService } from '../../src/client/connection';
+import { ConnectionService, type Clock } from '../../src/client/connection';
 import { parseErrorEnvelope, parseHealth } from '../../src/client/contract';
 import { NetworkError, type HttpTransport } from '../../src/client/transport';
-import { UpdateService } from '../../src/update/updater';
 
 const URL_ = process.env.KAPI_E2E_URL;
 const SECRETS = process.env.KAPI_E2E_SECRETS_DIR ?? '/secrets';
@@ -18,15 +17,22 @@ const fetchTransport: HttpTransport = async (req) => {
     const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body });
     const headers: Record<string, string> = {};
     res.headers.forEach((v, k) => (headers[k] = v));
-    const body = await res.arrayBuffer();
-    return { status: res.status, headers, text: new TextDecoder().decode(body), body };
+    return { status: res.status, headers, text: await res.text() };
   } catch (err) {
     throw new NetworkError(err instanceof Error ? (err.cause instanceof Error ? err.cause.message : err.message) : 'fetch failed');
   }
 };
 
+// Node has no `window`; the plugin's default clock is Obsidian-only.
+const nodeClock: Clock = {
+  now: () => Date.now(),
+  monotonic: () => performance.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+};
+
 function serviceFor(token: string | null, baseUrl = URL_ ?? '') {
-  const service = new ConnectionService(fetchTransport);
+  const service = new ConnectionService(fetchTransport, nodeClock);
   service.configure({ baseUrl, timeoutMs: 5000, getToken: () => token });
   return service;
 }
@@ -91,38 +97,4 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
     expect((await service.test()).kind).toBe('connected');
   });
 
-  it('serves a signed release that the updater verifies, downloads and installs (yanked b2 skipped)', async () => {
-    const store = new Map<string, Uint8Array>();
-    const updates = new UpdateService({
-      pluginId: 'learning-suite-core',
-      installed: null,
-      publicKeyPem: readFileSync(`${SECRETS}/release.pub`, 'utf8'),
-      transport: fetchTransport,
-      getContext: () => ({ ok: true, baseUrl: URL_!, token: readToken('valid'), timeoutMs: 5000 }),
-      folder: {
-        read: async (name) => (store.has(name) ? (store.get(name)!.slice().buffer as ArrayBuffer) : null),
-        write: async (name, data) => void store.set(name, new Uint8Array(data.slice(0))),
-      },
-      subtle: globalThis.crypto.subtle,
-      appSatisfies: () => true,
-    });
-    const checked = await updates.check();
-    expect(checked.kind, checked.message).toBe('available');
-    expect(checked.available?.releaseId).toBe('0.1.0-b1');
-    const installed = await updates.install();
-    expect(installed.kind, installed.message).toBe('installed');
-    const dist = '/repo/plugins/core/dist/learning-suite-core';
-    for (const name of ['manifest.json', 'main.js', 'styles.css']) {
-      expect(Buffer.from(store.get(name)!).equals(readFileSync(`${dist}/${name}`))).toBe(true);
-    }
-    // The real public key compiled into the plugin must NOT accept the throwaway-key release.
-    const strict = new UpdateService({ ...(updates as unknown as { deps: ConstructorParameters<typeof UpdateService>[0] }).deps, publicKeyPem: readFileSync('/repo/plugins/core/release-signing.pub.pem', 'utf8') });
-    expect((await strict.check()).kind).toBe('failed');
-  });
-
-  it('refuses release listings and files to a revoked token', async () => {
-    const headers = { Authorization: `Bearer ${readToken('revoked')}` };
-    expect((await fetch(`${URL_}/v1/plugins`, { headers })).status).toBe(401);
-    expect((await fetch(`${URL_}/v1/plugins/learning-suite-core/releases/0.1.0-b1/files/main.js`, { headers })).status).toBe(401);
-  });
 });

@@ -46,7 +46,7 @@ def test_capabilities_success(client: TestClient, token: str) -> None:
     assert caps.service.name == "knowledge-api"
     assert caps.service.instance == "test-instance"
     assert caps.api.version == 1 and 1 in caps.api.supported_versions
-    assert {c.id for c in caps.capabilities} == {"connection-test", "plugin-updates"}
+    assert {c.id for c in caps.capabilities} == {"connection-test"}
     assert caps.auth.token_name == "test-device"
     assert token not in resp.text
 

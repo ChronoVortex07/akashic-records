@@ -10,8 +10,6 @@ Machine-readable: [`contracts/openapi.json`](../contracts/openapi.json) (generat
 | GET | `/healthz` | none | Liveness. Always `{"status":"ok"}`: no version, instance or config details. |
 | GET | `/v1/capabilities` | bearer | Service identity, API version, capability list, and which device token was used. |
 | POST | `/v1/connection-test` | bearer | Authenticated round trip: echoes `nonce`, adds `server_time` and `request_id`. Persists nothing. |
-| GET | `/v1/plugins` | bearer | Current signed release of each suite plugin (revision 1, capability `plugin-updates`) |
-| GET | `/v1/plugins/{id}/releases/{release_id}/files/{name}` | bearer | Bytes of `manifest.json`, `main.js` or `styles.css` of an unyanked release; anything else is 404 |
 
 `/docs` and `/openapi.json` are served only when `KAPI_EXPOSE_DOCS=true` (off by default).
 
@@ -33,19 +31,6 @@ Machine-readable: [`contracts/openapi.json`](../contracts/openapi.json) (generat
 Request (`Content-Type: application/json`): `{"nonce": "<16-128 chars of [A-Za-z0-9_-]>"}`. Unknown fields are
 rejected. Response 200: `{"nonce": "...", "server_time": "2026-11-30T08:15:02.481Z", "request_id": "req_<32 hex>"}`.
 
-### `GET /v1/plugins` → 200 (revision 1)
-
-```json
-{"plugins": [{"id": "learning-suite-core", "current": {
-  "release_id": "0.1.0-b3", "seq": 3,
-  "release_json": "{\n  \"format\": 1,\n  \"plugin_id\": \"learning-suite-core\", … \"files\": [{\"name\": \"main.js\", \"sha256\": \"…\", \"size\": 18303}, …]\n}\n",
-  "signature": "<base64 ECDSA P-256/SHA-256, IEEE P1363 r||s>"}}]}
-```
-
-`release_json` is served **verbatim**. Clients verify `signature` over its UTF-8 bytes with the public key compiled
-into the plugin **before parsing it**, then check every downloaded file's size and SHA-256 against it. The server
-never holds the signing key and does not verify signatures. See ADR-009.
-
 ## Authentication
 
 `Authorization: Bearer kapi_<12-hex id>_<43-char secret>` — one **device token** per device, created and revoked
@@ -57,8 +42,10 @@ the schema.
 ## Versioning
 
 - **Path** `/v1` = breaking-change version. A breaking change ships as `/v2` alongside `/v1`.
-- **`api.revision`** = additive changes within v1 (new optional fields, new capabilities). Clients **must ignore
-  unknown fields**; the plugin's validators are lenient by design, while the server validates requests strictly.
+- **`api.revision`** = changes within v1 that don't break the endpoints listed here: new optional fields,
+  capabilities added or withdrawn. Revision 1 added `plugin-updates`, and revision 2 withdrew it (plugin delivery moved
+  to the Obsidian community directory, ADR-010). Clients **must ignore unknown fields** and check capabilities
+  rather than assume them; the plugin's validators are lenient by design, while the server validates requests strictly.
 - **Request header** `X-Knowledge-Api-Version: <int>` (optional; the plugin always sends it). An unsupported value
   gets 400 `unsupported_api_version` with `supported_versions`.
 - **Capabilities**: the client checks `api.supported_versions` and that the capabilities it needs are listed;

@@ -1,0 +1,51 @@
+name: Release
+# Push a tag equal to manifest.json's version (x.y.z, no "v") to publish a release. The community
+# directory installs and updates from these release assets; BRAT and manual installs use them too.
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (version from package.json packageManager)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Tag must equal the manifest version
+        run: |
+          version="$(node -p "require('./manifest.json').version")"
+          [ "$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != manifest.json $version"; exit 1; }
+      - name: Lint, typecheck, test, build, package
+        run: pnpm run lint && pnpm -r typecheck && pnpm -r test && pnpm -r build
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            plugins/core/dist/akashic-records/main.js
+            plugins/core/dist/akashic-records/manifest.json
+            plugins/core/dist/akashic-records/styles.css
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd plugins/core/dist
+          zip -q -X -r "akashic-records-$GITHUB_REF_NAME.zip" akashic-records -x 'akashic-records/SHA256SUMS'
+          sha256sum "akashic-records-$GITHUB_REF_NAME.zip" >> akashic-records/SHA256SUMS
+          cat > notes.md <<NOTES
+          Install from Obsidian: **Settings → Community plugins → Browse → "Akashic Records"** (once listed),
+          or with BRAT using \`ChronoVortex07/akashic-records\`, or manually from \`akashic-records-$GITHUB_REF_NAME.zip\`.
+          See the [setup guide](https://github.com/ChronoVortex07/akashic-records/blob/main/docs/setup-guide.md).
+
+          Built by GitHub Actions from \`${GITHUB_SHA:0:12}\` with a build-provenance attestation
+          (\`gh attestation verify main.js -R ChronoVortex07/akashic-records\`).
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Akashic Records $GITHUB_REF_NAME" --notes-file notes.md \
+            akashic-records/main.js akashic-records/manifest.json akashic-records/styles.css \
+            "akashic-records-$GITHUB_REF_NAME.zip" akashic-records/SHA256SUMS

@@ -23,7 +23,6 @@ MODELS: dict[str, type[BaseModel]] = {
         "ConnectionTestRequest",
         "ConnectionTestResponse",
         "ErrorEnvelope",
-        "PluginsResponse",
     )
 }
 VALID = sorted((CONTRACTS / "examples").glob("*.json"))

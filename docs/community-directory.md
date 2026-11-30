@@ -1,47 +1,43 @@
-# Publishing to the Obsidian community directory — findings (2026-11-30)
+# Obsidian community directory — status and submission
 
-Sources (read 2026-11-30; the old `docs.obsidian.md/Developer+policies` URL is dead): Obsidian's
-[Submit your plugin](https://docs.obsidian.md/Plugins/Releasing/Submit+your+plugin), and in
-[obsidian-developer-docs `en/Community directory/`](https://github.com/obsidianmd/obsidian-developer-docs/tree/main/en/Community%20directory):
+**Status (2026-11-30): ready to submit; the owner submits.** Release `0.1.0` is built by GitHub Actions in the
+public repo `ChronoVortex07/akashic-records`. Sources for the rules below (read 2026-11-30): Obsidian's
+[Submit your plugin](https://docs.obsidian.md/Plugins/Releasing/Submit+your+plugin) and, in
+[obsidian-developer-docs `en/Community directory/`](https://github.com/obsidianmd/obsidian-developer-docs/tree/main/en/Community%20directory),
 *Developer policies*, *Submission requirements for plugins*, *Set up and claim*, *Manage your plugin or theme*.
 
-## Process
+## Submitting (owner, once)
 
-1. Public GitHub repo with **`README.md`, `LICENSE`, `manifest.json` at the root**.
-2. A GitHub release whose **tag equals the manifest version** (format `x.y.z` only), with `main.js`,
-   `manifest.json` and optionally `styles.css` attached as files.
-3. Sign in at **community.obsidian.md** with an Obsidian account, link GitHub (to prove repo ownership), and
-   *Add your plugin*. It's no longer a pull request to `obsidian-releases`.
-4. **Automated review** with on-page guidance; human review and turnaround time aren't stated. After **every
-   release** the directory re-scans the manifest, assets and source, and "verifies that the build matches what's
-   committed". Fixes are re-checked on the next release.
-5. Once listed, Obsidian's own updater installs new GitHub releases on desktop **and mobile**.
+1. Go to **community.obsidian.md**, sign in with your Obsidian account, and **link your GitHub account**
+   (`ChronoVortex07`). This proves you own the repository.
+2. *Add your plugin* → repository `ChronoVortex07/akashic-records`. The directory reads `manifest.json` from the
+   HEAD of `main` and the files from the release tagged with that version.
+3. Confirm you'll keep supporting the plugin (or transfer or remove it later).
+4. The review is **automated** and shows guidance on the page. Fix anything it flags, then publish a new
+   version with `scripts/release.sh x.y.z` (a new release triggers a fresh review).
 
-## What applies to this project
+After every later release the directory re-scans the manifest, assets and source, and checks that the build
+matches what's committed.
 
-| Rule (quoted or paraphrased) | Impact |
+## Requirements and how they're met
+
+| Rule | Met by |
 |---|---|
-| Plugins must not "Install or update themselves or their dependencies." | **The self-update channel (ADR-009) must be compiled out of the directory build.** Directory users update through Obsidian. |
-| "Plugins can keep their source code in a private repository, and only make a repository with built release assets public" (with the directory's GitHub App given read access to the source) | `learning-suite` can stay private. Add a **public release repo** (e.g. `learning-suite-core`) holding README, LICENSE, manifest and releases. |
-| LICENSE file required; license clearly indicated | Choose a license (open question Q5). |
-| README disclosures: "Network use. Clearly explain which remote services are used and why"; "An account is required for full access" | State that it connects only to the configured knowledge-api server, and that it needs a self-hosted server plus a device token. |
-| No client-side telemetry; no obfuscation | Already true. |
-| Description ≤ 250 characters, ends with a period, no emoji, don't start with "This is a plugin" | Current description fits; drop "Provisional". |
-| `id` unique, without "obsidian" | `learning-suite-core` is free in `community-plugins.json` (checked 2026-11-30). **Fix the final id/name before submitting**: renaming later is not covered by the docs. |
-| Versions `x.y.z`, tag = manifest version | Directory releases need a real version bump each time (`0.1.1`, `0.1.2`…), unlike the channel's `-bN`. `versions.json` maps versions to the minimum app version. |
-| Build must match committed source | The channel's release stamp (`__LS_RELEASE__`) is not in the source; the directory build must be **unstamped** (or the stamp committed). Verify how the scan reproduces the build. |
+| Public repo with `README.md`, `LICENSE`, `manifest.json` at the root | Root files; MIT license |
+| Release tag = manifest version, `x.y.z` only; `main.js`, `manifest.json`, `styles.css` attached | `release.yml` refuses a mismatched tag; the packaging gate refuses a non-`x.y.z` version |
+| Must not "install or update themselves" | Self-update channel removed from source (ADR-010) |
+| README disclosures: network use, account required | README "Requirements and disclosures" |
+| No client-side telemetry, no obfuscation | None; the bundle is first-party code only (unminified source in the repo) |
+| Description ≤ 250 chars, ends with a period, no emoji, not "This is a plugin…" | Enforced by `check-package.mjs` |
+| `id` unique, no "obsidian" | `akashic-records`, free in `community-plugins.json` on 2026-11-30 |
+| Source reviewable on GitHub | The whole project is public |
+| Code-quality guidelines | `eslint-plugin-obsidianmd` recommended config in CI: 0 errors, 1 deliberate warning (declarative settings need Obsidian 1.13) |
 
-## Not covered by the docs (risks to accept or test)
+## Not covered by the docs (watch the automated review for these)
 
-- Whether a plugin that is useless without a **private, self-hosted backend** is accepted. Nothing says it isn't,
-  but the backend's source being private could draw a "closed source: case by case" review. Publishing the
-  backend (or at least a self-hosting guide) removes the doubt.
-- Whether a plugin may live in a monorepo subfolder (the two-repo layout above sidesteps this).
-- Renaming or re-identifying a plugin after publication.
-
-## Suggested shape
-
-Two build flavours from one source tree. A *channel* build (today's, with the self-updater) serves personal
-test devices. A *directory* build has no updater code and an unstamped version from `manifest.json`, and its
-releases are mirrored to the public release repo by script or a GitHub Action. A device runs one or the other,
-never both.
+- **A plugin that needs a self-hosted server.** Allowed with disclosure as far as the policies say. The server is
+  open source in the same repo and the README explains self-hosting.
+- **Plugin source in a subfolder** (`plugins/core/`) with the release files at the root.
+- **Usefulness.** Phase 0 is a connection-check plugin. Nothing in the policies requires more, but a human
+  reviewer might ask.
+- **Renaming the id later** isn't covered, so treat `akashic-records` as permanent.

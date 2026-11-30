@@ -1,39 +1,39 @@
-/* Learning Suite Core: connection status. Uses Obsidian theme variables only. */
-.ls-core-status {
+/* Akashic Records: connection status. Uses Obsidian theme variables only. */
+.akashic-status {
   display: grid;
   gap: var(--size-4-1);
   margin: var(--size-4-2) 0;
   font-size: var(--font-ui-small);
 }
-.ls-core-status-row {
+.akashic-status-row {
   display: grid;
   grid-template-columns: minmax(7.5em, max-content) 1fr;
   gap: var(--size-4-3);
 }
-.ls-core-status-label {
+.akashic-status-label {
   color: var(--text-muted);
 }
-.ls-core-status-value {
+.akashic-status-value {
   overflow-wrap: anywhere;
   user-select: text;
 }
-.ls-core-status[data-state='connected'] .ls-core-status-row:nth-child(2) .ls-core-status-value {
+.akashic-status[data-state='connected'] .akashic-status-row:nth-child(2) .akashic-status-value {
   color: var(--text-success);
 }
-.ls-core-status[data-state='offline'] .ls-core-status-row:nth-child(2) .ls-core-status-value,
-.ls-core-status[data-state='auth_failed'] .ls-core-status-row:nth-child(2) .ls-core-status-value,
-.ls-core-status[data-state='incompatible'] .ls-core-status-row:nth-child(2) .ls-core-status-value,
-.ls-core-status[data-state='request_failed'] .ls-core-status-row:nth-child(2) .ls-core-status-value {
+.akashic-status[data-state='offline'] .akashic-status-row:nth-child(2) .akashic-status-value,
+.akashic-status[data-state='auth_failed'] .akashic-status-row:nth-child(2) .akashic-status-value,
+.akashic-status[data-state='incompatible'] .akashic-status-row:nth-child(2) .akashic-status-value,
+.akashic-status[data-state='request_failed'] .akashic-status-row:nth-child(2) .akashic-status-value {
   color: var(--text-error);
 }
-.ls-core-actions {
+.akashic-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--size-4-2);
 }
-.ls-core-actions button {
+.akashic-actions button {
   min-height: 2.25em; /* comfortable touch target on mobile */
 }
-.ls-core-error {
+.akashic-error {
   color: var(--text-error);
 }

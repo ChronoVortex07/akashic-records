@@ -57,7 +57,6 @@ def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
 @dataclass(frozen=True)
 class Settings:
     tokens_file: Path
-    releases_dir: Path = Path("/data/releases")
     instance_name: str = "knowledge-api"
     max_body_bytes: int = 16 * 1024
     request_timeout_s: float = 10.0
@@ -75,7 +74,6 @@ class Settings:
             raise ConfigError(f"KAPI_LOG_LEVEL must be one of {sorted(_LOG_LEVELS)}")
         return cls(
             tokens_file=Path(env.get("KAPI_TOKENS_FILE", "") or "/data/tokens.json"),
-            releases_dir=Path(env.get("KAPI_RELEASES_DIR", "") or "/data/releases"),
             instance_name=instance,
             max_body_bytes=_int(env, "KAPI_MAX_BODY_BYTES", 16 * 1024, 256, 1024 * 1024),
             request_timeout_s=_float(env, "KAPI_REQUEST_TIMEOUT_S", 10.0, 0.1, 120.0),

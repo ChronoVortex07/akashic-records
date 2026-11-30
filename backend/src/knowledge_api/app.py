@@ -25,17 +25,13 @@ from .schemas import (
     ConnectionTestResponse,
     ErrorEnvelope,
     HealthResponse,
-    PluginEntry,
-    PluginsResponse,
-    PublishedRelease,
     ServiceInfo,
 )
-from .releases import ReleaseStore
 from .tokens import Principal, TokenStore, TokenStoreError
 
 _log = logging.getLogger("knowledge_api")
 
-CAPABILITIES = (Capability(id="connection-test", version=1), Capability(id="plugin-updates", version=1))
+CAPABILITIES = (Capability(id="connection-test", version=1),)
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     status: {"model": ErrorEnvelope, "description": desc}
@@ -69,12 +65,11 @@ def _now_rfc3339() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def build_fastapi(settings: Settings, store: TokenStore, releases: ReleaseStore | None = None) -> FastAPI:
-    releases = releases or ReleaseStore(settings.releases_dir)
+def build_fastapi(settings: Settings, store: TokenStore) -> FastAPI:
     api = FastAPI(
         title="knowledge-api",
         version=__version__,
-        summary="Learning Suite knowledge service — Phase 0 connection foundation",
+        summary="Akashic Records knowledge service — Phase 0 connection foundation",
         docs_url="/docs" if settings.expose_docs else None,
         redoc_url=None,
         openapi_url="/openapi.json" if settings.expose_docs else None,
@@ -203,34 +198,6 @@ def build_fastapi(settings: Settings, store: TokenStore, releases: ReleaseStore 
             raise RequestValidationError(exc.errors(include_input=False)) from None
         return ConnectionTestResponse(nonce=body.nonce, server_time=_now_rfc3339(), request_id=_rid(request))
 
-    @v1.get("/plugins", response_model=PluginsResponse, tags=["v1"])
-    async def plugins() -> PluginsResponse:
-        """Current signed release of each suite plugin. Clients verify signatures; the server cannot sign."""
-        return PluginsResponse(
-            plugins=[
-                PluginEntry(
-                    id=r.plugin_id,
-                    current=PublishedRelease(
-                        release_id=r.release_id, seq=r.seq, release_json=r.release_json, signature=r.signature
-                    ),
-                )
-                for r in releases.current()
-            ]
-        )
-
-    @v1.get(
-        "/plugins/{plugin_id}/releases/{release_id}/files/{name}",
-        tags=["v1"],
-        response_class=Response,
-        responses={200: {"content": {"application/octet-stream": {}}, "description": "File bytes, verbatim"}},
-    )
-    async def plugin_file(plugin_id: str, release_id: str, name: str) -> Response:
-        """One allowlisted file (manifest.json, main.js, styles.css) of a published, unyanked release."""
-        data = releases.file_bytes(plugin_id, release_id, name)
-        if data is None:
-            raise ApiError(404, ErrorCode.NOT_FOUND, "No such release file")
-        return Response(content=data, media_type="application/octet-stream")
-
     api.include_router(v1)
     return api
 
@@ -247,7 +214,7 @@ def _validation_response(request: Request, errors: Any) -> Response:
 def create_app(settings: Settings, store: TokenStore | None = None):
     """Return the ASGI application (FastAPI wrapped in the outer middleware)."""
     store = store or TokenStore(settings.tokens_file)
-    api = build_fastapi(settings, store, ReleaseStore(settings.releases_dir))
+    api = build_fastapi(settings, store)
     app = RequestContextMiddleware(
         TimeoutMiddleware(BodyLimitMiddleware(api, settings.max_body_bytes), settings.request_timeout_s)
     )

@@ -16,10 +16,10 @@ transition needs explicit owner approval. Plugins are created when their phase b
 | Criterion | Evidence | State |
 |---|---|---|
 | Working local service | `scripts/test-backend.sh` (72 tests), `scripts/e2e.sh` (real image, hardened container) | ✅ verified |
-| Reproducibly installable plugin | `scripts/plugin.sh check`: frozen lockfile, typecheck, 77 tests, build, packaging gate (`dist/learning-suite-core` + SHA256SUMS) | ✅ verified (build); install on devices pending |
+| Reproducibly installable plugin | `scripts/plugin.sh check` (lint with Obsidian's rules, typecheck, 77 tests, build, packaging gate); releases built by GitHub Actions from tags | ✅ verified (build); install on devices pending |
 | Automated tests: auth ok, missing/invalid token, incompatible versions, network failure, timeouts, invalid responses, safe errors | backend `tests/`, plugin `tests/` (key controls mutation-checked), live e2e | ✅ verified |
 | Deployment instructions for the candidate domain | [deployment-runbook](deployment-runbook.md) | ✅ written; remote not yet verified |
-| Remote HTTPS + auth from outside the LAN | test matrix S1–S5 | ⏳ gateway block live (verified via Host header 2026-11-30); needs the Cloudflare route |
+| Remote HTTPS + auth from outside the LAN | test matrix S1–S6 | ✅ S1–S3, S5 from cvms02 through Cloudflare; S4 (outside the LAN) on devices; ⚠️ S6 tunnel flakiness |
 | Physical devices: Windows, Android (first), iPadOS, iPhone | test matrix D1–D15 | ⏳ owner-run |
 
 ## Notes carried forward to later phases

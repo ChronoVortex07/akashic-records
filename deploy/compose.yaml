@@ -3,7 +3,7 @@
 #   docker compose up -d --build
 #   docker compose run --rm tokens tokens create --name windows-desktop
 # The server mounts /data READ-ONLY; only the profile-gated `tokens` admin service can write it.
-name: learning-suite-local
+name: akashic-records-local
 
 x-hardening: &hardening
   read_only: true

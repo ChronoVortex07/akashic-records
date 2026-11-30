@@ -4,9 +4,9 @@ Short records; newest last. Status: **accepted** unless noted.
 
 ## ADR-001 — New repository, pnpm monorepo, FastAPI backend (2026-11-30)
 
-No existing learning-suite code or Obsidian repository was on the server, so the brief's preferred stack applies
+No existing akashic-records code or Obsidian repository was on the server, so the brief's preferred stack applies
 unchanged: TypeScript Obsidian plugins in a pnpm workspace (`plugins/*`) and a Python FastAPI service (`backend/`).
-The canonical repo is `/srv/git/repositories/learning-suite.git` (local only, with no GitHub remote yet), following the
+The canonical repo is `/srv/git/repositories/akashic-records.git` (local only, with no GitHub remote yet), following the
 server convention of bare repo plus `/srv/dev/worktrees/<repo>/<branch>`. On cvms02 repo code runs only in
 containers, so every build and test entry point (`scripts/*.sh`) is container-based.
 
@@ -54,7 +54,7 @@ the tunnel to the gateway runs over the private `edge` docker network.
 
 ## ADR-007 — Deployment on cvms02: edge network, gateway caddy, Cloudflare tunnel (2026-11-30)
 
-This follows the established pattern (hear-me-out, tcg): stack in `/srv/prod/stacks/learning-suite`, image tagged
+This follows the established pattern (hear-me-out, tcg): stack in `/srv/prod/stacks/akashic-records`, image tagged
 by commit with `pull_policy: never`, no published ports, `edge` alias `knowledge-api` (the service is not named
 `backend` or `app`, both already taken on `edge`), and a gateway site block that maps the hostname to it. Hardening
 is a read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, uid 1000, and `/data` mounted **read-only** into the
@@ -69,7 +69,10 @@ plugin's hand-written validators are both tested against the same `contracts/exa
 pydantic in strict mode to match the TS validators), and the committed `openapi.json` must equal the generated
 one. Revisit if the contract grows past roughly 10 endpoints.
 
-## ADR-009 — Self-hosted, signed update channel inside Core (2026-11-30)
+## ADR-009 — Self-hosted, signed update channel inside Core (2026-11-30) — SUPERSEDED by ADR-010
+
+*Built, deployed and then removed the same day. The record is kept for the reasoning; the code is in git history
+(`d63969b`).*
 
 Owner ruling: plugin builds reach devices through the suite's own service, as a startup check plus
 a notice with an Install button, with a per-device toggle for silent auto-install. *Rejected:* BRAT + GitHub Releases
@@ -77,7 +80,7 @@ a notice with an Install button, with a per-device toggle for silent auto-instal
 repo, final names, manual review, no test builds).
 
 - **Trust model.** `scripts/release.sh` signs `release.json` (seq, commit, SHA-256 and size of every file) with
-  an ECDSA P-256 key at `/srv/infra/learning-suite/release-signing.key` (0600, outside the repo and outside every
+  an ECDSA P-256 key at `/srv/infra/akashic-records/release-signing.key` (0600, outside the repo and outside every
   container except the one-shot signing step). The public key is compiled into the plugin. The API only serves
   bytes from a read-only mount, so **a compromised API or tunnel cannot push code**: it can only withhold
   updates or replay an older signed release, and the plugin labels that as a rollback. P-256 rather than Ed25519
@@ -96,3 +99,31 @@ repo, final names, manual review, no test builds).
   compiled out of any future public directory build.
 - **Requests.** Only the startup check is automatic: one `GET /v1/plugins` after layout-ready, only when
   configured, silent on failure. It can be turned off (synced setting).
+
+## ADR-010 — Akashic Records: public, MIT, distributed through the community directory (2026-11-30)
+
+Owner ruling: rename the project to **Akashic Records** (plugin id `akashic-records`, which is free in the
+directory registry), license it MIT, make the repository public, and distribute through Obsidian's community
+directory. Rationale: the directory gives install *and* update on every platform, including iPad/iPhone, where
+`.obsidian` can't be reached by hand.
+
+- **The self-update channel (ADR-009) is removed entirely**: plugin updater, `/v1/plugins` endpoints (API revision
+  2 withdraws the `plugin-updates` capability), signing tools. The directory policy says plugins must not
+  "install or update themselves", and the directory reviews the **source**, so compiling the channel out of one
+  build flavour isn't enough. Before the listing is live, BRAT installs and updates from the same GitHub
+  releases on every platform.
+- **Release metadata at the repository root.** `manifest.json` and `versions.json` moved from `plugins/core/` to
+  the root (the directory reads them there) and are the single source of truth. The packaging gate copies them
+  into the release and enforces the directory's description rules.
+- **Releases are built by GitHub Actions** from an `x.y.z` tag (`scripts/release.sh` bumps, checks, tags and
+  pushes), with a build-provenance attestation, so the published build is traceable to committed source, as the
+  directory's "build matches what's committed" scan expects.
+- **Lint with Obsidian's own rules** (`eslint-plugin-obsidianmd`, run from the root so it also checks the root
+  manifest, LICENSE and package.json). This forced **TypeScript 6.0.3** instead of 7: TypeScript 7's native
+  compiler has no JavaScript API, so typescript-eslint can't use it. The remaining warning,
+  `prefer-setting-definitions`, asks for the declarative settings API, which needs Obsidian 1.13. It stays a
+  warning while the floor is 1.11.4.
+- **Kept as is:** the service name `knowledge-api`, its hostname and the `KAPI_*` settings (internal names, not
+  branding), and the single-plugin layout under `plugins/core/`. Later modules (capture, agent, recall) must
+  either live inside this one plugin or get their own repositories, because the directory takes one manifest
+  per repository root. That decision belongs to Phase 1.

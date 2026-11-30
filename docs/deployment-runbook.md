@@ -20,14 +20,14 @@ In Obsidian on the same machine, use the service URL `http://127.0.0.1:8792` (ht
 Run as the `chronovortex` account from the worktree. Steps 1–5 change nothing that is reachable from outside.
 
 ```bash
-W=/srv/dev/worktrees/learning-suite/main; cd "$W"
+W=/srv/dev/worktrees/akashic-records/main; cd "$W"
 scripts/check.sh                                          # all gates green first
 SHA=$(git rev-parse --short=12 HEAD)
 docker build -t knowledge-api:$SHA backend                # 1. image tagged by commit
 KAPI_TAG=$SHA /srv/bootstrap/scripts/validate-compose.sh deploy/cvms02/compose.yaml --prod
 /srv/bootstrap/scripts/verify-no-secrets-in-image.sh knowledge-api:$SHA
 
-S=/srv/prod/stacks/learning-suite; D=/srv/prod/data/learning-suite
+S=/srv/prod/stacks/akashic-records; D=/srv/prod/data/akashic-records
 mkdir -p "$S" "$D" && chmod 700 "$D"                      # 2. stack + data dirs (data owned by uid 1000)
 install -m 0644 deploy/cvms02/compose.yaml "$S/compose.yaml"
 install -m 0600 deploy/cvms02/.env.example "$S/.env"      # 3. then set KAPI_TAG=$SHA in $S/.env
@@ -54,7 +54,7 @@ docker compose run --rm tokens tokens revoke "$(cut -d_ -f2 "$T")"; rm -f "$T"
 `verify-no-secrets-in-image.sh` flags `pip/_vendor/certifi/cacert.pem`. That is the public CA bundle, matched by its
 extension, and it is expected.
 
-Record the release: `/srv/bootstrap/scripts/record-release.sh learning-suite $SHA` (see that script's usage).
+Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $SHA` (see that script's usage).
 
 ## C. Exposure: needs owner approval (changes public ingress)
 
@@ -83,20 +83,17 @@ read -rs T; curl -s -H "Authorization: Bearer $T" $H/v1/capabilities; unset T   
 
 Then run the device matrix in [test-matrix.md](test-matrix.md).
 
-## E. Plugin releases (self-hosted update channel, ADR-009)
+## E. Plugin releases (GitHub → community directory, ADR-010)
 
 ```bash
-cd /srv/dev/worktrees/learning-suite/main
-scripts/release.sh --keygen          # ONCE per server: /srv/infra/learning-suite/release-signing.key (0600) + committed public key
-git commit …                         # releases require a clean tree (the commit is recorded and signed)
-scripts/release.sh                   # full check, stamped build, sign, atomic publish -> /srv/prod/data/learning-suite/releases
-scripts/release.sh --yank 0.1.0-b7 "crashes on Android"   # withdraw; devices are offered the previous release
+cd /srv/dev/worktrees/akashic-records/main
+scripts/release.sh 0.1.1     # clean main only: bumps manifest/versions/package, runs every check, commits, tags, pushes
 ```
 
-Devices pick it up on their next Obsidian start (or *Check for plugin updates*). No restart of the API is needed:
-it reads the release directory per request. **Key loss**: generate a new key, then ship a build containing the
-new public key by manual install on each device (an old build cannot verify the new key's releases). **Key
-compromise**: the same, plus delete `releases/`. Back up the key with the server's other secrets.
+The tag triggers `.github/workflows/release.yml`. It verifies the tag equals `manifest.json`'s version, runs lint
+(Obsidian's rules), typecheck, tests and build, attests build provenance, and publishes the release: `main.js`,
+`manifest.json`, `styles.css`, an install zip and `SHA256SUMS`. The community directory, BRAT and manual installs
+all take their files from there. If a release is bad, publish a fixed higher version; never re-tag.
 
 ## F. Operations
 
@@ -107,6 +104,6 @@ compromise**: the same, plus delete `releases/`. Back up the key with the server
 - **Rotate**: create the new token, update the device's secret, then revoke the old token.
 - **Logs**: `docker compose logs knowledge-api` emits JSON lines (`request_id`, `token_id`, status; never
   tokens). A user-visible request id maps to exactly one line.
-- **Backup**: `/srv/prod/data/learning-suite/tokens.json` holds hashes only. Losing it means re-issuing tokens,
+- **Backup**: `/srv/prod/data/akashic-records/tokens.json` holds hashes only. Losing it means re-issuing tokens,
   not a breach. Add it to the server's project-data backups when that tooling lands.
 - **Unexpose**: remove the gateway block and reload; delete the Cloudflare hostname.

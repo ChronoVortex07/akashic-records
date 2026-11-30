@@ -124,32 +124,6 @@ export function parseErrorEnvelope(v: unknown): Parsed<ErrorEnvelope> {
   return { ok: true, value: { error } };
 }
 
-export interface PublishedRelease {
-  release_id: string;
-  seq: number;
-  /** Exact text of release.json: verify the signature over it BEFORE parsing. */
-  release_json: string;
-  signature: string;
-}
-
-export interface PluginsResponse {
-  plugins: { id: string; current: PublishedRelease }[];
-}
-
-export function parsePlugins(v: unknown): Parsed<PluginsResponse> {
-  if (!isObj(v) || !Array.isArray(v.plugins) || v.plugins.length > 64) return fail('plugins: missing plugin list');
-  const plugins: PluginsResponse['plugins'] = [];
-  for (const p of v.plugins) {
-    if (!isObj(p) || !isStr(p.id, 64) || !isObj(p.current)) return fail('plugins: malformed entry');
-    const c = p.current;
-    if (!isStr(c.release_id, 64) || !isInt(c.seq) || !isStr(c.release_json, 16 * 1024) || !isStr(c.signature, 256)) {
-      return fail('plugins: malformed release');
-    }
-    plugins.push({ id: p.id, current: { release_id: c.release_id, seq: c.seq, release_json: c.release_json, signature: c.signature } });
-  }
-  return { ok: true, value: { plugins } };
-}
-
 /** JSON.parse that never throws. */
 export function safeJson(text: string): unknown {
   try {

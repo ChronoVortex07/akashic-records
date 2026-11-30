@@ -23,12 +23,10 @@ export const obsidianTransport: HttpTransport = async (request) => {
     throw new NetworkError(describeError(err));
   }
   let text = '';
-  let body: ArrayBuffer | undefined;
   try {
-    body = response.arrayBuffer;
     text = response.text;
   } catch {
     text = '';
   }
-  return { status: response.status, headers: lowerCaseKeys(response.headers), text, body };
+  return { status: response.status, headers: lowerCaseKeys(response.headers), text };
 };

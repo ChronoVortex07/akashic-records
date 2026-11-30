@@ -7,16 +7,17 @@ after someone has performed it on that device. Never record tokens in this file 
 
 | Suite | Command | Covers | Last result |
 |---|---|---|---|
-| Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 100 passed (2026-11-30, incl. release store: selection, verbatim bytes, allowlist, traversal, symlink, yank, auth) |
-| Plugin unit | `scripts/plugin.sh check` | URL rules; settings never persist a token; state machine for all 8 states; 401→auth_failed; version/capability incompatibility; additive revision accepted; network error → offline → recovery; timeout + late-response ignored; invalid/foreign/proxy responses; nonce mismatch; token redaction on every displayed path; dedupe; cancel; reconfigure mid-check; dispose/unload; `requestUrl` adapter; shared fixtures | ✅ 102 passed (2026-11-30, incl. updater: signature/tamper/wrong key, hash/size, manifest mismatch, write order + read-back, rollback, on-disk, 520) |
-| Typecheck | (in `check`) | `tsc` against obsidian **1.11.4** typings (= minAppVersion) | ✅ |
+| Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 72 passed (2026-11-30) |
+| Plugin unit | `scripts/plugin.sh check` | URL rules; settings never persist a token; state machine for all 8 states; 401→auth_failed; version/capability incompatibility; additive revision accepted; network error → offline → recovery; timeout + late-response ignored; invalid/foreign/proxy responses; nonce mismatch; token redaction on every displayed path; dedupe; cancel; reconfigure mid-check; dispose/unload; `requestUrl` adapter; shared fixtures | ✅ 77 passed (2026-11-30) |
+| Lint | (in `check`) | `eslint-plugin-obsidianmd` recommended rules (the directory's rule set), run from the repo root | ✅ 0 errors, 1 known warning |
+| Typecheck | (in `check`) | `tsc` 6.0.3 against obsidian **1.11.4** typings (= minAppVersion) | ✅ |
 | Build + packaging | (in `check`) | esbuild `platform: browser` (Node builtins fail the build); manifest/versions/package consistency; `isDesktopOnly: false`; bundle requires only `obsidian`; no inline source map | ✅ |
-| Live contract | `scripts/e2e.sh` | Real `ConnectionService` vs the real image (read-only, cap-drop ALL, non-root): connected / revoked / forged / no token / raw 401 envelopes / unsupported version / unreachable → offline → recovery; server log scanned for token material; **signed release channel**: Node-signed release verified by WebCrypto, yanked build skipped, installed bytes identical, real key rejects a foreign-key release | ✅ 10 passed (2026-11-30) |
+| Live contract | `scripts/e2e.sh` | Real `ConnectionService` vs the real image (read-only, cap-drop ALL, non-root): connected / revoked / forged / no token / raw 401 envelopes / unsupported version / unreachable → offline → recovery; server log scanned for token material | ✅ 8 passed (2026-11-30) |
 | Compose safety | `validate-compose.sh` (`--prod` for cvms02) | loopback-only binds, no build/latest/source mounts in prod | ✅ |
 
 Mutation checks (2026-11-30). Each control was broken in a scratch copy and the intended test failed: revocation
 ignored, streamed body limit disabled, version check moved before auth, token redaction removed, bundle requiring
-`fs`, `isDesktopOnly: true`, a Node import in plugin source; updater: signature ignored, download hash unchecked, marker written first, write read-back skipped. The redaction mutation exposed a test that could not
+`fs`, `isDesktopOnly: true`, a Node import in plugin source. (The update-channel mutations from ADR-009 went with its code.) The redaction mutation exposed a test that could not
 fail; it was strengthened.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
@@ -51,15 +52,13 @@ Order agreed 2026-11-30: Windows → **Android phone first** → iPad → iPhone
 | D10 | URL with a typo'd host → **Offline** ("Could not reach the service: …") | ⏳ | ⏳ | ⏳ | ⏳ |
 | D11 | Timeout 2 s + URL `https://10.255.255.1` → **Offline** "No response within 2 s"; Cancel during a check → "Check cancelled" | ⏳ | ⏳ | ⏳ | ⏳ |
 | D12 | Disable the plugin while a check is running, re-enable → no errors; status view reopens | ⏳ | ⏳ | ⏳ | ⏳ |
-| D13 | Restart Obsidian → settings kept, token still in secret storage; the only automatic request is one `GET /v1/plugins` (update check), none with the startup toggle off | ⏳ | ⏳ | ⏳ | ⏳ |
+| D13 | Restart Obsidian → settings kept, token still in secret storage, **no network request until you test** | ⏳ | ⏳ | ⏳ | ⏳ |
 | D14 | After vault sync, another device sees the URL and secret *name* but **not** the token value | ⏳ | ⏳ | ⏳ | ⏳ |
 | D15 | Status view usable on touch: buttons tappable, text wraps, nothing clipped in portrait | — | ⏳ | ⏳ | ⏳ |
 
-| U1 | First install from a release folder → status view shows *Plugin build 0.1.0-bN (sha)* | ⏳ | ⏳ | ⏳ | ⏳ |
-| U2 | Operator publishes a new release → restart Obsidian → notice *…-bN+1 is available* → **Install** → plugin reloads by itself, status shows the new build | ⏳ | ⏳ | ⏳ | ⏳ |
-| U3 | Auto-install toggle on (this device only) → next release installs without a notice; another device still gets a notice | ⏳ | ⏳ | ⏳ | ⏳ |
-| U4 | Operator yanks the current release → next check offers the previous one labelled *rollback* | ⏳ | ⏳ | ⏳ | ⏳ |
-| U5 | Airplane mode at startup → no error notice; manual *Check for plugin updates* reports it can't reach the server | ⏳ | ⏳ | ⏳ | ⏳ |
-| U6 | With vault sync of `.obsidian/plugins`: device B after A updated → notice says **Reload**, no download | ⏳ | ⏳ | ⏳ | ⏳ |
+| I1 | Install via **BRAT** (`ChronoVortex07/akashic-records`) → plugin appears, enables, version `0.1.0` | ⏳ | ⏳ | ⏳ | ⏳ |
+| I2 | Publish `0.1.1` → BRAT updates it (or Settings → Community plugins → *Check for updates* once listed) | ⏳ | ⏳ | ⏳ | ⏳ |
+| I3 | Install from the **community directory** (after listing) → same plugin, settings kept | ⏳ | ⏳ | ⏳ | ⏳ |
+| I4 | Manual zip install (desktop/Android) → same result as I1 | ⏳ | ⏳ | — | — |
 
 Record each result as `✅ YYYY-MM-DD, Obsidian x.y.z, OS version` or `❌` + the request id and what was shown.

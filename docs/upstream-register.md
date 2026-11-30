@@ -1,6 +1,6 @@
 # Upstream and license register
 
-Project license: **not yet chosen** (open question Q5). Policy: prefer MIT/BSD/Apache-2.0. Copyleft, restricted or
+Project license: **MIT** (2026-11-30, `LICENSE`). Policy: prefer MIT/BSD/Apache-2.0. Copyleft, restricted or
 unlicensed code needs explicit approval before it is incorporated. No vendored or forked code exists yet.
 
 ## 1. Dependencies in use (Phase 0)
@@ -35,10 +35,13 @@ anything other than `obsidian`.
 
 - Python: pytest 9.2.0 (MIT), httpx2/httpcore2 2.16.2 (BSD-3), pluggy, iniconfig (MIT), packaging (Apache-2.0
   OR BSD-2), Pygments 2.21.0 (BSD-2), truststore 0.10.5 (MIT), pip (MIT).
-- JS (51 packages): MIT ×43 (incl. esbuild 0.28.2, vitest 5.1.2, vite 8.4.0, rolldown 1.3.4, obsidian typings
-  1.11.4, @codemirror/* peers), Apache-2.0 ×4 (typescript 7.0.2 and its native binary), BSD-3 ×1, ISC ×1,
-  **MPL-2.0 ×2: lightningcss 1.33.0** (transitive via vite). MPL is file-level copyleft. It is acceptable here
-  because it is a build/test tool that is never bundled or distributed.
+- JS (312 packages, re-read 2026-11-30 after adding lint): MIT ×263, Apache-2.0 ×25 (incl. typescript 6.0.3),
+  ISC ×9, BSD-2/3 ×8, BlueOak-1.0.0 ×3, Python-2.0 ×1 (argparse), and **MPL-2.0 ×3**: lightningcss (via vite) and
+  eslint-plugin-no-unsanitized (via eslint-plugin-obsidianmd). MPL is file-level copyleft. It is acceptable here
+  because these are build/lint tools, never bundled or distributed. Direct dev deps: esbuild 0.28.2, vitest 5.1.2,
+  typescript 6.0.3, obsidian typings 1.11.4, eslint 9.39.5, eslint-plugin-obsidianmd 0.6.0, typescript-eslint 8.74.0.
+- GitHub Actions (CI/release, pinned by commit SHA): actions/checkout v7.0.1, actions/setup-node v7.1.0,
+  pnpm/action-setup v6.1.1, actions/attest-build-provenance v4.2.2.
 - Tooling images: `node:22-bookworm-slim@sha256:be979e55…` (+ pnpm 12.23.0), `ghcr.io/astral-sh/uv:python3.13-trixie-slim`
   (lockfile generation only).
 - pnpm policy: `allowBuilds: {esbuild: false}`, so **no dependency install scripts run**. esbuild's binary arrives

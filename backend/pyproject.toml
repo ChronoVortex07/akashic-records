@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "knowledge-api"
 version = "0.1.0"
-description = "Learning Suite knowledge service (Phase 0: authenticated connection foundation)"
+description = "Akashic Records knowledge service (Phase 0: authenticated connection foundation)"
 requires-python = ">=3.13"
 # Runtime pins live in requirements.lock (hash-locked); these ranges only document intent.
 dependencies = ["fastapi", "uvicorn", "pydantic>=2"]

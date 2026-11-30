@@ -8,11 +8,11 @@ export function renderSnapshot(container: HTMLElement, snapshot: ConnectionSnaps
 
 export function renderRows(container: HTMLElement, rows: Row[], state: string): void {
   container.empty();
-  const list = container.createDiv({ cls: 'ls-core-status' });
+  const list = container.createDiv({ cls: 'akashic-status' });
   list.dataset.state = state;
   for (const row of rows) {
-    const line = list.createDiv({ cls: 'ls-core-status-row' });
-    line.createSpan({ cls: 'ls-core-status-label', text: row.label });
-    line.createSpan({ cls: 'ls-core-status-value', text: row.value });
+    const line = list.createDiv({ cls: 'akashic-status-row' });
+    line.createSpan({ cls: 'akashic-status-label', text: row.label });
+    line.createSpan({ cls: 'akashic-status-value', text: row.value });
   }
 }

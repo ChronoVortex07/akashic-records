@@ -1,5 +1,7 @@
 // Packaging gate: validates release metadata and the built bundle, then assembles
-// dist/learning-suite-core/{manifest.json,main.js,styles.css} plus SHA256SUMS.
+// dist/akashic-records/{manifest.json,main.js,styles.css} plus SHA256SUMS.
+// manifest.json and versions.json live at the REPOSITORY ROOT: the Obsidian community directory reads
+// them there, so they are the single source of truth and are copied into the release.
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -8,14 +10,21 @@ const failures = [];
 const check = (ok, message) => { if (!ok) failures.push(message); };
 const read = (p) => JSON.parse(readFileSync(p, 'utf8'));
 
-const manifest = read('manifest.json');
-const versions = read('versions.json');
+const ROOT = '../..';
+const manifest = read(join(ROOT, 'manifest.json'));
+const versions = read(join(ROOT, 'versions.json'));
 const pkg = read('package.json');
 
-check(manifest.id === 'learning-suite-core', 'manifest.id must be learning-suite-core');
+check(manifest.id === 'akashic-records', 'manifest.id must be akashic-records');
 check(/^[a-z0-9-]+$/.test(manifest.id) && !manifest.id.includes('obsidian'), 'manifest.id must be [a-z0-9-] and not contain "obsidian"');
 check(manifest.isDesktopOnly === false, 'manifest.isDesktopOnly must be false (mobile support is required)');
-check(/^\d+\.\d+\.\d+$/.test(manifest.version), 'manifest.version must be x.y.z');
+check(/^\d+\.\d+\.\d+$/.test(manifest.version), 'manifest.version must be x.y.z (the only format the directory accepts)');
+const d = manifest.description ?? '';
+check(d.length > 0 && d.length <= 250, 'description must be 1-250 characters (directory rule)');
+check(d.endsWith('.'), 'description must end with a period (directory rule)');
+check(!/^this (is a )?plugin/i.test(d), 'description must not start with "This plugin" (directory rule)');
+check(!/\p{Extended_Pictographic}/u.test(d), 'description must not contain emoji (directory rule)');
+check(existsSync(join(ROOT, 'LICENSE')) && existsSync(join(ROOT, 'README.md')), 'LICENSE and README.md must exist at the repository root (directory rule)');
 check(manifest.version === pkg.version, `manifest.version ${manifest.version} != package.json version ${pkg.version}`);
 check(versions[manifest.version] === manifest.minAppVersion, 'versions.json must map the manifest version to minAppVersion');
 check(pkg.devDependencies?.obsidian === manifest.minAppVersion,
@@ -42,9 +51,9 @@ const out = join('dist', manifest.id);
 rmSync('dist', { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 const sums = [];
-for (const file of ['manifest.json', 'main.js', 'styles.css']) {
-  copyFileSync(file, join(out, file));
-  sums.push(`${createHash('sha256').update(readFileSync(file)).digest('hex')}  ${file}`);
+for (const [file, src] of [['manifest.json', join(ROOT, 'manifest.json')], ['main.js', 'main.js'], ['styles.css', 'styles.css']]) {
+  copyFileSync(src, join(out, file));
+  sums.push(`${createHash('sha256').update(readFileSync(src)).digest('hex')}  ${file}`);
 }
 writeFileSync(join(out, 'SHA256SUMS'), sums.join('\n') + '\n');
 console.log(`package check OK: ${manifest.id} ${manifest.version} (minAppVersion ${manifest.minAppVersion}, desktop+mobile) -> ${out}`);
