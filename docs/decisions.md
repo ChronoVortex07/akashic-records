@@ -120,9 +120,15 @@ directory. Rationale: the directory gives install *and* update on every platform
   directory's "build matches what's committed" scan expects.
 - **Lint with Obsidian's own rules** (`eslint-plugin-obsidianmd`, run from the root so it also checks the root
   manifest, LICENSE and package.json). This forced **TypeScript 6.0.3** instead of 7: TypeScript 7's native
-  compiler has no JavaScript API, so typescript-eslint can't use it. The remaining warning,
-  `prefer-setting-definitions`, asks for the declarative settings API, which needs Obsidian 1.13. It stays a
-  warning while the floor is 1.11.4.
+  compiler has no JavaScript API, so typescript-eslint can't use it.
+- **Settings tab: one set of row builders, two rendering paths** (0.1.1, from the directory scan's only
+  warning). Obsidian 1.13+ renders the tab from `getSettingDefinitions()` and indexes it for settings search;
+  1.11.4–1.12 call `display()`. Each row is a "render" definition (name, description, `render(setting)`
+  returning a cleanup), and `display()` replays the same rows, so both versions run the same code. The
+  lifecycle was read from the Obsidian 1.15.1 app itself: name and description are set before `render`, the
+  definitions are taken once at `addSettingTab()`, and each row's cleanup runs before the tab hides. Typings
+  stay pinned to the 1.11.4 floor; a one-off compile against the 1.14.4 typings showed the rows are assignable
+  to `SettingDefinitionItem[]`.
 - **Kept as is:** the service name `knowledge-api`, its hostname and the `KAPI_*` settings (internal names, not
   branding), and the single-plugin layout under `plugins/core/`. Later modules (capture, agent, recall) must
   either live inside this one plugin or get their own repositories, because the directory takes one manifest

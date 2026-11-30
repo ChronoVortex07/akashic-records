@@ -1,8 +1,185 @@
 // Minimal stand-in for the 'obsidian' module in unit tests (aliased in vitest.config.ts).
-// Only what the transport adapter needs; UI classes are exercised on real devices.
+// The transport adapter's requestUrl/Notice, plus just enough of the settings UI
+// (elements, Setting, PluginSettingTab, SecretComponent) to drive the settings tab's
+// two rendering paths. Real rendering is still exercised on devices (test matrix).
 import { vi } from 'vitest';
 
 export const requestUrl = vi.fn();
 export class Notice {
   constructor(public message: string) {}
+}
+
+type ElOptions = { cls?: string; text?: string };
+
+/** The few HTMLElement helpers Obsidian adds that the plugin's UI code uses. */
+export class FakeEl {
+  children: FakeEl[] = [];
+  text = '';
+  cls: string;
+  dataset: Record<string, string> = {};
+  /** Settings created with this element as their container, in order. */
+  settings: Setting[] = [];
+
+  constructor(opts: ElOptions = {}) {
+    this.cls = opts.cls ?? '';
+    this.text = opts.text ?? '';
+  }
+  createDiv(opts: ElOptions = {}): FakeEl {
+    const el = new FakeEl(opts);
+    this.children.push(el);
+    return el;
+  }
+  createSpan(opts: ElOptions = {}): FakeEl {
+    return this.createDiv(opts);
+  }
+  empty(): void {
+    this.children = [];
+    this.text = '';
+    this.settings = [];
+  }
+  setText(text: string): void {
+    this.text = text;
+  }
+  get textContent(): string {
+    return [this.text, ...this.children.map((c) => c.textContent)].filter(Boolean).join(' ');
+  }
+  find(cls: string): FakeEl | undefined {
+    if (this.cls === cls) return this;
+    for (const child of this.children) {
+      const hit = child.find(cls);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+}
+
+type Handler<T> = (value: T) => unknown;
+
+class FakeText {
+  placeholder = '';
+  value = '';
+  handler: Handler<string> | null = null;
+  setPlaceholder(p: string) {
+    this.placeholder = p;
+    return this;
+  }
+  setValue(v: string) {
+    this.value = v;
+    return this;
+  }
+  onChange(h: Handler<string>) {
+    this.handler = h;
+    return this;
+  }
+}
+
+class FakeSlider {
+  limits: [number, number, number] = [0, 0, 0];
+  value = 0;
+  handler: Handler<number> | null = null;
+  setLimits(min: number, max: number, step: number) {
+    this.limits = [min, max, step];
+    return this;
+  }
+  setValue(v: number) {
+    this.value = v;
+    return this;
+  }
+  setDynamicTooltip() {
+    return this;
+  }
+  onChange(h: Handler<number>) {
+    this.handler = h;
+    return this;
+  }
+}
+
+class FakeButton {
+  label = '';
+  cta = false;
+  handler: (() => unknown) | null = null;
+  setButtonText(t: string) {
+    this.label = t;
+    return this;
+  }
+  setCta() {
+    this.cta = true;
+    return this;
+  }
+  onClick(h: () => unknown) {
+    this.handler = h;
+    return this;
+  }
+}
+
+export class SecretComponent {
+  value = '';
+  handler: Handler<string> | null = null;
+  constructor(
+    public app: unknown,
+    public el: FakeEl,
+  ) {}
+  setValue(v: string) {
+    this.value = v;
+    return this;
+  }
+  onChange(h: Handler<string>) {
+    this.handler = h;
+    return this;
+  }
+}
+
+export type FakeControl = FakeText | FakeSlider | FakeButton | SecretComponent;
+
+export class Setting {
+  settingEl = new FakeEl({ cls: 'setting-item' });
+  nameEl = new FakeEl({ cls: 'setting-item-name' });
+  descEl = new FakeEl({ cls: 'setting-item-description' });
+  controlEl = new FakeEl({ cls: 'setting-item-control' });
+  controls: FakeControl[] = [];
+
+  constructor(containerEl?: FakeEl) {
+    containerEl?.settings.push(this);
+  }
+  setName(name: string) {
+    this.nameEl.setText(name);
+    return this;
+  }
+  /** Like Obsidian: replaces whatever the description element held. */
+  setDesc(desc: string) {
+    this.descEl.empty();
+    this.descEl.setText(desc);
+    return this;
+  }
+  addText(cb: (c: FakeText) => unknown) {
+    const c = new FakeText();
+    cb(c);
+    this.controls.push(c);
+    return this;
+  }
+  addSlider(cb: (c: FakeSlider) => unknown) {
+    const c = new FakeSlider();
+    cb(c);
+    this.controls.push(c);
+    return this;
+  }
+  addButton(cb: (c: FakeButton) => unknown) {
+    const c = new FakeButton();
+    cb(c);
+    this.controls.push(c);
+    return this;
+  }
+  addComponent(cb: (el: FakeEl) => FakeControl) {
+    this.controls.push(cb(this.controlEl));
+    return this;
+  }
+}
+
+export class PluginSettingTab {
+  containerEl = new FakeEl();
+  constructor(
+    public app: unknown,
+    public plugin: unknown,
+  ) {}
+  hide(): void {}
 }

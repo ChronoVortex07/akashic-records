@@ -1,7 +1,11 @@
 # Obsidian community directory — status and submission
 
-**Status (2026-11-30): ready to submit; the owner submits.** Release `0.1.0` is built by GitHub Actions in the
-public repo `ChronoVortex07/akashic-records`. Sources for the rules below (read 2026-11-30): Obsidian's
+**Status (2026-11-30): submitted; page live at <https://community.obsidian.md/plugins/akashic-records>, not yet
+in in-app search.** The `0.1.0` scorecard: Health *Excellent*; Review *Satisfactory*: build reproduced
+byte-for-byte, attestation verified, no suspicious network patterns or vulnerable dependencies; one *medium*
+warning (no `getSettingDefinitions()`, fixed in `0.1.1`) and one *info* (the release's extra files, the install
+zip and `SHA256SUMS`, which Obsidian ignores; kept for manual installs). Obsidian says a passing plugin becomes
+searchable in the app "within 24 hours". Sources for the rules below (read 2026-11-30): Obsidian's
 [Submit your plugin](https://docs.obsidian.md/Plugins/Releasing/Submit+your+plugin) and, in
 [obsidian-developer-docs `en/Community directory/`](https://github.com/obsidianmd/obsidian-developer-docs/tree/main/en/Community%20directory),
 *Developer policies*, *Submission requirements for plugins*, *Set up and claim*, *Manage your plugin or theme*.
@@ -31,7 +35,7 @@ matches what's committed.
 | Description ≤ 250 chars, ends with a period, no emoji, not "This is a plugin…" | Enforced by `check-package.mjs` |
 | `id` unique, no "obsidian" | `akashic-records`, free in `community-plugins.json` on 2026-11-30 |
 | Source reviewable on GitHub | The whole project is public |
-| Code-quality guidelines | `eslint-plugin-obsidianmd` recommended config in CI: 0 errors, 1 deliberate warning (declarative settings need Obsidian 1.13) |
+| Code-quality guidelines | `eslint-plugin-obsidianmd` recommended config in CI: 0 errors, 0 warnings (declarative settings since `0.1.1`) |
 
 ## Not covered by the docs (watch the automated review for these)
 

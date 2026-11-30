@@ -9,6 +9,7 @@ after someone has performed it on that device. Never record tokens in this file 
 |---|---|---|---|
 | Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 72 passed (2026-11-30) |
 | Plugin unit | `scripts/plugin.sh check` | URL rules; settings never persist a token; state machine for all 8 states; 401→auth_failed; version/capability incompatibility; additive revision accepted; network error → offline → recovery; timeout + late-response ignored; invalid/foreign/proxy responses; nonce mismatch; token redaction on every displayed path; dedupe; cancel; reconfigure mid-check; dispose/unload; `requestUrl` adapter; shared fixtures | ✅ 77 passed (2026-11-30) |
+| Settings tab | `scripts/plugin.sh check` | `display()` (Obsidian < 1.13) and `getSettingDefinitions()` (1.13+) build identical rows; settings read at render time, not at `addSettingTab()`; status subscription released by row cleanup and by `hide()`/re-display; URL validation and every control write through the plugin, in both paths. Mutation-checked | ✅ 7 passed (2026-11-30) |
 | Lint | (in `check`) | `eslint-plugin-obsidianmd` recommended rules (the directory's rule set), run from the repo root | ✅ 0 errors, 1 known warning |
 | Typecheck | (in `check`) | `tsc` 6.0.3 against obsidian **1.11.4** typings (= minAppVersion) | ✅ |
 | Build + packaging | (in `check`) | esbuild `platform: browser` (Node builtins fail the build); manifest/versions/package consistency; `isDesktopOnly: false`; bundle requires only `obsidian`; no inline source map | ✅ |
@@ -55,6 +56,7 @@ Order agreed 2026-11-30: Windows → **Android phone first** → iPad → iPhone
 | D13 | Restart Obsidian → settings kept, token still in secret storage, **no network request until you test** | ⏳ | ⏳ | ⏳ | ⏳ |
 | D14 | After vault sync, another device sees the URL and secret *name* but **not** the token value | ⏳ | ⏳ | ⏳ | ⏳ |
 | D15 | Status view usable on touch: buttons tappable, text wraps, nothing clipped in portrait | — | ⏳ | ⏳ | ⏳ |
+| D16 | Obsidian 1.13+: Settings search for "service url" or "device token" finds this plugin's rows; the tab looks and behaves as in D2–D4 | ⏳ | ⏳ | ⏳ | ⏳ |
 
 | I1 | Install via **BRAT** (`ChronoVortex07/akashic-records`) → plugin appears, enables, version `0.1.0` | ⏳ | ⏳ | ⏳ | ⏳ |
 | I2 | Publish `0.1.1` → BRAT updates it (or Settings → Community plugins → *Check for updates* once listed) | ⏳ | ⏳ | ⏳ | ⏳ |

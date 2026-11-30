@@ -7,21 +7,22 @@ project brief is gated into phases: **Phase 0 only** until the owner approves Ph
 ## State (2026-11-30)
 
 - **Phase 0 is built and verified locally** with `scripts/check.sh`: backend 72 tests; plugin lint (Obsidian's
-  rules, 0 errors) + typecheck + 77 tests + build + packaging gate; live client/server e2e 8 tests; compose
+  rules, 0 errors, 0 warnings) + typecheck + 84 tests + build + packaging gate; live client/server e2e 8 tests; compose
   checks. Key controls were mutation-checked.
 - **Remote:** the author's deployment answers at `https://knowledge-api.chronovortex.dev` through Cloudflare
   Tunnel. S1–S3 and S5 pass. The shared tunnel showed about 1 in 10 requests slow or failing with a 520 (S6),
   which is not this service.
 - **Distribution:** renamed from the provisional "Learning Suite" to **Akashic Records** (`akashic-records`),
-  made public under MIT, released through GitHub Actions from `x.y.z` tags. Directory submission is ready; the
-  owner submits at community.obsidian.md (`docs/community-directory.md`). The earlier self-hosted update channel
+  made public under MIT, released through GitHub Actions from `x.y.z` tags. Submitted to the directory
+  2026-11-30: page live, scan passed with one warning, fixed in `0.1.1`; in-app search listing pending
+  (`docs/community-directory.md`). The earlier self-hosted update channel
   (ADR-009) was removed because directory policy forbids self-updating plugins.
 - **Not verified:** every physical-device test (`docs/test-matrix.md` §3, order Windows → Android → iPad →
   iPhone), and the directory's automated review.
 
 ## Next steps
 
-1. Owner submits to the directory; fix whatever the automated review flags and release again (`scripts/release.sh x.y.z`).
+1. Confirm `0.1.1`'s scan is clean and the plugin appears in in-app search (Obsidian says within 24 hours of passing); fix anything the review flags and release again (`scripts/release.sh x.y.z`).
 2. Device matrix D1–D15 and I1–I4. Install on iPad/iPhone with BRAT until the listing is live.
 3. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
