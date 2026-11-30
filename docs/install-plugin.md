@@ -12,7 +12,7 @@ Build them with `scripts/plugin.sh check`. Requires Obsidian **1.11.4+**, deskto
    **Learning Suite Core**.
 3. Optional integrity check (PowerShell): `Get-FileHash main.js` must match `SHA256SUMS`.
 
-## iPad / phone
+## Android, iPad, iPhone
 
 Mobile has no file picker for plugins. Use the vault's sync:
 
@@ -20,8 +20,10 @@ Mobile has no file picker for plugins. Use the vault's sync:
   After the desktop install, the plugin arrives on the other devices; enable it in Settings → Community plugins.
 - **iCloud / Syncthing / other folder sync**: make sure `.obsidian/plugins/` is included. The desktop install
   then propagates.
-- **No sync of `.obsidian`**: copy the folder into the vault with the platform's file tools (iOS Files hides
-  dot-folders, so this is awkward; tell me and we'll pick another route).
+- **Android without sync**: in a file manager with hidden files shown, copy `learning-suite-core/` into
+  `<vault>/.obsidian/plugins/`, then restart Obsidian and enable the plugin.
+- **iOS/iPadOS without sync of `.obsidian`**: the Files app hides dot-folders, so this route is awkward. Use vault
+  sync, or tell me and we'll pick another route.
 
 ## Configure (every device)
 

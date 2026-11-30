@@ -15,9 +15,9 @@
 
 | # | Question | Blocks |
 |---|---|---|
-| Q1 | Is the phone iOS or Android? | Final device matrix column |
-| Q2 | Create a private GitHub repo and mirror `learning-suite.git` to it (server convention), or keep it local for now? | Off-box backup of the code |
-| Q3 | Approve adding the gateway site block + gateway reload, and adding the Cloudflare route `knowledge-api.chronovortex.dev → http://gateway-caddy-1:80` (dashboard, owner-only)? | Remote TLS tests S1–S5 and device tests |
+| Q1 | ~~Is the phone iOS or Android?~~ **Answered 2026-11-30:** Android first; iPhone must be supported too | — |
+| Q2 | ~~GitHub mirror?~~ **Answered 2026-11-30:** private `ChronoVortex07/learning-suite`, origin of the bare repo | — |
+| Q3 | Gateway block **approved and live 2026-11-30**. Still owed: the Cloudflare route `knowledge-api.chronovortex.dev → http://gateway-caddy-1:80` (dashboard, owner-only) | Remote TLS tests S1–S5 and device tests |
 | Q4 | Do Cloudflare zone settings (Bot Fight Mode, WAF, managed challenges) challenge non-browser clients? If so, `requestUrl` gets HTML 403/503. The plugin reports "blocked before reaching the service". Needs a skip rule for this host. | Remote tests |
 | Q5 | Project license (MIT? Apache-2.0?) if distribution is ever wanted | Reuse decisions in Phase 1 |
 | Q6 | Which vault sync method is used (Obsidian Sync, iCloud, Syncthing, git…)? Does it sync `.obsidian/plugins`? | Install path on mobile; Phase 1 attachment design |

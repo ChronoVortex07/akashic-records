@@ -1,6 +1,6 @@
 # HANDOFF — learning-suite
 
-**Read first.** Canonical repo `/srv/git/repositories/learning-suite.git` (local only, no GitHub remote yet), worktree
+**Read first.** Canonical repo `/srv/git/repositories/learning-suite.git` (origin: private GitHub `ChronoVortex07/learning-suite`), worktree
 `/srv/dev/worktrees/learning-suite/main`. The brief is the owner's "Obsidian Learning Suite master prompt".
 Phases are gated: **Phase 0 only** until the owner approves Phase 1.
 
@@ -10,19 +10,20 @@ Phases are gated: **Phase 0 only** until the owner approves Phase 1.
   typecheck + build + packaging gate, live e2e 8 tests against the real image, and compose safety (`--prod`).
   Key controls were mutation-checked (see `docs/test-matrix.md` §1).
 - **Not verified**: remote HTTPS (needs gateway block + Cloudflare route; owner approval), and every physical-device
-  test (owner-run, `docs/test-matrix.md` §3). The phone platform is unknown (Q1).
+  test (owner-run, `docs/test-matrix.md` §3; order: Windows → Android → iPad → iPhone).
 - **Staged on cvms02 (private)**: stack `/srv/prod/stacks/learning-suite` (image `knowledge-api:efc316acb428`,
   container `learning-suite-knowledge-api-1`, `edge` alias `knowledge-api`, no published ports), data
   `/srv/prod/data/learning-suite` (0700). Verified from inside `edge`: healthz, 401 without a token,
   capabilities, nonce round trip. The two `staging-check*` tokens are revoked, so there are **no active device
-  tokens** yet. **No gateway block and no Cloudflare route**: it is not reachable from outside. Re-check with
+  tokens** yet. **Gateway block added and reloaded 2026-11-30** (owner-approved; backup
+  `/srv/infra/gateway/Caddyfile.bak-20261130-162356`; all existing sites' status codes unchanged). **The Cloudflare
+  route is still owed by the owner**, so the service is not yet reachable from outside. Re-check with
   `cd /srv/prod/stacks/learning-suite && docker compose ps` before assuming anything.
 
 ## Next steps
 
-1. Owner answers in `docs/open-questions.md`: Q1 phone platform, Q2 GitHub mirror, Q3 exposure approval.
-2. After approval: runbook §C (gateway block + reload, owner adds the Cloudflare route), then §D, then the device
-   matrix. Fill in results in `docs/test-matrix.md` with dates and Obsidian versions.
+1. Owner adds the Cloudflare route (runbook §C.2) and creates one token per device (§C.3).
+2. Runbook §D from outside the LAN, then the device matrix. Fill in results in `docs/test-matrix.md` with dates and Obsidian versions.
 3. Fix whatever the devices surface (most likely candidates: Cloudflare bot challenge → Q4; mobile layout).
 4. Present the Phase 0 gate summary. **Do not start Phase 1 without explicit approval.**
 
