@@ -24,7 +24,8 @@ are pending (see [docs/test-matrix.md](docs/test-matrix.md)). Later phases need 
 scripts/check.sh            # every gate: backend tests, plugin typecheck+tests+build+package, live e2e, compose safety
 scripts/test-backend.sh     # backend suite only (pytest args pass through)
 scripts/plugin.sh check     # plugin: frozen install, typecheck, tests, build -> plugins/core/dist/learning-suite-core/
-scripts/e2e.sh              # real plugin client vs real backend container
+scripts/e2e.sh              # real plugin client vs real backend container (incl. signed release channel)
+scripts/release.sh          # sign + publish a plugin release to the self-hosted update channel (clean tree)
 ```
 
 Device tokens: `docker compose run --rm tokens tokens create --name <device>` (from `deploy/` or the cvms02

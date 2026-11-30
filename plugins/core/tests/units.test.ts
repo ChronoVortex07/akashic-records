@@ -8,6 +8,7 @@ import {
   parseConnectionTestRequest,
   parseErrorEnvelope,
   parseHealth,
+  parsePlugins,
   type Parsed,
 } from '../src/client/contract';
 import type { ConnectionSnapshot } from '../src/client/connection';
@@ -24,6 +25,7 @@ const VALIDATORS: Record<string, (v: unknown) => Parsed<unknown>> = {
   ConnectionTestRequest: parseConnectionTestRequest,
   ConnectionTestResponse: parseConnectionTest,
   ErrorEnvelope: parseErrorEnvelope,
+  PluginsResponse: parsePlugins,
 };
 const fixtures = (dir: string) =>
   readdirSync(dir)
@@ -89,7 +91,7 @@ describe('sanitizeSettings', () => {
 
   it('keeps only known keys, so a token can never be persisted to data.json', () => {
     const s = sanitizeSettings({ serviceUrl: 'https://a.test', tokenSecretName: 'knowledge-api', token: 'kapi_x', apiKey: 'y' });
-    expect(Object.keys(s).sort()).toEqual(['serviceUrl', 'timeoutSeconds', 'tokenSecretName']);
+    expect(Object.keys(s).sort()).toEqual(['checkUpdatesOnStartup', 'serviceUrl', 'timeoutSeconds', 'tokenSecretName']);
     expect(JSON.stringify(s)).not.toContain('kapi_');
   });
 

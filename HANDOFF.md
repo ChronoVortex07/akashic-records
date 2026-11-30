@@ -20,12 +20,19 @@ Phases are gated: **Phase 0 only** until the owner approves Phase 1.
   route is still owed by the owner**, so the service is not yet reachable from outside. Re-check with
   `cd /srv/prod/stacks/learning-suite && docker compose ps` before assuming anything.
 
+- **Session 1, later (2026-11-30)**: the owner added the Cloudflare route; remote checks S1–S3 and S5 pass from cvms02.
+  The tunnel is flaky (S6: about 1 in 10 requests slow or a 520, on every hostname; not this service).
+  **Self-hosted signed update channel built (ADR-009)**: `GET /v1/plugins` + file endpoint, `scripts/release.sh`,
+  Core updater with notice/Install, per-device auto-install. Signing key `/srv/infra/learning-suite/release-signing.key`
+  (0600). Releases are in `/srv/prod/data/learning-suite/releases` (mounted read-only into the API).
+
 ## Next steps
 
-1. Owner adds the Cloudflare route (runbook §C.2) and creates one token per device (§C.3).
-2. Runbook §D from outside the LAN, then the device matrix. Fill in results in `docs/test-matrix.md` with dates and Obsidian versions.
-3. Fix whatever the devices surface (most likely candidates: Cloudflare bot challenge → Q4; mobile layout).
-4. Present the Phase 0 gate summary. **Do not start Phase 1 without explicit approval.**
+1. Owner creates one token per device (runbook §C.3) and installs the newest release folder once by hand (install doc).
+2. Device matrix D1–D15 and U1–U6. From then on, ship changes with `scripts/release.sh`.
+3. If devices hit the S6 tunnel flakiness: propose cloudflared `--protocol http2` (a shared ingress change, needs owner approval). Fill in results in `docs/test-matrix.md` with dates and Obsidian versions.
+4. Fix whatever the devices surface (most likely candidates: Cloudflare bot challenge → Q4; mobile layout).
+5. Present the Phase 0 gate summary. **Do not start Phase 1 without explicit approval.**
 
 ## Gotchas
 
@@ -43,3 +50,7 @@ Phases are gated: **Phase 0 only** until the owner approves Phase 1.
 - Obsidian typings are pinned to `minAppVersion` (1.11.4) on purpose (ADR-005). Raising the floor means bumping
   both, plus `versions.json`.
 - Contract change checklist: `docs/api-contract.md` § "Changing the contract".
+- Release builds are stamped (`__LS_RELEASE__`) and signed. Never publish by hand-copying into `releases/`:
+  `release.sh` assigns the seq, checks that the key pair matches the compiled-in public key, and renames atomically.
+- The e2e test publishes the **existing** dist with a throwaway key, and never rebuilds with it, so no artifact
+  embeds a test key.

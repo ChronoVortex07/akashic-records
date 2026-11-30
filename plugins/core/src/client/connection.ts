@@ -81,7 +81,7 @@ export const MAX_TIMEOUT_MS = 120_000;
 class DeadlineExceeded extends Error {}
 class Cancelled extends Error {}
 
-type Outcome = Pick<ConnectionSnapshot, 'kind' | 'message' | 'hint' | 'requestId'>;
+export type Outcome = Pick<ConnectionSnapshot, 'kind' | 'message' | 'hint' | 'requestId'>;
 
 const TOKEN_HINT =
   "Check that the secret selected under Settings → Learning Suite Core → Access token holds this device's current token. " +
@@ -335,7 +335,7 @@ function unexpectedResponse(reason: string, response: HttpResponse): Outcome {
   };
 }
 
-function describeHttpFailure(response: HttpResponse): Outcome {
+export function describeHttpFailure(response: HttpResponse): Outcome {
   const envelope = parseErrorEnvelope(safeJson(response.text));
   const error = envelope.ok ? envelope.value.error : null;
   const requestId = error?.request_id ?? response.headers['x-request-id'];
@@ -375,6 +375,14 @@ function describeHttpFailure(response: HttpResponse): Outcome {
       kind: 'request_failed',
       message: `The request was blocked before reaching the service (HTTP ${status})`,
       hint: 'A proxy, firewall or tunnel (e.g. a login or bot challenge) may be intercepting requests to this URL.',
+      requestId,
+    };
+  }
+  if (!error && status >= 520 && status <= 530) {
+    return {
+      kind: 'request_failed',
+      message: `Cloudflare could not get a response from the server (HTTP ${status})`,
+      hint: 'Usually a transient tunnel problem: try again. If it persists, check cloudflared and the gateway on the server.',
       requestId,
     };
   }

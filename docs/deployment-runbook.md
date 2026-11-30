@@ -83,7 +83,22 @@ read -rs T; curl -s -H "Authorization: Bearer $T" $H/v1/capabilities; unset T   
 
 Then run the device matrix in [test-matrix.md](test-matrix.md).
 
-## E. Operations
+## E. Plugin releases (self-hosted update channel, ADR-009)
+
+```bash
+cd /srv/dev/worktrees/learning-suite/main
+scripts/release.sh --keygen          # ONCE per server: /srv/infra/learning-suite/release-signing.key (0600) + committed public key
+git commit …                         # releases require a clean tree (the commit is recorded and signed)
+scripts/release.sh                   # full check, stamped build, sign, atomic publish -> /srv/prod/data/learning-suite/releases
+scripts/release.sh --yank 0.1.0-b7 "crashes on Android"   # withdraw; devices are offered the previous release
+```
+
+Devices pick it up on their next Obsidian start (or *Check for plugin updates*). No restart of the API is needed:
+it reads the release directory per request. **Key loss**: generate a new key, then ship a build containing the
+new public key by manual install on each device (an old build cannot verify the new key's releases). **Key
+compromise**: the same, plus delete `releases/`. Back up the key with the server's other secrets.
+
+## F. Operations
 
 - **Roll**: build a new `knowledge-api:<sha>`, bump `KAPI_TAG` in `$S/.env`, then `docker compose up -d`.
   **Rollback**: set the previous tag back and `up -d`. There is no data migration in Phase 0.

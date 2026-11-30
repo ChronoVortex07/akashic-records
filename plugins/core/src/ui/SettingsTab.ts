@@ -1,11 +1,14 @@
 import { PluginSettingTab, SecretComponent, Setting, type App } from 'obsidian';
 import type LearningSuiteCorePlugin from '../main';
+import { INSTALLED_BUILD } from '../build';
 import { CANDIDATE_SERVICE_URL, normalizeBaseUrl } from '../client/url';
 import { TIMEOUT_LIMITS } from '../settings';
-import { renderSnapshot } from './render';
+import { buildLabel, describeUpdate } from './format';
+import { renderRows, renderSnapshot } from './render';
 
 export class CoreSettingTab extends PluginSettingTab {
   private unsubscribe: (() => void) | null = null;
+  private unsubscribeUpdates: (() => void) | null = null;
 
   constructor(
     app: App,
@@ -18,6 +21,7 @@ export class CoreSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     this.unsubscribe?.();
+    this.unsubscribeUpdates?.();
     const settings = this.plugin.settings;
 
     new Setting(containerEl).setName('Knowledge service').setHeading();
@@ -83,11 +87,40 @@ export class CoreSettingTab extends PluginSettingTab {
     const render = () => renderSnapshot(statusEl, this.plugin.connection.getSnapshot(), Date.now());
     this.unsubscribe = this.plugin.connection.subscribe(render);
     render();
+
+    new Setting(containerEl).setName('Plugin updates').setHeading();
+    new Setting(containerEl)
+      .setName('Check for updates on startup')
+      .setDesc('One request to the service when Obsidian starts. Synced with the vault settings.')
+      .addToggle((t) =>
+        t.setValue(settings.checkUpdatesOnStartup).onChange(async (value) => {
+          await this.plugin.updateSettings({ checkUpdatesOnStartup: value });
+        }),
+      );
+    new Setting(containerEl)
+      .setName('Install updates automatically on this device')
+      .setDesc('Off: you get a notice with an Install button. This choice is stored on this device only.')
+      .addToggle((t) =>
+        t.setValue(this.plugin.autoInstallUpdates).onChange((value) => {
+          this.plugin.autoInstallUpdates = value;
+        }),
+      );
+    new Setting(containerEl)
+      .setName('Installed build')
+      .setDesc(buildLabel(INSTALLED_BUILD))
+      .addButton((b) => b.setButtonText('Check now').onClick(() => void this.plugin.checkForUpdates()))
+      .addButton((b) => b.setButtonText('Install').setCta().onClick(() => void this.plugin.installUpdate()));
+    const updateEl = containerEl.createDiv();
+    const renderUpdates = () => renderRows(updateEl, describeUpdate(this.plugin.updates.getSnapshot(), INSTALLED_BUILD), this.plugin.updates.getSnapshot().kind);
+    this.unsubscribeUpdates = this.plugin.updates.subscribe(renderUpdates);
+    renderUpdates();
   }
 
   override hide(): void {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    this.unsubscribeUpdates?.();
+    this.unsubscribeUpdates = null;
     super.hide();
   }
 }

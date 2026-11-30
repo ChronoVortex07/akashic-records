@@ -1,4 +1,5 @@
 import type { ConnectionSnapshot, ConnectionStateKind } from '../client/connection';
+import type { InstalledBuild, UpdateSnapshot, UpdateStateKind } from '../update/updater';
 
 export const STATE_LABELS: Record<ConnectionStateKind, string> = {
   not_configured: 'Not configured',
@@ -52,4 +53,28 @@ export function describeSnapshot(s: ConnectionSnapshot, now: number): Row[] {
 export function noticeText(s: ConnectionSnapshot): string {
   if (s.kind === 'connected' && s.lastSuccess) return `Knowledge service: connected (${s.lastSuccess.latencyMs} ms)`;
   return `Knowledge service: ${STATE_LABELS[s.kind]} — ${s.message}`;
+}
+
+export const UPDATE_LABELS: Record<UpdateStateKind, string> = {
+  idle: 'Not checked',
+  checking: 'Checking…',
+  up_to_date: 'Up to date',
+  available: 'Update available',
+  installing: 'Installing…',
+  installed: 'Installed',
+  unavailable: 'Unavailable',
+  failed: 'Failed',
+};
+
+export function buildLabel(installed: InstalledBuild | null): string {
+  return installed ? `${installed.release_id} (${installed.commit.slice(0, 7)})` : 'Development build (not from the release channel)';
+}
+
+export function describeUpdate(s: UpdateSnapshot, installed: InstalledBuild | null): Row[] {
+  const rows: Row[] = [
+    { label: 'Plugin build', value: buildLabel(installed) },
+    { label: 'Updates', value: `${UPDATE_LABELS[s.kind]} — ${s.message}` },
+  ];
+  if (s.hint) rows.push({ label: 'What to do', value: s.hint });
+  return rows;
 }

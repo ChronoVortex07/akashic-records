@@ -17,7 +17,14 @@ from .conftest import CONTRACTS
 
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
-    for name in ("HealthResponse", "CapabilitiesResponse", "ConnectionTestRequest", "ConnectionTestResponse", "ErrorEnvelope")
+    for name in (
+        "HealthResponse",
+        "CapabilitiesResponse",
+        "ConnectionTestRequest",
+        "ConnectionTestResponse",
+        "ErrorEnvelope",
+        "PluginsResponse",
+    )
 }
 VALID = sorted((CONTRACTS / "examples").glob("*.json"))
 INVALID = sorted((CONTRACTS / "examples" / "invalid").glob("*.json"))

@@ -68,3 +68,31 @@ The v1 surface is three endpoints. Rather than add a codegen toolchain, the back
 plugin's hand-written validators are both tested against the same `contracts/examples` files (valid and invalid,
 pydantic in strict mode to match the TS validators), and the committed `openapi.json` must equal the generated
 one. Revisit if the contract grows past roughly 10 endpoints.
+
+## ADR-009 — Self-hosted, signed update channel inside Core (2026-11-30)
+
+Owner ruling: plugin builds reach devices through the suite's own service, as a startup check plus
+a notice with an Install button, with a per-device toggle for silent auto-install. *Rejected:* BRAT + GitHub Releases
+(needs a third-party plugin, plus a GitHub token on every device for the private repo) and the community directory (public
+repo, final names, manual review, no test builds).
+
+- **Trust model.** `scripts/release.sh` signs `release.json` (seq, commit, SHA-256 and size of every file) with
+  an ECDSA P-256 key at `/srv/infra/learning-suite/release-signing.key` (0600, outside the repo and outside every
+  container except the one-shot signing step). The public key is compiled into the plugin. The API only serves
+  bytes from a read-only mount, so **a compromised API or tunnel cannot push code**: it can only withhold
+  updates or replay an older signed release, and the plugin labels that as a rollback. P-256 rather than Ed25519
+  because WebCrypto supports ECDSA P-256 on every target webview.
+- **Client order of operations.** Verify the signature over the exact bytes, then parse. Check plugin id, release
+  id, seq and min app version. Download all files and verify size and hash. Validate the manifest. Then write
+  styles, manifest and main.js, and the `release.json` completion marker last, re-reading each file. An
+  interrupted install leaves no marker and is offered again. If vault sync already delivered the files, it only
+  reloads.
+- **Versions.** `release_id = <manifest version>-b<seq>`. `seq` is assigned at publish, never reused (yanked
+  releases count), and stamped into the bundle (`__LS_RELEASE__`), so test builds need no version-bump commits.
+  The current release is the highest unyanked seq. Yanking the current one rolls every device back to the
+  previous release.
+- **Reload** uses Obsidian's unofficial `app.plugins.disablePlugin/enablePlugin`, falling back to "restart
+  Obsidian" if they are missing. Obsidian's directory rules forbid self-updating plugins, so the channel must be
+  compiled out of any future public directory build.
+- **Requests.** Only the startup check is automatic: one `GET /v1/plugins` after layout-ready, only when
+  configured, silent on failure. It can be turned off (synced setting).

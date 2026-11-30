@@ -6,12 +6,15 @@ export interface CoreSettings {
   serviceUrl: string;
   tokenSecretName: string;
   timeoutSeconds: number;
+  /** Synced: check the update channel once when Obsidian starts. */
+  checkUpdatesOnStartup: boolean;
 }
 
 export const DEFAULT_SETTINGS: Readonly<CoreSettings> = Object.freeze({
   serviceUrl: '',
   tokenSecretName: '',
   timeoutSeconds: 10,
+  checkUpdatesOnStartup: true,
 });
 
 export const TIMEOUT_LIMITS = { min: 2, max: 60 } as const;
@@ -28,5 +31,7 @@ export function sanitizeSettings(raw: unknown): CoreSettings {
       : DEFAULT_SETTINGS.tokenSecretName;
   const t = typeof src.timeoutSeconds === 'number' && Number.isFinite(src.timeoutSeconds) ? Math.round(src.timeoutSeconds) : DEFAULT_SETTINGS.timeoutSeconds;
   const timeoutSeconds = Math.min(TIMEOUT_LIMITS.max, Math.max(TIMEOUT_LIMITS.min, t));
-  return { serviceUrl, tokenSecretName, timeoutSeconds };
+  const checkUpdatesOnStartup =
+    typeof src.checkUpdatesOnStartup === 'boolean' ? src.checkUpdatesOnStartup : DEFAULT_SETTINGS.checkUpdatesOnStartup;
+  return { serviceUrl, tokenSecretName, timeoutSeconds, checkUpdatesOnStartup };
 }

@@ -1,0 +1,12 @@
+{
+  "plugins": [
+    {
+      "id": "learning-suite-core",
+      "current": {
+        "release_id": "0.1.0-b3",
+        "seq": 3,
+        "release_json": "{\n  \"format\": 1,\n  \"plugin_id\": \"learning-suite-core\",\n  \"release_id\": \"0.1.0-b3\",\n  \"version\": \"0.1.0\",\n  \"seq\": 3,\n  \"commit\": \"efc316acb4281f0e9b1c7d2a3e4f5a6b7c8d9e0f\",\n  \"min_app_version\": \"1.11.4\",\n  \"created_at\": \"2026-11-30T09:00:00Z\",\n  \"files\": [\n    {\n      \"name\": \"manifest.json\",\n      \"sha256\": \"8aac690c6f4190376f61b8138f8dd021dbea844df451b542d133c808c33db975\",\n      \"size\": 291\n    },\n    {\n      \"name\": \"main.js\",\n      \"sha256\": \"dd3bb4dc5938c847b8e00678d6a75998ecbba31548d74179dce25121d1c169e0\",\n      \"size\": 18303\n    }\n  ]\n}\n"
+      }
+    }
+  ]
+}

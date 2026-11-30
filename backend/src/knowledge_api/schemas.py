@@ -54,6 +54,22 @@ class ConnectionTestResponse(_Model):
     request_id: str
 
 
+class PublishedRelease(_Model):
+    release_id: str
+    seq: int = Field(description="Publication sequence; the current release is the highest unyanked seq")
+    release_json: str = Field(description="Exact text of release.json. Verify `signature` over its UTF-8 bytes BEFORE parsing it.")
+    signature: str = Field(description="base64 ECDSA P-256 / SHA-256 signature (IEEE P1363 r||s) over release_json")
+
+
+class PluginEntry(_Model):
+    id: str
+    current: PublishedRelease
+
+
+class PluginsResponse(_Model):
+    plugins: list[PluginEntry]
+
+
 class ErrorDetail(_Model):
     loc: list[str | int]
     msg: str

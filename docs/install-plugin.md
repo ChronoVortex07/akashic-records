@@ -1,13 +1,18 @@
 # Installing Learning Suite Core (provisional)
 
-Release files: `plugins/core/dist/learning-suite-core/` → `manifest.json`, `main.js`, `styles.css` (+ `SHA256SUMS`).
-Build them with `scripts/plugin.sh check`. Requires Obsidian **1.11.4+**, desktop or mobile.
+Install **once by hand** from a published release, then let the plugin update itself (ADR-009).
+
+Files to copy: `manifest.json`, `main.js`, `styles.css` from the newest folder in
+`/srv/prod/data/learning-suite/releases/learning-suite-core/<release-id>/` (the highest `-bN`). Those builds are
+stamped and signed, so the plugin knows its own release id. A build from `plugins/core/dist/` also works, but it
+reports itself as a *development build* and is immediately offered the current release. Requires Obsidian
+**1.11.4+**, desktop or mobile.
 
 ## Desktop (Windows)
 
 1. Copy the three files into `<vault>\.obsidian\plugins\learning-suite-core\`. Over VS Code Remote-SSH,
    right-click the `dist/learning-suite-core` folder → **Download**, or use
-   `scp -r cvms02:/srv/dev/worktrees/learning-suite/main/plugins/core/dist/learning-suite-core .`
+   `scp cvms02:/srv/prod/data/learning-suite/releases/learning-suite-core/<release-id>/{manifest.json,main.js,styles.css} .`
 2. Obsidian → Settings → Community plugins → turn on community plugins if asked → reload the list → enable
    **Learning Suite Core**.
 3. Optional integrity check (PowerShell): `Get-FileHash main.js` must match `SHA256SUMS`.
@@ -39,3 +44,12 @@ Mobile has no file picker for plugins. Use the vault's sync:
 
 Settings sync between devices, but each device needs its own token value under the same secret name. Use one
 token per device so a single device can be revoked.
+
+## Updates
+
+On each start Obsidian makes one request to the service. If a newer signed release exists, a notice offers
+**Install**. The plugin verifies the signature and every file hash, writes the files, and reloads itself. Use
+*Check for plugin updates* from the command palette, or the buttons in the status view and settings, any time.
+Settings → *Install updates automatically on this device* skips the notice on that device only (handy for a test
+phone). If the vault's sync already carried the new files over, the notice says **Reload** instead and nothing is
+downloaded.

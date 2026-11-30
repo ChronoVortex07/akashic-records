@@ -19,6 +19,19 @@ cli tokens create --name e2e-valid 2>/dev/null > "$WORK/valid.token"
 cli tokens create --name e2e-revoked 2>/dev/null > "$WORK/revoked.token"
 cli tokens revoke "$(cut -d_ -f2 "$WORK/revoked.token")" >/dev/null
 
+# Release channel: sign with a THROWAWAY key, publish b1 and b2, yank b2 -> current must be b1.
+# The already-built dist is published as is (it embeds the real public key; the live test
+# injects the throwaway one), so no artifact is ever built with the test key.
+[[ -f "$ROOT/plugins/core/dist/learning-suite-core/main.js" ]] || "$ROOT/scripts/plugin.sh" check >/dev/null
+COMMIT="$(git -C "$ROOT" rev-parse HEAD)"; [[ -z "$(git -C "$ROOT" status --porcelain)" ]] || COMMIT="$COMMIT-dirty"
+rel() { docker run --rm --network none --user "$U" -e HOME=/tmp -v "$ROOT":/repo -v "$WORK":/work -w /repo learning-suite-node node tools/release.mjs "$@"; }
+rel keygen --key /work/release.key --pub /work/release.pub >/dev/null
+for seq in 1 2; do
+  rel publish --dist plugins/core/dist/learning-suite-core --out /work/releases --key /work/release.key --pub /work/release.pub \
+    --plugin-id learning-suite-core --version 0.1.0 --seq "$seq" --commit "$COMMIT" --min-app 1.11.4 >/dev/null
+done
+rel yank --out /work/releases --plugin-id learning-suite-core --release-id 0.1.0-b2 --reason "e2e withdrawal" >/dev/null
+
 docker run -d --name "$NAME" --user "$U" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   -e KAPI_INSTANCE_NAME=e2e -v "$WORK":/data:ro knowledge-api:e2e >/dev/null
 for _ in $(seq 1 30); do
