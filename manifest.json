@@ -1,7 +1,7 @@
 {
   "id": "akashic-records",
   "name": "Akashic Records",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minAppVersion": "1.11.4",
   "description": "Connect your vault to a self-hosted Akashic Records knowledge service and check the link from any device.",
   "author": "ChronoVortex07",
