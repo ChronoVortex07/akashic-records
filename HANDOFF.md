@@ -28,7 +28,7 @@ Phases are gated: **Phase 0 only** until the owner approves Phase 1.
 
 ## Next steps
 
-1. Owner creates one token per device (runbook §C.3) and installs the newest release folder once by hand (install doc).
+1. Owner creates one token per device (runbook §C.3) and installs the newest release folder once by hand (docs/setup-guide.md).
 2. Device matrix D1–D15 and U1–U6. From then on, ship changes with `scripts/release.sh`.
 3. If devices hit the S6 tunnel flakiness: propose cloudflared `--protocol http2` (a shared ingress change, needs owner approval). Fill in results in `docs/test-matrix.md` with dates and Obsidian versions.
 4. Fix whatever the devices surface (most likely candidates: Cloudflare bot challenge → Q4; mobile layout).

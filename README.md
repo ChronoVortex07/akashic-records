@@ -7,6 +7,9 @@ active recall → feedback**. Markdown in the vault stays authoritative and port
 are pending (see [docs/test-matrix.md](docs/test-matrix.md)). Later phases need explicit approval
 ([docs/roadmap.md](docs/roadmap.md)).
 
+**Setting up a device?** Follow the [setup guide](docs/setup-guide.md) with the zip from the newest
+[release](https://github.com/ChronoVortex07/learning-suite/releases).
+
 ## Layout
 
 | Path | What |
@@ -15,7 +18,7 @@ are pending (see [docs/test-matrix.md](docs/test-matrix.md)). Later phases need 
 | `plugins/core/` | **Learning Suite Core** Obsidian plugin (`learning-suite-core`, desktop + mobile, minAppVersion 1.11.4) |
 | `contracts/` | `openapi.json` (generated, drift-tested) + shared fixtures validated by both sides |
 | `deploy/` | `compose.yaml` (local, loopback-only), `cvms02/` (prod stack on the `edge` network + gateway snippet) |
-| `docs/` | [roadmap](docs/roadmap.md) · [decisions](docs/decisions.md) · [API contract](docs/api-contract.md) · [runbook](docs/deployment-runbook.md) · [install](docs/install-plugin.md) · [test matrix](docs/test-matrix.md) · [upstream/licenses](docs/upstream-register.md) · [open questions](docs/open-questions.md) |
+| `docs/` | [roadmap](docs/roadmap.md) · [decisions](docs/decisions.md) · [API contract](docs/api-contract.md) · [runbook](docs/deployment-runbook.md) · [**setup guide**](docs/setup-guide.md) · [test matrix](docs/test-matrix.md) · [upstream/licenses](docs/upstream-register.md) · [open questions](docs/open-questions.md) |
 | `scripts/` | Container-only entry points (nothing runs on the host) |
 
 ## Commands
@@ -26,6 +29,7 @@ scripts/test-backend.sh     # backend suite only (pytest args pass through)
 scripts/plugin.sh check     # plugin: frozen install, typecheck, tests, build -> plugins/core/dist/learning-suite-core/
 scripts/e2e.sh              # real plugin client vs real backend container (incl. signed release channel)
 scripts/release.sh          # sign + publish a plugin release to the self-hosted update channel (clean tree)
+scripts/release.sh --github # ...and mirror it to a GitHub release with the install zip (commit must be pushed)
 ```
 
 Device tokens: `docker compose run --rm tokens tokens create --name <device>` (from `deploy/` or the cvms02

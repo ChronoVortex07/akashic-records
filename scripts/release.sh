@@ -4,6 +4,8 @@
 #   scripts/release.sh                      check + stamped build + sign + publish (clean tree required)
 #   scripts/release.sh --yank <release-id> "<reason>"   withdraw a release (the previous one becomes current)
 #   scripts/release.sh --keygen             create the signing key (once per server)
+#   scripts/release.sh --github             as the first form, then mirror it to GitHub (zip + setup guide link;
+#                                           the commit must already be pushed)
 #
 # Environment (defaults are the cvms02 layout):
 #   LS_RELEASES_DIR   publish dir, mounted read-only into the API as /data/releases
@@ -12,6 +14,7 @@
 #   LS_ALLOW_DIRTY=1  allow an uncommitted tree (commit recorded as <sha>-dirty; for tests only)
 #   LS_SKIP_CHECK=1   skip the full check (when scripts/check.sh just ran)
 set -Eeuo pipefail
+GITHUB=0
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${LS_RELEASES_DIR:-/srv/prod/data/learning-suite/releases}"
 KEY="${LS_RELEASE_KEY:-/srv/infra/learning-suite/release-signing.key}"
@@ -38,6 +41,7 @@ case "${1:-}" in
     node_in -v "$OUT":/releases -- node tools/release.mjs yank --out /releases \
       --plugin-id "$(manifest_field id)" --release-id "$2" --reason "$3"
     exit 0 ;;
+  --github) GITHUB=1 ;;
   "") ;;
   *) echo "unknown argument: $1" >&2; exit 2 ;;
 esac
@@ -66,3 +70,4 @@ node_in -v "$OUT":/releases -v "$KEY":/keys/release.key:ro -v "$PUB":/pub/key.pe
     --key /keys/release.key --pub /pub/key.pem --plugin-id "$PLUGIN_ID" --version "$VERSION" \
     --seq "$SEQ" --commit "$COMMIT" --min-app "$MIN_APP"
 echo "release: $PLUGIN_ID $RELEASE_ID published to $OUT/$PLUGIN_ID/$RELEASE_ID"
+if [[ "$GITHUB" == 1 ]]; then LS_RELEASES_DIR="$OUT" "$ROOT/scripts/github-release.sh" "$RELEASE_ID"; fi

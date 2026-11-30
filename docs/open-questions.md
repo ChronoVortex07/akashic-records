@@ -8,7 +8,7 @@
   own value under that name.
 - A3. Devices run Obsidian ≥ 1.11.4 (current release at the time of writing is 1.15.x).
 - A4. The vault's existing sync carries `.obsidian/plugins/learning-suite-core/` between devices. That is the
-  practical way to install on iPad and phone (see [install-plugin](install-plugin.md)).
+  practical way to install on iPad and phone (see [setup guide](setup-guide.md)).
 - A5. Cloudflare terminates TLS for the public name, as it does for the other cvms02 services.
 
 ## Open questions
