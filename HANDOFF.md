@@ -11,8 +11,12 @@ Phases are gated: **Phase 0 only** until the owner approves Phase 1.
   Key controls were mutation-checked (see `docs/test-matrix.md` §1).
 - **Not verified**: remote HTTPS (needs gateway block + Cloudflare route; owner approval), and every physical-device
   test (owner-run, `docs/test-matrix.md` §3). The phone platform is unknown (Q1).
-- The cvms02 stack state is recorded in the session's final report and in the memory note `learning-suite`.
-  Re-check it with `cd /srv/prod/stacks/learning-suite && docker compose ps` before assuming anything.
+- **Staged on cvms02 (private)**: stack `/srv/prod/stacks/learning-suite` (image `knowledge-api:efc316acb428`,
+  container `learning-suite-knowledge-api-1`, `edge` alias `knowledge-api`, no published ports), data
+  `/srv/prod/data/learning-suite` (0700). Verified from inside `edge`: healthz, 401 without a token,
+  capabilities, nonce round trip. The two `staging-check*` tokens are revoked, so there are **no active device
+  tokens** yet. **No gateway block and no Cloudflare route**: it is not reachable from outside. Re-check with
+  `cd /srv/prod/stacks/learning-suite && docker compose ps` before assuming anything.
 
 ## Next steps
 

@@ -42,11 +42,17 @@ Verify from inside `edge` (no public exposure needed). Use a short-lived token t
 ```bash
 umask 077; T=$(mktemp)
 docker compose run --rm tokens tokens create --name staging-check 2>/dev/null > "$T"
-docker run --rm --network edge -v "$T":/t:ro curlimages/curl:8.11.1 sh -c \
-  'curl -s http://knowledge-api:8080/healthz; echo; \
-   curl -s -H "Authorization: Bearer $(cat /t)" http://knowledge-api:8080/v1/capabilities; echo'
+# --user matters: the token file is 0600 and owned by you; the image's default uid cannot read it.
+docker run --rm --network edge --user "$(id -u):$(id -g)" -v "$T":/t:ro knowledge-api:$SHA python -c '
+import urllib.request as u; t = open("/t").read().strip()
+print(u.urlopen("http://knowledge-api:8080/healthz").read())
+r = u.Request("http://knowledge-api:8080/v1/capabilities", headers={"Authorization": "Bearer " + t})
+print(u.urlopen(r).read())'
 docker compose run --rm tokens tokens revoke "$(cut -d_ -f2 "$T")"; rm -f "$T"
 ```
+
+`verify-no-secrets-in-image.sh` flags `pip/_vendor/certifi/cacert.pem`. That is the public CA bundle, matched by its
+extension, and it is expected.
 
 Record the release: `/srv/bootstrap/scripts/record-release.sh learning-suite $SHA` (see that script's usage).
 
