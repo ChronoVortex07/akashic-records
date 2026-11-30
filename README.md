@@ -18,7 +18,7 @@ are pending (see [docs/test-matrix.md](docs/test-matrix.md)). Later phases need 
 | `plugins/core/` | **Learning Suite Core** Obsidian plugin (`learning-suite-core`, desktop + mobile, minAppVersion 1.11.4) |
 | `contracts/` | `openapi.json` (generated, drift-tested) + shared fixtures validated by both sides |
 | `deploy/` | `compose.yaml` (local, loopback-only), `cvms02/` (prod stack on the `edge` network + gateway snippet) |
-| `docs/` | [roadmap](docs/roadmap.md) · [decisions](docs/decisions.md) · [API contract](docs/api-contract.md) · [runbook](docs/deployment-runbook.md) · [**setup guide**](docs/setup-guide.md) · [test matrix](docs/test-matrix.md) · [upstream/licenses](docs/upstream-register.md) · [open questions](docs/open-questions.md) |
+| `docs/` | [roadmap](docs/roadmap.md) · [decisions](docs/decisions.md) · [API contract](docs/api-contract.md) · [runbook](docs/deployment-runbook.md) · [**setup guide**](docs/setup-guide.md) · [test matrix](docs/test-matrix.md) · [upstream/licenses](docs/upstream-register.md) · [open questions](docs/open-questions.md) · [community directory](docs/community-directory.md) |
 | `scripts/` | Container-only entry points (nothing runs on the host) |
 
 ## Commands

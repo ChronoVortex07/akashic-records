@@ -22,3 +22,4 @@
 | Q5 | Project license (MIT? Apache-2.0?) if distribution is ever wanted | Reuse decisions in Phase 1 |
 | Q6 | Which vault sync method is used (Obsidian Sync, iCloud, Syncthing, git…)? Does it sync `.obsidian/plugins`? | Install path on mobile; Phase 1 attachment design |
 | Q7 | Final branding/IDs before any public distribution (renaming a plugin id later loses its settings) | Distribution only |
+| Q8 | Publish to the community directory? Needs: license (Q5), final id/name (Q7), a public release repo, a directory build without the self-updater, README disclosures; see [community-directory](community-directory.md) | Easy install/update on iPad/iPhone without vault sync |
