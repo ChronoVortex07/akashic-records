@@ -1,0 +1,50 @@
+# learning-suite (knowledge-api) on cvms02. Copied to /srv/prod/stacks/learning-suite/compose.yaml.
+# Image is built from /srv/dev/worktrees/learning-suite/main/backend and tagged with the commit
+# (`docker build -t knowledge-api:<sha> backend`); bump KAPI_TAG in .env to roll.
+# No published ports: the gateway caddy (edge network) is the only way in, behind the Cloudflare
+# tunnel hostname knowledge-api.chronovortex.dev. The server reads /data read-only; device tokens
+# are managed with: docker compose run --rm tokens tokens create --name <device>
+name: learning-suite
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  knowledge-api:
+    image: knowledge-api:${KAPI_TAG:?set KAPI_TAG in .env}
+    pull_policy: never
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      KAPI_INSTANCE_NAME: ${KAPI_INSTANCE_NAME:-cvms02}
+      KAPI_LOG_LEVEL: ${KAPI_LOG_LEVEL:-INFO}
+    volumes:
+      - /srv/prod/data/learning-suite:/data:ro
+    networks:
+      edge:
+        aliases:
+          - knowledge-api
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    <<: *hardening
+
+  tokens:
+    image: knowledge-api:${KAPI_TAG:?set KAPI_TAG in .env}
+    pull_policy: never
+    profiles: [admin]
+    user: "1000:1000"
+    entrypoint: ["python", "-m", "knowledge_api.cli"]
+    network_mode: none
+    volumes:
+      - /srv/prod/data/learning-suite:/data
+    <<: *hardening
+
+networks:
+  edge:
+    external: true

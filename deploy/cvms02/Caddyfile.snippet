@@ -1,0 +1,12 @@
+# Learning Suite knowledge-api (Phase 0). Paste into /srv/infra/gateway/Caddyfile ABOVE the `:80`
+# catch-all, then reload the gateway. Stack: /srv/prod/stacks/learning-suite (joins `edge`, alias
+# `knowledge-api`, publishes nothing). Cloudflare dashboard route (owner step):
+#   knowledge-api.chronovortex.dev -> http://gateway-caddy-1:80
+# Cloudflare terminates TLS. No Access policy: Obsidian's requestUrl cannot complete an
+# interactive login, and every protected endpoint already requires a device bearer token.
+http://knowledge-api.chronovortex.dev {
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy knowledge-api:8080
+}

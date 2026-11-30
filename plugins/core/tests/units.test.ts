@@ -1,0 +1,178 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { requestUrl } from 'obsidian';
+import {
+  parseCapabilities,
+  parseConnectionTest,
+  parseConnectionTestRequest,
+  parseErrorEnvelope,
+  parseHealth,
+  type Parsed,
+} from '../src/client/contract';
+import type { ConnectionSnapshot } from '../src/client/connection';
+import { NetworkError } from '../src/client/transport';
+import { normalizeBaseUrl } from '../src/client/url';
+import { obsidianTransport } from '../src/obsidianTransport';
+import { DEFAULT_SETTINGS, sanitizeSettings } from '../src/settings';
+import { STATE_LABELS, describeSnapshot, formatAgo, noticeText } from '../src/ui/format';
+
+const EXAMPLES = join(__dirname, '../../../contracts/examples');
+const VALIDATORS: Record<string, (v: unknown) => Parsed<unknown>> = {
+  HealthResponse: parseHealth,
+  CapabilitiesResponse: parseCapabilities,
+  ConnectionTestRequest: parseConnectionTestRequest,
+  ConnectionTestResponse: parseConnectionTest,
+  ErrorEnvelope: parseErrorEnvelope,
+};
+const fixtures = (dir: string) =>
+  readdirSync(dir)
+    .filter((f) => f.endsWith('.json'))
+    .map((f) => [f, JSON.parse(readFileSync(join(dir, f), 'utf8')) as unknown] as const);
+
+describe('shared contract fixtures (also validated by the backend)', () => {
+  const valid = fixtures(EXAMPLES);
+  const invalid = fixtures(join(EXAMPLES, 'invalid'));
+
+  it('cover every schema', () => {
+    const schemas = (list: typeof valid) => new Set(list.map(([f]) => f.split('--')[0]));
+    expect(schemas(valid)).toEqual(new Set(Object.keys(VALIDATORS)));
+    expect(schemas(invalid)).toEqual(new Set(Object.keys(VALIDATORS)));
+  });
+
+  it.each(valid)('accepts %s', (file, body) => {
+    const result = VALIDATORS[file.split('--')[0]!]!(body);
+    expect(result.ok, result.ok ? '' : result.reason).toBe(true);
+  });
+
+  it.each(invalid)('rejects invalid/%s', (file, body) => {
+    expect(VALIDATORS[file.split('--')[0]!]!(body).ok).toBe(false);
+  });
+});
+
+describe('normalizeBaseUrl', () => {
+  it.each([
+    ['https://knowledge-api.chronovortex.dev', 'https://knowledge-api.chronovortex.dev'],
+    ['  https://knowledge-api.chronovortex.dev/  ', 'https://knowledge-api.chronovortex.dev'],
+    ['https://example.test:8443/prefix//', 'https://example.test:8443/prefix'],
+    ['http://localhost:8792', 'http://localhost:8792'],
+    ['http://127.0.0.1:8792/', 'http://127.0.0.1:8792'],
+    ['http://[::1]:8792', 'http://[::1]:8792'],
+    ['HTTPS://Example.TEST', 'https://example.test'],
+  ])('accepts %s', (input, expected) => {
+    expect(normalizeBaseUrl(input)).toEqual({ ok: true, url: expected });
+  });
+
+  it.each([
+    ['', /No service URL/],
+    ['knowledge-api.chronovortex.dev', /valid URL/],
+    ['http://knowledge-api.chronovortex.dev', /https/],
+    ['http://192.168.1.10:8792', /https/],
+    ['ftp://example.test', /https/],
+    ['https://user:pass@example.test', /credentials/],
+    ['https://example.test/?token=x', /query/],
+    ['https://example.test/#x', /fragment/],
+    ['https://example.test/v1', /without the \/v1/],
+  ])('rejects %j', (input, reason) => {
+    const r = normalizeBaseUrl(input);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(reason);
+  });
+});
+
+describe('sanitizeSettings', () => {
+  it('returns defaults for missing or garbled data', () => {
+    expect(sanitizeSettings(undefined)).toEqual(DEFAULT_SETTINGS);
+    expect(sanitizeSettings('nonsense')).toEqual(DEFAULT_SETTINGS);
+    expect(sanitizeSettings({ timeoutSeconds: 'x', serviceUrl: 5 })).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it('keeps only known keys, so a token can never be persisted to data.json', () => {
+    const s = sanitizeSettings({ serviceUrl: 'https://a.test', tokenSecretName: 'knowledge-api', token: 'kapi_x', apiKey: 'y' });
+    expect(Object.keys(s).sort()).toEqual(['serviceUrl', 'timeoutSeconds', 'tokenSecretName']);
+    expect(JSON.stringify(s)).not.toContain('kapi_');
+  });
+
+  it('clamps the timeout and validates the secret name format', () => {
+    expect(sanitizeSettings({ timeoutSeconds: 0 }).timeoutSeconds).toBe(2);
+    expect(sanitizeSettings({ timeoutSeconds: 999 }).timeoutSeconds).toBe(60);
+    expect(sanitizeSettings({ tokenSecretName: 'Not Valid!' }).tokenSecretName).toBe('');
+    expect(sanitizeSettings({ tokenSecretName: 'knowledge-api-token' }).tokenSecretName).toBe('knowledge-api-token');
+  });
+});
+
+describe('obsidianTransport', () => {
+  const mock = requestUrl as unknown as import('vitest').Mock;
+  // Braces matter: a function returned from beforeEach is run as teardown, and
+  // mockReset() returns the mock itself.
+  beforeEach(() => {
+    mock.mockReset();
+  });
+
+  it('calls requestUrl with throw:false and moves Content-Type to contentType', async () => {
+    mock.mockResolvedValue({ status: 401, headers: { 'X-Request-ID': 'req_1' }, text: '{}' });
+    const res = await obsidianTransport({
+      url: 'https://a.test/v1/connection-test',
+      method: 'POST',
+      headers: { Authorization: 'Bearer t', 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(mock).toHaveBeenCalledWith({
+      url: 'https://a.test/v1/connection-test',
+      method: 'POST',
+      headers: { Authorization: 'Bearer t' },
+      body: '{}',
+      contentType: 'application/json',
+      throw: false,
+    });
+    expect(res).toEqual({ status: 401, headers: { 'x-request-id': 'req_1' }, text: '{}' });
+  });
+
+  it('turns a thrown requestUrl into a NetworkError without request details', async () => {
+    mock.mockRejectedValue(new Error('net::ERR_NAME_NOT_RESOLVED'));
+    const err = await obsidianTransport({ url: 'https://a.test', method: 'GET', headers: { Authorization: 'Bearer secret' } }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(NetworkError);
+    expect((err as Error).message).toBe('net::ERR_NAME_NOT_RESOLVED');
+  });
+});
+
+describe('status formatting', () => {
+  const base: ConnectionSnapshot = { kind: 'idle', baseUrl: 'https://a.test', message: 'Not checked yet' };
+
+  it('has a label for every state', () => {
+    expect(Object.keys(STATE_LABELS).sort()).toEqual(
+      ['auth_failed', 'checking', 'connected', 'idle', 'incompatible', 'not_configured', 'offline', 'request_failed'],
+    );
+  });
+
+  it('shows identity, version, last success and latency when known', () => {
+    const at = 1_700_000_000_000;
+    const rows = describeSnapshot(
+      {
+        ...base,
+        kind: 'offline',
+        message: 'No response within 10 s',
+        hint: 'Check network',
+        lastSuccess: { at, latencyMs: 87, apiVersion: '1.0', tokenName: 'ipad', service: { name: 'knowledge-api', instance: 'cvms02', version: '0.1.0' } },
+      },
+      at + 120_000,
+    );
+    const byLabel = Object.fromEntries(rows.map((r) => [r.label, r.value]));
+    expect(byLabel['State']).toBe('Offline');
+    expect(byLabel['What to do']).toBe('Check network');
+    expect(byLabel['Service']).toBe('cvms02 (knowledge-api 0.1.0)');
+    expect(byLabel['API version']).toBe('1.0');
+    expect(byLabel['Round-trip latency']).toBe('87 ms');
+    expect(byLabel['Last success']).toContain('2 min ago');
+  });
+
+  it('formats relative times and notices', () => {
+    expect(formatAgo(0, 30_000)).toBe('30s ago');
+    expect(formatAgo(0, 3 * 3600_000)).toBe('3 h ago');
+    expect(noticeText({ ...base, kind: 'auth_failed', message: 'rejected' })).toBe(
+      'Knowledge service: Authentication failed — rejected',
+    );
+  });
+});

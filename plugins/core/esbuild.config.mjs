@@ -1,0 +1,27 @@
+// Bundles src/main.ts -> main.js (CommonJS, as Obsidian loads plugins).
+// platform "browser" is a structural mobile guard: a stray import of a Node builtin
+// (fs, path, crypto, ...) fails the build instead of shipping a desktop-only plugin.
+import esbuild from 'esbuild';
+
+const production = process.argv[2] === 'production';
+const context = await esbuild.context({
+  entryPoints: ['src/main.ts'],
+  bundle: true,
+  format: 'cjs',
+  platform: 'browser',
+  target: 'es2020',
+  external: ['obsidian', 'electron', '@codemirror/*', '@lezer/*'],
+  outfile: 'main.js',
+  sourcemap: production ? false : 'inline',
+  minify: production,
+  treeShaking: true,
+  legalComments: 'eof',
+  logLevel: 'info',
+  banner: { js: '/* Learning Suite Core (provisional). Bundled by esbuild; source in plugins/core/src. */' },
+});
+if (production) {
+  await context.rebuild();
+  await context.dispose();
+} else {
+  await context.watch();
+}

@@ -1,0 +1,37 @@
+# knowledge-api, local/single-host run. Publishes on LOOPBACK only (127.0.0.1) — never 0.0.0.0.
+#   cp .env.example .env && edit; mkdir -p ../.local-data
+#   docker compose up -d --build
+#   docker compose run --rm tokens tokens create --name windows-desktop
+# The server mounts /data READ-ONLY; only the profile-gated `tokens` admin service can write it.
+name: learning-suite-local
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  knowledge-api:
+    build: ../backend
+    image: knowledge-api:local
+    restart: unless-stopped
+    user: "${KAPI_UID:-1000}:${KAPI_GID:-1000}"
+    environment:
+      KAPI_INSTANCE_NAME: ${KAPI_INSTANCE_NAME:-local}
+      KAPI_LOG_LEVEL: ${KAPI_LOG_LEVEL:-INFO}
+    volumes:
+      - ${KAPI_DATA_DIR:-../.local-data}:/data:ro
+    ports:
+      - "127.0.0.1:${KAPI_PORT:-8792}:8080"
+    <<: *hardening
+
+  tokens:
+    image: knowledge-api:local
+    profiles: [admin]
+    user: "${KAPI_UID:-1000}:${KAPI_GID:-1000}"
+    entrypoint: ["python", "-m", "knowledge_api.cli"]
+    network_mode: none
+    volumes:
+      - ${KAPI_DATA_DIR:-../.local-data}:/data
+    <<: *hardening

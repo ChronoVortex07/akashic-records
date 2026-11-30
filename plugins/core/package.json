@@ -1,0 +1,21 @@
+{
+  "name": "@learning-suite/core-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run",
+    "build": "node esbuild.config.mjs production && node scripts/check-package.mjs",
+    "dev": "node esbuild.config.mjs"
+  },
+  "devDependencies": {
+    "@codemirror/state": "6.5.0",
+    "@codemirror/view": "6.38.6",
+    "@types/node": "22.20.7",
+    "esbuild": "0.28.2",
+    "obsidian": "1.11.4",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

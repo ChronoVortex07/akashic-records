@@ -1,0 +1,10 @@
+node_modules/
+.pnpm-store/
+plugins/core/main.js
+plugins/core/dist/
+.local-data/
+.env
+*.token
+__pycache__/
+.pytest_cache/
+.claude/

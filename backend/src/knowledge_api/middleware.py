@@ -1,0 +1,158 @@
+"""Pure-ASGI middleware, applied OUTSIDE the FastAPI app so that every response —
+including 500s, 413s and timeouts — gets a request id, safe headers and one log line.
+
+Order (outermost first): RequestContext -> Timeout -> BodyLimit -> FastAPI.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from typing import Any
+
+import anyio
+from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException
+
+from .errors import ErrorCode, send_error
+
+ASGIApp = Any
+_access = logging.getLogger("knowledge_api.access")
+_errors = logging.getLogger("knowledge_api.error")
+
+
+def request_id_of(scope: dict[str, Any]) -> str:
+    return scope.get("state", {}).get("request_id", "req_unknown")
+
+
+class RequestContextMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = "req_" + uuid.uuid4().hex
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        started = time.perf_counter()
+        status = {"code": 500, "sent": False}
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                status["code"], status["sent"] = message["status"], True
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = request_id
+                headers["Cache-Control"] = "no-store"
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["Referrer-Policy"] = "no-referrer"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            # Starlette's ServerErrorMiddleware already sent our 500 envelope and re-raised.
+            _errors.exception("unhandled exception", extra={"request_id": request_id})
+            if not status["sent"]:
+                await send_error(send_wrapper, 500, ErrorCode.INTERNAL_ERROR, "Internal server error", request_id)
+        finally:
+            # Path only: no query string, no headers, no body. Truncated against log spam.
+            _access.info(
+                "request",
+                extra={
+                    "request_id": request_id,
+                    "method": scope.get("method"),
+                    "path": str(scope.get("path", ""))[:200],
+                    "status": status["code"],
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                    "token_id": state.get("token_id"),
+                },
+            )
+
+
+class TimeoutMiddleware:
+    """Bound total request handling time (including slow request bodies)."""
+
+    def __init__(self, app: ASGIApp, timeout_s: float) -> None:
+        self.app = app
+        self.timeout_s = timeout_s
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            with anyio.fail_after(self.timeout_s):
+                await self.app(scope, receive, send_wrapper)
+        except TimeoutError:
+            if started:
+                raise
+            await send_error(send, 503, ErrorCode.REQUEST_TIMEOUT, "Request processing timed out", request_id_of(scope))
+
+
+class BodyTooLarge(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=413)
+
+
+class BodyLimitMiddleware:
+    """Reject bodies over the limit, by Content-Length up front and by counting streamed bytes."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        rid = request_id_of(scope)
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    await send_error(send, 400, ErrorCode.BAD_REQUEST, "Invalid Content-Length header", rid)
+                    return
+                if declared > self.max_bytes:
+                    await send_error(send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
+                    return
+        received = 0
+        started = False
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    # An HTTPException subclass, so FastAPI's body parser re-raises it unchanged
+                    # and the app's handler renders the 413 envelope.
+                    raise BodyTooLarge()
+            return message
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, send_wrapper)
+        except BodyTooLarge:
+            if started:
+                raise
+            await send_error(send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
+
+    def _message(self) -> str:
+        return f"Request body exceeds {self.max_bytes} bytes"

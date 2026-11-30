@@ -1,0 +1,32 @@
+# Roadmap
+
+Gated phases. A phase is complete only when its acceptance criteria are **verified**, not when it compiles. Each
+transition needs explicit owner approval. Plugins are created when their phase begins.
+
+| Phase | Scope | Status |
+|---|---|---|
+| **0** | Service foundation (healthz, capabilities, connection-test, device tokens) + installable Core plugin (settings, secret token, connection view) + cross-device gate | **Built and verified locally; remote TLS and physical devices pending** (see [test-matrix](test-matrix.md)) |
+| 1 | Capture sessions (stable IDs, inbox, multimodal assets, intent markers, offline-first, resumable idempotent uploads); hands-on handwriting evaluation vs Goodnotes on the real iPad; plugin: Capture | Not started; needs Phase 0 approval |
+| 2 | Agent sidebar (Ask/Process/Research/Edit), server-side runtime with provider adapters, extraction pipeline with provenance, reviewable diffs and revision-checked commits; plugin: Agent | Not started |
+| 3 | Recall: stable study items, FSRS scheduling (tested library), append-only review events, offline review, misconception tracking; plugin: Recall | Not started |
+| 4 | Declarative interactive widgets (no arbitrary AI code), unified responsive workspace, contextual resurfacing; plugins: Interactive, Workspace | Not started |
+
+## Phase 0 acceptance (from the brief) — evidence
+
+| Criterion | Evidence | State |
+|---|---|---|
+| Working local service | `scripts/test-backend.sh` (72 tests), `scripts/e2e.sh` (real image, hardened container) | ✅ verified |
+| Reproducibly installable plugin | `scripts/plugin.sh check`: frozen lockfile, typecheck, 77 tests, build, packaging gate (`dist/learning-suite-core` + SHA256SUMS) | ✅ verified (build); install on devices pending |
+| Automated tests: auth ok, missing/invalid token, incompatible versions, network failure, timeouts, invalid responses, safe errors | backend `tests/`, plugin `tests/` (key controls mutation-checked), live e2e | ✅ verified |
+| Deployment instructions for the candidate domain | [deployment-runbook](deployment-runbook.md) | ✅ written; remote not yet verified |
+| Remote HTTPS + auth from outside the LAN | test matrix S1–S5 | ⏳ needs gateway block + Cloudflare route (owner approval) |
+| Physical devices: Windows, iPadOS, phone | test matrix D1–D15 | ⏳ owner-run; phone platform to confirm |
+
+## Notes carried forward to later phases
+
+- Streaming transport (Phase 2): `requestUrl` buffers whole responses. Evaluate SSE over `fetch` on mobile vs
+  long-polling, and test both on the real devices before committing.
+- Large media (Phase 1+) lives outside the synced vault. The backend owns processing state, and the vault stays
+  authoritative for approved notes. There is no general vault-sync engine.
+- Phase 1 candidate evaluation (HandNote, FineNotes, Excalidraw, …) is tracked in
+  [upstream-register](upstream-register.md) §2. Nothing there is approved yet.
