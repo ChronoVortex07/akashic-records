@@ -17,13 +17,14 @@ project brief is gated into phases: **Phase 0 only** until the owner approves Ph
   2026-11-30: page live, scan passed with one warning, fixed in `0.1.1`; in-app search listing pending
   (`docs/community-directory.md`). The earlier self-hosted update channel
   (ADR-009) was removed because directory policy forbids self-updating plugins.
-- **Not verified:** every physical-device test (`docs/test-matrix.md` §3, order Windows → Android → iPad →
-  iPhone), and the directory's automated review.
+- **Devices:** Windows desktop passed D1–D13, D16 and I4 on 2026-12-01 (Obsidian 1.15.1, Windows 10.0.26200,
+  plugin 0.1.1 installed manually; token `windows-desktop`). D14 waits for the Android round. **Not verified:** Android, iPad and iPhone
+  (`docs/test-matrix.md` §3), and the directory's automated review.
 
 ## Next steps
 
 1. Confirm `0.1.1`'s scan is clean and the plugin appears in in-app search (Obsidian says within 24 hours of passing); fix anything the review flags and release again (`scripts/release.sh x.y.z`).
-2. Device matrix D1–D15 and I1–I4. Install on iPad/iPhone with BRAT until the listing is live.
+2. Device matrix: Android next (plus Windows D14), then iPad and iPhone. Install on iPad/iPhone with BRAT until the listing is live.
 3. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 4. Present the Phase 0 gate summary. **Do not start Phase 1 without explicit approval.** Phase 1 has to settle

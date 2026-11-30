@@ -41,26 +41,32 @@ Order agreed 2026-11-30: Windows → **Android phone first** → iPad → iPhone
 
 | # | Step → expected | Windows desktop | Android phone | iPadOS | iPhone (iOS) |
 |---|---|---|---|---|---|
-| D1 | Install + enable plugin → enabled without errors (desktop: Ctrl+Shift+I console clean) | ⏳ | ⏳ | ⏳ | ⏳ |
-| D2 | Enter `http://knowledge-api.chronovortex.dev` → inline "Use https://" error; enter the https URL → error clears | ⏳ | ⏳ | ⏳ | ⏳ |
-| D3 | Create the secret, paste the device token → token not displayed after saving; `data.json` contains only `tokenSecretName` | ⏳ | ⏳ | ⏳ | ⏳ |
-| D4 | Test connection → **Connected**; shows instance `cvms02`, API `1.0`, this device's token name, latency, last success | ⏳ | ⏳ | ⏳ | ⏳ |
-| D5 | Same, on a network outside the server's LAN (cellular / other Wi-Fi) | ⏳ | ⏳ | ⏳ | ⏳ |
-| D6 | Airplane mode → Test → **Offline** within the timeout, actionable hint; notes still open and edit normally | ⏳ | ⏳ | ⏳ | ⏳ |
-| D7 | Network back → Test → **Connected** (recovery without restarting Obsidian) | ⏳ | ⏳ | ⏳ | ⏳ |
-| D8 | Put a wrong value in the secret → **Authentication failed** + token hint | ⏳ | ⏳ | ⏳ | ⏳ |
-| D9 | Operator revokes this device's token → next Test → **Authentication failed**; other devices still connect | ⏳ | ⏳ | ⏳ | ⏳ |
-| D10 | URL with a typo'd host → **Offline** ("Could not reach the service: …") | ⏳ | ⏳ | ⏳ | ⏳ |
-| D11 | Timeout 2 s + URL `https://10.255.255.1` → **Offline** "No response within 2 s"; Cancel during a check → "Check cancelled" | ⏳ | ⏳ | ⏳ | ⏳ |
-| D12 | Disable the plugin while a check is running, re-enable → no errors; status view reopens | ⏳ | ⏳ | ⏳ | ⏳ |
-| D13 | Restart Obsidian → settings kept, token still in secret storage, **no network request until you test** | ⏳ | ⏳ | ⏳ | ⏳ |
-| D14 | After vault sync, another device sees the URL and secret *name* but **not** the token value | ⏳ | ⏳ | ⏳ | ⏳ |
+| D1 | Install + enable plugin → enabled without errors (desktop: Ctrl+Shift+I console clean) | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D2 | Enter `http://knowledge-api.chronovortex.dev` → inline "Use https://" error; enter the https URL → error clears | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D3 | Create the secret, paste the device token → token not displayed after saving; `data.json` contains only `tokenSecretName` | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D4 | Test connection → **Connected**; shows instance `cvms02`, API `1.0`, this device's token name, latency, last success | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D5 | Same, on a network outside the server's LAN (cellular / other Wi-Fi) | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D6 | Airplane mode → Test → **Offline** within the timeout, actionable hint; notes still open and edit normally | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D7 | Network back → Test → **Connected** (recovery without restarting Obsidian) | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D8 | Put a wrong value in the secret → **Authentication failed** + token hint | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D9 | Operator revokes this device's token → next Test → **Authentication failed**; other devices still connect | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D10 | URL with a typo'd host → **Offline** ("Could not reach the service: …") | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D11 | Timeout 2 s + URL `https://10.255.255.1` → **Offline** "No response within 2 s"; Cancel during a check → "Check cancelled" | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D12 | Disable the plugin while a check is running, re-enable → no errors; status view reopens | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D13 | Restart Obsidian → settings kept, token still in secret storage, **no network request until you test** | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D14 | After vault sync, another device sees the URL and secret *name* but **not** the token value | ⏳ (with the Android round) | ⏳ | ⏳ | ⏳ |
 | D15 | Status view usable on touch: buttons tappable, text wraps, nothing clipped in portrait | — | ⏳ | ⏳ | ⏳ |
-| D16 | Obsidian 1.13+: Settings search for "service url" or "device token" finds this plugin's rows; the tab looks and behaves as in D2–D4 | ⏳ | ⏳ | ⏳ | ⏳ |
+| D16 | Obsidian 1.13+: Settings search for "service url" or "device token" finds this plugin's rows; the tab looks and behaves as in D2–D4 | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
 
-| I1 | Install via **BRAT** (`ChronoVortex07/akashic-records`) → plugin appears, enables, version `0.1.0` | ⏳ | ⏳ | ⏳ | ⏳ |
+| I1 | Install via **BRAT** (`ChronoVortex07/akashic-records`) → plugin appears, enables, version `0.1.0` | — (installed manually, see I4) | ⏳ | ⏳ | ⏳ |
 | I2 | Publish `0.1.1` → BRAT updates it (or Settings → Community plugins → *Check for updates* once listed) | ⏳ | ⏳ | ⏳ | ⏳ |
 | I3 | Install from the **community directory** (after listing) → same plugin, settings kept | ⏳ | ⏳ | ⏳ | ⏳ |
-| I4 | Manual zip install (desktop/Android) → same result as I1 | ⏳ | ⏳ | — | — |
+| I4 | Manual zip install (desktop/Android) → same result as I1 | ✅ 2026-12-01 | ⏳ | — | — |
+
+**Windows run (2026-11-30 15:57–16:21 UTC, i.e. up to 00:21 on 2026-12-01 in SGT):** all applicable steps passed on the owner's
+desktop. Server-side evidence from the access log: D4 = token `windows-desktop` connection tests 200 from 15:57:45Z;
+D8 = 401 with no token id at 16:10:02Z; D9 = throwaway token `windows-d9` connected 16:20:12Z, revoked 16:20:37Z,
+401 at 16:20:53Z, then the real token connected again at 16:21:21Z; D13 = Obsidian restarted ~16:12Z and the next
+request was the owner's own test at 16:20:12Z (none in between). Obsidian 1.15.1, Windows 10.0.26200 (Windows 11 25H2), plugin 0.1.1 (manual zip install).
 
 Record each result as `✅ YYYY-MM-DD, Obsidian x.y.z, OS version` or `❌` + the request id and what was shown.
