@@ -5,8 +5,8 @@ transition needs explicit owner approval. Plugins are created when their phase b
 
 | Phase | Scope | Status |
 |---|---|---|
-| **0** | Service foundation (healthz, capabilities, connection-test, device tokens) + installable Core plugin (settings, secret token, connection view) + cross-device gate | **Built and verified locally; remote TLS and physical devices pending** (see [test-matrix](test-matrix.md)) |
-| 1 | Capture sessions (stable IDs, inbox, multimodal assets, intent markers, offline-first, resumable idempotent uploads); hands-on handwriting evaluation vs Goodnotes on the real iPad; plugin: Capture | Not started; needs Phase 0 approval |
+| **0** | Service foundation (healthz, capabilities, connection-test, device tokens) + installable Core plugin (settings, secret token, connection view) + cross-device gate | **Complete: gate approved by the owner 2026-12-01** (evidence in [test-matrix](test-matrix.md)) |
+| 1 | Capture sessions (stable IDs, inbox, multimodal assets, intent markers, offline-first, resumable idempotent uploads); hands-on handwriting evaluation vs Goodnotes on the real iPad; plugin: Capture | **In progress (approved 2026-12-01)** |
 | 2 | Agent sidebar (Ask/Process/Research/Edit), server-side runtime with provider adapters, extraction pipeline with provenance, reviewable diffs and revision-checked commits; plugin: Agent | Not started |
 | 3 | Recall: stable study items, FSRS scheduling (tested library), append-only review events, offline review, misconception tracking; plugin: Recall | Not started |
 | 4 | Declarative interactive widgets (no arbitrary AI code), unified responsive workspace, contextual resurfacing; plugins: Interactive, Workspace | Not started |
@@ -16,11 +16,11 @@ transition needs explicit owner approval. Plugins are created when their phase b
 | Criterion | Evidence | State |
 |---|---|---|
 | Working local service | `scripts/test-backend.sh` (72 tests), `scripts/e2e.sh` (real image, hardened container) | ✅ verified |
-| Reproducibly installable plugin | `scripts/plugin.sh check` (lint with Obsidian's rules, typecheck, 84 tests, build, packaging gate); releases built by GitHub Actions from tags | ✅ verified (build); install on devices pending |
+| Reproducibly installable plugin | `scripts/plugin.sh check` (lint with Obsidian's rules, typecheck, 84 tests, build, packaging gate); releases built by GitHub Actions from tags | ✅ verified (build); installed on all four platforms (Windows recorded, mobile owner-reported); listed in the community directory 2026-12-01 |
 | Automated tests: auth ok, missing/invalid token, incompatible versions, network failure, timeouts, invalid responses, safe errors | backend `tests/`, plugin `tests/` (key controls mutation-checked), live e2e | ✅ verified |
-| Deployment instructions for the candidate domain | [deployment-runbook](deployment-runbook.md) | ✅ written; remote not yet verified |
-| Remote HTTPS + auth from outside the LAN | test matrix S1–S6 | ✅ S1–S3, S5 from cvms02 through Cloudflare; S4 (outside the LAN) on devices; ⚠️ S6 tunnel flakiness |
-| Physical devices: Windows, Android (first), iPadOS, iPhone | test matrix D1–D15 | ⏳ owner-run |
+| Deployment instructions for the candidate domain | [deployment-runbook](deployment-runbook.md) | ✅ written and used for the live deployment (S1–S5) |
+| Remote HTTPS + auth from outside the LAN | test matrix S1–S6 | ✅ S1–S3, S5 from cvms02 through Cloudflare; S4 owner-reported on devices; ⚠️ S6 tunnel flakiness |
+| Physical devices: Windows, Android (first), iPadOS, iPhone | test matrix D1–D16, I1–I4 | ✅ Windows with server-side evidence; Android, iPad, iPhone owner-reported 2026-12-01 (D9 not run on mobile; see the matrix notes) |
 
 ## Notes carried forward to later phases
 

@@ -26,19 +26,19 @@ note, a chat or a screenshot. To list or revoke tokens: `… tokens list`, `… 
 
 Pick **one** route per device. All three install the same files, from the GitHub release.
 
-### A. Community plugins (once the listing is live): every platform
+### A. Community plugins (recommended): every platform
 
 Settings → **Community plugins** → *Turn on community plugins* if asked → **Browse** → search
 **Akashic Records** → *Install* → *Enable*. Updates then arrive through Obsidian's normal *Check for updates*.
 
-### B. BRAT (works today): every platform, including iPad and iPhone
+### B. BRAT (beta builds): every platform, including iPad and iPhone
 
 1. Settings → Community plugins → Browse → install and enable **BRAT** ("Beta Reviewers Auto-update Tester").
 2. Command palette → *BRAT: Add a beta plugin for testing* → enter `ChronoVortex07/akashic-records` → *Add plugin*.
 3. Enable **Akashic Records** under Community plugins. BRAT keeps it updated from new releases.
 
-When the directory listing goes live you can remove the plugin from BRAT and keep it installed; the plugin ID
-is the same either way.
+You can switch between BRAT and the directory listing at any time: remove the plugin from BRAT and keep it
+installed; the plugin ID is the same either way.
 
 ### C. Manually from the zip: desktop and Android
 

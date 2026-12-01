@@ -20,8 +20,8 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
 
 ## Install
 
-- **Community plugins** (once listed): Settings → Community plugins → Browse → "Akashic Records".
-- **BRAT** (before the listing, works on iPad/iPhone too): install the *BRAT* plugin, then *Add beta plugin*
+- **Community plugins**: Settings → Community plugins → Browse → "Akashic Records".
+- **BRAT** (beta builds, works on iPad/iPhone too): install the *BRAT* plugin, then *Add beta plugin*
   → `ChronoVortex07/akashic-records`.
 - **Manually**: download `akashic-records-<version>.zip` from [Releases](https://github.com/ChronoVortex07/akashic-records/releases)
   and put the `akashic-records` folder into `<vault>/.obsidian/plugins/`.

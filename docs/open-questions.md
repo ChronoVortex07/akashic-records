@@ -22,5 +22,5 @@
 | Q5 | ~~License?~~ **Answered:** MIT (2026-11-30) | — |
 | Q6 | Which vault sync method is used (Obsidian Sync, iCloud, Syncthing, git…)? Does it sync `.obsidian/plugins`? | Install path on mobile; Phase 1 attachment design |
 | Q7 | ~~Final branding/IDs?~~ **Answered:** Akashic Records, plugin id `akashic-records` (2026-11-30) | — |
-| Q8 | Directory submission: **ready**; the owner submits at community.obsidian.md ([community-directory](community-directory.md)) | Listing |
+| Q8 | ~~Directory submission?~~ **Done:** submitted 2026-11-30, listed by 2026-12-01 ([community-directory](community-directory.md)) | — |
 | Q9 | Phase 1: do later modules (capture, agent, recall) live inside the one `akashic-records` plugin or in separate repositories? (The directory takes one manifest per repo root, ADR-010) | Phase 1 design |

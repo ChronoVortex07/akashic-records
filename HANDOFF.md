@@ -1,10 +1,11 @@
 # HANDOFF — Akashic Records
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
-project brief is gated into phases: **Phase 0 only** until the owner approves Phase 1. Design decisions are in
-`docs/decisions.md` (ADR-010 is the latest), and evidence is in `docs/test-matrix.md`.
+project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and **Phase 1
+(capture sessions + handwriting evaluation) is approved and starting**. Design decisions are in `docs/decisions.md`
+(ADR-010 is the latest), and evidence is in `docs/test-matrix.md`.
 
-## State (2026-11-30)
+## State (2026-12-01)
 
 - **Phase 0 is built and verified locally** with `scripts/check.sh`: backend 72 tests; plugin lint (Obsidian's
   rules, 0 errors, 0 warnings) + typecheck + 84 tests + build + packaging gate; live client/server e2e 8 tests; compose
@@ -13,22 +14,24 @@ project brief is gated into phases: **Phase 0 only** until the owner approves Ph
   Tunnel. S1–S3 and S5 pass. The shared tunnel showed about 1 in 10 requests slow or failing with a 520 (S6),
   which is not this service.
 - **Distribution:** renamed from the provisional "Learning Suite" to **Akashic Records** (`akashic-records`),
-  made public under MIT, released through GitHub Actions from `x.y.z` tags. Submitted to the directory
-  2026-11-30: page live, scan passed with one warning, fixed in `0.1.1`; in-app search listing pending
-  (`docs/community-directory.md`). The earlier self-hosted update channel
-  (ADR-009) was removed because directory policy forbids self-updating plugins.
-- **Devices:** Windows desktop passed D1–D13, D16 and I4 on 2026-12-01 (Obsidian 1.15.1, Windows 10.0.26200,
-  plugin 0.1.1 installed manually; token `windows-desktop`). D14 waits for the Android round. **Not verified:** Android, iPad and iPhone
-  (`docs/test-matrix.md` §3), and the directory's automated review.
+  made public under MIT, released through GitHub Actions from `x.y.z` tags. **Listed in the community directory**
+  by 2026-12-01 (in `community-plugins.json`); the `0.1.1` scan has one info-only note
+  (`docs/community-directory.md`). The earlier self-hosted update channel (ADR-009) was removed because directory
+  policy forbids self-updating plugins.
+- **Devices:** Windows desktop passed D1–D13, D16 and I4 with server-side evidence (2026-12-01, Obsidian 1.15.1,
+  Windows 10.0.26200, token `windows-desktop`). Android, iPad and iPhone are **owner-reported** passing
+  (2026-12-01). The access log holds three mobile round trips (`android-phone` ×2, `ipad` ×1), no iPhone token,
+  and no `401` from mobile; D9 (operator revocation) did not run on mobile. Details in `docs/test-matrix.md` §3.
 
 ## Next steps
 
-1. Confirm `0.1.1`'s scan is clean and the plugin appears in in-app search (Obsidian says within 24 hours of passing); fix anything the review flags and release again (`scripts/release.sh x.y.z`).
-2. Device matrix: Android next (plus Windows D14), then iPad and iPhone. Install on iPad/iPhone with BRAT until the listing is live.
-3. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
+1. **Phase 1.** It has to settle first whether later modules live inside this plugin or in separate repos (open
+   question Q9; the directory takes one manifest per repo root) and the vault sync method (Q6, which decides where
+   large media lives). Then two tracks: (a) the handwriting evaluation, run by the owner on the real iPad against
+   Goodnotes, from candidates vetted in `docs/upstream-register.md` §2; (b) the capture session model, inbox,
+   local-first queue and idempotent resumable uploads. The Phase 1 acceptance criteria are in the brief §6.
+2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
-4. Present the Phase 0 gate summary. **Do not start Phase 1 without explicit approval.** Phase 1 has to settle
-   whether later modules live inside this plugin or in separate repos (open question Q9).
 
 ## Gotchas
 

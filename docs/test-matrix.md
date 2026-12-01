@@ -1,6 +1,6 @@
 # Test matrix — Phase 0
 
-Legend: ✅ passed (evidence recorded) · ❌ failed · ⏳ not yet run · — not applicable. A device test is marked ✅ only
+Legend: ✅ passed (evidence recorded) · ✅ owner: the owner reported it passing (2026-12-01), with no per-step record · ❌ failed · ⏳ not yet run · — not applicable. A device test is marked ✅ only
 after someone has performed it on that device. Never record tokens in this file or in screenshots.
 
 ## 1. Automated (run on cvms02, in containers)
@@ -31,7 +31,7 @@ path, SecretStorage persistence and isolation, or touch UI. Those are covered be
 | S1 | `https://knowledge-api.chronovortex.dev/healthz` → 200 `{"status":"ok"}`, valid certificate | ✅ 2026-11-30: 200 `{"status":"ok"}`, cert CN=chronovortex.dev (Google Trust Services WE1), from cvms02 via Cloudflare NRT |
 | S2 | `/v1/capabilities` without a token → 401 `auth_missing` envelope (not a Cloudflare page) | ✅ 2026-11-30: 401 `auth_missing` envelope; no bot challenge for curl, Obsidian-like or empty UA |
 | S3 | With a device token → 200, correct `token_name` | ✅ 2026-11-30: capabilities + round trip 200, `token_name` correct; revoked → 401 immediately |
-| S4 | From a network outside the server's LAN (e.g. phone hotspot) | ⏳ (devices) |
+| S4 | From a network outside the server's LAN (e.g. phone hotspot) | ✅ owner (D5 on every device) |
 | S6 | **Tunnel reliability** — 2026-11-30 from cvms02: ~1 in 10 requests took 5–16 s or got Cloudflare **520**, on every hostname (hearmeout too), never reaching the gateway; app time 1–2 ms. Watch for it on devices; candidate fix is cloudflared `--protocol http2` (shared ingress change, needs approval) | ⚠️ observed |
 | S5 | Server log shows the request by `request_id` with no token material | ✅ 2026-11-30: request id matched one access-log line; 0 lines with token material |
 
@@ -41,27 +41,27 @@ Order agreed 2026-11-30: Windows → **Android phone first** → iPad → iPhone
 
 | # | Step → expected | Windows desktop | Android phone | iPadOS | iPhone (iOS) |
 |---|---|---|---|---|---|
-| D1 | Install + enable plugin → enabled without errors (desktop: Ctrl+Shift+I console clean) | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D2 | Enter `http://knowledge-api.chronovortex.dev` → inline "Use https://" error; enter the https URL → error clears | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D3 | Create the secret, paste the device token → token not displayed after saving; `data.json` contains only `tokenSecretName` | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D4 | Test connection → **Connected**; shows instance `cvms02`, API `1.0`, this device's token name, latency, last success | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D5 | Same, on a network outside the server's LAN (cellular / other Wi-Fi) | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D6 | Airplane mode → Test → **Offline** within the timeout, actionable hint; notes still open and edit normally | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D7 | Network back → Test → **Connected** (recovery without restarting Obsidian) | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D8 | Put a wrong value in the secret → **Authentication failed** + token hint | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D9 | Operator revokes this device's token → next Test → **Authentication failed**; other devices still connect | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D10 | URL with a typo'd host → **Offline** ("Could not reach the service: …") | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D11 | Timeout 2 s + URL `https://10.255.255.1` → **Offline** "No response within 2 s"; Cancel during a check → "Check cancelled" | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D12 | Disable the plugin while a check is running, re-enable → no errors; status view reopens | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D13 | Restart Obsidian → settings kept, token still in secret storage, **no network request until you test** | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
-| D14 | After vault sync, another device sees the URL and secret *name* but **not** the token value | ⏳ (with the Android round) | ⏳ | ⏳ | ⏳ |
-| D15 | Status view usable on touch: buttons tappable, text wraps, nothing clipped in portrait | — | ⏳ | ⏳ | ⏳ |
-| D16 | Obsidian 1.13+: Settings search for "service url" or "device token" finds this plugin's rows; the tab looks and behaves as in D2–D4 | ✅ 2026-12-01 | ⏳ | ⏳ | ⏳ |
+| D1 | Install + enable plugin → enabled without errors (desktop: Ctrl+Shift+I console clean) | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D2 | Enter `http://knowledge-api.chronovortex.dev` → inline "Use https://" error; enter the https URL → error clears | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D3 | Create the secret, paste the device token → token not displayed after saving; `data.json` contains only `tokenSecretName` | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D4 | Test connection → **Connected**; shows instance `cvms02`, API `1.0`, this device's token name, latency, last success | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D5 | Same, on a network outside the server's LAN (cellular / other Wi-Fi) | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D6 | Airplane mode → Test → **Offline** within the timeout, actionable hint; notes still open and edit normally | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D7 | Network back → Test → **Connected** (recovery without restarting Obsidian) | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D8 | Put a wrong value in the secret → **Authentication failed** + token hint | ✅ 2026-12-01 | ✅ owner ᵃ | ✅ owner ᵃ | ✅ owner ᵃ |
+| D9 | Operator revokes this device's token → next Test → **Authentication failed**; other devices still connect | ✅ 2026-12-01 | — not run ᵇ | — not run ᵇ | — not run ᵇ |
+| D10 | URL with a typo'd host → **Offline** ("Could not reach the service: …") | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D11 | Timeout 2 s + URL `https://10.255.255.1` → **Offline** "No response within 2 s"; Cancel during a check → "Check cancelled" | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D12 | Disable the plugin while a check is running, re-enable → no errors; status view reopens | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D13 | Restart Obsidian → settings kept, token still in secret storage, **no network request until you test** | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
+| D14 | After vault sync, another device sees the URL and secret *name* but **not** the token value | ✅ owner | ✅ owner | ✅ owner | ✅ owner |
+| D15 | Status view usable on touch: buttons tappable, text wraps, nothing clipped in portrait | — | ✅ owner | ✅ owner | ✅ owner |
+| D16 | Obsidian 1.13+: Settings search for "service url" or "device token" finds this plugin's rows; the tab looks and behaves as in D2–D4 | ✅ 2026-12-01 | ✅ owner | ✅ owner | ✅ owner |
 
-| I1 | Install via **BRAT** (`ChronoVortex07/akashic-records`) → plugin appears, enables, version `0.1.0` | — (installed manually, see I4) | ⏳ | ⏳ | ⏳ |
-| I2 | Publish `0.1.1` → BRAT updates it (or Settings → Community plugins → *Check for updates* once listed) | ⏳ | ⏳ | ⏳ | ⏳ |
-| I3 | Install from the **community directory** (after listing) → same plugin, settings kept | ⏳ | ⏳ | ⏳ | ⏳ |
-| I4 | Manual zip install (desktop/Android) → same result as I1 | ✅ 2026-12-01 | ⏳ | — | — |
+| I1 | Install via **BRAT** (`ChronoVortex07/akashic-records`) → plugin appears, enables, version `0.1.0` | — (installed manually, see I4) | ✅ owner | ✅ owner | ✅ owner |
+| I2 | Publish `0.1.1` → BRAT updates it (or Settings → Community plugins → *Check for updates* once listed) | ✅ owner | ✅ owner | ✅ owner | ✅ owner |
+| I3 | Install from the **community directory** (after listing) → same plugin, settings kept | ✅ owner | ✅ owner | ✅ owner | ✅ owner |
+| I4 | Manual zip install (desktop/Android) → same result as I1 | ✅ 2026-12-01 | ✅ owner | — | — |
 
 **Windows run (2026-11-30 15:57–16:21 UTC, i.e. up to 00:21 on 2026-12-01 in SGT):** all applicable steps passed on the owner's
 desktop. Server-side evidence from the access log: D4 = token `windows-desktop` connection tests 200 from 15:57:45Z;
@@ -70,3 +70,17 @@ D8 = 401 with no token id at 16:10:02Z; D9 = throwaway token `windows-d9` connec
 request was the owner's own test at 16:20:12Z (none in between). Obsidian 1.15.1, Windows 10.0.26200 (Windows 11 25H2), plugin 0.1.1 (manual zip install).
 
 Record each result as `✅ YYYY-MM-DD, Obsidian x.y.z, OS version` or `❌` + the request id and what was shown.
+
+**Mobile round (owner-reported 2026-12-01; Phase 0 gate approved the same day):** the owner tested Android, iPad
+and iPhone and reported every feature working, then approved moving to Phase 1. The service's access log since the
+Windows run (16:25Z on 11-30, container log complete since its 10:31Z start) holds exactly three authenticated
+round trips, all `200`: token `android-phone` at 03:59:24Z and 03:59:45Z, token `ipad` at 04:02:20Z on 12-01.
+No iPhone token was ever issued and no third device appears, so at most one iOS device reached the service with
+its own token. Obsidian and OS versions were not recorded.
+
+- ᵃ D8 on mobile: the log has **no `401` from any client** since 16:21Z on 11-30, so no wrong token value reached
+  the service from a phone or tablet. An *empty* secret is caught on the device (`not_configured`, no request),
+  which may be what was tried. The server-side rejection itself passed on Windows (D8, D9) and in `scripts/e2e.sh`.
+- ᵇ D9 needs the operator to revoke the device's token. Neither `android-phone` nor `ipad` was revoked and no
+  throwaway token was issued after `windows-d9`, so it did not run on mobile. It's a server-side check, and it passed
+  on Windows.
