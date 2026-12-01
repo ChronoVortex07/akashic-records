@@ -1,7 +1,7 @@
 # Design: accounts, live sync and sharing
 
-Status: **draft for owner approval** (2026-12-01). Replaces the original Phase 1 ordering in `docs/roadmap.md`
-once approved. Decisions marked **(owner)** were made by the owner in the 2026-12-01 design conversation; those
+Status: **approved by the owner 2026-12-01**, including the designer's calls. Replaces the original Phase 1
+ordering in `docs/roadmap.md`. Decisions marked **(owner)** were made by the owner in the 2026-12-01 design conversation; those
 marked **(call)** are the designer's and may be revisited by the owner; **(builder)** items are left to the
 builder.
 

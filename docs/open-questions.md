@@ -20,7 +20,7 @@
 | Q3 | Gateway block **approved and live 2026-11-30**. Still owed: the Cloudflare route `knowledge-api.chronovortex.dev → http://gateway-caddy-1:80` (dashboard, owner-only) | Remote TLS tests S1–S5 and device tests |
 | Q4 | Do Cloudflare zone settings (Bot Fight Mode, WAF, managed challenges) challenge non-browser clients? If so, `requestUrl` gets HTML 403/503. The plugin reports "blocked before reaching the service". Needs a skip rule for this host. | Remote tests |
 | Q5 | ~~License?~~ **Answered:** MIT (2026-11-30) | — |
-| Q6 | Which vault sync method is used (Obsidian Sync, iCloud, Syncthing, git…)? Does it sync `.obsidian/plugins`? | Install path on mobile; Phase 1 attachment design |
+| Q6 | ~~Which vault sync method?~~ **Superseded 2026-12-01:** the server becomes the sync (owner ruling; [design](superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md)) | — |
 | Q7 | ~~Final branding/IDs?~~ **Answered:** Akashic Records, plugin id `akashic-records` (2026-11-30) | — |
 | Q8 | ~~Directory submission?~~ **Done:** submitted 2026-11-30, listed by 2026-12-01 ([community-directory](community-directory.md)) | — |
-| Q9 | Phase 1: do later modules (capture, agent, recall) live inside the one `akashic-records` plugin or in separate repositories? (The directory takes one manifest per repo root, ADR-010) | Phase 1 design |
+| Q9 | ~~Later modules: one plugin or separate repos?~~ **Answered 2026-12-01:** one plugin, `akashic-records`, with modules that can be turned off (ADR-011) | — |

@@ -25,11 +25,10 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 
 ## Next steps
 
-1. **Phase 1.** It has to settle first whether later modules live inside this plugin or in separate repos (open
-   question Q9; the directory takes one manifest per repo root) and the vault sync method (Q6, which decides where
-   large media lives). Then two tracks: (a) the handwriting evaluation, run by the owner on the real iPad against
-   Goodnotes, from candidates vetted in `docs/upstream-register.md` §2; (b) the capture session model, inbox,
-   local-first queue and idempotent resumable uploads. The Phase 1 acceptance criteria are in the brief §6.
+1. **Phase 1 = the platform** (owner redirect 2026-12-01, ADR-011): accounts, live server sync, sharing. The
+   approved design is `docs/superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md`; milestones are
+   accounts → personal sync → sharing → hardening and go-live. Milestone 1's plan is in `docs/superpowers/plans/`.
+   Capture sessions and the handwriting evaluation (brief §6) are designed afterwards, on top of the platform.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 

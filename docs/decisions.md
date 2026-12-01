@@ -133,3 +133,23 @@ directory. Rationale: the directory gives install *and* update on every platform
   branding), and the single-plugin layout under `plugins/core/`. Later modules (capture, agent, recall) must
   either live inside this one plugin or get their own repositories, because the directory takes one manifest
   per repository root. That decision belongs to Phase 1.
+
+## ADR-011 — The server is the sync: accounts, live sync and sharing (2026-12-01)
+
+Owner rulings in the Phase 1 design conversation, recorded in full in
+[the design](superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md):
+
+- **The server becomes the vault sync**, live like Google Docs. This overrides the brief's "do not build a
+  general-purpose vault synchronization engine; integrate with the existing sync".
+- **User accounts replace device tokens**: sign-in with Google, operator-configured OIDC providers or email codes;
+  open, approval or invite-only joining; roles; per-account storage limits; a `plan` field as a hook only.
+  Monetisation is not a focus; access control and application security are.
+- **Sharing** of vaults, folders and single files as viewer, editor or manager.
+- **Approach B**: the Python service stays the system of record and the only place permissions are decided; a
+  proven Yjs live-editing server (Hocuspocus or y-sweet, chosen after the reuse review) relays edits using
+  short-lived per-note passes and drops connections on revocation.
+- **One plugin** (`akashic-records`) with modules that can be turned off, since the directory takes one plugin per
+  repository (closes Q9).
+- The server can read notes (no end-to-end encryption); audience is the owner and a few friends, but the server
+  must work for other operators.
+
