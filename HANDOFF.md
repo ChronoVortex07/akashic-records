@@ -27,7 +27,11 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 
 1. **Phase 1 = the platform** (owner redirect 2026-12-01, ADR-011): accounts, live server sync, sharing. The
    approved design is `docs/superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md`; milestones are
-   accounts → personal sync → sharing → hardening and go-live. Milestone 1's plan is in `docs/superpowers/plans/`.
+   accounts → personal sync → sharing → hardening and go-live. **Milestone 1 (accounts) plan approved 2026-12-01:**
+   `docs/superpowers/plans/2026-12-01-m1-accounts.md` (16 tasks). The owner chose to build it in a fresh session
+   once the Codex window resets (13:23Z on 2026-12-02), task by task with reviews (subagent-driven), Codex Sol as
+   implementer, on a branch `m1-accounts`. Task 16 (deploy, first beta, device check) needs the owner's go-ahead
+   at each outward step.
    Capture sessions and the handwriting evaluation (brief §6) are designed afterwards, on top of the platform.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
