@@ -180,7 +180,8 @@ its own token. Obsidian and OS versions were not recorded.
 
 Beta `0.2.0-beta.1` (GitHub pre-release, installed through BRAT) against `knowledge-api:062365165d4b`, deployed
 2026-12-02 14:21Z. Evidence per row: the audit log (`/admin/audit`, `auth.sign_in` per device) and the access log
-(`session_id`). Rows marked pending have not been run yet. Hosts since 2026-12-02: API `https://api.chronovortex.dev/akashic-records`,
+(`session_id`). **Result: passed on Android and iPad (2026-12-02).** The owner ruled on 2026-12-03 to skip the Windows and iPhone
+columns for this and future device checks; issues found there are reported as they come up. Hosts since 2026-12-02: API `https://api.chronovortex.dev/akashic-records`,
 pages `https://akashic-records.chronovortex.dev`.
 
 Notes: on Android, BRAT installed the beta but Obsidian kept running the loaded 0.1.1 code until the app was fully
@@ -190,11 +191,11 @@ iPad 0.2.0-beta.1: Sign in did not open the browser (iOS blocks window.open afte
 
 | Row | Check | Windows | Android | iPad | iPhone |
 |---|---|---|---|---|---|
-| A1 | Install the beta through BRAT (*Add beta plugin* → `ChronoVortex07/akashic-records`, latest) | pending | ✅ 2026-12-02 (after a full app restart; v2 calls from 15:26Z) | pending | pending |
-| A2 | Sign in with each configured method and land back in Obsidian (or use the typed code) | pending | ✅ 2026-12-02 Google: audit #10 `auth.sign_in` obsidian/android, `/v2/auth/token` 200 | pending | pending |
-| A3 | The connection check shows the account and device name | pending | ✅ 2026-12-02 via the *Test connection* command: `/v2/capabilities` + `/v2/connection-test` 200 on session `c534e852` (Owner, Android phone; audit #19) | pending | pending |
-| A4 | The devices list shows every signed-in device; signing one out makes its next check fail | pending | pending | pending | pending |
-| A5 | Kill Obsidian while the browser is open, then finish signing in | pending | pending | pending | pending |
-| A6 | Leave Obsidian closed for 20 minutes, reopen, check (refresh works) | pending | pending | pending | pending |
+| A1 | Install the beta through BRAT (*Add beta plugin* → `ChronoVortex07/akashic-records`, latest) | skipped (owner) | ✅ 2026-12-02 (after a full app restart; v2 calls from 15:26Z) | ✅ 2026-12-02 beta.2 (audit #24 `auth.sign_in` obsidian/ios) | skipped (owner) |
+| A2 | Sign in with each configured method and land back in Obsidian (or use the typed code) | skipped (owner) | ✅ 2026-12-02 Google: audit #10 `auth.sign_in` obsidian/android, `/v2/auth/token` 200 | ✅ 2026-12-02 Google on beta.2 (beta.1 could not open the browser: iOS blocks `window.open` after an await) — audit #24 | skipped (owner) |
+| A3 | The connection check shows the account and device name | skipped (owner) | ✅ 2026-12-02 via the *Test connection* command: `/v2/capabilities` + `/v2/connection-test` 200 on session `c534e852` (Owner, Android phone; audit #19) | ✅ 2026-12-02 16:26:15Z `/v2/capabilities` + `/v2/connection-test` 200 on session `5e4ea5ca` (iPad) | skipped (owner) |
+| A4 | The devices list shows every signed-in device; signing one out makes its next check fail | skipped (owner) | ✅ 2026-12-02 signed out from the iPad (`DELETE /v2/devices/0172be0d…` 16:28:06Z, audit #27) → its next check 401 and refresh 401 at 16:28:10Z | ✅ 2026-12-02 signed out from the phone (`DELETE /v2/devices/06ed1702…` 16:28:47Z, audit #29) → next check 401 + refresh 401 at 16:28:53Z | skipped (owner) |
+| A5 | Kill Obsidian while the browser is open, then finish signing in | skipped (owner) | ✅ 2026-12-02 owner-reported (an app restart is not visible server-side) | owner reported A5 working without naming the device | skipped (owner) |
+| A6 | Leave Obsidian closed for 20 minutes, reopen, check (refresh works) | skipped (owner) | ✅ 2026-12-02 session `0172be0d` idle 15:46→16:27Z, then `/v2/auth/token` refresh 200 + `/v2/capabilities` 200 on the same session | not separately evidenced | skipped (owner) |
 | A7 | A second email address requests to join, the owner approves it on `/admin`, it signs in | ✅ 2026-12-02 on Android: audit #12 `auth.sign_in_denied` pending (obsidian) → #13 `enrolment.approved` by owner → #14 `auth.sign_in` obsidian/android | — | — | — |
-| A8 | The admin page refuses the member (404) | pending | — | — | — |
+| A8 | The admin page refuses the member (404) | ✅ 2026-12-02 (web, any platform): Zedong Lin's web sign-in (audit #22, 15:44:59Z) → `GET /admin` 404 at 15:45:05Z | — | — | — |

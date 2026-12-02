@@ -28,7 +28,7 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
   (2026-12-01). The access log holds three mobile round trips (`android-phone` ×2, `ipad` ×1), no iPhone token,
   and no `401` from mobile; D9 (operator revocation) did not run on mobile. Details in `docs/test-matrix.md` §3.
 
-## Milestone 1 (accounts) — merged, pushed, DEPLOYED and beta released, 2026-12-02
+## Milestone 1 (accounts) — COMPLETE 2026-12-03 (deployed, beta 0.2.0-beta.2, device check passed)
 
 - **Tasks 1–15 are built, reviewed and merged** into `main` and pushed (CI green); deployed to cvms02 as `knowledge-api:062365165d4b` (backup of the
   pre-roll data/config in `/srv/dev/archives/akashic-records-pre-m1-20261202`); beta `0.2.0-beta.1` is a GitHub
@@ -46,13 +46,15 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
   clean log scan, compose safety. Mutation checks are in `docs/test-matrix.md` §1.
 - The three residuals the final review left (mail-sender shutdown bound, two tests that could not fail) were fixed
   and re-reviewed before the merge; `scripts/check.sh` on merged `main`: backend 886, plugin 246, live e2e 9.
-- **Remaining (owner):** create the Google OAuth client and its secret file (runbook "Accounts" step 8; until then
-  NO sign-in method is configured), then the device check in `docs/test-matrix.md` §4 (A1–A8) with server-side
-  evidence. SMTP email codes are optional (step 9).
+- **Milestone 1 is COMPLETE (2026-12-03).** Beta `0.2.0-beta.2` (iOS opens the sign-in page synchronously on tap;
+  Test connection row restored). Device check passed on Android and iPad with server-side evidence
+  (`docs/test-matrix.md` §4). The owner skips Windows and iPhone device checks from now on and reports issues there.
+  Two pending/approved test accounts exist (`Zedong Lin` member, `John Skibidi` pending). Google client is in
+  Testing mode: only its listed test users can sign in.
 
 ## Next steps
 
-1. **Finish milestone 1** (Task 16 above), then milestone 2 (personal sync) gets its own plan. The design is
+1. **Milestone 2 (personal sync)** gets its own plan next. The design is
    `docs/superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md` (ADR-011); milestones are accounts →
    personal sync → sharing → hardening and go-live. Capture sessions and the handwriting evaluation (brief §6)
    are designed afterwards, on top of the platform.
