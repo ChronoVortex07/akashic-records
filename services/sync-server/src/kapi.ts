@@ -1,0 +1,114 @@
+import { request } from 'node:http';
+
+import type { Jwk } from './passes.js';
+
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+
+export interface Editor {
+  user_id: string;
+  session_id: string;
+}
+
+export interface Kapi {
+  passKeys(): Promise<Jwk[]>;
+  load(nodeId: string): Promise<Uint8Array | null>;
+  store(nodeId: string, state: Uint8Array, editors: Editor[]): Promise<void>;
+}
+
+export class KapiError extends Error {
+  override name = 'KapiError';
+
+  constructor(
+    message: string,
+    public readonly status?: number,
+  ) {
+    super(message);
+  }
+}
+
+export class KapiClient implements Kapi {
+  private readonly authorization: string;
+
+  constructor(
+    private readonly socketPath: string,
+    secret: Uint8Array,
+  ) {
+    this.authorization = `Bearer ${Buffer.from(secret).toString('hex')}`;
+  }
+
+  async passKeys(): Promise<Jwk[]> {
+    const response = await this.call('GET', '/internal/pass-keys');
+    if (response.status !== 200) throw new KapiError('pass key request failed', response.status);
+    let body: unknown;
+    try {
+      body = JSON.parse(response.body.toString('utf8')) as unknown;
+    } catch {
+      throw new KapiError('pass key response was not JSON');
+    }
+    if (!isRecord(body) || !Array.isArray(body.keys)) {
+      throw new KapiError('pass key response had the wrong shape');
+    }
+    return body.keys as Jwk[];
+  }
+
+  async load(nodeId: string): Promise<Uint8Array | null> {
+    const response = await this.call('POST', `/internal/documents/${nodeId}/load`);
+    if (response.status === 404) return null;
+    if (response.status !== 200) throw new KapiError('document load failed', response.status);
+    return new Uint8Array(response.body);
+  }
+
+  async store(nodeId: string, state: Uint8Array, editors: Editor[]): Promise<void> {
+    const body = Buffer.from(JSON.stringify({
+      state: Buffer.from(state).toString('base64'),
+      editors,
+    }), 'utf8');
+    const response = await this.call(
+      'POST',
+      `/internal/documents/${nodeId}/store`,
+      body,
+      'application/json',
+    );
+    if (response.status !== 204) throw new KapiError('document store failed', response.status);
+  }
+
+  private call(
+    method: string,
+    path: string,
+    body?: Buffer,
+    contentType?: string,
+  ): Promise<{ status: number; body: Buffer }> {
+    return new Promise((resolve, reject) => {
+      const headers: Record<string, string | number> = {
+        authorization: this.authorization,
+      };
+      if (body !== undefined) {
+        headers['content-length'] = body.length;
+        headers['content-type'] = contentType ?? 'application/octet-stream';
+      }
+      const req = request({ socketPath: this.socketPath, method, path, headers }, (response) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        response.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > MAX_RESPONSE_BYTES) {
+            response.destroy(new KapiError('internal response exceeded 32 MiB'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('error', reject);
+        response.on('end', () => resolve({
+          status: response.statusCode ?? 0,
+          body: Buffer.concat(chunks, total),
+        }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}

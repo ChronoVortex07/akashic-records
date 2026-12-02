@@ -52,6 +52,30 @@ not in the current `main.js`. Installed package metadata was checked on 2026-12-
 | lib0 | 0.2.120 | MIT | via yjs; depends on isomorphic.js |
 | isomorphic.js | 0.2.5 | MIT | via lib0; no runtime dependencies |
 
+### Shipped at runtime: sync-server image
+
+Installed package metadata and the exact Hocuspocus 4.9.0 source were reviewed on 2026-12-03. Hocuspocus is
+MIT and declares Node ≥ 22. The image bundles one physical `yjs@13.6.33` copy shared by the server,
+`y-protocols`, and `@akashic-records/sync-shared`.
+
+| Package | Version | License | Why / transitive packages |
+|---|---|---|---|
+| @hocuspocus/server / @hocuspocus/common | 4.9.0 / 4.9.0 | MIT | Collaboration server and shared wire protocol |
+| yjs / y-protocols | 13.6.33 / 1.0.7 | MIT / MIT | CRDT document and sync/awareness protocol peers |
+| lib0 / isomorphic.js | 0.2.120 / 0.2.5 | MIT / MIT | Hocuspocus and Yjs primitives; lib0's only runtime dependency |
+| crossws | 0.4.17 | MIT | Node WebSocket adapter; its `srvx` peer is optional and is not installed |
+| async-mutex / tslib | 0.5.0 / 2.9.1 | MIT / 0BSD | Per-document durable-store serialization and TypeScript helpers |
+| kleur | 4.1.5 | MIT | Hocuspocus server diagnostics |
+
+Reuse review at 4.9.0: `MessageReceiver.ts` rejects both sync-step-2 and ordinary Yjs updates when
+`connection.readOnly` is set, while its awareness path remains enabled. `Connection.requestToken()` emits the
+token-sync request that makes an open provider call its current token callback, and `ClientConnection.ts` sends
+that reply through `onTokenSync`. `Hocuspocus.closeConnections()` performs per-document logical closes, which is
+important for a socket multiplexing many documents. `Server.destroy()` closes connections, calls
+`flushPendingStores()`, and waits for documents to unload, so the wrapper delegates graceful shutdown to it.
+`openDirectConnection()` uses the same load/store hooks and its disconnect waits for persistence. No upstream
+source was copied or modified.
+
 ### Development and test only (never shipped)
 
 - Python: pytest 9.2.0 (MIT), pluggy, iniconfig (MIT), packaging (Apache-2.0 OR BSD-2), Pygments 2.21.0

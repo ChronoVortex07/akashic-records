@@ -2,6 +2,7 @@ node_modules/
 .pnpm-store/
 plugins/core/main.js
 plugins/core/dist/
+services/sync-server/dist/
 .local-data/
 .local-secrets/
 .local-config/

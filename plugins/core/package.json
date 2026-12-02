@@ -10,6 +10,7 @@
     "dev": "node esbuild.config.mjs"
   },
   "devDependencies": {
+    "@akashic-records/sync-server": "workspace:*",
     "@codemirror/state": "6.5.0",
     "@codemirror/view": "6.38.6",
     "@types/node": "22.20.7",

@@ -160,6 +160,17 @@ removed the post-registration token revalidation, making
 `WebSocketDisconnect` (1 failed). Each mutation existed only in
 `/tmp/akashic-task7-fix1-mutation.6cqiNd`, was reverted, and the scratch source and test files were byte-compared
 with the working tree; the real implementation was never mutated.
+On 2026-12-03, Task 8's isolated scratch checks disabled `connectionConfig.readOnly`, making
+`never applies or stores an update from a read-only pass, and still relays its awareness` fail because the editor
+received `forbidden` (1 failed, 14 skipped); removed the pass `doc` comparison, making
+`rejects a forged, expired, wrong-document or wrong-audience pass` fail with `invalid pass was accepted`
+(1 failed, 14 skipped); skipped the connection expiry timer, making
+`closes the connection with 4408 when the pass expires without renewal` fail its three-second deadline
+(1 failed, 14 skipped); and made every connection match a kick, making
+`kick by session, user and node closes exactly the matching connections with 4403` fail with `closed: 4` instead
+of `closed: 1` (1 failed, 14 skipped). Every mutation existed only in
+`/tmp/akashic-task8-mutation.MXLv8E`, was reverted, and both touched scratch source files were byte-compared with
+the working tree; the real implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
