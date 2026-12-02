@@ -58,8 +58,15 @@ visitors (2 failed). The real implementation was not mutated; its full backend s
 On 2026-12-02, Task 9 fix round 1 repeated that isolated `web_admin` to `web_session` mutation on
 `GET /admin/users`; with the new pre-router concealment layer intact, the admin-page suite correctly still passed
 (375 passed). A second isolated copy kept the route mutation and bypassed the concealment layer; the route-derived
-all-method/all-slash concealment test then failed (338 failed, 37 passed). The real implementation was never
-mutated; its focused account/admin/session suites passed 523 tests and its full backend suite passed 841 tests.
+`test_every_admin_route_is_indistinguishable_from_unknown_for_non_admins` then failed (338 failed, 37 passed).
+The real implementation was never mutated; its focused account/admin/session suites passed 523 tests and its full
+backend suite passed 841 tests.
+On 2026-12-02, Task 9 fix round 2's isolated scratch check changed only `GET /admin/users` from `web_admin` to
+`web_session` while retaining the concealment layer; `test_every_admin_route_has_exactly_one_admin_guard` failed
+because the route had zero admin guards (1 failed, 3 passed). A second isolated scratch check changed only
+`POST /admin/users/{id}/role` from `web_owner` to `web_admin`; the same test failed its owner-only assertion
+(1 failed, 3 passed). The real implementation was not mutated; its focused admin-page/route-inventory suites
+passed 379 tests and its full backend suite passed 842 tests.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
