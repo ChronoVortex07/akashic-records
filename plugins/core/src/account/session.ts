@@ -18,7 +18,7 @@ export interface SecretStore {
 
 export type SessionState =
   | { kind: 'signed_out' }
-  | { kind: 'signed_in'; user: UserInfo; deviceSessionId: string }
+  | { kind: 'signed_in'; user: UserInfo; deviceSessionId: string; deviceName: string }
   | { kind: 'revoked'; message: string };
 
 interface PersistedSession {
@@ -38,6 +38,7 @@ interface AccessToken {
 const INSTALL_ID = /^[0-9a-f]{16}$/;
 const REFRESH_EARLY_MS = 60_000;
 const REFRESH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+const REQUEST_DEADLINE_MS = 10_000;
 const REVOKED_MESSAGE = 'This device session has been revoked.';
 
 export class AuthRequestError extends Error {
@@ -74,6 +75,7 @@ export class SessionManager {
   private readonly refreshes = new Map<string, Promise<string | null>>();
   private readonly retryWaits = new Map<unknown, () => void>();
   private disposed = false;
+  private signOutGeneration = 0;
 
   constructor(
     private readonly transport: HttpTransport,
@@ -131,7 +133,8 @@ export class SessionManager {
     platform: string,
     isFlowActive: () => boolean = () => true,
   ): Promise<SessionState> {
-    const cancelled = (): boolean => this.disposed || !isFlowActive();
+    const generation = this.signOutGeneration;
+    const cancelled = (): boolean => this.disposed || generation !== this.signOutGeneration || !isFlowActive();
     if (cancelled()) return this.state;
     const baseUrl = this.configuredBaseUrl;
     if (baseUrl === null) throw new AuthRequestError('not_configured', 'No service URL is configured');
@@ -175,34 +178,56 @@ export class SessionManager {
     throw new AuthRequestError('request_failed', `Sign-in failed (HTTP ${response.status})`);
   }
 
-  onUnauthorized(baseUrl: string): Promise<string | null> {
+  onUnauthorized(baseUrl: string, rejectedAccessToken: string): Promise<string | null> {
     if (!this.canUseSession(baseUrl)) {
       return Promise.resolve(null);
+    }
+    const inFlight = this.session === null ? undefined : this.refreshes.get(refreshKey(this.session));
+    if (inFlight !== undefined) return inFlight;
+    if (this.accessToken !== null && this.accessToken.value !== rejectedAccessToken) {
+      return Promise.resolve(this.accessToken.value);
     }
     // A rejected token must stay unavailable even if this refresh fails offline.
     this.accessToken = null;
     return this.refresh();
   }
 
-  async signOut(): Promise<void> {
-    if (this.disposed) return;
-    const baseUrl = this.configuredBaseUrl;
-    const accessToken = this.accessToken?.value ?? null;
+  async signOut(): Promise<boolean> {
+    if (this.disposed) return false;
+    this.signOutGeneration++;
+    const session = this.session ?? this.readSession();
+    let accessToken = this.session !== null && this.accessToken !== null &&
+      this.accessToken.expiresAt > this.clock.monotonic() ? this.accessToken.value : null;
+    // Clear locally before any network wait. Revocation uses only this snapshot,
+    // never persists credentials, and cannot overwrite a later explicit sign-in.
+    const pending = safeJson(this.secrets.get(this.pendingName) ?? '');
+    if (isObject(pending) && typeof pending.state === 'string') {
+      const current = safeJson(this.secrets.get(this.pendingName) ?? '');
+      if (isObject(current) && current.state === pending.state) this.secrets.set(this.pendingName, '');
+    }
     this.session = null;
     this.accessToken = null;
     this.writeSecret('');
     this.setState({ kind: 'signed_out' });
 
-    if (baseUrl === null || accessToken === null) return;
+    if (session === null) return true;
     try {
-      await this.transport({
-        url: endpoint(baseUrl, '/v2/auth/sign-out'),
+      if (accessToken === null) {
+        const response = await this.requestRefresh(session, () => !this.disposed);
+        if (response === null || this.disposed) return false;
+        accessToken = this.parseTokenSuccess(response)?.access_token ?? null;
+      }
+      if (accessToken === null || this.disposed) return false;
+      const response = await this.withDeadline(this.transport({
+        url: endpoint(session.base_url, '/v2/auth/sign-out'),
         method: 'POST',
         headers: authHeaders(accessToken),
         body: JSON.stringify({}),
-      });
+      }));
+      return response.status >= 200 && response.status < 300;
     } catch {
       // Signing out locally must succeed even while the service is unreachable.
+      return false;
     }
   }
 
@@ -249,20 +274,30 @@ export class SessionManager {
   }
 
   private async runRefresh(session: PersistedSession): Promise<string | null> {
-    const baseUrl = session.base_url;
+    let lateToken: string | null = null;
+    const response = await this.requestRefresh(session, () => !this.disposed && this.isStoredSession(session),
+      (late) => { lateToken = this.applyRefreshResponse(session, late); });
+    if (this.disposed) return null;
+    return response === null ? lateToken : this.applyRefreshResponse(session, response);
+  }
 
+  private async requestRefresh(
+    session: PersistedSession,
+    active: () => boolean,
+    onLate: (response: HttpResponse) => void = () => undefined,
+  ): Promise<HttpResponse | null> {
     let response: HttpResponse | null = null;
     for (let attempt = 0; attempt <= REFRESH_RETRY_DELAYS_MS.length; attempt++) {
-      if (this.disposed || !this.isStoredSession(session)) return null;
+      if (!active()) return null;
       if (attempt > 0) await this.wait(REFRESH_RETRY_DELAYS_MS[attempt - 1] ?? 0);
-      if (this.disposed || !this.isStoredSession(session)) return null;
+      if (!active()) return null;
       try {
-        response = await this.transport({
-          url: endpoint(baseUrl, '/v2/auth/token'),
+        response = await this.withDeadline(this.transport({
+          url: endpoint(session.base_url, '/v2/auth/token'),
           method: 'POST',
           headers: jsonHeaders(),
           body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refresh_token }),
-        });
+        }), onLate);
       } catch (error) {
         if (this.disposed) return null;
         if (!(error instanceof NetworkError)) {
@@ -270,37 +305,78 @@ export class SessionManager {
         }
         response = null;
       }
-      if (this.disposed) return null;
+      if (!active()) return null;
 
       if (response === null || isRetryableStatus(response.status)) {
         if (attempt < REFRESH_RETRY_DELAYS_MS.length) continue;
         throw new NetworkError('Could not refresh the session');
       }
 
-      const token = this.parseTokenSuccess(response);
-      if (token !== null) {
-        if (!this.isStoredSession(session)) return null;
-        const active = this.isActiveSession(baseUrl, session);
-        // Persist even while another server is configured: dropping a rotation
-        // would leave a used refresh token in SecretStorage.
-        this.storeToken(token, baseUrl, session.device_name, active);
-        return active ? token.access_token : null;
-      }
-
-      const errorCode = responseErrorCode(response);
-      if (errorCode === 'invalid_grant') {
-        if (this.isStoredSession(session)) this.clearSession({ kind: 'signed_out' }, this.isActiveSession(baseUrl, session));
-        return null;
-      }
-      if (errorCode === 'session_revoked') {
-        if (this.isStoredSession(session)) {
-          this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE }, this.isActiveSession(baseUrl, session));
-        }
-        return null;
-      }
-      throw new AuthRequestError('request_failed', `The session could not be refreshed (HTTP ${response.status})`);
+      return response;
     }
     throw new NetworkError('Could not refresh the session');
+  }
+
+  private applyRefreshResponse(session: PersistedSession, response: HttpResponse): string | null {
+    if (this.disposed || !this.isStoredSession(session)) return null;
+    const baseUrl = session.base_url;
+    const token = this.parseTokenSuccess(response);
+    if (token !== null) {
+      if (!this.isStoredSession(session)) return null;
+      const active = this.isActiveSession(baseUrl, session);
+      // Persist even while another server is configured: dropping a rotation
+      // would leave a used refresh token in SecretStorage.
+      this.storeToken(token, baseUrl, session.device_name, active);
+      return active ? token.access_token : null;
+    }
+
+    const errorCode = responseErrorCode(response);
+    if (errorCode === 'invalid_grant') {
+      if (this.isStoredSession(session)) this.clearSession({ kind: 'signed_out' }, this.isActiveSession(baseUrl, session));
+      return null;
+    }
+    if (errorCode === 'session_revoked') {
+      if (this.isStoredSession(session)) {
+        this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE }, this.isActiveSession(baseUrl, session));
+      }
+      return null;
+    }
+    throw new AuthRequestError('request_failed', `The session could not be refreshed (HTTP ${response.status})`);
+  }
+
+  private withDeadline(
+    pending: Promise<HttpResponse>,
+    onLate: (response: HttpResponse) => void = () => undefined,
+  ): Promise<HttpResponse> {
+    return new Promise((resolve, reject) => {
+      let waiting = true;
+      const expire = (): void => {
+        waiting = false;
+        this.retryWaits.delete(handle);
+        reject(new NetworkError('Could not reach the service'));
+      };
+      const handle = this.clock.setTimeout(expire, REQUEST_DEADLINE_MS);
+      this.retryWaits.set(handle, expire);
+      void pending.then((response) => {
+        if (!waiting) {
+          // requestUrl cannot be aborted. A late rotation must still obey CAS.
+          if (!this.disposed) {
+            try { onLate(response); } catch { /* No caller remains to receive this outcome. */ }
+          }
+          return;
+        }
+        waiting = false;
+        this.clock.clearTimeout(handle);
+        this.retryWaits.delete(handle);
+        resolve(response);
+      }, (error: unknown) => {
+        if (!waiting) return;
+        waiting = false;
+        this.clock.clearTimeout(handle);
+        this.retryWaits.delete(handle);
+        reject(error instanceof Error ? error : new AuthRequestError('request_failed', 'The request failed'));
+      });
+    });
   }
 
   private async sendTokenRequest(baseUrl: string, body: Record<string, unknown>): Promise<HttpResponse> {
@@ -443,7 +519,7 @@ function authHeaders(accessToken: string): Record<string, string> {
 }
 
 function signedInState(session: PersistedSession): SessionState {
-  return { kind: 'signed_in', user: session.user, deviceSessionId: session.device_session_id };
+  return { kind: 'signed_in', user: session.user, deviceSessionId: session.device_session_id, deviceName: session.device_name };
 }
 
 function responseErrorCode(response: HttpResponse): string | null {

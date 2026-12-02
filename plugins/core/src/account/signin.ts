@@ -29,6 +29,8 @@ export class SignInFlow {
   private readonly secretName: string;
   private readonly completions = new Map<string, Promise<SessionState>>();
   private disposed = false;
+  private generation = 0;
+  private beginnings = 0;
 
   constructor(
     private readonly sessions: SessionManager,
@@ -42,11 +44,12 @@ export class SignInFlow {
 
   async begin(baseUrl: string, deviceName: string, platform: string): Promise<void> {
     if (this.disposed) return;
+    const generation = ++this.beginnings;
     const normalized = normalizeBaseUrl(baseUrl);
     if (!normalized.ok) throw new Error(normalized.reason);
     this.sessions.configure(normalized.url);
     const { verifier, challenge } = await createPkcePair();
-    if (this.disposed) return;
+    if (this.disposed || generation !== this.beginnings) return;
     if (!this.sessions.isConfiguredFor(normalized.url)) {
       throw new AuthRequestError('service_url_changed', 'The service URL changed after sign-in started');
     }
@@ -107,6 +110,16 @@ export class SignInFlow {
 
   dispose(): void {
     this.disposed = true;
+    this.generation++;
+    this.completions.clear();
+  }
+
+  cancel(): void {
+    if (this.disposed) return;
+    this.generation++;
+    this.beginnings++;
+    const pending = this.readPending();
+    if (pending !== null) this.clearPending(pending);
     this.completions.clear();
   }
 
@@ -127,15 +140,17 @@ export class SignInFlow {
   }
 
   private async exchange(pending: PendingSignIn, code: string): Promise<SessionState> {
+    const generation = this.generation;
+    const active = (): boolean => !this.disposed && generation === this.generation;
     try {
       const state = await this.sessions.exchangeCode(
-        code, pending.verifier, pending.device_name, pending.platform, () => !this.disposed,
+        code, pending.verifier, pending.device_name, pending.platform, active,
       );
-      if (this.disposed) return this.sessions.getState();
+      if (!active()) return this.sessions.getState();
       this.clearPending(pending);
       return state;
     } catch (error) {
-      if (this.disposed) return this.sessions.getState();
+      if (!active()) return this.sessions.getState();
       if (error instanceof AuthRequestError && error.code === 'invalid_grant') this.clearPending(pending);
       throw error;
     }

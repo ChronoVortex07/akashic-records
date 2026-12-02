@@ -141,7 +141,7 @@ describe('settings tab', () => {
     setSessionState({
       kind: 'signed_in',
       user: { id: 'user-1', email: 'alex@example.com', display_name: 'Alex', role: 'member' },
-      deviceSessionId: 'device-1',
+      deviceSessionId: 'device-1', deviceName: 'Device',
     });
 
     expect(account.descEl.textContent).toContain('Alex (alex@example.com)');
@@ -186,7 +186,7 @@ describe('settings tab', () => {
     const session: SessionState = {
       kind: 'signed_in',
       user: { id: 'user-1', email: null, display_name: 'Alex', role: 'member' },
-      deviceSessionId: 'device-1',
+      deviceSessionId: 'device-1', deviceName: 'Device',
     };
     const { tab, plugin } = setup({}, session);
     const account = renderDeclaratively(tab.getSettingDefinitions()).settings[1]!;

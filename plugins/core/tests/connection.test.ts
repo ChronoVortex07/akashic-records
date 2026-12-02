@@ -138,7 +138,7 @@ describe('authentication failures', () => {
 
     expect(result.kind).toBe('connected');
     expect(getToken).toHaveBeenCalledExactlyOnceWith(BASE);
-    expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith(BASE);
+    expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith(BASE, TOKEN);
     expect(calls).toHaveLength(3);
     expect(calls[1]?.headers.Authorization).toBe(`Bearer ${REFRESHED_TOKEN}`);
     expect(calls[2]?.headers.Authorization).toBe(`Bearer ${REFRESHED_TOKEN}`);

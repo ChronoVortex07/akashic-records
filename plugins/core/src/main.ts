@@ -20,6 +20,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   sessions!: SessionManager;
   private signInFlow!: SignInFlow;
   private disposed = false;
+  private signOutGeneration = 0;
   private readonly accountModals = new Set<Modal>();
 
   override async onload(): Promise<void> {
@@ -89,7 +90,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       baseUrl: this.settings.serviceUrl,
       timeoutMs: this.settings.timeoutSeconds * 1000,
       getToken: (baseUrl) => this.sessions.getAccessToken(baseUrl),
-      onUnauthorized: (baseUrl) => this.sessions.onUnauthorized(baseUrl),
+      onUnauthorized: (baseUrl, rejectedAccessToken) => this.sessions.onUnauthorized(baseUrl, rejectedAccessToken),
     });
   }
 
@@ -121,9 +122,12 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async signOut(): Promise<void> {
     if (this.disposed) return;
+    this.signOutGeneration++;
     try {
-      await this.sessions.signOut();
-      if (!this.disposed) new Notice('Signed out.');
+      this.signInFlow.cancel();
+      const revoked = await this.sessions.signOut();
+      if (!this.disposed) new Notice(revoked ? 'Signed out.'
+        : 'Signed out on this device. The server could not be reached, so also sign this device out from your account page.');
     } catch {
       if (!this.disposed) new Notice('Obsidian could not clear the saved sign-in securely.');
     }
@@ -146,11 +150,13 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async completeSignInCode(code: string): Promise<string | null> {
     if (this.disposed) return null;
+    const generation = this.signOutGeneration;
     try {
       const state = await this.signInFlow.completeFromTypedCode(code);
+      if (generation !== this.signOutGeneration) return null;
       return this.finishSignIn(state);
     } catch (error) {
-      return this.disposed ? null : signInFailureMessage(error);
+      return this.disposed || generation !== this.signOutGeneration ? null : signInFailureMessage(error);
     }
   }
 
@@ -174,12 +180,14 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   private async completeSignInRedirect(params: { code?: string; state?: string }): Promise<void> {
     if (this.disposed) return;
+    const generation = this.signOutGeneration;
     try {
       const state = await this.signInFlow.completeFromRedirect(params);
+      if (generation !== this.signOutGeneration) return;
       const failure = this.finishSignIn(state);
       if (failure !== null) new Notice(failure);
     } catch (error) {
-      if (this.disposed) return;
+      if (this.disposed || generation !== this.signOutGeneration) return;
       if (error instanceof Error && error.message === 'Sign-in link did not match the pending request') {
         new Notice('This sign-in link is not from this device. Start signing in again.');
         return;
@@ -192,7 +200,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed) return null;
     if (state.kind !== 'signed_in') return 'Sign-in could not be completed. Start signing in again.';
     const email = state.user.email === null ? '' : ` (${state.user.email})`;
-    new Notice(`Signed in as ${state.user.display_name}${email} on ${this.settings.deviceName}.`);
+    new Notice(`Signed in as ${state.user.display_name}${email} on ${state.deviceName}.`);
     return null;
   }
 }

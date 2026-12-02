@@ -2,22 +2,25 @@ import { Modal, Setting, type App } from 'obsidian';
 import type { SessionManager } from '../account/session';
 import { API_VERSION_HEADER, CLIENT_API_VERSION, parseDevices, safeJson, type DeviceInfo } from '../client/contract';
 import { NetworkError, type HttpResponse, type HttpTransport } from '../client/transport';
-import { endpoint } from '../client/url';
+import { endpoint, normalizeBaseUrl } from '../client/url';
 
 type RequestResult = { ok: true; response: HttpResponse } | { ok: false; message: string };
 
 export class DevicesModal extends Modal {
   private generation = 0;
   private active = false;
+  private readonly baseUrl: string;
 
   constructor(
     app: App,
-    private readonly baseUrl: string,
+    baseUrl: string,
     private readonly sessions: SessionManager,
     private readonly transport: HttpTransport,
     private readonly onClosed: () => void = () => undefined,
   ) {
     super(app);
+    const normalized = normalizeBaseUrl(baseUrl);
+    this.baseUrl = normalized.ok ? normalized.url : '';
   }
 
   override onOpen(): void {
@@ -101,7 +104,7 @@ export class DevicesModal extends Modal {
       let response = await this.send(method, path, token);
       if (!this.isActive(generation)) return null;
       if (response.status === 401) {
-        token = await this.sessions.onUnauthorized(this.baseUrl);
+        token = await this.sessions.onUnauthorized(this.baseUrl, token);
         if (!this.isActive(generation)) return null;
         if (token === null) return { ok: false, message: 'Sign in again to view your devices.' };
         response = await this.send(method, path, token);

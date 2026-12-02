@@ -45,7 +45,7 @@ describe('devices modal', () => {
     modal.open();
     await flush();
     expect(manager.getAccessToken).toHaveBeenCalledExactlyOnceWith(BASE);
-    expect(manager.onUnauthorized).toHaveBeenCalledExactlyOnceWith(BASE);
+    expect(manager.onUnauthorized).toHaveBeenCalledExactlyOnceWith(BASE, TOKEN);
     modal.close();
   });
 
@@ -125,7 +125,7 @@ describe('devices modal', () => {
     modal.close();
   });
 
-  it('lists devices, marks this device, and signs out another device before refreshing', async () => {
+  it.each([BASE, `${BASE}/`])('lists and revokes devices using normalized URL %s', async (baseUrl) => {
     let includeOther = true;
     const calls: Array<{ method: string; url: string }> = [];
     const transport: HttpTransport = async (request) => {
@@ -136,7 +136,7 @@ describe('devices modal', () => {
       }
       return json(200, devices(includeOther));
     };
-    const modal = new DevicesModal({} as App, BASE, sessions(), transport);
+    const modal = new DevicesModal({} as App, baseUrl, sessions(), transport);
 
     modal.open();
     await flush();

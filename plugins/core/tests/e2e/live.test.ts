@@ -177,7 +177,7 @@ function connectionFor(sessions: SessionManager): ConnectionService {
     baseUrl: URL_ ?? '',
     timeoutMs: 5000,
     getToken: (baseUrl) => sessions.getAccessToken(baseUrl),
-    onUnauthorized: (baseUrl) => sessions.onUnauthorized(baseUrl),
+    onUnauthorized: (baseUrl, token) => sessions.onUnauthorized(baseUrl, token),
   });
   return service;
 }
@@ -337,7 +337,7 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
     const accountAuth = {
       timeoutMs: 5000,
       getToken: () => ownerSessions.getAccessToken(URL_!),
-      onUnauthorized: () => ownerSessions.onUnauthorized(URL_!),
+      onUnauthorized: (_baseUrl: string, token: string) => ownerSessions.onUnauthorized(URL_!, token),
     };
     recoveringConnection.configure({ baseUrl: 'http://127.0.0.1:1', ...accountAuth });
     expect((await recoveringConnection.test()).kind).toBe('offline');
@@ -350,7 +350,8 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
     expect(connected.lastSuccess?.account).toContain(`E2E Owner (${OWNER_EMAIL})`);
 
     const firstRefresh = storedRefreshToken(ownerSecrets, OWNER_INSTALL_ID);
-    const rotatedAccess = await ownerSessions.onUnauthorized(URL_!);
+    const currentAccess = await ownerSessions.getAccessToken(URL_!);
+    const rotatedAccess = await ownerSessions.onUnauthorized(URL_!, currentAccess!);
     expect(rotatedAccess).not.toBeNull();
     const rotatedRefresh = storedRefreshToken(ownerSecrets, OWNER_INSTALL_ID);
     expect(rotatedRefresh === firstRefresh).toBe(false);
@@ -361,7 +362,7 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
     expect(retriedPair.access_token === rotatedAccess).toBe(true);
     expect(retriedPair.refresh_token === rotatedRefresh).toBe(true);
 
-    const nextAccess = await ownerSessions.onUnauthorized(URL_!);
+    const nextAccess = await ownerSessions.onUnauthorized(URL_!, rotatedAccess!);
     expect(nextAccess).not.toBeNull();
     expect(storedRefreshToken(ownerSecrets, OWNER_INSTALL_ID) === rotatedRefresh).toBe(false);
     const reused = await refreshWith(firstRefresh);

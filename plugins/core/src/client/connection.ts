@@ -54,7 +54,7 @@ export interface ConnectionConfig {
   /** Read at check time so the credential is never held in long-lived state. */
   getToken: (baseUrl: string) => Promise<string | null>;
   /** Refresh after one rejected access token. The returned token is retried once. */
-  onUnauthorized: (baseUrl: string) => Promise<string | null>;
+  onUnauthorized: (baseUrl: string, rejectedAccessToken: string) => Promise<string | null>;
 }
 
 export interface Clock {
@@ -242,7 +242,7 @@ export class ConnectionService {
         if (!('unauthorized' in result)) return { ...result, tokens };
         if (attempt === 1) return { outcome: describeHttpFailure(result.unauthorized), tokens };
         ensureActive();
-        token = await Promise.race([config.onUnauthorized(baseUrl), wait]);
+        token = await Promise.race([config.onUnauthorized(baseUrl, token), wait]);
         ensureActive();
         if (token === null) return { outcome: describeHttpFailure(result.unauthorized), tokens };
         tokens.push(token);

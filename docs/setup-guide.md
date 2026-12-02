@@ -6,22 +6,26 @@ Connect Obsidian on each of your devices to your knowledge service. You do this 
 - Obsidian **1.11.4 or newer** (Settings → About).
 - Your knowledge service's URL, e.g. `https://knowledge-api.chronovortex.dev` (run your own: see the README's
   *Self-hosting*).
-- An account approved or invited by the operator (unless that server allows open joining).
+- For the account beta (API v2), an account approved or invited by the operator (unless that server allows open
+  joining). For stable `0.1.1` (API v1), a device token from the operator.
 
 ---
 
-## Sign in from Obsidian (API v2)
+## Sign in from Obsidian (BRAT account beta, API v2)
 
-On each device, give the account-capable plugin build the service URL and begin sign-in. Obsidian opens the
-service's page in the system browser; sign in with a configured identity provider or an email code. After success,
-the browser returns a one-time code to Obsidian, which exchanges it for that device's session.
+Install the account beta through BRAT (route B below), or select an account beta zip (route C). In Settings →
+**Akashic Records**, enter the **Service URL** and **Device name**. On the **Account** row, click **Sign in**.
+Obsidian opens the service's page in the system browser; sign in with a configured identity provider or an email
+code. After success, the browser returns a one-time code to Obsidian, which exchanges it for that device's session.
 
-If the browser cannot reopen Obsidian, it shows a short one-time fallback code instead. Return to Obsidian and type
-that code to finish. The account UI is delivered separately from the API v2 backend, so this guide describes the
-flow without relying on button names or positions.
+If the browser cannot reopen Obsidian, it shows a short one-time fallback code instead. Return to Settings →
+Akashic Records → **Enter sign-in code**, click **Enter code**, and enter that code to finish. The command palette
+also has **Akashic Records: Sign in**, **Sign out**, and **Enter sign-in code**.
 
 Each device signs in separately and appears on the account's device list. Refresh credentials stay in Obsidian's
-device-local secret storage, not in the vault.
+device-local secret storage, not in the vault. The **Account** row shows the signed-in account and a **Sign out**
+button. Under **Signed-in devices**, click **Manage devices** to view the list and sign out another device.
+Use **Akashic Records: Test connection** from the command palette to check the connection.
 
 ## Legacy v1 device token (supported until milestone 4)
 
@@ -37,15 +41,17 @@ note, a chat or a screenshot. To list or revoke tokens: `… tokens list`, `… 
 
 ## Install the plugin
 
-Pick **one** route per device. All three install the same files, from the GitHub release.
+Pick **one** route per device. The release channels have different authentication controls: the community directory
+installs stable `0.1.1` with device tokens (API v1); BRAT tracks account betas (API v2). For a manual install, choose
+the release that matches the instructions you intend to follow.
 
-### A. Community plugins (recommended): every platform
+### A. Community plugins (stable 0.1.1, API v1): every platform
 
 Settings → **Community plugins** → *Turn on community plugins* if asked → **Browse** → search
 **Akashic Records** → *Install* → *Enable*. Updates then arrive through Obsidian's normal *Check for updates*.
 The community directory stays on `0.1.1` until milestone 4 while account-capable builds are tested privately.
 
-### B. BRAT (beta builds): every platform, including iPad and iPhone
+### B. BRAT (account beta, API v2): every platform, including iPad and iPhone
 
 1. Settings → Community plugins → Browse → install and enable **BRAT** ("Beta Reviewers Auto-update Tester").
 2. Command palette → *BRAT: Add beta plugin* → enter `ChronoVortex07/akashic-records` → *Add plugin*.
@@ -53,8 +59,8 @@ The community directory stays on `0.1.1` until milestone 4 while account-capable
    BRAT follows the newest GitHub release or pre-release by semantic version, so account betas reach the owner's
    devices without changing the community-directory version.
 
-You can switch between BRAT and the directory listing at any time: remove the plugin from BRAT and keep it
-installed; the plugin ID is the same either way.
+The plugin ID is the same in both channels. Removing it from BRAT stops beta tracking; it does not replace the
+installed beta with stable `0.1.1`. To use the stable build, install that version and follow the v1 token setup below.
 
 ### C. Manually from the zip: desktop and Android
 
@@ -70,7 +76,7 @@ Download `akashic-records-<version>.zip` from the
   enable it.
 - **iPad / iPhone:** the Files app can't open `.obsidian`. Use route A or B.
 
-## Configure a legacy v1 client (every device)
+## Configure stable 0.1.1 (API v1, every device)
 
 Settings → **Akashic Records**:
 
