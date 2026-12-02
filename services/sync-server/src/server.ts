@@ -230,6 +230,7 @@ export function createSyncServer(
   });
 
   async function persistDocument(documentName: string, document: Document): Promise<void> {
+    if (shutdownDeadlineReached) throw new Error('store started after shutdown deadline');
     const currentEditors = editorVersions.get(documentName);
     const snapshot = currentEditors === undefined ? [] : Array.from(currentEditors.entries());
     await deps.kapi.store(
@@ -332,6 +333,7 @@ export function createSyncServer(
     ) return;
     pending.timer = setTimeout(() => {
       pending.timer = undefined;
+      if (shutdownDeadlineReached) return;
       runStoreRetry(documentName, pending);
     }, pending.delayMs);
   }

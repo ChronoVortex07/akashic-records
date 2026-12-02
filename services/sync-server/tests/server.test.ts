@@ -689,6 +689,64 @@ describe('sync server', () => {
     });
   });
 
+  it('rejects a replacement queued behind a store cancelled at the shutdown deadline', async () => {
+    const keys = testKeys();
+    let rejectStore!: (error: Error) => void;
+    let storeStarted!: () => void;
+    const storeObserved = new Promise<void>((resolve) => { storeStarted = resolve; });
+    class BlockingKapi extends MemoryKapi {
+      private cancelled = false;
+
+      override async store(
+        nodeId: string,
+        state: Uint8Array,
+        editors: Parameters<MemoryKapi['store']>[2],
+      ): Promise<void> {
+        if (!this.cancelled) {
+          storeStarted();
+          await new Promise<void>((_, reject) => { rejectStore = reject; });
+          return;
+        }
+        await super.store(nodeId, state, editors);
+      }
+
+      cancelPendingRequests(): void {
+        this.cancelled = true;
+        rejectStore(new Error('cancelled after shutdown deadline'));
+      }
+    }
+    const kapi = new BlockingKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({
+      kapi,
+      keys,
+      shutdownStoreWaitMs: 25,
+    });
+    running.add(server);
+    const blockedOutcome = server.replaceText(DOC_A, 'blocked replacement').then(
+      () => 'resolved',
+      (error: unknown) => String(error),
+    );
+    await storeObserved;
+    const queuedOutcome = server.replaceText(DOC_A, 'queued replacement').then(
+      () => 'resolved',
+      (error: unknown) => String(error),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    running.delete(server);
+    await server.stop();
+
+    expect(await blockedOutcome).toContain('503');
+    expect(await queuedOutcome).toContain('503');
+    expect(kapi.stores).toHaveLength(0);
+    expect(server.shutdownState()).toEqual({
+      pendingStores: 0,
+      trackedTimers: 0,
+      loadedDocuments: 0,
+    });
+  });
+
   it('internal API answers 404 without the secret', async () => {
     const { server } = await setup([DOC_A]);
     const status = await new Promise<number>((resolve, reject) => {
