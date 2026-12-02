@@ -106,8 +106,18 @@ def test_cli_create_list_revoke(tokens_file: Path, capsys) -> None:
 
 
 def test_cli_secret_init_creates_private_random_key_and_refuses_overwrite(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    sentinel = b"sentinel-token-bytes-result-32!!"
+    requested_lengths: list[int] = []
+
+    def fake_token_bytes(length: int) -> bytes:
+        requested_lengths.append(length)
+        return sentinel
+
+    monkeypatch.setattr(cli.secrets, "token_bytes", fake_token_bytes)
     path = tmp_path / "secrets" / "kapi_secret_key"
     path.parent.mkdir()
 
@@ -115,7 +125,8 @@ def test_cli_secret_init_creates_private_random_key_and_refuses_overwrite(
     output = capsys.readouterr()
     original = path.read_bytes()
     assert output.out.strip() == str(path) and output.err == ""
-    assert len(original) == 32
+    assert requested_lengths == [32]
+    assert len(sentinel) == 32 and original == sentinel
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     assert cli.main(["secret", "init", "--path", str(path)]) != 0
@@ -123,64 +134,124 @@ def test_cli_secret_init_creates_private_random_key_and_refuses_overwrite(
     assert "already exists" in capsys.readouterr().err.lower()
 
 
-def test_check_config_rejects_short_secret_without_printing_it(
+def test_cli_secret_init_creates_different_material_for_two_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = tmp_path / "first-secret"
+    second = tmp_path / "second-secret"
+
+    assert cli.main(["secret", "init", "--path", str(first)]) == 0
+    assert cli.main(["secret", "init", "--path", str(second)]) == 0
+    capsys.readouterr()
+
+    assert len(first.read_bytes()) == len(second.read_bytes()) == 32
+    assert first.read_bytes() != second.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_error"),
+    [
+        ("invalid_smtp_from", "SMTP from address is invalid"),
+        ("unreadable_smtp_password", "SMTP password file is required and must be readable"),
+        ("smtp_without_host", "SMTP host is required"),
+        ("oidc_without_public_url", "public URL is required when OIDC or SMTP is enabled"),
+        ("smtp_without_public_url", "public URL is required when OIDC or SMTP is enabled"),
+        ("unwritable_data_dir", "data directory is not writable"),
+        (
+            "provider_with_missing_client_secret",
+            "OIDC providers file or a client secret file is invalid or unreadable",
+        ),
+        (
+            "unreadable_providers_file",
+            "OIDC providers file or a client secret file is invalid or unreadable",
+        ),
+        ("sixteen_byte_secret_key", "secret key file is missing, unreadable, or shorter than 32 bytes"),
+    ],
+)
+def test_check_config_rejects_invalid_configuration_without_printing_values(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    case: str,
+    expected_error: str,
 ) -> None:
-    secret = b"sentinel-key-16"
-    key_path = tmp_path / "kapi_secret_key"
-    key_path.write_bytes(secret)
+    key_path = tmp_path / "sentinel-service-key"
+    key_path.write_bytes(b"sentinel-valid-service-key-material")
+    data_dir = tmp_path / "sentinel-writable-data"
+    data_dir.mkdir()
     monkeypatch.setenv("KAPI_SECRET_KEY_FILE", str(key_path))
-    monkeypatch.setenv("KAPI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("KAPI_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("KAPI_TOKENS_FILE", str(tmp_path / "sentinel-tokens.json"))
+    monkeypatch.setenv("KAPI_EMAIL_BACKEND", "disabled")
+    monkeypatch.setenv("KAPI_PUBLIC_URL", "https://sentinel-public.example")
+    monkeypatch.delenv("KAPI_OIDC_PROVIDERS_FILE", raising=False)
+
+    def configure_smtp() -> Path:
+        password_path = tmp_path / "sentinel-smtp-password"
+        password_path.write_text("sentinel-smtp-password-material")
+        monkeypatch.setenv("KAPI_EMAIL_BACKEND", "smtp")
+        monkeypatch.setenv("KAPI_SMTP_HOST", "sentinel-smtp.example")
+        monkeypatch.setenv("KAPI_SMTP_FROM", "sentinel-sender@example.com")
+        monkeypatch.setenv("KAPI_SMTP_PASSWORD_FILE", str(password_path))
+        return password_path
+
+    def configure_oidc(*, missing_secret: bool = False) -> None:
+        secret_path = tmp_path / "sentinel-oidc-client-secret"
+        if not missing_secret:
+            secret_path.write_text("sentinel-oidc-secret-material")
+        providers_path = tmp_path / "sentinel-oidc-providers.json"
+        providers_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "sentinel",
+                        "display_name": "Sentinel provider",
+                        "issuer": "https://sentinel-issuer.example",
+                        "client_id": "sentinel-client-id",
+                        "client_secret_file": str(secret_path),
+                    }
+                ]
+            )
+        )
+        monkeypatch.setenv("KAPI_OIDC_PROVIDERS_FILE", str(providers_path))
+
+    if case == "invalid_smtp_from":
+        configure_smtp()
+        monkeypatch.setenv("KAPI_SMTP_FROM", "sentinel-invalid-address")
+    elif case == "unreadable_smtp_password":
+        password_path = configure_smtp()
+        password_path.unlink()
+        password_path.mkdir()
+    elif case == "smtp_without_host":
+        configure_smtp()
+        monkeypatch.setenv("KAPI_SMTP_HOST", "")
+    elif case == "oidc_without_public_url":
+        configure_oidc()
+        monkeypatch.setenv("KAPI_PUBLIC_URL", "")
+    elif case == "smtp_without_public_url":
+        configure_smtp()
+        monkeypatch.setenv("KAPI_PUBLIC_URL", "")
+    elif case == "unwritable_data_dir":
+        data_dir.chmod(0o500)
+    elif case == "provider_with_missing_client_secret":
+        configure_oidc(missing_secret=True)
+    elif case == "unreadable_providers_file":
+        providers_path = tmp_path / "sentinel-providers-is-a-directory"
+        providers_path.mkdir()
+        monkeypatch.setenv("KAPI_OIDC_PROVIDERS_FILE", str(providers_path))
+    elif case == "sixteen_byte_secret_key":
+        short_secret = b"sentinel-16-byte"
+        assert len(short_secret) == 16
+        key_path.write_bytes(short_secret)
+    else:  # pragma: no cover - the parameter list above is exhaustive
+        raise AssertionError(f"unhandled case: {case}")
 
     assert cli.main(["check-config"]) != 0
     output = capsys.readouterr()
-    assert "secret key" in output.err.lower()
-    assert secret.decode() not in output.out + output.err
-
-
-def test_check_config_rejects_unreadable_providers_file_without_printing_secrets(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    key_path = tmp_path / "kapi_secret_key"
-    key_path.write_bytes(b"sentinel-secret-material-32-byte!")
-    providers_path = tmp_path / "providers-is-a-directory"
-    providers_path.mkdir()
-    monkeypatch.setenv("KAPI_SECRET_KEY_FILE", str(key_path))
-    monkeypatch.setenv("KAPI_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("KAPI_OIDC_PROVIDERS_FILE", str(providers_path))
-
-    assert cli.main(["check-config"]) != 0
-    output = capsys.readouterr()
-    assert "oidc providers" in output.err.lower()
-    assert "sentinel-secret-material" not in output.out + output.err
-
-
-def test_check_config_rejects_smtp_without_host_and_never_prints_password(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    key_path = tmp_path / "kapi_secret_key"
-    key_path.write_bytes(b"k" * 32)
-    password = "sentinel-smtp-password"
-    password_path = tmp_path / "smtp_password"
-    password_path.write_text(password)
-    monkeypatch.setenv("KAPI_SECRET_KEY_FILE", str(key_path))
-    monkeypatch.setenv("KAPI_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("KAPI_EMAIL_BACKEND", "smtp")
-    monkeypatch.setenv("KAPI_SMTP_HOST", "")
-    monkeypatch.setenv("KAPI_SMTP_FROM", "records@example.com")
-    monkeypatch.setenv("KAPI_SMTP_PASSWORD_FILE", str(password_path))
-    monkeypatch.setenv("KAPI_PUBLIC_URL", "https://records.example.com")
-
-    assert cli.main(["check-config"]) != 0
-    output = capsys.readouterr()
-    assert "smtp host" in output.err.lower()
-    assert password not in output.out + output.err
+    combined = output.out + output.err
+    assert output.out == ""
+    assert output.err == f"error: {expected_error}\n"
+    assert "sentinel" not in combined.lower()
 
 
 def test_server_startup_migrates_empty_data_dir_before_creating_app(

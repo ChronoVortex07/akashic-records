@@ -184,9 +184,11 @@ owner-gated step in section C.
     `https://knowledge-api.chronovortex.dev/admin/audit`. Application logs carry request/session identifiers and
     status, but never credentials, codes, or note content.
 
-11. Sign out a lost device immediately. An owner/admin opens `/admin/users`, selects the user, and chooses **Sign
-    out everywhere**. A user can open `/account` and sign out their own device or all of their devices. This revokes
-    API v2 device sessions; legacy v1 tokens are managed separately with `tokens list` / `tokens revoke`.
+11. Sign out a lost device immediately. A user opens `/account` and chooses **Sign out** beside that device; this
+    signs out one API v2 device at a time. The same page has a separate **Sign out of this browser** action. To sign
+    the user out of every API v2 device and browser session, an owner/admin opens `/admin/users`, finds the user,
+    and chooses **Sign out everywhere**. Legacy v1 tokens are managed separately with `tokens list` / `tokens
+    revoke`.
 
 12. Rotate secrets one at a time, validate, and recreate `knowledge-api` so it rereads the files.
 
@@ -306,8 +308,8 @@ all take their files from there. If a release is bad, publish a fixed higher ver
   Startup applies pending migrations before serving. **Rollback** only to an image compatible with the current
   schema, then set its tag and run `up -d`.
 - **Revoke a legacy v1 device**: `docker compose run --rm tokens tokens list`, then `… tokens revoke <id>`.
-  It is effective on the next request, with no restart. For API v2 devices, use `/account` or `/admin/users` as
-  described above.
+  It is effective on the next request, with no restart. For API v2, a user signs out one device at a time (or the
+  current browser session) at `/account`; an owner/admin signs the user out everywhere at `/admin/users`.
 - **Rotate a v1 token**: create the replacement, update the device's secret, then revoke the old token.
 - **Logs**: `docker compose logs knowledge-api` emits JSON lines (`request_id`, `token_id` or `session_id`, status;
   never tokens or codes). A user-visible request id maps to exactly one line.
