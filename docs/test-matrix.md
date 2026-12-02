@@ -7,8 +7,8 @@ after someone has performed it on that device. Never record tokens in this file 
 
 | Suite | Command | Covers | Last result |
 |---|---|---|---|
-| Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 72 passed (2026-11-30) |
-| Plugin unit | `scripts/plugin.sh check` | URL rules; settings never persist a token; state machine for all 8 states; 401→auth_failed; version/capability incompatibility; additive revision accepted; network error → offline → recovery; timeout + late-response ignored; invalid/foreign/proxy responses; nonce mismatch; token redaction on every displayed path; dedupe; cancel; reconfigure mid-check; dispose/unload; `requestUrl` adapter; shared fixtures | ✅ 77 passed (2026-11-30) |
+| Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 883 passed (2026-12-02) |
+| Plugin unit | `scripts/plugin.sh check` | URL rules; settings never persist a token; state machine for all 8 states; 401→auth_failed; version/capability incompatibility; additive revision accepted; network error → offline → recovery; timeout + late-response ignored; invalid/foreign/proxy responses; nonce mismatch; token redaction on every displayed path; dedupe; cancel; reconfigure mid-check; dispose/unload; `requestUrl` adapter; shared fixtures | ✅ 246 passed (2026-12-02) |
 | Settings tab | `scripts/plugin.sh check` | `display()` (Obsidian < 1.13) and `getSettingDefinitions()` (1.13+) build identical rows; settings read at render time, not at `addSettingTab()`; status subscription released by row cleanup and by `hide()`/re-display; URL validation and every control write through the plugin, in both paths. Mutation-checked | ✅ 7 passed (2026-11-30) |
 | Lint | (in `check`) | `eslint-plugin-obsidianmd` recommended rules (the directory's rule set), run from the repo root | ✅ 0 errors, 1 known warning |
 | Typecheck | (in `check`) | `tsc` 6.0.3 against obsidian **1.11.4** typings (= minAppVersion) | ✅ |
@@ -90,6 +90,17 @@ suspended-email denial, making all six email/Google × open/approval/invite vari
 `test_trusted_unknown_identity_matching_suspended_user_is_denied_without_writes` fail (6 failed). The unchanged
 real implementation passed the 623-test focused backend set and the full 883-test backend suite; the live e2e
 suite passed 9/9 with a clean server-log scan. Neither mutation touched the real tree.
+On 2026-12-02, the final-review fix wave's isolated plugin checks broke P1 invalidation by removing the
+`SignInFlow.cancel()` call, sign-out exchange-generation invalidation, and pending-state cancellation, making
+`explicit sign-out through command cancels pending completions`,
+`explicit sign-out through settings cancels pending completions`, and
+`explicit sign-out invalidates PKCE generation before a pending secret exists` fail (3 failed, 15 skipped); broke
+P4 token comparison by removing the branch for a current token different from the rejected token, making
+`reuses the refreshed token for staggered 401s when connection refreshes first` and
+`devices refreshes first` fail (2 failed, 16 skipped); and broke the P6 sink assertion by replacing its credential
+exclusion loop with a vacuous string-type assertion, making all three
+`credential sink assertion detects a deliberately broken ... sink` cases (`data`, `local`, `notice`) fail
+(3 failed, 15 skipped). Neither mutation touched the real tree.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
