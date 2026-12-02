@@ -114,7 +114,12 @@ not rely on window.open` fail (1 failed, 14 passed). Neither mutation touched th
 
 Mutation checks (milestone 2A). On 2026-12-03, Task 1's isolated scratch check removed NFC normalization from
 `nameKey`, making the NFD contract case `accepts and keys "café.md"` fail (1 failed, 40 passed). The unchanged
-working-tree implementation passed all 48 shared-package tests; the real implementation was never mutated.
+working-tree implementation passed all 48 shared-package tests; the real implementation was never mutated. On
+2026-12-03, Task 2's isolated scratch checks replaced `COALESCE(parent_id, '')` with plain `parent_id`, making
+`test_root_level_name_keys_collide` fail (`DID NOT RAISE IntegrityError`; 1 failed), and removed the device-session
+revocation trigger, making `test_revoking_session_enqueues_one_kick_only_once` fail (`assert [] == [('session',
+'session-1')]`; 1 failed). Both mutations were run only in the isolated scratch copy; the working-tree implementation
+was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
