@@ -1,10 +1,11 @@
 // Packaging gate: validates release metadata and the built bundle, then assembles
-// dist/akashic-records/{manifest.json,main.js,styles.css} plus SHA256SUMS.
+// dist/akashic-records/{manifest.json,main.js,styles.css,THIRD_PARTY_NOTICES.md} plus SHA256SUMS.
 // manifest.json and versions.json live at the REPOSITORY ROOT: the Obsidian community directory reads
 // them there. Stable packages copy that manifest byte-for-byte; beta packages replace only its version in dist.
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkBundle } from './bundle-rules.mjs';
 
 const failures = [];
 const check = (ok, message) => { if (!ok) failures.push(message); };
@@ -44,12 +45,33 @@ for (const key of ['name', 'description', 'author', 'minAppVersion']) check(type
 check(existsSync('main.js'), 'main.js not built');
 if (existsSync('main.js')) {
   const bundle = readFileSync('main.js', 'utf8');
-  const required = [...bundle.matchAll(/require\(\s*["'`]([^"'`]+)["'`]\s*\)/g)].map((m) => m[1]);
-  const disallowed = [...new Set(required.filter((r) => r !== 'obsidian'))];
-  check(disallowed.length === 0, `bundle requires modules other than "obsidian" (desktop-only/unsupported on mobile): ${disallowed.join(', ')}`);
-  check(!/\bprocess\.(env|platform|versions)\b/.test(bundle), 'bundle references Node "process" APIs');
-  check(!/sourceMappingURL=data:/.test(bundle), 'production bundle must not inline a source map');
-  check(statSync('main.js').size < 200_000, 'bundle unexpectedly large (>200 KB)');
+  failures.push(...checkBundle(bundle));
+}
+
+const noticesPath = join(ROOT, 'THIRD_PARTY_NOTICES.md');
+check(existsSync(noticesPath), 'THIRD_PARTY_NOTICES.md must exist at the repository root');
+if (existsSync(noticesPath)) {
+  const notices = readFileSync(noticesPath, 'utf8');
+  for (const [packageName, version, license] of [
+    ['yjs', '13.6.33', 'MIT'],
+    ['y-protocols', '1.0.7', 'MIT'],
+    ['lib0', '0.2.120', 'MIT'],
+    ['isomorphic.js', '0.2.5', 'MIT'],
+    ['y-codemirror.next', '0.3.6', 'MIT'],
+    ['@hocuspocus/provider', '4.9.0', 'MIT'],
+    ['@hocuspocus/common', '4.9.0', 'MIT'],
+    ['@lifeomic/attempt', '3.1.0', 'MIT'],
+    ['fast-diff', '1.3.0', 'Apache-2.0'],
+    ['fflate', '0.8.3', 'MIT'],
+    ['@akashic-records/sync-shared', '0.1.0', 'MIT'],
+  ]) {
+    check(notices.includes(`| ${packageName} | ${version} | ${license} |`),
+      `THIRD_PARTY_NOTICES.md must list ${packageName} ${version} (${license})`);
+  }
+  check(notices.includes('MIT License') && notices.includes('Permission is hereby granted'),
+    'THIRD_PARTY_NOTICES.md must contain the MIT license text');
+  check(notices.includes('Apache License') && notices.includes('Version 2.0, January 2004'),
+    'THIRD_PARTY_NOTICES.md must contain the Apache-2.0 license text');
 }
 
 if (failures.length) {
@@ -61,7 +83,12 @@ const out = join('dist', manifest.id);
 rmSync('dist', { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 const sums = [];
-for (const [file, src] of [['manifest.json', rootManifestPath], ['main.js', 'main.js'], ['styles.css', 'styles.css']]) {
+for (const [file, src] of [
+  ['manifest.json', rootManifestPath],
+  ['main.js', 'main.js'],
+  ['styles.css', 'styles.css'],
+  ['THIRD_PARTY_NOTICES.md', noticesPath],
+]) {
   const contents = file === 'manifest.json' && hasReleaseVersion
     ? Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`)
     : readFileSync(src);

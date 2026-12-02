@@ -38,19 +38,26 @@ from installed package metadata on 2026-11-30, 2026-12-02 and 2026-12-03, not fr
 
 ### Shipped at runtime: plugin bundle (`main.js`)
 
-**First-party code only.** `obsidian` is external (provided by the app). The bundle contains no third-party code,
-so it carries no third-party notices. `scripts/check-package.mjs` fails the release if the bundle `require`s
-anything other than `obsidian`.
-
-Task 1 adds the shared sync package but no plugin import yet, so these packages are locked and approved but are
-not in the current `main.js`. Installed package metadata was checked on 2026-12-03.
+The sync libraries below are approved for the plugin bundle. `obsidian`, `@codemirror/state`, and
+`@codemirror/view` remain external and are provided by Obsidian. The packaging gate rejects any other external
+`require`, Node `process` APIs, inline source maps, or a bundle at least 600 KB. It also requires the complete
+[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) inventory and copies it into every release package. Installed
+package metadata and license files were checked on 2026-12-03. The lock resolves one `yjs@13.6.33` for the
+workspace.
 
 | Package | Version | License | Why / transitive packages |
 |---|---|---|---|
+| @akashic-records/sync-shared | 0.1.0 | MIT | First-party shared ids, name validation and text-diff adapter; depends on fast-diff |
+| @hocuspocus/provider | 4.9.0 | MIT | Browser/mobile live-document provider; depends on @hocuspocus/common and @lifeomic/attempt and peers with yjs/y-protocols |
+| @hocuspocus/common | 4.9.0 | MIT | Provider wire protocol; transitive, depends on lib0 |
+| @lifeomic/attempt | 3.1.0 | MIT | Provider retry/backoff helper; transitive, no runtime dependencies |
+| yjs | 13.6.33 | MIT | CRDT document; depends on lib0 |
+| y-protocols | 1.0.7 | MIT | Sync and awareness protocols; peers with yjs and depends on lib0 |
+| lib0 | 0.2.120 | MIT | Yjs/Hocuspocus primitives; depends on isomorphic.js |
+| isomorphic.js | 0.2.5 | MIT | Browser-compatible platform helpers; transitive, no runtime dependencies |
+| y-codemirror.next | 0.3.6 | MIT | CodeMirror 6/Yjs editor binding; depends on lib0 and peers with Obsidian's CodeMirror and yjs |
 | fast-diff | 1.3.0 | Apache-2.0 | Character-level minimal text diff; no runtime dependencies |
-| yjs | 13.6.33 | MIT | CRDT peer dependency (also a test dev dependency); depends on lib0 |
-| lib0 | 0.2.120 | MIT | via yjs; depends on isomorphic.js |
-| isomorphic.js | 0.2.5 | MIT | via lib0; no runtime dependencies |
+| fflate | 0.8.3 | MIT | Browser/mobile zip writer for pre-import backups; no runtime dependencies |
 
 ### Shipped at runtime: sync-server image
 

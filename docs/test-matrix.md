@@ -177,6 +177,9 @@ failed because the independent live observer received `allowed forbidden` instea
 25 skipped), before the deterministic persistence assertion. The mutation existed only in
 `/tmp/akashic-task8-fix1-server.fpkcCN.ts`, which was removed after the run; the working-tree implementation was
 never mutated.
+On 2026-12-03, Task 9's isolated scratch check added `fs` to the plugin bundle allowlist, making
+`rejects a Node built-in require` fail because `checkBundle` returned no failures (1 failed). The scratch rule was
+restored and byte-compared with the working-tree file; the working-tree implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

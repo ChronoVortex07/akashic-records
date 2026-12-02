@@ -14,12 +14,16 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
   (this repository's `backend/`; see [Self-hosting](#self-hosting)). It is useless without one.
 - **An account on the operator's server is required.** Each device signs in to that account. Legacy v1 device
   tokens continue to work only through milestone 4.
-- **What the server stores.** In milestone 1 it stores the account email and display name, sign-in identities,
-  device names/platforms/last-seen times, and audit events. Notes begin being stored on the server in milestone 2.
-- **The operator can read server-side notes.** Akashic Records is not end-to-end encrypted; once note sync arrives,
-  whoever operates the server can read notes stored there.
+- **What the server stores.** It stores the account email and display name, sign-in identities, device
+  names/platforms/last-seen times, audit events, synced vault/folder metadata, Markdown note content, version
+  history, and recoverable trash metadata.
+- **The operator can read server-side notes.** Akashic Records is not end-to-end encrypted. Whoever operates the
+  server can read notes and note versions stored there.
+- **What syncs in milestone 2A.** Markdown (`.md`) notes and their folder tree sync. Non-Markdown attachments do
+  not sync until milestone 2B. The Obsidian config directory, Obsidian's `.trash`, and `Akashic Records backups`
+  are always excluded; files in those locations remain local and are never uploaded or deleted by sync.
 - **Network use.** The plugin connects to the service URL you configure for sign-in, session refresh, API requests,
-  and later sync. A browser sign-in may also contact an identity provider configured by the operator. There is no
+  and sync. A browser sign-in may also contact an identity provider configured by the operator. There is no
   telemetry or advertising traffic.
 - **Device credentials are secret.** API v2 refresh credentials and legacy v1 tokens are stored in Obsidian's
   device-local secret storage, never in the vault or the plugin settings file.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN = join(ROOT, 'plugins', 'core');
 const ROOT_MANIFEST = join(ROOT, 'manifest.json');
 const DIST_MANIFEST = join(PLUGIN, 'dist', 'akashic-records', 'manifest.json');
+const DIST = join(PLUGIN, 'dist', 'akashic-records');
 const originalReleaseVersion = process.env.AKASHIC_RELEASE_VERSION;
 const manifestBefore = readFileSync(ROOT_MANIFEST);
 const rootVersion = JSON.parse(manifestBefore).version;
@@ -63,6 +64,14 @@ const assertPackageVersion = (releaseVersion, expectedVersion) => {
 const temp = mkdtempSync(join(tmpdir(), 'akashic-release-test-'));
 try {
   assertPackageVersion(undefined, rootVersion);
+  assert.deepEqual(readdirSync(DIST).sort(), [
+    'SHA256SUMS',
+    'THIRD_PARTY_NOTICES.md',
+    'main.js',
+    'manifest.json',
+    'styles.css',
+  ]);
+  assert.match(readFileSync(join(DIST, 'SHA256SUMS'), 'utf8'), /  THIRD_PARTY_NOTICES\.md$/m);
   assertPackageVersion(packageBeta, packageBeta);
 
   const invalidPackage = runPackageCheck(invalidPrerelease);

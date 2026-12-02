@@ -35,6 +35,16 @@ beta_newer_than_beta() {
   ((10#${left##*.} > 10#${right##*.}))
 }
 
+verify_release_assets() {
+  local asset
+  for asset in main.js manifest.json styles.css THIRD_PARTY_NOTICES.md SHA256SUMS; do
+    [[ -f "plugins/core/dist/akashic-records/$asset" ]] || {
+      echo "release: packaged asset missing: $asset" >&2
+      exit 1
+    }
+  done
+}
+
 DRY_RUN=false
 if [[ "${1:-}" == --dry-run ]]; then
   DRY_RUN=true
@@ -73,6 +83,7 @@ if [[ "${1:-}" == --beta ]]; then
   BRANCH="$(git rev-parse --abbrev-ref HEAD)"
   [[ "$BRANCH" != HEAD ]] || { echo "release: beta requires a branch (not detached HEAD)" >&2; exit 1; }
   AKASHIC_RELEASE_VERSION="$NEW" scripts/plugin.sh check
+  verify_release_assets
   git tag -a "$NEW" -m "Akashic Records $NEW"
   git push -q origin "$BRANCH" "refs/tags/$NEW"
   echo "release: pushed beta $NEW from $BRANCH; GitHub Actions builds the BRAT pre-release: https://github.com/ChronoVortex07/akashic-records/actions"
@@ -100,6 +111,7 @@ json.dump(versions, open("versions.json", "w"), indent=2)
 open("versions.json", "a").write("\n")
 PY
 scripts/plugin.sh check
+verify_release_assets
 git add manifest.json versions.json plugins/core/package.json
 git commit -q -m "Release $NEW"
 git tag -a "$NEW" -m "Akashic Records $NEW"
