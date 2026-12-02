@@ -70,8 +70,8 @@ export class SessionManager {
   private configuredBaseUrl: string | null = null;
   private session: PersistedSession | null = null;
   private accessToken: AccessToken | null = null;
-  private refreshInFlight: Promise<string | null> | null = null;
-  private generation = 0;
+  private readonly refreshes = new Map<string, Promise<string | null>>();
+  private secretRevision = 0;
 
   constructor(
     private readonly transport: HttpTransport,
@@ -84,8 +84,9 @@ export class SessionManager {
 
   configure(baseUrl: string): void {
     const normalized = normalizeBaseUrl(baseUrl);
-    this.generation++;
-    this.configuredBaseUrl = normalized.ok ? normalized.url : null;
+    const nextBaseUrl = normalized.ok ? normalized.url : null;
+    if (nextBaseUrl === this.configuredBaseUrl) return;
+    this.configuredBaseUrl = nextBaseUrl;
     this.session = null;
     this.accessToken = null;
     if (!normalized.ok) {
@@ -106,6 +107,8 @@ export class SessionManager {
     if (this.state.kind !== 'signed_in' || this.session === null || this.configuredBaseUrl === null) {
       return Promise.resolve(null);
     }
+    const inFlight = this.refreshes.get(refreshKey(this.session));
+    if (inFlight !== undefined) return inFlight;
     if (this.accessToken !== null && this.accessToken.expiresAt - this.clock.monotonic() > REFRESH_EARLY_MS) {
       return Promise.resolve(this.accessToken.value);
     }
@@ -115,7 +118,12 @@ export class SessionManager {
   async exchangeCode(code: string, verifier: string, deviceName: string, platform: string): Promise<SessionState> {
     const baseUrl = this.configuredBaseUrl;
     if (baseUrl === null) throw new AuthRequestError('not_configured', 'No service URL is configured');
-    const generation = this.generation;
+    const session = this.session;
+    const stored = this.readSecret();
+    const revision = this.secretRevision;
+    // A URL change does not invalidate a result for the still-stored session.
+    // The revision also catches a local sign-out when the secret was already empty.
+    const canReplace = (): boolean => this.secretRevision === revision && this.readSecret() === stored;
     const response = await this.sendTokenRequest(baseUrl, {
       grant_type: 'authorization_code',
       code,
@@ -125,14 +133,15 @@ export class SessionManager {
     });
     const token = this.parseTokenSuccess(response);
     if (token !== null) {
-      if (generation !== this.generation || baseUrl !== this.configuredBaseUrl) return this.state;
-      this.storeToken(token, baseUrl, deviceName.trim());
+      if (canReplace()) this.storeToken(token, baseUrl, deviceName.trim(), this.isActiveSession(baseUrl, session));
       return this.state;
     }
 
     const errorCode = responseErrorCode(response);
     if (errorCode === 'session_revoked') {
-      this.revoke();
+      if (canReplace()) {
+        this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE }, this.isActiveSession(baseUrl, session));
+      }
       return this.state;
     }
     if (errorCode === 'invalid_grant') {
@@ -145,13 +154,14 @@ export class SessionManager {
     if (this.state.kind !== 'signed_in' || this.session === null || this.configuredBaseUrl === null) {
       return Promise.resolve(null);
     }
+    // A rejected token must stay unavailable even if this refresh fails offline.
+    this.accessToken = null;
     return this.refresh();
   }
 
   async signOut(): Promise<void> {
     const baseUrl = this.configuredBaseUrl;
     const accessToken = this.accessToken?.value ?? null;
-    this.generation++;
     this.session = null;
     this.accessToken = null;
     this.writeSecret('');
@@ -180,27 +190,28 @@ export class SessionManager {
   }
 
   private refresh(): Promise<string | null> {
-    if (this.refreshInFlight !== null) return this.refreshInFlight;
-    const run = this.runRefresh();
-    this.refreshInFlight = run;
+    const session = this.session;
+    if (session === null || session.base_url !== this.configuredBaseUrl) return Promise.resolve(null);
+    const key = refreshKey(session);
+    const inFlight = this.refreshes.get(key);
+    if (inFlight !== undefined) return inFlight;
+    const run = this.runRefresh(session);
+    this.refreshes.set(key, run);
     const clear = (): void => {
-      if (this.refreshInFlight === run) this.refreshInFlight = null;
+      if (this.refreshes.get(key) === run) this.refreshes.delete(key);
     };
     void run.then(clear, clear);
     return run;
   }
 
-  private async runRefresh(): Promise<string | null> {
-    const session = this.session;
-    const baseUrl = this.configuredBaseUrl;
-    const generation = this.generation;
-    if (session === null || baseUrl === null || session.base_url !== baseUrl) return null;
+  private async runRefresh(session: PersistedSession): Promise<string | null> {
+    const baseUrl = session.base_url;
 
     let response: HttpResponse | null = null;
     for (let attempt = 0; attempt <= REFRESH_RETRY_DELAYS_MS.length; attempt++) {
-      if (generation !== this.generation) return null;
+      if (!this.isStoredSession(session)) return null;
       if (attempt > 0) await this.wait(REFRESH_RETRY_DELAYS_MS[attempt - 1] ?? 0);
-      if (generation !== this.generation) return null;
+      if (!this.isStoredSession(session)) return null;
       try {
         response = await this.transport({
           url: endpoint(baseUrl, '/v2/auth/token'),
@@ -222,18 +233,23 @@ export class SessionManager {
 
       const token = this.parseTokenSuccess(response);
       if (token !== null) {
-        if (generation !== this.generation || baseUrl !== this.configuredBaseUrl) return null;
-        this.storeToken(token, baseUrl, session.device_name);
-        return token.access_token;
+        if (!this.isStoredSession(session)) return null;
+        const active = this.isActiveSession(baseUrl, session);
+        // Persist even while another server is configured: dropping a rotation
+        // would leave a used refresh token in SecretStorage.
+        this.storeToken(token, baseUrl, session.device_name, active);
+        return active ? token.access_token : null;
       }
 
       const errorCode = responseErrorCode(response);
       if (errorCode === 'invalid_grant') {
-        this.clearSession({ kind: 'signed_out' });
+        if (this.isStoredSession(session)) this.clearSession({ kind: 'signed_out' }, this.isActiveSession(baseUrl, session));
         return null;
       }
       if (errorCode === 'session_revoked') {
-        this.revoke();
+        if (this.isStoredSession(session)) {
+          this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE }, this.isActiveSession(baseUrl, session));
+        }
         return null;
       }
       throw new AuthRequestError('request_failed', `The session could not be refreshed (HTTP ${response.status})`);
@@ -262,7 +278,17 @@ export class SessionManager {
     return parsed.value;
   }
 
-  private storeToken(token: TokenResponse, baseUrl: string, deviceName: string): void {
+  private isStoredSession(session: PersistedSession): boolean {
+    const stored = this.readSession();
+    return stored?.base_url === session.base_url && stored.refresh_token === session.refresh_token;
+  }
+
+  private isActiveSession(baseUrl: string, session: PersistedSession | null): boolean {
+    return this.configuredBaseUrl === baseUrl && this.session?.base_url === session?.base_url &&
+      this.session?.refresh_token === session?.refresh_token;
+  }
+
+  private storeToken(token: TokenResponse, baseUrl: string, deviceName: string, active: boolean): void {
     const stored: PersistedSession = {
       v: 1,
       base_url: baseUrl,
@@ -272,6 +298,7 @@ export class SessionManager {
       device_name: deviceName,
     };
     this.writeSecret(JSON.stringify(stored));
+    if (!active) return;
     this.session = stored;
     this.accessToken = {
       value: token.access_token,
@@ -283,7 +310,7 @@ export class SessionManager {
   private readSession(): PersistedSession | null {
     let raw: string | null;
     try {
-      raw = this.secrets.get(this.secretName);
+      raw = this.readSecret();
     } catch {
       return null;
     }
@@ -291,24 +318,29 @@ export class SessionManager {
     return parsePersistedSession(safeJson(raw));
   }
 
+  private readSecret(): string {
+    try {
+      return this.secrets.get(this.secretName) ?? '';
+    } catch {
+      throw new AuthRequestError('secret_storage_failed', 'The session could not be read securely');
+    }
+  }
+
   private writeSecret(value: string): void {
     try {
       this.secrets.set(this.secretName, value);
+      this.secretRevision++;
     } catch {
       throw new AuthRequestError('secret_storage_failed', 'The session could not be saved securely');
     }
   }
 
-  private clearSession(state: SessionState): void {
-    this.generation++;
+  private clearSession(state: SessionState, active: boolean): void {
+    this.writeSecret('');
+    if (!active) return;
     this.session = null;
     this.accessToken = null;
-    this.writeSecret('');
     this.setState(state);
-  }
-
-  private revoke(): void {
-    this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE });
   }
 
   private wait(ms: number): Promise<void> {
@@ -321,6 +353,10 @@ export class SessionManager {
     this.state = state;
     for (const listener of this.listeners) listener(state);
   }
+}
+
+function refreshKey(session: PersistedSession): string {
+  return JSON.stringify([session.base_url, session.refresh_token]);
 }
 
 function jsonHeaders(): Record<string, string> {

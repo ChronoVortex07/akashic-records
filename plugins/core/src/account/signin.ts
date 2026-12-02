@@ -27,6 +27,7 @@ const USER_CODE_PATTERN = /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{10}$/;
 
 export class SignInFlow {
   private readonly secretName: string;
+  private readonly completions = new Map<string, Promise<SessionState>>();
 
   constructor(
     private readonly sessions: SessionManager,
@@ -69,8 +70,10 @@ export class SignInFlow {
     if (!constantTimeEqual(pending.state, params.state ?? '')) {
       throw new Error('Sign-in link did not match the pending request');
     }
+    const inFlight = this.completions.get(pending.state);
+    if (inFlight !== undefined) return inFlight;
     if (this.isExpired(pending)) {
-      this.clearPending();
+      this.clearPending(pending);
       throw new Error('The pending sign-in has expired');
     }
     if (typeof params.code !== 'string' || params.code.length === 0) {
@@ -81,8 +84,10 @@ export class SignInFlow {
 
   async completeFromTypedCode(code: string): Promise<SessionState> {
     const pending = this.requirePending();
+    const inFlight = this.completions.get(pending.state);
+    if (inFlight !== undefined) return inFlight;
     if (this.isExpired(pending)) {
-      this.clearPending();
+      this.clearPending(pending);
       throw new Error('The pending sign-in has expired');
     }
     const normalized = normalizeUserCode(code);
@@ -90,29 +95,42 @@ export class SignInFlow {
     return this.complete(pending, normalized);
   }
 
-  private async complete(pending: PendingSignIn, code: string): Promise<SessionState> {
+  private complete(pending: PendingSignIn, code: string): Promise<SessionState> {
+    const run = this.exchange(pending, code);
+    this.completions.set(pending.state, run);
+    const clear = (): void => {
+      if (this.completions.get(pending.state) === run) this.completions.delete(pending.state);
+    };
+    void run.then(clear, clear);
+    return run;
+  }
+
+  private async exchange(pending: PendingSignIn, code: string): Promise<SessionState> {
     this.sessions.configure(pending.base_url);
     try {
       const state = await this.sessions.exchangeCode(code, pending.verifier, pending.device_name, pending.platform);
-      this.clearPending();
+      this.clearPending(pending);
       return state;
     } catch (error) {
-      if (error instanceof AuthRequestError && error.code === 'invalid_grant') this.clearPending();
+      if (error instanceof AuthRequestError && error.code === 'invalid_grant') this.clearPending(pending);
       throw error;
     }
   }
 
   private requirePending(): PendingSignIn {
+    const pending = this.readPending();
+    if (pending === null) throw new Error('No sign-in request is pending');
+    return pending;
+  }
+
+  private readPending(): PendingSignIn | null {
     let raw: string | null;
     try {
       raw = this.secrets.get(this.secretName);
     } catch {
       throw new Error('The pending sign-in could not be read');
     }
-    if (!raw) throw new Error('No sign-in request is pending');
-    const pending = parsePending(raw);
-    if (pending === null) throw new Error('No valid sign-in request is pending');
-    return pending;
+    return raw ? parsePending(raw) : null;
   }
 
   private isExpired(pending: PendingSignIn): boolean {
@@ -120,8 +138,8 @@ export class SignInFlow {
     return age > PENDING_LIFETIME_MS || age < -MAX_FUTURE_SKEW_MS;
   }
 
-  private clearPending(): void {
-    this.writePending('');
+  private clearPending(pending: PendingSignIn): void {
+    if (this.readPending()?.state === pending.state) this.writePending('');
   }
 
   private writePending(value: string): void {

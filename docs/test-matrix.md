@@ -72,6 +72,14 @@ On 2026-12-02, Task 12's isolated scratch checks bypassed the redirect-state com
 the pending PKCE flow only in memory, making `completes after restart from persisted pending sign-in` fail
 (1 failed). The real implementation was never mutated; its full plugin check passed 129 tests with 8 live tests
 skipped, linted with 0 errors, typechecked, and passed the browser build/package check.
+On 2026-12-02, Task 12 fix round 1 repeated both mutations against the revised implementation in
+`/tmp/akashic-task12-r1.4qzAtH`: bypassing the redirect-state comparison made
+`rejects a redirect whose state does not match without cancelling the real sign-in` fail because the promise
+resolved to `signed_in`; replacing pending SecretStorage reads/writes with an instance field made
+`completes after restart from persisted pending sign-in` fail with `No sign-in request is pending`
+(each run: 1 failed, 55 skipped). The first mutation was restored before applying the second; neither touched
+the real implementation. The real focused suite passed 56 tests, and the full plugin check passed 164 tests
+with 8 live tests skipped, lint 0 errors, both TypeScript projects, and the browser build/package check.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
