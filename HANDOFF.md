@@ -3,7 +3,7 @@
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
 project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and **Phase 1
 (capture sessions + handwriting evaluation) is approved and starting**. Design decisions are in `docs/decisions.md`
-(ADR-010 is the latest), and evidence is in `docs/test-matrix.md`.
+(ADR-012 is the latest), and evidence is in `docs/test-matrix.md`.
 
 ## State (2026-12-01)
 
@@ -16,8 +16,10 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 - **Distribution:** renamed from the provisional "Learning Suite" to **Akashic Records** (`akashic-records`),
   made public under MIT, released through GitHub Actions from `x.y.z` tags. **Listed in the community directory**
   by 2026-12-01 (in `community-plugins.json`); the `0.1.1` scan has one info-only note
-  (`docs/community-directory.md`). The earlier self-hosted update channel (ADR-009) was removed because directory
-  policy forbids self-updating plugins.
+  (`docs/community-directory.md`). Account-capable betas reach the owner's devices as GitHub pre-releases through
+  BRAT (*Add beta plugin* → `ChronoVortex07/akashic-records` → track latest); the community directory stays on
+  `0.1.1` until milestone 4. The earlier self-hosted update channel (ADR-009) was removed because directory policy
+  forbids self-updating plugins.
 - **Devices:** Windows desktop passed D1–D13, D16 and I4 with server-side evidence (2026-12-01, Obsidian 1.15.1,
   Windows 10.0.26200, token `windows-desktop`). Android, iPad and iPhone are **owner-reported** passing
   (2026-12-01). The access log holds three mobile round trips (`android-phone` ×2, `ipad` ×1), no iPhone token,
@@ -46,8 +48,9 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
   native TypeScript 7 compiler. Lint runs from the **repo root** so it also checks the root manifest, LICENSE
   and package.json.
 - `manifest.json` and `versions.json` live at the **repo root** (the directory reads them there).
-  `scripts/release.sh` bumps them together with `plugins/core/package.json`. The release workflow refuses a tag
-  that doesn't equal the manifest version.
+  Stable `scripts/release.sh x.y.z` bumps them together with `plugins/core/package.json`; beta
+  `scripts/release.sh --beta x.y.z-beta.N` leaves all three untouched. The release workflow requires stable tags
+  to equal the root manifest and beta tags to equal the packaged manifest.
 - pnpm 12 refuses unapproved install scripts; `allowBuilds: {esbuild: false}` is deliberate.
 - Starlette 1.10 wants `httpx2` for its TestClient. pytest runs with `filterwarnings=error`.
 - vitest: `beforeEach(() => mock.mockReset())` returns the mock, which vitest then runs as **teardown**. Use braces.

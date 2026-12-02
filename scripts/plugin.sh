@@ -6,13 +6,15 @@ set -Eeuo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 docker build -q -t akashic-records-node -f "$ROOT/tools/node.Dockerfile" "$ROOT/tools" >/dev/null
 run() {
-  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=1 ${DOCKER_EXTRA:-} \
+  local release_env=()
+  [[ -v AKASHIC_RELEASE_VERSION ]] && release_env=(-e AKASHIC_RELEASE_VERSION)
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=1 "${release_env[@]}" ${DOCKER_EXTRA:-} \
     -v "$ROOT":/repo -w /repo akashic-records-node "$@"
 }
 case "${1:-}" in
   install) shift; run pnpm install --store-dir /repo/.pnpm-store "$@" ;;
   check)
     run sh -ec 'pnpm install --frozen-lockfile --store-dir /repo/.pnpm-store
-                pnpm run lint && pnpm -r typecheck && pnpm -r test && pnpm -r build' ;;
+                pnpm run lint && pnpm -r typecheck && pnpm -r test && pnpm -r build && node scripts/test-release.mjs' ;;
   *) run pnpm "$@" ;;
 esac

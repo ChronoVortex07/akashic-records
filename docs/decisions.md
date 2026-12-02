@@ -153,3 +153,11 @@ Owner rulings in the Phase 1 design conversation, recorded in full in
 - The server can read notes (no end-to-end encryption); audience is the owner and a few friends, but the server
   must work for other operators.
 
+## ADR-012 — Beta channel = GitHub pre-releases for BRAT (2026-12-02)
+
+BRAT 1.2.0 installs `manifest.json`, `main.js` and `styles.css` from GitHub release assets and, when tracking
+latest, chooses the newest release or pre-release by semantic version. It ignores `manifest-beta.json`; the tag,
+release name and released manifest version must match. Account-capable betas therefore use `x.y.z-beta.N` tags and
+GitHub pre-releases while root directory metadata remains at `0.1.1` until milestone 4. Verified 2026-12-02 against
+the [BRAT developer guide](https://github.com/TfTHacker/obsidian42-brat/blob/main/BRAT-DEVELOPER-GUIDE.md).
+

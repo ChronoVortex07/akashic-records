@@ -43,12 +43,15 @@ Pick **one** route per device. All three install the same files, from the GitHub
 
 Settings → **Community plugins** → *Turn on community plugins* if asked → **Browse** → search
 **Akashic Records** → *Install* → *Enable*. Updates then arrive through Obsidian's normal *Check for updates*.
+The community directory stays on `0.1.1` until milestone 4 while account-capable builds are tested privately.
 
 ### B. BRAT (beta builds): every platform, including iPad and iPhone
 
 1. Settings → Community plugins → Browse → install and enable **BRAT** ("Beta Reviewers Auto-update Tester").
-2. Command palette → *BRAT: Add a beta plugin for testing* → enter `ChronoVortex07/akashic-records` → *Add plugin*.
-3. Enable **Akashic Records** under Community plugins. BRAT keeps it updated from new releases.
+2. Command palette → *BRAT: Add beta plugin* → enter `ChronoVortex07/akashic-records` → *Add plugin*.
+3. Choose **track latest** rather than freezing a tag, then enable **Akashic Records** under Community plugins.
+   BRAT follows the newest GitHub release or pre-release by semantic version, so account betas reach the owner's
+   devices without changing the community-directory version.
 
 You can switch between BRAT and the directory listing at any time: remove the plugin from BRAT and keep it
 installed; the plugin ID is the same either way.
@@ -83,8 +86,9 @@ view at any time.
 
 ## Updates
 
-Updates come from new GitHub releases, through Obsidian itself (route A: Settings → Community plugins → *Check
-for updates*) or through BRAT (route B, automatic). A manual install (route C) is updated by repeating it.
+Updates come from stable GitHub releases through Obsidian itself (route A: Settings → Community plugins →
+*Check for updates*) or from stable and beta pre-releases through BRAT when tracking latest (route B, automatic).
+A manual install (route C) is updated by repeating it.
 
 ## Troubleshooting
 
