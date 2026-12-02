@@ -50,6 +50,41 @@
         "title": "AuthInfo",
         "type": "object"
       },
+      "AuthorizationCodeGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "code_verifier": {
+            "title": "Code Verifier",
+            "type": "string"
+          },
+          "device_name": {
+            "title": "Device Name",
+            "type": "string"
+          },
+          "grant_type": {
+            "const": "authorization_code",
+            "title": "Grant Type",
+            "type": "string"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant_type",
+          "code",
+          "code_verifier",
+          "device_name",
+          "platform"
+        ],
+        "title": "AuthorizationCodeGrant",
+        "type": "object"
+      },
       "CapabilitiesResponse": {
         "additionalProperties": false,
         "properties": {
@@ -362,6 +397,26 @@
           "device"
         ],
         "title": "MeResponse",
+        "type": "object"
+      },
+      "RefreshTokenGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "grant_type": {
+            "const": "refresh_token",
+            "title": "Grant Type",
+            "type": "string"
+          },
+          "refresh_token": {
+            "title": "Refresh Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant_type",
+          "refresh_token"
+        ],
+        "title": "RefreshTokenGrant",
         "type": "object"
       },
       "ServiceInfo": {
@@ -795,76 +850,19 @@
           "content": {
             "application/json": {
               "schema": {
-                "$defs": {
-                  "AuthorizationCodeGrant": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "code": {
-                        "title": "Code",
-                        "type": "string"
-                      },
-                      "code_verifier": {
-                        "title": "Code Verifier",
-                        "type": "string"
-                      },
-                      "device_name": {
-                        "title": "Device Name",
-                        "type": "string"
-                      },
-                      "grant_type": {
-                        "const": "authorization_code",
-                        "title": "Grant Type",
-                        "type": "string"
-                      },
-                      "platform": {
-                        "title": "Platform",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "grant_type",
-                      "code",
-                      "code_verifier",
-                      "device_name",
-                      "platform"
-                    ],
-                    "title": "AuthorizationCodeGrant",
-                    "type": "object"
-                  },
-                  "RefreshTokenGrant": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "grant_type": {
-                        "const": "refresh_token",
-                        "title": "Grant Type",
-                        "type": "string"
-                      },
-                      "refresh_token": {
-                        "title": "Refresh Token",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "grant_type",
-                      "refresh_token"
-                    ],
-                    "title": "RefreshTokenGrant",
-                    "type": "object"
-                  }
-                },
                 "discriminator": {
                   "mapping": {
-                    "authorization_code": "#/$defs/AuthorizationCodeGrant",
-                    "refresh_token": "#/$defs/RefreshTokenGrant"
+                    "authorization_code": "#/components/schemas/AuthorizationCodeGrant",
+                    "refresh_token": "#/components/schemas/RefreshTokenGrant"
                   },
                   "propertyName": "grant_type"
                 },
                 "oneOf": [
                   {
-                    "$ref": "#/$defs/AuthorizationCodeGrant"
+                    "$ref": "#/components/schemas/AuthorizationCodeGrant"
                   },
                   {
-                    "$ref": "#/$defs/RefreshTokenGrant"
+                    "$ref": "#/components/schemas/RefreshTokenGrant"
                   }
                 ]
               }

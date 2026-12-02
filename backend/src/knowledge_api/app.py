@@ -19,7 +19,7 @@ from .accounts.mailer import Mailer, build_mailer
 from .accounts.oidc import OidcRegistry, load_providers
 from .accounts.service import AccountService
 from .accounts.sessions import SessionService
-from .api_v2 import build_v2_router
+from .api_v2 import build_v2_router, register_v2_openapi_schemas
 from .audit import AuditLog
 from .clock import Clock, SystemClock
 from .config import Settings
@@ -235,6 +235,15 @@ def build_fastapi(
 
     api.include_router(v1)
     api.include_router(build_v2_router(settings, require_api_version))
+
+    default_openapi = api.openapi
+
+    def openapi() -> dict[str, Any]:
+        document = default_openapi()
+        register_v2_openapi_schemas(document)
+        return document
+
+    api.openapi = openapi  # type: ignore[method-assign]
     return api
 
 

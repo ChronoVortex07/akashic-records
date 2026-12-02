@@ -37,6 +37,24 @@ from .schemas import (
 
 _TOKEN_REQUEST = TypeAdapter(TokenRequest)
 _CONNECTION_REQUEST = TypeAdapter(ConnectionTestRequest)
+_TOKEN_REQUEST_FIELDS = frozenset(AuthorizationCodeGrant.model_fields) | frozenset(
+    RefreshTokenGrant.model_fields
+)
+_CONNECTION_REQUEST_FIELDS = frozenset(ConnectionTestRequest.model_fields)
+
+_TOKEN_REQUEST_SCHEMA = {
+    "oneOf": [
+        {"$ref": "#/components/schemas/AuthorizationCodeGrant"},
+        {"$ref": "#/components/schemas/RefreshTokenGrant"},
+    ],
+    "discriminator": {
+        "propertyName": "grant_type",
+        "mapping": {
+            "authorization_code": "#/components/schemas/AuthorizationCodeGrant",
+            "refresh_token": "#/components/schemas/RefreshTokenGrant",
+        },
+    },
+}
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     status: {"model": ErrorEnvelope, "description": description}
@@ -105,13 +123,54 @@ def _require_json(request: Request) -> None:
         )
 
 
-async def _json_body(request: Request, adapter: TypeAdapter[Any]) -> Any:
+def register_v2_openapi_schemas(document: dict[str, Any]) -> None:
+    schemas = document.setdefault("components", {}).setdefault("schemas", {})
+    for model in (AuthorizationCodeGrant, RefreshTokenGrant):
+        schemas[model.__name__] = model.model_json_schema(
+            ref_template="#/components/schemas/{model}"
+        )
+
+
+def _safe_validation_errors(
+    errors: list[dict[str, Any]], field_names: frozenset[str]
+) -> list[dict[str, Any]]:
+    safe_errors = []
+    for error in errors:
+        error_type = str(error.get("type", ""))
+        if error_type == "extra_forbidden":
+            location = ["body"]
+            message = "Unexpected field"
+        else:
+            raw_location = error.get("loc", ())
+            field = next(
+                (
+                    part
+                    for part in reversed(raw_location)
+                    if isinstance(part, str) and part in field_names
+                ),
+                None,
+            )
+            if error_type in {"union_tag_invalid", "union_tag_not_found"}:
+                field = "grant_type" if "grant_type" in field_names else field
+            location = [field] if field is not None else ["body"]
+            message = "Field required" if error_type == "missing" else "Invalid value"
+        safe_errors.append({"loc": location, "msg": message, "type": error_type})
+    return safe_errors
+
+
+async def _json_body(
+    request: Request,
+    adapter: TypeAdapter[Any],
+    field_names: frozenset[str],
+) -> Any:
     _require_json(request)
     raw = await request.body()
     try:
         return adapter.validate_json(raw)
     except ValidationError as exc:
-        raise RequestValidationError(exc.errors(include_input=False)) from None
+        raise RequestValidationError(
+            _safe_validation_errors(exc.errors(include_input=False), field_names)
+        ) from None
 
 
 def build_v2_router(
@@ -146,12 +205,12 @@ def build_v2_router(
         openapi_extra={
             "requestBody": {
                 "required": True,
-                "content": {"application/json": {"schema": _TOKEN_REQUEST.json_schema()}},
+                "content": {"application/json": {"schema": _TOKEN_REQUEST_SCHEMA}},
             }
         },
     )
     async def token(request: Request) -> TokenResponse:
-        body = await _json_body(request, _TOKEN_REQUEST)
+        body = await _json_body(request, _TOKEN_REQUEST, _TOKEN_REQUEST_FIELDS)
         service = request.app.state.session_service
         try:
             if isinstance(body, AuthorizationCodeGrant):
@@ -231,7 +290,7 @@ def build_v2_router(
         },
     )
     async def connection_test(request: Request) -> ConnectionTestResponse:
-        body = await _json_body(request, _CONNECTION_REQUEST)
+        body = await _json_body(request, _CONNECTION_REQUEST, _CONNECTION_REQUEST_FIELDS)
         return ConnectionTestResponse(
             nonce=body.nonce,
             server_time=_now_rfc3339(request),

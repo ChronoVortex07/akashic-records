@@ -7,7 +7,16 @@ import logging
 import sys
 from datetime import UTC, datetime
 
-_FIELDS = ("request_id", "method", "path", "status", "duration_ms", "token_id", "error_code")
+_FIELDS = (
+    "request_id",
+    "method",
+    "path",
+    "status",
+    "duration_ms",
+    "token_id",
+    "session_id",
+    "error_code",
+)
 
 
 class JsonFormatter(logging.Formatter):

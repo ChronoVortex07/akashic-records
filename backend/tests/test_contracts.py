@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -62,3 +63,34 @@ def test_committed_openapi_matches_code() -> None:
         "contracts/openapi.json is stale: regenerate with "
         "`python -m knowledge_api.cli openapi > contracts/openapi.json` and review the API diff"
     )
+
+
+def _walk_openapi(value: Any):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_openapi(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_openapi(child)
+
+
+def _resolve_json_pointer(document: dict[str, Any], reference: str) -> Any:
+    assert reference.startswith("#/"), f"external OpenAPI reference is not supported: {reference}"
+    target: Any = document
+    for raw_part in reference[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        target = target[part]
+    return target
+
+
+def test_every_openapi_reference_resolves() -> None:
+    settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
+    document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()
+    objects = list(_walk_openapi(document))
+    assert all("$defs" not in item for item in objects)
+
+    references = [item["$ref"] for item in objects if "$ref" in item]
+    assert references
+    for reference in references:
+        _resolve_json_pointer(document, reference)

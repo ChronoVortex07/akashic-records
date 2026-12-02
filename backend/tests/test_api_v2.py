@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
+import json
 import logging
 from dataclasses import replace
 
@@ -14,6 +16,7 @@ from knowledge_api.app import create_app
 from knowledge_api.config import ConfigError, Settings
 from knowledge_api.db import Database
 from knowledge_api.guards import WEB_SESSION_COOKIE, web_admin, web_owner, web_session
+from knowledge_api.logs import JsonFormatter
 from knowledge_api.schemas import (
     CapabilitiesV2,
     ConnectionTestResponse,
@@ -148,6 +151,30 @@ def test_invalid_grant_is_fixed_and_never_echoes_credentials(client: TestClient)
     assert submitted not in response.text and verifier not in response.text
 
 
+def test_v2_validation_never_echoes_unknown_grant_or_property(client: TestClient) -> None:
+    unknown_grant = "krt_review_secret"
+    invalid_grant = client.post(
+        "/v2/auth/token",
+        json={"grant_type": unknown_grant},
+    )
+    grant_error = _error(invalid_grant, 422, "validation_failed")
+    assert grant_error["details"] == [{"loc": ["grant_type"], "msg": "Invalid value"}]
+    assert unknown_grant not in invalid_grant.text
+
+    unknown_property = "krt_review_extra_secret"
+    extra_field = client.post(
+        "/v2/auth/token",
+        json={
+            "grant_type": "refresh_token",
+            "refresh_token": "invalid",
+            unknown_property: "not-for-logs",
+        },
+    )
+    field_error = _error(extra_field, 422, "validation_failed")
+    assert field_error["details"] == [{"loc": ["body"], "msg": "Unexpected field"}]
+    assert unknown_property not in extra_field.text
+
+
 def test_device_auth_precedes_version_and_body_parsing(client: TestClient) -> None:
     response = client.post(
         "/v2/connection-test",
@@ -271,19 +298,31 @@ def test_client_header_key_is_truncated_to_64_characters(settings: Settings, mai
     _error(response, 429, "rate_limited")
 
 
-def test_access_log_has_session_id_and_no_account_credentials(client: TestClient, app, caplog) -> None:
+def test_access_log_formatter_emits_session_id_without_account_credentials(
+    client: TestClient, app
+) -> None:
     pair = _exchange(client, app)
-    caplog.clear()
-    caplog.set_level(logging.INFO, logger="knowledge_api.access")
-    response = client.get("/v2/me?refresh_token=not-logged", headers=_auth(pair.access_token))
-    records = [record for record in caplog.records if record.name == "knowledge_api.access"]
-    assert len(records) == 1
-    record = records[0]
-    assert record.session_id == pair.device_session_id
-    assert record.token_id is None
-    material = " ".join(str(value) for value in vars(record).values())
-    assert "kat_" not in material and "krt_" not in material and "not-logged" not in material
-    assert record.request_id == response.headers["x-request-id"]
+    output = io.StringIO()
+    handler = logging.StreamHandler(output)
+    handler.setFormatter(JsonFormatter())
+    access_logger = logging.getLogger("knowledge_api.access")
+    previous_level = access_logger.level
+    access_logger.setLevel(logging.INFO)
+    access_logger.addHandler(handler)
+    try:
+        response = client.get("/v2/me?refresh_token=not-logged", headers=_auth(pair.access_token))
+    finally:
+        access_logger.removeHandler(handler)
+        access_logger.setLevel(previous_level)
+
+    emitted = output.getvalue().strip().splitlines()
+    assert len(emitted) == 1
+    payload = json.loads(emitted[0])
+    assert payload["session_id"] == pair.device_session_id
+    assert "token_id" not in payload
+    assert payload["request_id"] == response.headers["x-request-id"]
+    assert payload["path"] == "/v2/me"
+    assert "kat_" not in emitted[0] and "krt_" not in emitted[0] and "not-logged" not in emitted[0]
 
 
 def test_wired_services_are_app_singletons(app) -> None:
