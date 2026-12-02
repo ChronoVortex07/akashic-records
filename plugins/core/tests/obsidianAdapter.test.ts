@@ -98,10 +98,10 @@ describe('ObsidianVaultAdapter', () => {
     vault.trigger('modify', file);
 
     expect(changes).toEqual([
-      { type: 'create', path: 'Note.md' },
-      { type: 'modify', path: 'Note.md' },
-      { type: 'rename', path: 'Note.md', oldPath: 'Old.md' },
-      { type: 'delete', path: 'Note.md' },
+      { type: 'create', path: 'Note.md', kind: 'file' },
+      { type: 'modify', path: 'Note.md', kind: 'file' },
+      { type: 'rename', path: 'Note.md', oldPath: 'Old.md', kind: 'file' },
+      { type: 'delete', path: 'Note.md', kind: 'file' },
     ]);
     expect(offref).toHaveBeenCalledTimes(4);
   });

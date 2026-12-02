@@ -1,0 +1,271 @@
+import type { FeedEvent, FeedPage } from './contract';
+import type { LocalStore } from './store';
+
+const PUBLIC_PROTOCOL = 'akashic.feed.v1';
+const BEARER_PROTOCOL_PREFIX = 'akashic.bearer.';
+const INITIAL_RETRY_MS = 1_000;
+const MAX_RETRY_MS = 60_000;
+const POLL_MS = 30_000;
+
+export interface FeedApi {
+  getAccessToken(): Promise<string | null>;
+  onUnauthorized(rejectedAccessToken: string): Promise<string | null>;
+  getFeed(vaultId: string, after: number): Promise<FeedPage>;
+}
+
+type SocketCloseHandler = {
+  bivarianceHack(event: { code: number } | number): unknown;
+}['bivarianceHack'];
+type SocketOpenHandler = {
+  bivarianceHack(event?: unknown): unknown;
+}['bivarianceHack'];
+type SocketMessageHandler = {
+  bivarianceHack(event: { data: unknown }): unknown;
+}['bivarianceHack'];
+type SocketErrorHandler = {
+  bivarianceHack(event?: unknown): unknown;
+}['bivarianceHack'];
+
+export interface WebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  onopen: SocketOpenHandler | null;
+  onmessage: SocketMessageHandler | null;
+  onclose: SocketCloseHandler | null;
+  onerror: SocketErrorHandler | null;
+}
+
+export type FeedClientStatus = 'stopped' | 'connecting' | 'connected' | 'offline' | 'signed-out';
+
+interface FeedClientDeps {
+  api: FeedApi;
+  store: LocalStore;
+  vaultId: string;
+  wsUrl: string;
+  openSocket: (url: string, protocols: string[]) => WebSocketLike;
+  onEvents: (events: FeedEvent[], reset: boolean) => Promise<void> | void;
+  now: () => number;
+  onStatus?: (status: FeedClientStatus) => void;
+}
+
+/** Uses WebSocket sequence notifications while keeping HTTP as the durable source of feed events. */
+export class FeedClient {
+  status: FeedClientStatus = 'stopped';
+  private readonly api: FeedApi;
+  private readonly store: LocalStore;
+  private readonly vaultId: string;
+  private readonly wsUrl: string;
+  private readonly openSocket: FeedClientDeps['openSocket'];
+  private readonly onEvents: FeedClientDeps['onEvents'];
+  private readonly now: () => number;
+  private readonly onStatus?: (status: FeedClientStatus) => void;
+  private running = false;
+  private socket: WebSocketLike | null = null;
+  private token: string | null = null;
+  private unauthorizedCloses = 0;
+  private retryMs = INITIAL_RETRY_MS;
+  private reconnectTimer: number | null = null;
+  private pollTimer: number | null = null;
+  private catchingUp: Promise<void> | null = null;
+  private targetSequence: number | null = null;
+
+  constructor(deps: FeedClientDeps) {
+    this.api = deps.api;
+    this.store = deps.store;
+    this.vaultId = deps.vaultId;
+    this.wsUrl = deps.wsUrl;
+    this.openSocket = deps.openSocket;
+    this.onEvents = deps.onEvents;
+    this.now = deps.now;
+    this.onStatus = deps.onStatus;
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.setStatus('connecting');
+    void this.connect();
+  }
+
+  stop(): void {
+    this.running = false;
+    this.clearReconnect();
+    this.stopPolling();
+    const socket = this.socket;
+    this.socket = null;
+    if (socket !== null && socket.readyState < 2) socket.close(1000, 'stopped');
+    this.setStatus('stopped');
+  }
+
+  catchUp(): Promise<void> {
+    this.catchingUp ??= this.runCatchUp().finally(() => {
+      this.catchingUp = null;
+      if (this.running && this.targetSequence !== null) {
+        void this.catchUp().catch(() => undefined);
+      }
+    });
+    return this.catchingUp;
+  }
+
+  private async connect(): Promise<void> {
+    if (!this.running) return;
+    this.setStatus('connecting');
+    try {
+      this.token ??= await this.api.getAccessToken();
+    } catch {
+      this.token = null;
+    }
+    if (!this.running) return;
+    if (this.token === null) {
+      this.signedOut();
+      return;
+    }
+
+    let socket: WebSocketLike;
+    try {
+      socket = this.openSocket(this.wsUrl, [PUBLIC_PROTOCOL, `${BEARER_PROTOCOL_PREFIX}${this.token}`]);
+    } catch {
+      this.connectionFailed();
+      return;
+    }
+    this.socket = socket;
+    socket.onopen = () => {
+      if (!this.running || this.socket !== socket) return;
+      this.retryMs = INITIAL_RETRY_MS;
+      this.clearReconnect();
+      this.stopPolling();
+      this.setStatus('connected');
+      void this.catchUp().catch(() => undefined);
+    };
+    socket.onmessage = (message) => {
+      if (!this.running || this.socket !== socket) return;
+      const sequence = sequenceMessage(message.data);
+      if (sequence === null) return;
+      this.unauthorizedCloses = 0;
+      this.targetSequence = Math.max(this.targetSequence ?? 0, sequence);
+      void this.catchUp().catch(() => undefined);
+    };
+    socket.onclose = (event) => {
+      if (!this.running || this.socket !== socket) return;
+      this.socket = null;
+      const code = typeof event === 'number' ? event : event.code;
+      if (code === 4401) void this.handleUnauthorized();
+      else this.connectionFailed();
+    };
+    socket.onerror = () => {
+      if (!this.running || this.socket !== socket) return;
+      this.socket = null;
+      if (socket.readyState < 2) socket.close();
+      this.connectionFailed();
+    };
+  }
+
+  private async handleUnauthorized(): Promise<void> {
+    if (!this.running) return;
+    if (this.unauthorizedCloses >= 1 || this.token === null) {
+      this.signedOut();
+      return;
+    }
+    this.unauthorizedCloses++;
+    let refreshed: string | null;
+    try {
+      refreshed = await this.api.onUnauthorized(this.token);
+    } catch {
+      refreshed = null;
+    }
+    if (!this.running) return;
+    if (refreshed === null) {
+      this.signedOut();
+      return;
+    }
+    this.token = refreshed;
+    await this.connect();
+  }
+
+  private connectionFailed(): void {
+    if (!this.running) return;
+    this.setStatus('offline');
+    this.startPolling();
+    if (this.reconnectTimer !== null) return;
+    const delay = jitter(this.retryMs, this.now());
+    this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect();
+    }, delay);
+  }
+
+  private async runCatchUp(): Promise<void> {
+    let cursor = await this.store.cursor();
+    while (true) {
+      const previousCursor = cursor;
+      const page = await this.api.getFeed(this.vaultId, cursor);
+      if (page.reset || page.events.length > 0) await this.onEvents(page.events, page.reset);
+      if (page.last_seq > cursor) {
+        cursor = page.last_seq;
+        await this.store.setCursor(cursor);
+      }
+      const target = this.targetSequence;
+      if (target !== null && cursor >= target) {
+        this.targetSequence = null;
+        return;
+      }
+      if (page.events.length === 0 || cursor <= previousCursor) return;
+    }
+  }
+
+  private startPolling(): void {
+    if (this.pollTimer !== null) return;
+    this.pollTimer = window.setInterval(() => {
+      if (this.running && this.status !== 'connected') void this.catchUp().catch(() => undefined);
+    }, POLL_MS);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer !== null) window.clearInterval(this.pollTimer);
+    this.pollTimer = null;
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  private signedOut(): void {
+    this.running = false;
+    this.socket = null;
+    this.clearReconnect();
+    this.stopPolling();
+    this.setStatus('signed-out');
+  }
+
+  private setStatus(status: FeedClientStatus): void {
+    if (this.status === status) return;
+    this.status = status;
+    this.onStatus?.(status);
+  }
+}
+
+function sequenceMessage(data: unknown): number | null {
+  let value: unknown = data;
+  if (typeof data === 'string') {
+    try {
+      value = JSON.parse(data) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const message = value as Record<string, unknown>;
+  return message.type === 'seq' && typeof message.seq === 'number'
+    && Number.isSafeInteger(message.seq) && message.seq >= 0
+    ? message.seq
+    : null;
+}
+
+function jitter(base: number, now: number): number {
+  const fraction = Math.abs(Math.trunc(now)) % 501;
+  return Math.max(1, Math.round(base * (0.75 + fraction / 1_000)));
+}
+

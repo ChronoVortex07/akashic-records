@@ -118,6 +118,11 @@ export class Vault {
     for (const [path, entry] of moved) {
       entry.path = `${newPath}${path.slice(oldPath.length)}`;
       entry.name = entry.path.split('/').at(-1) ?? entry.path;
+      if (entry instanceof TFile) {
+        const dot = entry.name.lastIndexOf('.');
+        entry.basename = dot < 0 ? entry.name : entry.name.slice(0, dot);
+        entry.extension = dot < 0 ? '' : entry.name.slice(dot + 1);
+      }
       this.entries.set(entry.path, entry);
     }
     this.rebuildRelationships();

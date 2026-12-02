@@ -1,5 +1,5 @@
 import { validateName } from '@akashic-records/sync-shared';
-import { type App, type EventRef, TFile, TFolder } from 'obsidian';
+import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
 import type { LocalChange, LocalEntry, VaultAdapter } from './adapter';
 
@@ -85,11 +85,12 @@ export class ObsidianVaultAdapter implements VaultAdapter {
 
   onChange(cb: (change: LocalChange) => void): () => void {
     const vault = this.app.vault;
+    const kind = (file: TAbstractFile): LocalEntry['kind'] => file instanceof TFolder ? 'folder' : 'file';
     const refs: EventRef[] = [
-      vault.on('create', (file) => cb({ type: 'create', path: file.path })),
-      vault.on('modify', (file) => cb({ type: 'modify', path: file.path })),
-      vault.on('delete', (file) => cb({ type: 'delete', path: file.path })),
-      vault.on('rename', (file, oldPath) => cb({ type: 'rename', path: file.path, oldPath })),
+      vault.on('create', (file) => cb({ type: 'create', path: file.path, kind: kind(file) })),
+      vault.on('modify', (file) => cb({ type: 'modify', path: file.path, kind: kind(file) })),
+      vault.on('delete', (file) => cb({ type: 'delete', path: file.path, kind: kind(file) })),
+      vault.on('rename', (file, oldPath) => cb({ type: 'rename', path: file.path, oldPath, kind: kind(file) })),
     ];
     let active = true;
     return () => {

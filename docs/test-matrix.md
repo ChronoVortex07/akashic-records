@@ -185,6 +185,10 @@ traversal segment, making
 `refuses the unsafe child name ".."` fail because it received `Folder/..` instead of `null` (1 failed, 11 passed).
 The scratch source was restored and byte-compared with the working-tree file; the working-tree implementation was
 never mutated.
+On 2026-12-03, Task 11's isolated scratch check removed persistence of a local note-create operation before
+`flush`, making `persists an op before sending and retries it after a network failure without duplicating` fail
+because the durable queue had length 0 instead of 1 (1 failed, 9 skipped). The scratch source was restored and
+byte-compared with the working-tree file; the working-tree implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

@@ -123,6 +123,16 @@ export class SyncApi {
     return this.request(`/v2/vaults/${segment(vaultId)}/trash/empty`, 'POST', {}, parseEmptyTrashResponse);
   }
 
+  /** Supplies a bearer for transports, such as WebSocket, which cannot use request(). */
+  getAccessToken(): Promise<string | null> {
+    return this.auth.getAccessToken(this.baseUrl);
+  }
+
+  /** Performs the same single session refresh used after an HTTP 401. */
+  onUnauthorized(rejectedAccessToken: string): Promise<string | null> {
+    return this.auth.onUnauthorized(this.baseUrl, rejectedAccessToken);
+  }
+
   private async request<T>(
     path: string,
     method: HttpRequest['method'],
