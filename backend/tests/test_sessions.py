@@ -423,6 +423,58 @@ def test_refresh_retry_within_grace_returns_same_pair(svc, pair, clock, db):
         assert conn.execute("SELECT count(*) FROM access_tokens").fetchone()[0] == 1
 
 
+def test_refresh_retry_crossing_grace_while_acquiring_transaction_revokes(
+    svc, pair, clock, db, audit, monkeypatch,
+):
+    rotated = svc.refresh(pair.refresh_token)
+    clock.advance(29)
+    original_connect = db.connect
+    advanced = False
+
+    class WaitingConnection:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def execute(self, statement, *args):
+            nonlocal advanced
+            result = self._connection.execute(statement, *args)
+            if not advanced and statement == "BEGIN IMMEDIATE":
+                assert self._connection.in_transaction
+                clock.advance(2)
+                advanced = True
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    class WaitingConnect:
+        def __init__(self, connection_manager):
+            self._connection_manager = connection_manager
+
+        def __enter__(self):
+            connection = self._connection_manager.__enter__()
+            return WaitingConnection(connection)
+
+        def __exit__(self, *args):
+            return self._connection_manager.__exit__(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "connect", lambda: WaitingConnect(original_connect()))
+        assert_error("session_revoked", svc.refresh, pair.refresh_token)
+
+    assert advanced
+    assert svc.authenticate(rotated.access_token) is None
+    with db.connect() as conn:
+        session = conn.execute(
+            "SELECT revoked_at, revoked_reason FROM device_sessions WHERE id = ?",
+            (pair.device_session_id,),
+        ).fetchone()
+    assert session["revoked_at"] == format_utc(clock.now())
+    assert session["revoked_reason"] == "refresh_reuse"
+    events = [event for event in audit.page(before_seq=None) if event.action == "auth.refresh_reuse"]
+    assert len(events) == 1 and events[0].device_session_id == pair.device_session_id
+
+
 def test_concurrent_refreshes_rotate_only_once(svc, pair, db):
     barrier = threading.Barrier(2)
 

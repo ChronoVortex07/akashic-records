@@ -404,7 +404,9 @@ class SessionService:
         cached = self._refresh_grace.get(old_hash)
         if cached is None:
             return None
-        pair, _ = cached
+        pair, deadline = cached
+        if deadline <= self._clock.now():
+            return None
         if (
             hash_credential(pair.refresh_token) != token["replaced_by_hash"]
             or hash_credential(pair.access_token) != token["replacement_access_hash"]
