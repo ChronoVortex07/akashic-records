@@ -219,6 +219,53 @@ describe('plugin account wiring', () => {
     expect(pendingB.state).not.toBe(pendingA.state);
   });
 
+  it('closes fallback A when fallback B is accepted and leaves only B pending', async () => {
+    const { plugin, secrets } = setup();
+    await plugin.onload();
+
+    await plugin.signIn();
+    const modals = (plugin as unknown as {
+      accountModals: Set<{ contentEl: FakeEl; opened: boolean }>;
+      signInFlow: { discardPrepared: () => void };
+    }).accountModals;
+    const modalA = [...modals][0];
+    const pendingA = JSON.parse(secrets.get(pendingSecretName(INSTALL_ID)) ?? '') as { state: string };
+    (plugin as unknown as { signInFlow: { discardPrepared: () => void } }).signInFlow.discardPrepared();
+
+    await plugin.signIn();
+
+    const modalB = [...modals][0];
+    const anchorB = modalB?.contentEl.find('external-link');
+    const pendingB = JSON.parse(secrets.get(pendingSecretName(INSTALL_ID)) ?? '') as { state: string };
+    expect(window.open).not.toHaveBeenCalled();
+    expect(modalA?.opened).toBe(false);
+    expect(modalB?.opened).toBe(true);
+    expect(modals).toHaveLength(1);
+    expect(anchorB?.href).toContain(`state=${encodeURIComponent(pendingB.state)}`);
+    expect(pendingB.state).not.toBe(pendingA.state);
+  });
+
+  it('closes a fallback continuation and clears pending sign-in on explicit sign-out', async () => {
+    const { plugin, secrets } = setup();
+    await plugin.onload();
+
+    await plugin.signIn();
+    const modals = (plugin as unknown as {
+      accountModals: Set<{ opened: boolean }>;
+    }).accountModals;
+    const modalA = [...modals][0];
+    expect(secrets.get(pendingSecretName(INSTALL_ID))).not.toBe('');
+    const signOut = (plugin as unknown as { commands: Array<{ id: string; callback?: () => unknown }> }).commands
+      .find(({ id }) => id === 'sign-out');
+
+    expect(signOut?.callback).toBeTypeOf('function');
+    signOut?.callback?.();
+
+    expect(modalA?.opened).toBe(false);
+    expect(modals).toHaveLength(0);
+    expect(secrets.get(pendingSecretName(INSTALL_ID))).toBe('');
+  });
+
   it('closes a fallback continuation when the service URL changes', async () => {
     const { plugin } = setup();
     await plugin.onload();
