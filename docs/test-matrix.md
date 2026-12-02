@@ -30,6 +30,8 @@ On 2026-12-02, Task 4's isolated scratch checks bypassed the PKCE comparison, ma
 check in `authenticate`, making `test_authenticate_checks_user_status_independently_of_revocation` fail for
 pending, suspended, and deleted users (3 failed). The unchanged real implementation passed all 94 session tests
 and the complete backend suite (254 passed).
+On 2026-12-02, Task 5's isolated scratch check removed the email-code five-attempt guard, making
+`test_sixth_attempt_fails_even_with_right_code` fail (1 failed). The real implementation was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

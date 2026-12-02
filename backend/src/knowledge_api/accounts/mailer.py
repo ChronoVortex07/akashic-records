@@ -1,0 +1,114 @@
+"""Email delivery backends for sign-in messages."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import smtplib
+from email.message import EmailMessage
+from pathlib import Path
+from typing import NamedTuple, Protocol
+
+from knowledge_api.config import ConfigError, Settings
+
+
+class Mailer(Protocol):
+    def send(self, to: str, subject: str, body: str) -> None: ...
+
+
+class MailMessage(NamedTuple):
+    to: str
+    subject: str
+    body: str
+
+
+class SmtpMailer:
+    """Deliver messages using the operator-configured SMTP relay."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._host = settings.smtp_host
+        self._port = settings.smtp_port
+        self._username = settings.smtp_username
+        self._from = settings.smtp_from
+        self._starttls = settings.smtp_starttls
+        self._password: str | None = None
+        if settings.smtp_password_file is not None:
+            try:
+                self._password = settings.smtp_password_file.read_text(
+                    encoding="utf-8"
+                ).rstrip("\r\n")
+            except (OSError, UnicodeError) as exc:
+                raise ConfigError("SMTP password file could not be read") from exc
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        message = EmailMessage()
+        message["From"] = self._from
+        message["To"] = to
+        message["Subject"] = subject
+        message.set_content(body)
+
+        with smtplib.SMTP(self._host, self._port, timeout=8) as smtp:
+            if self._starttls:
+                smtp.starttls()
+            if self._username:
+                smtp.login(self._username, self._password or "")
+            smtp.send_message(message)
+
+    def __repr__(self) -> str:
+        return (
+            f"SmtpMailer(host={self._host!r}, port={self._port!r}, "
+            f"starttls={self._starttls!r})"
+        )
+
+
+class FileMailer:
+    """Write test messages to private, unpredictably named files."""
+
+    def __init__(self, directory: Path) -> None:
+        self._directory = directory
+        self._directory.mkdir(parents=True, exist_ok=True)
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        content = f"To: {to}\nSubject: {subject}\n\n{body}"
+        while True:
+            path = self._directory / f"message-{secrets.token_hex(16)}.txt"
+            try:
+                descriptor = os.open(
+                    path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
+                continue
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
+                output.write(content)
+            return
+
+
+class MemoryMailer:
+    """Collect messages in memory for unit tests."""
+
+    def __init__(self) -> None:
+        self.messages: list[MailMessage] = []
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        self.messages.append(MailMessage(to, subject, body))
+
+
+class NullMailer:
+    """Discard messages when email delivery is disabled."""
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        return None
+
+
+def build_mailer(settings: Settings) -> Mailer:
+    if settings.email_backend == "smtp":
+        return SmtpMailer(settings)
+    if settings.email_backend == "file":
+        if settings.email_file_dir is None:
+            raise ConfigError("email file backend requires KAPI_EMAIL_FILE_DIR")
+        return FileMailer(settings.email_file_dir)
+    if settings.email_backend == "disabled":
+        return NullMailer()
+    raise ConfigError("unsupported email backend")

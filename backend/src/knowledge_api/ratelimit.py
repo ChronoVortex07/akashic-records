@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from knowledge_api.clock import Clock
@@ -26,27 +27,37 @@ class RateLimiter:
     def allow(self, key: str, limit: int, window_s: float) -> bool:
         """Consume a hit in the independent ``(key, limit, window_s)`` bucket."""
 
-        if limit < 0:
-            raise ValueError("rate limit cannot be negative")
-        if not math.isfinite(window_s) or window_s <= 0:
-            raise ValueError("rate limit window must be a positive finite number")
+        return self.allow_all(((key, limit, window_s),))
+
+    def allow_all(self, policies: Iterable[tuple[str, int, float]]) -> bool:
+        """Atomically consume one hit from every policy, or from none of them."""
+
+        unique_policies = list(dict.fromkeys(policies))
+        for _key, limit, window_s in unique_policies:
+            self._validate_policy(limit, window_s)
 
         with self._lock:
             now = self._clock.now().timestamp()
             self._prune(now)
-            if limit == 0:
-                return False
-
-            policy = (key, limit, window_s)
-            bucket = self._buckets.get(policy)
-            if bucket is None:
-                bucket = _Bucket(hits=deque())
-                self._buckets[policy] = bucket
-
-            if len(bucket.hits) >= limit:
-                return False
-            bucket.hits.append(now)
+            for policy in unique_policies:
+                _key, limit, _window_s = policy
+                bucket = self._buckets.get(policy)
+                if limit == 0 or (bucket is not None and len(bucket.hits) >= limit):
+                    return False
+            for policy in unique_policies:
+                bucket = self._buckets.get(policy)
+                if bucket is None:
+                    bucket = _Bucket(hits=deque())
+                    self._buckets[policy] = bucket
+                bucket.hits.append(now)
             return True
+
+    @staticmethod
+    def _validate_policy(limit: int, window_s: float) -> None:
+        if limit < 0:
+            raise ValueError("rate limit cannot be negative")
+        if not math.isfinite(window_s) or window_s <= 0:
+            raise ValueError("rate limit window must be a positive finite number")
 
     def _prune(self, now: float) -> None:
         expired_policies: list[tuple[str, int, float]] = []
