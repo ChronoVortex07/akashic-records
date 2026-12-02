@@ -170,29 +170,33 @@ describe('settings tab', () => {
     expect(account.controls[0]).toMatchObject({ label: 'Sign out' });
   });
 
-  it('renders live v2 connection details and releases that row subscription', () => {
-    const { tab, listeners, setSnapshot } = setup();
-    const { settings, cleanups } = renderDeclaratively(tab.getSettingDefinitions());
-    const connection = settings[6]!;
-    expect(connection.descEl.textContent).toContain('Service URL https://kapi.example.test');
-    expect(connection.descEl.textContent).toContain('State Not checked');
-    expect(connection.descEl.textContent).toContain('Details Ready to test.');
+  it('renders the connected Account line in both paths and releases the row subscription', () => {
+    for (const renderingPath of ['display', 'definitions'] as const) {
+      const { tab, listeners, setSnapshot } = setup();
+      const rendered = renderingPath === 'display'
+        ? { settings: renderImperatively(tab), cleanups: [() => tab.hide()] }
+        : renderDeclaratively(tab.getSettingDefinitions());
+      const connection = rendered.settings[6]!;
+      expect(connection.descEl.textContent).toContain('Service URL https://kapi.example.test');
+      expect(connection.descEl.textContent).toContain('State Not checked');
+      expect(connection.descEl.textContent).toContain('Details Ready to test.');
 
-    setSnapshot({
-      kind: 'connected',
-      baseUrl: 'https://kapi.example.test',
-      message: 'Connected to cvms02',
-      lastSuccess: {
-        at: Date.now(), latencyMs: 42, apiVersion: '2.0',
-        service: { name: 'knowledge-api', instance: 'cvms02', version: '0.2.0-beta.2' },
-        account: 'Owner (owner@example.com) on Android phone',
-      },
-    });
-    expect(connection.descEl.textContent).toContain('Details Connected to cvms02');
-    expect(connection.descEl.textContent).toContain('Account Owner (owner@example.com) on Android phone');
+      setSnapshot({
+        kind: 'connected',
+        baseUrl: 'https://kapi.example.test',
+        message: 'Connected to cvms02',
+        lastSuccess: {
+          at: Date.now(), latencyMs: 42, apiVersion: '2.0',
+          service: { name: 'knowledge-api', instance: 'cvms02', version: '0.2.0-beta.2' },
+          account: 'Owner (owner@example.com) on Android phone',
+        },
+      });
+      expect(connection.descEl.textContent).toContain('Details Connected to cvms02');
+      expect(connection.descEl.textContent).toContain('Account Owner (owner@example.com) on Android phone');
 
-    for (const cleanup of cleanups) cleanup();
-    expect(listeners.size).toBe(0);
+      for (const cleanup of rendered.cleanups) cleanup();
+      expect(listeners.size).toBe(0);
+    }
   });
 
   it('validates the service URL as it is typed, in both rendering paths', async () => {

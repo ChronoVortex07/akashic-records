@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Notice, requestUrl } from 'obsidian';
 import type { App, PluginManifest } from 'obsidian';
 import AkashicRecordsPlugin from '../src/main';
+import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { DevicesModal } from '../src/ui/DevicesModal';
@@ -139,24 +140,44 @@ describe('plugin account wiring', () => {
   );
 
   it('renders a real sign-in anchor when no prepared flow is available and does not rely on window.open', async () => {
-    const { plugin, protocolHandlers } = setup();
+    const { plugin, protocolHandlers, secrets } = setup();
     await plugin.onload();
     const command = (plugin as unknown as { commands: Array<{ id: string; callback?: () => unknown }> }).commands
       .find(({ id }) => id === 'sign-in');
+    const signIn = vi.spyOn(plugin, 'signIn');
 
     command?.callback?.();
     expect(window.open).not.toHaveBeenCalled();
-    await flush();
+    await signIn.mock.results[0]?.value;
 
     const modals = (plugin as unknown as {
       accountModals: Set<{ contentEl: FakeEl; titleEl: FakeEl; opened: boolean }>;
     }).accountModals;
     const modal = [...modals][0];
     const anchor = modal?.contentEl.find('external-link');
+    const pendingFlow = JSON.parse(secrets.get(pendingSecretName(INSTALL_ID)) ?? '') as {
+      state: string;
+      verifier: string;
+    };
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pendingFlow.verifier));
+    const expectedUrl = new URL(`${BASE}/auth/start`);
+    expectedUrl.searchParams.set('client', 'obsidian');
+    expectedUrl.searchParams.set('code_challenge', base64url(new Uint8Array(digest)));
+    expectedUrl.searchParams.set('code_challenge_method', 'S256');
+    expectedUrl.searchParams.set('state', pendingFlow.state);
+    expectedUrl.searchParams.set('device_name', 'Linux desktop');
+    expectedUrl.searchParams.set('platform', 'linux');
+    const exposedDomValues = (element: FakeEl): string[] => [
+      element.text,
+      ...Object.values(element.attributes),
+      ...element.children.flatMap(exposedDomValues),
+    ];
     expect(modal?.titleEl.textContent).toBe('Continue in your browser');
     expect(modal?.contentEl.textContent).toContain('If your browser did not open, tap the link.');
+    expect(anchor?.tagName).toBe('a');
     expect(anchor?.textContent).toBe('Open the sign-in page');
-    expect(anchor?.href).toMatch(/^https:\/\/knowledge-api\.example\.test\/auth\/start\?/);
+    expect(anchor?.href).toBe(expectedUrl.toString());
+    expect(exposedDomValues(modal!.contentEl).join('\n')).not.toContain(pendingFlow.verifier);
     expect(window.open).not.toHaveBeenCalled();
 
     (requestUrl as unknown as import('vitest').Mock).mockResolvedValue({
@@ -171,6 +192,47 @@ describe('plugin account wiring', () => {
     await protocolHandlers.get('akashic-records-auth')?.({ code: 'authorization-code', state });
     expect(modal?.opened).toBe(false);
     expect(modals.has(modal!)).toBe(false);
+  });
+
+  it('closes fallback A when prepared B is accepted and leaves only B pending', async () => {
+    const { plugin, secrets } = setup();
+    await plugin.onload();
+    const command = (plugin as unknown as { commands: Array<{ id: string; callback?: () => unknown }> }).commands
+      .find(({ id }) => id === 'sign-in');
+
+    await plugin.signIn();
+    const modals = (plugin as unknown as {
+      accountModals: Set<{ contentEl: FakeEl; opened: boolean }>;
+    }).accountModals;
+    const modalA = [...modals][0];
+    const pendingA = JSON.parse(secrets.get(pendingSecretName(INSTALL_ID)) ?? '') as { state: string };
+    await plugin.prepareSignIn();
+
+    command?.callback?.();
+
+    expect(window.open).toHaveBeenCalledOnce();
+    const urlB = new URL((window.open as import('vitest').Mock).mock.calls[0]?.[0] as string);
+    const pendingB = JSON.parse(secrets.get(pendingSecretName(INSTALL_ID)) ?? '') as { state: string };
+    expect(modalA?.opened).toBe(false);
+    expect(modals).toHaveLength(0);
+    expect(pendingB.state).toBe(urlB.searchParams.get('state'));
+    expect(pendingB.state).not.toBe(pendingA.state);
+  });
+
+  it('closes a fallback continuation when the service URL changes', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+
+    await plugin.signIn();
+    const modals = (plugin as unknown as {
+      accountModals: Set<{ opened: boolean }>;
+    }).accountModals;
+    const modal = [...modals][0];
+
+    await plugin.updateSettings({ serviceUrl: 'https://other.example.test' });
+
+    expect(modal?.opened).toBe(false);
+    expect(modals).toHaveLength(0);
   });
 
   it('discards a prepared flow on service URL change and explicit sign-out', async () => {

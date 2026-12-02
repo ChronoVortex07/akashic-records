@@ -82,6 +82,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.signInFlow?.dispose();
     this.sessions?.dispose();
     this.connection.dispose();
+    this.closeBrowserContinuationModal();
     for (const modal of this.accountModals) modal.close();
     this.accountModals.clear();
   }
@@ -110,7 +111,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed) return;
     const previousService = serviceUrlIdentity(this.settings.serviceUrl);
     this.settings = sanitizeSettings({ ...this.settings, ...patch });
-    if (serviceUrlIdentity(this.settings.serviceUrl) !== previousService) this.signInFlow.discardPrepared();
+    if (serviceUrlIdentity(this.settings.serviceUrl) !== previousService) {
+      this.signInFlow.discardPrepared();
+      this.closeBrowserContinuationModal();
+    }
     this.applyConnectionConfig();
     await this.saveData(this.settings);
   }
@@ -132,6 +136,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.settings.serviceUrl, this.settings.deviceName, platformName(),
       );
       if (preparedUrl !== null) {
+        this.closeBrowserContinuationModal();
         window.open(preparedUrl);
         return;
       }

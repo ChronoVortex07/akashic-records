@@ -29,29 +29,40 @@ export class FakeEl {
   children: FakeEl[] = [];
   text = '';
   cls: string;
+  readonly tagName: string;
+  readonly attributes: Record<string, string>;
   dataset: Record<string, string> = {};
   href = '';
   /** Settings created with this element as their container, in order. */
   settings: Setting[] = [];
 
-  constructor(opts: ElOptions = {}) {
+  constructor(opts: ElOptions = {}, tagName = 'div') {
+    this.tagName = tagName;
     this.cls = opts.cls ?? '';
     this.text = opts.text ?? '';
     this.href = opts.href ?? '';
+    this.attributes = {};
+    if (this.cls !== '') this.attributes.class = this.cls;
+    if (this.href !== '') this.attributes.href = this.href;
   }
   createDiv(opts: ElOptions = {}): FakeEl {
-    const el = new FakeEl(opts);
+    const el = new FakeEl(opts, 'div');
     this.children.push(el);
     return el;
   }
   createSpan(opts: ElOptions = {}): FakeEl {
-    return this.createDiv(opts);
+    const el = new FakeEl(opts, 'span');
+    this.children.push(el);
+    return el;
   }
-  createEl(_tag: string, opts: ElOptions = {}): FakeEl {
-    return this.createDiv(opts);
+  createEl(tag: string, opts: ElOptions = {}): FakeEl {
+    const el = new FakeEl(opts, tag);
+    this.children.push(el);
+    return el;
   }
   addClass(cls: string): void {
     this.cls = this.cls ? `${this.cls} ${cls}` : cls;
+    this.attributes.class = this.cls;
   }
   addEventListener(_event: string, _handler: () => unknown): void {}
   empty(): void {
