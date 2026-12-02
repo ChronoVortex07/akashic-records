@@ -5,7 +5,7 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 (capture sessions + handwriting evaluation) is approved and starting**. Design decisions are in `docs/decisions.md`
 (ADR-012 is the latest), and evidence is in `docs/test-matrix.md`.
 
-## State (2026-12-01)
+## State (Phase 0, 2026-12-01)
 
 - **Phase 0 is built and verified locally** with `scripts/check.sh`: backend 72 tests; plugin lint (Obsidian's
   rules, 0 errors, 0 warnings) + typecheck + 84 tests + build + packaging gate; live client/server e2e 8 tests; compose
@@ -25,16 +25,32 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
   (2026-12-01). The access log holds three mobile round trips (`android-phone` ×2, `ipad` ×1), no iPhone token,
   and no `401` from mobile; D9 (operator revocation) did not run on mobile. Details in `docs/test-matrix.md` §3.
 
+## Milestone 1 (accounts) — built on branch `m1-accounts`, 2026-12-02
+
+- **Tasks 1–15 are built and reviewed** on local branch `m1-accounts` (not pushed, not merged, not deployed):
+  SQLite + migrations, credentials/audit/rate limits, accounts with join modes and roles, device sessions with
+  PKCE codes and rotating refresh tokens (30 s retry grace), email codes, Google/generic OIDC, API v2 with a
+  guard on every route, browser sign-in/account/admin pages, deployment config + runbook "Accounts (API v2)",
+  plugin PKCE/session manager/sign-in flow/UI, live e2e on v2, and a BRAT beta channel (GitHub pre-releases,
+  ADR-012; BRAT ≥ 1.1.0 ignores `manifest-beta.json`, so there is none).
+- Every task had a Codex review (Astra on the security-heavy ones) and fix rounds; a two-seat final review then a
+  fix wave. `scripts/check.sh` passed at the branch head on 2026-12-02: backend 883, plugin 246, live e2e 9 with a
+  clean log scan, compose safety. Mutation checks are in `docs/test-matrix.md` §1.
+- **Three residuals were parked** after the final review (see the SDD ledger
+  `.superpowers/sdd/2026-12-01-m1-accounts/progress.md`, gitignored): the mail sender's shutdown can block
+  (bounded in practice by Docker's stop timeout), and two tests that cannot fail as intended (post-write audit
+  rollback; audit-details escaping). A ~small follow-up fixes all three.
+- **Remaining = Task 16, owner-gated at each step:** merge, push, deploy to `/srv/prod/stacks/akashic-records`
+  following the runbook (check that uid 1000 can write `/srv/prod/data/akashic-records` and read `secrets/`
+  before rolling), `scripts/release.sh --beta 0.2.0-beta.1`, then the owner's device check (matrix §4 rows
+  A1–A8). Google OAuth client and an SMTP sender are optional at first (email backend starts `disabled`).
+
 ## Next steps
 
-1. **Phase 1 = the platform** (owner redirect 2026-12-01, ADR-011): accounts, live server sync, sharing. The
-   approved design is `docs/superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md`; milestones are
-   accounts → personal sync → sharing → hardening and go-live. **Milestone 1 (accounts) plan approved 2026-12-01:**
-   `docs/superpowers/plans/2026-12-01-m1-accounts.md` (16 tasks). The owner chose to build it in a fresh session
-   once the Codex window resets (13:23Z on 2026-12-02), task by task with reviews (subagent-driven), Codex Sol as
-   implementer, on a branch `m1-accounts`. Task 16 (deploy, first beta, device check) needs the owner's go-ahead
-   at each outward step.
-   Capture sessions and the handwriting evaluation (brief §6) are designed afterwards, on top of the platform.
+1. **Finish milestone 1** (Task 16 above), then milestone 2 (personal sync) gets its own plan. The design is
+   `docs/superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md` (ADR-011); milestones are accounts →
+   personal sync → sharing → hardening and go-live. Capture sessions and the handwriting evaluation (brief §6)
+   are designed afterwards, on top of the platform.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 
