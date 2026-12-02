@@ -12,7 +12,6 @@ from knowledge_api.clock import Clock
 
 @dataclass
 class _Bucket:
-    window_s: float
     hits: deque[float]
 
 
@@ -22,10 +21,10 @@ class RateLimiter:
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
         self._lock = threading.Lock()
-        self._buckets: dict[str, _Bucket] = {}
+        self._buckets: dict[tuple[str, int, float], _Bucket] = {}
 
     def allow(self, key: str, limit: int, window_s: float) -> bool:
-        """Consume one permitted hit for ``key``, or refuse when its window is full."""
+        """Consume a hit in the independent ``(key, limit, window_s)`` bucket."""
 
         if limit < 0:
             raise ValueError("rate limit cannot be negative")
@@ -38,13 +37,11 @@ class RateLimiter:
             if limit == 0:
                 return False
 
-            bucket = self._buckets.get(key)
+            policy = (key, limit, window_s)
+            bucket = self._buckets.get(policy)
             if bucket is None:
-                bucket = _Bucket(window_s=window_s, hits=deque())
-                self._buckets[key] = bucket
-            elif bucket.window_s != window_s:
-                bucket.window_s = window_s
-                self._prune_bucket(bucket, now)
+                bucket = _Bucket(hits=deque())
+                self._buckets[policy] = bucket
 
             if len(bucket.hits) >= limit:
                 return False
@@ -52,16 +49,16 @@ class RateLimiter:
             return True
 
     def _prune(self, now: float) -> None:
-        expired_keys: list[str] = []
-        for key, bucket in self._buckets.items():
-            self._prune_bucket(bucket, now)
+        expired_policies: list[tuple[str, int, float]] = []
+        for policy, bucket in self._buckets.items():
+            self._prune_bucket(bucket, now, window_s=policy[2])
             if not bucket.hits:
-                expired_keys.append(key)
-        for key in expired_keys:
-            del self._buckets[key]
+                expired_policies.append(policy)
+        for policy in expired_policies:
+            del self._buckets[policy]
 
     @staticmethod
-    def _prune_bucket(bucket: _Bucket, now: float) -> None:
-        cutoff = now - bucket.window_s
+    def _prune_bucket(bucket: _Bucket, now: float, *, window_s: float) -> None:
+        cutoff = now - window_s
         while bucket.hits and bucket.hits[0] <= cutoff:
             bucket.hits.popleft()
