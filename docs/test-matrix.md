@@ -127,6 +127,9 @@ NotVisible`; 5 failed), and bypassed the `tree_ops` lookup, making
 (`UNIQUE constraint failed: tree_ops.device_session_id, tree_ops.op_id`; 1 failed). The first mutation was
 restored before applying the second, both scratch edits were reverted and byte-compared with the real files, and
 the working-tree implementation was not mutated.
+On 2026-12-03, Task 4's isolated scratch check discarded the stored Yjs state instead of merging it with the
+incoming state, making `test_store_merges_so_a_stale_state_cannot_drop_content` fail (`'hello'` instead of
+`'hello world'`; 1 failed). The scratch edit was reverted; the working-tree implementation was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
