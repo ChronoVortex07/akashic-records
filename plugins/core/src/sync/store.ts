@@ -22,6 +22,15 @@ export interface LocalNode {
 
 export type QueuedOp = TreeOp;
 
+export type LocalStoreErrorKind = 'corrupt' | 'invalid_argument';
+
+export class LocalStoreError extends Error {
+  constructor(readonly kind: LocalStoreErrorKind, message: string) {
+    super(message);
+    this.name = 'LocalStoreError';
+  }
+}
+
 export interface LocalStore {
   getBinding(): Promise<Binding | null>;
   setBinding(binding: Binding | null): Promise<void>;
@@ -140,10 +149,15 @@ class IndexedDbLocalStore implements LocalStore {
 
   async cursor(): Promise<number> {
     const record = await this.readMeta('cursor');
-    return typeof record === 'number' && Number.isInteger(record) && record >= 0 ? record : 0;
+    if (record === undefined) return 0;
+    if (!isCursor(record)) throw invalidStoredValue('cursor');
+    return record;
   }
 
   async setCursor(sequence: number): Promise<void> {
+    if (!isCursor(sequence)) {
+      throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
+    }
     const transaction = this.database.transaction(META, 'readwrite');
     transaction.objectStore(META).put({ key: 'cursor', value: sequence } satisfies MetaRecord);
     await transactionDone(transaction);
@@ -270,6 +284,10 @@ function isUpdateRecord(value: unknown): value is UpdateRecord {
   return isObject(value) && typeof value.node_id === 'string' && value.update instanceof Uint8Array;
 }
 
-function invalidStoredValue(name: string): Error {
-  return new Error(`Local sync storage contains invalid ${name}`);
+function isCursor(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function invalidStoredValue(name: string): LocalStoreError {
+  return new LocalStoreError('corrupt', `Local sync storage contains invalid ${name}`);
 }

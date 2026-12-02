@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkBundle } from './bundle-rules.mjs';
+import { checkThirdPartyNotices } from './gen-notices.mjs';
 
 const failures = [];
 const check = (ok, message) => { if (!ok) failures.push(message); };
@@ -52,26 +53,7 @@ const noticesPath = join(ROOT, 'THIRD_PARTY_NOTICES.md');
 check(existsSync(noticesPath), 'THIRD_PARTY_NOTICES.md must exist at the repository root');
 if (existsSync(noticesPath)) {
   const notices = readFileSync(noticesPath, 'utf8');
-  for (const [packageName, version, license] of [
-    ['yjs', '13.6.33', 'MIT'],
-    ['y-protocols', '1.0.7', 'MIT'],
-    ['lib0', '0.2.120', 'MIT'],
-    ['isomorphic.js', '0.2.5', 'MIT'],
-    ['y-codemirror.next', '0.3.6', 'MIT'],
-    ['@hocuspocus/provider', '4.9.0', 'MIT'],
-    ['@hocuspocus/common', '4.9.0', 'MIT'],
-    ['@lifeomic/attempt', '3.1.0', 'MIT'],
-    ['fast-diff', '1.3.0', 'Apache-2.0'],
-    ['fflate', '0.8.3', 'MIT'],
-    ['@akashic-records/sync-shared', '0.1.0', 'MIT'],
-  ]) {
-    check(notices.includes(`| ${packageName} | ${version} | ${license} |`),
-      `THIRD_PARTY_NOTICES.md must list ${packageName} ${version} (${license})`);
-  }
-  check(notices.includes('MIT License') && notices.includes('Permission is hereby granted'),
-    'THIRD_PARTY_NOTICES.md must contain the MIT license text');
-  check(notices.includes('Apache License') && notices.includes('Version 2.0, January 2004'),
-    'THIRD_PARTY_NOTICES.md must contain the Apache-2.0 license text');
+  failures.push(...checkThirdPartyNotices(notices));
 }
 
 if (failures.length) {

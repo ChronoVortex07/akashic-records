@@ -1,7 +1,13 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
 
-import { openLocalStore, type Binding, type LocalNode, type QueuedOp } from '../src/sync/store';
+import {
+  LocalStoreError,
+  openLocalStore,
+  type Binding,
+  type LocalNode,
+  type QueuedOp,
+} from '../src/sync/store';
 
 const binding: Binding = {
   serviceUrl: 'https://service.test',
@@ -103,5 +109,36 @@ describe('LocalStore', () => {
 
     expect(await second.getBinding()).toBeNull();
     expect(await second.nodes()).toEqual([]);
+  });
+
+  it('rejects corrupt persisted cursors and invalid cursor writes', async () => {
+    const idb = new IDBFactory();
+    const name = 'akashic-records-sync:corrupt-cursor';
+    const store = await openLocalStore(name, idb);
+
+    await expect(store.setCursor(-1)).rejects.toMatchObject({
+      name: 'LocalStoreError',
+      kind: 'invalid_argument',
+    });
+    await expect(store.setCursor(Number.MAX_SAFE_INTEGER + 1)).rejects.toBeInstanceOf(LocalStoreError);
+
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(name);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const transaction = database.transaction('meta', 'readwrite');
+    transaction.objectStore('meta').put({ key: 'cursor', value: 'not-a-sequence' });
+    await new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
+
+    await expect(store.cursor()).rejects.toMatchObject({
+      name: 'LocalStoreError',
+      kind: 'corrupt',
+      message: 'Local sync storage contains invalid cursor',
+    });
   });
 });

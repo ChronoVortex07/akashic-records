@@ -85,6 +85,36 @@ describe('shared sync contract fixtures (also validated by the backend)', () => 
   it.each(invalid)('rejects invalid/%s', (file, body) => {
     expect(VALIDATORS[file.split('--')[0]!]!(body).ok).toBe(false);
   });
+
+  it('normalizes an omitted node on note.content feed events to null', () => {
+    expect(parseFeedEvent({
+      seq: 8,
+      kind: 'note.content',
+      node_id: '20202020202020202020202020202020',
+    })).toEqual({
+      ok: true,
+      value: {
+        seq: 8,
+        kind: 'note.content',
+        node_id: '20202020202020202020202020202020',
+        node: null,
+      },
+    });
+  });
+
+  it('accepts tree snapshots larger than the former generic 10,000-item cap', () => {
+    const repeatedNode = {
+      id: '20202020202020202020202020202020',
+      parent_id: null,
+      name: 'note.md',
+      kind: 'note',
+      revision: 1,
+      text_sha256: null,
+    };
+    const result = parseTreeSnapshot({ seq: 1, nodes: Array.from({ length: 10_001 }, () => repeatedNode) });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.nodes).toHaveLength(10_001);
+  });
 });
 
 const response = (status: number, body: unknown): HttpResponse => ({

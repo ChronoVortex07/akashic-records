@@ -145,7 +145,6 @@ export interface RestoreVersionResponse {
 type Obj = Record<string, unknown>;
 const ID = /^[0-9a-f]{32}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
-const MAX_ITEMS = 10_000;
 
 const isObj = (value: unknown): value is Obj =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -164,9 +163,11 @@ function parseArray<T>(
   value: unknown,
   name: string,
   parser: (item: unknown) => Parsed<T>,
-  maximum = MAX_ITEMS,
+  maximum?: number,
 ): Parsed<T[]> {
-  if (!Array.isArray(value) || value.length > maximum) return fail(`${name}: expected an array`);
+  if (!Array.isArray(value) || (maximum !== undefined && value.length > maximum)) {
+    return fail(`${name}: expected an array`);
+  }
   const result: T[] = [];
   for (const item of value) {
     const parsed = parser(item);
@@ -294,17 +295,19 @@ export function parseFeedEvent(value: unknown): Parsed<FeedEvent> {
   if (
     !isObj(value) || !isIntAtLeast(value.seq, 0) ||
     (value.kind !== 'node.upsert' && value.kind !== 'node.removed' && value.kind !== 'note.content') ||
-    !isId(value.node_id) || (value.node !== null && !isObj(value.node))
+    !isId(value.node_id)
   ) {
     return fail('feed event: missing or malformed fields');
   }
-  if (value.node === null) {
+  const node = value.kind === 'note.content' && value.node === undefined ? null : value.node;
+  if (node !== null && !isObj(node)) return fail('feed event: missing or malformed fields');
+  if (node === null) {
     return { ok: true, value: { seq: value.seq, kind: value.kind, node_id: value.node_id, node: null } };
   }
-  const node = parseNodeView(value.node);
-  return node.ok
-    ? { ok: true, value: { seq: value.seq, kind: value.kind, node_id: value.node_id, node: node.value } }
-    : fail(`feed event: ${node.reason}`);
+  const parsedNode = parseNodeView(node);
+  return parsedNode.ok
+    ? { ok: true, value: { seq: value.seq, kind: value.kind, node_id: value.node_id, node: parsedNode.value } }
+    : fail(`feed event: ${parsedNode.reason}`);
 }
 
 export function parseFeedPage(value: unknown): Parsed<FeedPage> {
