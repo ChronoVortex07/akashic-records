@@ -26,6 +26,46 @@ VERIFIER = "a" * 43
 SESSION_SECONDS = 90 * 24 * 60 * 60
 
 
+class FakeTimer:
+    def __init__(self, interval, function):
+        self.interval = interval
+        self.function = function
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+        self.fired = False
+
+    def start(self):
+        assert not self.started
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        assert self.started and not self.cancelled and not self.fired
+        self.fired = True
+        self.function()
+
+
+class FakeTimerFactory:
+    def __init__(self):
+        self.timers = []
+
+    def __call__(self, interval, function):
+        timer = FakeTimer(interval, function)
+        self.timers.append(timer)
+        return timer
+
+    @property
+    def pending(self):
+        return [timer for timer in self.timers if timer.started and not timer.cancelled and not timer.fired]
+
+    def fire_next(self):
+        timer, = self.pending
+        timer.fire()
+
+
 def challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
 
@@ -48,8 +88,13 @@ def audit(db, clock):
 
 
 @pytest.fixture
-def svc(db, audit, clock):
-    return SessionService(db, audit, clock)
+def timer_factory():
+    return FakeTimerFactory()
+
+
+@pytest.fixture
+def svc(db, audit, clock, timer_factory):
+    return SessionService(db, audit, clock, timer_factory=timer_factory)
 
 
 @pytest.fixture
@@ -418,20 +463,58 @@ def test_refresh_reuse_after_replacement_used_revokes_session(svc, pair):
     assert_error("session_revoked", svc.refresh, second.refresh_token)
 
 
-def test_refresh_after_restart_without_grace_plaintexts_revokes(svc, pair, db, audit, clock):
+def test_refresh_after_restart_without_grace_plaintexts_revokes(
+    svc, pair, db, audit, clock, timer_factory,
+):
     rotated = svc.refresh(pair.refresh_token)
-    restarted = SessionService(db, audit, clock)
+    restarted = SessionService(db, audit, clock, timer_factory=timer_factory)
     assert_error("session_revoked", restarted.refresh, pair.refresh_token)
     assert svc.authenticate(rotated.access_token) is None
     assert_error("session_revoked", svc.refresh, pair.refresh_token)
 
 
-def test_expired_grace_entries_are_pruned(svc, pair, clock):
-    rotated = svc.refresh(pair.refresh_token)
-    clock.advance(30)
-    svc.refresh(rotated.refresh_token)
+def test_idle_timer_evicts_expired_grace_plaintexts(svc, pair, clock, timer_factory):
+    svc.refresh(pair.refresh_token)
+    assert hash_credential(pair.refresh_token) in svc._refresh_grace
+    assert len(timer_factory.pending) == 1
+    assert timer_factory.pending[0].daemon
+
+    clock.advance(31)
+    timer_factory.fire_next()
+
+    assert svc._refresh_grace == {}
+    assert timer_factory.pending == []
+
+
+def test_grace_cache_keeps_at_most_one_pending_timer(svc, pair, clock, timer_factory):
+    first = svc.refresh(pair.refresh_token)
+    assert len(timer_factory.pending) == 1
+    assert svc.refresh(pair.refresh_token) == first
+    assert len(timer_factory.pending) == 1
+
+    clock.advance(5)
+    svc.refresh(first.refresh_token)
+    assert len(timer_factory.pending) == 1
+
+    clock.advance(26)
+    timer_factory.fire_next()
     assert hash_credential(pair.refresh_token) not in svc._refresh_grace
-    assert len(svc._refresh_grace) == 1
+    assert hash_credential(first.refresh_token) in svc._refresh_grace
+    assert len(timer_factory.pending) == 1
+
+    clock.advance(5)
+    timer_factory.fire_next()
+    assert svc._refresh_grace == {}
+    assert timer_factory.pending == []
+
+
+def test_authenticate_evicts_expired_grace_plaintexts(svc, pair, clock, timer_factory):
+    rotated = svc.refresh(pair.refresh_token)
+    clock.advance(31)
+
+    assert svc.authenticate(rotated.access_token) is not None
+    assert hash_credential(pair.refresh_token) not in svc._refresh_grace
+    assert timer_factory.pending == []
 
 
 @pytest.mark.parametrize("bad", ["", "krt_bad", "kat_" + "a" * 60, "unknown"])

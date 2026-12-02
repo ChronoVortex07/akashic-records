@@ -9,9 +9,10 @@ import re
 import secrets
 import sqlite3
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, Protocol
 
 from knowledge_api.audit import AuditLog
 from knowledge_api.clock import Clock, format_utc
@@ -37,6 +38,17 @@ _SESSION_DAYS = 90
 _GRACE_SECONDS = 30
 
 SessionErrorCode = Literal["invalid_grant", "session_revoked"]
+
+
+class _Timer(Protocol):
+    daemon: bool
+
+    def start(self) -> None: ...
+
+    def cancel(self) -> None: ...
+
+
+_TimerFactory = Callable[[float, Callable[[], None]], _Timer]
 
 
 class SessionError(RuntimeError):
@@ -101,7 +113,10 @@ def _device_name(value: str) -> str:
 
 
 class SessionService:
-    def __init__(self, db: Database, audit: AuditLog, clock: Clock) -> None:
+    def __init__(
+        self, db: Database, audit: AuditLog, clock: Clock, *,
+        timer_factory: _TimerFactory = threading.Timer,
+    ) -> None:
         self._db = db
         self._audit = audit
         self._clock = clock
@@ -109,6 +124,10 @@ class SessionService:
         # retry must not observe the committed used token before its cache entry.
         self._refresh_lock = threading.Lock()
         self._refresh_grace: dict[str, tuple[TokenPair, datetime]] = {}
+        self._timer_factory = timer_factory
+        self._grace_timer: _Timer | None = None
+        self._grace_timer_deadline: datetime | None = None
+        self._grace_timer_generation = 0
 
     def start_flow(
         self,
@@ -122,6 +141,8 @@ class SessionService:
         link_user_id: str | None,
         invite_id: str | None,
     ) -> str:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         if client not in ("obsidian", "web") or purpose not in ("sign_in", "link"):
             raise ValueError("invalid flow client or purpose")
         if purpose == "link" and not link_user_id:
@@ -153,6 +174,8 @@ class SessionService:
         return cookie.plaintext
 
     def get_flow(self, cookie_value: str) -> Flow | None:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         if not looks_like("kfl", cookie_value):
             return None
         with self._db.connect() as conn:
@@ -166,6 +189,8 @@ class SessionService:
         return None if row is None else Flow(**dict(row))
 
     def complete_flow(self, flow: Flow, user: User) -> str | None:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now = self._clock.now()
@@ -195,6 +220,8 @@ class SessionService:
     def exchange_code(
         self, *, code: str, code_verifier: str, device_name: str, platform: str,
     ) -> TokenPair:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         normalized = normalize_user_code(code)
         if normalized is None:
             raise SessionError("invalid_grant")
@@ -265,16 +292,14 @@ class SessionService:
         return pair
 
     def refresh(self, refresh_token: str) -> TokenPair:
-        if not looks_like("krt", refresh_token):
-            raise SessionError("invalid_grant")
-        old_hash = hash_credential(refresh_token)
         with self._refresh_lock:
+            self._evict_expired_grace()
+            if not looks_like("krt", refresh_token):
+                raise SessionError("invalid_grant")
+            old_hash = hash_credential(refresh_token)
             with self._db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 now = self._clock.now()
-                self._refresh_grace = {
-                    key: entry for key, entry in self._refresh_grace.items() if entry[1] > now
-                }
                 token = conn.execute(
                     "SELECT * FROM refresh_tokens WHERE hash = ?", (old_hash,),
                 ).fetchone()
@@ -327,10 +352,53 @@ class SessionService:
                     key: entry for key, entry in self._refresh_grace.items()
                     if entry[0].device_session_id != session["id"]
                 }
+                self._schedule_grace_timer()
                 raise SessionError("session_revoked")
             if rotated == 1:
                 self._refresh_grace[old_hash] = (pair, now + timedelta(seconds=_GRACE_SECONDS))
+                self._schedule_grace_timer()
             return pair
+
+    def _evict_expired_grace(self) -> None:
+        """Drop expired plaintext pairs while the caller holds the refresh lock."""
+        now = self._clock.now()
+        self._refresh_grace = {
+            key: entry for key, entry in self._refresh_grace.items() if entry[1] > now
+        }
+        self._schedule_grace_timer()
+
+    def _schedule_grace_timer(self) -> None:
+        """Keep one daemon timer aimed at the earliest cached grace expiry."""
+        if not self._refresh_grace:
+            if self._grace_timer is not None:
+                self._grace_timer.cancel()
+                self._grace_timer = None
+                self._grace_timer_deadline = None
+                self._grace_timer_generation += 1
+            return
+
+        deadline = min(entry[1] for entry in self._refresh_grace.values())
+        if self._grace_timer is not None and self._grace_timer_deadline == deadline:
+            return
+        if self._grace_timer is not None:
+            self._grace_timer.cancel()
+
+        self._grace_timer_generation += 1
+        generation = self._grace_timer_generation
+        delay = max(0.0, (deadline - self._clock.now()).total_seconds())
+        timer = self._timer_factory(delay, lambda: self._grace_timer_fired(generation))
+        timer.daemon = True
+        self._grace_timer = timer
+        self._grace_timer_deadline = deadline
+        timer.start()
+
+    def _grace_timer_fired(self, generation: int) -> None:
+        with self._refresh_lock:
+            if generation != self._grace_timer_generation:
+                return
+            self._grace_timer = None
+            self._grace_timer_deadline = None
+            self._evict_expired_grace()
 
     def _retry_pair(self, conn: sqlite3.Connection, old_hash: str, token: sqlite3.Row) -> TokenPair | None:
         cached = self._refresh_grace.get(old_hash)
@@ -350,6 +418,8 @@ class SessionService:
         return pair if replacement is not None else None
 
     def authenticate(self, access_token: str) -> DeviceSession | None:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         if not looks_like("kat", access_token):
             return None
         with self._db.connect() as conn:
@@ -371,6 +441,8 @@ class SessionService:
             return self._device(row)
 
     def list_devices(self, user_id: str) -> list[DeviceSession]:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         with self._db.connect() as conn:
             rows = conn.execute(
                 """SELECT * FROM device_sessions WHERE user_id = ? AND revoked_at IS NULL
@@ -381,6 +453,8 @@ class SessionService:
         return [self._device(row) for row in rows]
 
     def revoke_device(self, actor_user_id: str, device_session_id: str, reason: str) -> bool:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -393,6 +467,8 @@ class SessionService:
         return True
 
     def sign_out(self, device_session_id: str) -> None:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -415,6 +491,8 @@ class SessionService:
             )
 
     def revoke_all_devices(self, user_id: str, reason: str) -> int:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             count = revoke_user_sessions(conn, user_id, reason, format_utc(self._clock.now()))
@@ -425,6 +503,8 @@ class SessionService:
         return count
 
     def start_web_session(self, user_id: str) -> tuple[str, str]:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             user = self._get_user(conn, user_id)
@@ -441,6 +521,8 @@ class SessionService:
         return cookie.plaintext, csrf_secret
 
     def get_web_session(self, cookie_value: str) -> WebSession | None:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         if not looks_like("kws", cookie_value):
             return None
         with self._db.connect() as conn:
@@ -454,6 +536,8 @@ class SessionService:
         return None if row is None else WebSession(**dict(row))
 
     def end_web_session(self, cookie_value: str) -> None:
+        with self._refresh_lock:
+            self._evict_expired_grace()
         if not looks_like("kws", cookie_value):
             return
         with self._db.connect() as conn:
