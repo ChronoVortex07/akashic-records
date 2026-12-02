@@ -1,4 +1,4 @@
-import { request } from 'node:http';
+import { request, type ClientRequest } from 'node:http';
 
 import type { Jwk } from './passes.js';
 
@@ -13,6 +13,7 @@ export interface Kapi {
   passKeys(): Promise<Jwk[]>;
   load(nodeId: string): Promise<Uint8Array | null>;
   store(nodeId: string, state: Uint8Array, editors: Editor[]): Promise<void>;
+  cancelPendingRequests?(): void;
 }
 
 export class KapiError extends Error {
@@ -28,10 +29,12 @@ export class KapiError extends Error {
 
 export class KapiClient implements Kapi {
   private readonly authorization: string;
+  private readonly activeRequests = new Set<ClientRequest>();
 
   constructor(
     private readonly socketPath: string,
     secret: Uint8Array,
+    private readonly timeoutMs = 10_000,
   ) {
     this.authorization = `Bearer ${Buffer.from(secret).toString('hex')}`;
   }
@@ -72,6 +75,12 @@ export class KapiClient implements Kapi {
     if (response.status !== 204) throw new KapiError('document store failed', response.status);
   }
 
+  cancelPendingRequests(): void {
+    for (const request of this.activeRequests) {
+      request.destroy(new KapiError('internal request cancelled during shutdown'));
+    }
+  }
+
   private call(
     method: string,
     path: string,
@@ -79,6 +88,14 @@ export class KapiClient implements Kapi {
     contentType?: string,
   ): Promise<{ status: number; body: Buffer }> {
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = <T>(callback: (value: T) => void, value: T): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        this.activeRequests.delete(req);
+        callback(value);
+      };
       const headers: Record<string, string | number> = {
         authorization: this.authorization,
       };
@@ -97,13 +114,17 @@ export class KapiClient implements Kapi {
           }
           chunks.push(chunk);
         });
-        response.on('error', reject);
-        response.on('end', () => resolve({
+        response.on('error', (error) => finish(reject, error));
+        response.on('end', () => finish(resolve, {
           status: response.statusCode ?? 0,
           body: Buffer.concat(chunks, total),
         }));
       });
-      req.on('error', reject);
+      const deadline = setTimeout(() => {
+        req.destroy(new KapiError(`internal request timed out after ${this.timeoutMs} ms`));
+      }, this.timeoutMs);
+      this.activeRequests.add(req);
+      req.on('error', (error) => finish(reject, error));
       req.end(body);
     });
   }

@@ -129,6 +129,7 @@ export interface TestServer {
   internalSocketPath: string;
   kick(kind: KickKind, id: string): Promise<{ closed: number }>;
   replaceText(nodeId: string, text: string): Promise<{ previous_text: string }>;
+  isDocumentLoaded(nodeId: string): boolean;
   stop(): Promise<void>;
 }
 
@@ -148,8 +149,10 @@ export async function startTestServer(
   const sync = createSyncServer(
     {
       port: 0,
+      host: '127.0.0.1',
       internalSocket: internalSocketPath,
       kapiSocket: join(directory, 'kapi.sock'),
+      kapiTimeoutMs: 10_000,
       secret,
     },
     { kapi, verifier, now: options.now ?? (() => Date.now() / 1000) },
@@ -193,6 +196,7 @@ export async function startTestServer(
     internalSocketPath,
     kick: (kind, id) => post('/kick', { kind, id }),
     replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, { text }),
+    isDocumentLoaded: (nodeId) => sync.hocuspocus.documents.has(nodeId),
     async stop() {
       if (stopped) return;
       stopped = true;

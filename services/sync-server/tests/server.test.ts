@@ -23,6 +23,7 @@ interface Client {
   doc: Y.Doc;
   provider: HocuspocusProvider;
   closeEvents: number[];
+  stateless: unknown[];
 }
 
 const running = new Set<TestServer>();
@@ -61,6 +62,7 @@ async function openClient(
 ): Promise<Client> {
   const doc = options.doc ?? new Y.Doc();
   const closeEvents: number[] = [];
+  const stateless: unknown[] = [];
   let provider!: HocuspocusProvider;
 
   await new Promise<void>((resolve, reject) => {
@@ -82,11 +84,12 @@ async function openClient(
         reject(new Error(`authentication failed: ${reason}`));
       },
       onClose: ({ event }) => closeEvents.push(event.code),
+      onStateless: ({ payload }) => stateless.push(JSON.parse(payload) as unknown),
     } as HocuspocusProviderConfiguration);
     if (options.websocketProvider !== undefined) provider.attach();
   });
 
-  return { doc, provider, closeEvents };
+  return { doc, provider, closeEvents, stateless };
 }
 
 async function expectRejected(url: string, name: string, token: string): Promise<void> {
@@ -157,6 +160,66 @@ describe('sync server', () => {
     expect(kapi.stores.at(-1)?.editors).toEqual([
       { user_id: 'user-1', session_id: 'session-1' },
     ]);
+  });
+
+  it('retains and retries a document whose store fails', async () => {
+    const keys = testKeys();
+    let attempts = 0;
+    let releaseRetry!: () => void;
+    let retryStarted!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    const retryObserved = new Promise<void>((resolve) => { retryStarted = resolve; });
+    class FlakyKapi extends MemoryKapi {
+      override async store(nodeId: string, state: Uint8Array, editors: Parameters<MemoryKapi['store']>[2]) {
+        attempts += 1;
+        if (attempts === 1) throw new Error('injected store failure');
+        retryStarted();
+        await retryGate;
+        await super.store(nodeId, state, editors);
+      }
+    }
+    const kapi = new FlakyKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+
+    client.doc.getText('content').insert(0, 'survives a failed store');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'edit was not acknowledged');
+    client.provider.destroy();
+    await waitFor(() => attempts === 1, 'first store was not attempted');
+    expect(server.isDocumentLoaded(DOC_A)).toBe(true);
+
+    await Promise.race([
+      retryObserved,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('store was not retried')), 2_500)),
+    ]);
+    expect(server.isDocumentLoaded(DOC_A)).toBe(true);
+    releaseRetry();
+    await kapi.waitForStores(1);
+    expect(kapi.text(DOC_A)).toBe('survives a failed store');
+  });
+
+  it('answers 503 when replace-text cannot store its new full state', async () => {
+    const keys = testKeys();
+    class RejectingKapi extends MemoryKapi {
+      private rejected = false;
+
+      override async store(nodeId: string, state: Uint8Array, editors: Parameters<MemoryKapi['store']>[2]) {
+        if (!this.rejected) {
+          this.rejected = true;
+          throw new Error('injected store failure');
+        }
+        await super.store(nodeId, state, editors);
+      }
+    }
+    const kapi = new RejectingKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+
+    await expect(server.replaceText(DOC_A, 'not durable yet')).rejects.toThrow('503');
+    expect(server.isDocumentLoaded(DOC_A)).toBe(true);
   });
 
   it('never applies or stores an update from a read-only pass, and still relays its awareness', async () => {
@@ -232,6 +295,55 @@ describe('sync server', () => {
     expect(kapi.stores).toHaveLength(0);
   });
 
+  it('kicks an authenticated connection while its document is still loading', async () => {
+    const keys = testKeys();
+    let releaseLoad!: () => void;
+    let loadStarted!: () => void;
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    const loadObserved = new Promise<void>((resolve) => { loadStarted = resolve; });
+    class WaitingKapi extends MemoryKapi {
+      override async load(nodeId: string): Promise<Uint8Array | null> {
+        loadStarted();
+        await loadGate;
+        return super.load(nodeId);
+      }
+    }
+    const kapi = new WaitingKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    const queued = new Y.Doc();
+    queued.getText('content').insert(0, 'must never be applied');
+    const closeEvents: number[] = [];
+    const stateless: unknown[] = [];
+    let synced = false;
+    const provider = new HocuspocusProvider({
+      url: server.url,
+      name: DOC_A,
+      token: pass(keys, DOC_A, { sub: 'pending-user', sid: 'pending-session' }),
+      document: queued,
+      awareness: null,
+      WebSocketPolyfill: WebSocket,
+      maxAttempts: 1,
+      onSynced: () => { synced = true; },
+      onClose: ({ event }) => closeEvents.push(event.code),
+      onStateless: ({ payload }) => stateless.push(JSON.parse(payload) as unknown),
+    } as HocuspocusProviderConfiguration);
+
+    await loadObserved;
+    await expect(server.kick('session', 'pending-session')).resolves.toEqual({ closed: 1 });
+    releaseLoad();
+    await waitFor(() => closeEvents.includes(4403), 'pending connection was not closed');
+
+    expect(stateless).toContainEqual({
+      type: 'akashic-close', code: 4403, reason: 'access-revoked',
+    });
+    expect(synced).toBe(false);
+    expect(kapi.text(DOC_A)).toBe('');
+    expect(kapi.stores).toHaveLength(0);
+    provider.destroy();
+  });
+
   it('keeps the connection when a renewed pass arrives before expiry', async () => {
     const { keys, server } = await setup([DOC_A]);
     const now = Math.floor(Date.now() / 1000);
@@ -244,12 +356,24 @@ describe('sync server', () => {
     expect(client.closeEvents).not.toContain(4408);
     expect(client.provider.isAuthenticated).toBe(true);
 
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, {
+      sub: 'observer', sid: 'observer-session', exp: now + 4,
+    }));
+    client.doc.getText('content').insert(0, 'allowed');
+    await waitFor(
+      () => observer.doc.getText('content').toString() === 'allowed',
+      'allowed edit was not relayed',
+    );
+
     token = pass(keys, DOC_A, { iat: now + 1, exp: now + 4, mode: 'read' });
     await client.provider.sendToken();
-    client.doc.getText('content').insert(0, 'blocked after downgrade');
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(server.kapi.text(DOC_A)).toBe('');
+    client.doc.getText('content').insert(client.doc.getText('content').length, ' forbidden');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(observer.doc.getText('content').toString()).toBe('allowed');
     client.provider.destroy();
+    observer.provider.destroy();
+    await server.kapi.waitForStores(1);
+    expect(server.kapi.text(DOC_A)).toBe('allowed');
   });
 
   it('kick by session, user and node closes exactly the matching connections with 4403', async () => {
@@ -294,6 +418,124 @@ describe('sync server', () => {
     expect(kapi.loads).toHaveLength(50);
     expect(websocketProvider.configuration.providerMap.size).toBe(50);
     for (const client of clients) client.provider.destroy();
+    websocketProvider.destroy();
+  });
+
+  it('sends coded stateless closes for one multiplexed document and keeps the other syncing', async () => {
+    const { keys, server } = await setup([DOC_A, DOC_B]);
+    const websocketProvider = new HocuspocusProviderWebsocket({
+      url: server.url,
+      WebSocketPolyfill: WebSocket,
+      maxAttempts: 1,
+    });
+    const kicked = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sid: 'kick-me' }), {
+      websocketProvider,
+    });
+    const survivor = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sid: 'survivor' }), {
+      websocketProvider,
+    });
+
+    await expect(server.kick('session', 'kick-me')).resolves.toEqual({ closed: 1 });
+    await waitFor(() => kicked.stateless.length === 1, 'coded kick message was not delivered');
+    expect(kicked.stateless).toEqual([{
+      type: 'akashic-close', code: 4403, reason: 'access-revoked',
+    }]);
+    expect(survivor.closeEvents).toHaveLength(0);
+    survivor.doc.getText('content').insert(0, 'still connected');
+    await server.kapi.waitForStores(1);
+    expect(server.kapi.text(DOC_B)).toBe('still connected');
+
+    kicked.provider.destroy();
+    survivor.provider.destroy();
+    websocketProvider.destroy();
+  });
+
+  it('does not re-arm expiry after a kicked renewal finishes', async () => {
+    const firstKeys = testKeys();
+    const renewedKeys = testKeys();
+    let calls = 0;
+    let releaseRefresh!: () => void;
+    let refreshStarted!: () => void;
+    const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+    const refreshObserved = new Promise<void>((resolve) => { refreshStarted = resolve; });
+    class WaitingKeysKapi extends MemoryKapi {
+      override async passKeys() {
+        calls += 1;
+        if (calls > 1) {
+          refreshStarted();
+          await refreshGate;
+        }
+        return super.passKeys();
+      }
+    }
+    const kapi = new WaitingKeysKapi([firstKeys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    kapi.documents.set(DOC_B, new Uint8Array());
+    const server = await startTestServer({ kapi, keys: firstKeys });
+    running.add(server);
+    const websocketProvider = new HocuspocusProviderWebsocket({
+      url: server.url,
+      WebSocketPolyfill: WebSocket,
+      maxAttempts: 1,
+    });
+    let renewed = pass(firstKeys, DOC_A, { sid: 'renewing' });
+    const renewing = await openClient(server.url, DOC_A, () => renewed, { websocketProvider });
+    const survivor = await openClient(server.url, DOC_B, pass(firstKeys, DOC_B, { sid: 'survivor' }), {
+      websocketProvider,
+    });
+    const now = Math.floor(Date.now() / 1000);
+    kapi.keys = [renewedKeys.jwk];
+    renewed = pass(renewedKeys, DOC_A, { sid: 'renewing', iat: now, exp: now + 1 });
+    void renewing.provider.sendToken();
+    await refreshObserved;
+
+    await expect(server.kick('session', 'renewing')).resolves.toEqual({ closed: 1 });
+    await waitFor(() => renewing.stateless.length === 1, 'kick close was not delivered');
+    releaseRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 1_300));
+
+    expect(renewing.stateless).toEqual([{
+      type: 'akashic-close', code: 4403, reason: 'access-revoked',
+    }]);
+    survivor.doc.getText('content').insert(0, 'survived renewal race');
+    await kapi.waitForStores(1);
+    expect(kapi.text(DOC_B)).toBe('survived renewal race');
+    renewing.provider.destroy();
+    survivor.provider.destroy();
+    websocketProvider.destroy();
+  });
+
+  it('expires one multiplexed document with a coded stateless close', async () => {
+    const { keys, server } = await setup([DOC_A, DOC_B]);
+    const websocketProvider = new HocuspocusProviderWebsocket({
+      url: server.url,
+      WebSocketPolyfill: WebSocket,
+      maxAttempts: 1,
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const expiring = await openClient(
+      server.url,
+      DOC_A,
+      pass(keys, DOC_A, { sid: 'expiring', iat: now, exp: now + 1 }),
+      { websocketProvider },
+    );
+    const survivor = await openClient(
+      server.url,
+      DOC_B,
+      pass(keys, DOC_B, { sid: 'survivor', iat: now, exp: now + 5 }),
+      { websocketProvider },
+    );
+
+    await waitFor(() => expiring.stateless.length === 1, 'coded expiry message was not delivered', 3_000);
+    expect(expiring.stateless).toEqual([{
+      type: 'akashic-close', code: 4408, reason: 'pass-expired',
+    }]);
+    expect(survivor.closeEvents).toHaveLength(0);
+    survivor.doc.getText('content').insert(0, 'still alive');
+    await server.kapi.waitForStores(1);
+    expect(server.kapi.text(DOC_B)).toBe('still alive');
+    expiring.provider.destroy();
+    survivor.provider.destroy();
     websocketProvider.destroy();
   });
 

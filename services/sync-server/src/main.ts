@@ -1,11 +1,14 @@
 import { loadConfig } from './config.js';
 import { KapiClient } from './kapi.js';
+import { installConsoleSanitizer, log } from './logger.js';
 import { PassVerifier } from './passes.js';
 import { createSyncServer } from './server.js';
 
+installConsoleSanitizer();
+
 async function main(): Promise<void> {
   const config = loadConfig(process.env);
-  const kapi = new KapiClient(config.kapiSocket, config.secret);
+  const kapi = new KapiClient(config.kapiSocket, config.secret, config.kapiTimeoutMs);
   const verifier = new PassVerifier(() => kapi.passKeys(), () => Date.now() / 1000);
   const server = createSyncServer(config, {
     kapi,
@@ -32,16 +35,6 @@ async function main(): Promise<void> {
 
   await server.listen();
   log('sync_server_listening', { port: config.port });
-}
-
-function log(
-  event: string,
-  fields: Record<string, unknown> = {},
-  level: 'info' | 'error' = 'info',
-): void {
-  const line = JSON.stringify({ level, event, ...fields });
-  if (level === 'error') console.error(line);
-  else console.log(line);
 }
 
 function errorName(error: unknown): string {

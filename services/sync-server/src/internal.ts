@@ -1,5 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
+import { chmod, lstat, unlink } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { connect } from 'node:net';
+
+import { log } from './logger.js';
 
 export type KickKind = 'session' | 'user' | 'node';
 
@@ -14,6 +18,7 @@ export interface InternalServer {
 }
 
 export class InternalNotFoundError extends Error {}
+export class InternalUnavailableError extends Error {}
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -65,10 +70,12 @@ export function createInternalServer(
         bare(response, 413);
       } else if (error instanceof InternalNotFoundError) {
         bare(response, 404);
+      } else if (error instanceof InternalUnavailableError) {
+        bare(response, 503);
       } else if (error instanceof SyntaxError) {
         bare(response, 422);
       } else {
-        log('internal_request_failed', { error: errorName(error) });
+        log('internal_request_failed', { error: errorName(error) }, 'error');
         bare(response, 500);
       }
     }
@@ -76,15 +83,30 @@ export function createInternalServer(
 
   let listening = false;
   return {
-    listen: () => new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => reject(error);
-      server.once('error', onError);
-      server.listen(socketPath, () => {
-        server.off('error', onError);
-        listening = true;
-        resolve();
+    listen: async () => {
+      await prepareSocketPath(socketPath);
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error) => reject(error);
+        server.once('error', onError);
+        const previousUmask = process.umask(0o117);
+        try {
+          server.listen(socketPath, () => {
+            void (async () => {
+              try {
+                await chmod(socketPath, 0o660);
+                server.off('error', onError);
+                listening = true;
+                resolve();
+              } catch (error) {
+                reject(error);
+              }
+            })();
+          });
+        } finally {
+          process.umask(previousUmask);
+        }
       });
-    }),
+    },
     destroy: () => new Promise<void>((resolve, reject) => {
       if (!listening) {
         resolve();
@@ -148,6 +170,38 @@ function errorName(error: unknown): string {
   return error instanceof Error ? error.name : 'unknown';
 }
 
-function log(event: string, fields: Record<string, unknown> = {}): void {
-  console.error(JSON.stringify({ level: 'error', event, ...fields }));
+async function prepareSocketPath(socketPath: string): Promise<void> {
+  let existing;
+  try {
+    existing = await lstat(socketPath);
+  } catch (error) {
+    if (isNodeError(error, 'ENOENT')) return;
+    throw error;
+  }
+  if (!existing.isSocket()) {
+    throw new Error('SYNC_INTERNAL_SOCKET exists and is not a socket');
+  }
+  if (await socketAcceptsConnections(socketPath)) {
+    throw new Error('SYNC_INTERNAL_SOCKET is already accepting connections');
+  }
+  await unlink(socketPath);
+}
+
+function socketAcceptsConnections(socketPath: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(socketPath);
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('error', (error) => {
+      socket.destroy();
+      if (isNodeError(error, 'ECONNREFUSED')) resolve(false);
+      else reject(error);
+    });
+  });
+}
+
+function isNodeError(error: unknown, code: string): error is NodeJS.ErrnoException {
+  return error instanceof Error && (error as NodeJS.ErrnoException).code === code;
 }

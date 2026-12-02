@@ -171,6 +171,12 @@ received `forbidden` (1 failed, 14 skipped); removed the pass `doc` comparison, 
 of `closed: 1` (1 failed, 14 skipped). Every mutation existed only in
 `/tmp/akashic-task8-mutation.MXLv8E`, was reverted, and both touched scratch source files were byte-compared with
 the working tree; the real implementation was never mutated.
+On 2026-12-03, Task 8 fix round 1's isolated mounted-source check disabled edit-to-read downgrade enforcement
+during token renewal. The strengthened `keeps the connection when a renewed pass arrives before expiry` test
+failed because the independent live observer received `allowed forbidden` instead of `allowed` (1 failed,
+25 skipped), before the deterministic persistence assertion. The mutation existed only in
+`/tmp/akashic-task8-fix1-server.fpkcCN.ts`, which was removed after the run; the working-tree implementation was
+never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
