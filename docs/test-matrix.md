@@ -112,6 +112,10 @@ making both same-tick sign-in tests (command and settings button) fail (2 failed
 fallback continuation modal, making `renders a real sign-in anchor when no prepared flow is available and does
 not rely on window.open` fail (1 failed, 14 passed). Neither mutation touched the real tree.
 
+Mutation checks (milestone 2A). On 2026-12-03, Task 1's isolated scratch check removed NFC normalization from
+`nameKey`, making the NFD contract case `accepts and keys "café.md"` fail (1 failed, 40 passed). The unchanged
+working-tree implementation passed all 48 shared-package tests; the real implementation was never mutated.
+
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
 

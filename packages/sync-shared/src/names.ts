@@ -1,3 +1,5 @@
+import { CASEFOLD_TABLE } from './casefoldTable.js';
+
 export type NameError =
   | 'empty'
   | 'too_long'
@@ -15,19 +17,6 @@ const RESERVED_NAMES = new Set([
   ...Array.from({ length: 9 }, (_, index) => `com${index + 1}`),
   ...Array.from({ length: 9 }, (_, index) => `lpt${index + 1}`),
 ]);
-const FULL_CASE_FOLDS: Readonly<Record<string, string>> = {
-  ß: 'ss',
-  ς: 'σ',
-  ſ: 's',
-  ﬀ: 'ff',
-  ﬁ: 'fi',
-  ﬂ: 'fl',
-  ﬃ: 'ffi',
-  ﬄ: 'ffl',
-  ﬅ: 'st',
-  ﬆ: 'st',
-};
-
 export function validateName(name: string): NameError | null {
   if (name.length === 0) return 'empty';
   if (new TextEncoder().encode(name).byteLength > 255) return 'too_long';
@@ -56,8 +45,8 @@ export function validateName(name: string): NameError | null {
 export function nameKey(name: string): string {
   let key = '';
   for (const character of name.normalize('NFC')) {
-    const lower = character.toLowerCase();
-    key += FULL_CASE_FOLDS[lower] ?? lower;
+    const codePoint = character.codePointAt(0);
+    key += codePoint === undefined ? character : CASEFOLD_TABLE[codePoint] ?? character;
   }
   return key;
 }

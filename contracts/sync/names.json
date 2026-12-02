@@ -15,7 +15,12 @@
     {"name": "ﬁle.md", "key": "file.md"},
     {"name": "Ångström.md", "key": "ångström.md"},
     {"name": "folder name.md", "key": "folder name.md"},
-    {"name": ".hidden", "key": ".hidden"}
+    {"name": ".hidden", "key": ".hidden"},
+    {"name": "ŉ.md", "key": "ʼn.md"},
+    {"name": "ΟΔΟΣ.md", "key": "οδοσ.md"},
+    {"name": "οδος.md", "key": "οδοσ.md"},
+    {"name": "ꭰ.md", "key": "Ꭰ.md"},
+    {"name": "İ.md", "key": "i̇.md"}
   ],
   "invalid": [
     {"name": "", "error": "empty"},
