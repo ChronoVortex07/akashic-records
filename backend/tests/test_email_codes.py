@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import queue
 import re
 import ssl
 import stat
 import threading
+import time
 from dataclasses import replace
 from datetime import timedelta
 from email.message import EmailMessage
@@ -495,6 +497,68 @@ def test_background_mailer_normal_shutdown_delivers_queued_messages() -> None:
         "third@example.com",
     ]
     assert mailer.thread_count == 0
+
+
+def test_background_mailer_full_queue_stop_race_exits_and_can_restart() -> None:
+    release_first = threading.Event()
+    first_entered = threading.Event()
+    empty_get_entered = threading.Event()
+    delivered: list[str] = []
+
+    class StopRaceQueue(queue.Queue):
+        race_enabled = False
+
+        def put_nowait(self, item: object) -> None:
+            if self.race_enabled:
+                try:
+                    super().put_nowait(item)
+                except queue.Full:
+                    release_first.set()
+                    assert empty_get_entered.wait(1)
+                    raise
+                return
+            super().put_nowait(item)
+
+        def get(self, block: bool = True, timeout: float | None = None) -> object:
+            if self.race_enabled and block and self.empty():
+                empty_get_entered.set()
+            return super().get(block, timeout)
+
+    class RaceTransport:
+        def send(self, to: str, subject: str, body: str) -> None:
+            if body == "first":
+                first_entered.set()
+                assert release_first.wait(1)
+            delivered.append(body)
+
+    mailer = BackgroundMailer(RaceTransport(), capacity=1)
+    race_queue = StopRaceQueue(maxsize=1)
+    mailer._queue = race_queue
+    mailer.start()
+    try:
+        mailer.send("first@example.com", SUBJECT, "first")
+        assert first_entered.wait(1)
+        mailer.send("queued@example.com", SUBJECT, "queued")
+        race_queue.race_enabled = True
+
+        started = time.monotonic()
+        mailer.stop()
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1
+        assert mailer.thread_count == 0
+        assert delivered == ["first", "queued"]
+
+        race_queue.race_enabled = False
+        mailer.start()
+        mailer.send("restarted@example.com", SUBJECT, "restarted")
+        mailer.stop()
+
+        assert delivered == ["first", "queued", "restarted"]
+        assert mailer.thread_count == 0
+    finally:
+        race_queue.race_enabled = False
+        mailer.stop()
 
 
 def test_smtp_mailer_rejects_multiple_addresses_before_transport(
