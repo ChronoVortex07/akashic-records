@@ -70,8 +70,13 @@ class AccountService:
         *,
         invite_id: str | None,
         link_user_id: str | None,
+        record_sign_in: bool = True,
     ) -> SignInOutcome:
-        """Resolve one asserted identity without committing the caller's transaction."""
+        """Resolve an identity without committing the caller's transaction.
+
+        Browser callers defer sign-in auditing until session issuance (web) or
+        PKCE code exchange (Obsidian), after this identity-resolution step.
+        """
 
         self._begin_write(conn)
         now = format_utc(self._clock.now())
@@ -94,13 +99,14 @@ class AccountService:
                 "UPDATE identities SET last_used_at = ? WHERE id = ?",
                 (now, identity_row["identity_id"]),
             )
-            self._audit.record(
-                conn,
-                action="auth.sign_in",
-                actor_user_id=user.id,
-                target_type="user",
-                target_id=user.id,
-            )
+            if record_sign_in:
+                self._audit.record(
+                    conn,
+                    action="auth.sign_in",
+                    actor_user_id=user.id,
+                    target_type="user",
+                    target_id=user.id,
+                )
             return outcome
 
         if link_user_id is not None:
@@ -216,13 +222,14 @@ class AccountService:
             )
             return SignInOutcome("pending", user)
 
-        self._audit.record(
-            conn,
-            action="auth.sign_in",
-            actor_user_id=user.id,
-            target_type="user",
-            target_id=user.id,
-        )
+        if record_sign_in:
+            self._audit.record(
+                conn,
+                action="auth.sign_in",
+                actor_user_id=user.id,
+                target_type="user",
+                target_id=user.id,
+            )
         return SignInOutcome("active", user)
 
     def create_owner(self, email: str, display_name: str) -> User:

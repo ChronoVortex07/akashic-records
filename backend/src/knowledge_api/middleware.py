@@ -16,6 +16,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 
 from .errors import ErrorCode, send_error
+from .web.security import error_page, is_html_path
 
 ASGIApp = Any
 _access = logging.getLogger("knowledge_api.access")
@@ -24,6 +25,15 @@ _errors = logging.getLogger("knowledge_api.error")
 
 def request_id_of(scope: dict[str, Any]) -> str:
     return scope.get("state", {}).get("request_id", "req_unknown")
+
+
+async def _request_error(
+    scope: dict[str, Any], send: Any, status: int, code: ErrorCode, message: str, request_id: str,
+) -> None:
+    if is_html_path(scope.get("path", "")):
+        await error_page(status)(scope, None, send)
+    else:
+        await send_error(send, status, code, message, request_id)
 
 
 class RequestContextMiddleware:
@@ -56,7 +66,7 @@ class RequestContextMiddleware:
             # Starlette's ServerErrorMiddleware already sent our 500 envelope and re-raised.
             _errors.exception("unhandled exception", extra={"request_id": request_id})
             if not status["sent"]:
-                await send_error(send_wrapper, 500, ErrorCode.INTERNAL_ERROR, "Internal server error", request_id)
+                await _request_error(scope, send_wrapper, 500, ErrorCode.INTERNAL_ERROR, "Internal server error", request_id)
         finally:
             # Path only: no query string, no headers, no body. Truncated against log spam.
             _access.info(
@@ -98,7 +108,7 @@ class TimeoutMiddleware:
         except TimeoutError:
             if started:
                 raise
-            await send_error(send, 503, ErrorCode.REQUEST_TIMEOUT, "Request processing timed out", request_id_of(scope))
+            await _request_error(scope, send, 503, ErrorCode.REQUEST_TIMEOUT, "Request processing timed out", request_id_of(scope))
 
 
 class BodyTooLarge(HTTPException):
@@ -123,10 +133,10 @@ class BodyLimitMiddleware:
                 try:
                     declared = int(value)
                 except ValueError:
-                    await send_error(send, 400, ErrorCode.BAD_REQUEST, "Invalid Content-Length header", rid)
+                    await _request_error(scope, send, 400, ErrorCode.BAD_REQUEST, "Invalid Content-Length header", rid)
                     return
                 if declared > self.max_bytes:
-                    await send_error(send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
+                    await _request_error(scope, send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
                     return
         received = 0
         started = False
@@ -153,7 +163,7 @@ class BodyLimitMiddleware:
         except BodyTooLarge:
             if started:
                 raise
-            await send_error(send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
+            await _request_error(scope, send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
 
     def _message(self) -> str:
         return f"Request body exceeds {self.max_bytes} bytes"

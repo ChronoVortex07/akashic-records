@@ -72,6 +72,10 @@ class Flow:
     invite_id: str | None
     email: str | None
     expires_at: str
+    oidc_provider: str | None = None
+    oidc_state: str | None = field(default=None, repr=False)
+    oidc_nonce: str | None = field(default=None, repr=False)
+    oidc_verifier: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -181,12 +185,59 @@ class SessionService:
         with self._db.connect() as conn:
             row = conn.execute(
                 """SELECT id_hash, client, purpose, link_user_id, code_challenge,
-                          client_state, device_name, platform, invite_id, email, expires_at
+                          client_state, device_name, platform, invite_id, email, expires_at,
+                          oidc_provider, oidc_state, oidc_nonce, oidc_verifier
                    FROM auth_flows WHERE id_hash = ? AND completed_at IS NULL
                      AND julianday(expires_at) > julianday(?)""",
                 (hash_credential(cookie_value), format_utc(self._clock.now())),
             ).fetchone()
         return None if row is None else Flow(**dict(row))
+
+    def set_flow_oidc(
+        self, flow: Flow, *, provider: str, state: str, nonce: str, verifier: str,
+    ) -> None:
+        """Bind an OIDC authorization attempt to this live browser flow."""
+        with self._db.connect() as conn:
+            changed = conn.execute(
+                """UPDATE auth_flows SET oidc_provider = ?, oidc_state = ?,
+                          oidc_nonce = ?, oidc_verifier = ?
+                   WHERE id_hash = ? AND completed_at IS NULL
+                     AND julianday(expires_at) > julianday(?)""",
+                (provider, state, nonce, verifier, flow.id_hash, format_utc(self._clock.now())),
+            ).rowcount
+        if changed != 1:
+            raise SessionError("invalid_grant")
+
+    def consume_flow_oidc(self, flow: Flow) -> bool:
+        """Claim the previously matched OIDC attempt once, before exchanging it."""
+        with self._db.connect() as conn:
+            return conn.execute(
+                """UPDATE auth_flows SET oidc_state = NULL, oidc_nonce = NULL,
+                          oidc_verifier = NULL, oidc_provider = NULL
+                   WHERE id_hash = ? AND oidc_state = ? AND completed_at IS NULL
+                     AND julianday(expires_at) > julianday(?)""",
+                (flow.id_hash, flow.oidc_state, format_utc(self._clock.now())),
+            ).rowcount == 1
+
+    def get_completed_obsidian_flow(self, cookie_value: str, code: str) -> Flow | None:
+        """Read display metadata only when both browser cookies match a live code."""
+        if not looks_like("kfl", cookie_value):
+            return None
+        with self._db.connect() as conn:
+            row = conn.execute(
+                """SELECT id_hash, client, purpose, link_user_id, code_challenge,
+                          client_state, device_name, platform, invite_id, email, expires_at,
+                          auth_code_hash
+                   FROM auth_flows WHERE id_hash = ? AND client = 'obsidian'
+                     AND completed_at IS NOT NULL AND auth_code_hash IS NOT NULL
+                     AND julianday(auth_code_expires_at) > julianday(?)""",
+                (hash_credential(cookie_value), format_utc(self._clock.now())),
+            ).fetchone()
+        if row is None or not hmac.compare_digest(row["auth_code_hash"], hash_credential(code)):
+            return None
+        values = dict(row)
+        del values["auth_code_hash"]
+        return Flow(**values)
 
     def complete_flow(self, flow: Flow, user: User) -> str | None:
         with self._refresh_lock:

@@ -14,6 +14,7 @@ from . import SERVICE_NAME, SUPPORTED_API_VERSIONS, __version__
 from .accounts.models import User
 from .accounts.sessions import DeviceSession, SessionError, TokenPair
 from .config import Settings
+from .client_key import client_key
 from .errors import ApiError, ErrorCode
 from .guards import device_session, public
 from .schemas import (
@@ -180,16 +181,7 @@ def build_v2_router(
     router = APIRouter(prefix="/v2", responses=_ERROR_RESPONSES)
 
     def token_rate_limit(request: Request) -> None:
-        header_value = (
-            request.headers.get(settings.client_ip_header)
-            if settings.client_ip_header
-            else None
-        )
-        if header_value is not None:
-            client_key = header_value.strip()[:64]
-        else:
-            client_key = request.client.host if request.client is not None else "unknown"
-        if not request.app.state.rate_limiter.allow(f"auth-token:{client_key}", 10, 60):
+        if not request.app.state.rate_limiter.allow(f"auth-token:{client_key(request, settings)}", 10, 60):
             raise ApiError(
                 429,
                 ErrorCode.RATE_LIMITED,

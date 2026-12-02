@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 
 from . import API_REVISION, API_VERSION, API_VERSION_HEADER, SERVICE_NAME, SUPPORTED_API_VERSIONS, __version__
 from .accounts.email_codes import EmailCodes
@@ -41,6 +42,8 @@ from .schemas import (
     ServiceInfo,
 )
 from .tokens import Principal, TokenStore, TokenStoreError
+from .web.auth_pages import build_auth_router
+from .web.security import WEB_ROOT, error_page, html_headers, is_html_path
 
 _log = logging.getLogger("knowledge_api")
 
@@ -121,18 +124,24 @@ def build_fastapi(
 
     @api.exception_handler(ApiError)
     async def _api_error(request: Request, exc: ApiError) -> Response:
+        if is_html_path(request.url.path):
+            return error_page(exc.status)
         return _json_error(request, exc.status, exc.code, exc.message, exc.headers or None, **exc.extra)
 
     @api.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError) -> Response:
+        if is_html_path(request.url.path):
+            return error_page(400)
         return _validation_response(request, exc.errors())
 
     @api.exception_handler(WebSessionRequired)
     async def _web_session_required(request: Request, exc: WebSessionRequired) -> Response:
-        return Response(status_code=303, headers={"Location": "/auth/start?client=web"})
+        return html_headers(Response(status_code=303, headers={"Location": "/auth/start?client=web"}))
 
     @api.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        if is_html_path(request.url.path):
+            return error_page(exc.status_code)
         mapping = {
             404: (ErrorCode.NOT_FOUND, "No such endpoint"),
             405: (ErrorCode.METHOD_NOT_ALLOWED, "Method not allowed for this endpoint"),
@@ -143,6 +152,8 @@ def build_fastapi(
 
     @api.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> Response:
+        if is_html_path(request.url.path):
+            return error_page(500)
         return _json_error(request, 500, ErrorCode.INTERNAL_ERROR, "Internal server error")
 
     # --- dependencies ---------------------------------------------------------------
@@ -235,6 +246,8 @@ def build_fastapi(
 
     api.include_router(v1)
     api.include_router(build_v2_router(settings, require_api_version))
+    api.include_router(build_auth_router(settings))
+    api.mount("/static", StaticFiles(directory=WEB_ROOT / "static"), name="static")
 
     default_openapi = api.openapi
 
@@ -286,6 +299,11 @@ def create_app(
         rate_limiter=rate_limiter,
         clock=app_clock,
     )
+    api.state.database = database
+    api.state.secret_key = secret_key
+    api.state.audit_log = audit_log
+    api.state.email_codes = email_codes
+    api.state.oidc_registry = oidc_registry
     app = RequestContextMiddleware(
         TimeoutMiddleware(BodyLimitMiddleware(api, settings.max_body_bytes), settings.request_timeout_s)
     )

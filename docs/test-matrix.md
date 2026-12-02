@@ -46,6 +46,11 @@ On 2026-12-02, Task 7's isolated scratch checks removed the guard from `GET /v2/
 `test_every_route_has_exactly_one_guard` fail (1 failed), and removed the user-ownership predicate from device
 revocation, making `test_deleting_another_users_device_matches_nonexistent` fail (1 failed). The real
 implementation was not mutated.
+On 2026-12-02, Task 8's isolated scratch check selected an OIDC flow by callback state alone, ignoring the
+browser's flow cookie, making `test_oidc_callback_with_foreign_state_is_rejected` fail (303 instead of 400;
+1 failed). A separate scratch check bypassed flow CSRF verification, making all eight variants of
+`test_form_without_flow_csrf_is_rejected` fail (email request and verification; missing, wrong, non-ASCII,
+and foreign-flow tokens). The real implementation was not mutated; its full backend suite passed 465 tests.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

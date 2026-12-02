@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Return to Obsidian{% endblock %}
+{% block head %}
+{% if flow %}<meta http-equiv="refresh" content="0;url={{ obsidian_url }}">{% endif %}
+{% endblock %}
+{% block content %}
+<h1>Return to Obsidian</h1>
+{% if flow %}
+<p>Signing in {{ flow.device_name }} ({{ flow.platform }}).</p>
+<p><a class="button" href="{{ obsidian_url }}">Open Obsidian</a></p>
+<p>If Obsidian does not open, enter this code there:</p>
+<p class="code">{{ code }}</p>
+<p>Only enter this code in Obsidian on your own device. Never share it with anyone.</p>
+{% else %}
+<p>This sign-in link has expired or was already used. Start again from Obsidian.</p>
+{% endif %}
+{% endblock %}

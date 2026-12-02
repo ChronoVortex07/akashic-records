@@ -40,5 +40,23 @@ def test_every_route_has_exactly_one_guard(app) -> None:
 
 def test_static_is_the_only_allowed_mount(app) -> None:
     mounts = [route for route in app.fastapi.routes if isinstance(route, Mount)]
-    assert len(mounts) <= 1
+    assert len(mounts) == 1
     assert all(route.path == "/static" for route in mounts)
+
+
+def test_auth_pages_are_present_and_public(app) -> None:
+    expected = {
+        ("GET", "/auth/start"), ("POST", "/auth/email"), ("GET", "/auth/email"),
+        ("POST", "/auth/email/verify"), ("GET", "/auth/oidc/{name}/start"),
+        ("GET", "/auth/oidc/{name}/callback"), ("GET", "/auth/done"),
+        ("GET", "/auth/waiting"), ("GET", "/auth/suspended"),
+        ("GET", "/auth/invite-required"), ("GET", "/terms"), ("GET", "/privacy"),
+    }
+    from knowledge_api.guards import public
+    found = set()
+    for route in walk_routes(app.fastapi.routes):
+        for method in route.methods:
+            if (method, route.path) in expected:
+                assert [d.call for d in walk_dependants(route.dependant) if d.call in GUARDS] == [public]
+                found.add((method, route.path))
+    assert found == expected
