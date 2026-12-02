@@ -132,6 +132,38 @@ class SessionService:
         self._grace_timer: _Timer | None = None
         self._grace_timer_deadline: datetime | None = None
         self._grace_timer_generation = 0
+        self._flow_cleanup_lock = threading.Lock()
+        self._last_flow_cleanup_at: datetime | None = None
+
+    def cleanup_expired_flows(self) -> int:
+        """Delete one old-flow batch, no more than once every five minutes."""
+
+        with self._flow_cleanup_lock:
+            now = self._clock.now()
+            if (
+                self._last_flow_cleanup_at is not None
+                and now < self._last_flow_cleanup_at + timedelta(seconds=300)
+            ):
+                return 0
+            cutoff = format_utc(now - timedelta(seconds=3600))
+            with self._db.connect() as conn:
+                conn.execute(
+                    """DELETE FROM auth_flows
+                       WHERE id_hash IN (
+                           SELECT id_hash FROM auth_flows
+                           WHERE julianday(expires_at) < julianday(?)
+                             AND (
+                                 auth_code_expires_at IS NULL
+                                 OR julianday(auth_code_expires_at) < julianday(?)
+                             )
+                           ORDER BY julianday(expires_at), id_hash
+                           LIMIT 500
+                       )""",
+                    (cutoff, cutoff),
+                )
+                deleted = conn.execute("SELECT changes()").fetchone()[0]
+            self._last_flow_cleanup_at = now
+            return int(deleted)
 
     def start_flow(
         self,

@@ -7,8 +7,10 @@ import html
 import json
 import logging
 import re
+import threading
+import time
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 from dataclasses import replace
 
@@ -17,9 +19,13 @@ from fastapi.testclient import TestClient
 from fastapi import Depends
 
 from knowledge_api.app import create_app
+from knowledge_api.accounts.mailer import BackgroundMailer
+from knowledge_api.accounts.models import UserStatus
+from knowledge_api.clock import format_utc
 from knowledge_api.credentials import hash_credential, keyed_hash
 from knowledge_api.guards import public
 from tests.fake_oidc import FakeOidcProvider
+from tests.test_accounts import insert_user
 
 FLOW = "__Host-kapi_flow"
 DONE = "__Host-kapi_done"
@@ -40,7 +46,8 @@ def site(settings, database, clock, mailer, tmp_path):
             providers = tmp_path / "providers.json"
             providers.write_text(json.dumps([
                 {"name": name, "display_name": display, "issuer": fake.issuer,
-                 "client_id": fake.client_id, "client_secret_file": str(secret)}
+                 "client_id": fake.client_id, "client_secret_file": str(secret),
+                 "trusted_for_linking": name == "company"}
                 for name, display in [("company", '<img src=x onerror="alert(1)">'),
                                       ("other", "Other provider")]
             ]))
@@ -55,12 +62,17 @@ def site(settings, database, clock, mailer, tmp_path):
         yield make
 
 
-def start(browser, **overrides):
+def start(browser, *, headers=None, **overrides):
     params = dict(client="obsidian", code_challenge=base64.urlsafe_b64encode(
         hashlib.sha256(VERIFIER.encode()).digest()).decode().rstrip("="),
         state=STATE, device_name="My phone", platform="android")
     params.update(overrides)
-    return browser.get("/auth/start", params=params, follow_redirects=False)
+    return browser.get(
+        "/auth/start",
+        params=params,
+        headers=headers,
+        follow_redirects=False,
+    )
 
 
 def csrf(client):
@@ -365,6 +377,195 @@ def test_email_client_limit_is_indistinguishable_and_uses_configured_header(site
     assert len(mailer.messages) == 12
 
 
+def test_auth_start_limit_is_per_client_and_precedes_database_writes(site):
+    app, client, _ = site(client_ip_header="x-client-ip")
+    headers = {"x-client-ip": "client-one"}
+    for _ in range(30):
+        assert start(client, headers=headers).status_code == 200
+
+    with app.database.connect() as conn:
+        before = "\n".join(conn.iterdump())
+    limited = start(client, headers=headers)
+    with app.database.connect() as conn:
+        after = "\n".join(conn.iterdump())
+
+    assert_html(limited, 429)
+    assert limited.headers["retry-after"] == "600"
+    assert after == before
+    assert start(client, headers={"x-client-ip": "client-two"}).status_code == 200
+
+
+def test_email_verify_limit_precedes_database_writes(site, mailer):
+    app, client, _ = site()
+    start(client)
+    client.post(
+        "/auth/email",
+        data={"email": "alex@example.com", "csrf": csrf(client)},
+    )
+    for _ in range(10):
+        response = client.post(
+            "/auth/email/verify",
+            data={"code": "000000", "csrf": csrf(client)},
+        )
+        assert_html(response, 400)
+
+    with app.database.connect() as conn:
+        before = "\n".join(conn.iterdump())
+    limited = client.post(
+        "/auth/email/verify",
+        data={"code": "000000", "csrf": csrf(client)},
+    )
+    with app.database.connect() as conn:
+        after = "\n".join(conn.iterdump())
+
+    assert_html(limited, 429)
+    assert limited.headers["retry-after"] == "600"
+    assert after == before
+
+
+def test_void_email_code_causes_no_more_database_writes(site, mailer):
+    app, client, _ = site()
+    start(client)
+    client.post(
+        "/auth/email",
+        data={"email": "alex@example.com", "csrf": csrf(client)},
+    )
+    for _ in range(5):
+        assert_html(client.post(
+            "/auth/email/verify",
+            data={"code": "000000", "csrf": csrf(client)},
+        ), 400)
+
+    with app.database.connect() as conn:
+        before = "\n".join(conn.iterdump())
+    assert_html(client.post(
+        "/auth/email/verify",
+        data={"code": "000000", "csrf": csrf(client)},
+    ), 400)
+    with app.database.connect() as conn:
+        after = "\n".join(conn.iterdump())
+
+    assert after == before
+
+
+def test_oidc_start_limit_precedes_database_writes(site):
+    app, client, _ = site()
+    start(client)
+    for _ in range(30):
+        assert client.get(
+            "/auth/oidc/company/start",
+            follow_redirects=False,
+        ).status_code == 302
+
+    with app.database.connect() as conn:
+        before = "\n".join(conn.iterdump())
+    limited = client.get("/auth/oidc/company/start", follow_redirects=False)
+    with app.database.connect() as conn:
+        after = "\n".join(conn.iterdump())
+
+    assert_html(limited, 429)
+    assert limited.headers["retry-after"] == "600"
+    assert after == before
+
+
+def test_oidc_callback_limit_precedes_database_writes(site):
+    app, client, _ = site()
+    start(client)
+    query = oidc_start(client)
+    params = {"state": "wrong-state", "code": "provider-code"}
+    for _ in range(30):
+        assert_html(client.get(
+            "/auth/oidc/company/callback",
+            params=params,
+            follow_redirects=False,
+        ), 400)
+
+    with app.database.connect() as conn:
+        before = "\n".join(conn.iterdump())
+    limited = client.get(
+        "/auth/oidc/company/callback",
+        params=params,
+        follow_redirects=False,
+    )
+    with app.database.connect() as conn:
+        after = "\n".join(conn.iterdump())
+
+    assert_html(limited, 429)
+    assert limited.headers["retry-after"] == "600"
+    assert after == before
+    assert query["state"]
+
+
+def test_auth_start_cleanup_is_bounded_clock_driven_and_preserves_live_codes(
+    site, clock
+):
+    app, client, _ = site()
+    cutoff = clock.now() - timedelta(seconds=3600)
+    stale = format_utc(cutoff - timedelta(seconds=1))
+    boundary = format_utc(cutoff)
+    future = format_utc(clock.now() + timedelta(seconds=60))
+    created = format_utc(clock.now() - timedelta(days=1))
+    with app.database.connect() as conn:
+        conn.executemany(
+            """INSERT INTO auth_flows
+               (id_hash, client, purpose, created_at, expires_at)
+               VALUES (?, 'web', 'sign_in', ?, ?)""",
+            [(f"stale-{number:03d}", created, stale) for number in range(501)],
+        )
+        conn.execute(
+            """INSERT INTO auth_flows
+               (id_hash, client, purpose, created_at, expires_at)
+               VALUES ('expires-boundary', 'web', 'sign_in', ?, ?)""",
+            (created, boundary),
+        )
+        conn.execute(
+            """INSERT INTO auth_flows
+               (id_hash, client, purpose, created_at, expires_at,
+                auth_code_hash, auth_code_expires_at)
+               VALUES ('code-boundary', 'web', 'sign_in', ?, ?, 'boundary-hash', ?)""",
+            (created, stale, boundary),
+        )
+        conn.execute(
+            """INSERT INTO auth_flows
+               (id_hash, client, purpose, created_at, expires_at,
+                auth_code_hash, auth_code_expires_at)
+               VALUES ('live-code', 'web', 'sign_in', ?, ?, 'live-hash', ?)""",
+            (created, stale, future),
+        )
+
+    assert client.get("/auth/start?client=web").status_code == 200
+    with app.database.connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM auth_flows WHERE id_hash LIKE 'stale-%'"
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM auth_flows WHERE id_hash IN "
+            "('expires-boundary', 'code-boundary', 'live-code')"
+        ).fetchone()[0] == 3
+        conn.execute(
+            """INSERT INTO auth_flows
+               (id_hash, client, purpose, created_at, expires_at)
+               VALUES ('late-stale', 'web', 'sign_in', ?, ?)""",
+            (created, stale),
+        )
+
+    assert client.get("/auth/start?client=web").status_code == 200
+    with app.database.connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM auth_flows WHERE id_hash = 'late-stale'"
+        ).fetchone()[0] == 1
+
+    clock.advance(300)
+    assert client.get("/auth/start?client=web").status_code == 200
+    with app.database.connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM auth_flows WHERE id_hash = 'late-stale'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM auth_flows WHERE id_hash = 'live-code'"
+        ).fetchone()[0] == 1
+
+
 def test_invalid_email_rerenders_without_echo(site, mailer):
     _, client, _ = site()
     start(client)
@@ -438,6 +639,40 @@ def test_link_requires_current_session_and_binds_user(site, mailer):
         assert conn.execute("SELECT user_id FROM identities WHERE subject = 'second@example.com'").fetchone()[0] == session.user_id
 
 
+def test_link_keeps_existing_browser_session_and_logout_revokes_it(site, mailer):
+    app, client, _ = site()
+    client.get("/auth/start?client=web")
+    email_sign_in(client, mailer, "first@example.com")
+    original_cookie = client.cookies[SESSION]
+    original_session = app.session_service.get_web_session(original_cookie)
+    assert original_session is not None
+
+    client.get("/auth/start?purpose=link")
+    linked = email_sign_in(client, mailer, "second@example.com")
+
+    assert linked.status_code == 303 and linked.headers["location"] == "/account"
+    assert not any(
+        value.startswith(SESSION + "=")
+        for value in linked.headers.get_list("set-cookie")
+    )
+    assert client.cookies[SESSION] == original_cookie
+    assert app.session_service.get_web_session(original_cookie) is not None
+    from knowledge_api.web.security import csrf_token
+    signed_out = client.post(
+        "/account/sign-out",
+        data={"csrf": csrf_token(original_session)},
+        follow_redirects=False,
+    )
+    assert signed_out.status_code == 303
+    assert app.session_service.get_web_session(original_cookie) is None
+    with app.database.connect() as conn:
+        assert conn.execute(
+            """SELECT count(*) FROM web_sessions
+               WHERE user_id = ? AND revoked_at IS NULL""",
+            (original_session.user_id,),
+        ).fetchone()[0] == 0
+
+
 def test_flow_and_web_csrf_helpers_are_bound_and_constant_time_safe(site):
     from knowledge_api.web.security import csrf_token, check_csrf
     app, _, _ = site()
@@ -490,6 +725,47 @@ def test_suspended_user_is_denied_and_audited(site, mailer):
     event = app.audit_log.page(before_seq=None)[0]
     assert event.action == "auth.sign_in_denied"
     assert event.details == {"reason": "suspended", "client": "obsidian"}
+
+
+@pytest.mark.parametrize("join_mode", ["open", "approval", "invite"])
+@pytest.mark.parametrize("method", ["email", "google"])
+def test_unknown_trusted_identity_cannot_bypass_suspension(
+    site, mailer, clock, join_mode, method
+):
+    app, client, fake = site(join_mode=join_mode)
+    suspended = insert_user(
+        app.database,
+        clock,
+        "suspended-user",
+        email="alex@example.com",
+        status=UserStatus.SUSPENDED,
+    )
+    start(client)
+    if method == "email":
+        response = email_sign_in(client, mailer, " Alex@Example.COM ")
+    else:
+        query = oidc_start(client)
+        fake.claim_overrides.update({
+            "nonce": query["nonce"][0],
+            "email": " Alex@Example.COM ",
+            "email_verified": True,
+        })
+        response = client.get(
+            "/auth/oidc/company/callback",
+            params={"state": query["state"][0], "code": "provider-code"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/auth/suspended"
+    no_sessions(app)
+    with app.database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM users").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM identities").fetchone()[0] == 0
+    event = app.audit_log.page(before_seq=None)[0]
+    assert event.action == "auth.sign_in_denied"
+    assert event.actor_user_id == suspended.id
+    assert event.target_type == "user" and event.target_id == suspended.id
 
 
 @pytest.mark.parametrize("failure", ["conflict", "revoked", "different_user"])
@@ -630,6 +906,73 @@ def test_browser_form_body_limit_also_applies_to_streams(site):
         yield b"x" * 1025
     assert_html(client.post("/auth/email", content=chunks(), headers={
         "Content-Type": "application/x-www-form-urlencoded"}), 413)
+
+
+def test_slow_mail_delivery_runs_after_the_request_deadline(
+    settings, database, clock
+):
+    delivered = threading.Event()
+
+    class SlowMailer:
+        def __init__(self) -> None:
+            self.messages = []
+
+        def send(self, to: str, subject: str, body: str) -> None:
+            time.sleep(0.35)
+            self.messages.append((to, subject, body))
+            delivered.set()
+
+    slow = SlowMailer()
+    queued = BackgroundMailer(slow)
+    app = create_app(
+        replace(
+            settings,
+            join_mode="open",
+            public_url="https://testserver",
+            request_timeout_s=0.1,
+        ),
+        clock=clock,
+        mailer=queued,
+    )
+    with TestClient(
+        app,
+        base_url="https://testserver",
+        raise_server_exceptions=False,
+    ) as browser:
+        browser.get("/auth/start?client=web")
+        started = time.monotonic()
+        response = browser.post(
+            "/auth/email",
+            data={"email": "slow@example.com", "csrf": csrf(browser)},
+            follow_redirects=False,
+        )
+        elapsed = time.monotonic() - started
+        assert response.status_code == 303
+        assert response.headers["location"] == "/auth/email"
+        assert elapsed < 0.2
+        assert delivered.wait(1)
+        assert len(slow.messages) == 1
+        assert queued.thread_count == 1
+    assert queued.thread_count == 0
+
+
+def test_slow_oidc_transport_exhausts_request_budget_without_late_credentials(site):
+    app, client, fake = site(request_timeout_s=0.1)
+    start(client)
+    query = oidc_start(client)
+    fake.delays["/token"] = 0.2
+    fake.claim_overrides["nonce"] = query["nonce"][0]
+
+    response = client.get(
+        "/auth/oidc/company/callback",
+        params={"state": query["state"][0], "code": "provider-code"},
+        follow_redirects=False,
+    )
+    time.sleep(0.25)
+
+    assert_html(response, response.status_code)
+    assert response.status_code in {400, 503}
+    no_sessions(app)
 
 
 def test_unexpected_errors_and_timeouts_are_html(site):

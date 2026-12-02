@@ -83,6 +83,13 @@ with 8 live tests skipped, lint 0 errors, both TypeScript projects, and the brow
 On 2026-12-02, Task 14 copied the real server log to the live harness's scratch directory and injected a
 synthetic line containing a six-digit value after `code`; the extended credential scan rejected that copy while
 accepting the unchanged real log. The real image run passed all 9 live tests.
+On 2026-12-02, the final backend fix wave's isolated scratch check dropped the explicit verifying TLS context
+from `SMTP.starttls`, making both `test_smtp_mailer_reads_password_at_construction_and_uses_email_message` and
+`test_smtp_tls_failure_aborts_before_login_or_delivery` fail (2 failed). A separate scratch copy removed the
+suspended-email denial, making all six email/Google × open/approval/invite variants of
+`test_trusted_unknown_identity_matching_suspended_user_is_denied_without_writes` fail (6 failed). The unchanged
+real implementation passed the 623-test focused backend set and the full 883-test backend suite; the live e2e
+suite passed 9/9 with a clean server-log scan. Neither mutation touched the real tree.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

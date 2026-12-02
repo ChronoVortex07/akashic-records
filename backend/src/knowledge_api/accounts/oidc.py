@@ -8,6 +8,8 @@ import json
 import logging
 import math
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -80,6 +82,18 @@ class _CachedDiscovery:
 class _CachedJwks:
     fetched_at: datetime
     value: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _Budget:
+    deadline: float
+    monotonic: Callable[[], float] = field(repr=False)
+
+    def remaining(self) -> float:
+        remaining = self.deadline - self.monotonic()
+        if remaining <= 0:
+            raise _OidcFailure("OIDC request budget exhausted")
+        return remaining
 
 
 def _config_problem(index: int, detail: str) -> ConfigError:
@@ -205,11 +219,14 @@ class OidcRegistry:
         providers: list[OidcProvider],
         http: httpx2.Client,
         clock: Clock,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._providers = list(providers)
         self._by_name = {provider.name: provider for provider in providers}
         self._http = http
         self._clock = clock
+        self._monotonic = monotonic
         self._discovery_cache: dict[str, _CachedDiscovery] = {}
         self._jwks_cache: dict[str, _CachedJwks] = {}
 
@@ -229,9 +246,11 @@ class OidcRegistry:
         nonce: str,
         code_challenge: str,
         redirect_uri: str,
+        deadline: float | None = None,
     ) -> str:
+        budget = self._budget(deadline)
         try:
-            discovery = self._discovery(provider)
+            discovery = self._discovery(provider, budget)
             query = urlencode(
                 {
                     "response_type": "code",
@@ -248,6 +267,7 @@ class OidcRegistry:
             authorization_url = (
                 f"{discovery.authorization_endpoint}{separator}{query}"
             )
+            budget.remaining()
         except Exception as failure:
             public_error = self._public_error(
                 provider, "authorization", failure
@@ -264,9 +284,11 @@ class OidcRegistry:
         code_verifier: str,
         nonce: str,
         redirect_uri: str,
+        deadline: float | None = None,
     ) -> VerifiedIdentity:
+        budget = self._budget(deadline)
         try:
-            discovery = self._discovery(provider)
+            discovery = self._discovery(provider, budget)
             form = {
                 "grant_type": "authorization_code",
                 "code": code,
@@ -292,6 +314,7 @@ class OidcRegistry:
                 discovery.token_endpoint,
                 data=form,
                 headers=headers,
+                budget=budget,
             )
             id_token = token_document.get("id_token")
             if not isinstance(id_token, str) or not id_token:
@@ -310,9 +333,9 @@ class OidcRegistry:
             if kid is not None and not isinstance(kid, str):
                 raise _OidcFailure("ID token key ID is invalid")
 
-            jwks = self._jwks(provider, discovery)
+            jwks = self._jwks(provider, discovery, budget)
             if isinstance(kid, str) and not self._contains_kid(jwks, kid):
-                jwks = self._jwks(provider, discovery, force=True)
+                jwks = self._jwks(provider, discovery, budget, force=True)
             try:
                 key_set = KeySet.import_key_set(jwks)
                 decoded = jwt.decode(
@@ -326,6 +349,7 @@ class OidcRegistry:
             if not isinstance(claims, dict):
                 raise _OidcFailure("ID token claims are invalid")
             identity = self._identity(provider, claims, nonce)
+            budget.remaining()
         except Exception as failure:
             public_error = self._public_error(provider, "completion", failure)
         else:
@@ -346,7 +370,14 @@ class OidcRegistry:
         )
         return OidcError(f"Sign-in with {provider.display_name} failed")
 
-    def _discovery(self, provider: OidcProvider) -> _Discovery:
+    def _budget(self, deadline: float | None) -> _Budget:
+        own_deadline = self._monotonic() + _HTTP_TIMEOUT_SECONDS
+        if deadline is not None and math.isfinite(deadline):
+            own_deadline = min(own_deadline, deadline)
+        return _Budget(own_deadline, self._monotonic)
+
+    def _discovery(self, provider: OidcProvider, budget: _Budget) -> _Discovery:
+        budget.remaining()
         now = self._clock.now()
         cached = self._discovery_cache.get(provider.name)
         if cached is not None and cached.fetched_at + _CACHE_LIFETIME > now:
@@ -355,6 +386,7 @@ class OidcRegistry:
         document = self._request_json(
             "GET",
             f"{provider.issuer}/.well-known/openid-configuration",
+            budget=budget,
         )
         if document.get("issuer") != provider.issuer:
             raise _OidcFailure("discovery issuer does not match")
@@ -402,6 +434,7 @@ class OidcRegistry:
         self,
         provider: OidcProvider,
         discovery: _Discovery,
+        budget: _Budget,
         *,
         force: bool = False,
     ) -> dict[str, Any]:
@@ -413,7 +446,7 @@ class OidcRegistry:
             and cached.fetched_at + _CACHE_LIFETIME > now
         ):
             return cached.value
-        document = self._request_json("GET", discovery.jwks_uri)
+        document = self._request_json("GET", discovery.jwks_uri, budget=budget)
         keys = document.get("keys")
         if not isinstance(keys, list):
             raise _OidcFailure("JWKS is invalid")
@@ -427,14 +460,16 @@ class OidcRegistry:
         *,
         data: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
+        budget: _Budget,
     ) -> dict[str, Any]:
         try:
+            timeout = budget.remaining()
             with self._http.stream(
                 method,
                 url,
                 data=data,
                 headers=headers,
-                timeout=_HTTP_TIMEOUT_SECONDS,
+                timeout=timeout,
                 follow_redirects=False,
             ) as response:
                 if not 200 <= response.status_code < 300:
@@ -451,6 +486,8 @@ class OidcRegistry:
                     body.extend(chunk)
                     if len(body) > _MAX_RESPONSE_BYTES:
                         raise _OidcFailure("OIDC response is too large")
+                    budget.remaining()
+            budget.remaining()
         except _OidcFailure:
             raise
         except Exception as exc:
@@ -461,6 +498,7 @@ class OidcRegistry:
             raise _OidcFailure("OIDC endpoint returned invalid JSON") from exc
         if not isinstance(document, dict):
             raise _OidcFailure("OIDC endpoint returned invalid JSON")
+        budget.remaining()
         return document
 
     @staticmethod

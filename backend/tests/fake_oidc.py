@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
@@ -59,6 +60,7 @@ class FakeOidcProvider:
         self.jwks_documents: list[dict[str, Any]] = [self.default_jwks]
         self.response_status = 200
         self.response_body: bytes | None = None
+        self.delays: dict[str, float] = {}
 
     @property
     def default_jwks(self) -> dict[str, Any]:
@@ -122,6 +124,9 @@ class FakeOidcProvider:
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
         path = request.url.path
+        delay = self.delays.get(path)
+        if delay is not None:
+            time.sleep(delay)
         if path == "/tenant/.well-known/openid-configuration":
             self.discovery_count += 1
             return self._response(self.discovery())

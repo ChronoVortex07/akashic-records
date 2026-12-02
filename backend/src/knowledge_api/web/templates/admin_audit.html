@@ -5,13 +5,19 @@
 <nav><a href="/admin">Requests</a> · <a href="/admin/users">Users</a> · <a href="/admin/invites">Invites</a> · <a href="/account">Account</a></nav>
 {% if events %}
 <table>
-  <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Details</th></tr></thead>
+  <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Device</th><th>Details</th></tr></thead>
   <tbody>
   {% for event in events %}
     <tr>
       <td>{{ event.at }}</td>
       <td>{% if event.actor_user_id %}{{ actor_names.get(event.actor_user_id, "Deleted user") }}{% else %}System{% endif %}</td>
-      <td>{{ event.action }}{% if event.target_type %}<br>{{ event.target_type }}{% endif %}</td>
+      <td>{{ event.action }}</td>
+      <td>
+        {% if event.target_type %}{{ event.target_type }}{% endif %}
+        {% if event.target_id %}<br><code>{{ event.target_id }}</code>{% endif %}
+        {% if event.target_type == "user" and event.target_id in target_names %}<br>{{ target_names[event.target_id] }}{% endif %}
+      </td>
+      <td>{% if event.device_session_id %}<code>{{ event.device_session_id }}</code>{% endif %}</td>
       <td><code>{{ details(event) }}</code></td>
     </tr>
   {% endfor %}

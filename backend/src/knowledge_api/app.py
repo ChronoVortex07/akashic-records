@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,7 +17,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import API_REVISION, API_VERSION, API_VERSION_HEADER, SERVICE_NAME, SUPPORTED_API_VERSIONS, __version__
 from .accounts.email_codes import EmailCodes
-from .accounts.mailer import Mailer, build_mailer
+from .accounts.mailer import BackgroundMailer, Mailer, build_mailer
 from .accounts.oidc import OidcRegistry, load_providers
 from .accounts.service import AccountService
 from .accounts.sessions import SessionService
@@ -113,6 +114,7 @@ def build_fastapi(
     session_service: SessionService | None = None,
     rate_limiter: RateLimiter | None = None,
     clock: Clock | None = None,
+    lifespan: Any = None,
 ) -> FastAPI:
     api = FastAPI(
         title="knowledge-api",
@@ -121,6 +123,7 @@ def build_fastapi(
         docs_url="/docs" if settings.expose_docs else None,
         redoc_url=None,
         openapi_url="/openapi.json" if settings.expose_docs else None,
+        lifespan=lifespan,
     )
     api.state.account_service = account_service
     api.state.session_service = session_service
@@ -292,7 +295,27 @@ def create_app(
     secret_key = load_secret_key(settings.secret_key_file)
     store = store if store is not None else TokenStore(settings.tokens_file)
     rate_limiter = RateLimiter(app_clock)
-    app_mailer = mailer if mailer is not None else build_mailer(settings)
+    background_mailer: BackgroundMailer | None
+    if mailer is None:
+        background_mailer = BackgroundMailer(build_mailer(settings))
+        app_mailer: Mailer = background_mailer
+    elif isinstance(mailer, BackgroundMailer):
+        background_mailer = mailer
+        app_mailer = mailer
+    else:
+        background_mailer = None
+        app_mailer = mailer
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if background_mailer is not None:
+            background_mailer.start()
+        try:
+            yield
+        finally:
+            if background_mailer is not None:
+                background_mailer.stop()
+
     audit_log = AuditLog(database, app_clock)
     account_service = AccountService(database, audit_log, app_clock, settings)
     session_service = SessionService(database, audit_log, app_clock)
@@ -307,6 +330,7 @@ def create_app(
         session_service=session_service,
         rate_limiter=rate_limiter,
         clock=app_clock,
+        lifespan=lifespan,
     )
     api.state.database = database
     api.state.secret_key = secret_key

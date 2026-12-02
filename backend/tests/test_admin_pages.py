@@ -440,11 +440,33 @@ def test_audit_page_shows_actions_actor_names_and_escaped_details(site) -> None:
         csrf,
         quota_gib="2",
     )
+    with app.database.connect() as connection:
+        app.audit_log.record(
+            connection,
+            action="hostile.details",
+            actor_user_id=owner.id,
+            device_session_id='device-<img src=x onerror="alert(3)">',
+            target_type="user",
+            target_id=member.id,
+            details={"message": '<img src=x onerror="alert(4)">'},
+        )
+        app.audit_log.record(
+            connection,
+            action="deleted.target",
+            actor_user_id=owner.id,
+            target_type="user",
+            target_id="deleted-<target>",
+        )
 
     audit = client.get("/admin/audit", headers=_headers(cookie))
     assert audit.status_code == 200
     assert "user.quota_changed" in audit.text
     assert "Owner &lt;script&gt;" in audit.text
+    assert member.id in audit.text and member.display_name in audit.text
+    assert "device-&lt;img src=x onerror=&#34;alert(3)&#34;&gt;" in audit.text
+    assert "deleted-&lt;target&gt;" in audit.text
+    assert "&lt;img src=x onerror=" in audit.text and "alert(4)" in audit.text
+    assert '<img src=x onerror="alert(4)">' not in audit.text
     assert "<script>" not in audit.text
 
 

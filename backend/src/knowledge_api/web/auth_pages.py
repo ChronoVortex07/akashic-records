@@ -34,6 +34,17 @@ def _redirect(path: str, status_code: int = 303) -> Response:
     return html_headers(RedirectResponse(path, status_code=status_code))
 
 
+def _rate_limited() -> Response:
+    response = error_page(429)
+    response.headers["Retry-After"] = "600"
+    return response
+
+
+def _allow_route(request: Request, settings: Settings, name: str, limit: int) -> bool:
+    key = client_key(request, settings)
+    return request.app.state.rate_limiter.allow(f"{name}:{key}", limit, 600)
+
+
 def _flow(request: Request) -> Flow:
     flow = request.app.state.session_service.get_flow(request.cookies.get(FLOW_COOKIE, ""))
     if flow is None:
@@ -60,6 +71,8 @@ def _denied(request: Request, flow: Flow, reason: str, user_id: str | None = Non
     with request.app.state.database.connect() as conn:
         request.app.state.audit_log.record(
             conn, action="auth.sign_in_denied", actor_user_id=user_id,
+            target_type="user" if user_id is not None else None,
+            target_id=user_id,
             details={"reason": reason, "client": flow.client},
         )
 
@@ -90,11 +103,13 @@ def _finish(request: Request, flow: Flow, identity: VerifiedIdentity) -> Respons
     try:
         code = services.session_service.complete_flow(flow, outcome.user)
         if flow.client == "web":
-            cookie, _ = services.session_service.start_web_session(outcome.user.id)
             response = _redirect("/account")
-            set_session_cookie(response, cookie)
             clear_cookie(response, FLOW_COOKIE)
             clear_cookie(response, DONE_COOKIE)
+            if flow.purpose == "link":
+                return response
+            cookie, _ = services.session_service.start_web_session(outcome.user.id)
+            set_session_cookie(response, cookie)
             with services.database.connect() as conn:
                 services.audit_log.record(
                     conn, action="auth.sign_in", actor_user_id=outcome.user.id,
@@ -124,6 +139,8 @@ def build_auth_router(settings: Settings) -> APIRouter:
         client = params.get("client", "web")
         if client not in {"obsidian", "web"} or purpose not in {"sign_in", "link"}:
             return error_page()
+        if not _allow_route(request, settings, "auth-start", 30):
+            return _rate_limited()
         link_user_id = None
         if purpose == "link":
             context = _web_context(request)
@@ -135,6 +152,7 @@ def build_auth_router(settings: Settings) -> APIRouter:
             return error_page()
         invite_id = request.app.state.account_service.find_invite(params.get("invite", ""))
         try:
+            request.app.state.session_service.cleanup_expired_flows()
             cookie = request.app.state.session_service.start_flow(
                 client=client, purpose=purpose, code_challenge=params.get("code_challenge"),
                 client_state=params.get("state"), device_name=params.get("device_name"),
@@ -166,9 +184,15 @@ def build_auth_router(settings: Settings) -> APIRouter:
     @router.post("/auth/email/verify")
     def verify_email(request: Request, form: dict[str, str] = Depends(read_form)) -> Response:
         flow = _form_flow(request, form)
-        identity = request.app.state.email_codes.verify(flow, form.get("code", ""))
+        if not _allow_route(request, settings, "email-verify", 10):
+            return _rate_limited()
+        identity, attempted = request.app.state.email_codes.verify_attempt(
+            flow,
+            form.get("code", ""),
+        )
         if identity is None:
-            _denied(request, flow, "invalid_grant")
+            if attempted:
+                _denied(request, flow, "invalid_grant")
             return page("email_code.html", status_code=400, invalid_code=True,
                         csrf=flow_csrf_token(request.app.state.secret_key, request.cookies[FLOW_COOKIE]))
         return _finish(request, flow, identity)
@@ -176,6 +200,8 @@ def build_auth_router(settings: Settings) -> APIRouter:
     @router.get("/auth/oidc/{name}/start")
     def oidc_start(name: str, request: Request) -> Response:
         flow = _flow(request)
+        if not _allow_route(request, settings, "oidc-start", 30):
+            return _rate_limited()
         registry = request.app.state.oidc_registry
         provider = registry.get(name)
         if provider is None or not settings.public_url:
@@ -184,7 +210,8 @@ def build_auth_router(settings: Settings) -> APIRouter:
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
         try:
             url = registry.authorization_url(provider, state=state, nonce=nonce,
-                code_challenge=challenge, redirect_uri=f"{settings.public_url}/auth/oidc/{name}/callback")
+                code_challenge=challenge, redirect_uri=f"{settings.public_url}/auth/oidc/{name}/callback",
+                deadline=getattr(request.state, "request_deadline", None))
             request.app.state.session_service.set_flow_oidc(
                 flow, provider=name, state=state, nonce=nonce, verifier=verifier,
             )
@@ -196,6 +223,8 @@ def build_auth_router(settings: Settings) -> APIRouter:
     @router.get("/auth/oidc/{name}/callback")
     def oidc_callback(name: str, request: Request) -> Response:
         flow = _flow(request)
+        if not _allow_route(request, settings, "oidc-callback", 30):
+            return _rate_limited()
         params = request.query_params
         registry = request.app.state.oidc_registry
         provider = registry.get(name)
@@ -214,7 +243,8 @@ def build_auth_router(settings: Settings) -> APIRouter:
         try:
             identity = registry.complete(provider, code=params["code"],
                 code_verifier=flow.oidc_verifier, nonce=flow.oidc_nonce,
-                redirect_uri=f"{settings.public_url}/auth/oidc/{name}/callback")
+                redirect_uri=f"{settings.public_url}/auth/oidc/{name}/callback",
+                deadline=getattr(request.state, "request_deadline", None))
         except OidcError:
             _denied(request, flow, "invalid_grant")
             return error_page()

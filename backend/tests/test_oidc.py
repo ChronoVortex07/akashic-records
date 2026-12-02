@@ -613,20 +613,53 @@ def test_authorization_url_rejects_oversize_valid_discovery(
         )
 
 
-def test_all_oidc_http_requests_have_eight_second_timeouts() -> None:
+def test_all_oidc_http_requests_share_one_eight_second_budget() -> None:
     fake = FakeOidcProvider(FakeClock())
     provider = _provider(fake)
 
     _complete(OidcRegistry([provider], fake.client(), fake.clock), provider)
 
     assert fake.requests
-    for request in fake.requests:
+    timeouts = [request.extensions["timeout"]["read"] for request in fake.requests]
+    assert all(0 < timeout <= 8.0 for timeout in timeouts)
+    assert timeouts == sorted(timeouts, reverse=True)
+    for request, timeout in zip(fake.requests, timeouts, strict=True):
         assert request.extensions["timeout"] == {
-            "connect": 8.0,
-            "read": 8.0,
-            "write": 8.0,
-            "pool": 8.0,
+            "connect": timeout,
+            "read": timeout,
+            "write": timeout,
+            "pool": timeout,
         }
+
+
+def test_oidc_total_budget_exhaustion_is_a_safe_error() -> None:
+    fake = FakeOidcProvider(FakeClock())
+    provider = _provider(fake)
+    elapsed = 0.0
+
+    def monotonic() -> float:
+        return elapsed
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal elapsed
+        elapsed += 3.0
+        return fake.handler(request)
+
+    registry = OidcRegistry(
+        [provider],
+        httpx2.Client(transport=httpx2.MockTransport(handler)),
+        fake.clock,
+        monotonic=monotonic,
+    )
+
+    with pytest.raises(OidcError):
+        _complete(registry, provider)
+
+    assert [request.extensions["timeout"]["read"] for request in fake.requests] == [
+        8.0,
+        5.0,
+        2.0,
+    ]
 
 
 def test_failures_log_only_safe_metadata(

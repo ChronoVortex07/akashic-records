@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import re
+import ssl
 import stat
+import threading
 from dataclasses import replace
 from datetime import timedelta
 from email.message import EmailMessage
@@ -14,6 +16,7 @@ import pytest
 from knowledge_api.accounts import email_codes
 from knowledge_api.accounts.email_codes import EmailCodes
 from knowledge_api.accounts.mailer import (
+    BackgroundMailer,
     FileMailer,
     MemoryMailer,
     NullMailer,
@@ -165,7 +168,7 @@ def test_verify_uses_current_database_fields_and_returns_identity(
     assert row["email_code_attempts"] == 1
     assert row["email_code_hash"] is None
     assert service.verify(flow, "234567") is None
-    assert flow_row(db, flow)["email_code_attempts"] == 2
+    assert flow_row(db, flow)["email_code_attempts"] == 1
 
 
 def test_request_replaces_code_and_resets_attempts(
@@ -199,7 +202,28 @@ def test_sixth_attempt_fails_even_with_right_code(
         assert service.verify(flow, "000000") is None
     assert service.verify(flow, "654321") is None
 
-    assert flow_row(db, flow)["email_code_attempts"] == 6
+    row = flow_row(db, flow)
+    assert row["email_code_attempts"] == 5
+    assert row["email_code_hash"] is None
+
+
+def test_attempt_after_exhaustion_writes_nothing(
+    db: Database, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = insert_flow(db, clock)
+    service, _ = make_service(db, clock)
+    monkeypatch.setattr(email_codes, "new_email_code", lambda: "654321")
+    service.request(flow, "alex@example.com")
+    for _ in range(5):
+        assert service.verify(flow, "000000") is None
+
+    with db.connect() as conn:
+        before = "\n".join(conn.iterdump())
+    assert service.verify(flow, "654321") is None
+    with db.connect() as conn:
+        after = "\n".join(conn.iterdump())
+
+    assert after == before
 
 
 @pytest.mark.parametrize("malformed", ["", "12345", "1234567", "12x456", "１２３４５６"])
@@ -374,6 +398,9 @@ def test_smtp_mailer_reads_password_at_construction_and_uses_email_message(
 
     smtp_factory.assert_called_once_with("smtp.example.com", 2525, timeout=8)
     smtp.starttls.assert_called_once()
+    tls_context = smtp.starttls.call_args.kwargs["context"]
+    assert tls_context.verify_mode == ssl.CERT_REQUIRED
+    assert tls_context.check_hostname is True
     smtp.login.assert_called_once_with("mailer-user", "super-secret-password")
     message = smtp.send_message.call_args.args[0]
     assert isinstance(message, EmailMessage)
@@ -385,6 +412,71 @@ def test_smtp_mailer_reads_password_at_construction_and_uses_email_message(
         message, to_addrs=["alex@example.com"]
     )
     assert "super-secret-password" not in repr(mailer)
+
+
+def test_smtp_tls_failure_aborts_before_login_or_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    password_file = tmp_path / "smtp-password"
+    password_file.write_text("super-secret-password\n")
+    settings = Settings(
+        email_backend="smtp",
+        smtp_host="smtp.example.com",
+        smtp_username="mailer-user",
+        smtp_password_file=password_file,
+        smtp_from="records@example.com",
+        smtp_starttls=True,
+    )
+    smtp = MagicMock()
+    smtp.__enter__.return_value = smtp
+    smtp.starttls.side_effect = ssl.SSLError("certificate verify failed")
+    monkeypatch.setattr(
+        "knowledge_api.accounts.mailer.smtplib.SMTP",
+        MagicMock(return_value=smtp),
+    )
+
+    with pytest.raises(ssl.SSLError):
+        SmtpMailer(settings).send("alex@example.com", SUBJECT, "Message body")
+
+    tls_context = smtp.starttls.call_args.kwargs["context"]
+    assert tls_context.verify_mode == ssl.CERT_REQUIRED
+    assert tls_context.check_hostname is True
+    smtp.login.assert_not_called()
+    smtp.send_message.assert_not_called()
+
+
+def test_background_mailer_has_one_bounded_sender_and_sanitized_overflow_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingMailer:
+        def send(self, to: str, subject: str, body: str) -> None:
+            entered.set()
+            assert release.wait(2)
+
+    mailer = BackgroundMailer(BlockingMailer(), capacity=100)
+    caplog.set_level(logging.ERROR, logger="knowledge_api.accounts.mailer")
+    mailer.start()
+    try:
+        mailer.send("private@example.com", SUBJECT, "code 123456")
+        assert entered.wait(1)
+        for number in range(100):
+            mailer.send(
+                f"private-{number}@example.com",
+                SUBJECT,
+                f"code {number:06d}",
+            )
+        mailer.send("overflow@example.com", SUBJECT, "code 999999")
+        assert "mailer queue is full; message dropped" in caplog.text
+        assert "overflow@example.com" not in caplog.text
+        assert "999999" not in caplog.text
+        assert mailer.thread_count == 1
+    finally:
+        release.set()
+        mailer.stop()
+    assert mailer.thread_count == 0
 
 
 def test_smtp_mailer_rejects_multiple_addresses_before_transport(

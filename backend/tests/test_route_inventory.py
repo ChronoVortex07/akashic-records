@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 from typing import Any
 
+import pytest
 from fastapi.dependencies.models import Dependant
-from fastapi.routing import APIRoute
-from starlette.routing import Mount
+from fastapi.routing import APIRoute, APIWebSocketRoute
+from starlette.routing import Host, Mount, Route, Router, WebSocketRoute
 
+from knowledge_api.app import build_fastapi
 from knowledge_api.guards import GUARDS, web_admin, web_owner
+from knowledge_api.tokens import TokenStore
 
 V1_PATHS_GUARDED_BY_TOKEN = {"/v1/capabilities", "/v1/connection-test"}
+DOCS_ROUTES = {"/docs", "/docs/oauth2-redirect", "/openapi.json"}
 
 
 def walk_dependants(dependant: Dependant) -> Iterator[Dependant]:
@@ -18,29 +23,132 @@ def walk_dependants(dependant: Dependant) -> Iterator[Dependant]:
         yield from walk_dependants(child)
 
 
-def walk_routes(routes: Iterable[Any]) -> Iterator[APIRoute]:
-    """Flatten FastAPI's deferred included-router wrappers."""
+def _nested_routes(route: Any) -> Iterable[Any] | None:
+    if isinstance(route, (Host, Router)):
+        return route.routes
+    original_router = getattr(route, "original_router", None)
+    if original_router is not None:
+        return original_router.routes
+    return None
+
+
+def walk_routes(routes: Iterable[Any]) -> Iterator[APIRoute | APIWebSocketRoute]:
+    """Flatten every router container while retaining typed FastAPI routes."""
 
     for route in routes:
-        if isinstance(route, APIRoute):
+        if isinstance(route, (APIRoute, APIWebSocketRoute)):
             yield route
             continue
-        original_router = getattr(route, "original_router", None)
-        if original_router is not None:
-            yield from walk_routes(original_router.routes)
+        nested = _nested_routes(route)
+        if nested is not None:
+            yield from walk_routes(nested)
+
+
+def assert_route_inventory(routes: Iterable[Any], *, expose_docs: bool) -> None:
+    for route in routes:
+        if isinstance(route, APIRoute):
+            if route.path in V1_PATHS_GUARDED_BY_TOKEN:
+                continue
+            guards = [
+                dependant.call
+                for dependant in walk_dependants(route.dependant)
+                if dependant.call in GUARDS
+            ]
+            assert len(guards) == 1, (
+                f"{route.methods} {route.path} has {len(guards)} guards"
+            )
+            continue
+
+        if isinstance(route, APIWebSocketRoute):
+            guards = [
+                dependant.call
+                for dependant in walk_dependants(route.dependant)
+                if dependant.call in GUARDS
+            ]
+            assert len(guards) == 1, (
+                f"WebSocket {route.path} has {len(guards)} guards"
+            )
+            continue
+
+        if isinstance(route, Mount):
+            assert route.path == "/static", f"unsupported Mount {route.path}"
+            assert_route_inventory(route.routes, expose_docs=expose_docs)
+            continue
+
+        if isinstance(route, Route):
+            assert expose_docs and route.path in DOCS_ROUTES, (
+                f"unsupported Starlette Route {route.path}"
+            )
+            continue
+
+        if isinstance(route, WebSocketRoute):
+            raise AssertionError(f"unsupported Starlette WebSocketRoute {route.path}")
+
+        nested = _nested_routes(route)
+        if nested is not None:
+            assert_route_inventory(nested, expose_docs=expose_docs)
+            if isinstance(route, Host):
+                raise AssertionError(f"unsupported Host {route.host}")
+            continue
+
+        raise AssertionError(f"unsupported route type {type(route).__name__}")
 
 
 def test_every_route_has_exactly_one_guard(app) -> None:
-    for route in walk_routes(app.fastapi.routes):
-        if route.path in V1_PATHS_GUARDED_BY_TOKEN:
-            continue
-        guards = [d.call for d in walk_dependants(route.dependant) if d.call in GUARDS]
-        assert len(guards) == 1, f"{route.methods} {route.path} has {len(guards)} guards"
+    assert_route_inventory(app.fastapi.routes, expose_docs=False)
+
+
+def test_docs_routes_are_allowed_only_when_enabled(settings) -> None:
+    configured = replace(settings, expose_docs=True)
+    docs_app = build_fastapi(configured, TokenStore(configured.tokens_file))
+    assert_route_inventory(docs_app.routes, expose_docs=True)
+    with pytest.raises(AssertionError, match="unsupported Starlette Route"):
+        assert_route_inventory(docs_app.routes, expose_docs=False)
+
+
+def test_inventory_rejects_unguarded_starlette_route(app) -> None:
+    async def endpoint(request):
+        return None
+
+    app.fastapi.routes.append(Route("/unguarded-starlette", endpoint))
+
+    with pytest.raises(AssertionError, match="unsupported Starlette Route"):
+        assert_route_inventory(app.fastapi.routes, expose_docs=False)
+
+
+def test_inventory_rejects_unguarded_websocket_route(app) -> None:
+    async def endpoint(websocket):
+        return None
+
+    app.fastapi.websocket("/unguarded-websocket")(endpoint)
+
+    with pytest.raises(
+        AssertionError,
+        match=r"WebSocket /unguarded-websocket has 0 guards",
+    ):
+        assert_route_inventory(app.fastapi.routes, expose_docs=False)
+
+
+def test_inventory_rejects_starlette_websocket_route(app) -> None:
+    async def endpoint(websocket):
+        return None
+
+    app.fastapi.routes.append(
+        WebSocketRoute("/starlette-websocket", endpoint)
+    )
+
+    with pytest.raises(
+        AssertionError,
+        match="unsupported Starlette WebSocketRoute",
+    ):
+        assert_route_inventory(app.fastapi.routes, expose_docs=False)
 
 
 def test_every_admin_route_has_exactly_one_admin_guard(app) -> None:
     role_route_found = False
     for route in walk_routes(app.fastapi.routes):
+        if not isinstance(route, APIRoute):
+            continue
         if route.path != "/admin" and not route.path.startswith("/admin/"):
             continue
         guards = [
@@ -57,12 +165,6 @@ def test_every_admin_route_has_exactly_one_admin_guard(app) -> None:
     assert role_route_found, "POST /admin/users/{id}/role is missing"
 
 
-def test_static_is_the_only_allowed_mount(app) -> None:
-    mounts = [route for route in app.fastapi.routes if isinstance(route, Mount)]
-    assert len(mounts) == 1
-    assert all(route.path == "/static" for route in mounts)
-
-
 def test_auth_pages_are_present_and_public(app) -> None:
     expected = {
         ("GET", "/auth/start"), ("POST", "/auth/email"), ("GET", "/auth/email"),
@@ -74,6 +176,8 @@ def test_auth_pages_are_present_and_public(app) -> None:
     from knowledge_api.guards import public
     found = set()
     for route in walk_routes(app.fastapi.routes):
+        if not isinstance(route, APIRoute):
+            continue
         for method in route.methods:
             if (method, route.path) in expected:
                 assert [d.call for d in walk_dependants(route.dependant) if d.call in GUARDS] == [public]

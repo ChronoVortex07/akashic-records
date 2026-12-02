@@ -299,6 +299,7 @@ def build_admin_router(settings: Settings) -> APIRouter:
             viewer=context.user,
             events=events,
             actor_names=names,
+            target_names=names,
             details=lambda event: json.dumps(
                 event.details,
                 sort_keys=True,

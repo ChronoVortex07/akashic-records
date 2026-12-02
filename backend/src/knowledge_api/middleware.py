@@ -134,11 +134,15 @@ class TimeoutMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        deadline = time.monotonic() + self.timeout_s
+        scope.setdefault("state", {})["request_deadline"] = deadline
         started = False
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             nonlocal started
             if message["type"] == "http.response.start":
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
                 started = True
             await send(message)
 

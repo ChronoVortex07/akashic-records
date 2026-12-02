@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import os
+import logging
+import queue
 import secrets
 import smtplib
+import ssl
+import threading
 from email.headerregistry import Address
 from email.message import EmailMessage
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
 from knowledge_api.config import ConfigError, Settings
+
+_log = logging.getLogger("knowledge_api.accounts.mailer")
+_STOP = object()
 
 
 class Mailer(Protocol):
@@ -21,6 +28,73 @@ class MailMessage(NamedTuple):
     to: str
     subject: str
     body: str
+
+
+class BackgroundMailer:
+    """Hand email to one bounded, lifecycle-managed sender thread."""
+
+    def __init__(self, mailer: Mailer, *, capacity: int = 100) -> None:
+        if capacity <= 0:
+            raise ValueError("mailer queue capacity must be positive")
+        self._mailer = mailer
+        self._queue: queue.Queue[MailMessage | object] = queue.Queue(capacity)
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._accepting = False
+
+    @property
+    def thread_count(self) -> int:
+        with self._lock:
+            return int(self._thread is not None and self._thread.is_alive())
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._accepting = True
+            self._thread = threading.Thread(
+                target=self._run,
+                name="knowledge-api-mailer",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            thread = self._thread
+            if thread is None:
+                return
+            self._accepting = False
+        self._queue.put(_STOP)
+        thread.join()
+        with self._lock:
+            if self._thread is thread:
+                self._thread = None
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        message = MailMessage(to, subject, body)
+        with self._lock:
+            if not self._accepting:
+                _log.error("mailer is not running; message dropped")
+                return
+            try:
+                self._queue.put_nowait(message)
+            except queue.Full:
+                _log.error("mailer queue is full; message dropped")
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is _STOP:
+                    return
+                assert isinstance(item, MailMessage)
+                try:
+                    self._mailer.send(item.to, item.subject, item.body)
+                except Exception:
+                    _log.error("background email delivery failed")
+            finally:
+                self._queue.task_done()
 
 
 class SmtpMailer:
@@ -58,7 +132,7 @@ class SmtpMailer:
 
         with smtplib.SMTP(self._host, self._port, timeout=8) as smtp:
             if self._starttls:
-                smtp.starttls()
+                smtp.starttls(context=ssl.create_default_context())
             if self._username:
                 smtp.login(self._username, self._password or "")
             smtp.send_message(message, to_addrs=[to])

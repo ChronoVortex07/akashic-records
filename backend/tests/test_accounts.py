@@ -320,6 +320,58 @@ def test_untrusted_verified_email_cannot_capture_later_trusted_sign_in(
     assert trusted.user.email == "victim@example.com"
 
 
+@pytest.mark.parametrize("join_mode", ["open", "approval", "invite"])
+@pytest.mark.parametrize("provider", ["email", "google"])
+def test_trusted_unknown_identity_matching_suspended_user_is_denied_without_writes(
+    db: Database,
+    audit: AuditLog,
+    clock: FakeClock,
+    settings: Settings,
+    join_mode: str,
+    provider: str,
+) -> None:
+    suspended = insert_user(
+        db,
+        clock,
+        "suspended",
+        email="alex@example.com",
+        status=UserStatus.SUSPENDED,
+    )
+    service = AccountService(
+        db,
+        audit,
+        clock,
+        replace(settings, join_mode=join_mode),
+    )
+    asserted = identity(
+        "alex@example.com" if provider == "email" else "new-google-subject",
+        provider=provider,
+        email=" Alex@Example.COM ",
+        verified=True,
+        trusted=True,
+    )
+    with db.connect() as connection:
+        before = {
+            table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("users", "identities", "enrolment_requests", "audit_events")
+        }
+        outcome = service.resolve_sign_in(
+            connection,
+            asserted,
+            invite_id=None,
+            link_user_id=None,
+            record_sign_in=False,
+        )
+        after = {
+            table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in before
+        }
+
+    assert outcome.kind == "suspended"
+    assert outcome.user == suspended
+    assert after == before
+
+
 def test_new_user_profile_and_verified_unique_email(
     svc: AccountService,
     db: Database,
@@ -861,6 +913,25 @@ def test_every_mutation_is_audited(
     service.suspend(owner, member.id)
     service.reactivate(owner, member.id)
     service.delete(owner, member.id)
+    approval_service = AccountService(
+        db,
+        audit,
+        clock,
+        replace(settings, join_mode="approval"),
+    )
+    approved = resolve(
+        approval_service,
+        db,
+        identity("approval-audit", email="approval-audit@example.com"),
+    ).user
+    rejected = resolve(
+        approval_service,
+        db,
+        identity("rejection-audit", email="rejection-audit@example.com"),
+    ).user
+    assert approved is not None and rejected is not None
+    approval_service.approve(owner, approved.id)
+    approval_service.reject(owner, rejected.id)
 
     with db.connect() as connection:
         actions = {
@@ -877,6 +948,9 @@ def test_every_mutation_is_audited(
         "user.suspended",
         "user.reactivated",
         "user.deleted",
+        "enrolment.requested",
+        "enrolment.approved",
+        "enrolment.rejected",
     } <= actions
 
 
@@ -893,6 +967,31 @@ def test_failed_mutation_leaves_no_audit_row(
         svc.suspend(admin, owner.id)
 
     assert len(svc._audit.page(before_seq=None)) == before
+
+
+def test_failure_after_mutation_write_rolls_back_state_and_audit(
+    svc: AccountService,
+    db: Database,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = insert_user(db, clock, "owner", role=Role.OWNER)
+    member = insert_user(db, clock, "member")
+
+    def fail_after_state_write(*args, **kwargs) -> None:
+        raise RuntimeError("injected audit failure")
+
+    monkeypatch.setattr(svc._audit, "record", fail_after_state_write)
+
+    with pytest.raises(RuntimeError, match="injected audit failure"):
+        svc.suspend(owner, member.id)
+
+    assert svc.get_user(member.id).status is UserStatus.ACTIVE  # type: ignore[union-attr]
+    with db.connect() as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM audit_events WHERE target_id = ?",
+            (member.id,),
+        ).fetchone()[0] == 0
 
 
 def test_cli_create_owner_migrates_fresh_database_and_reports_errors(

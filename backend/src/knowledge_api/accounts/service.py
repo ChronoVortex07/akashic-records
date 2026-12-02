@@ -118,6 +118,24 @@ class AccountService:
                 )
             return outcome
 
+        normalized_email = (
+            normalize_email(identity.email) if identity.email is not None else None
+        )
+        if (
+            normalized_email is not None
+            and identity.email_verified
+            and identity.trusted_for_linking
+        ):
+            suspended_row = conn.execute(
+                "SELECT * FROM users WHERE email = ? AND status = 'suspended'",
+                (normalized_email,),
+            ).fetchone()
+            if suspended_row is not None:
+                return SignInOutcome(
+                    "suspended",
+                    self._row_to_user(suspended_row),
+                )
+
         if link_user_id is not None:
             target_row = conn.execute(
                 "SELECT * FROM users WHERE id = ?",
@@ -140,9 +158,6 @@ class AccountService:
             )
             return outcome
 
-        normalized_email = (
-            normalize_email(identity.email) if identity.email is not None else None
-        )
         if (
             normalized_email is not None
             and identity.email_verified

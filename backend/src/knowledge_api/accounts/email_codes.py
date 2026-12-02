@@ -80,27 +80,37 @@ class EmailCodes:
             _log.error("email code delivery failed")
 
     def verify(self, flow: Flow, code: str) -> VerifiedIdentity | None:
+        identity, _ = self.verify_attempt(flow, code)
+        return identity
+
+    def verify_attempt(
+        self,
+        flow: Flow,
+        code: str,
+    ) -> tuple[VerifiedIdentity | None, bool]:
+        """Verify once and report whether this call consumed an attempt."""
+
         email: str | None = None
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                """UPDATE auth_flows
-                   SET email_code_attempts = email_code_attempts + 1
-                   WHERE id_hash = ?
-                   RETURNING email, email_code_hash, email_code_expires_at,
-                             email_code_attempts""",
+                """SELECT email, email_code_hash, email_code_expires_at,
+                          email_code_attempts
+                   FROM auth_flows WHERE id_hash = ?""",
                 (flow.id_hash,),
             ).fetchone()
-            if row is None:
-                return None
+            if (
+                row is None
+                or row["email_code_hash"] is None
+                or row["email_code_attempts"] >= 5
+            ):
+                return None, False
 
             stored_hash = row["email_code_hash"]
             expires_at = row["email_code_expires_at"]
             email = row["email"]
-            if (
-                row["email_code_attempts"] > 5
-                or stored_hash is None
-                or expires_at is None
+            matches = not (
+                expires_at is None
                 or email is None
                 or datetime.fromisoformat(expires_at) <= self._clock.now()
                 or _CODE.fullmatch(code) is None
@@ -111,18 +121,29 @@ class EmailCodes:
                         f"email-code:{flow.id_hash}:{code}",
                     ),
                 )
-            ):
-                return None
-            conn.execute(
-                "UPDATE auth_flows SET email_code_hash = NULL WHERE id_hash = ?",
-                (flow.id_hash,),
             )
+            attempts = row["email_code_attempts"] + 1
+            conn.execute(
+                """UPDATE auth_flows
+                   SET email_code_attempts = ?, email_code_hash = ?
+                   WHERE id_hash = ?""",
+                (
+                    attempts,
+                    None if matches or attempts >= 5 else stored_hash,
+                    flow.id_hash,
+                ),
+            )
+            if not matches:
+                return None, True
 
-        return VerifiedIdentity(
-            provider="email",
-            subject=email,
-            email=email,
-            email_verified=True,
-            display_name=None,
-            trusted_for_linking=True,
+        return (
+            VerifiedIdentity(
+                provider="email",
+                subject=email,
+                email=email,
+                email_verified=True,
+                display_name=None,
+                trusted_for_linking=True,
+            ),
+            True,
         )
