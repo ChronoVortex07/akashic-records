@@ -67,6 +67,11 @@ because the route had zero admin guards (1 failed, 3 passed). A second isolated 
 `POST /admin/users/{id}/role` from `web_owner` to `web_admin`; the same test failed its owner-only assertion
 (1 failed, 3 passed). The real implementation was not mutated; its focused admin-page/route-inventory suites
 passed 379 tests and its full backend suite passed 842 tests.
+On 2026-12-02, Task 12's isolated scratch checks bypassed the redirect-state comparison, making
+`rejects a redirect whose state does not match without cancelling the real sign-in` fail (1 failed), and kept
+the pending PKCE flow only in memory, making `completes after restart from persisted pending sign-in` fail
+(1 failed). The real implementation was never mutated; its full plugin check passed 129 tests with 8 live tests
+skipped, linted with 0 errors, typechecked, and passed the browser build/package check.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

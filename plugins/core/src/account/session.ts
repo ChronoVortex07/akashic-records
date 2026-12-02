@@ -1,0 +1,404 @@
+import type { Clock } from '../client/connection';
+import {
+  API_VERSION_HEADER,
+  CLIENT_API_VERSION,
+  parseErrorEnvelope,
+  parseTokenResponse,
+  safeJson,
+  type TokenResponse,
+  type UserInfo,
+} from '../client/contract';
+import { NetworkError, type HttpResponse, type HttpTransport } from '../client/transport';
+import { endpoint, normalizeBaseUrl } from '../client/url';
+
+export interface SecretStore {
+  get(name: string): string | null;
+  set(name: string, value: string): void;
+}
+
+export type SessionState =
+  | { kind: 'signed_out' }
+  | { kind: 'signed_in'; user: UserInfo; deviceSessionId: string }
+  | { kind: 'revoked'; message: string };
+
+interface PersistedSession {
+  v: 1;
+  base_url: string;
+  refresh_token: string;
+  device_session_id: string;
+  user: UserInfo;
+  device_name: string;
+}
+
+interface AccessToken {
+  value: string;
+  expiresAt: number;
+}
+
+const INSTALL_ID = /^[0-9a-f]{16}$/;
+const REFRESH_EARLY_MS = 60_000;
+const REFRESH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+const REVOKED_MESSAGE = 'This device session has been revoked.';
+
+export class AuthRequestError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'AuthRequestError';
+  }
+}
+
+function checkedInstallId(installId: string): string {
+  if (!INSTALL_ID.test(installId)) throw new Error('Invalid install ID');
+  return installId;
+}
+
+export function sessionSecretName(installId: string): string {
+  return `akashic-records-session-${checkedInstallId(installId)}`;
+}
+
+export function pendingSecretName(installId: string): string {
+  return `akashic-records-pending-signin-${checkedInstallId(installId)}`;
+}
+
+export class SessionManager {
+  private readonly secretName: string;
+  private readonly listeners = new Set<(state: SessionState) => void>();
+  private state: SessionState = { kind: 'signed_out' };
+  private configuredBaseUrl: string | null = null;
+  private session: PersistedSession | null = null;
+  private accessToken: AccessToken | null = null;
+  private refreshInFlight: Promise<string | null> | null = null;
+  private generation = 0;
+
+  constructor(
+    private readonly transport: HttpTransport,
+    private readonly secrets: SecretStore,
+    installId: string,
+    private readonly clock: Clock,
+  ) {
+    this.secretName = sessionSecretName(installId);
+  }
+
+  configure(baseUrl: string): void {
+    const normalized = normalizeBaseUrl(baseUrl);
+    this.generation++;
+    this.configuredBaseUrl = normalized.ok ? normalized.url : null;
+    this.session = null;
+    this.accessToken = null;
+    if (!normalized.ok) {
+      this.setState({ kind: 'signed_out' });
+      return;
+    }
+
+    const stored = this.readSession();
+    if (stored === null || stored.base_url !== normalized.url) {
+      this.setState({ kind: 'signed_out' });
+      return;
+    }
+    this.session = stored;
+    this.setState(signedInState(stored));
+  }
+
+  getAccessToken(): Promise<string | null> {
+    if (this.state.kind !== 'signed_in' || this.session === null || this.configuredBaseUrl === null) {
+      return Promise.resolve(null);
+    }
+    if (this.accessToken !== null && this.accessToken.expiresAt - this.clock.monotonic() > REFRESH_EARLY_MS) {
+      return Promise.resolve(this.accessToken.value);
+    }
+    return this.refresh();
+  }
+
+  async exchangeCode(code: string, verifier: string, deviceName: string, platform: string): Promise<SessionState> {
+    const baseUrl = this.configuredBaseUrl;
+    if (baseUrl === null) throw new AuthRequestError('not_configured', 'No service URL is configured');
+    const generation = this.generation;
+    const response = await this.sendTokenRequest(baseUrl, {
+      grant_type: 'authorization_code',
+      code,
+      code_verifier: verifier,
+      device_name: deviceName,
+      platform,
+    });
+    const token = this.parseTokenSuccess(response);
+    if (token !== null) {
+      if (generation !== this.generation || baseUrl !== this.configuredBaseUrl) return this.state;
+      this.storeToken(token, baseUrl, deviceName.trim());
+      return this.state;
+    }
+
+    const errorCode = responseErrorCode(response);
+    if (errorCode === 'session_revoked') {
+      this.revoke();
+      return this.state;
+    }
+    if (errorCode === 'invalid_grant') {
+      throw new AuthRequestError('invalid_grant', 'The authorization grant is invalid or expired');
+    }
+    throw new AuthRequestError('request_failed', `Sign-in failed (HTTP ${response.status})`);
+  }
+
+  onUnauthorized(): Promise<string | null> {
+    if (this.state.kind !== 'signed_in' || this.session === null || this.configuredBaseUrl === null) {
+      return Promise.resolve(null);
+    }
+    return this.refresh();
+  }
+
+  async signOut(): Promise<void> {
+    const baseUrl = this.configuredBaseUrl;
+    const accessToken = this.accessToken?.value ?? null;
+    this.generation++;
+    this.session = null;
+    this.accessToken = null;
+    this.writeSecret('');
+    this.setState({ kind: 'signed_out' });
+
+    if (baseUrl === null || accessToken === null) return;
+    try {
+      await this.transport({
+        url: endpoint(baseUrl, '/v2/auth/sign-out'),
+        method: 'POST',
+        headers: authHeaders(accessToken),
+        body: JSON.stringify({}),
+      });
+    } catch {
+      // Signing out locally must succeed even while the service is unreachable.
+    }
+  }
+
+  getState(): SessionState {
+    return this.state;
+  }
+
+  subscribe(listener: (state: SessionState) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private refresh(): Promise<string | null> {
+    if (this.refreshInFlight !== null) return this.refreshInFlight;
+    const run = this.runRefresh();
+    this.refreshInFlight = run;
+    const clear = (): void => {
+      if (this.refreshInFlight === run) this.refreshInFlight = null;
+    };
+    void run.then(clear, clear);
+    return run;
+  }
+
+  private async runRefresh(): Promise<string | null> {
+    const session = this.session;
+    const baseUrl = this.configuredBaseUrl;
+    const generation = this.generation;
+    if (session === null || baseUrl === null || session.base_url !== baseUrl) return null;
+
+    let response: HttpResponse | null = null;
+    for (let attempt = 0; attempt <= REFRESH_RETRY_DELAYS_MS.length; attempt++) {
+      if (generation !== this.generation) return null;
+      if (attempt > 0) await this.wait(REFRESH_RETRY_DELAYS_MS[attempt - 1] ?? 0);
+      if (generation !== this.generation) return null;
+      try {
+        response = await this.transport({
+          url: endpoint(baseUrl, '/v2/auth/token'),
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refresh_token }),
+        });
+      } catch (error) {
+        if (!(error instanceof NetworkError)) {
+          throw new AuthRequestError('request_failed', 'The session could not be refreshed');
+        }
+        response = null;
+      }
+
+      if (response === null || isRetryableStatus(response.status)) {
+        if (attempt < REFRESH_RETRY_DELAYS_MS.length) continue;
+        throw new NetworkError('Could not refresh the session');
+      }
+
+      const token = this.parseTokenSuccess(response);
+      if (token !== null) {
+        if (generation !== this.generation || baseUrl !== this.configuredBaseUrl) return null;
+        this.storeToken(token, baseUrl, session.device_name);
+        return token.access_token;
+      }
+
+      const errorCode = responseErrorCode(response);
+      if (errorCode === 'invalid_grant') {
+        this.clearSession({ kind: 'signed_out' });
+        return null;
+      }
+      if (errorCode === 'session_revoked') {
+        this.revoke();
+        return null;
+      }
+      throw new AuthRequestError('request_failed', `The session could not be refreshed (HTTP ${response.status})`);
+    }
+    throw new NetworkError('Could not refresh the session');
+  }
+
+  private async sendTokenRequest(baseUrl: string, body: Record<string, unknown>): Promise<HttpResponse> {
+    try {
+      return await this.transport({
+        url: endpoint(baseUrl, '/v2/auth/token'),
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      if (error instanceof NetworkError) throw new NetworkError('Could not reach the service');
+      throw new AuthRequestError('request_failed', 'Sign-in could not be completed');
+    }
+  }
+
+  private parseTokenSuccess(response: HttpResponse): TokenResponse | null {
+    if (response.status < 200 || response.status >= 300) return null;
+    const parsed = parseTokenResponse(safeJson(response.text));
+    if (!parsed.ok) throw new AuthRequestError('invalid_response', 'The service returned an invalid token response');
+    return parsed.value;
+  }
+
+  private storeToken(token: TokenResponse, baseUrl: string, deviceName: string): void {
+    const stored: PersistedSession = {
+      v: 1,
+      base_url: baseUrl,
+      refresh_token: token.refresh_token,
+      device_session_id: token.device_session_id,
+      user: token.user,
+      device_name: deviceName,
+    };
+    this.writeSecret(JSON.stringify(stored));
+    this.session = stored;
+    this.accessToken = {
+      value: token.access_token,
+      expiresAt: this.clock.monotonic() + token.expires_in * 1000,
+    };
+    this.setState(signedInState(stored));
+  }
+
+  private readSession(): PersistedSession | null {
+    let raw: string | null;
+    try {
+      raw = this.secrets.get(this.secretName);
+    } catch {
+      return null;
+    }
+    if (!raw) return null;
+    return parsePersistedSession(safeJson(raw));
+  }
+
+  private writeSecret(value: string): void {
+    try {
+      this.secrets.set(this.secretName, value);
+    } catch {
+      throw new AuthRequestError('secret_storage_failed', 'The session could not be saved securely');
+    }
+  }
+
+  private clearSession(state: SessionState): void {
+    this.generation++;
+    this.session = null;
+    this.accessToken = null;
+    this.writeSecret('');
+    this.setState(state);
+  }
+
+  private revoke(): void {
+    this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE });
+  }
+
+  private wait(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.clock.setTimeout(resolve, ms);
+    });
+  }
+
+  private setState(state: SessionState): void {
+    this.state = state;
+    for (const listener of this.listeners) listener(state);
+  }
+}
+
+function jsonHeaders(): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    [API_VERSION_HEADER]: String(CLIENT_API_VERSION),
+  };
+}
+
+function authHeaders(accessToken: string): Record<string, string> {
+  return { Authorization: `Bearer ${accessToken}`, ...jsonHeaders() };
+}
+
+function signedInState(session: PersistedSession): SessionState {
+  return { kind: 'signed_in', user: session.user, deviceSessionId: session.device_session_id };
+}
+
+function responseErrorCode(response: HttpResponse): string | null {
+  const parsed = parseErrorEnvelope(safeJson(response.text));
+  return parsed.ok ? parsed.value.error.code : null;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status >= 500 && status <= 599;
+}
+
+function parsePersistedSession(value: unknown): PersistedSession | null {
+  if (!isObject(value) || value.v !== 1) return null;
+  const baseUrl = typeof value.base_url === 'string' ? normalizeBaseUrl(value.base_url) : null;
+  const user = parseStoredUser(value.user);
+  if (
+    baseUrl === null ||
+    !baseUrl.ok ||
+    typeof value.refresh_token !== 'string' ||
+    value.refresh_token.length === 0 ||
+    value.refresh_token.length > 4096 ||
+    typeof value.device_session_id !== 'string' ||
+    value.device_session_id.length === 0 ||
+    value.device_session_id.length > 64 ||
+    user === null ||
+    typeof value.device_name !== 'string' ||
+    value.device_name.length === 0 ||
+    value.device_name.length > 256
+  ) {
+    return null;
+  }
+  return {
+    v: 1,
+    base_url: baseUrl.url,
+    refresh_token: value.refresh_token,
+    device_session_id: value.device_session_id,
+    user,
+    device_name: value.device_name,
+  };
+}
+
+function parseStoredUser(value: unknown): UserInfo | null {
+  if (
+    !isObject(value) ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > 64 ||
+    (value.email !== null && (typeof value.email !== 'string' || value.email.length === 0 || value.email.length > 254)) ||
+    typeof value.display_name !== 'string' ||
+    value.display_name.length === 0 ||
+    value.display_name.length > 256 ||
+    (value.role !== 'owner' && value.role !== 'admin' && value.role !== 'member')
+  ) {
+    return null;
+  }
+  return {
+    id: value.id,
+    email: value.email,
+    display_name: value.display_name,
+    role: value.role,
+  };
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
