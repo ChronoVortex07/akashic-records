@@ -21,6 +21,10 @@ ignored, streamed body limit disabled, version check moved before auth, token re
 `fs`, `isDesktopOnly: true`, a Node import in plugin source. (The update-channel mutations from ADR-009 went with its code.) The redaction mutation exposed a test that could not
 fail; it was strengthened.
 
+Mutation checks (milestone 1). On 2026-12-02, removing the `trusted_for_linking` gate made
+`test_untrusted_provider_never_auto_links` fail, and allowing an admin to act on another admin made
+`test_admin_cannot_suspend_owner_or_admin` fail. Both mutations were run only in isolated scratch copies.
+
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
 

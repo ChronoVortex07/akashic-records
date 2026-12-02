@@ -3,6 +3,8 @@
   tokens create --name NAME   create a device token; prints the token ONCE on stdout
   tokens list                 list token ids, names, dates and state (never secrets)
   tokens revoke ID            revoke a token (effective on the next request)
+  admin create-owner --email E --name N
+                              migrate the accounts database and create its sole owner
   openapi                     print the OpenAPI document (for contracts/openapi.json)
   check-config                validate KAPI_* settings and the tokens file
 
@@ -16,7 +18,11 @@ import json
 import sys
 from pathlib import Path
 
+from .accounts.service import AccountService, AccountsError
+from .audit import AuditLog
+from .clock import SystemClock
 from .config import ConfigError, Settings
+from .db import Database
 from .tokens import TokenAdminError, TokenStore, TokenStoreError, create_token, load_records, revoke_token
 
 
@@ -72,6 +78,27 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_create_owner(args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    database = Database(settings.data_dir / "akashic.db")
+    database.migrate()
+    clock = SystemClock()
+    service = AccountService(database, AuditLog(database, clock), clock, settings)
+    try:
+        owner = service.create_owner(args.email, args.name)
+    except AccountsError as exc:
+        if exc.code == "conflict":
+            print("error: an owner already exists", file=sys.stderr)
+            return 2
+        raise
+    except ValueError:
+        print("error: invalid email address", file=sys.stderr)
+        return 2
+    print(owner.id)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knowledge_api.cli", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -89,6 +116,13 @@ def build_parser() -> argparse.ArgumentParser:
     revoke.set_defaults(func=_cmd_revoke)
     for p in (create, lst, revoke):
         p.add_argument("--file", help="tokens file path (default: $KAPI_TOKENS_FILE or /data/tokens.json)")
+
+    admin = sub.add_parser("admin", help="manage account administration")
+    asub = admin.add_subparsers(dest="admin_command", required=True)
+    create_owner = asub.add_parser("create-owner", help="create the sole owner account")
+    create_owner.add_argument("--email", required=True)
+    create_owner.add_argument("--name", required=True)
+    create_owner.set_defaults(func=_cmd_create_owner)
 
     sub.add_parser("openapi").set_defaults(func=_cmd_openapi)
     sub.add_parser("check-config").set_defaults(func=_cmd_check_config)
