@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -49,6 +50,14 @@ from .schemas import (
     ServiceInfo,
 )
 from .tokens import Principal, TokenStore, TokenStoreError
+from .sync.blobs import LocalBlobStore
+from .sync.documents import DocumentService
+from .sync.feed_notify import FeedNotifier
+from .sync.kicks import KickDrainMiddleware, LocalKickTarget, drain_kicks
+from .sync.maintenance import run_maintenance
+from .sync.passes import PassIssuer, PassService, load_pass_keys
+from .sync.sync_client import SyncClient, UnixSyncClient
+from .sync.tree import TreeService
 from .web.account_pages import build_account_router
 from .web.admin_pages import build_admin_router
 from .web.auth_pages import build_auth_router
@@ -289,6 +298,8 @@ def create_app(
     clock: Clock | None = None,
     mailer: Mailer | None = None,
     oidc_http: httpx2.Client | None = None,
+    sync_client: SyncClient | None = None,
+    local: LocalKickTarget | None = None,
 ):
     """Return the ASGI application (FastAPI wrapped in the outer middleware)."""
     app_clock = clock if clock is not None else SystemClock()
@@ -296,6 +307,54 @@ def create_app(
     secret_key = load_secret_key(settings.secret_key_file)
     store = store if store is not None else TokenStore(settings.tokens_file)
     rate_limiter = RateLimiter(app_clock)
+    audit_log = AuditLog(database, app_clock)
+    notifier: FeedNotifier | None = None
+    blob_store: LocalBlobStore | None = None
+    documents: DocumentService | None = None
+    tree_service: TreeService | None = None
+    pass_issuer: PassIssuer | None = None
+    pass_service: PassService | None = None
+    app_sync_client: SyncClient | None = None
+    internal_app: FastAPI | None = None
+    if settings.sync_enabled:
+        assert settings.internal_secret_file is not None
+        assert settings.pass_signing_key_file is not None
+        assert settings.sync_socket is not None
+        internal_secret = load_secret_key(settings.internal_secret_file)
+        pass_issuer = PassIssuer(
+            load_pass_keys(
+                settings.pass_signing_key_file,
+                settings.pass_previous_key_file,
+            ),
+            app_clock,
+        )
+        notifier = FeedNotifier()
+        blob_store = LocalBlobStore(settings.data_dir / "blobs")
+        documents = DocumentService(
+            database,
+            blob_store,
+            app_clock,
+            notifier,
+        )
+        tree_service = TreeService(
+            database,
+            audit_log,
+            app_clock,
+            notifier,
+        )
+        pass_service = PassService(database, pass_issuer)
+        app_sync_client = (
+            sync_client
+            if sync_client is not None
+            else UnixSyncClient(settings.sync_socket, internal_secret)
+        )
+        from .internal_api import build_internal_app
+
+        internal_app = build_internal_app(
+            documents,
+            pass_issuer,
+            internal_secret,
+        )
     background_mailer: BackgroundMailer | None
     if mailer is None:
         background_mailer = BackgroundMailer(build_mailer(settings))
@@ -309,15 +368,49 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        tasks: list[asyncio.Task[None]] = []
         if background_mailer is not None:
             background_mailer.start()
+        if notifier is not None:
+            notifier.bind(asyncio.get_running_loop())
+        if (
+            settings.sync_enabled
+            and blob_store is not None
+            and app_sync_client is not None
+        ):
+            tasks = [
+                asyncio.create_task(
+                    _periodic_thread_call(
+                        60,
+                        "maintenance",
+                        run_maintenance,
+                        database,
+                        blob_store,
+                        app_clock,
+                    )
+                ),
+                asyncio.create_task(
+                    _periodic_thread_call(
+                        2,
+                        "kick drain",
+                        drain_kicks,
+                        database,
+                        app_sync_client,
+                        app_clock,
+                        local,
+                    )
+                ),
+            ]
         try:
             yield
         finally:
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             if background_mailer is not None:
                 await run_in_threadpool(background_mailer.stop)
 
-    audit_log = AuditLog(database, app_clock)
     account_service = AccountService(database, audit_log, app_clock, settings)
     session_service = SessionService(database, audit_log, app_clock)
     email_codes = EmailCodes(database, app_mailer, rate_limiter, app_clock, secret_key)
@@ -338,10 +431,25 @@ def create_app(
     api.state.audit_log = audit_log
     api.state.email_codes = email_codes
     api.state.oidc_registry = oidc_registry
+    api.state.documents = documents
+    api.state.tree_service = tree_service
+    api.state.pass_service = pass_service
+    api.state.sync_client = app_sync_client
+    api.state.feed_notifier = notifier
     app = RequestContextMiddleware(
         TimeoutMiddleware(
             AdminConcealmentMiddleware(
-                BodyLimitMiddleware(api, settings.max_body_bytes),
+                (
+                    KickDrainMiddleware(
+                        BodyLimitMiddleware(api, settings.max_body_bytes),
+                        database,
+                        app_sync_client,
+                        app_clock,
+                        local,
+                    )
+                    if app_sync_client is not None
+                    else BodyLimitMiddleware(api, settings.max_body_bytes)
+                ),
                 session_service,
                 account_service,
             ),
@@ -360,4 +468,24 @@ def create_app(
     app.email_codes = email_codes  # type: ignore[attr-defined]
     app.oidc_registry = oidc_registry  # type: ignore[attr-defined]
     app.oidc_http = app_oidc_http  # type: ignore[attr-defined]
+    app.documents = documents  # type: ignore[attr-defined]
+    app.tree_service = tree_service  # type: ignore[attr-defined]
+    app.pass_service = pass_service  # type: ignore[attr-defined]
+    app.sync_client = app_sync_client  # type: ignore[attr-defined]
+    app.feed_notifier = notifier  # type: ignore[attr-defined]
+    app.internal_app = internal_app  # type: ignore[attr-defined]
     return app
+
+
+async def _periodic_thread_call(
+    interval_s: float,
+    label: str,
+    function: Any,
+    *args: Any,
+) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await run_in_threadpool(function, *args)
+        except Exception as exc:
+            _log.error("%s failed (%s)", label, type(exc).__name__)

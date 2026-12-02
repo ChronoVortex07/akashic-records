@@ -10,7 +10,13 @@ from fastapi.routing import APIRoute, APIWebSocketRoute
 from starlette.routing import Host, Mount, Route, Router, WebSocketRoute
 
 from knowledge_api.app import build_fastapi
-from knowledge_api.guards import GUARDS, web_admin, web_owner
+from knowledge_api.guards import (
+    GUARDS,
+    INTERNAL_GUARDS,
+    internal_service,
+    web_admin,
+    web_owner,
+)
 from knowledge_api.tokens import TokenStore
 
 V1_PATHS_GUARDED_BY_TOKEN = {"/v1/capabilities", "/v1/connection-test"}
@@ -44,27 +50,53 @@ def walk_routes(routes: Iterable[Any]) -> Iterator[APIRoute | APIWebSocketRoute]
             yield from walk_routes(nested)
 
 
-def assert_route_inventory(routes: Iterable[Any], *, expose_docs: bool) -> None:
+def assert_route_inventory(
+    routes: Iterable[Any],
+    *,
+    expose_docs: bool,
+    internal: bool = False,
+) -> None:
     for route in routes:
         if isinstance(route, APIRoute):
             if route.path in V1_PATHS_GUARDED_BY_TOKEN:
+                internal_guards = [
+                    dependant.call
+                    for dependant in walk_dependants(route.dependant)
+                    if dependant.call in INTERNAL_GUARDS
+                ]
+                assert not internal_guards, (
+                    f"{route.methods} {route.path} carries internal_service on the public app"
+                )
                 continue
             guards = [
                 dependant.call
                 for dependant in walk_dependants(route.dependant)
-                if dependant.call in GUARDS
+                if dependant.call in GUARDS + INTERNAL_GUARDS
             ]
-            assert len(guards) == 1, (
-                f"{route.methods} {route.path} has {len(guards)} guards"
-            )
+            if internal:
+                assert guards == [internal_service], (
+                    f"{route.methods} {route.path} must have exactly internal_service; "
+                    f"found {[getattr(guard, '__name__', repr(guard)) for guard in guards]}"
+                )
+            else:
+                assert internal_service not in guards, (
+                    f"{route.methods} {route.path} carries internal_service on the public app"
+                )
+                assert len(guards) == 1, (
+                    f"{route.methods} {route.path} has {len(guards)} guards"
+                )
             continue
 
         if isinstance(route, APIWebSocketRoute):
             guards = [
                 dependant.call
                 for dependant in walk_dependants(route.dependant)
-                if dependant.call in GUARDS
+                if dependant.call in GUARDS + INTERNAL_GUARDS
             ]
+            assert not internal
+            assert internal_service not in guards, (
+                f"WebSocket {route.path} carries internal_service on the public app"
+            )
             assert len(guards) == 1, (
                 f"WebSocket {route.path} has {len(guards)} guards"
             )
@@ -72,6 +104,7 @@ def assert_route_inventory(routes: Iterable[Any], *, expose_docs: bool) -> None:
 
         if isinstance(route, Mount):
             assert route.path == "/static", f"unsupported Mount {route.path}"
+            assert not internal
             assert_route_inventory(route.routes, expose_docs=expose_docs)
             continue
 
@@ -86,7 +119,11 @@ def assert_route_inventory(routes: Iterable[Any], *, expose_docs: bool) -> None:
 
         nested = _nested_routes(route)
         if nested is not None:
-            assert_route_inventory(nested, expose_docs=expose_docs)
+            assert_route_inventory(
+                nested,
+                expose_docs=expose_docs,
+                internal=internal,
+            )
             if isinstance(route, Host):
                 raise AssertionError(f"unsupported Host {route.host}")
             continue

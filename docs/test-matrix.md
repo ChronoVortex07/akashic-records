@@ -130,6 +130,13 @@ the working-tree implementation was not mutated.
 On 2026-12-03, Task 4's isolated scratch check discarded the stored Yjs state instead of merging it with the
 incoming state, making `test_store_merges_so_a_stale_state_cannot_drop_content` fail (`'hello'` instead of
 `'hello world'`; 1 failed). The scratch edit was reverted; the working-tree implementation was not mutated.
+On 2026-12-03, Task 5's isolated scratch checks compared only the first eight bytes of the internal secret,
+making the short-secret case of `test_internal_secret_failures_are_concealed_as_404` fail (200 instead of 404;
+1 failed, 3 passed); issued passes with `exp = iat + 3000`, making
+`test_pass_expires_after_300_seconds` fail (`DID NOT RAISE`; 1 failed); and returned passes after node-policy
+failure, making `test_another_users_note_response_equals_unknown` fail because both foreign and unknown ids
+received distinct grants (1 failed). Each scratch mutation was reverted and byte-compared with the real file;
+the working-tree implementation was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

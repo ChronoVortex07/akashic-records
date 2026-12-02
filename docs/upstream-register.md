@@ -16,6 +16,7 @@ from installed package metadata on 2026-11-30, 2026-12-02 and 2026-12-03, not fr
 | starlette | 1.10.0 | BSD-3-Clause | ASGI toolkit (via fastapi) |
 | pydantic / pydantic-core | 2.14.4 / 2.50.5 | MIT | Schemas and validation |
 | uvicorn | 0.55.0 | BSD-3-Clause | ASGI server |
+| wsproto | 1.3.2 | MIT | WebSocket protocol implementation selected by uvicorn for long-lived sync feed sockets |
 | anyio | 4.16.0 | MIT | Timeouts (via starlette and pycrdt) |
 | h11 | 0.16.0 | MIT | HTTP/1.1 parser (via uvicorn) |
 | click | 8.5.1 | BSD-3-Clause | via uvicorn |

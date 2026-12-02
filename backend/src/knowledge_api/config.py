@@ -82,6 +82,28 @@ def _public_url(env: Mapping[str, str]) -> str:
     return raw.rstrip("/")
 
 
+def _sync_url(env: Mapping[str, str]) -> str:
+    raw = env.get("KAPI_SYNC_URL", "")
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        parsed.port
+    except ValueError as exc:
+        raise ConfigError("KAPI_SYNC_URL must be a valid WebSocket URL") from exc
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ConfigError("KAPI_SYNC_URL must be a valid WebSocket URL without credentials")
+    if parsed.scheme == "ws" and parsed.hostname in _LOOPBACK_HOSTS:
+        return raw
+    if parsed.scheme != "wss":
+        raise ConfigError("KAPI_SYNC_URL must use wss (ws is allowed only for loopback hosts)")
+    return raw
+
+
 @dataclass(frozen=True)
 class Settings:
     tokens_file: Path = Path("/data/tokens.json")
@@ -108,6 +130,25 @@ class Settings:
     client_ip_header: str = ""
     terms_file: Path | None = None
     privacy_file: Path | None = None
+    internal_socket: Path | None = None
+    sync_socket: Path | None = None
+    internal_secret_file: Path | None = None
+    pass_signing_key_file: Path | None = None
+    pass_previous_key_file: Path | None = None
+    sync_url: str = ""
+    max_connections: int = 256
+
+    @property
+    def sync_enabled(self) -> bool:
+        return all(
+            (
+                self.internal_socket is not None,
+                self.sync_socket is not None,
+                self.internal_secret_file is not None,
+                self.pass_signing_key_file is not None,
+                bool(self.sync_url),
+            )
+        )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -128,6 +169,23 @@ class Settings:
         if email_backend == "file" and not allow_insecure:
             raise ConfigError(
                 "KAPI_EMAIL_BACKEND=file requires KAPI_ALLOW_INSECURE_TEST_FEATURES=true"
+            )
+        internal_socket = _optional_path(env, "KAPI_INTERNAL_SOCKET")
+        sync_socket = _optional_path(env, "KAPI_SYNC_SOCKET")
+        internal_secret_file = _optional_path(env, "KAPI_INTERNAL_SECRET_FILE")
+        pass_signing_key_file = _optional_path(env, "KAPI_PASS_SIGNING_KEY_FILE")
+        sync_url = _sync_url(env)
+        sync_required = (
+            internal_socket,
+            sync_socket,
+            internal_secret_file,
+            pass_signing_key_file,
+            sync_url,
+        )
+        if any(sync_required) and not all(sync_required):
+            raise ConfigError(
+                "sync configuration requires KAPI_INTERNAL_SOCKET, KAPI_SYNC_SOCKET, "
+                "KAPI_INTERNAL_SECRET_FILE, KAPI_PASS_SIGNING_KEY_FILE, and KAPI_SYNC_URL"
             )
         return cls(
             tokens_file=Path(env.get("KAPI_TOKENS_FILE", "") or "/data/tokens.json"),
@@ -158,4 +216,20 @@ class Settings:
             client_ip_header=env.get("KAPI_CLIENT_IP_HEADER", ""),
             terms_file=_optional_path(env, "KAPI_TERMS_FILE"),
             privacy_file=_optional_path(env, "KAPI_PRIVACY_FILE"),
+            internal_socket=internal_socket,
+            sync_socket=sync_socket,
+            internal_secret_file=internal_secret_file,
+            pass_signing_key_file=pass_signing_key_file,
+            pass_previous_key_file=_optional_path(
+                env,
+                "KAPI_PASS_PREVIOUS_KEY_FILE",
+            ),
+            sync_url=sync_url,
+            max_connections=_int(
+                env,
+                "KAPI_MAX_CONNECTIONS",
+                256,
+                64,
+                4096,
+            ),
         )

@@ -6,6 +6,8 @@
   admin create-owner --email E --name N
                               migrate the accounts database and create its sole owner
   secret init --path P        create a new 32-byte secret without overwriting
+  secret init-pass-key --path P
+                              create a new Ed25519 PKCS#8 pass key without overwriting
   openapi                     print the OpenAPI document (for contracts/openapi.json)
   check-config                validate KAPI_* settings, files, and data directory
 
@@ -20,6 +22,9 @@ import os
 import secrets
 import sys
 from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .accounts.email import normalize_email
 from .accounts.oidc import load_providers
@@ -106,6 +111,25 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
     except ConfigError:
         problems.append("secret key file is missing, unreadable, or shorter than 32 bytes")
 
+    if settings.sync_enabled:
+        assert settings.internal_secret_file is not None
+        assert settings.pass_signing_key_file is not None
+        try:
+            load_secret_key(settings.internal_secret_file)
+        except ConfigError:
+            problems.append(
+                "internal secret file is missing, unreadable, or shorter than 32 bytes"
+            )
+        try:
+            from .sync.passes import load_pass_keys
+
+            load_pass_keys(
+                settings.pass_signing_key_file,
+                settings.pass_previous_key_file,
+            )
+        except ConfigError:
+            problems.append("pass signing key file is invalid or unreadable")
+
     providers = []
     if settings.oidc_providers_file is not None:
         try:
@@ -170,6 +194,36 @@ def _cmd_secret_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pass_key_init(args: argparse.Namespace) -> int:
+    path = Path(args.path)
+    material = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    try:
+        descriptor = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+    except FileExistsError as exc:
+        raise ConfigError("pass signing key file already exists") from exc
+    except OSError as exc:
+        raise ConfigError("pass signing key file could not be created") from exc
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(material)
+    except BaseException:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    print(path)
+    return 0
+
+
 def _cmd_create_owner(args: argparse.Namespace) -> int:
     settings = Settings.from_env()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -221,6 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
     secret_init = ssub.add_parser("init", help="create a new service secret")
     secret_init.add_argument("--path", required=True)
     secret_init.set_defaults(func=_cmd_secret_init)
+    pass_key_init = ssub.add_parser(
+        "init-pass-key",
+        help="create a new Ed25519 pass signing key",
+    )
+    pass_key_init.add_argument("--path", required=True)
+    pass_key_init.set_defaults(func=_cmd_pass_key_init)
 
     sub.add_parser("openapi").set_defaults(func=_cmd_openapi)
     sub.add_parser("check-config").set_defaults(func=_cmd_check_config)

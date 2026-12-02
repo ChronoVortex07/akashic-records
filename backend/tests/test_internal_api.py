@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import base64
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import Depends
+from fastapi.testclient import TestClient
+from pycrdt import Doc, Text
+
+from knowledge_api.__main__ import build_servers
+from knowledge_api.clock import format_utc
+from knowledge_api.config import ConfigError, Settings
+from knowledge_api.guards import internal_service
+from knowledge_api.internal_api import build_internal_app
+from knowledge_api.sync.blobs import LocalBlobStore
+from knowledge_api.sync.documents import DocumentService
+from knowledge_api.sync.feed_notify import FeedNotifier
+from knowledge_api.sync.passes import PassIssuer, load_pass_keys
+from tests.conftest import FakeClock
+from tests.test_route_inventory import assert_route_inventory
+
+
+SECRET = b"internal-secret-material-32-bytes!"
+assert len(SECRET) >= 32
+OWNER_ID = "01" * 16
+VAULT_ID = "10" * 16
+NOTE_ID = "20" * 16
+TRASHED_NOTE_ID = "21" * 16
+UNKNOWN_ID = "ff" * 16
+
+
+def _write_key(path: Path) -> None:
+    path.write_bytes(
+        Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+
+
+@pytest.fixture
+def internal_app(database, tmp_path: Path, clock: FakeClock):
+    now = format_utc(clock.now())
+    with database.connect() as conn:
+        conn.execute(
+            """INSERT INTO users
+               (id, email, display_name, role, status, plan, quota_bytes,
+                used_bytes, created_at, updated_at)
+               VALUES (?, 'owner@example.com', 'Owner', 'owner', 'active',
+                       'default', 4096, 0, ?, ?)""",
+            (OWNER_ID, now, now),
+        )
+        conn.execute(
+            """INSERT INTO vaults(id, owner_id, name, created_at, updated_at)
+               VALUES (?, ?, 'Personal', ?, ?)""",
+            (VAULT_ID, OWNER_ID, now, now),
+        )
+        for node_id, deleted in ((NOTE_ID, False), (TRASHED_NOTE_ID, True)):
+            conn.execute(
+                """INSERT INTO nodes
+                   (id, vault_id, name, name_key, kind, created_at, updated_at,
+                    deleted_at, purge_after)
+                   VALUES (?, ?, ?, ?, 'note', ?, ?, ?, ?)""",
+                (
+                    node_id,
+                    VAULT_ID,
+                    node_id,
+                    node_id,
+                    now,
+                    now,
+                    now if deleted else None,
+                    now if deleted else None,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO documents(node_id, state, updated_at) VALUES (?, ?, ?)",
+                (node_id, bytes(Doc().get_update()), now),
+            )
+
+    documents = DocumentService(
+        database,
+        LocalBlobStore(tmp_path / "blobs"),
+        clock,
+        FeedNotifier(),
+    )
+    key_path = tmp_path / "pass-key.pem"
+    _write_key(key_path)
+    issuer = PassIssuer(load_pass_keys(key_path, None), clock)
+    app = build_internal_app(documents, issuer, SECRET)
+    app.state.documents = documents
+    return app
+
+
+def _auth(secret: bytes = SECRET) -> dict[str, str]:
+    return {"Authorization": "Bearer " + secret.decode("ascii")}
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        _auth(b"x" * len(SECRET)),
+        _auth(SECRET[:8]),
+        {"Authorization": "Basic " + SECRET.decode("ascii")},
+    ],
+)
+def test_internal_secret_failures_are_concealed_as_404(
+    internal_app,
+    headers: dict[str, str],
+) -> None:
+    with TestClient(internal_app, raise_server_exceptions=False) as client:
+        response = client.get("/internal/pass-keys", headers=headers)
+
+    assert response.status_code == 404
+
+
+def test_pass_keys_route_returns_only_public_keys(internal_app) -> None:
+    with TestClient(internal_app) as client:
+        response = client.get("/internal/pass-keys", headers=_auth())
+
+    assert response.status_code == 200
+    assert len(response.json()["keys"]) == 1
+    assert "d" not in response.json()["keys"][0]
+
+
+def _client_state(text: str) -> bytes:
+    doc = Doc()
+    content = doc.get("content", type=Text)
+    content += text
+    return bytes(doc.get_update())
+
+
+def test_internal_load_store_round_trip(internal_app) -> None:
+    state = _client_state("hello from the sync server")
+    body = {
+        "state": base64.b64encode(state).decode("ascii"),
+        "editors": [{"user_id": OWNER_ID, "session_id": "30" * 16}],
+    }
+    with TestClient(internal_app) as client:
+        stored = client.post(
+            f"/internal/documents/{NOTE_ID}/store", headers=_auth(), json=body
+        )
+        loaded = client.post(
+            f"/internal/documents/{NOTE_ID}/load", headers=_auth()
+        )
+
+    assert stored.status_code == 204 and stored.content == b""
+    assert loaded.status_code == 200
+    assert loaded.headers["content-type"] == "application/octet-stream"
+    loaded_doc = Doc()
+    loaded_doc.apply_update(loaded.content)
+    assert str(loaded_doc.get("content", type=Text)) == "hello from the sync server"
+
+
+@pytest.mark.parametrize("node_id", [TRASHED_NOTE_ID, UNKNOWN_ID])
+def test_store_and_load_conceal_nodes_that_are_not_live_notes(
+    internal_app,
+    node_id: str,
+) -> None:
+    body = {
+        "state": base64.b64encode(_client_state("secret")).decode("ascii"),
+        "editors": [],
+    }
+    with TestClient(internal_app) as client:
+        stored = client.post(
+            f"/internal/documents/{node_id}/store", headers=_auth(), json=body
+        )
+        loaded = client.post(
+            f"/internal/documents/{node_id}/load", headers=_auth()
+        )
+
+    assert stored.status_code == loaded.status_code == 404
+
+
+def test_store_rejects_malformed_document_state(internal_app) -> None:
+    with TestClient(internal_app, raise_server_exceptions=False) as client:
+        response = client.post(
+            f"/internal/documents/{NOTE_ID}/store",
+            headers=_auth(),
+            json={
+                "state": base64.b64encode(b"not a yjs update").decode("ascii"),
+                "editors": [],
+            },
+        )
+
+    assert response.status_code == 422
+
+
+def test_internal_body_limit_is_32_mib(internal_app) -> None:
+    oversized = b"{" + b" " * (33 * 1024 * 1024)
+    with TestClient(internal_app, raise_server_exceptions=False) as client:
+        response = client.post(
+            f"/internal/documents/{NOTE_ID}/store",
+            headers={**_auth(), "Content-Type": "application/json"},
+            content=oversized,
+        )
+
+    assert response.status_code == 413
+
+
+def test_internal_app_has_no_documentation_routes(internal_app) -> None:
+    paths = {getattr(route, "path", None) for route in internal_app.routes}
+    assert "/docs" not in paths
+    assert "/openapi.json" not in paths
+
+
+def test_every_internal_route_has_exactly_the_internal_guard(internal_app) -> None:
+    assert_route_inventory(
+        internal_app.routes,
+        expose_docs=False,
+        internal=True,
+    )
+
+
+def test_public_inventory_rejects_internal_service_guard(app) -> None:
+    @app.fastapi.get("/wrong-app", dependencies=[Depends(internal_service)])
+    def wrong_app() -> dict[str, bool]:
+        return {"ok": True}
+
+    with pytest.raises(AssertionError, match="internal_service"):
+        assert_route_inventory(app.fastapi.routes, expose_docs=False)
+
+
+def test_partial_sync_configuration_is_rejected() -> None:
+    complete = {
+        "KAPI_INTERNAL_SOCKET": "/run/akashic/kapi.sock",
+        "KAPI_SYNC_SOCKET": "/run/akashic/sync.sock",
+        "KAPI_INTERNAL_SECRET_FILE": "/run/secrets/internal",
+        "KAPI_PASS_SIGNING_KEY_FILE": "/run/secrets/pass.pem",
+        "KAPI_SYNC_URL": "wss://sync.example.test",
+    }
+    for missing in complete:
+        partial = dict(complete)
+        del partial[missing]
+        with pytest.raises(ConfigError, match="sync"):
+            Settings.from_env(partial)
+
+    disabled = Settings.from_env({})
+    assert disabled.sync_enabled is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ws://sync.example.test",
+        "http://127.0.0.1:8090",
+        "wss://user:password@sync.example.test",
+    ],
+)
+def test_sync_url_rejects_insecure_or_invalid_values(url: str) -> None:
+    env = {
+        "KAPI_INTERNAL_SOCKET": "/run/akashic/kapi.sock",
+        "KAPI_SYNC_SOCKET": "/run/akashic/sync.sock",
+        "KAPI_INTERNAL_SECRET_FILE": "/run/secrets/internal",
+        "KAPI_PASS_SIGNING_KEY_FILE": "/run/secrets/pass.pem",
+        "KAPI_SYNC_URL": url,
+    }
+    with pytest.raises(ConfigError, match="KAPI_SYNC_URL"):
+        Settings.from_env(env)
+
+
+def test_sync_url_allows_wss_and_loopback_ws() -> None:
+    base = {
+        "KAPI_INTERNAL_SOCKET": "/run/akashic/kapi.sock",
+        "KAPI_SYNC_SOCKET": "/run/akashic/sync.sock",
+        "KAPI_INTERNAL_SECRET_FILE": "/run/secrets/internal",
+        "KAPI_PASS_SIGNING_KEY_FILE": "/run/secrets/pass.pem",
+    }
+    assert Settings.from_env(
+        {**base, "KAPI_SYNC_URL": "wss://sync.example.test/live"}
+    ).sync_enabled
+    assert Settings.from_env(
+        {**base, "KAPI_SYNC_URL": "ws://127.0.0.1:8090"}
+    ).sync_enabled
+
+
+def test_max_connections_bounds() -> None:
+    assert Settings.from_env({}).max_connections == 256
+    assert Settings.from_env({"KAPI_MAX_CONNECTIONS": "64"}).max_connections == 64
+    with pytest.raises(ConfigError, match="64 and 4096"):
+        Settings.from_env({"KAPI_MAX_CONNECTIONS": "63"})
+
+
+def test_build_servers_uses_uds_without_a_port_for_internal_app(
+    settings: Settings,
+    internal_app,
+) -> None:
+    configured = replace(
+        settings,
+        internal_socket=Path("/run/akashic/kapi.sock"),
+        sync_socket=Path("/run/akashic/sync.sock"),
+        internal_secret_file=Path("/run/secrets/internal"),
+        pass_signing_key_file=Path("/run/secrets/pass.pem"),
+        sync_url="wss://sync.example.test",
+        max_connections=777,
+    )
+    public_app = object()
+
+    public_server, internal_server = build_servers(
+        configured, public_app, internal_app
+    )
+
+    assert public_server.config.app is public_app
+    assert public_server.config.ws == "wsproto"
+    assert public_server.config.limit_concurrency == 777
+    assert internal_server.config.app is internal_app
+    assert internal_server.config.uds == "/run/akashic/kapi.sock"
+    assert internal_server.config.host is None
+    assert internal_server.config.port is None

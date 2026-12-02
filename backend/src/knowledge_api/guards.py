@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 
 from fastapi import Request
@@ -26,6 +27,25 @@ class WebSessionContext:
 
 def public() -> None:
     """Declare that a route intentionally requires no authentication."""
+
+
+def _internal_authorized(request: Request) -> bool:
+    values = [
+        value
+        for name, value in request.scope.get("headers", [])
+        if name.lower() == b"authorization"
+    ]
+    if len(values) != 1:
+        return False
+    secret = request.app.state.internal_secret
+    return hmac.compare_digest(values[0], b"Bearer " + secret)
+
+
+def internal_service(request: Request) -> None:
+    """Conceal internal routes unless the complete shared secret matches."""
+
+    if not _internal_authorized(request):
+        raise StarletteHTTPException(status_code=404)
 
 
 def _bearer(request: Request) -> str:
@@ -120,3 +140,4 @@ def web_owner(request: Request) -> WebSessionContext:
 
 
 GUARDS = (public, device_session, web_session, web_admin, web_owner)
+INTERNAL_GUARDS = (internal_service,)

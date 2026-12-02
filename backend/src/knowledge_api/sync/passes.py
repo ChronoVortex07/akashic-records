@@ -1,0 +1,183 @@
+"""Short-lived, note-scoped Ed25519 passes for the sync server."""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+)
+from joserfc import jwt
+from joserfc.errors import SecurityWarning
+from joserfc.jwk import OKPKey
+
+from knowledge_api.clock import Clock
+from knowledge_api.config import ConfigError
+from knowledge_api.db import Database
+
+from .policy import NotVisible, Permission, require_node
+
+PassMode = Literal["read", "edit"]
+
+
+@dataclass(frozen=True)
+class PassKey:
+    private_key: OKPKey
+    public_jwk: dict[str, str]
+    kid: str
+
+
+@dataclass(frozen=True)
+class PassKeys:
+    current: PassKey
+    previous: PassKey | None = None
+
+
+@dataclass(frozen=True)
+class PassGrant:
+    node_id: str
+    token: str
+    mode: PassMode
+    expires_in: int
+
+
+def _load_pass_key(path: Path) -> PassKey:
+    try:
+        encoded = path.read_bytes()
+        if not encoded.startswith(b"-----BEGIN PRIVATE KEY-----\n"):
+            raise ValueError("not PKCS#8 PEM")
+        private = serialization.load_pem_private_key(encoded, password=None)
+    except (OSError, TypeError, ValueError) as exc:
+        raise ConfigError(f"pass signing key file {path} is not a valid Ed25519 PKCS#8 PEM") from exc
+    if not isinstance(private, Ed25519PrivateKey):
+        raise ConfigError(f"pass signing key file {path} is not a valid Ed25519 PKCS#8 PEM")
+
+    public = private.public_key()
+    raw = public.public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    kid = hashlib.sha256(raw).hexdigest()[:16]
+    public_jwk = OKPKey.import_key(public).as_dict()
+    public_jwk.update({"kid": kid, "alg": "EdDSA", "use": "sig"})
+    return PassKey(
+        private_key=OKPKey.import_key(private),
+        public_jwk=public_jwk,
+        kid=kid,
+    )
+
+
+def load_pass_keys(current: Path, previous: Path | None) -> PassKeys:
+    """Load the active signing key and optional rotation predecessor."""
+
+    return PassKeys(
+        current=_load_pass_key(current),
+        previous=None if previous is None else _load_pass_key(previous),
+    )
+
+
+class PassIssuer:
+    def __init__(self, keys: PassKeys, clock: Clock) -> None:
+        self.keys = keys
+        self._clock = clock
+
+    def issue(
+        self,
+        user_id: str,
+        session_id: str,
+        node_id: str,
+        mode: PassMode,
+    ) -> str:
+        if mode not in ("read", "edit"):
+            raise ValueError("pass mode must be read or edit")
+        issued_at = int(self._clock.now().timestamp())
+        # The protocol contract requires the JOSE name EdDSA. joserfc 1.8
+        # warns about RFC 9864's algorithm-status change even when EdDSA is
+        # explicitly allowlisted, so suppress that one warning at this call.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SecurityWarning)
+            return jwt.encode(
+                {
+                    "alg": "EdDSA",
+                    "typ": "akashic-pass",
+                    "kid": self.keys.current.kid,
+                },
+                {
+                    "iss": "knowledge-api",
+                    "aud": "akashic-sync",
+                    "sub": user_id,
+                    "sid": session_id,
+                    "doc": node_id,
+                    "mode": mode,
+                    "iat": issued_at,
+                    "exp": issued_at + 300,
+                    "jti": secrets.token_hex(16),
+                },
+                self.keys.current.private_key,
+                algorithms=["EdDSA"],
+            )
+
+    def public_jwks(self) -> list[dict[str, str]]:
+        keys = [dict(self.keys.current.public_jwk)]
+        if self.keys.previous is not None:
+            keys.append(dict(self.keys.previous.public_jwk))
+        return keys
+
+
+class PassService:
+    def __init__(self, db: Database, issuer: PassIssuer) -> None:
+        self._db = db
+        self._issuer = issuer
+
+    def issue_batch(
+        self,
+        user_id: str,
+        session_id: str,
+        node_ids: list[str],
+    ) -> list[PassGrant]:
+        grants: list[PassGrant] = []
+        with self._db.connect() as conn:
+            for node_id in node_ids:
+                try:
+                    node = require_node(
+                        conn,
+                        user_id,
+                        node_id,
+                        Permission.READ,
+                    )
+                except NotVisible:
+                    continue
+                if node["kind"] != "note":
+                    continue
+                mode: PassMode = "read"
+                try:
+                    require_node(
+                        conn,
+                        user_id,
+                        node_id,
+                        Permission.WRITE,
+                    )
+                except NotVisible:
+                    pass
+                else:
+                    mode = "edit"
+                grants.append(
+                    PassGrant(
+                        node_id=node_id,
+                        token=self._issuer.issue(
+                            user_id,
+                            session_id,
+                            node_id,
+                            mode,
+                        ),
+                        mode=mode,
+                        expires_in=300,
+                    )
+                )
+        return grants
