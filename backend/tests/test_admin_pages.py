@@ -424,6 +424,7 @@ def test_quota_is_gib_in_forms_and_human_readable_on_users_page(site) -> None:
 
 def test_audit_page_shows_actions_actor_names_and_escaped_details(site) -> None:
     app, client = site
+    hostile_details = "<script>x-detail-7f3</script>"
     owner = insert_user(
         app.database,
         app.clock,
@@ -448,7 +449,7 @@ def test_audit_page_shows_actions_actor_names_and_escaped_details(site) -> None:
             device_session_id='device-<img src=x onerror="alert(3)">',
             target_type="user",
             target_id=member.id,
-            details={"message": '<img src=x onerror="alert(4)">'},
+            details={"message": hostile_details},
         )
         app.audit_log.record(
             connection,
@@ -465,8 +466,8 @@ def test_audit_page_shows_actions_actor_names_and_escaped_details(site) -> None:
     assert member.id in audit.text and member.display_name in audit.text
     assert "device-&lt;img src=x onerror=&#34;alert(3)&#34;&gt;" in audit.text
     assert "deleted-&lt;target&gt;" in audit.text
-    assert "&lt;img src=x onerror=" in audit.text and "alert(4)" in audit.text
-    assert '<img src=x onerror="alert(4)">' not in audit.text
+    assert "&lt;script&gt;x-detail-7f3&lt;/script&gt;" in audit.text
+    assert hostile_details not in audit.text
     assert "<script>" not in audit.text
 
 

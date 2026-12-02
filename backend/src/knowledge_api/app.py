@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 
 from . import API_REVISION, API_VERSION, API_VERSION_HEADER, SERVICE_NAME, SUPPORTED_API_VERSIONS, __version__
@@ -314,7 +315,7 @@ def create_app(
             yield
         finally:
             if background_mailer is not None:
-                background_mailer.stop()
+                await run_in_threadpool(background_mailer.stop)
 
     audit_log = AuditLog(database, app_clock)
     account_service = AccountService(database, audit_log, app_clock, settings)

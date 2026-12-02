@@ -977,11 +977,19 @@ def test_failure_after_mutation_write_rolls_back_state_and_audit(
 ) -> None:
     owner = insert_user(db, clock, "owner", role=Role.OWNER)
     member = insert_user(db, clock, "member")
+    real_record = svc._audit.record
 
-    def fail_after_state_write(*args, **kwargs) -> None:
+    def fail_after_audit_write(*args, **kwargs) -> None:
+        real_record(*args, **kwargs)
+        connection = args[0]
+        assert connection.execute(
+            """SELECT count(*) FROM audit_events
+               WHERE action = 'user.suspended' AND target_id = ?""",
+            (member.id,),
+        ).fetchone()[0] == 1
         raise RuntimeError("injected audit failure")
 
-    monkeypatch.setattr(svc._audit, "record", fail_after_state_write)
+    monkeypatch.setattr(svc._audit, "record", fail_after_audit_write)
 
     with pytest.raises(RuntimeError, match="injected audit failure"):
         svc.suspend(owner, member.id)

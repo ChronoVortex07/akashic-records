@@ -18,6 +18,7 @@ from knowledge_api.config import ConfigError, Settings
 
 _log = logging.getLogger("knowledge_api.accounts.mailer")
 _STOP = object()
+_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 
 
 class Mailer(Protocol):
@@ -41,6 +42,8 @@ class BackgroundMailer:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._accepting = False
+        self._stop_when_empty = threading.Event()
+        self._abort = threading.Event()
 
     @property
     def thread_count(self) -> int:
@@ -51,6 +54,8 @@ class BackgroundMailer:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
+            self._stop_when_empty.clear()
+            self._abort.clear()
             self._accepting = True
             self._thread = threading.Thread(
                 target=self._run,
@@ -65,10 +70,18 @@ class BackgroundMailer:
             if thread is None:
                 return
             self._accepting = False
-        self._queue.put(_STOP)
-        thread.join()
+        try:
+            self._queue.put_nowait(_STOP)
+        except queue.Full:
+            self._stop_when_empty.set()
+        thread.join(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+        if thread.is_alive():
+            self._abort.set()
+        dropped = self._discard_queued_messages()
+        if dropped:
+            _log.error("mailer shutdown: %d queued messages dropped", dropped)
         with self._lock:
-            if self._thread is thread:
+            if self._thread is thread and not thread.is_alive():
                 self._thread = None
 
     def send(self, to: str, subject: str, body: str) -> None:
@@ -84,7 +97,15 @@ class BackgroundMailer:
 
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
+            if self._abort.is_set():
+                return
+            if self._stop_when_empty.is_set():
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    return
+            else:
+                item = self._queue.get()
             try:
                 if item is _STOP:
                     return
@@ -93,6 +114,19 @@ class BackgroundMailer:
                     self._mailer.send(item.to, item.subject, item.body)
                 except Exception:
                     _log.error("background email delivery failed")
+            finally:
+                self._queue.task_done()
+
+    def _discard_queued_messages(self) -> int:
+        dropped = 0
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return dropped
+            try:
+                if isinstance(item, MailMessage):
+                    dropped += 1
             finally:
                 self._queue.task_done()
 

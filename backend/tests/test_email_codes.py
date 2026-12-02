@@ -479,6 +479,24 @@ def test_background_mailer_has_one_bounded_sender_and_sanitized_overflow_log(
     assert mailer.thread_count == 0
 
 
+def test_background_mailer_normal_shutdown_delivers_queued_messages() -> None:
+    transport = MemoryMailer()
+    mailer = BackgroundMailer(transport, capacity=3)
+    mailer.start()
+
+    mailer.send("first@example.com", SUBJECT, "First body")
+    mailer.send("second@example.com", SUBJECT, "Second body")
+    mailer.send("third@example.com", SUBJECT, "Third body")
+    mailer.stop()
+
+    assert [message.to for message in transport.messages] == [
+        "first@example.com",
+        "second@example.com",
+        "third@example.com",
+    ]
+    assert mailer.thread_count == 0
+
+
 def test_smtp_mailer_rejects_multiple_addresses_before_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

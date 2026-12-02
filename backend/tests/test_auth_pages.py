@@ -956,6 +956,74 @@ def test_slow_mail_delivery_runs_after_the_request_deadline(
     assert queued.thread_count == 0
 
 
+def test_mailer_shutdown_is_off_event_loop_bounded_and_drops_full_backlog(
+    settings,
+    clock,
+    caplog,
+):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class StuckMailer:
+        def send(self, to: str, subject: str, body: str) -> None:
+            entered.set()
+            release.wait()
+
+    class ObservedBackgroundMailer(BackgroundMailer):
+        def __init__(self) -> None:
+            super().__init__(StuckMailer(), capacity=2)
+            self.start_caller: int | None = None
+            self.stop_caller: int | None = None
+
+        def start(self) -> None:
+            self.start_caller = threading.get_ident()
+            super().start()
+
+        def stop(self) -> None:
+            self.stop_caller = threading.get_ident()
+            super().stop()
+
+    queued = ObservedBackgroundMailer()
+    app = create_app(
+        replace(settings, public_url="https://testserver"),
+        clock=clock,
+        mailer=queued,
+    )
+    caplog.set_level(logging.ERROR, logger="knowledge_api.accounts.mailer")
+    release_after_old_unbounded_stop = threading.Timer(2.5, release.set)
+    release_after_old_unbounded_stop.daemon = True
+
+    try:
+        with TestClient(app, base_url="https://testserver"):
+            queued.send("in-flight@example.com", "Private subject", "code 111111")
+            assert entered.wait(1)
+            queued.send("queued-one@example.com", "Private subject", "code 222222")
+            queued.send("queued-two@example.com", "Private subject", "code 333333")
+            release_after_old_unbounded_stop.start()
+            shutdown_started = time.monotonic()
+
+        elapsed = time.monotonic() - shutdown_started
+        stop_caller = queued.stop_caller
+        shutdown_logs = [
+            record
+            for record in caplog.records
+            if "mailer shutdown" in record.getMessage()
+        ]
+
+        assert elapsed < 2.25
+        assert stop_caller is not None and stop_caller != queued.start_caller
+        assert len(shutdown_logs) == 1
+        assert "2 queued messages dropped" in shutdown_logs[0].getMessage()
+        assert "example.com" not in shutdown_logs[0].getMessage()
+        assert "111111" not in shutdown_logs[0].getMessage()
+        assert "222222" not in shutdown_logs[0].getMessage()
+        assert "333333" not in shutdown_logs[0].getMessage()
+    finally:
+        release.set()
+        release_after_old_unbounded_stop.cancel()
+        queued.stop()
+
+
 def test_slow_oidc_transport_exhausts_request_budget_without_late_credentials(site):
     app, client, fake = site(request_timeout_s=0.1)
     start(client)
