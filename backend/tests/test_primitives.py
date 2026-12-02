@@ -287,17 +287,20 @@ def test_rate_limiter_uses_a_sliding_window_per_key() -> None:
     clock = FakeClock()
     limiter = RateLimiter(clock)
 
-    clock.advance(8)
     assert limiter.allow("first", limit=2, window_s=10)
-    clock.advance(1)
-    assert limiter.allow("first", limit=2, window_s=10)
-    clock.advance(1)
 
-    # An epoch-aligned fixed window resets here; a sliding window must not.
+    clock.advance(9)
+    assert limiter.allow("first", limit=2, window_s=10)
+
+    clock.advance(2)
+    assert limiter.allow("first", limit=2, window_s=10)
+
+    clock.advance(1)
+    # Both fixed-window variants allow here; a sliding window must refuse.
     assert not limiter.allow("first", limit=2, window_s=10)
 
-    clock.advance(8)
-
+    clock.advance(7.5)
+    # The refused call recorded nothing, and only the t=11 hit remains.
     assert limiter.allow("first", limit=2, window_s=10)
 
 
