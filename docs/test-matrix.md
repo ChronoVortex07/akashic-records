@@ -55,6 +55,11 @@ On 2026-12-02, Task 9's isolated scratch check replaced `web_admin` with `web_se
 making the route-table-driven
 `test_every_admin_route_is_indistinguishable_from_unknown_for_non_admins` fail for both anonymous and member
 visitors (2 failed). The real implementation was not mutated; its full backend suite passed 502 tests.
+On 2026-12-02, Task 9 fix round 1 repeated that isolated `web_admin` to `web_session` mutation on
+`GET /admin/users`; with the new pre-router concealment layer intact, the admin-page suite correctly still passed
+(375 passed). A second isolated copy kept the route mutation and bypassed the concealment layer; the route-derived
+all-method/all-slash concealment test then failed (338 failed, 37 passed). The real implementation was never
+mutated; its focused account/admin/session suites passed 523 tests and its full backend suite passed 841 tests.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

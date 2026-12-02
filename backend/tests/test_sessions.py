@@ -693,14 +693,21 @@ def test_revoke_all_devices_uses_shared_helper_and_includes_web(svc, pair, user,
         return original(conn, user_id, reason, now)
 
     monkeypatch.setattr(sessions, "revoke_user_sessions", recording_helper)
-    assert svc.revoke_all_devices(user.id, "everywhere") == 3
+    assert svc.revoke_all_devices(
+        user.id,
+        "everywhere",
+        actor_user_id="operator",
+    ) == 3
     assert calls == [(user.id, "everywhere", format_utc(clock.now()))]
     assert svc.get_web_session(cookie) is None
     assert svc.authenticate(pair.access_token) is None
     assert svc.authenticate(other_pair.access_token) is not None
     event = audit.page(before_seq=None)[0]
     assert event.action == "device.revoked" and event.details == {"reason": "everywhere", "count": 3}
-    assert svc.revoke_all_devices(user.id, "again") == 0
+    assert event.actor_user_id == "operator"
+    assert event.target_type == "user" and event.target_id == user.id
+    assert svc.revoke_all_devices(user.id, "again", actor_user_id=None) == 0
+    assert audit.page(before_seq=None)[0].actor_user_id is None
 
 
 def test_web_session_lifetime_csrf_and_logout(svc, user, clock):

@@ -20,9 +20,10 @@ from tests.test_accounts import identity, insert_user, resolve
 from tests.test_sessions import exchange, issue_code
 
 
-def _route_table() -> list[tuple[str, str]]:
+def _admin_paths() -> list[str]:
     settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
     app = build_fastapi(settings, TokenStore(settings.tokens_file))
+
     def routes(items):
         for route in items:
             if isinstance(route, APIRoute):
@@ -30,15 +31,15 @@ def _route_table() -> list[tuple[str, str]]:
             elif getattr(route, "original_router", None) is not None:
                 yield from routes(route.original_router.routes)
 
-    return sorted(
-        (method, route.path)
+    return sorted({
+        route.path
         for route in routes(app.routes)
         if route.path.startswith("/admin")
-        for method in route.methods
-    )
+    })
 
 
-ADMIN_ROUTES = _route_table()
+ADMIN_PATHS = _admin_paths()
+HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 
 
 @pytest.fixture
@@ -85,10 +86,16 @@ def _without_request_id(response) -> tuple[int, bytes, dict[str, str]]:
     return response.status_code, response.content, headers
 
 
-@pytest.mark.parametrize("method,path", ADMIN_ROUTES)
+@pytest.mark.parametrize("path", ADMIN_PATHS)
+@pytest.mark.parametrize("method", HTTP_METHODS)
+@pytest.mark.parametrize("trailing_slash", [False, True])
 @pytest.mark.parametrize("visitor", ["anonymous", "member"])
 def test_every_admin_route_is_indistinguishable_from_unknown_for_non_admins(
-    site, method: str, path: str, visitor: str
+    site,
+    method: str,
+    path: str,
+    trailing_slash: bool,
+    visitor: str,
 ) -> None:
     app, client = site
     headers: dict[str, str] = {}
@@ -97,15 +104,34 @@ def test_every_admin_route_is_indistinguishable_from_unknown_for_non_admins(
         cookie, _ = _session(app, member)
         headers = _headers(cookie)
     concrete = re.sub(r"\{[^}]+\}", "missing", path)
+    if trailing_slash:
+        concrete += "/"
+    unknown = "/admin/route-that-does-not-exist" + ("/" if trailing_slash else "")
     request_headers = {**headers, "Content-Type": "application/x-www-form-urlencoded"}
-    denied = client.request(method, concrete, headers=request_headers, content=b"")
-    missing = client.request(
+    denied = client.request(
         method,
-        "/admin/route-that-does-not-exist",
+        concrete,
         headers=request_headers,
         content=b"",
+        follow_redirects=False,
+    )
+    missing = client.request(
+        method,
+        unknown,
+        headers=request_headers,
+        content=b"",
+        follow_redirects=False,
     )
     assert _without_request_id(denied) == _without_request_id(missing)
+
+
+def test_admin_concealment_does_not_intercept_other_route_families(site) -> None:
+    _, client = site
+
+    assert client.get("/account", follow_redirects=False).status_code == 303
+    assert client.get("/auth/start?client=web", follow_redirects=False).status_code == 200
+    assert client.get("/v1/capabilities", follow_redirects=False).status_code == 401
+    assert client.get("/v2/me", follow_redirects=False).status_code == 401
 
 
 def test_admin_can_approve_and_suspend_member_but_not_owner_or_admin(site) -> None:
@@ -147,6 +173,53 @@ def test_admin_can_approve_and_suspend_member_but_not_owner_or_admin(site) -> No
             csrf,
         )
         assert denied.status_code == 403
+
+
+def test_sign_out_everywhere_rereads_admin_after_route_guard(
+    site,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, client = site
+    admin = insert_user(app.database, app.clock, "admin", role=Role.ADMIN)
+    member = insert_user(app.database, app.clock, "member")
+    pair = exchange(
+        app.session_service,
+        issue_code(app.session_service, member),
+    )
+    cookie, csrf = _session(app, admin)
+    original = app.account_service.sign_out_everywhere
+    mutation_called = False
+
+    def demote_after_guard(actor, user_id):
+        nonlocal mutation_called
+        mutation_called = True
+        with app.database.connect() as connection:
+            connection.execute(
+                "UPDATE users SET role = 'member' WHERE id = ?",
+                (admin.id,),
+            )
+        return original(actor, user_id)
+
+    monkeypatch.setattr(
+        app.account_service,
+        "sign_out_everywhere",
+        demote_after_guard,
+    )
+
+    denied = _post(
+        client,
+        f"/admin/users/{member.id}/sign-out-everywhere",
+        cookie,
+        csrf,
+    )
+
+    assert mutation_called
+    assert denied.status_code == 403
+    assert app.session_service.authenticate(pair.access_token) is not None
+    assert not any(
+        event.action == "device.revoked" and event.target_id == member.id
+        for event in app.audit_log.page(before_seq=None)
+    )
 
 
 def test_admin_role_change_is_concealed_as_unknown(site) -> None:
@@ -450,6 +523,15 @@ def test_every_admin_mutation_uses_its_registered_audit_action_name(site) -> Non
         cookie,
         csrf,
     ).status_code == 303
+
+    revocation = next(
+        event
+        for event in app.audit_log.page(before_seq=None)
+        if event.action == "device.revoked" and event.target_id == device_user.id
+    )
+    assert revocation.actor_user_id == owner.id
+    assert revocation.target_type == "user"
+    assert revocation.details == {"reason": "signed_out_by_admin", "count": 1}
 
     audit = client.get("/admin/audit", headers=_headers(cookie))
     for action in {

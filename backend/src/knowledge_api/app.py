@@ -28,7 +28,12 @@ from .credentials import load_secret_key
 from .db import Database
 from .errors import ApiError, ErrorCode, error_body
 from .guards import WebSessionRequired, public
-from .middleware import BodyLimitMiddleware, RequestContextMiddleware, TimeoutMiddleware
+from .middleware import (
+    AdminConcealmentMiddleware,
+    BodyLimitMiddleware,
+    RequestContextMiddleware,
+    TimeoutMiddleware,
+)
 from .ratelimit import RateLimiter
 from .schemas import (
     ApiInfo,
@@ -309,7 +314,14 @@ def create_app(
     api.state.email_codes = email_codes
     api.state.oidc_registry = oidc_registry
     app = RequestContextMiddleware(
-        TimeoutMiddleware(BodyLimitMiddleware(api, settings.max_body_bytes), settings.request_timeout_s)
+        TimeoutMiddleware(
+            AdminConcealmentMiddleware(
+                BodyLimitMiddleware(api, settings.max_body_bytes),
+                session_service,
+                account_service,
+            ),
+            settings.request_timeout_s,
+        )
     )
     app.fastapi = api  # type: ignore[attr-defined]  # exposed for OpenAPI export and tests
     app.token_store = store  # type: ignore[attr-defined]

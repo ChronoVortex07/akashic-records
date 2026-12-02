@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from starlette.exceptions import HTTPException
 from starlette.responses import RedirectResponse, Response
 
-from knowledge_api.accounts.models import InviteSummary, Role, User, UserStatus
+from knowledge_api.accounts.models import InviteSummary, Role, User
 from knowledge_api.accounts.service import AccountsError
 from knowledge_api.config import Settings
 from knowledge_api.guards import WebSessionContext, web_admin, web_owner
@@ -60,7 +60,7 @@ def _account_error(exc: AccountsError) -> Response:
     return error_page({"forbidden": 403, "not_found": 404, "conflict": 409}[exc.code])
 
 
-def _mutation(action: Callable[[], None], redirect: str) -> Response:
+def _mutation(action: Callable[[], object], redirect: str) -> Response:
     try:
         action()
     except AccountsError as exc:
@@ -88,17 +88,6 @@ def _can_manage(actor: User, target: User) -> bool:
     if actor.role is Role.OWNER:
         return True
     return actor.role is Role.ADMIN and target.role is Role.MEMBER
-
-
-def _managed_target(request: Request, context: WebSessionContext, user_id: str) -> User:
-    target = request.app.state.account_service.get_user(user_id)
-    if target is None:
-        raise AccountsError("not_found")
-    if not _can_manage(context.user, target):
-        raise AccountsError("forbidden")
-    if target.status is UserStatus.DELETED:
-        raise AccountsError("conflict")
-    return target
 
 
 def _invite_state(invite: InviteSummary, now: datetime) -> str:
@@ -222,15 +211,13 @@ def build_admin_router(settings: Settings) -> APIRouter:
         form: dict[str, str] = Depends(read_form),
     ) -> Response:
         _check_csrf(context, form)
-
-        def revoke() -> None:
-            target = _managed_target(request, context, id)
-            request.app.state.session_service.revoke_all_devices(
-                target.id,
-                "revoked_by_admin",
-            )
-
-        return _mutation(revoke, "/admin/users")
+        return _mutation(
+            lambda: request.app.state.account_service.sign_out_everywhere(
+                context.user,
+                id,
+            ),
+            "/admin/users",
+        )
 
     @router.post("/admin/users/{id}/role")
     def role(

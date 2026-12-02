@@ -720,6 +720,46 @@ def test_suspend_reactivate_and_shared_revocation_helper(
     assert error_code(active) == "conflict"
 
 
+def test_sign_out_everywhere_is_transactional_and_attributes_the_admin(
+    svc: AccountService,
+    db: Database,
+    clock: FakeClock,
+) -> None:
+    admin = insert_user(db, clock, "admin", role=Role.ADMIN)
+    target = insert_user(db, clock, "target")
+    now = format_utc(clock.now())
+    with db.connect() as connection:
+        connection.execute(
+            """INSERT INTO device_sessions
+               (id, user_id, created_at, last_seen_at, expires_at)
+               VALUES ('device', ?, ?, ?, ?)""",
+            (target.id, now, now, "2027-01-01T00:00:00Z"),
+        )
+        connection.execute(
+            """INSERT INTO web_sessions
+               (hash, user_id, csrf_secret, created_at, expires_at)
+               VALUES ('web', ?, 'csrf', ?, ?)""",
+            (target.id, now, "2027-01-01T00:00:00Z"),
+        )
+
+    assert svc.sign_out_everywhere(admin, target.id) == 2
+
+    with db.connect() as connection:
+        device = connection.execute(
+            "SELECT revoked_at, revoked_reason FROM device_sessions WHERE id = 'device'"
+        ).fetchone()
+        web = connection.execute(
+            "SELECT revoked_at FROM web_sessions WHERE hash = 'web'"
+        ).fetchone()
+    assert device[0] is not None and device[1] == "signed_out_by_admin"
+    assert web[0] is not None
+    event = svc._audit.page(before_seq=None)[0]
+    assert event.action == "device.revoked"
+    assert event.actor_user_id == admin.id
+    assert event.target_type == "user" and event.target_id == target.id
+    assert event.details == {"reason": "signed_out_by_admin", "count": 2}
+
+
 def test_delete_marks_pending_request_rejected(
     db: Database,
     audit: AuditLog,

@@ -560,14 +560,20 @@ class SessionService:
                 details={"reason": reason},
             )
 
-    def revoke_all_devices(self, user_id: str, reason: str) -> int:
+    def revoke_all_devices(
+        self,
+        user_id: str,
+        reason: str,
+        *,
+        actor_user_id: str | None,
+    ) -> int:
         with self._refresh_lock:
             self._evict_expired_grace()
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             count = revoke_user_sessions(conn, user_id, reason, format_utc(self._clock.now()))
             self._audit.record(
-                conn, action="device.revoked", actor_user_id=user_id,
+                conn, action="device.revoked", actor_user_id=actor_user_id,
                 target_type="user", target_id=user_id, details={"reason": reason, "count": count},
             )
         return count

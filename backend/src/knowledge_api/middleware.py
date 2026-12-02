@@ -1,7 +1,8 @@
 """Pure-ASGI middleware, applied OUTSIDE the FastAPI app so that every response —
 including 500s, 413s and timeouts — gets a request id, safe headers and one log line.
 
-Order (outermost first): RequestContext -> Timeout -> BodyLimit -> FastAPI.
+Order (outermost first): RequestContext -> Timeout -> AdminConcealment ->
+BodyLimit -> FastAPI.
 """
 
 from __future__ import annotations
@@ -14,8 +15,11 @@ from typing import Any
 import anyio
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
+from starlette.requests import Request
 
+from .accounts.models import Role, UserStatus
 from .errors import ErrorCode, send_error
+from .guards import WEB_SESSION_COOKIE
 from .web.security import error_page, is_html_path
 
 ASGIApp = Any
@@ -34,6 +38,42 @@ async def _request_error(
         await error_page(status)(scope, None, send)
     else:
         await send_error(send, status, code, message, request_id)
+
+
+class AdminConcealmentMiddleware:
+    """Conceal the complete admin namespace before route matching."""
+
+    def __init__(self, app: ASGIApp, session_service: Any, account_service: Any) -> None:
+        self.app = app
+        self.session_service = session_service
+        self.account_service = account_service
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        path = scope.get("path", "")
+        if scope["type"] != "http" or not (
+            path == "/admin" or path.startswith("/admin/")
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        cookie = Request(scope).cookies.get(WEB_SESSION_COOKIE)
+        allowed = await anyio.to_thread.run_sync(self._is_active_admin, cookie)
+        if not allowed:
+            await error_page(404)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+    def _is_active_admin(self, cookie: str | None) -> bool:
+        if cookie is None:
+            return False
+        session = self.session_service.get_web_session(cookie)
+        if session is None:
+            return False
+        user = self.account_service.get_user(session.user_id)
+        return user is not None and user.status is UserStatus.ACTIVE and user.role in (
+            Role.ADMIN,
+            Role.OWNER,
+        )
 
 
 class RequestContextMiddleware:

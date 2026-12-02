@@ -481,6 +481,33 @@ class AccountService:
                 target_id=user_id,
             )
 
+    def sign_out_everywhere(self, actor: User, user_id: str) -> int:
+        """Revoke a managed user's sessions after transactional authorization."""
+
+        now = format_utc(self._clock.now())
+        with self._db.connect() as conn:
+            self._begin_write(conn)
+            current_actor = self._active_actor(conn, actor.id)
+            target = self._target(conn, user_id)
+            self._authorize_target(current_actor, target)
+            if target.status is UserStatus.DELETED:
+                raise AccountsError("conflict")
+            count = revoke_user_sessions(
+                conn,
+                user_id,
+                "signed_out_by_admin",
+                now,
+            )
+            self._audit.record(
+                conn,
+                action="device.revoked",
+                actor_user_id=current_actor.id,
+                target_type="user",
+                target_id=user_id,
+                details={"reason": "signed_out_by_admin", "count": count},
+            )
+        return count
+
     def set_role(self, actor: User, user_id: str, role: Role) -> None:
         try:
             requested_role = Role(role)
