@@ -6,7 +6,7 @@ unlicensed code needs explicit approval before it is incorporated. No vendored o
 ## 1. Dependencies in use (Phase 0)
 
 Versions are exact pins from `backend/requirements*.lock` (hash-locked) and `pnpm-lock.yaml`. Licenses were read
-from installed package metadata on 2026-11-30, not from memory.
+from installed package metadata on 2026-11-30 and 2026-12-02, not from memory.
 
 ### Shipped at runtime: backend image (`knowledge-api`)
 
@@ -20,6 +20,15 @@ from installed package metadata on 2026-11-30, not from memory.
 | h11 | 0.16.0 | MIT | HTTP/1.1 parser (via uvicorn) |
 | click | 8.5.1 | BSD-3-Clause | via uvicorn |
 | idna | 3.20 | BSD-3-Clause | via anyio |
+| Jinja2 | 3.1.6 | BSD-3-Clause | HTML and email templates |
+| MarkupSafe | 3.0.4 | BSD-3-Clause | via Jinja2 |
+| joserfc | 1.8.0 | BSD-3-Clause | OIDC/JWT verification |
+| cryptography | 51.0.0 | Apache-2.0 OR BSD-3-Clause | via joserfc |
+| cffi | 2.1.1 | MIT-0 | via cryptography |
+| pycparser | 3.12 | BSD-3-Clause | via cffi |
+| httpx2 | 2.16.2 | BSD-3-Clause | Runtime OIDC HTTP client |
+| httpcore2 | 2.16.2 | BSD-3-Clause | via httpx2 |
+| truststore | 0.10.5 | MIT | via httpx2/httpcore2 |
 | opentelemetry-api | 1.45.2 | Apache-2.0 | via fastapi (new hard dependency; not configured or exporting) |
 | annotated-doc, annotated-types, typing-inspection | 0.0.7, 0.8.0, 0.4.5 | MIT | via fastapi/pydantic |
 | typing-extensions | 4.16.0 | PSF-2.0 | via pydantic |
@@ -33,8 +42,8 @@ anything other than `obsidian`.
 
 ### Development and test only (never shipped)
 
-- Python: pytest 9.2.0 (MIT), httpx2/httpcore2 2.16.2 (BSD-3), pluggy, iniconfig (MIT), packaging (Apache-2.0
-  OR BSD-2), Pygments 2.21.0 (BSD-2), truststore 0.10.5 (MIT), pip (MIT).
+- Python: pytest 9.2.0 (MIT), pluggy, iniconfig (MIT), packaging (Apache-2.0 OR BSD-2), Pygments 2.21.0
+  (BSD-2), pip (MIT).
 - JS (312 packages, re-read 2026-11-30 after adding lint): MIT ×263, Apache-2.0 ×25 (incl. typescript 6.0.3),
   ISC ×9, BSD-2/3 ×8, BlueOak-1.0.0 ×3, Python-2.0 ×1 (argparse), and **MPL-2.0 ×3**: lightningcss (via vite) and
   eslint-plugin-no-unsanitized (via eslint-plugin-obsidianmd). MPL is file-level copyleft. It is acceptable here

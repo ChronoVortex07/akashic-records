@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -14,14 +15,34 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS = REPO_ROOT / "contracts"
 
 
+class FakeClock:
+    def __init__(self, now: datetime | None = None):
+        current = now or datetime(2026, 1, 1, tzinfo=UTC)
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValueError("datetime must be timezone-aware")
+        self._now = current.astimezone(UTC)
+
+    def now(self) -> datetime:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += timedelta(seconds=seconds)
+
+
 @pytest.fixture
 def tokens_file(tmp_path: Path) -> Path:
     return tmp_path / "tokens.json"
 
 
 @pytest.fixture
-def settings(tokens_file: Path) -> Settings:
-    return Settings(tokens_file=tokens_file, instance_name="test-instance", max_body_bytes=1024, request_timeout_s=5.0)
+def settings(tokens_file: Path, tmp_path: Path) -> Settings:
+    return Settings(
+        tokens_file=tokens_file,
+        instance_name="test-instance",
+        max_body_bytes=1024,
+        request_timeout_s=5.0,
+        data_dir=tmp_path,
+    )
 
 
 @pytest.fixture

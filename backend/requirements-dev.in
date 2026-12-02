@@ -1,3 +1,2 @@
 -c requirements.lock
 pytest
-httpx2
