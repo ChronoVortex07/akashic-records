@@ -11,6 +11,26 @@ const ROOT_MANIFEST = join(ROOT, 'manifest.json');
 const DIST_MANIFEST = join(PLUGIN, 'dist', 'akashic-records', 'manifest.json');
 const originalReleaseVersion = process.env.AKASHIC_RELEASE_VERSION;
 const manifestBefore = readFileSync(ROOT_MANIFEST);
+const rootVersion = JSON.parse(manifestBefore).version;
+const rootVersionMatch = /^(\d+)\.(\d+)\.(\d+)$/.exec(rootVersion);
+assert.ok(rootVersionMatch, `root manifest version must be x.y.z, got ${rootVersion}`);
+
+const [, rootMajorText, rootMinorText, rootPatchText] = rootVersionMatch;
+const rootMajor = BigInt(rootMajorText);
+const rootMinor = BigInt(rootMinorText);
+const rootPatch = BigInt(rootPatchText);
+const stableVersion = (major, minor, patch) => `${major}.${minor}.${patch}`;
+const nextMinor = stableVersion(rootMajor, rootMinor + 1n, 0n);
+const packageBeta = `${nextMinor}-beta.1`;
+const existingBeta = `${nextMinor}-beta.2`;
+const validDryRunBeta = `${nextMinor}-beta.3`;
+const invalidPrerelease = `${nextMinor}-rc1`;
+
+let olderCore;
+if (rootPatch > 0n) olderCore = stableVersion(rootMajor, rootMinor, rootPatch - 1n);
+else if (rootMinor > 0n) olderCore = stableVersion(rootMajor, rootMinor - 1n, 0n);
+else if (rootMajor > 0n) olderCore = stableVersion(rootMajor - 1n, 0n, 0n);
+const olderThanRootBeta = olderCore === undefined ? undefined : `${olderCore}-beta.1`;
 
 const run = (command, args, options = {}) => spawnSync(command, args, {
   cwd: options.cwd ?? ROOT,
@@ -42,11 +62,10 @@ const assertPackageVersion = (releaseVersion, expectedVersion) => {
 
 const temp = mkdtempSync(join(tmpdir(), 'akashic-release-test-'));
 try {
-  const rootVersion = JSON.parse(manifestBefore).version;
   assertPackageVersion(undefined, rootVersion);
-  assertPackageVersion('0.2.0-beta.1', '0.2.0-beta.1');
+  assertPackageVersion(packageBeta, packageBeta);
 
-  const invalidPackage = runPackageCheck('0.2.0-rc1');
+  const invalidPackage = runPackageCheck(invalidPrerelease);
   assert.notEqual(invalidPackage.status, 0, 'an invalid release override unexpectedly passed');
   assert.match(output(invalidPackage), /AKASHIC_RELEASE_VERSION.*x\.y\.z-beta\.N/);
   assert.deepEqual(readFileSync(ROOT_MANIFEST), manifestBefore, 'the packaging gate changed root manifest.json');
@@ -56,7 +75,7 @@ try {
 case "$1" in
   tag)
     [[ "$2" == "--list" ]] || { echo "mutating git tag called in dry-run" >&2; exit 99; }
-    printf '%s\\n' '0.3.0-beta.2'
+    printf '%s\\n' '${existingBeta}'
     ;;
   rev-parse)
     exit 1
@@ -75,21 +94,39 @@ esac
     { env: dryRunEnv },
   );
 
-  const badVersion = release('0.2.0-rc1');
+  const badVersion = release(invalidPrerelease);
   assert.equal(badVersion.status, 2, output(badVersion));
   assert.match(output(badVersion), /beta version must match/);
 
-  const olderThanRoot = release('0.1.1-beta.1');
-  assert.equal(olderThanRoot.status, 1, output(olderThanRoot));
-  assert.match(output(olderThanRoot), /not newer than manifest version 0\.1\.1/);
+  if (olderThanRootBeta !== undefined) {
+    const olderThanRoot = release(olderThanRootBeta);
+    const olderThanRootOutput = output(olderThanRoot);
+    assert.equal(olderThanRoot.status, 1, olderThanRootOutput);
+    assert.ok(
+      olderThanRootOutput.includes(
+        `release: ${olderThanRootBeta} is not newer than manifest version ${rootVersion}`,
+      ),
+      olderThanRootOutput,
+    );
+  }
 
-  const olderThanExistingBeta = release('0.3.0-beta.1');
-  assert.equal(olderThanExistingBeta.status, 1, output(olderThanExistingBeta));
-  assert.match(output(olderThanExistingBeta), /not newer than existing beta 0\.3\.0-beta\.2/);
+  const olderThanExistingBeta = release(packageBeta);
+  const olderThanExistingBetaOutput = output(olderThanExistingBeta);
+  assert.equal(olderThanExistingBeta.status, 1, olderThanExistingBetaOutput);
+  assert.ok(
+    olderThanExistingBetaOutput.includes(
+      `release: ${packageBeta} is not newer than existing beta ${existingBeta}`,
+    ),
+    olderThanExistingBetaOutput,
+  );
 
-  const validDryRun = release('0.3.0-beta.3');
-  assert.equal(validDryRun.status, 0, output(validDryRun));
-  assert.match(output(validDryRun), /beta 0\.3\.0-beta\.3 validation passed/);
+  const validDryRun = release(validDryRunBeta);
+  const validDryRunOutput = output(validDryRun);
+  assert.equal(validDryRun.status, 0, validDryRunOutput);
+  assert.ok(
+    validDryRunOutput.includes(`release: beta ${validDryRunBeta} validation passed`),
+    validDryRunOutput,
+  );
 
   assert.deepEqual(readFileSync(ROOT_MANIFEST), manifestBefore, 'release validation changed root manifest.json');
   console.log('release tests OK: package override, immutable root metadata, beta validation');
