@@ -1,0 +1,86 @@
+"""Content-addressed blob storage for synchronized document snapshots."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Protocol
+
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class BlobCorrupt(Exception):
+    """Raised when stored blob bytes do not match their content address."""
+
+
+class BlobStore(Protocol):
+    def put(self, data: bytes) -> str:
+        """Store bytes and return their lowercase SHA-256 content address."""
+
+    def get(self, sha256: str) -> bytes:
+        """Load bytes by content address."""
+
+    def delete(self, sha256: str) -> None:
+        """Delete bytes by content address if they exist."""
+
+
+class LocalBlobStore:
+    """Store blobs below a two-level, hash-derived directory hierarchy."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def put(self, data: bytes) -> str:
+        sha256 = hashlib.sha256(data).hexdigest()
+        destination = self._path(sha256)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=destination.parent,
+                prefix=f".{sha256}.",
+                delete=False,
+            ) as file:
+                temporary = Path(file.name)
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, destination)
+            temporary = None
+            self._fsync_directory(destination.parent)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+        return sha256
+
+    def get(self, sha256: str) -> bytes:
+        data = self._path(sha256).read_bytes()
+        actual = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(actual, sha256):
+            raise BlobCorrupt(f"blob {sha256} does not match its content address")
+        return data
+
+    def delete(self, sha256: str) -> None:
+        self._path(sha256).unlink(missing_ok=True)
+
+    def _path(self, sha256: str) -> Path:
+        if _SHA256_RE.fullmatch(sha256) is None:
+            raise ValueError("sha256 must be 64 lowercase hexadecimal characters")
+        return self.root / sha256[:2] / sha256[2:4] / sha256
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        descriptor = os.open(path, flags)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)

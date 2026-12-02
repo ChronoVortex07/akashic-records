@@ -275,7 +275,7 @@ def test_server_startup_migrates_empty_data_dir_before_creating_app(
 
     server_entrypoint.main()
 
-    assert observed == {"schema_version": 1}
+    assert observed == {"schema_version": 2}
 
 
 def test_json_formatter_emits_only_allowlisted_fields() -> None:

@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from knowledge_api.db import Database
+
+
+NOW = "2026-12-03T00:00:00Z"
+
+SYNC_COLUMNS = {
+    "vaults": ["id", "owner_id", "name", "created_at", "updated_at"],
+    "nodes": [
+        "id",
+        "vault_id",
+        "parent_id",
+        "name",
+        "name_key",
+        "kind",
+        "revision",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "deleted_by_session",
+        "trash_batch",
+        "trash_root",
+        "original_parent_id",
+        "purge_after",
+    ],
+    "documents": [
+        "node_id",
+        "state",
+        "text_sha256",
+        "text_size",
+        "updated_at",
+        "changed_at",
+        "last_snapshot_at",
+        "last_snapshot_sha256",
+        "pending_editors_json",
+    ],
+    "versions": [
+        "id",
+        "node_id",
+        "created_at",
+        "reason",
+        "author_user_id",
+        "device_session_id",
+        "sha256",
+        "size",
+    ],
+    "blobs": ["sha256", "size", "created_at"],
+    "feed_events": ["seq", "vault_id", "node_id", "kind", "at"],
+    "tree_ops": [
+        "device_session_id",
+        "op_id",
+        "vault_id",
+        "result_json",
+        "created_at",
+    ],
+    "kick_outbox": [
+        "id",
+        "kind",
+        "target_id",
+        "created_at",
+        "attempts",
+        "next_attempt_at",
+        "done_at",
+    ],
+}
+
+
+def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
+    database = Database(tmp_path / "sync.db")
+
+    assert database.migrate() == 2
+    with database.connect() as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "select name from sqlite_master where type = 'table'"
+            )
+        }
+        columns = {
+            table: [row[1] for row in connection.execute(f"pragma table_info({table})")]
+            for table in SYNC_COLUMNS
+        }
+        versions = connection.execute(
+            "select version from schema_version order by version"
+        ).fetchall()
+
+    assert SYNC_COLUMNS.keys() <= tables
+    assert columns == SYNC_COLUMNS
+    assert [row[0] for row in versions] == [1, 2]
+
+
+def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) -> None:
+    database = Database(tmp_path / "sync.db")
+    migration = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "knowledge_api"
+        / "db"
+        / "migrations"
+        / "0001_accounts.sql"
+    )
+    with database.connect() as connection:
+        connection.execute(
+            """create table schema_version (
+                   version integer primary key,
+                   applied_at text not null
+               )"""
+        )
+        connection.executescript(
+            f"BEGIN IMMEDIATE;\n{migration.read_text(encoding='utf-8')}"
+        )
+        connection.execute(
+            "insert into schema_version(version, applied_at) values (1, ?)", (NOW,)
+        )
+        _insert_user(connection)
+        _insert_session(connection)
+
+    assert database.migrate() == 2
+    with database.connect() as connection:
+        user = connection.execute(
+            "select id, display_name from users where id = 'user-1'"
+        ).fetchone()
+        session = connection.execute(
+            "select id, user_id from device_sessions where id = 'session-1'"
+        ).fetchone()
+
+    assert tuple(user) == ("user-1", "User One")
+    assert tuple(session) == ("session-1", "user-1")
+
+
+def test_live_name_key_is_unique_but_trashed_duplicate_is_allowed(
+    database: Database,
+) -> None:
+    with database.connect() as connection:
+        _insert_user(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "folder-1", name="Notes", kind="folder")
+        _insert_node(
+            connection,
+            "note-1",
+            parent_id="folder-1",
+            name="README.md",
+            name_key="readme.md",
+        )
+
+    with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
+        _insert_node(
+            connection,
+            "note-2",
+            parent_id="folder-1",
+            name="readme.md",
+            name_key="readme.md",
+        )
+
+    with database.connect() as connection:
+        connection.execute(
+            "update nodes set deleted_at = ? where id = 'note-1'", (NOW,)
+        )
+        _insert_node(
+            connection,
+            "note-2",
+            parent_id="folder-1",
+            name="readme.md",
+            name_key="readme.md",
+        )
+
+
+def test_root_level_name_keys_collide(database: Database) -> None:
+    with database.connect() as connection:
+        _insert_user(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "note-1", name="Note.md", name_key="note.md")
+
+    with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
+        _insert_node(connection, "note-2", name="note.md", name_key="note.md")
+
+
+def test_revoking_session_enqueues_one_kick_only_once(database: Database) -> None:
+    with database.connect() as connection:
+        _insert_user(connection)
+        _insert_session(connection)
+        connection.execute(
+            "update device_sessions set revoked_at = ? where id = 'session-1'", (NOW,)
+        )
+        connection.execute(
+            "update device_sessions set revoked_at = ? where id = 'session-1'",
+            ("2026-12-03T00:01:00Z",),
+        )
+        rows = connection.execute(
+            "select kind, target_id from kick_outbox order by id"
+        ).fetchall()
+
+    assert [tuple(row) for row in rows] == [("session", "session-1")]
+
+
+@pytest.mark.parametrize("status", ["suspended", "deleted"])
+def test_disabling_user_enqueues_one_kick(database: Database, status: str) -> None:
+    with database.connect() as connection:
+        _insert_user(connection)
+        connection.execute("update users set status = ? where id = 'user-1'", (status,))
+        rows = connection.execute(
+            "select kind, target_id from kick_outbox order by id"
+        ).fetchall()
+
+    assert [tuple(row) for row in rows] == [("user", "user-1")]
+
+
+def test_trashing_note_enqueues_one_kick_but_trashing_folder_does_not(
+    database: Database,
+) -> None:
+    with database.connect() as connection:
+        _insert_user(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "note-1")
+        _insert_node(connection, "folder-1", name="Folder", kind="folder")
+        connection.execute(
+            "update nodes set deleted_at = ? where id in ('note-1', 'folder-1')", (NOW,)
+        )
+        rows = connection.execute(
+            "select kind, target_id from kick_outbox order by id"
+        ).fetchall()
+
+    assert [tuple(row) for row in rows] == [("node", "note-1")]
+
+
+def test_version_reason_check_uses_the_pinned_reason_set(database: Database) -> None:
+    allowed = ("idle", "interval", "before-restore", "restored")
+    with database.connect() as connection:
+        _insert_user(connection)
+        _insert_session(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "note-1")
+        connection.execute(
+            "insert into blobs(sha256, size, created_at) values (?, ?, ?)",
+            ("a" * 64, 1, NOW),
+        )
+        for index, reason in enumerate(allowed):
+            connection.execute(
+                """insert into versions
+                   (id, node_id, created_at, reason, sha256, size)
+                   values (?, 'note-1', ?, ?, ?, 1)""",
+                (f"version-{index}", NOW, reason, "a" * 64),
+            )
+
+    with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
+        connection.execute(
+            """insert into versions
+               (id, node_id, created_at, reason, sha256, size)
+               values ('bad-version', 'note-1', ?, 'before-trash', ?, 1)""",
+            (NOW, "a" * 64),
+        )
+
+
+def test_local_blob_store_round_trip_and_idempotent_put(tmp_path: Path) -> None:
+    from knowledge_api.sync.blobs import LocalBlobStore
+
+    root = tmp_path / "blobs"
+    store = LocalBlobStore(root)
+    data = b"content-addressed data"
+
+    digest = store.put(data)
+
+    assert digest == "84d143ce15c8ddf145faff60352e763a5560b88370d5d50911f9d03314398ee8"
+    assert store.put(data) == digest
+    assert store.get(digest) == data
+    path = root / digest[:2] / digest[2:4] / digest
+    assert path.read_bytes() == data
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_local_blob_store_rejects_tampered_content(tmp_path: Path) -> None:
+    from knowledge_api.sync.blobs import BlobCorrupt, LocalBlobStore
+
+    root = tmp_path / "blobs"
+    store = LocalBlobStore(root)
+    digest = store.put(b"original")
+    path = root / digest[:2] / digest[2:4] / digest
+    path.write_bytes(b"tampered")
+
+    with pytest.raises(BlobCorrupt):
+        store.get(digest)
+
+
+def test_local_blob_store_delete(tmp_path: Path) -> None:
+    from knowledge_api.sync.blobs import LocalBlobStore
+
+    store = LocalBlobStore(tmp_path / "blobs")
+    digest = store.put(b"temporary")
+
+    store.delete(digest)
+
+    with pytest.raises(FileNotFoundError):
+        store.get(digest)
+
+
+def _insert_user(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """insert into users
+           (id, display_name, role, status, quota_bytes, created_at, updated_at)
+           values ('user-1', 'User One', 'member', 'active', 1048576, ?, ?)""",
+        (NOW, NOW),
+    )
+
+
+def _insert_session(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """insert into device_sessions
+           (id, user_id, name, platform, created_at, last_seen_at, expires_at)
+           values ('session-1', 'user-1', 'Phone', 'android', ?, ?, ?)""",
+        (NOW, NOW, "2027-12-03T00:00:00Z"),
+    )
+
+
+def _insert_vault(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """insert into vaults(id, owner_id, name, created_at, updated_at)
+           values ('vault-1', 'user-1', 'Vault', ?, ?)""",
+        (NOW, NOW),
+    )
+
+
+def _insert_node(
+    connection: sqlite3.Connection,
+    node_id: str,
+    *,
+    parent_id: str | None = None,
+    name: str = "Note.md",
+    name_key: str | None = None,
+    kind: str = "note",
+) -> None:
+    connection.execute(
+        """insert into nodes
+           (id, vault_id, parent_id, name, name_key, kind, created_at, updated_at)
+           values (?, 'vault-1', ?, ?, ?, ?, ?, ?)""",
+        (node_id, parent_id, name, name_key or name.casefold(), kind, NOW, NOW),
+    )
