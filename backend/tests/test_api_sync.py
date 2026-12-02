@@ -12,6 +12,7 @@ from typing import Any, Callable
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pycrdt import Doc, Text
 
@@ -813,6 +814,7 @@ def test_sync_route_inventory_is_complete_and_guarded(sync_case: SyncCase) -> No
     found = {
         (method, route.path)
         for route in walk_routes(sync_case.app.fastapi.routes)
+        if isinstance(route, APIRoute)
         for method in route.methods
         if (method, route.path) in expected
     }

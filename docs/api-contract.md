@@ -23,6 +23,7 @@ the plugin sync parsers land).
 | GET | `/v2/vaults/{vault_id}/tree` | device bearer | Read the current live tree and feed sequence. |
 | POST | `/v2/vaults/{vault_id}/ops` | device bearer | Apply up to 100 idempotent tree operations. |
 | GET | `/v2/vaults/{vault_id}/feed` | device bearer | Read changes after a sequence cursor. |
+| WS | `/v2/vaults/{vault_id}/feed/ws` | device subprotocol bearer | Notify a device when the vault feed sequence advances. |
 | GET | `/v2/vaults/{vault_id}/trash` | device bearer | List trash roots. |
 | POST | `/v2/vaults/{vault_id}/trash/empty` | device bearer | Permanently empty the vault trash. |
 | POST | `/v2/passes` | device bearer | Issue short-lived sync passes for up to 200 notes. |
@@ -95,6 +96,13 @@ and returns `201 {"vault":...}` on creation or 200 with the original vault on an
 contain `seq` and live nodes (`id`, `parent_id`, `name`, `kind`, `revision`, `text_sha256`). Operations accept
 `{"ops":[...]}` and return one stored `OpResult` per operation. The catch-up feed accepts non-negative `after`
 (default 0) and `limit` from 1 through 500 (default 500), returning `events`, `last_seq`, and `reset`.
+
+The change-feed WebSocket client offers subprotocols `akashic.feed.v1` and
+`akashic.bearer.<access token>`; the server selects only `akashic.feed.v1`. Missing or invalid authentication,
+revoked sessions, disabled sync, and foreign or unknown vaults are all accepted and then closed with code `4401`.
+The server sends `{"type":"seq","seq":n}` on open and when the durable feed advances, plus
+`{"type":"ping"}` every 25 seconds. Client messages are ignored, and feed event bodies remain on the HTTP
+catch-up endpoint.
 
 Trash listing returns roots with their original parent, deletion time, and purge time. Emptying trash requires an
 empty JSON object and returns `{"purged":n}`. Pass issuance accepts `{"node_ids":[...]}` and silently omits ids

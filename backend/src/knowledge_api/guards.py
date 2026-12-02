@@ -5,14 +5,18 @@ from __future__ import annotations
 import hmac
 from dataclasses import dataclass
 
-from fastapi import Request
+from fastapi import Request, WebSocket, WebSocketException
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .accounts.models import Role, User, UserStatus
 from .accounts.sessions import DeviceSession, SessionError, WebSession
 from .errors import ApiError, ErrorCode
+from .sync.policy import NotVisible, Permission, require
 
 WEB_SESSION_COOKIE = "__Host-kapi_session"
+FEED_SUBPROTOCOL = "akashic.feed.v1"
+_FEED_BEARER_PREFIX = "akashic.bearer."
 
 
 class WebSessionRequired(Exception):
@@ -70,11 +74,27 @@ def _bearer(request: Request) -> str:
     return credential
 
 
+def _authenticate_device_session(
+    connection: Request | WebSocket,
+    token: str,
+) -> DeviceSession:
+    """Validate one device token and publish its safe request/socket context."""
+
+    session = connection.app.state.session_service.authenticate_access_token(token)
+    user = connection.app.state.account_service.get_user(session.user_id)
+    if user is None or user.status is not UserStatus.ACTIVE:
+        raise SessionError("session_revoked")
+    connection.state.session_id = session.id
+    connection.state.device_session = session
+    connection.state.user = user
+    return session
+
+
 def device_session(request: Request) -> DeviceSession:
     """Require an active device access token and publish its safe session id."""
 
     try:
-        session = request.app.state.session_service.authenticate_access_token(_bearer(request))
+        return _authenticate_device_session(request, _bearer(request))
     except SessionError as exc:
         if exc.code == "session_revoked":
             raise ApiError(
@@ -90,18 +110,50 @@ def device_session(request: Request) -> DeviceSession:
             headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
         ) from None
 
-    user = request.app.state.account_service.get_user(session.user_id)
-    if user is None or user.status is not UserStatus.ACTIVE:
-        raise ApiError(
-            401,
-            ErrorCode.SESSION_REVOKED,
-            "Device session has been revoked",
-            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+
+def _websocket_bearer(websocket: WebSocket) -> str:
+    offered = websocket.scope.get("subprotocols", ())
+    candidates = [
+        protocol[len(_FEED_BEARER_PREFIX) :]
+        for protocol in offered
+        if protocol.startswith(_FEED_BEARER_PREFIX)
+    ]
+    if len(candidates) != 1 or not candidates[0]:
+        raise SessionError("invalid_grant")
+    return candidates[0]
+
+
+def _require_feed_vault(websocket: WebSocket, user_id: str, vault_id: str) -> None:
+    with websocket.app.state.database.connect() as connection:
+        require(connection, user_id, vault_id, Permission.READ)
+
+
+async def device_session_ws(
+    websocket: WebSocket,
+    vault_id: str,
+) -> DeviceSession:
+    """Authenticate and authorize a feed socket without exposing bearer material."""
+
+    try:
+        if getattr(websocket.app.state, "tree_service", None) is None:
+            raise NotVisible
+        session = await run_in_threadpool(
+            _authenticate_device_session,
+            websocket,
+            _websocket_bearer(websocket),
         )
-    request.state.session_id = session.id
-    request.state.device_session = session
-    request.state.user = user
-    return session
+        await run_in_threadpool(
+            _require_feed_vault,
+            websocket,
+            session.user_id,
+            vault_id,
+        )
+        return session
+    except (NotVisible, SessionError):
+        # Rejecting before accept becomes HTTP 403/WS 1006 in ASGI servers. Accept
+        # only the public protocol, never the bearer protocol, then conceal as 4401.
+        await websocket.accept(subprotocol=FEED_SUBPROTOCOL)
+        raise WebSocketException(code=4401) from None
 
 
 def _web_context(request: Request) -> WebSessionContext | None:
@@ -140,5 +192,12 @@ def web_owner(request: Request) -> WebSessionContext:
     return context
 
 
-GUARDS = (public, device_session, web_session, web_admin, web_owner)
+GUARDS = (
+    public,
+    device_session,
+    device_session_ws,
+    web_session,
+    web_admin,
+    web_owner,
+)
 INTERNAL_GUARDS = (internal_service,)

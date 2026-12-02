@@ -32,6 +32,7 @@ from .config import Settings
 from .credentials import load_secret_key
 from .db import Database
 from .errors import ApiError, ErrorCode, error_body
+from .feed_ws import FeedSockets, build_feed_ws_router
 from .guards import WebSessionRequired, public
 from .middleware import (
     AdminConcealmentMiddleware,
@@ -68,6 +69,16 @@ from .web.security import WEB_ROOT, error_page, html_headers, is_html_path
 _log = logging.getLogger("knowledge_api")
 
 CAPABILITIES = (Capability(id="connection-test", version=1),)
+
+
+class _LocalKickTargets:
+    def __init__(self, *targets: LocalKickTarget) -> None:
+        self._targets = targets
+
+    def close_matching(self, kind: str, target_id: str) -> None:
+        for target in self._targets:
+            target.close_matching(kind, target_id)
+
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     status: {"model": ErrorEnvelope, "description": desc}
@@ -269,6 +280,7 @@ def build_fastapi(
     api.include_router(v1)
     api.include_router(build_v2_router(settings, require_api_version))
     api.include_router(build_sync_router(settings, require_api_version))
+    api.include_router(build_feed_ws_router())
     api.include_router(build_auth_router(settings))
     api.include_router(build_account_router())
     api.include_router(build_admin_router(settings))
@@ -312,6 +324,12 @@ def create_app(
     store = store if store is not None else TokenStore(settings.tokens_file)
     rate_limiter = RateLimiter(app_clock)
     audit_log = AuditLog(database, app_clock)
+    feed_sockets = FeedSockets()
+    local_target: LocalKickTarget = (
+        feed_sockets
+        if local is None
+        else _LocalKickTargets(feed_sockets, local)
+    )
     notifier: FeedNotifier | None = None
     blob_store: LocalBlobStore | None = None
     documents: DocumentService | None = None
@@ -401,7 +419,7 @@ def create_app(
                         database,
                         app_sync_client,
                         app_clock,
-                        local,
+                        local_target,
                     )
                 ),
             ]
@@ -440,6 +458,7 @@ def create_app(
     api.state.pass_service = pass_service
     api.state.sync_client = app_sync_client
     api.state.feed_notifier = notifier
+    api.state.feed_sockets = feed_sockets
     body_limit_overrides = [
         (re.compile(r"/v2/vaults/[^/]+/ops"), 64 * 1024),
         (re.compile(r"/v2/passes"), 64 * 1024),
@@ -457,7 +476,7 @@ def create_app(
                         database,
                         app_sync_client,
                         app_clock,
-                        local,
+                        local_target,
                     )
                     if app_sync_client is not None
                     else BodyLimitMiddleware(
@@ -489,6 +508,7 @@ def create_app(
     app.pass_service = pass_service  # type: ignore[attr-defined]
     app.sync_client = app_sync_client  # type: ignore[attr-defined]
     app.feed_notifier = notifier  # type: ignore[attr-defined]
+    app.feed_sockets = feed_sockets  # type: ignore[attr-defined]
     app.internal_app = internal_app  # type: ignore[attr-defined]
     return app
 

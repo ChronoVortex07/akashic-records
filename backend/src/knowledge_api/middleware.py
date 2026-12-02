@@ -82,9 +82,10 @@ class RequestContextMiddleware:
         self.app = app
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
+        if scope["type"] not in {"http", "websocket"}:
             await self.app(scope, receive, send)
             return
+        is_websocket = scope["type"] == "websocket"
         request_id = "req_" + uuid.uuid4().hex
         state = scope.setdefault("state", {})
         state["request_id"] = request_id
@@ -99,6 +100,10 @@ class RequestContextMiddleware:
                 headers["Cache-Control"] = "no-store"
                 headers["X-Content-Type-Options"] = "nosniff"
                 headers["Referrer-Policy"] = "no-referrer"
+            elif message["type"] == "websocket.accept":
+                status["code"], status["sent"] = 101, True
+            elif message["type"] == "websocket.close" and not status["sent"]:
+                status["code"], status["sent"] = message.get("code", 1000), True
             await send(message)
 
         try:
@@ -106,7 +111,9 @@ class RequestContextMiddleware:
         except Exception:
             # Starlette's ServerErrorMiddleware already sent our 500 envelope and re-raised.
             _errors.exception("unhandled exception", extra={"request_id": request_id})
-            if not status["sent"]:
+            if not status["sent"] and is_websocket:
+                await send_wrapper({"type": "websocket.close", "code": 1011})
+            elif not status["sent"]:
                 await _request_error(scope, send_wrapper, 500, ErrorCode.INTERNAL_ERROR, "Internal server error", request_id)
         finally:
             # Path only: no query string, no headers, no body. Truncated against log spam.
@@ -114,7 +121,7 @@ class RequestContextMiddleware:
                 "request",
                 extra={
                     "request_id": request_id,
-                    "method": scope.get("method"),
+                    "method": "WS" if is_websocket else scope.get("method"),
                     "path": str(scope.get("path", ""))[:200],
                     "status": status["code"],
                     "duration_ms": round((time.perf_counter() - started) * 1000, 2),
