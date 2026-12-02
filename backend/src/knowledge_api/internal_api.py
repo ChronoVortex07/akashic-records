@@ -124,6 +124,6 @@ def build_internal_app(
     # Starlette applies the most recently added middleware outermost. Concealment
     # therefore runs before the body limit, while the named dependency remains on
     # every route for the independently audited route inventory.
-    app.add_middleware(BodyLimitMiddleware, max_bytes=_MAX_BODY_BYTES)
+    app.add_middleware(BodyLimitMiddleware, default_limit=_MAX_BODY_BYTES)
     app.add_middleware(_InternalConcealmentMiddleware)
     return app

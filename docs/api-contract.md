@@ -1,7 +1,8 @@
 # knowledge-api contract — v1 and v2
 
 Machine-readable: [`contracts/openapi.json`](../contracts/openapi.json) (generated, drift-tested) and
-[`contracts/examples/`](../contracts/examples) (fixtures validated by both the backend and the plugin).
+[`contracts/examples/`](../contracts/examples) (shared fixtures; sync fixtures live in `examples/sync/` until
+the plugin sync parsers land).
 
 ## Endpoints
 
@@ -17,6 +18,17 @@ Machine-readable: [`contracts/openapi.json`](../contracts/openapi.json) (generat
 | GET | `/v2/me` | device bearer | Current user and device. |
 | GET | `/v2/devices` | device bearer | Current user's active devices. |
 | DELETE | `/v2/devices/{device_id}` | device bearer | Revoke one of the current user's devices. |
+| GET | `/v2/vaults` | device bearer | List vaults visible to the current user. |
+| POST | `/v2/vaults` | device bearer | Create or idempotently retrieve a vault. |
+| GET | `/v2/vaults/{vault_id}/tree` | device bearer | Read the current live tree and feed sequence. |
+| POST | `/v2/vaults/{vault_id}/ops` | device bearer | Apply up to 100 idempotent tree operations. |
+| GET | `/v2/vaults/{vault_id}/feed` | device bearer | Read changes after a sequence cursor. |
+| GET | `/v2/vaults/{vault_id}/trash` | device bearer | List trash roots. |
+| POST | `/v2/vaults/{vault_id}/trash/empty` | device bearer | Permanently empty the vault trash. |
+| POST | `/v2/passes` | device bearer | Issue short-lived sync passes for up to 200 notes. |
+| GET | `/v2/notes/{node_id}/versions` | device bearer | List a note's text snapshots. |
+| GET | `/v2/notes/{node_id}/versions/{version_id}` | device bearer | Read one snapshot's text. |
+| POST | `/v2/notes/{node_id}/versions/{version_id}/restore` | device bearer | Restore one snapshot through the live sync service. |
 
 `/docs` and `/openapi.json` are served only when `KAPI_EXPOSE_DOCS=true` (off by default).
 
@@ -61,14 +73,42 @@ integer `Retry-After` when exceeded.
 
 ### Account and device responses
 
-`GET /v2/capabilities` advertises API version 2 revision 0 and the `connection-test` v1 and `accounts` v1
-capabilities. Its `auth` object contains the current `user`, `device_session_id`, and `device_name`.
+`GET /v2/capabilities` advertises API version 2 revision 3 and the `connection-test` v1 and `accounts` v1
+capabilities. Its `auth` object contains the current `user`, `device_session_id`, and `device_name`. When all sync
+settings are configured it also advertises `{"id":"sync","version":1}` and
+`"sync":{"url":"wss://..."}`; both are absent when sync is disabled.
 
 `GET /v2/me` returns `{"user": UserInfo, "device": DeviceInfo}`. `GET /v2/devices` returns
 `{"devices": [DeviceInfo]}` where each device has `id`, `name`, `platform`, `created_at`, `last_seen_at`, and
 `current`. Deleting an unknown device or a device owned by another user produces the same 404 `not_found`
 envelope. `POST /v2/auth/sign-out` returns `{"signed_out":true}`; successful deletion returns
 `{"revoked":true}`.
+
+## API v2 notes sync
+
+All sync routes use the same device-session and API-version checks as the account routes. When sync is not fully
+configured, every route returns 404 `sync_disabled`. A vault or note belonging to another user is concealed with
+the same 404 `not_found` envelope as an unknown id.
+
+`GET /v2/vaults` returns `{"vaults":[{"id","name","role"}]}`. `POST /v2/vaults` accepts `{"id","name"}`
+and returns `201 {"vault":...}` on creation or 200 with the original vault on an idempotent repeat. Tree snapshots
+contain `seq` and live nodes (`id`, `parent_id`, `name`, `kind`, `revision`, `text_sha256`). Operations accept
+`{"ops":[...]}` and return one stored `OpResult` per operation. The catch-up feed accepts non-negative `after`
+(default 0) and `limit` from 1 through 500 (default 500), returning `events`, `last_seq`, and `reset`.
+
+Trash listing returns roots with their original parent, deletion time, and purge time. Emptying trash requires an
+empty JSON object and returns `{"purged":n}`. Pass issuance accepts `{"node_ids":[...]}` and silently omits ids
+that are absent, foreign, deleted, or not notes; each returned pass includes `node_id`, `pass`, `mode`, and
+`expires_in`.
+
+Version listing returns `id`, `created_at`, `reason`, UTF-8 `size`, and nullable `author_display_name`; version
+text is returned as `{"text":"..."}`. Restore requires `{}`. It snapshots the current text as `before-restore`,
+asks the live sync service to replace the text, snapshots the result as `restored`, and records
+`version.restored`. An unavailable sync service returns 503 `sync_unavailable` without recording a snapshot or
+audit event.
+
+Per device session, passes are limited to 600/minute, tree-operation batches to 120/minute, and restores to
+30/minute. A rejected request returns 429 `rate_limited` with `Retry-After: 60`.
 
 ## Authentication
 
@@ -90,7 +130,8 @@ token returns `auth_invalid`; a token belonging to a revoked session or non-acti
 - **`api.revision`** = changes within v1 that don't break the endpoints listed here: new optional fields,
   capabilities added or withdrawn. Revision 1 added `plugin-updates`, and revision 2 withdrew it (plugin delivery moved
   to the Obsidian community directory, ADR-010). Clients **must ignore unknown fields** and check capabilities
-  rather than assume them; the plugin's validators are lenient by design, while the server validates requests strictly.
+  rather than assume them. Revision 3 added personal notes sync. The plugin's validators are lenient by design,
+  while the server validates requests strictly.
 - **Request header** `X-Knowledge-Api-Version: <int>` (optional; the plugin always sends it). An unsupported value
   gets 400 `unsupported_api_version` with `supported_versions`.
 - **Capabilities**: the client checks `api.supported_versions` and that the capabilities it needs are listed;
@@ -110,18 +151,22 @@ Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with
 | 401 | `auth_invalid` | Malformed, unknown, wrong or revoked token |
 | 401 | `session_revoked` | Account device session was revoked or its user is no longer active |
 | 404 | `not_found` | No such endpoint |
+| 404 | `sync_disabled` | Sync is not configured on this server |
 | 405 | `method_not_allowed` | Wrong method |
 | 413 | `payload_too_large` | Body over `KAPI_MAX_BODY_BYTES` (by Content-Length or streamed) |
 | 415 | `unsupported_media_type` | POST body not `application/json` |
 | 422 | `validation_failed` | Body failed validation; `details: [{loc, msg}]` (no input values) |
-| 429 | `rate_limited` | Too many token requests (`Retry-After` included) |
+| 422 | `too_many_ids` | A sync batch exceeds its operation or node-id limit |
+| 429 | `rate_limited` | Too many requests for the endpoint (`Retry-After` included) |
 | 500 | `internal_error` | Unhandled error (details only in server log, by `request_id`) |
 | 503 | `auth_unavailable` | Token file unreadable/corrupt: fails closed |
 | 503 | `request_timeout` | Handling exceeded `KAPI_REQUEST_TIMEOUT_S` |
+| 503 | `sync_unavailable` | The live sync service could not complete a restore |
 
 ## Limits and headers
 
-- Body ≤ 16 KiB (`KAPI_MAX_BODY_BYTES`), request handling ≤ 10 s (`KAPI_REQUEST_TIMEOUT_S`), keep-alive 5 s,
+- Body ≤ 16 KiB (`KAPI_MAX_BODY_BYTES`), except `/v2/passes` and `/v2/vaults/{vault_id}/ops` at 64 KiB;
+  request handling ≤ 10 s (`KAPI_REQUEST_TIMEOUT_S`), keep-alive 5 s,
   ≤ 64 concurrent connections per process, 16 KiB max incomplete HTTP event.
 - All responses: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `X-Request-ID`; no `Server` header. No CORS headers: Obsidian's `requestUrl` is not subject to CORS.

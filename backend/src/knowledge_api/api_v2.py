@@ -10,7 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import SERVICE_NAME, SUPPORTED_API_VERSIONS, __version__
+from . import API_REVISION, SERVICE_NAME, SUPPORTED_API_VERSIONS, __version__
 from .accounts.models import User
 from .accounts.sessions import DeviceSession, SessionError, TokenPair
 from .config import Settings
@@ -31,6 +31,7 @@ from .schemas import (
     MeResponse,
     RefreshTokenGrant,
     ServiceInfo,
+    SyncInfo,
     TokenRequest,
     TokenResponse,
     UserInfo,
@@ -66,8 +67,8 @@ _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
         413: "Request body too large",
         415: "Content-Type must be application/json",
         422: "Request body failed validation",
-        429: "Too many token requests",
-        503: "Request timed out",
+        429: "Too many requests",
+        503: "Service unavailable or request timed out",
     }.items()
 }
 
@@ -246,6 +247,7 @@ def build_v2_router(
     @router.get(
         "/capabilities",
         response_model=CapabilitiesV2,
+        response_model_exclude_none=True,
         tags=["v2"],
         dependencies=authenticated_dependencies,
     )
@@ -257,16 +259,20 @@ def build_v2_router(
                 instance=settings.instance_name,
                 version=__version__,
             ),
-            api=ApiInfo(version=2, revision=0, supported_versions=list(SUPPORTED_API_VERSIONS)),
-            capabilities=[
-                Capability(id="connection-test", version=1),
-                Capability(id="accounts", version=1),
-            ],
+            api=ApiInfo(version=2, revision=API_REVISION, supported_versions=list(SUPPORTED_API_VERSIONS)),
+            capabilities=(
+                [
+                    Capability(id="connection-test", version=1),
+                    Capability(id="accounts", version=1),
+                ]
+                + ([Capability(id="sync", version=1)] if settings.sync_enabled else [])
+            ),
             auth=DeviceAuthInfo(
                 user=_user_info(request.state.user),
                 device_session_id=session.id,
                 device_name=session.name,
             ),
+            sync=SyncInfo(url=settings.sync_url) if settings.sync_enabled else None,
         )
 
     @router.post(

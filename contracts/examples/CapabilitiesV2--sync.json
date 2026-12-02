@@ -1,0 +1,20 @@
+{
+  "service": {"name": "knowledge-api", "instance": "cvms02", "version": "0.2.0"},
+  "api": {"version": 2, "revision": 3, "supported_versions": [1, 2]},
+  "capabilities": [
+    {"id": "connection-test", "version": 1},
+    {"id": "accounts", "version": 1},
+    {"id": "sync", "version": 1}
+  ],
+  "auth": {
+    "user": {
+      "id": "11111111111111111111111111111111",
+      "email": "alex@example.com",
+      "display_name": "Alex",
+      "role": "member"
+    },
+    "device_session_id": "0123456789abcdef0123456789abcdef",
+    "device_name": "Alex's laptop"
+  },
+  "sync": {"url": "wss://sync.example.test/live"}
+}

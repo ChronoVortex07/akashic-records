@@ -33,6 +33,39 @@ MODELS: dict[str, type[BaseModel]] = {
 VALID = sorted((CONTRACTS / "examples").glob("*.json"))
 INVALID = sorted((CONTRACTS / "examples" / "invalid").glob("*.json"))
 
+SYNC_MODELS: dict[str, type[BaseModel]] = {
+    name: getattr(schemas, name)
+    for name in (
+        "ApplyOpsRequest",
+        "ApplyOpsResponse",
+        "CreateVaultRequest",
+        "CreateVaultResponse",
+        "EmptyTrashRequest",
+        "EmptyTrashResponse",
+        "FeedEvent",
+        "FeedPage",
+        "NodeView",
+        "OpResult",
+        "PassGrant",
+        "PassesRequest",
+        "PassesResponse",
+        "RestoreVersionRequest",
+        "RestoreVersionResponse",
+        "SyncInfo",
+        "TrashEntry",
+        "TrashResponse",
+        "TreeOp",
+        "TreeSnapshot",
+        "VaultInfo",
+        "VaultsResponse",
+        "VersionInfo",
+        "VersionsResponse",
+        "VersionTextResponse",
+    )
+}
+SYNC_VALID = sorted((CONTRACTS / "examples" / "sync").glob("*.json"))
+SYNC_INVALID = sorted((CONTRACTS / "examples" / "sync" / "invalid").glob("*.json"))
+
 
 def _model_for(path: Path) -> type[BaseModel]:
     return MODELS[path.name.split("--", 1)[0]]
@@ -41,6 +74,11 @@ def _model_for(path: Path) -> type[BaseModel]:
 def test_fixture_sets_cover_every_schema() -> None:
     assert {p.name.split("--")[0] for p in VALID} == set(MODELS)
     assert {p.name.split("--")[0] for p in INVALID} == set(MODELS)
+
+
+def test_sync_fixture_sets_cover_every_sync_schema() -> None:
+    assert {p.name.split("--")[0] for p in SYNC_VALID} == set(SYNC_MODELS)
+    assert {p.name.split("--")[0] for p in SYNC_INVALID} == set(SYNC_MODELS)
 
 
 @pytest.mark.parametrize("path", VALID, ids=lambda p: p.name)
@@ -53,6 +91,21 @@ def test_valid_fixture_matches_server_model(path: Path) -> None:
 def test_invalid_fixture_is_rejected_by_server_model(path: Path) -> None:
     with pytest.raises(ValidationError):
         _model_for(path).model_validate(json.loads(path.read_text()), strict=True)
+
+
+@pytest.mark.parametrize("path", SYNC_VALID, ids=lambda p: p.name)
+def test_valid_sync_fixture_matches_server_model(path: Path) -> None:
+    SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
+        json.loads(path.read_text()), strict=True
+    )
+
+
+@pytest.mark.parametrize("path", SYNC_INVALID, ids=lambda p: p.name)
+def test_invalid_sync_fixture_is_rejected_by_server_model(path: Path) -> None:
+    with pytest.raises(ValidationError):
+        SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
+            json.loads(path.read_text()), strict=True
+        )
 
 
 def test_committed_openapi_matches_code() -> None:

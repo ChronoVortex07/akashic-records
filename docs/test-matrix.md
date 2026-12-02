@@ -141,6 +141,11 @@ On 2026-12-03, Task 5 fix round 1's isolated scratch check replaced the sync cli
 encoding with ASCII decoding. The test that creates a binary secret through the real CLI path failed during
 client construction on byte `0x80` (1 failed). The scratch mutation was reverted and byte-compared with the
 working-tree file; the working tree was not mutated.
+On 2026-12-03, Task 6's isolated scratch check removed the `TreeService.get_tree` policy requirement. The
+foreign-vault tree case of `test_foreign_and_unknown_resources_have_identical_not_found_envelopes` failed because
+the other user's tree was returned with 200 instead of the concealed 404 (1 failed, 7 passed). The mutation existed
+only in `/tmp/akashic-task6-mutation.KzElgQ`, was reverted and byte-compared with the real file; the working-tree
+implementation was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

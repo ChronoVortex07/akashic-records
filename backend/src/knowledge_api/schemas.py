@@ -66,11 +66,16 @@ class DeviceAuthInfo(_Model):
     device_name: str
 
 
+class SyncInfo(_Model):
+    url: str
+
+
 class CapabilitiesV2(_Model):
     service: ServiceInfo
     api: ApiInfo
     capabilities: list[Capability]
     auth: DeviceAuthInfo
+    sync: SyncInfo | None = None
 
 
 class TokenResponse(_Model):
@@ -134,3 +139,144 @@ class ErrorBody(_Model):
 
 class ErrorEnvelope(_Model):
     error: ErrorBody
+
+
+_ID_PATTERN = r"^[0-9a-f]{32}$"
+_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+
+
+class VaultInfo(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    name: str
+    role: Literal["owner", "manager", "editor", "viewer"]
+
+
+class VaultsResponse(_Model):
+    vaults: list[VaultInfo]
+
+
+class CreateVaultRequest(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    name: str
+
+
+class CreateVaultResponse(_Model):
+    vault: VaultInfo
+
+
+class NodeView(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    parent_id: str | None = Field(pattern=_ID_PATTERN)
+    name: str
+    kind: Literal["folder", "note", "file"]
+    revision: int = Field(ge=1)
+    text_sha256: str | None = Field(pattern=_SHA256_PATTERN)
+
+
+class TreeSnapshot(_Model):
+    seq: int = Field(ge=0)
+    nodes: list[NodeView]
+
+
+class TreeOp(_Model):
+    op_id: str = Field(pattern=_ID_PATTERN)
+    type: Literal["create", "rename", "move", "delete", "restore"]
+    node_id: str = Field(pattern=_ID_PATTERN)
+    parent_id: str | None = Field(default=None, pattern=_ID_PATTERN)
+    name: str | None = None
+    kind: Literal["folder", "note", "file"] | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class ApplyOpsRequest(_Model):
+    ops: list[TreeOp]
+
+
+class OpResult(_Model):
+    op_id: str = Field(pattern=_ID_PATTERN)
+    status: Literal[
+        "ok",
+        "conflict",
+        "name_taken",
+        "invalid_name",
+        "not_found",
+        "invalid_parent",
+    ]
+    node: NodeView | None
+
+
+class ApplyOpsResponse(_Model):
+    results: list[OpResult]
+
+
+class FeedEvent(_Model):
+    seq: int = Field(ge=0)
+    kind: Literal["node.upsert", "node.removed", "note.content"]
+    node_id: str = Field(pattern=_ID_PATTERN)
+    node: NodeView | None
+
+
+class FeedPage(_Model):
+    events: list[FeedEvent]
+    last_seq: int = Field(ge=0)
+    reset: bool
+
+
+class TrashEntry(_Model):
+    node_id: str = Field(pattern=_ID_PATTERN)
+    name: str
+    kind: Literal["folder", "note", "file"]
+    original_parent_id: str | None = Field(pattern=_ID_PATTERN)
+    deleted_at: str
+    purge_after: str
+
+
+class TrashResponse(_Model):
+    entries: list[TrashEntry]
+
+
+class EmptyTrashRequest(_Model):
+    pass
+
+
+class EmptyTrashResponse(_Model):
+    purged: int = Field(ge=0)
+
+
+class PassesRequest(_Model):
+    node_ids: list[Annotated[str, Field(pattern=_ID_PATTERN)]]
+
+
+class PassGrant(_Model):
+    node_id: str = Field(pattern=_ID_PATTERN)
+    pass_: str = Field(alias="pass")
+    mode: Literal["read", "edit"]
+    expires_in: int = Field(gt=0)
+
+
+class PassesResponse(_Model):
+    passes: list[PassGrant]
+
+
+class VersionInfo(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    created_at: str
+    reason: Literal["idle", "interval", "before-restore", "restored"]
+    size: int = Field(ge=0)
+    author_display_name: str | None
+
+
+class VersionsResponse(_Model):
+    versions: list[VersionInfo]
+
+
+class VersionTextResponse(_Model):
+    text: str
+
+
+class RestoreVersionRequest(_Model):
+    pass
+
+
+class RestoreVersionResponse(_Model):
+    restored: Literal[True]

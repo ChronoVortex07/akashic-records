@@ -57,6 +57,7 @@ export interface CapabilitiesV2 {
     device_session_id: string;
     device_name: string;
   };
+  sync?: { url: string };
 }
 
 export interface TokenResponse {
@@ -214,7 +215,7 @@ export function parseTokenResponse(v: unknown): Parsed<TokenResponse> {
 
 export function parseCapabilitiesV2(v: unknown): Parsed<CapabilitiesV2> {
   if (!isObj(v)) return fail('capabilities v2: not an object');
-  const { service, api, capabilities, auth } = v;
+  const { service, api, capabilities, auth, sync } = v;
   if (!isObj(service) || service.name !== SERVICE_NAME || !isStr(service.instance, 64) || !isStr(service.version, 64)) {
     return fail('capabilities v2: missing or unrecognised service identity');
   }
@@ -236,6 +237,13 @@ export function parseCapabilitiesV2(v: unknown): Parsed<CapabilitiesV2> {
   }
   const user = parseUser(auth.user);
   if (!user.ok) return fail(`capabilities v2: ${user.reason}`);
+  let syncInfo: { url: string } | undefined;
+  if (sync !== undefined && (!isObj(sync) || typeof sync.url !== 'string')) {
+    return fail('capabilities v2: malformed sync info');
+  }
+  if (sync !== undefined && isObj(sync) && typeof sync.url === 'string') {
+    syncInfo = { url: sync.url };
+  }
   return {
     ok: true,
     value: {
@@ -243,6 +251,7 @@ export function parseCapabilitiesV2(v: unknown): Parsed<CapabilitiesV2> {
       api: { version: api.version, revision: api.revision, supported_versions: [...api.supported_versions] },
       capabilities: caps,
       auth: { user: user.value, device_session_id: auth.device_session_id, device_name: auth.device_name },
+      ...(syncInfo === undefined ? {} : { sync: syncInfo }),
     },
   };
 }

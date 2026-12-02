@@ -1,0 +1,619 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
+from pycrdt import Doc, Text
+
+from knowledge_api.app import create_app
+from knowledge_api.clock import format_utc
+from knowledge_api.config import Settings
+from knowledge_api.db import Database
+from knowledge_api.sync.documents import Editor
+from knowledge_api.sync.models import TreeOp
+from knowledge_api.sync.sync_client import SyncUnavailable
+from tests.conftest import FakeClock
+from tests.test_api_v2 import _auth, _error, _exchange, _user
+from tests.test_route_inventory import assert_route_inventory, walk_routes
+
+
+VAULT_ID = "10" * 16
+OTHER_VAULT_ID = "11" * 16
+NEW_VAULT_ID = "12" * 16
+NOTE_ID = "20" * 16
+OTHER_NOTE_ID = "21" * 16
+TRASHED_NOTE_ID = "22" * 16
+UNKNOWN_ID = "ff" * 16
+CREATE_NODE_ID = "30" * 16
+OP_ID = "40" * 16
+
+
+def _document_state(text: str) -> bytes:
+    document = Doc()
+    content = document.get("content", type=Text)
+    content += text
+    return bytes(document.get_update())
+
+
+def _write_pass_key(path: Path) -> None:
+    path.write_bytes(
+        Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+
+
+def _sync_settings(settings: Settings, tmp_path: Path) -> Settings:
+    internal_secret = tmp_path / "internal.secret"
+    internal_secret.write_bytes(b"i" * 32)
+    pass_key = tmp_path / "pass-key.pem"
+    _write_pass_key(pass_key)
+    return replace(
+        settings,
+        max_body_bytes=16 * 1024,
+        internal_socket=tmp_path / "knowledge.sock",
+        sync_socket=tmp_path / "sync.sock",
+        internal_secret_file=internal_secret,
+        pass_signing_key_file=pass_key,
+        sync_url="wss://sync.example.test/live",
+    )
+
+
+@dataclass
+class FakeSyncClient:
+    fail: bool = False
+    calls: list[tuple[str, str]] = field(default_factory=list)
+    on_replace: Callable[[str, str], None] | None = None
+
+    def kick(
+        self,
+        kind: str,
+        target_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        del kind, target_id, timeout
+
+    def replace_text(self, node_id: str, text: str) -> None:
+        self.calls.append((node_id, text))
+        if self.fail:
+            raise SyncUnavailable("test failure")
+        if self.on_replace is not None:
+            self.on_replace(node_id, text)
+
+
+@dataclass
+class SyncCase:
+    app: Any
+    client: TestClient
+    sync: FakeSyncClient
+    owner_token: str
+    other_token: str
+    owner_id: str
+    other_id: str
+    version_id: str
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return _auth(self.owner_token)
+
+
+@pytest.fixture
+def sync_case(
+    settings: Settings,
+    tmp_path: Path,
+    clock: FakeClock,
+    mailer,
+) -> SyncCase:
+    configured = _sync_settings(settings, tmp_path)
+    Database(configured.data_dir / "akashic.db").migrate()
+    sync = FakeSyncClient()
+    app = create_app(configured, clock=clock, mailer=mailer, sync_client=sync)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        owner_pair = _exchange(client, app, _user(app, "owner"))
+        other_pair = _exchange(client, app, _user(app, "other"))
+        owner_id = owner_pair.user.id
+        other_id = other_pair.user.id
+
+        app.tree_service.create_vault(owner_id, owner_pair.device_session_id, VAULT_ID, "Personal")
+        app.tree_service.create_vault(other_id, other_pair.device_session_id, OTHER_VAULT_ID, "Other")
+        app.tree_service.apply_ops(
+            owner_id,
+            owner_pair.device_session_id,
+            VAULT_ID,
+            [
+                TreeOp(OP_ID, "create", NOTE_ID, name="note.md", kind="note"),
+                TreeOp("41" * 16, "create", TRASHED_NOTE_ID, name="trash.md", kind="note"),
+            ],
+        )
+        app.tree_service.apply_ops(
+            owner_id,
+            owner_pair.device_session_id,
+            VAULT_ID,
+            [TreeOp("42" * 16, "delete", TRASHED_NOTE_ID, expected_revision=1)],
+        )
+        app.tree_service.apply_ops(
+            other_id,
+            other_pair.device_session_id,
+            OTHER_VAULT_ID,
+            [TreeOp("43" * 16, "create", OTHER_NOTE_ID, name="other.md", kind="note")],
+        )
+
+        editor = Editor(owner_id, owner_pair.device_session_id)
+        app.documents.store(NOTE_ID, _document_state("old text"), [editor])
+        version_id = app.documents.list_versions(owner_id, NOTE_ID)[0].id
+        app.documents.store(NOTE_ID, _document_state("current text"), [editor])
+
+        other_editor = Editor(other_id, other_pair.device_session_id)
+        app.documents.store(OTHER_NOTE_ID, _document_state("private text"), [other_editor])
+
+        def replace_document(node_id: str, text: str) -> None:
+            encoded = text.encode("utf-8")
+            with app.database.connect() as connection:
+                connection.execute(
+                    """UPDATE documents
+                       SET state = ?, text_sha256 = ?, text_size = ?, changed_at = ?,
+                           updated_at = ?
+                       WHERE node_id = ?""",
+                    (
+                        _document_state(text),
+                        hashlib.sha256(encoded).hexdigest(),
+                        len(encoded),
+                        format_utc(app.clock.now()),
+                        format_utc(app.clock.now()),
+                        node_id,
+                    ),
+                )
+
+        sync.on_replace = replace_document
+        yield SyncCase(
+            app=app,
+            client=client,
+            sync=sync,
+            owner_token=owner_pair.access_token,
+            other_token=other_pair.access_token,
+            owner_id=owner_id,
+            other_id=other_id,
+            version_id=version_id,
+        )
+
+
+def _without_request_id(response: Any, status: int = 404, code: str = "not_found") -> dict[str, Any]:
+    error = _error(response, status, code)
+    error.pop("request_id")
+    return error
+
+
+def test_vault_tree_ops_feed_passes_versions_and_trash_happy_paths(sync_case: SyncCase) -> None:
+    case = sync_case
+    listed = case.client.get("/v2/vaults", headers=case.headers)
+    assert listed.status_code == 200
+    assert listed.json() == {
+        "vaults": [{"id": VAULT_ID, "name": "Personal", "role": "owner"}]
+    }
+
+    created = case.client.post(
+        "/v2/vaults",
+        headers=case.headers,
+        json={"id": NEW_VAULT_ID, "name": "New vault"},
+    )
+    repeated = case.client.post(
+        "/v2/vaults",
+        headers=case.headers,
+        json={"id": NEW_VAULT_ID, "name": "ignored on retry"},
+    )
+    assert created.status_code == 201
+    assert created.json() == {
+        "vault": {"id": NEW_VAULT_ID, "name": "New vault", "role": "owner"}
+    }
+    assert repeated.status_code == 200 and repeated.json() == created.json()
+
+    tree = case.client.get(f"/v2/vaults/{VAULT_ID}/tree", headers=case.headers)
+    assert tree.status_code == 200
+    assert tree.json()["seq"] >= 3
+    assert [node["id"] for node in tree.json()["nodes"]] == [NOTE_ID]
+
+    operation = case.client.post(
+        f"/v2/vaults/{VAULT_ID}/ops",
+        headers=case.headers,
+        json={
+            "ops": [
+                {
+                    "op_id": "44" * 16,
+                    "type": "create",
+                    "node_id": CREATE_NODE_ID,
+                    "parent_id": None,
+                    "name": "created",
+                    "kind": "folder",
+                    "expected_revision": None,
+                }
+            ]
+        },
+    )
+    assert operation.status_code == 200
+    assert operation.json()["results"][0]["status"] == "ok"
+    assert operation.json()["results"][0]["node"]["id"] == CREATE_NODE_ID
+
+    feed = case.client.get(
+        f"/v2/vaults/{VAULT_ID}/feed?after=0&limit=500",
+        headers=case.headers,
+    )
+    assert feed.status_code == 200
+    assert feed.json()["events"]
+    assert feed.json()["last_seq"] == feed.json()["events"][-1]["seq"]
+    assert feed.json()["reset"] is True
+
+    trash = case.client.get(f"/v2/vaults/{VAULT_ID}/trash", headers=case.headers)
+    assert trash.status_code == 200
+    assert [entry["node_id"] for entry in trash.json()["entries"]] == [TRASHED_NOTE_ID]
+
+    passes = case.client.post(
+        "/v2/passes",
+        headers=case.headers,
+        json={"node_ids": [NOTE_ID, OTHER_NOTE_ID, UNKNOWN_ID]},
+    )
+    assert passes.status_code == 200
+    assert len(passes.json()["passes"]) == 1
+    grant = passes.json()["passes"][0]
+    assert grant["node_id"] == NOTE_ID
+    assert grant["mode"] == "edit" and grant["expires_in"] == 300
+    assert isinstance(grant["pass"], str) and grant["pass"]
+
+    versions = case.client.get(f"/v2/notes/{NOTE_ID}/versions", headers=case.headers)
+    assert versions.status_code == 200
+    assert versions.json()["versions"][0]["id"] == case.version_id
+    version = case.client.get(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}",
+        headers=case.headers,
+    )
+    assert version.status_code == 200 and version.json() == {"text": "old text"}
+
+    restored = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
+        headers=case.headers,
+        json={},
+    )
+    assert restored.status_code == 200 and restored.json() == {"restored": True}
+    assert case.sync.calls == [(NOTE_ID, "old text")]
+    with case.app.database.connect() as connection:
+        reasons = [
+            row[0]
+            for row in connection.execute(
+                "SELECT reason FROM versions WHERE node_id = ? ORDER BY rowid",
+                (NOTE_ID,),
+            )
+        ]
+        audit = connection.execute(
+            """SELECT actor_user_id, device_session_id, action, target_type, target_id
+               FROM audit_events WHERE action = 'version.restored'"""
+        ).fetchone()
+    assert reasons == ["interval", "before-restore", "restored"]
+    assert tuple(audit) == (
+        case.owner_id,
+        case.app.session_service.authenticate_access_token(case.owner_token).id,
+        "version.restored",
+        "version",
+        case.version_id,
+    )
+
+    emptied = case.client.post(
+        f"/v2/vaults/{VAULT_ID}/trash/empty",
+        headers=case.headers,
+        json={},
+    )
+    assert emptied.status_code == 200 and emptied.json() == {"purged": 1}
+
+
+@pytest.mark.parametrize(
+    ("method", "foreign", "unknown", "body"),
+    [
+        ("GET", f"/v2/vaults/{OTHER_VAULT_ID}/tree", f"/v2/vaults/{UNKNOWN_ID}/tree", None),
+        ("POST", f"/v2/vaults/{OTHER_VAULT_ID}/ops", f"/v2/vaults/{UNKNOWN_ID}/ops", {"ops": []}),
+        ("GET", f"/v2/vaults/{OTHER_VAULT_ID}/feed?after=0", f"/v2/vaults/{UNKNOWN_ID}/feed?after=0", None),
+        ("GET", f"/v2/vaults/{OTHER_VAULT_ID}/trash", f"/v2/vaults/{UNKNOWN_ID}/trash", None),
+        ("POST", f"/v2/vaults/{OTHER_VAULT_ID}/trash/empty", f"/v2/vaults/{UNKNOWN_ID}/trash/empty", {}),
+        ("GET", f"/v2/notes/{OTHER_NOTE_ID}/versions", f"/v2/notes/{UNKNOWN_ID}/versions", None),
+        (
+            "GET",
+            f"/v2/notes/{OTHER_NOTE_ID}/versions/{UNKNOWN_ID}",
+            f"/v2/notes/{UNKNOWN_ID}/versions/{UNKNOWN_ID}",
+            None,
+        ),
+        (
+            "POST",
+            f"/v2/notes/{OTHER_NOTE_ID}/versions/{UNKNOWN_ID}/restore",
+            f"/v2/notes/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore",
+            {},
+        ),
+    ],
+)
+def test_foreign_and_unknown_resources_have_identical_not_found_envelopes(
+    sync_case: SyncCase,
+    method: str,
+    foreign: str,
+    unknown: str,
+    body: dict[str, Any] | None,
+) -> None:
+    kwargs: dict[str, Any] = {"headers": sync_case.headers}
+    if body is not None:
+        kwargs["json"] = body
+    concealed = sync_case.client.request(method, foreign, **kwargs)
+    missing = sync_case.client.request(method, unknown, **kwargs)
+    assert _without_request_id(concealed) == _without_request_id(missing)
+
+
+def test_unknown_version_matches_a_foreign_version(sync_case: SyncCase) -> None:
+    foreign = sync_case.client.get(
+        f"/v2/notes/{OTHER_NOTE_ID}/versions/{sync_case.version_id}",
+        headers=sync_case.headers,
+    )
+    unknown = sync_case.client.get(
+        f"/v2/notes/{NOTE_ID}/versions/{UNKNOWN_ID}",
+        headers=sync_case.headers,
+    )
+    assert _without_request_id(foreign) == _without_request_id(unknown)
+
+
+def test_foreign_and_unknown_pass_ids_are_equally_omitted(sync_case: SyncCase) -> None:
+    foreign = sync_case.client.post(
+        "/v2/passes",
+        headers=sync_case.headers,
+        json={"node_ids": [OTHER_NOTE_ID]},
+    )
+    unknown = sync_case.client.post(
+        "/v2/passes",
+        headers=sync_case.headers,
+        json={"node_ids": [UNKNOWN_ID]},
+    )
+    assert foreign.status_code == unknown.status_code == 200
+    assert foreign.json() == unknown.json() == {"passes": []}
+
+
+def test_ops_has_64_kib_override_and_me_keeps_default_limit(sync_case: SyncCase) -> None:
+    large_ops = [
+        {
+            "op_id": f"{number:032x}",
+            "type": "create",
+            "node_id": f"{number + 1000:032x}",
+            "name": "x" * 480,
+            "kind": "folder",
+        }
+        for number in range(100)
+    ]
+    encoded = json.dumps({"ops": large_ops}).encode()
+    assert 58 * 1024 < len(encoded) < 64 * 1024
+    accepted = sync_case.client.post(
+        f"/v2/vaults/{VAULT_ID}/ops",
+        headers={**sync_case.headers, "Content-Type": "application/json"},
+        content=encoded,
+    )
+    assert accepted.status_code == 200
+
+    too_large = sync_case.client.post(
+        f"/v2/vaults/{VAULT_ID}/ops",
+        headers={**sync_case.headers, "Content-Type": "application/json"},
+        content=json.dumps({"ops": [], "padding": "x" * (70 * 1024)}),
+    )
+    _error(too_large, 413, "payload_too_large")
+
+    default_limit = sync_case.client.request(
+        "GET",
+        "/v2/me",
+        headers={**sync_case.headers, "Content-Type": "application/json"},
+        content=b"x" * (17 * 1024),
+    )
+    _error(default_limit, 413, "payload_too_large")
+
+
+def test_batch_limits_use_too_many_ids(sync_case: SyncCase) -> None:
+    operation = {
+        "op_id": "51" * 16,
+        "type": "delete",
+        "node_id": UNKNOWN_ID,
+    }
+    ops = sync_case.client.post(
+        f"/v2/vaults/{VAULT_ID}/ops",
+        headers=sync_case.headers,
+        json={"ops": [operation] * 101},
+    )
+    _error(ops, 422, "too_many_ids")
+
+    passes = sync_case.client.post(
+        "/v2/passes",
+        headers=sync_case.headers,
+        json={"node_ids": [UNKNOWN_ID] * 201},
+    )
+    _error(passes, 422, "too_many_ids")
+
+
+def test_restore_sync_failure_leaves_database_unchanged(sync_case: SyncCase) -> None:
+    case = sync_case
+    case.sync.fail = True
+    with case.app.database.connect() as connection:
+        before = {
+            "document": tuple(
+                connection.execute(
+                    "SELECT * FROM documents WHERE node_id = ?", (NOTE_ID,)
+                ).fetchone()
+            ),
+            "versions": [tuple(row) for row in connection.execute("SELECT * FROM versions ORDER BY rowid")],
+            "blobs": [tuple(row) for row in connection.execute("SELECT * FROM blobs ORDER BY sha256")],
+            "audit": [tuple(row) for row in connection.execute("SELECT * FROM audit_events ORDER BY seq")],
+        }
+
+    response = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
+        headers=case.headers,
+        json={},
+    )
+    _error(response, 503, "sync_unavailable")
+    assert case.sync.calls == [(NOTE_ID, "old text")]
+
+    with case.app.database.connect() as connection:
+        after = {
+            "document": tuple(
+                connection.execute(
+                    "SELECT * FROM documents WHERE node_id = ?", (NOTE_ID,)
+                ).fetchone()
+            ),
+            "versions": [tuple(row) for row in connection.execute("SELECT * FROM versions ORDER BY rowid")],
+            "blobs": [tuple(row) for row in connection.execute("SELECT * FROM blobs ORDER BY sha256")],
+            "audit": [tuple(row) for row in connection.execute("SELECT * FROM audit_events ORDER BY seq")],
+        }
+    assert after == before
+
+
+def test_sync_capability_and_url_are_advertised_only_when_enabled(
+    sync_case: SyncCase,
+    client: TestClient,
+    app,
+) -> None:
+    enabled = sync_case.client.get("/v2/capabilities", headers=sync_case.headers)
+    assert enabled.status_code == 200
+    assert enabled.json()["api"]["revision"] == 3
+    assert {item["id"] for item in enabled.json()["capabilities"]} == {
+        "connection-test",
+        "accounts",
+        "sync",
+    }
+    assert enabled.json()["sync"] == {"url": "wss://sync.example.test/live"}
+
+    pair = _exchange(client, app)
+    disabled = client.get("/v2/capabilities", headers=_auth(pair.access_token))
+    assert disabled.status_code == 200
+    assert disabled.json()["api"]["revision"] == 3
+    assert {item["id"] for item in disabled.json()["capabilities"]} == {
+        "connection-test",
+        "accounts",
+    }
+    assert "sync" not in disabled.json()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/v2/vaults", None),
+        ("POST", "/v2/vaults", {"id": NEW_VAULT_ID, "name": "New"}),
+        ("GET", f"/v2/vaults/{VAULT_ID}/tree", None),
+        ("POST", f"/v2/vaults/{VAULT_ID}/ops", {"ops": []}),
+        ("GET", f"/v2/vaults/{VAULT_ID}/feed?after=0", None),
+        ("GET", f"/v2/vaults/{VAULT_ID}/trash", None),
+        ("POST", f"/v2/vaults/{VAULT_ID}/trash/empty", {}),
+        ("POST", "/v2/passes", {"node_ids": []}),
+        ("GET", f"/v2/notes/{NOTE_ID}/versions", None),
+        ("GET", f"/v2/notes/{NOTE_ID}/versions/{UNKNOWN_ID}", None),
+        ("POST", f"/v2/notes/{NOTE_ID}/versions/{UNKNOWN_ID}/restore", {}),
+    ],
+)
+def test_every_sync_route_reports_sync_disabled(
+    client: TestClient,
+    app,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+) -> None:
+    pair = _exchange(client, app)
+    kwargs: dict[str, Any] = {"headers": _auth(pair.access_token)}
+    if body is not None:
+        kwargs["json"] = body
+    _error(client.request(method, path, **kwargs), 404, "sync_disabled")
+
+
+def test_sync_authentication_precedes_version_and_body_parsing(client: TestClient) -> None:
+    response = client.post(
+        f"/v2/vaults/{VAULT_ID}/ops",
+        headers={"Content-Type": "application/json", "X-Knowledge-Api-Version": "99"},
+        content=b"{bad-json",
+    )
+    _error(response, 401, "auth_missing")
+
+
+def test_pass_rate_limit_is_per_device_session(sync_case: SyncCase) -> None:
+    for _ in range(600):
+        response = sync_case.client.post(
+            "/v2/passes", headers=sync_case.headers, json={"node_ids": []}
+        )
+        assert response.status_code == 200
+    limited = sync_case.client.post(
+        "/v2/passes", headers=sync_case.headers, json={"node_ids": []}
+    )
+    _error(limited, 429, "rate_limited")
+    assert limited.headers["retry-after"] == "60"
+
+    other = sync_case.client.post(
+        "/v2/passes",
+        headers=_auth(sync_case.other_token),
+        json={"node_ids": []},
+    )
+    assert other.status_code == 200
+
+
+def test_sync_rate_limit_policies_use_the_exact_per_session_values(
+    sync_case: SyncCase,
+) -> None:
+    calls: list[tuple[str, int, float]] = []
+
+    class RecordingLimiter:
+        def allow(self, key: str, limit: int, window_s: float) -> bool:
+            calls.append((key, limit, window_s))
+            return True
+
+    sync_case.app.fastapi.state.rate_limiter = RecordingLimiter()
+    session_id = sync_case.app.session_service.authenticate_access_token(
+        sync_case.owner_token
+    ).id
+
+    assert sync_case.client.post(
+        f"/v2/vaults/{VAULT_ID}/ops",
+        headers=sync_case.headers,
+        json={"ops": []},
+    ).status_code == 200
+    assert sync_case.client.post(
+        "/v2/passes",
+        headers=sync_case.headers,
+        json={"node_ids": []},
+    ).status_code == 200
+    assert sync_case.client.post(
+        f"/v2/notes/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore",
+        headers=sync_case.headers,
+        json={},
+    ).status_code == 404
+
+    assert calls == [
+        (f"sync-ops:{session_id}", 120, 60),
+        (f"sync-passes:{session_id}", 600, 60),
+        (f"sync-restore:{session_id}", 30, 60),
+    ]
+
+
+def test_sync_route_inventory_is_complete_and_guarded(sync_case: SyncCase) -> None:
+    assert_route_inventory(sync_case.app.fastapi.routes, expose_docs=False)
+    expected = {
+        ("GET", "/v2/vaults"),
+        ("POST", "/v2/vaults"),
+        ("GET", "/v2/vaults/{vault_id}/tree"),
+        ("POST", "/v2/vaults/{vault_id}/ops"),
+        ("GET", "/v2/vaults/{vault_id}/feed"),
+        ("GET", "/v2/vaults/{vault_id}/trash"),
+        ("POST", "/v2/vaults/{vault_id}/trash/empty"),
+        ("POST", "/v2/passes"),
+        ("GET", "/v2/notes/{node_id}/versions"),
+        ("GET", "/v2/notes/{node_id}/versions/{version_id}"),
+        ("POST", "/v2/notes/{node_id}/versions/{version_id}/restore"),
+    }
+    found = {
+        (method, route.path)
+        for route in walk_routes(sync_case.app.fastapi.routes)
+        for method in route.methods
+        if (method, route.path) in expected
+    }
+    assert found == expected

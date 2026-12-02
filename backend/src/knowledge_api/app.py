@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -24,6 +25,7 @@ from .accounts.oidc import OidcRegistry, load_providers
 from .accounts.service import AccountService
 from .accounts.sessions import SessionService
 from .api_v2 import build_v2_router, register_v2_openapi_schemas
+from .api_sync import build_sync_router, register_sync_openapi_schemas
 from .audit import AuditLog
 from .clock import Clock, SystemClock
 from .config import Settings
@@ -266,6 +268,7 @@ def build_fastapi(
 
     api.include_router(v1)
     api.include_router(build_v2_router(settings, require_api_version))
+    api.include_router(build_sync_router(settings, require_api_version))
     api.include_router(build_auth_router(settings))
     api.include_router(build_account_router())
     api.include_router(build_admin_router(settings))
@@ -276,6 +279,7 @@ def build_fastapi(
     def openapi() -> dict[str, Any]:
         document = default_openapi()
         register_v2_openapi_schemas(document)
+        register_sync_openapi_schemas(document)
         return document
 
     api.openapi = openapi  # type: ignore[method-assign]
@@ -436,19 +440,31 @@ def create_app(
     api.state.pass_service = pass_service
     api.state.sync_client = app_sync_client
     api.state.feed_notifier = notifier
+    body_limit_overrides = [
+        (re.compile(r"/v2/vaults/[^/]+/ops"), 64 * 1024),
+        (re.compile(r"/v2/passes"), 64 * 1024),
+    ]
     app = RequestContextMiddleware(
         TimeoutMiddleware(
             AdminConcealmentMiddleware(
                 (
                     KickDrainMiddleware(
-                        BodyLimitMiddleware(api, settings.max_body_bytes),
+                        BodyLimitMiddleware(
+                            api,
+                            settings.max_body_bytes,
+                            body_limit_overrides,
+                        ),
                         database,
                         app_sync_client,
                         app_clock,
                         local,
                     )
                     if app_sync_client is not None
-                    else BodyLimitMiddleware(api, settings.max_body_bytes)
+                    else BodyLimitMiddleware(
+                        api,
+                        settings.max_body_bytes,
+                        body_limit_overrides,
+                    )
                 ),
                 session_service,
                 account_service,

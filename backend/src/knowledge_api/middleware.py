@@ -8,6 +8,7 @@ BodyLimit -> FastAPI.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from typing import Any
@@ -163,15 +164,22 @@ class BodyTooLarge(HTTPException):
 class BodyLimitMiddleware:
     """Reject bodies over the limit, by Content-Length up front and by counting streamed bytes."""
 
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        default_limit: int,
+        overrides: list[tuple[re.Pattern[str], int]] | None = None,
+    ) -> None:
         self.app = app
-        self.max_bytes = max_bytes
+        self.default_limit = default_limit
+        self.overrides = list(overrides or [])
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         rid = request_id_of(scope)
+        limit = self._limit_for(str(scope.get("path", "")))
         for name, value in scope.get("headers", []):
             if name == b"content-length":
                 try:
@@ -179,8 +187,8 @@ class BodyLimitMiddleware:
                 except ValueError:
                     await _request_error(scope, send, 400, ErrorCode.BAD_REQUEST, "Invalid Content-Length header", rid)
                     return
-                if declared > self.max_bytes:
-                    await _request_error(scope, send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
+                if declared > limit:
+                    await _request_error(scope, send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(limit), rid)
                     return
         received = 0
         started = False
@@ -190,7 +198,7 @@ class BodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes:
+                if received > limit:
                     # An HTTPException subclass, so FastAPI's body parser re-raises it unchanged
                     # and the app's handler renders the 413 envelope.
                     raise BodyTooLarge()
@@ -207,7 +215,14 @@ class BodyLimitMiddleware:
         except BodyTooLarge:
             if started:
                 raise
-            await _request_error(scope, send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(), rid)
+            await _request_error(scope, send, 413, ErrorCode.PAYLOAD_TOO_LARGE, self._message(limit), rid)
 
-    def _message(self) -> str:
-        return f"Request body exceeds {self.max_bytes} bytes"
+    def _limit_for(self, path: str) -> int:
+        for pattern, limit in self.overrides:
+            if pattern.fullmatch(path) is not None:
+                return limit
+        return self.default_limit
+
+    @staticmethod
+    def _message(limit: int) -> str:
+        return f"Request body exceeds {limit} bytes"
