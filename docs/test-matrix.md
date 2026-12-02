@@ -137,6 +137,10 @@ making the short-secret case of `test_internal_secret_failures_are_concealed_as_
 failure, making `test_another_users_note_response_equals_unknown` fail because both foreign and unknown ids
 received distinct grants (1 failed). Each scratch mutation was reverted and byte-compared with the real file;
 the working-tree implementation was not mutated.
+On 2026-12-03, Task 5 fix round 1's isolated scratch check replaced the sync client's lowercase-hex bearer
+encoding with ASCII decoding. The test that creates a binary secret through the real CLI path failed during
+client construction on byte `0x80` (1 failed). The scratch mutation was reverted and byte-compared with the
+working-tree file; the working tree was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

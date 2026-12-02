@@ -38,7 +38,8 @@ def _internal_authorized(request: Request) -> bool:
     if len(values) != 1:
         return False
     secret = request.app.state.internal_secret
-    return hmac.compare_digest(values[0], b"Bearer " + secret)
+    expected = b"Bearer " + secret.hex().encode("ascii")
+    return hmac.compare_digest(values[0], expected)
 
 
 def internal_service(request: Request) -> None:

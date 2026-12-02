@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import stat
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,7 +12,8 @@ from fastapi import Depends
 from fastapi.testclient import TestClient
 from pycrdt import Doc, Text
 
-from knowledge_api.__main__ import build_servers
+from knowledge_api import cli
+from knowledge_api.__main__ import _bind_unix_socket, build_servers
 from knowledge_api.clock import format_utc
 from knowledge_api.config import ConfigError, Settings
 from knowledge_api.guards import internal_service
@@ -24,8 +26,8 @@ from tests.conftest import FakeClock
 from tests.test_route_inventory import assert_route_inventory
 
 
-SECRET = b"internal-secret-material-32-bytes!"
-assert len(SECRET) >= 32
+SECRET = bytes(range(16)) + bytes(range(0x80, 0x90))
+assert len(SECRET) == 32
 OWNER_ID = "01" * 16
 VAULT_ID = "10" * 16
 NOTE_ID = "20" * 16
@@ -97,7 +99,7 @@ def internal_app(database, tmp_path: Path, clock: FakeClock):
 
 
 def _auth(secret: bytes = SECRET) -> dict[str, str]:
-    return {"Authorization": "Bearer " + secret.decode("ascii")}
+    return {"Authorization": "Bearer " + secret.hex()}
 
 
 @pytest.mark.parametrize(
@@ -106,7 +108,7 @@ def _auth(secret: bytes = SECRET) -> dict[str, str]:
         {},
         _auth(b"x" * len(SECRET)),
         _auth(SECRET[:8]),
-        {"Authorization": "Basic " + SECRET.decode("ascii")},
+        {"Authorization": "Basic " + SECRET.hex()},
     ],
 )
 def test_internal_secret_failures_are_concealed_as_404(
@@ -117,6 +119,31 @@ def test_internal_secret_failures_are_concealed_as_404(
         response = client.get("/internal/pass-keys", headers=headers)
 
     assert response.status_code == 404
+
+
+def test_cli_generated_binary_secret_authenticates_internal_guard(
+    internal_app,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    binary_secret = bytes(range(16)) + bytes(range(0x80, 0x90))
+    monkeypatch.setattr(cli.secrets, "token_bytes", lambda length: binary_secret)
+    secret_file = tmp_path / "generated-internal.secret"
+    assert cli.main(["secret", "init", "--path", str(secret_file)]) == 0
+    capsys.readouterr()
+    generated_secret = secret_file.read_bytes()
+    internal_app.state.internal_secret = generated_secret
+
+    with TestClient(internal_app) as client:
+        response = client.get(
+            "/internal/pass-keys",
+            headers={"Authorization": "Bearer " + generated_secret.hex()},
+        )
+
+    assert response.status_code == 200
+    assert any(value < 0x20 for value in generated_secret)
+    assert any(value >= 0x80 for value in generated_secret)
 
 
 def test_pass_keys_route_returns_only_public_keys(internal_app) -> None:
@@ -286,7 +313,7 @@ def test_max_connections_bounds() -> None:
         Settings.from_env({"KAPI_MAX_CONNECTIONS": "63"})
 
 
-def test_build_servers_uses_uds_without_a_port_for_internal_app(
+def test_build_servers_leaves_internal_socket_binding_to_our_code(
     settings: Settings,
     internal_app,
 ) -> None:
@@ -309,6 +336,21 @@ def test_build_servers_uses_uds_without_a_port_for_internal_app(
     assert public_server.config.ws == "wsproto"
     assert public_server.config.limit_concurrency == 777
     assert internal_server.config.app is internal_app
-    assert internal_server.config.uds == "/run/akashic/kapi.sock"
+    assert internal_server.config.uds is None
     assert internal_server.config.host is None
     assert internal_server.config.port is None
+
+
+def test_internal_socket_is_restrictive_immediately_after_bind(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "internal.sock"
+    path.write_text("stale")
+
+    listener = _bind_unix_socket(path)
+    try:
+        assert stat.S_ISSOCK(path.stat().st_mode)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o660
+    finally:
+        listener.close()
+        path.unlink()

@@ -110,7 +110,7 @@ def test_cli_secret_init_creates_private_random_key_and_refuses_overwrite(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    sentinel = b"sentinel-token-bytes-result-32!!"
+    sentinel = bytes(range(16)) + bytes(range(0x80, 0x90))
     requested_lengths: list[int] = []
 
     def fake_token_bytes(length: int) -> bytes:
@@ -127,6 +127,8 @@ def test_cli_secret_init_creates_private_random_key_and_refuses_overwrite(
     assert output.out.strip() == str(path) and output.err == ""
     assert requested_lengths == [32]
     assert len(sentinel) == 32 and original == sentinel
+    assert any(value < 0x20 for value in original)
+    assert any(value >= 0x80 for value in original)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     assert cli.main(["secret", "init", "--path", str(path)]) != 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +15,6 @@ from .app import create_app
 from .config import Settings
 from .db import Database
 from .logs import configure_logging
-
-
-class _UnixSocketServer(uvicorn.Server):
-    async def startup(self, sockets: list[Any] | None = None) -> None:
-        await super().startup(sockets=sockets)
-        if self.started and self.config.uds is not None:
-            Path(self.config.uds).chmod(0o660)
 
 
 def _server_options(settings: Settings) -> dict[str, Any]:
@@ -55,16 +49,44 @@ def build_servers(
             internal_app,
             host=None,  # type: ignore[arg-type]
             port=None,  # type: ignore[arg-type]
-            uds=str(settings.internal_socket),
             ws="none",
             **_server_options(settings),
         )
-        servers.append(_UnixSocketServer(internal_config))
+        servers.append(uvicorn.Server(internal_config))
     return servers
 
 
-async def _serve_all(servers: list[uvicorn.Server]) -> None:
-    await asyncio.gather(*(server.serve() for server in servers))
+def _bind_unix_socket(path: Path) -> socket.socket:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous_umask = os.umask(0o117)
+    try:
+        listener.bind(str(path))
+    except BaseException:
+        listener.close()
+        raise
+    finally:
+        os.umask(previous_umask)
+    try:
+        path.chmod(0o660)
+        listener.listen()
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
+async def _serve_all(
+    servers: list[uvicorn.Server],
+    internal_socket: socket.socket,
+) -> None:
+    await asyncio.gather(
+        servers[0].serve(),
+        servers[1].serve(sockets=[internal_socket]),
+    )
 
 
 def main() -> None:
@@ -90,7 +112,12 @@ def main() -> None:
             app,
             app.internal_app,
         )
-        asyncio.run(_serve_all(servers))
+        assert settings.internal_socket is not None
+        internal_socket = _bind_unix_socket(settings.internal_socket)
+        try:
+            asyncio.run(_serve_all(servers, internal_socket))
+        finally:
+            internal_socket.close()
         return
     uvicorn.run(
         app,
