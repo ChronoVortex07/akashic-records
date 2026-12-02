@@ -120,6 +120,13 @@ working-tree implementation passed all 48 shared-package tests; the real impleme
 revocation trigger, making `test_revoking_session_enqueues_one_kick_only_once` fail (`assert [] == [('session',
 'session-1')]`; 1 failed). Both mutations were run only in the isolated scratch copy; the working-tree implementation
 was not mutated.
+On 2026-12-03, Task 3's isolated scratch checks made `vault_role` return `OWNER` for every user, making all five
+variants of `test_every_vault_service_method_conceals_foreign_and_unknown_vaults` fail (`DID NOT RAISE
+NotVisible`; 5 failed), and bypassed the `tree_ops` lookup, making
+`test_retried_create_returns_the_stored_result_and_creates_once` fail on the duplicate operation record
+(`UNIQUE constraint failed: tree_ops.device_session_id, tree_ops.op_id`; 1 failed). The first mutation was
+restored before applying the second, both scratch edits were reverted and byte-compared with the real files, and
+the working-tree implementation was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

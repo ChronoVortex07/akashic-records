@@ -1,0 +1,77 @@
+"""The single authorization policy for synchronized vaults and nodes."""
+
+from __future__ import annotations
+
+import sqlite3
+from enum import StrEnum
+
+
+class NotVisible(Exception):
+    """The requested object is absent or is deliberately concealed from the user."""
+
+
+class VaultRole(StrEnum):
+    OWNER = "owner"
+    MANAGER = "manager"
+    EDITOR = "editor"
+    VIEWER = "viewer"
+
+
+class Permission(StrEnum):
+    READ = "read"
+    WRITE = "write"
+    RESTORE = "restore"
+    EMPTY_TRASH = "empty_trash"
+
+
+_PERMISSIONS = {
+    VaultRole.VIEWER: frozenset({Permission.READ}),
+    VaultRole.EDITOR: frozenset({Permission.READ, Permission.WRITE}),
+    VaultRole.MANAGER: frozenset(
+        {Permission.READ, Permission.WRITE, Permission.RESTORE}
+    ),
+    VaultRole.OWNER: frozenset(Permission),
+}
+
+
+def vault_role(
+    conn: sqlite3.Connection,
+    user_id: str,
+    vault_id: str,
+) -> VaultRole | None:
+    row = conn.execute(
+        "SELECT owner_id FROM vaults WHERE id = ?",
+        (vault_id,),
+    ).fetchone()
+    if row is not None and row["owner_id"] == user_id:
+        return VaultRole.OWNER
+    return None
+
+
+def require(
+    conn: sqlite3.Connection,
+    user_id: str,
+    vault_id: str,
+    need: Permission,
+) -> None:
+    role = vault_role(conn, user_id, vault_id)
+    if role is None or need not in _PERMISSIONS[role]:
+        raise NotVisible()
+
+
+def require_node(
+    conn: sqlite3.Connection,
+    user_id: str,
+    node_id: str,
+    need: Permission,
+) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+    if row is None:
+        raise NotVisible()
+    require(conn, user_id, row["vault_id"], need)
+    if row["deleted_at"] is not None and need not in {
+        Permission.RESTORE,
+        Permission.EMPTY_TRASH,
+    }:
+        raise NotVisible()
+    return row

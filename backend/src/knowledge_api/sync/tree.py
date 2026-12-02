@@ -1,0 +1,800 @@
+"""Transactional vault, tree, trash, and change-feed operations."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import sqlite3
+from datetime import timedelta
+from typing import cast
+
+from pycrdt import Doc
+
+from knowledge_api.audit import AuditLog
+from knowledge_api.clock import Clock, format_utc
+from knowledge_api.db import Database
+
+from . import policy
+from .feed_notify import FeedNotifier
+from .models import (
+    FeedEvent,
+    FeedKind,
+    FeedPage,
+    NodeKind,
+    NodeView,
+    OpResult,
+    OpStatus,
+    TrashEntry,
+    TreeOp,
+    TreeSnapshot,
+    Vault,
+)
+from .names import name_key, validate_name
+from .policy import Permission, VaultRole
+
+_ID_RE = re.compile(r"[0-9a-f]{32}")
+_KINDS = frozenset({"folder", "note", "file"})
+_EMPTY_DOCUMENT_STATE = bytes(Doc().get_update())
+
+
+class TreeService:
+    def __init__(
+        self,
+        db: Database,
+        audit: AuditLog,
+        clock: Clock,
+        notifier: FeedNotifier,
+    ) -> None:
+        self._db = db
+        self._audit = audit
+        self._clock = clock
+        self._notifier = notifier
+
+    def create_vault(
+        self,
+        user_id: str,
+        session_id: str,
+        vault_id: str,
+        name: str,
+    ) -> Vault:
+        self._validate_id(vault_id, "vault id")
+        now = format_utc(self._clock.now())
+        with self._db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, name FROM vaults WHERE id = ?",
+                (vault_id,),
+            ).fetchone()
+            if row is not None:
+                if policy.vault_role(conn, user_id, vault_id) is not VaultRole.OWNER:
+                    raise policy.NotVisible()
+                return Vault(row["id"], row["name"], VaultRole.OWNER)
+
+            conn.execute(
+                """INSERT INTO vaults(id, owner_id, name, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (vault_id, user_id, name, now, now),
+            )
+            self._audit.record(
+                conn,
+                action="vault.created",
+                actor_user_id=user_id,
+                device_session_id=session_id,
+                target_type="vault",
+                target_id=vault_id,
+            )
+        return Vault(vault_id, name, VaultRole.OWNER)
+
+    def list_vaults(self, user_id: str) -> list[Vault]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name FROM vaults ORDER BY name COLLATE NOCASE, id"
+            ).fetchall()
+            visible: list[Vault] = []
+            for row in rows:
+                role = policy.vault_role(conn, user_id, row["id"])
+                if role is not None:
+                    visible.append(Vault(row["id"], row["name"], role))
+        return visible
+
+    def get_tree(self, user_id: str, vault_id: str) -> TreeSnapshot:
+        with self._db.connect() as conn:
+            conn.execute("BEGIN")
+            policy.require(conn, user_id, vault_id, Permission.READ)
+            seq = conn.execute(
+                "SELECT COALESCE(max(seq), 0) FROM feed_events WHERE vault_id = ?",
+                (vault_id,),
+            ).fetchone()[0]
+            rows = conn.execute(
+                """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
+                          d.text_sha256
+                   FROM nodes AS n
+                   LEFT JOIN documents AS d ON d.node_id = n.id
+                   WHERE n.vault_id = ? AND n.deleted_at IS NULL
+                   ORDER BY n.id""",
+                (vault_id,),
+            ).fetchall()
+            nodes = [self._node_view(row) for row in rows]
+        return TreeSnapshot(int(seq), nodes)
+
+    def apply_ops(
+        self,
+        user_id: str,
+        session_id: str,
+        vault_id: str,
+        ops: list[TreeOp],
+    ) -> list[OpResult]:
+        published_seqs: list[int] = []
+        with self._db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            policy.require(conn, user_id, vault_id, Permission.READ)
+            results: list[OpResult] = []
+            for op in ops:
+                stored = conn.execute(
+                    """SELECT result_json FROM tree_ops
+                       WHERE device_session_id = ? AND op_id = ?""",
+                    (session_id, op.op_id),
+                ).fetchone()
+                if stored is not None:
+                    results.append(self._decode_result(stored["result_json"]))
+                    continue
+
+                self._validate_op(op)
+                policy.require(
+                    conn,
+                    user_id,
+                    vault_id,
+                    self._permission_for(op),
+                )
+                result, seqs = self._apply_one(
+                    conn,
+                    user_id,
+                    session_id,
+                    vault_id,
+                    op,
+                )
+                conn.execute(
+                    """INSERT INTO tree_ops
+                       (device_session_id, op_id, vault_id, result_json, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        session_id,
+                        op.op_id,
+                        vault_id,
+                        self._encode_result(result),
+                        format_utc(self._clock.now()),
+                    ),
+                )
+                results.append(result)
+                published_seqs.extend(seqs)
+
+        if published_seqs:
+            self._notifier.publish(vault_id, max(published_seqs))
+        return results
+
+    def list_trash(self, user_id: str, vault_id: str) -> list[TrashEntry]:
+        with self._db.connect() as conn:
+            policy.require(conn, user_id, vault_id, Permission.READ)
+            rows = conn.execute(
+                """SELECT id, name, kind, original_parent_id, deleted_at, purge_after
+                   FROM nodes
+                   WHERE vault_id = ? AND deleted_at IS NOT NULL AND trash_root = 1
+                   ORDER BY deleted_at DESC, id""",
+                (vault_id,),
+            ).fetchall()
+        return [
+            TrashEntry(
+                node_id=row["id"],
+                name=row["name"],
+                kind=cast(NodeKind, row["kind"]),
+                original_parent_id=row["original_parent_id"],
+                deleted_at=row["deleted_at"],
+                purge_after=row["purge_after"],
+            )
+            for row in rows
+        ]
+
+    def empty_trash(
+        self,
+        user_id: str,
+        session_id: str,
+        vault_id: str,
+    ) -> int:
+        with self._db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            policy.require(conn, user_id, vault_id, Permission.EMPTY_TRASH)
+            purged = conn.execute(
+                "DELETE FROM nodes WHERE vault_id = ? AND deleted_at IS NOT NULL",
+                (vault_id,),
+            ).rowcount
+            self._audit.record(
+                conn,
+                action="trash.emptied",
+                actor_user_id=user_id,
+                device_session_id=session_id,
+                target_type="vault",
+                target_id=vault_id,
+                details={"count": purged},
+            )
+        return purged
+
+    def feed(
+        self,
+        user_id: str,
+        vault_id: str,
+        after: int,
+        limit: int = 500,
+    ) -> FeedPage:
+        if after < 0:
+            raise ValueError("feed cursor cannot be negative")
+        if not 1 <= limit <= 500:
+            raise ValueError("feed limit must be between 1 and 500")
+
+        with self._db.connect() as conn:
+            conn.execute("BEGIN")
+            policy.require(conn, user_id, vault_id, Permission.READ)
+            oldest = conn.execute(
+                "SELECT min(seq) FROM feed_events WHERE vault_id = ?",
+                (vault_id,),
+            ).fetchone()[0]
+            rows = conn.execute(
+                """SELECT seq, kind, node_id FROM feed_events
+                   WHERE vault_id = ? AND seq > ?
+                   ORDER BY seq
+                   LIMIT ?""",
+                (vault_id, after, limit),
+            ).fetchall()
+            events: list[FeedEvent] = []
+            for row in rows:
+                node = None
+                if row["kind"] == "node.upsert":
+                    node = self._get_live_node(conn, vault_id, row["node_id"])
+                events.append(
+                    FeedEvent(
+                        seq=row["seq"],
+                        kind=cast(FeedKind, row["kind"]),
+                        node_id=row["node_id"],
+                        node=node,
+                    )
+                )
+
+        last_seq = events[-1].seq if events else after
+        reset = oldest is not None and after < oldest
+        return FeedPage(events, last_seq, reset)
+
+    def _apply_one(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        session_id: str,
+        vault_id: str,
+        op: TreeOp,
+    ) -> tuple[OpResult, list[int]]:
+        if op.type == "create":
+            return self._create_node(conn, vault_id, op)
+        if op.type == "rename":
+            return self._rename_node(conn, vault_id, op)
+        if op.type == "move":
+            return self._move_node(conn, vault_id, op)
+        if op.type == "delete":
+            return self._delete_node(conn, user_id, session_id, vault_id, op)
+        if op.type == "restore":
+            return self._restore_node(conn, user_id, session_id, vault_id, op)
+        raise ValueError("unsupported tree operation")
+
+    def _create_node(
+        self,
+        conn: sqlite3.Connection,
+        vault_id: str,
+        op: TreeOp,
+    ) -> tuple[OpResult, list[int]]:
+        existing = conn.execute(
+            "SELECT * FROM nodes WHERE id = ?",
+            (op.node_id,),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["vault_id"] == vault_id
+                and existing["deleted_at"] is None
+                and existing["parent_id"] == op.parent_id
+                and existing["name"] == op.name
+                and existing["kind"] == op.kind
+            ):
+                node = self._get_live_node(conn, vault_id, op.node_id)
+                assert node is not None
+                return OpResult(op.op_id, "ok", node), []
+            return OpResult(op.op_id, "conflict", None), []
+
+        if op.name is None or validate_name(op.name) is not None:
+            return OpResult(op.op_id, "invalid_name", None), []
+        if op.kind not in _KINDS:
+            raise ValueError("invalid node kind")
+        if not self._valid_parent(conn, vault_id, op.parent_id):
+            return OpResult(op.op_id, "invalid_parent", None), []
+        collision = self._find_live_name(conn, vault_id, op.parent_id, op.name)
+        if collision is not None:
+            return OpResult(op.op_id, "name_taken", self._node_view(collision)), []
+
+        now = format_utc(self._clock.now())
+        conn.execute(
+            """INSERT INTO nodes
+               (id, vault_id, parent_id, name, name_key, kind, revision,
+                created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+            (
+                op.node_id,
+                vault_id,
+                op.parent_id,
+                op.name,
+                name_key(op.name),
+                op.kind,
+                now,
+                now,
+            ),
+        )
+        if op.kind == "note":
+            conn.execute(
+                """INSERT INTO documents(node_id, state, updated_at)
+                   VALUES (?, ?, ?)""",
+                (op.node_id, _EMPTY_DOCUMENT_STATE, now),
+            )
+        seq = self._write_feed(conn, vault_id, op.node_id, "node.upsert", now)
+        node = self._get_live_node(conn, vault_id, op.node_id)
+        assert node is not None
+        return OpResult(op.op_id, "ok", node), [seq]
+
+    def _rename_node(
+        self,
+        conn: sqlite3.Connection,
+        vault_id: str,
+        op: TreeOp,
+    ) -> tuple[OpResult, list[int]]:
+        current = self._get_live_node(conn, vault_id, op.node_id)
+        if current is None:
+            return OpResult(op.op_id, "not_found", None), []
+        if op.expected_revision is not None and current.revision != op.expected_revision:
+            return OpResult(op.op_id, "conflict", current), []
+        if op.name is None or validate_name(op.name) is not None:
+            return OpResult(op.op_id, "invalid_name", None), []
+        collision = self._find_live_name(
+            conn,
+            vault_id,
+            current.parent_id,
+            op.name,
+            exclude_id=current.id,
+        )
+        if collision is not None:
+            return OpResult(op.op_id, "name_taken", self._node_view(collision)), []
+        if current.name == op.name:
+            return OpResult(op.op_id, "ok", current), []
+
+        now = format_utc(self._clock.now())
+        conn.execute(
+            """UPDATE nodes SET name = ?, name_key = ?, revision = revision + 1,
+                                updated_at = ?
+               WHERE id = ?""",
+            (op.name, name_key(op.name), now, current.id),
+        )
+        seq = self._write_feed(conn, vault_id, current.id, "node.upsert", now)
+        node = self._get_live_node(conn, vault_id, current.id)
+        assert node is not None
+        return OpResult(op.op_id, "ok", node), [seq]
+
+    def _move_node(
+        self,
+        conn: sqlite3.Connection,
+        vault_id: str,
+        op: TreeOp,
+    ) -> tuple[OpResult, list[int]]:
+        current = self._get_live_node(conn, vault_id, op.node_id)
+        if current is None:
+            return OpResult(op.op_id, "not_found", None), []
+        if op.expected_revision is not None and current.revision != op.expected_revision:
+            return OpResult(op.op_id, "conflict", current), []
+        if not self._valid_parent(conn, vault_id, op.parent_id):
+            return OpResult(op.op_id, "invalid_parent", None), []
+        if op.parent_id == current.id or (
+            current.kind == "folder"
+            and self._is_descendant(conn, vault_id, op.parent_id, current.id)
+        ):
+            return OpResult(op.op_id, "invalid_parent", None), []
+        collision = self._find_live_name(
+            conn,
+            vault_id,
+            op.parent_id,
+            current.name,
+            exclude_id=current.id,
+        )
+        if collision is not None:
+            return OpResult(op.op_id, "name_taken", self._node_view(collision)), []
+        if current.parent_id == op.parent_id:
+            return OpResult(op.op_id, "ok", current), []
+
+        now = format_utc(self._clock.now())
+        conn.execute(
+            """UPDATE nodes SET parent_id = ?, revision = revision + 1,
+                                updated_at = ?
+               WHERE id = ?""",
+            (op.parent_id, now, current.id),
+        )
+        seq = self._write_feed(conn, vault_id, current.id, "node.upsert", now)
+        node = self._get_live_node(conn, vault_id, current.id)
+        assert node is not None
+        return OpResult(op.op_id, "ok", node), [seq]
+
+    def _delete_node(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        session_id: str,
+        vault_id: str,
+        op: TreeOp,
+    ) -> tuple[OpResult, list[int]]:
+        current = self._get_live_node(conn, vault_id, op.node_id)
+        if current is None:
+            return OpResult(op.op_id, "not_found", None), []
+        if op.expected_revision is not None and current.revision != op.expected_revision:
+            return OpResult(op.op_id, "conflict", current), []
+        rows = conn.execute(
+            """WITH RECURSIVE subtree(id) AS (
+                   SELECT id FROM nodes
+                   WHERE id = ? AND vault_id = ? AND deleted_at IS NULL
+                   UNION
+                   SELECT n.id FROM nodes AS n
+                   JOIN subtree AS s ON n.parent_id = s.id
+                   WHERE n.vault_id = ? AND n.deleted_at IS NULL
+               )
+               SELECT n.id, n.parent_id FROM nodes AS n
+               JOIN subtree AS s ON s.id = n.id
+               ORDER BY n.id""",
+            (op.node_id, vault_id, vault_id),
+        ).fetchall()
+        now_value = self._clock.now()
+        now = format_utc(now_value)
+        purge_after = format_utc(now_value + timedelta(days=30))
+        trash_batch = secrets.token_hex(16)
+        seqs: list[int] = []
+        for row in rows:
+            conn.execute(
+                """UPDATE nodes
+                   SET revision = revision + 1, updated_at = ?, deleted_at = ?,
+                       deleted_by_session = ?, trash_batch = ?, trash_root = ?,
+                       original_parent_id = ?, purge_after = ?
+                   WHERE id = ?""",
+                (
+                    now,
+                    now,
+                    session_id,
+                    trash_batch,
+                    int(row["id"] == op.node_id),
+                    row["parent_id"],
+                    purge_after,
+                    row["id"],
+                ),
+            )
+            seqs.append(
+                self._write_feed(conn, vault_id, row["id"], "node.removed", now)
+            )
+        self._audit.record(
+            conn,
+            action="node.trashed",
+            actor_user_id=user_id,
+            device_session_id=session_id,
+            target_type="node",
+            target_id=op.node_id,
+            details={
+                "vault_id": vault_id,
+                "trash_batch": trash_batch,
+                "count": len(rows),
+            },
+        )
+        return OpResult(op.op_id, "ok", None), seqs
+
+    def _restore_node(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        session_id: str,
+        vault_id: str,
+        op: TreeOp,
+    ) -> tuple[OpResult, list[int]]:
+        root = conn.execute(
+            """SELECT * FROM nodes
+               WHERE id = ? AND vault_id = ? AND deleted_at IS NOT NULL
+                 AND trash_root = 1""",
+            (op.node_id, vault_id),
+        ).fetchone()
+        if root is None:
+            return OpResult(op.op_id, "not_found", None), []
+        batch = root["trash_batch"]
+        rows = conn.execute(
+            """SELECT id FROM nodes
+               WHERE vault_id = ? AND trash_batch = ? AND deleted_at IS NOT NULL
+               ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id""",
+            (vault_id, batch, op.node_id),
+        ).fetchall()
+
+        target_parent = root["original_parent_id"]
+        seqs: list[int] = []
+        now = format_utc(self._clock.now())
+        if not self._valid_parent(conn, vault_id, target_parent):
+            target_parent, folder_seq = self._restored_folder(conn, vault_id, now)
+            if folder_seq is not None:
+                seqs.append(folder_seq)
+        restored_name = self._available_restore_name(
+            conn,
+            vault_id,
+            target_parent,
+            root["name"],
+        )
+
+        for row in rows:
+            is_root = row["id"] == op.node_id
+            if is_root:
+                conn.execute(
+                    """UPDATE nodes
+                       SET parent_id = ?, name = ?, name_key = ?,
+                           revision = revision + 1, updated_at = ?,
+                           deleted_at = NULL, deleted_by_session = NULL,
+                           trash_batch = NULL, trash_root = 0,
+                           original_parent_id = NULL, purge_after = NULL
+                       WHERE id = ?""",
+                    (
+                        target_parent,
+                        restored_name,
+                        name_key(restored_name),
+                        now,
+                        row["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """UPDATE nodes
+                       SET revision = revision + 1, updated_at = ?,
+                           deleted_at = NULL, deleted_by_session = NULL,
+                           trash_batch = NULL, trash_root = 0,
+                           original_parent_id = NULL, purge_after = NULL
+                       WHERE id = ?""",
+                    (now, row["id"]),
+                )
+            seqs.append(
+                self._write_feed(conn, vault_id, row["id"], "node.upsert", now)
+            )
+
+        self._audit.record(
+            conn,
+            action="node.restored",
+            actor_user_id=user_id,
+            device_session_id=session_id,
+            target_type="node",
+            target_id=op.node_id,
+            details={
+                "vault_id": vault_id,
+                "trash_batch": batch,
+                "count": len(rows),
+            },
+        )
+        node = self._get_live_node(conn, vault_id, op.node_id)
+        assert node is not None
+        return OpResult(op.op_id, "ok", node), seqs
+
+    def _restored_folder(
+        self,
+        conn: sqlite3.Connection,
+        vault_id: str,
+        now: str,
+    ) -> tuple[str, int | None]:
+        existing = self._find_live_name(conn, vault_id, None, "Restored")
+        if existing is not None and existing["kind"] == "folder":
+            return existing["id"], None
+
+        folder_name = self._available_restore_name(
+            conn,
+            vault_id,
+            None,
+            "Restored",
+        )
+        folder_id = self._new_node_id(conn)
+        conn.execute(
+            """INSERT INTO nodes
+               (id, vault_id, parent_id, name, name_key, kind, revision,
+                created_at, updated_at)
+               VALUES (?, ?, NULL, ?, ?, 'folder', 1, ?, ?)""",
+            (folder_id, vault_id, folder_name, name_key(folder_name), now, now),
+        )
+        seq = self._write_feed(conn, vault_id, folder_id, "node.upsert", now)
+        return folder_id, seq
+
+    def _available_restore_name(
+        self,
+        conn: sqlite3.Connection,
+        vault_id: str,
+        parent_id: str | None,
+        original: str,
+    ) -> str:
+        if self._find_live_name(conn, vault_id, parent_id, original) is None:
+            return original
+        dot = original.rfind(".")
+        if dot <= 0:
+            stem, extension = original, ""
+        else:
+            stem, extension = original[:dot], original[dot:]
+        number = 1
+        while True:
+            suffix = " (restored)" if number == 1 else f" (restored {number})"
+            candidate = f"{stem}{suffix}{extension}"
+            if self._find_live_name(conn, vault_id, parent_id, candidate) is None:
+                return candidate
+            number += 1
+
+    @staticmethod
+    def _permission_for(op: TreeOp) -> Permission:
+        if op.type == "restore":
+            return Permission.RESTORE
+        if op.type in {"create", "rename", "move", "delete"}:
+            return Permission.WRITE
+        raise ValueError("unsupported tree operation")
+
+    @staticmethod
+    def _validate_id(value: str, label: str) -> None:
+        if not isinstance(value, str) or _ID_RE.fullmatch(value) is None:
+            raise ValueError(f"{label} must be 32 lowercase hexadecimal characters")
+
+    @classmethod
+    def _validate_op(cls, op: TreeOp) -> None:
+        cls._validate_id(op.op_id, "operation id")
+        cls._validate_id(op.node_id, "node id")
+        if op.parent_id is not None:
+            cls._validate_id(op.parent_id, "parent id")
+        if op.type not in {"create", "rename", "move", "delete", "restore"}:
+            raise ValueError("unsupported tree operation")
+
+    @staticmethod
+    def _valid_parent(
+        conn: sqlite3.Connection,
+        vault_id: str,
+        parent_id: str | None,
+    ) -> bool:
+        if parent_id is None:
+            return True
+        return (
+            conn.execute(
+                """SELECT 1 FROM nodes
+                   WHERE id = ? AND vault_id = ? AND kind = 'folder'
+                     AND deleted_at IS NULL""",
+                (parent_id, vault_id),
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _is_descendant(
+        conn: sqlite3.Connection,
+        vault_id: str,
+        possible_descendant: str | None,
+        ancestor: str,
+    ) -> bool:
+        node_id = possible_descendant
+        visited: set[str] = set()
+        while node_id is not None and node_id not in visited:
+            if node_id == ancestor:
+                return True
+            visited.add(node_id)
+            row = conn.execute(
+                """SELECT parent_id FROM nodes
+                   WHERE id = ? AND vault_id = ? AND deleted_at IS NULL""",
+                (node_id, vault_id),
+            ).fetchone()
+            if row is None:
+                return False
+            node_id = row["parent_id"]
+        return False
+
+    @staticmethod
+    def _find_live_name(
+        conn: sqlite3.Connection,
+        vault_id: str,
+        parent_id: str | None,
+        name: str,
+        *,
+        exclude_id: str | None = None,
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
+                      d.text_sha256
+               FROM nodes AS n
+               LEFT JOIN documents AS d ON d.node_id = n.id
+               WHERE n.vault_id = ? AND n.parent_id IS ? AND n.name_key = ?
+                 AND n.deleted_at IS NULL AND (? IS NULL OR n.id <> ?)""",
+            (vault_id, parent_id, name_key(name), exclude_id, exclude_id),
+        ).fetchone()
+
+    @classmethod
+    def _get_live_node(
+        cls,
+        conn: sqlite3.Connection,
+        vault_id: str,
+        node_id: str,
+    ) -> NodeView | None:
+        row = conn.execute(
+            """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
+                      d.text_sha256
+               FROM nodes AS n
+               LEFT JOIN documents AS d ON d.node_id = n.id
+               WHERE n.id = ? AND n.vault_id = ? AND n.deleted_at IS NULL""",
+            (node_id, vault_id),
+        ).fetchone()
+        return None if row is None else cls._node_view(row)
+
+    @staticmethod
+    def _node_view(row: sqlite3.Row) -> NodeView:
+        return NodeView(
+            id=row["id"],
+            parent_id=row["parent_id"],
+            name=row["name"],
+            kind=cast(NodeKind, row["kind"]),
+            revision=row["revision"],
+            text_sha256=row["text_sha256"],
+        )
+
+    @staticmethod
+    def _write_feed(
+        conn: sqlite3.Connection,
+        vault_id: str,
+        node_id: str,
+        kind: FeedKind,
+        at: str,
+    ) -> int:
+        cursor = conn.execute(
+            """INSERT INTO feed_events(vault_id, node_id, kind, at)
+               VALUES (?, ?, ?, ?)""",
+            (vault_id, node_id, kind, at),
+        )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    @staticmethod
+    def _new_node_id(conn: sqlite3.Connection) -> str:
+        while True:
+            node_id = secrets.token_hex(16)
+            if conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone() is None:
+                return node_id
+
+    @staticmethod
+    def _encode_result(result: OpResult) -> str:
+        node = None
+        if result.node is not None:
+            node = {
+                "id": result.node.id,
+                "parent_id": result.node.parent_id,
+                "name": result.node.name,
+                "kind": result.node.kind,
+                "revision": result.node.revision,
+                "text_sha256": result.node.text_sha256,
+            }
+        return json.dumps(
+            {"op_id": result.op_id, "status": result.status, "node": node},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _decode_result(encoded: str) -> OpResult:
+        value = json.loads(encoded)
+        raw_node = value["node"]
+        node = None
+        if raw_node is not None:
+            node = NodeView(
+                id=raw_node["id"],
+                parent_id=raw_node["parent_id"],
+                name=raw_node["name"],
+                kind=cast(NodeKind, raw_node["kind"]),
+                revision=raw_node["revision"],
+                text_sha256=raw_node["text_sha256"],
+            )
+        return OpResult(
+            op_id=value["op_id"],
+            status=cast(OpStatus, value["status"]),
+            node=node,
+        )

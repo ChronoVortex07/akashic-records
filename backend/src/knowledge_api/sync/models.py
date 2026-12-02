@@ -1,0 +1,86 @@
+"""Domain models for synchronized vault trees and their change feed."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal, TypeAlias
+
+from .policy import VaultRole
+
+NodeKind: TypeAlias = Literal["folder", "note", "file"]
+TreeOpType: TypeAlias = Literal["create", "rename", "move", "delete", "restore"]
+OpStatus: TypeAlias = Literal[
+    "ok",
+    "conflict",
+    "name_taken",
+    "invalid_name",
+    "not_found",
+    "invalid_parent",
+]
+FeedKind: TypeAlias = Literal["node.upsert", "node.removed", "note.content"]
+
+
+@dataclass(frozen=True)
+class Vault:
+    id: str
+    name: str
+    role: VaultRole
+
+
+@dataclass(frozen=True)
+class NodeView:
+    id: str
+    parent_id: str | None
+    name: str
+    kind: NodeKind
+    revision: int
+    text_sha256: str | None
+
+
+@dataclass(frozen=True)
+class TreeSnapshot:
+    seq: int
+    nodes: list[NodeView]
+
+
+@dataclass(frozen=True)
+class TreeOp:
+    op_id: str
+    type: TreeOpType
+    node_id: str
+    parent_id: str | None = None
+    name: str | None = None
+    kind: NodeKind | None = None
+    expected_revision: int | None = None
+
+
+@dataclass(frozen=True)
+class OpResult:
+    op_id: str
+    status: OpStatus
+    node: NodeView | None
+
+
+@dataclass(frozen=True)
+class FeedEvent:
+    seq: int
+    kind: FeedKind
+    node_id: str
+    node: NodeView | None
+
+
+@dataclass(frozen=True)
+class FeedPage:
+    events: list[FeedEvent]
+    last_seq: int
+    reset: bool
+
+
+@dataclass(frozen=True)
+class TrashEntry:
+    node_id: str
+    name: str
+    kind: NodeKind
+    original_parent_id: str | None
+    deleted_at: str
+    purge_after: str

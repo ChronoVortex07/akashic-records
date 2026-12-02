@@ -1,0 +1,760 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+
+import pytest
+
+from knowledge_api.audit import AuditLog
+from knowledge_api.clock import format_utc
+from knowledge_api.db import Database
+from knowledge_api.sync.feed_notify import FeedNotifier
+from knowledge_api.sync.models import OpResult, TreeOp
+from knowledge_api.sync.policy import NotVisible, VaultRole
+from knowledge_api.sync.tree import TreeService
+from tests.conftest import FakeClock
+
+
+VAULT_ID = "10" * 16
+OTHER_VAULT_ID = "20" * 16
+SESSION_ID = "30" * 16
+
+
+def hex_id(number: int) -> str:
+    return f"{number:032x}"
+
+
+@dataclass
+class RecordingNotifier:
+    database: Database
+    published: list[tuple[str, int]]
+    rows_were_committed: list[bool]
+
+    def publish(self, vault_id: str, seq: int) -> None:
+        with self.database.connect() as conn:
+            visible = conn.execute(
+                "SELECT 1 FROM feed_events WHERE vault_id = ? AND seq = ?",
+                (vault_id, seq),
+            ).fetchone()
+        self.published.append((vault_id, seq))
+        self.rows_were_committed.append(visible is not None)
+
+
+@pytest.fixture
+def owner(database: Database, clock: FakeClock) -> str:
+    user_id = "01" * 16
+    now = format_utc(clock.now())
+    with database.connect() as conn:
+        conn.execute(
+            """INSERT INTO users
+               (id, email, display_name, role, status, plan, quota_bytes,
+                used_bytes, created_at, updated_at)
+               VALUES (?, ?, 'Owner', 'owner', 'active', 'default', 4096, 0, ?, ?)""",
+            (user_id, "owner@example.com", now, now),
+        )
+    return user_id
+
+
+@pytest.fixture
+def notifier(database: Database) -> RecordingNotifier:
+    return RecordingNotifier(database, [], [])
+
+
+@pytest.fixture
+def tree(
+    database: Database,
+    clock: FakeClock,
+    notifier: RecordingNotifier,
+) -> TreeService:
+    return TreeService(database, AuditLog(database, clock), clock, notifier)
+
+
+@pytest.fixture
+def vault(tree: TreeService, owner: str) -> str:
+    tree.create_vault(owner, SESSION_ID, VAULT_ID, "Personal")
+    return VAULT_ID
+
+
+def apply(tree: TreeService, owner: str, vault_id: str, op: TreeOp) -> OpResult:
+    result, = tree.apply_ops(owner, SESSION_ID, vault_id, [op])
+    return result
+
+
+def create(
+    tree: TreeService,
+    owner: str,
+    vault_id: str,
+    *,
+    op_number: int,
+    node_number: int,
+    name: str,
+    kind: str = "folder",
+    parent_id: str | None = None,
+) -> OpResult:
+    return apply(
+        tree,
+        owner,
+        vault_id,
+        TreeOp(
+            op_id=hex_id(op_number),
+            type="create",
+            node_id=hex_id(node_number),
+            parent_id=parent_id,
+            name=name,
+            kind=kind,
+        ),
+    )
+
+
+def test_retried_create_returns_the_stored_result_and_creates_once(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+) -> None:
+    original_op = TreeOp(
+        op_id=hex_id(101),
+        type="create",
+        node_id=hex_id(1),
+        name="Original.md",
+        kind="note",
+    )
+    first = apply(tree, owner, vault, original_op)
+    renamed = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(102),
+            type="rename",
+            node_id=hex_id(1),
+            name="Renamed.md",
+            expected_revision=1,
+        ),
+    )
+    retried = apply(tree, owner, vault, original_op)
+
+    assert first.status == "ok"
+    assert renamed.status == "ok"
+    assert retried == first
+    assert retried.node is not None and retried.node.name == "Original.md"
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM nodes WHERE id = ?", (hex_id(1),)).fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM documents WHERE node_id = ?", (hex_id(1),)).fetchone()[0] == 1
+
+
+def test_create_after_lost_op_record_with_same_shape_is_ok(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+) -> None:
+    operation = TreeOp(
+        op_id=hex_id(103),
+        type="create",
+        node_id=hex_id(2),
+        name="Folder",
+        kind="folder",
+    )
+    first = apply(tree, owner, vault, operation)
+    with database.connect() as conn:
+        conn.execute(
+            "DELETE FROM tree_ops WHERE device_session_id = ? AND op_id = ?",
+            (SESSION_ID, operation.op_id),
+        )
+        feed_count = conn.execute("SELECT count(*) FROM feed_events").fetchone()[0]
+
+    retried = apply(tree, owner, vault, operation)
+
+    assert retried == first
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM nodes WHERE id = ?", (operation.node_id,)).fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM feed_events").fetchone()[0] == feed_count
+
+
+def test_create_with_an_id_from_another_vault_is_a_non_revealing_conflict(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+) -> None:
+    tree.create_vault(owner, SESSION_ID, OTHER_VAULT_ID, "Other")
+    create(
+        tree,
+        owner,
+        OTHER_VAULT_ID,
+        op_number=104,
+        node_number=3,
+        name="Secret",
+    )
+
+    result = create(
+        tree,
+        owner,
+        vault,
+        op_number=105,
+        node_number=3,
+        name="Secret",
+    )
+
+    assert result == OpResult(hex_id(105), "conflict", None)
+
+
+def test_name_taken_is_case_and_normalisation_insensitive(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+) -> None:
+    existing = create(
+        tree,
+        owner,
+        vault,
+        op_number=106,
+        node_number=4,
+        name="Note.md",
+        kind="note",
+    )
+    case_conflict = create(
+        tree,
+        owner,
+        vault,
+        op_number=107,
+        node_number=5,
+        name="note.md",
+        kind="note",
+    )
+    folder = create(
+        tree,
+        owner,
+        vault,
+        op_number=108,
+        node_number=6,
+        name="Unicode",
+    )
+    assert folder.node is not None
+    nfd = create(
+        tree,
+        owner,
+        vault,
+        op_number=109,
+        node_number=7,
+        name="cafe\u0301.md",
+        kind="note",
+        parent_id=folder.node.id,
+    )
+    nfc_conflict = create(
+        tree,
+        owner,
+        vault,
+        op_number=110,
+        node_number=8,
+        name="caf\u00e9.md",
+        kind="note",
+        parent_id=folder.node.id,
+    )
+
+    assert case_conflict.status == "name_taken"
+    assert case_conflict.node == existing.node
+    assert nfc_conflict.status == "name_taken"
+    assert nfc_conflict.node == nfd.node
+
+
+def test_case_only_rename_is_allowed(tree: TreeService, owner: str, vault: str) -> None:
+    created = create(
+        tree,
+        owner,
+        vault,
+        op_number=111,
+        node_number=9,
+        name="note.md",
+        kind="note",
+    )
+    assert created.node is not None
+
+    renamed = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(112),
+            type="rename",
+            node_id=created.node.id,
+            name="Note.md",
+            expected_revision=created.node.revision,
+        ),
+    )
+
+    assert renamed.status == "ok"
+    assert renamed.node is not None
+    assert (renamed.node.name, renamed.node.revision) == ("Note.md", 2)
+
+
+def test_stale_revision_returns_conflict_with_current_node(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+) -> None:
+    created = create(
+        tree,
+        owner,
+        vault,
+        op_number=113,
+        node_number=10,
+        name="one.md",
+        kind="note",
+    )
+    assert created.node is not None
+    current = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(114),
+            type="rename",
+            node_id=created.node.id,
+            name="two.md",
+            expected_revision=1,
+        ),
+    )
+
+    stale = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(115),
+            type="rename",
+            node_id=created.node.id,
+            name="three.md",
+            expected_revision=1,
+        ),
+    )
+
+    assert stale == OpResult(hex_id(115), "conflict", current.node)
+
+
+def test_move_into_own_descendant_is_invalid_parent(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+) -> None:
+    parent = create(
+        tree, owner, vault, op_number=116, node_number=11, name="Parent"
+    )
+    assert parent.node is not None
+    child = create(
+        tree,
+        owner,
+        vault,
+        op_number=117,
+        node_number=12,
+        name="Child",
+        parent_id=parent.node.id,
+    )
+    assert child.node is not None
+
+    result = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(118),
+            type="move",
+            node_id=parent.node.id,
+            parent_id=child.node.id,
+            expected_revision=1,
+        ),
+    )
+
+    assert result == OpResult(hex_id(118), "invalid_parent", None)
+
+
+def test_delete_folder_trashes_subtree_and_restore_brings_it_back(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+) -> None:
+    folder = create(
+        tree, owner, vault, op_number=119, node_number=13, name="Folder"
+    )
+    assert folder.node is not None
+    note = create(
+        tree,
+        owner,
+        vault,
+        op_number=120,
+        node_number=14,
+        name="Note.md",
+        kind="note",
+        parent_id=folder.node.id,
+    )
+    assert note.node is not None
+
+    deleted = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(121),
+            type="delete",
+            node_id=folder.node.id,
+            expected_revision=1,
+        ),
+    )
+
+    assert deleted == OpResult(hex_id(121), "ok", None)
+    with database.connect() as conn:
+        rows = conn.execute(
+            """SELECT id, revision, deleted_at, trash_batch, trash_root,
+                      original_parent_id, purge_after
+               FROM nodes WHERE id IN (?, ?) ORDER BY id""",
+            (folder.node.id, note.node.id),
+        ).fetchall()
+        assert len({row["trash_batch"] for row in rows}) == 1
+        assert all(row["deleted_at"] is not None for row in rows)
+        assert all(row["purge_after"] is not None for row in rows)
+        assert [row["trash_root"] for row in rows] == [1, 0]
+        assert [row["revision"] for row in rows] == [2, 2]
+        assert conn.execute("SELECT count(*) FROM versions").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM kick_outbox WHERE kind = 'node' AND target_id = ?",
+            (note.node.id,),
+        ).fetchone()[0] == 1
+
+    restored = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(op_id=hex_id(122), type="restore", node_id=folder.node.id),
+    )
+
+    assert restored.status == "ok"
+    assert restored.node is not None and restored.node.revision == 3
+    snapshot = tree.get_tree(owner, vault)
+    by_id = {node.id: node for node in snapshot.nodes}
+    assert by_id[note.node.id].parent_id == folder.node.id
+    assert by_id[note.node.id].revision == 3
+    assert tree.list_trash(owner, vault) == []
+
+
+def test_restore_into_missing_parent_goes_to_restored_folder_with_suffix(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+) -> None:
+    original_parent = create(
+        tree, owner, vault, op_number=123, node_number=15, name="Old parent"
+    )
+    assert original_parent.node is not None
+    note = create(
+        tree,
+        owner,
+        vault,
+        op_number=124,
+        node_number=16,
+        name="report.md",
+        kind="note",
+        parent_id=original_parent.node.id,
+    )
+    assert note.node is not None
+    apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(125),
+            type="delete",
+            node_id=note.node.id,
+            expected_revision=1,
+        ),
+    )
+    restored_folder = create(
+        tree, owner, vault, op_number=126, node_number=17, name="Restored"
+    )
+    assert restored_folder.node is not None
+    create(
+        tree,
+        owner,
+        vault,
+        op_number=127,
+        node_number=18,
+        name="report.md",
+        kind="note",
+        parent_id=restored_folder.node.id,
+    )
+    create(
+        tree,
+        owner,
+        vault,
+        op_number=128,
+        node_number=19,
+        name="report (restored).md",
+        kind="note",
+        parent_id=restored_folder.node.id,
+    )
+    apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(129),
+            type="delete",
+            node_id=original_parent.node.id,
+            expected_revision=1,
+        ),
+    )
+
+    restored = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(op_id=hex_id(130), type="restore", node_id=note.node.id),
+    )
+
+    assert restored.status == "ok"
+    assert restored.node is not None
+    assert restored.node.parent_id == restored_folder.node.id
+    assert restored.node.name == "report (restored 2).md"
+
+
+def test_feed_returns_events_after_seq_and_reset_when_too_old(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+    clock: FakeClock,
+) -> None:
+    first = create(
+        tree, owner, vault, op_number=131, node_number=20, name="First"
+    )
+    second = create(
+        tree, owner, vault, op_number=132, node_number=21, name="Second"
+    )
+    assert first.node is not None and second.node is not None
+    with database.connect() as conn:
+        seqs = [
+            row["seq"]
+            for row in conn.execute(
+                "SELECT seq FROM feed_events WHERE vault_id = ? ORDER BY seq", (vault,)
+            )
+        ]
+
+    page = tree.feed(owner, vault, after=seqs[0], limit=500)
+    assert [event.seq for event in page.events] == [seqs[1]]
+    assert page.events[0].node == second.node
+    assert page.last_seq == seqs[1]
+    assert page.reset is False
+
+    clock.advance(1)
+    renamed = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(133),
+            type="rename",
+            node_id=second.node.id,
+            name="Current second",
+            expected_revision=1,
+        ),
+    )
+    current_page = tree.feed(owner, vault, after=seqs[0], limit=500)
+    assert renamed.node is not None
+    assert current_page.events[0].node == renamed.node
+
+    with database.connect() as conn:
+        conn.execute("DELETE FROM feed_events WHERE seq <= ?", (seqs[0],))
+    reset_page = tree.feed(owner, vault, after=seqs[0], limit=500)
+    assert reset_page.reset is True
+
+
+def test_removed_and_content_feed_events_never_carry_nodes(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+    clock: FakeClock,
+) -> None:
+    note = create(
+        tree,
+        owner,
+        vault,
+        op_number=134,
+        node_number=22,
+        name="Feed.md",
+        kind="note",
+    )
+    assert note.node is not None
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO feed_events(vault_id, node_id, kind, at) VALUES (?, ?, 'note.content', ?)",
+            (vault, note.node.id, format_utc(clock.now())),
+        )
+    apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(135),
+            type="delete",
+            node_id=note.node.id,
+            expected_revision=1,
+        ),
+    )
+
+    page = tree.feed(owner, vault, after=0)
+
+    assert [event.kind for event in page.events] == [
+        "node.upsert",
+        "note.content",
+        "node.removed",
+    ]
+    assert all(event.node is None for event in page.events)
+
+
+def test_publish_is_called_after_commit_not_before(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    notifier: RecordingNotifier,
+) -> None:
+    create(
+        tree, owner, vault, op_number=136, node_number=23, name="Published"
+    )
+    assert notifier.published
+    assert all(notifier.rows_were_committed)
+    before = list(notifier.published)
+
+    failed = create(
+        tree, owner, vault, op_number=137, node_number=24, name="bad/name"
+    )
+
+    assert failed.status == "invalid_name"
+    assert notifier.published == before
+
+
+def test_empty_trash_requires_owner_and_purges_now(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = create(
+        tree, owner, vault, op_number=138, node_number=25, name="Discard"
+    )
+    assert node.node is not None
+    child = create(
+        tree,
+        owner,
+        vault,
+        op_number=139,
+        node_number=27,
+        name="Child.md",
+        kind="note",
+        parent_id=node.node.id,
+    )
+    assert child.node is not None
+    apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(144),
+            type="delete",
+            node_id=node.node.id,
+            expected_revision=1,
+        ),
+    )
+
+    monkeypatch.setattr(
+        "knowledge_api.sync.policy.vault_role",
+        lambda conn, user_id, vault_id: VaultRole.MANAGER,
+    )
+    with pytest.raises(NotVisible):
+        tree.empty_trash(owner, SESSION_ID, vault)
+    monkeypatch.undo()
+
+    assert tree.empty_trash(owner, SESSION_ID, vault) == 2
+    with database.connect() as conn:
+        assert conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node.node.id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM nodes WHERE id = ?", (child.node.id,)).fetchone() is None
+
+
+def test_audit_records_trash_restore_and_empty_without_names(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+) -> None:
+    node = create(
+        tree, owner, vault, op_number=140, node_number=26, name="Private name.md", kind="note"
+    )
+    assert node.node is not None
+    apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(141),
+            type="delete",
+            node_id=node.node.id,
+            expected_revision=1,
+        ),
+    )
+    restored = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(op_id=hex_id(142), type="restore", node_id=node.node.id),
+    )
+    assert restored.node is not None
+    apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(143),
+            type="delete",
+            node_id=node.node.id,
+            expected_revision=restored.node.revision,
+        ),
+    )
+    tree.empty_trash(owner, SESSION_ID, vault)
+
+    with database.connect() as conn:
+        rows = conn.execute(
+            """SELECT action, target_id, details_json FROM audit_events
+               WHERE action IN ('node.trashed', 'node.restored', 'trash.emptied')
+               ORDER BY seq"""
+        ).fetchall()
+
+    assert [row["action"] for row in rows] == [
+        "node.trashed",
+        "node.restored",
+        "node.trashed",
+        "trash.emptied",
+    ]
+    assert all("Private name" not in row["details_json"] for row in rows)
+    assert all(row["target_id"] in {node.node.id, vault} for row in rows)
+    for row in rows:
+        details = json.loads(row["details_json"])
+        assert all(isinstance(value, int) or value in {vault, node.node.id} or len(value) == 32 for value in details.values())
+
+
+def test_feed_notifier_is_threadsafe_after_binding_and_noop_before_binding() -> None:
+    notifier = FeedNotifier()
+    notifier.publish(VAULT_ID, 1)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        notifier.bind(loop)
+        assert await notifier.wait(VAULT_ID, after=1, timeout_s=0) == 1
+        waiter = asyncio.create_task(notifier.wait(VAULT_ID, after=1, timeout_s=1))
+        await asyncio.sleep(0)
+        notifier.publish(VAULT_ID, 3)
+        assert await waiter == 3
+        assert await notifier.wait(VAULT_ID, after=3, timeout_s=0) == 3
+
+    asyncio.run(scenario())
