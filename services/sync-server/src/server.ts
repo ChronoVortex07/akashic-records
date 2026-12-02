@@ -31,7 +31,13 @@ export interface SyncServerDependencies {
   kapi: Kapi;
   verifier: PassVerifier;
   now: () => number;
+  connectionTimerScheduler?: ConnectionTimerScheduler;
   shutdownStoreWaitMs?: number;
+}
+
+export interface ConnectionTimerScheduler {
+  set(callback: () => void, delayMs: number): unknown;
+  clear(timer: unknown): void;
 }
 
 export interface SyncServer {
@@ -43,8 +49,8 @@ export interface SyncServer {
 }
 
 interface ConnectionTimers {
-  expiry: ReturnType<typeof setTimeout>;
-  renewal?: ReturnType<typeof setTimeout>;
+  expiry: unknown;
+  renewal?: unknown;
 }
 
 interface PendingAdmission {
@@ -76,6 +82,10 @@ export function createSyncServer(
   config: SyncConfig,
   deps: SyncServerDependencies,
 ): SyncServer {
+  const connectionTimerScheduler = deps.connectionTimerScheduler ?? {
+    set: (callback: () => void, delayMs: number) => setTimeout(callback, delayMs),
+    clear: (timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  };
   const editorVersions = new Map<string, Map<string, { editor: Editor; version: number }>>();
   const connectionTimers = new Map<Connection<SyncContext>, ConnectionTimers>();
   const closedConnections = new WeakSet<Connection<SyncContext>>();
@@ -401,7 +411,7 @@ export function createSyncServer(
     if (!connectionIsActive(connection, connection.context)) return;
     clearTimers(connection);
     const remainingSeconds = Math.max(0, exp - deps.now());
-    const expiry = setTimeout(() => {
+    const expiry = connectionTimerScheduler.set(() => {
       if (!connectionIsActive(connection, connection.context)) {
         connectionTimers.delete(connection);
         return;
@@ -419,7 +429,7 @@ export function createSyncServer(
     if (remainingSeconds > 60) {
       const renewalDelay = (remainingSeconds - 30) * 1_000;
       if (renewalDelay <= MAX_TIMER_MS) {
-        timers.renewal = setTimeout(() => {
+        timers.renewal = connectionTimerScheduler.set(() => {
           if (connectionIsActive(connection, connection.context)) connection.requestToken();
         }, renewalDelay);
       }
@@ -430,8 +440,8 @@ export function createSyncServer(
   function clearTimers(connection: Connection<SyncContext>): void {
     const timers = connectionTimers.get(connection);
     if (timers === undefined) return;
-    clearTimeout(timers.expiry);
-    if (timers.renewal !== undefined) clearTimeout(timers.renewal);
+    connectionTimerScheduler.clear(timers.expiry);
+    if (timers.renewal !== undefined) connectionTimerScheduler.clear(timers.renewal);
     connectionTimers.delete(connection);
   }
 

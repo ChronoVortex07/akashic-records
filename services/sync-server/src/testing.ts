@@ -13,7 +13,10 @@ import { join } from 'node:path';
 
 import * as Y from 'yjs';
 
-import { createSyncServer } from './server.js';
+import {
+  createSyncServer,
+  type ConnectionTimerScheduler,
+} from './server.js';
 import type { Editor, Kapi } from './kapi.js';
 import { PassVerifier, type Jwk } from './passes.js';
 import type { KickKind } from './internal.js';
@@ -130,6 +133,7 @@ export interface TestServer {
   kick(kind: KickKind, id: string): Promise<{ closed: number }>;
   replaceText(nodeId: string, text: string): Promise<{ previous_text: string }>;
   isDocumentLoaded(nodeId: string): boolean;
+  liveText(nodeId: string): string | null;
   shutdownState(): { pendingStores: number; trackedTimers: number; loadedDocuments: number };
   stop(): Promise<void>;
 }
@@ -139,6 +143,7 @@ export async function startTestServer(
     kapi?: MemoryKapi;
     keys?: TestKeys;
     now?: () => number;
+    connectionTimerScheduler?: ConnectionTimerScheduler;
     shutdownStoreWaitMs?: number;
   } = {},
 ): Promise<TestServer> {
@@ -161,6 +166,7 @@ export async function startTestServer(
       kapi,
       verifier,
       now: options.now ?? (() => Date.now() / 1000),
+      connectionTimerScheduler: options.connectionTimerScheduler,
       shutdownStoreWaitMs: options.shutdownStoreWaitMs,
     },
   );
@@ -204,6 +210,7 @@ export async function startTestServer(
     kick: (kind, id) => post('/kick', { kind, id }),
     replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, { text }),
     isDocumentLoaded: (nodeId) => sync.hocuspocus.documents.has(nodeId),
+    liveText: (nodeId) => sync.hocuspocus.documents.get(nodeId)?.getText('content').toString() ?? null,
     shutdownState: () => sync.shutdownState(),
     async stop() {
       if (stopped) return;

@@ -14,6 +14,7 @@ import {
   testKeys,
   type TestServer,
 } from '../src/testing.js';
+import type { ConnectionTimerScheduler } from '../src/server.js';
 
 const DOC_A = 'a'.repeat(32);
 const DOC_B = 'b'.repeat(32);
@@ -27,6 +28,49 @@ interface Client {
 }
 
 const running = new Set<TestServer>();
+
+class ManualClock {
+  private current: number;
+  private nextTimerId = 0;
+  private readonly timers = new Map<number, { deadline: number; callback: () => void }>();
+
+  readonly now = () => this.current;
+  readonly connectionTimerScheduler: ConnectionTimerScheduler = {
+    set: (callback, delayMs) => {
+      const id = ++this.nextTimerId;
+      this.timers.set(id, { deadline: this.current + delayMs / 1_000, callback });
+      return id;
+    },
+    clear: (timer) => {
+      if (typeof timer === 'number') this.timers.delete(timer);
+    },
+  };
+
+  constructor(initial: number) {
+    this.current = initial;
+  }
+
+  advanceTo(next: number): void {
+    if (next < this.current) throw new Error('manual clock cannot move backwards');
+    this.current = next;
+    while (true) {
+      const due = Array.from(this.timers.entries())
+        .filter(([, timer]) => timer.deadline <= this.current)
+        .sort((left, right) => left[1].deadline - right[1].deadline || left[0] - right[0])[0];
+      if (due === undefined) return;
+      this.timers.delete(due[0]);
+      due[1].callback();
+    }
+  }
+
+  hasTimerAt(deadline: number): boolean {
+    return Array.from(this.timers.values()).some((timer) => timer.deadline === deadline);
+  }
+
+  get pendingTimers(): number {
+    return this.timers.size;
+  }
+}
 
 afterEach(async () => {
   await Promise.all(Array.from(running, async (server) => server.stop()));
@@ -122,11 +166,18 @@ async function waitFor(check: () => boolean, message: string, timeout = 4_000): 
   }
 }
 
-async function setup(documents: string[]) {
+async function setup(documents: string[], clock?: ManualClock) {
   const keys = testKeys();
   const kapi = new MemoryKapi([keys.jwk]);
   for (const document of documents) kapi.documents.set(document, new Uint8Array());
-  const server = await startTestServer({ kapi });
+  const server = await startTestServer({
+    kapi,
+    keys,
+    ...(clock === undefined ? {} : {
+      now: clock.now,
+      connectionTimerScheduler: clock.connectionTimerScheduler,
+    }),
+  });
   running.add(server);
   return { keys, kapi, server };
 }
@@ -250,7 +301,10 @@ describe('sync server', () => {
     const firstReplacement = server.replaceText(DOC_A, 'first replacement');
     await firstObserved;
     const secondReplacement = server.replaceText(DOC_A, 'second replacement');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitFor(
+      () => client.doc.getText('content').toString() === 'second replacement',
+      'second replacement did not queue behind the first store',
+    );
     expect(attempts).toBe(1);
 
     client.doc.getText('content').insert(client.doc.getText('content').length, '!');
@@ -281,7 +335,12 @@ describe('sync server', () => {
       'read-only awareness was not relayed',
     );
     reader.doc.getText('content').insert(0, 'forbidden');
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    reader.provider.awareness?.setLocalStateField('syncBarrier', 'read-only-update-processed');
+    await waitFor(
+      () => Array.from(editor.provider.awareness?.getStates().values() ?? [])
+        .some((state) => state.syncBarrier === 'read-only-update-processed'),
+      'read-only update barrier was not relayed',
+    );
 
     expect(editor.doc.getText('content').toString()).toBe('');
     expect(kapi.stores).toHaveLength(0);
@@ -290,37 +349,54 @@ describe('sync server', () => {
   });
 
   it('closes the connection with 4408 when the pass expires without renewal', async () => {
-    const { keys, server } = await setup([DOC_A]);
-    const now = Math.floor(Date.now() / 1000);
-    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A, { iat: now, exp: now + 1 }));
+    const clock = new ManualClock(10_000);
+    const { keys, server } = await setup([DOC_A], clock);
+    const now = clock.now();
+    const client = await openClient(
+      server.url,
+      DOC_A,
+      pass(keys, DOC_A, { iat: now, exp: now + 30 }),
+    );
 
+    clock.advanceTo(now + 30);
     await waitFor(() => client.closeEvents.includes(4408), 'connection did not expire', 3_000);
     client.provider.destroy();
   });
 
   it('does not drain queued edits when a pass expires during document load', async () => {
     const keys = testKeys();
-    class SlowKapi extends MemoryKapi {
+    const clock = new ManualClock(20_000);
+    let releaseLoad!: () => void;
+    let loadStarted!: () => void;
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    const loadObserved = new Promise<void>((resolve) => { loadStarted = resolve; });
+    class WaitingKapi extends MemoryKapi {
       override async load(nodeId: string): Promise<Uint8Array | null> {
-        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        loadStarted();
+        await loadGate;
         return super.load(nodeId);
       }
     }
-    const kapi = new SlowKapi([keys.jwk]);
+    const kapi = new WaitingKapi([keys.jwk]);
     kapi.documents.set(DOC_A, new Uint8Array());
-    const server = await startTestServer({ kapi });
+    const server = await startTestServer({
+      kapi,
+      keys,
+      now: clock.now,
+      connectionTimerScheduler: clock.connectionTimerScheduler,
+    });
     running.add(server);
-    const now = Math.floor(Date.now() / 1000);
+    const now = clock.now();
     const document = new Y.Doc();
     document.getText('content').insert(0, 'queued after authentication');
 
-    const provider = await new Promise<HocuspocusProvider>((resolve, reject) => {
+    const providerOutcome = new Promise<HocuspocusProvider>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('expired load was not rejected')), 3_000);
       let candidate!: HocuspocusProvider;
       candidate = new HocuspocusProvider({
         url: server.url,
         name: DOC_A,
-        token: pass(keys, DOC_A, { iat: now, exp: now + 1 }),
+        token: pass(keys, DOC_A, { iat: now, exp: now + 30 }),
         document,
         awareness: null,
         WebSocketPolyfill: WebSocket,
@@ -332,6 +408,10 @@ describe('sync server', () => {
         },
       } as HocuspocusProviderConfiguration);
     });
+    await loadObserved;
+    clock.advanceTo(now + 30);
+    releaseLoad();
+    const provider = await providerOutcome;
     provider.destroy();
 
     expect(kapi.text(DOC_A)).toBe('');
@@ -388,19 +468,21 @@ describe('sync server', () => {
   });
 
   it('keeps the connection when a renewed pass arrives before expiry', async () => {
-    const { keys, server } = await setup([DOC_A]);
-    const now = Math.floor(Date.now() / 1000);
-    let token = pass(keys, DOC_A, { iat: now, exp: now + 1 });
+    const clock = new ManualClock(30_000);
+    const { keys, server } = await setup([DOC_A], clock);
+    const now = clock.now();
+    let token = pass(keys, DOC_A, { iat: now, exp: now + 30 });
     const client = await openClient(server.url, DOC_A, () => token);
-    token = pass(keys, DOC_A, { iat: now, exp: now + 4 });
+    token = pass(keys, DOC_A, { iat: now, exp: now + 60 });
     await client.provider.sendToken();
+    await waitFor(() => clock.hasTimerAt(now + 60), 'renewed expiry was not scheduled');
 
-    await new Promise((resolve) => setTimeout(resolve, 1_300));
+    clock.advanceTo(now + 30);
     expect(client.closeEvents).not.toContain(4408);
     expect(client.provider.isAuthenticated).toBe(true);
 
     const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, {
-      sub: 'observer', sid: 'observer-session', exp: now + 4,
+      sub: 'observer', sid: 'observer-session', iat: now + 30, exp: now + 60,
     }));
     client.doc.getText('content').insert(0, 'allowed');
     await waitFor(
@@ -408,10 +490,15 @@ describe('sync server', () => {
       'allowed edit was not relayed',
     );
 
-    token = pass(keys, DOC_A, { iat: now + 1, exp: now + 4, mode: 'read' });
+    token = pass(keys, DOC_A, { iat: now + 30, exp: now + 60, mode: 'read' });
     await client.provider.sendToken();
     client.doc.getText('content').insert(client.doc.getText('content').length, ' forbidden');
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    client.provider.awareness?.setLocalStateField('syncBarrier', 'downgrade-processed');
+    await waitFor(
+      () => Array.from(observer.provider.awareness?.getStates().values() ?? [])
+        .some((state) => state.syncBarrier === 'downgrade-processed'),
+      'downgrade barrier was not relayed',
+    );
     expect(observer.doc.getText('content').toString()).toBe('allowed');
     client.provider.destroy();
     observer.provider.destroy();
@@ -477,6 +564,7 @@ describe('sync server', () => {
     const survivor = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sid: 'survivor' }), {
       websocketProvider,
     });
+    const observer = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sid: 'observer' }));
 
     await expect(server.kick('session', 'kick-me')).resolves.toEqual({ closed: 1 });
     await waitFor(() => kicked.stateless.length === 1, 'coded kick message was not delivered');
@@ -484,23 +572,34 @@ describe('sync server', () => {
       type: 'akashic-close', code: 4403, reason: 'access-revoked',
     }]);
     expect(survivor.closeEvents).toHaveLength(0);
+    expect(survivor.stateless).toHaveLength(0);
     survivor.doc.getText('content').insert(0, 'still connected');
+    await waitFor(
+      () => observer.doc.getText('content').toString() === 'still connected',
+      'surviving document stopped syncing',
+    );
+
+    observer.provider.destroy();
+    survivor.provider.destroy();
     await server.kapi.waitForStores(1);
     expect(server.kapi.text(DOC_B)).toBe('still connected');
 
     kicked.provider.destroy();
-    survivor.provider.destroy();
     websocketProvider.destroy();
   });
 
   it('does not re-arm expiry after a kicked renewal finishes', async () => {
     const firstKeys = testKeys();
     const renewedKeys = testKeys();
+    const clock = new ManualClock(40_000);
+    const now = clock.now();
     let calls = 0;
     let releaseRefresh!: () => void;
     let refreshStarted!: () => void;
+    let refreshFinished!: () => void;
     const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
     const refreshObserved = new Promise<void>((resolve) => { refreshStarted = resolve; });
+    const refreshCompleted = new Promise<void>((resolve) => { refreshFinished = resolve; });
     class WaitingKeysKapi extends MemoryKapi {
       override async passKeys() {
         calls += 1;
@@ -508,77 +607,103 @@ describe('sync server', () => {
           refreshStarted();
           await refreshGate;
         }
-        return super.passKeys();
+        const keys = await super.passKeys();
+        if (calls > 1) refreshFinished();
+        return keys;
       }
     }
     const kapi = new WaitingKeysKapi([firstKeys.jwk]);
     kapi.documents.set(DOC_A, new Uint8Array());
     kapi.documents.set(DOC_B, new Uint8Array());
-    const server = await startTestServer({ kapi, keys: firstKeys });
+    const server = await startTestServer({
+      kapi,
+      keys: firstKeys,
+      now: clock.now,
+      connectionTimerScheduler: clock.connectionTimerScheduler,
+    });
     running.add(server);
     const websocketProvider = new HocuspocusProviderWebsocket({
       url: server.url,
       WebSocketPolyfill: WebSocket,
       maxAttempts: 1,
     });
-    let renewed = pass(firstKeys, DOC_A, { sid: 'renewing' });
+    let renewed = pass(firstKeys, DOC_A, { sid: 'renewing', iat: now, exp: now + 60 });
     const renewing = await openClient(server.url, DOC_A, () => renewed, { websocketProvider });
-    const survivor = await openClient(server.url, DOC_B, pass(firstKeys, DOC_B, { sid: 'survivor' }), {
-      websocketProvider,
-    });
-    const now = Math.floor(Date.now() / 1000);
+    const survivor = await openClient(
+      server.url,
+      DOC_B,
+      pass(firstKeys, DOC_B, { sid: 'survivor', iat: now, exp: now + 60 }),
+      { websocketProvider },
+    );
     kapi.keys = [renewedKeys.jwk];
-    renewed = pass(renewedKeys, DOC_A, { sid: 'renewing', iat: now, exp: now + 1 });
+    renewed = pass(renewedKeys, DOC_A, { sid: 'renewing', iat: now, exp: now + 30 });
     void renewing.provider.sendToken();
     await refreshObserved;
 
     await expect(server.kick('session', 'renewing')).resolves.toEqual({ closed: 1 });
     await waitFor(() => renewing.stateless.length === 1, 'kick close was not delivered');
+    expect(clock.pendingTimers).toBe(1);
     releaseRefresh();
-    await new Promise((resolve) => setTimeout(resolve, 1_300));
+    await refreshCompleted;
+    await new Promise<void>((resolve) => setImmediate(resolve));
 
     expect(renewing.stateless).toEqual([{
       type: 'akashic-close', code: 4403, reason: 'access-revoked',
     }]);
+    expect(clock.pendingTimers).toBe(1);
+    clock.advanceTo(now + 30);
     survivor.doc.getText('content').insert(0, 'survived renewal race');
+    await waitFor(() => !survivor.provider.hasUnsyncedChanges, 'survivor edit was not acknowledged');
+    survivor.provider.destroy();
+    renewing.provider.destroy();
     await kapi.waitForStores(1);
     expect(kapi.text(DOC_B)).toBe('survived renewal race');
-    renewing.provider.destroy();
-    survivor.provider.destroy();
     websocketProvider.destroy();
   });
 
   it('expires one multiplexed document with a coded stateless close', async () => {
-    const { keys, server } = await setup([DOC_A, DOC_B]);
+    const clock = new ManualClock(50_000);
+    const { keys, server } = await setup([DOC_A, DOC_B], clock);
     const websocketProvider = new HocuspocusProviderWebsocket({
       url: server.url,
       WebSocketPolyfill: WebSocket,
       maxAttempts: 1,
     });
-    const now = Math.floor(Date.now() / 1000);
+    const now = clock.now();
     const expiring = await openClient(
       server.url,
       DOC_A,
-      pass(keys, DOC_A, { sid: 'expiring', iat: now, exp: now + 1 }),
+      pass(keys, DOC_A, { sid: 'expiring', iat: now, exp: now + 30 }),
       { websocketProvider },
     );
     const survivor = await openClient(
       server.url,
       DOC_B,
-      pass(keys, DOC_B, { sid: 'survivor', iat: now, exp: now + 5 }),
+      pass(keys, DOC_B, { sid: 'survivor', iat: now, exp: now + 300 }),
       { websocketProvider },
     );
+    const observer = await openClient(server.url, DOC_B, pass(keys, DOC_B, {
+      sid: 'observer', iat: now, exp: now + 300,
+    }));
 
+    clock.advanceTo(now + 30);
     await waitFor(() => expiring.stateless.length === 1, 'coded expiry message was not delivered', 3_000);
     expect(expiring.stateless).toEqual([{
       type: 'akashic-close', code: 4408, reason: 'pass-expired',
     }]);
     expect(survivor.closeEvents).toHaveLength(0);
+    expect(survivor.stateless).toHaveLength(0);
     survivor.doc.getText('content').insert(0, 'still alive');
+    await waitFor(
+      () => observer.doc.getText('content').toString() === 'still alive',
+      'surviving document stopped syncing',
+    );
+
+    observer.provider.destroy();
+    survivor.provider.destroy();
     await server.kapi.waitForStores(1);
     expect(server.kapi.text(DOC_B)).toBe('still alive');
     expiring.provider.destroy();
-    survivor.provider.destroy();
     websocketProvider.destroy();
   });
 
@@ -732,7 +857,10 @@ describe('sync server', () => {
       () => 'resolved',
       (error: unknown) => String(error),
     );
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitFor(
+      () => server.liveText(DOC_A) === 'queued replacement',
+      'second replacement did not queue before shutdown',
+    );
 
     running.delete(server);
     await server.stop();
