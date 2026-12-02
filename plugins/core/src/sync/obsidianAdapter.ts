@@ -1,0 +1,120 @@
+import { validateName } from '@akashic-records/sync-shared';
+import { type App, type EventRef, TFile, TFolder } from 'obsidian';
+
+import type { LocalChange, LocalEntry, VaultAdapter } from './adapter';
+
+function checkedSegments(path: string): string[] {
+  if (path === '' || path.startsWith('/') || path.endsWith('/')) {
+    throw new Error(`Invalid vault path: ${path}`);
+  }
+  const parts = path.split('/');
+  if (parts.some((part) => validateName(part) !== null)) throw new Error(`Invalid vault path: ${path}`);
+  return parts;
+}
+
+export class ObsidianVaultAdapter implements VaultAdapter {
+  readonly configDir: string;
+
+  constructor(private readonly app: App) {
+    this.configDir = app.vault.configDir;
+  }
+
+  async list(): Promise<LocalEntry[]> {
+    return this.app.vault.getAllLoadedFiles()
+      .flatMap((file): LocalEntry[] => {
+        if (file instanceof TFile) {
+          return [{ path: file.path, kind: 'file', mtime: file.stat.mtime, size: file.stat.size }];
+        }
+        if (file instanceof TFolder && file.path !== '/') {
+          return [{ path: file.path, kind: 'folder', mtime: 0, size: 0 }];
+        }
+        return [];
+      })
+      .sort((left, right) => left.path.localeCompare(right.path));
+  }
+
+  async readText(path: string): Promise<string> {
+    return this.app.vault.read(this.requireFile(path));
+  }
+
+  async writeText(path: string, text: string): Promise<void> {
+    checkedSegments(path);
+    const existing = this.app.vault.getAbstractFileByPath(path);
+    if (existing instanceof TFile) {
+      await this.app.vault.process(existing, () => text);
+      return;
+    }
+    if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
+    await this.ensureParentFolders(path);
+    await this.app.vault.create(path, text);
+  }
+
+  async createFolder(path: string): Promise<void> {
+    const parts = checkedSegments(path);
+    let current = '';
+    for (const part of parts) {
+      current = current === '' ? part : `${current}/${part}`;
+      const existing = this.app.vault.getAbstractFileByPath(current);
+      if (existing instanceof TFolder) continue;
+      if (existing !== null) throw new Error(`Expected a folder at vault path: ${current}`);
+      await this.app.vault.createFolder(current);
+    }
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    checkedSegments(from);
+    checkedSegments(to);
+    const file = this.requireEntry(from);
+    await this.ensureParentFolders(to);
+    await this.app.vault.rename(file, to);
+  }
+
+  async trash(path: string): Promise<void> {
+    checkedSegments(path);
+    const trashLocally = this.app.vault.trash.bind(this.app.vault);
+    await trashLocally(this.requireEntry(path), false);
+  }
+
+  async stat(path: string): Promise<{ mtime: number; size: number } | null> {
+    checkedSegments(path);
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (file instanceof TFile) return { mtime: file.stat.mtime, size: file.stat.size };
+    if (file instanceof TFolder) return { mtime: 0, size: 0 };
+    return null;
+  }
+
+  onChange(cb: (change: LocalChange) => void): () => void {
+    const vault = this.app.vault;
+    const refs: EventRef[] = [
+      vault.on('create', (file) => cb({ type: 'create', path: file.path })),
+      vault.on('modify', (file) => cb({ type: 'modify', path: file.path })),
+      vault.on('delete', (file) => cb({ type: 'delete', path: file.path })),
+      vault.on('rename', (file, oldPath) => cb({ type: 'rename', path: file.path, oldPath })),
+    ];
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      for (const ref of refs) vault.offref(ref);
+    };
+  }
+
+  private requireEntry(path: string) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (file === null) throw new Error(`Vault path does not exist: ${path}`);
+    return file;
+  }
+
+  private requireFile(path: string): TFile {
+    checkedSegments(path);
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) throw new Error(`Expected a file at vault path: ${path}`);
+    return file;
+  }
+
+  private async ensureParentFolders(path: string): Promise<void> {
+    const parts = checkedSegments(path);
+    parts.pop();
+    if (parts.length > 0) await this.createFolder(parts.join('/'));
+  }
+}

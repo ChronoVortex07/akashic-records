@@ -1,0 +1,118 @@
+import type { App } from 'obsidian';
+import { TFile, TFolder, Vault } from 'obsidian';
+import { describe, expect, it, vi } from 'vitest';
+
+import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
+
+const makeAdapter = (configDir = '.obsidian') => {
+  const vault = new Vault();
+  vault.configDir = configDir;
+  const fileManager = { renameFile: vi.fn() };
+  const app = { vault, fileManager } as unknown as App;
+  return { adapter: new ObsidianVaultAdapter(app), fileManager, vault };
+};
+
+describe('ObsidianVaultAdapter', () => {
+  it('uses vault.rename for a remote rename and never the file manager', async () => {
+    const { adapter, fileManager, vault } = makeAdapter();
+    const file = await vault.create('Before.md', 'text');
+    const rename = vi.spyOn(vault, 'rename');
+
+    await adapter.rename('Before.md', 'After.md');
+
+    expect(rename).toHaveBeenCalledOnce();
+    expect(rename).toHaveBeenCalledWith(file, 'After.md');
+    expect(fileManager.renameFile).not.toHaveBeenCalled();
+  });
+
+  it('moves a remote delete to local Obsidian trash and never permanently deletes it', async () => {
+    const { adapter, vault } = makeAdapter();
+    const file = await vault.create('Delete.md', 'text');
+    const trash = vi.spyOn(vault, 'trash');
+    const permanentDelete = vi.spyOn(vault, 'delete');
+
+    await adapter.trash('Delete.md');
+
+    expect(trash).toHaveBeenCalledOnce();
+    expect(trash).toHaveBeenCalledWith(file, false);
+    expect(permanentDelete).not.toHaveBeenCalled();
+  });
+
+  it('processes existing text and creates new text after missing parent folders', async () => {
+    const { adapter, vault } = makeAdapter();
+    const existing = await vault.create('Existing.md', 'old');
+    const process = vi.spyOn(vault, 'process');
+    const create = vi.spyOn(vault, 'create');
+    const createFolder = vi.spyOn(vault, 'createFolder');
+
+    await adapter.writeText('Existing.md', 'new');
+    await adapter.writeText('Parent/Child/New.md', 'created');
+
+    expect(process).toHaveBeenCalledOnce();
+    expect(process.mock.calls[0]?.[0]).toBe(existing);
+    expect(await vault.read(existing)).toBe('new');
+    expect(createFolder.mock.calls.map(([path]) => path)).toEqual(['Parent', 'Parent/Child']);
+    expect(create).toHaveBeenCalledWith('Parent/Child/New.md', 'created');
+  });
+
+  it('lists files and folders, reads files, reports stats and exposes the real config dir', async () => {
+    const { adapter, vault } = makeAdapter('_settings');
+    await vault.createFolder('Folder');
+    const file = await vault.create('Folder/Note.md', 'hello');
+    file.stat.mtime = 42;
+
+    expect(adapter.configDir).toBe('_settings');
+    expect(await adapter.list()).toEqual([
+      { path: 'Folder', kind: 'folder', mtime: 0, size: 0 },
+      { path: 'Folder/Note.md', kind: 'file', mtime: 42, size: 5 },
+    ]);
+    expect(await adapter.readText('Folder/Note.md')).toBe('hello');
+    expect(await adapter.stat('Folder/Note.md')).toEqual({ mtime: 42, size: 5 });
+    expect(await adapter.stat('missing.md')).toBeNull();
+  });
+
+  it('creates folders idempotently and rejects a file in the requested folder path', async () => {
+    const { adapter, vault } = makeAdapter();
+    await adapter.createFolder('One/Two');
+    await adapter.createFolder('One/Two');
+    expect(vault.getAbstractFileByPath('One')).toBeInstanceOf(TFolder);
+    expect(vault.getAbstractFileByPath('One/Two')).toBeInstanceOf(TFolder);
+
+    await vault.create('File.md', 'text');
+    await expect(adapter.createFolder('File.md/Child')).rejects.toThrow('File.md');
+  });
+
+  it('forwards all local vault changes and offrefs every listener on unsubscribe', async () => {
+    const { adapter, vault } = makeAdapter();
+    const file = await vault.create('Note.md', 'text');
+    const changes: unknown[] = [];
+    const offref = vi.spyOn(vault, 'offref');
+    const unsubscribe = adapter.onChange((change) => changes.push(change));
+
+    vault.trigger('create', file);
+    vault.trigger('modify', file);
+    vault.trigger('rename', file, 'Old.md');
+    vault.trigger('delete', file);
+    unsubscribe();
+    unsubscribe();
+    vault.trigger('modify', file);
+
+    expect(changes).toEqual([
+      { type: 'create', path: 'Note.md' },
+      { type: 'modify', path: 'Note.md' },
+      { type: 'rename', path: 'Note.md', oldPath: 'Old.md' },
+      { type: 'delete', path: 'Note.md' },
+    ]);
+    expect(offref).toHaveBeenCalledTimes(4);
+  });
+
+  it('rejects text operations on folders and missing paths', async () => {
+    const { adapter, vault } = makeAdapter();
+    await vault.createFolder('Folder');
+
+    await expect(adapter.readText('Folder')).rejects.toThrow('Folder');
+    await expect(adapter.rename('missing.md', 'Other.md')).rejects.toThrow('missing.md');
+    await expect(adapter.trash('missing.md')).rejects.toThrow('missing.md');
+    expect(vault.getAbstractFileByPath('Folder')).not.toBeInstanceOf(TFile);
+  });
+});

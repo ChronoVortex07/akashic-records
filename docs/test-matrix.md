@@ -180,6 +180,11 @@ never mutated.
 On 2026-12-03, Task 9's isolated scratch check added `fs` to the plugin bundle allowlist, making
 `rejects a Node built-in require` fail because `checkBundle` returned no failures (1 failed). The scratch rule was
 restored and byte-compared with the working-tree file; the working-tree implementation was never mutated.
+Mutation checks (milestone 2A). On 2026-12-03, Task 10's isolated scratch check let `childPath` accept the `..`
+traversal segment, making
+`refuses the unsafe child name ".."` fail because it received `Folder/..` instead of `null` (1 failed, 11 passed).
+The scratch source was restored and byte-compared with the working-tree file; the working-tree implementation was
+never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

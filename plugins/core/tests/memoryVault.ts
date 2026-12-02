@@ -1,0 +1,132 @@
+import type { LocalChange, LocalEntry, VaultAdapter } from '../src/sync/adapter';
+
+export type MemoryVaultCall =
+  | { method: 'list' }
+  | { method: 'readText'; path: string }
+  | { method: 'writeText'; path: string; text: string }
+  | { method: 'createFolder'; path: string }
+  | { method: 'rename'; from: string; to: string }
+  | { method: 'trash'; path: string }
+  | { method: 'stat'; path: string }
+  | { method: 'onChange' };
+
+type StoredEntry = LocalEntry & { text?: string };
+
+const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
+
+export class MemoryVault implements VaultAdapter {
+  readonly calls: MemoryVaultCall[] = [];
+  private readonly entries = new Map<string, StoredEntry>();
+  private readonly listeners = new Set<(change: LocalChange) => void>();
+  private nextMtime = 1;
+
+  constructor(
+    initialFiles: Readonly<Record<string, string>> = {},
+    readonly configDir = '.obsidian',
+  ) {
+    for (const [path, text] of Object.entries(initialFiles).sort(([left], [right]) => left.localeCompare(right))) {
+      this.addParents(path);
+      this.entries.set(path, {
+        path,
+        kind: 'file',
+        mtime: this.nextMtime++,
+        size: byteLength(text),
+        text,
+      });
+    }
+  }
+
+  async list(): Promise<LocalEntry[]> {
+    this.calls.push({ method: 'list' });
+    return [...this.entries.values()]
+      .map(({ path, kind, mtime, size }) => ({ path, kind, mtime, size }))
+      .sort((left, right) => left.path.localeCompare(right.path));
+  }
+
+  async readText(path: string): Promise<string> {
+    this.calls.push({ method: 'readText', path });
+    const entry = this.entries.get(path);
+    if (entry?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
+    return entry.text ?? '';
+  }
+
+  async writeText(path: string, text: string): Promise<void> {
+    this.calls.push({ method: 'writeText', path, text });
+    const existing = this.entries.get(path);
+    if (existing?.kind === 'folder') throw new Error(`Expected a file at vault path: ${path}`);
+    this.addParents(path);
+    this.entries.set(path, {
+      path,
+      kind: 'file',
+      mtime: this.nextMtime++,
+      size: byteLength(text),
+      text,
+    });
+  }
+
+  async createFolder(path: string): Promise<void> {
+    this.calls.push({ method: 'createFolder', path });
+    const existing = this.entries.get(path);
+    if (existing?.kind === 'file') throw new Error(`Expected a folder at vault path: ${path}`);
+    this.addParents(`${path}/child`);
+    this.entries.set(path, { path, kind: 'folder', mtime: 0, size: 0 });
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    this.calls.push({ method: 'rename', from, to });
+    const source = this.entries.get(from);
+    if (source === undefined) throw new Error(`Vault path does not exist: ${from}`);
+    if (this.entries.has(to)) throw new Error(`Vault path already exists: ${to}`);
+    this.addParents(to);
+
+    const moved = [...this.entries.entries()]
+      .filter(([path]) => path === from || path.startsWith(`${from}/`));
+    for (const [path] of moved) this.entries.delete(path);
+    for (const [oldPath, entry] of moved) {
+      const path = `${to}${oldPath.slice(from.length)}`;
+      this.entries.set(path, {
+        ...entry,
+        path,
+        mtime: entry.kind === 'file' ? this.nextMtime++ : 0,
+      });
+    }
+  }
+
+  async trash(path: string): Promise<void> {
+    this.calls.push({ method: 'trash', path });
+    if (!this.entries.has(path)) throw new Error(`Vault path does not exist: ${path}`);
+    for (const candidate of [...this.entries.keys()]) {
+      if (candidate === path || candidate.startsWith(`${path}/`)) this.entries.delete(candidate);
+    }
+  }
+
+  async stat(path: string): Promise<{ mtime: number; size: number } | null> {
+    this.calls.push({ method: 'stat', path });
+    const entry = this.entries.get(path);
+    return entry === undefined ? null : { mtime: entry.mtime, size: entry.size };
+  }
+
+  onChange(cb: (change: LocalChange) => void): () => void {
+    this.calls.push({ method: 'onChange' });
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  }
+
+  emit(change: LocalChange): void {
+    for (const listener of [...this.listeners]) listener(change);
+  }
+
+  private addParents(path: string): void {
+    const parts = path.split('/');
+    parts.pop();
+    let parent = '';
+    for (const part of parts) {
+      parent = parent === '' ? part : `${parent}/${part}`;
+      const existing = this.entries.get(parent);
+      if (existing?.kind === 'file') throw new Error(`Expected a folder at vault path: ${parent}`);
+      if (existing === undefined) {
+        this.entries.set(parent, { path: parent, kind: 'folder', mtime: 0, size: 0 });
+      }
+    }
+  }
+}

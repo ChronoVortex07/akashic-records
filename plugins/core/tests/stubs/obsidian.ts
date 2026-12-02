@@ -22,6 +22,162 @@ export const Platform = {
   isPhone: false,
 };
 
+export class TAbstractFile {
+  vault: Vault;
+  path: string;
+  name: string;
+  parent: TFolder | null = null;
+
+  constructor(vault: Vault, path: string) {
+    this.vault = vault;
+    this.path = path;
+    this.name = path.split('/').at(-1) ?? path;
+  }
+}
+
+export class TFile extends TAbstractFile {
+  stat: { ctime: number; mtime: number; size: number };
+  basename: string;
+  extension: string;
+
+  constructor(vault: Vault, path: string, mtime: number, size: number) {
+    super(vault, path);
+    const dot = this.name.lastIndexOf('.');
+    this.basename = dot < 0 ? this.name : this.name.slice(0, dot);
+    this.extension = dot < 0 ? '' : this.name.slice(dot + 1);
+    this.stat = { ctime: mtime, mtime, size };
+  }
+}
+
+export class TFolder extends TAbstractFile {
+  children: TAbstractFile[] = [];
+  isRoot(): boolean {
+    return this.path === '/';
+  }
+}
+
+type VaultEvent = 'create' | 'modify' | 'delete' | 'rename';
+type VaultCallback = (...args: unknown[]) => unknown;
+type EventRef = { id: number; name: VaultEvent; callback: VaultCallback };
+
+export class Vault {
+  configDir = '.obsidian';
+  private readonly entries = new Map<string, TAbstractFile>();
+  private readonly contents = new Map<TFile, string>();
+  private readonly refs = new Set<EventRef>();
+  private nextRef = 1;
+  private nextMtime = 1;
+
+  getAbstractFileByPath(path: string): TAbstractFile | null {
+    return this.entries.get(path) ?? null;
+  }
+  getAllLoadedFiles(): TAbstractFile[] {
+    return [...this.entries.values()];
+  }
+  getFiles(): TFile[] {
+    return [...this.entries.values()].filter((entry): entry is TFile => entry instanceof TFile);
+  }
+  async createFolder(path: string): Promise<TFolder> {
+    if (this.entries.has(path)) throw new Error(`Vault path already exists: ${path}`);
+    this.requireParent(path);
+    const folder = new TFolder(this, path);
+    this.addEntry(folder);
+    return folder;
+  }
+  async create(path: string, data: string): Promise<TFile> {
+    if (this.entries.has(path)) throw new Error(`Vault path already exists: ${path}`);
+    this.requireParent(path);
+    const file = new TFile(this, path, this.nextMtime++, new TextEncoder().encode(data).byteLength);
+    this.addEntry(file);
+    this.contents.set(file, data);
+    return file;
+  }
+  async read(file: TFile): Promise<string> {
+    const text = this.contents.get(file);
+    if (text === undefined) throw new Error(`Vault file does not exist: ${file.path}`);
+    return text;
+  }
+  async cachedRead(file: TFile): Promise<string> {
+    return this.read(file);
+  }
+  async process(file: TFile, fn: (data: string) => string): Promise<string> {
+    const text = fn(await this.read(file));
+    this.contents.set(file, text);
+    file.stat.mtime = this.nextMtime++;
+    file.stat.size = new TextEncoder().encode(text).byteLength;
+    return text;
+  }
+  async rename(file: TAbstractFile, newPath: string): Promise<void> {
+    if (!this.entries.has(file.path)) throw new Error(`Vault path does not exist: ${file.path}`);
+    if (this.entries.has(newPath)) throw new Error(`Vault path already exists: ${newPath}`);
+    this.requireParent(newPath);
+    const oldPath = file.path;
+    const moved = [...this.entries.entries()]
+      .filter(([path]) => path === oldPath || path.startsWith(`${oldPath}/`));
+    for (const [path] of moved) this.entries.delete(path);
+    for (const [path, entry] of moved) {
+      entry.path = `${newPath}${path.slice(oldPath.length)}`;
+      entry.name = entry.path.split('/').at(-1) ?? entry.path;
+      this.entries.set(entry.path, entry);
+    }
+    this.rebuildRelationships();
+  }
+  async trash(file: TAbstractFile, _system: boolean): Promise<void> {
+    this.remove(file);
+  }
+  async delete(file: TAbstractFile, _force?: boolean): Promise<void> {
+    this.remove(file);
+  }
+  on(name: VaultEvent, callback: VaultCallback): EventRef {
+    const ref = { id: this.nextRef++, name, callback };
+    this.refs.add(ref);
+    return ref;
+  }
+  offref(ref: EventRef): void {
+    this.refs.delete(ref);
+  }
+  trigger(name: VaultEvent, ...data: unknown[]): void {
+    for (const ref of [...this.refs]) {
+      if (ref.name === name) ref.callback(...data);
+    }
+  }
+
+  private requireParent(path: string): void {
+    const slash = path.lastIndexOf('/');
+    if (slash < 0) return;
+    const parent = this.entries.get(path.slice(0, slash));
+    if (!(parent instanceof TFolder)) throw new Error(`Parent folder does not exist: ${path}`);
+  }
+  private addEntry(entry: TAbstractFile): void {
+    this.entries.set(entry.path, entry);
+    this.rebuildRelationships();
+  }
+  private remove(entry: TAbstractFile): void {
+    for (const [path, candidate] of [...this.entries]) {
+      if (path === entry.path || path.startsWith(`${entry.path}/`)) {
+        this.entries.delete(path);
+        if (candidate instanceof TFile) this.contents.delete(candidate);
+      }
+    }
+    this.rebuildRelationships();
+  }
+  private rebuildRelationships(): void {
+    for (const entry of this.entries.values()) {
+      entry.parent = null;
+      if (entry instanceof TFolder) entry.children = [];
+    }
+    for (const entry of this.entries.values()) {
+      const slash = entry.path.lastIndexOf('/');
+      if (slash < 0) continue;
+      const parent = this.entries.get(entry.path.slice(0, slash));
+      if (parent instanceof TFolder) {
+        entry.parent = parent;
+        parent.children.push(entry);
+      }
+    }
+  }
+}
+
 type ElOptions = { cls?: string; text?: string; href?: string };
 
 /** The few HTMLElement helpers Obsidian adds that the plugin's UI code uses. */
