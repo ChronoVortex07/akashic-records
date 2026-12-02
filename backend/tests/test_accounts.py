@@ -151,7 +151,7 @@ def error_code(exc: pytest.ExceptionInfo[AccountsError]) -> str:
     ("raw", "expected"),
     [
         (" Alex@Example.COM ", "alex@example.com"),
-        ("a@b", "a@b"),
+        ("a@b", None),
         ("", None),
         ("missing-at", None),
         ("a@@example.com", None),
@@ -165,6 +165,25 @@ def error_code(exc: pytest.ExceptionInfo[AccountsError]) -> str:
 )
 def test_email_normalisation(raw: str, expected: str | None) -> None:
     assert normalize_email(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "victim@example.com,localuser",
+        "a@b.com <c@d.com>",
+        '"a,b"@example.com',
+        "a@b@c.com",
+        "a@localhost",
+        "a..b@example.com",
+        ".a@example.com",
+        "a@-example.com",
+        "ä@example.com",
+        "K@example.com",
+    ],
+)
+def test_email_normalisation_rejects_non_plain_addr_spec(raw: str) -> None:
+    assert normalize_email(raw) is None
 
 
 def test_create_owner_normalises_email_and_only_allows_one(svc: AccountService) -> None:

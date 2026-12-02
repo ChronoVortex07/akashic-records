@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import smtplib
+from email.headerregistry import Address
 from email.message import EmailMessage
 from pathlib import Path
 from typing import NamedTuple, Protocol
@@ -41,18 +42,26 @@ class SmtpMailer:
                 raise ConfigError("SMTP password file could not be read") from exc
 
     def send(self, to: str, subject: str, body: str) -> None:
+        try:
+            recipient = Address(addr_spec=to)
+        except (TypeError, ValueError):
+            raise ValueError("invalid recipient address") from None
+
         message = EmailMessage()
         message["From"] = self._from
-        message["To"] = to
+        message["To"] = recipient
         message["Subject"] = subject
         message.set_content(body)
+        recipients = message["To"].addresses
+        if len(recipients) != 1 or recipients[0].addr_spec != to:
+            raise ValueError("invalid recipient address")
 
         with smtplib.SMTP(self._host, self._port, timeout=8) as smtp:
             if self._starttls:
                 smtp.starttls()
             if self._username:
                 smtp.login(self._username, self._password or "")
-            smtp.send_message(message)
+            smtp.send_message(message, to_addrs=[to])
 
     def __repr__(self) -> str:
         return (

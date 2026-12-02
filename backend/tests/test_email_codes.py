@@ -381,7 +381,28 @@ def test_smtp_mailer_reads_password_at_construction_and_uses_email_message(
     assert message["To"] == "alex@example.com"
     assert message["Subject"] == SUBJECT
     assert message.get_content() == "Message body\n"
+    smtp.send_message.assert_called_once_with(
+        message, to_addrs=["alex@example.com"]
+    )
     assert "super-secret-password" not in repr(mailer)
+
+
+def test_smtp_mailer_rejects_multiple_addresses_before_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        email_backend="smtp",
+        smtp_host="smtp.example.com",
+        smtp_from="records@example.com",
+    )
+    smtp_factory = MagicMock()
+    monkeypatch.setattr("knowledge_api.accounts.mailer.smtplib.SMTP", smtp_factory)
+    mailer = SmtpMailer(settings)
+
+    with pytest.raises(ValueError):
+        mailer.send("victim@example.com,localuser", SUBJECT, "Message body")
+
+    smtp_factory.assert_not_called()
 
 
 def test_build_mailer_selects_backend_and_validates_file_directory(tmp_path: Path) -> None:
