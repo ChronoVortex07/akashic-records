@@ -64,6 +64,19 @@ owner-gated step in section C.
    only; the `knowledge-api` and `tokens` service definitions keep `/run/secrets` read-only. `secret init` creates
    exactly 32 random bytes with mode `0600`, refuses to overwrite, and prints only the path.
 
+   `secret init` exists only in the accounts image, and the new compose file is what mounts `secrets/` and
+   `config/`: on a stack still running the Phase 0 image, first back up `$D`, `$S/compose.yaml` and `$S/.env`,
+   then build the new image and point the stack at it WITHOUT starting it (found during the 2026-12-02 roll):
+
+   ```bash
+   W=/srv/dev/worktrees/akashic-records/main; cd "$W"
+   SHA=$(git rev-parse --short=12 HEAD)
+   docker build -t knowledge-api:$SHA backend
+   /srv/bootstrap/scripts/verify-no-secrets-in-image.sh knowledge-api:$SHA   # flags pip's public certifi bundle only
+   cp deploy/cvms02/compose.yaml "$S/compose.yaml"
+   sed -i "s/^KAPI_TAG=.*/KAPI_TAG=$SHA/" "$S/.env"
+   ```
+
    ```bash
    cd "$S"
    docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
@@ -96,7 +109,7 @@ owner-gated step in section C.
 
 5. Roll the image. Build and verify it from the worktree, update the staged tag, validate all configuration before
    starting, then recreate the service. Startup applies database migrations before accepting traffic and logs only
-   the schema version.
+   the schema version. (If step 2 already built the image and set `KAPI_TAG`, skip to `cd "$S"`.)
 
    ```bash
    W=/srv/dev/worktrees/akashic-records/main; cd "$W"
