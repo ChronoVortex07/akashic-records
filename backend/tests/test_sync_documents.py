@@ -401,6 +401,28 @@ def test_snapshot_skips_text_equal_to_the_last_snapshot(
         assert conn.execute("SELECT count(*) FROM versions").fetchone()[0] == 1
 
 
+def test_forced_snapshot_records_duplicate_version_and_reuses_blob(
+    docs: DocumentService,
+    database: Database,
+    tmp_path: Path,
+    note: str,
+    editor: Editor,
+) -> None:
+    docs.store(note, client_doc(note, "same"), [editor])
+    with database.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        version_id = docs.snapshot(conn, note, "before-restore", force=True)
+
+    assert version_id is not None
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM versions").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM blobs").fetchone()[0] == 1
+    files = [
+        path for path in (tmp_path / "blobs").rglob("*") if path.is_file()
+    ]
+    assert len(files) == 1
+
+
 @pytest.mark.parametrize(
     "reason",
     ["idle", "interval", "before-restore", "restored"],

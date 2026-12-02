@@ -21,7 +21,7 @@ class SyncClient(Protocol):
         timeout: float | None = None,
     ) -> None: ...
 
-    def replace_text(self, node_id: str, text: str) -> None: ...
+    def replace_text(self, node_id: str, text: str) -> str: ...
 
 
 class UnixSyncClient:
@@ -47,8 +47,21 @@ class UnixSyncClient:
     ) -> None:
         self._post("/kick", {"kind": kind, "id": target_id}, timeout=timeout)
 
-    def replace_text(self, node_id: str, text: str) -> None:
-        self._post(f"/documents/{node_id}/replace-text", {"text": text})
+    def replace_text(self, node_id: str, text: str) -> str:
+        try:
+            response = self._post(
+                f"/documents/{node_id}/replace-text", {"text": text}
+            )
+            payload = response.json()
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"previous_text"}
+                or not isinstance(payload["previous_text"], str)
+            ):
+                raise ValueError("invalid replace-text response")
+            return payload["previous_text"]
+        except Exception as exc:
+            raise SyncUnavailable("sync service unavailable") from exc
 
     def _post(
         self,
@@ -56,12 +69,13 @@ class UnixSyncClient:
         body: dict[str, str],
         *,
         timeout: float | None = None,
-    ) -> None:
+    ) -> httpx2.Response:
         try:
             kwargs: dict[str, object] = {"json": body}
             if timeout is not None:
                 kwargs["timeout"] = timeout
             response = self._client.post(path, **kwargs)
             response.raise_for_status()
+            return response
         except Exception as exc:
             raise SyncUnavailable("sync service unavailable") from exc

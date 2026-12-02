@@ -93,8 +93,11 @@ def test_every_vault_service_method_conceals_foreign_and_unknown_vaults(
 def test_create_vault_is_idempotent_for_owner_and_conceals_an_id_collision(
     service: TreeService,
 ) -> None:
-    original = service.create_vault(OWNER_ID, SESSION_ID, VAULT_ID, "Ignored rename")
+    original, created = service.create_vault(
+        OWNER_ID, SESSION_ID, VAULT_ID, "Ignored rename"
+    )
     assert original.name == "Private"
+    assert created is False
 
     with pytest.raises(NotVisible) as foreign:
         service.create_vault(OTHER_ID, SESSION_ID, VAULT_ID, "Collision")

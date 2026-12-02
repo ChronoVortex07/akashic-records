@@ -102,10 +102,11 @@ that are absent, foreign, deleted, or not notes; each returned pass includes `no
 `expires_in`.
 
 Version listing returns `id`, `created_at`, `reason`, UTF-8 `size`, and nullable `author_display_name`; version
-text is returned as `{"text":"..."}`. Restore requires `{}`. It snapshots the current text as `before-restore`,
-asks the live sync service to replace the text, snapshots the result as `restored`, and records
-`version.restored`. An unavailable sync service returns 503 `sync_unavailable` without recording a snapshot or
-audit event.
+text is returned as `{"text":"..."}`. Restore requires `{}`. It asks the live sync service to replace the text;
+the service returns the live text immediately before the diff. After that succeeds, one database transaction
+records forced `before-restore` and `restored` snapshots of the returned previous text and requested version text,
+then records `version.restored`. Any sync-service exception returns 503 `sync_unavailable` without recording a
+snapshot or audit event.
 
 Per device session, passes are limited to 600/minute, tree-operation batches to 120/minute, and restores to
 30/minute. A rejected request returns 429 `rate_limited` with `Retry-After: 60`.

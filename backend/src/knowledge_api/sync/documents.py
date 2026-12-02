@@ -210,6 +210,7 @@ class DocumentService:
         reason: SnapshotReason,
         author_user_id: str | None = None,
         session_id: str | None = None,
+        force: bool = False,
     ) -> str | None:
         """Store the current UTF-8 text as a version within ``conn``'s transaction."""
 
@@ -217,17 +218,82 @@ class DocumentService:
             raise ValueError("invalid snapshot reason")
         self._acquire_write_lock(conn, node_id)
         row = conn.execute(
-            """SELECT state, last_snapshot_sha256, pending_editors_json
-               FROM documents WHERE node_id = ?""",
+            "SELECT state FROM documents WHERE node_id = ?",
             (node_id,),
         ).fetchone()
         if row is None:
             return None
 
         text = self._text(self._doc_from_state(bytes(row["state"])))
+        return self._store_snapshot(
+            conn,
+            node_id,
+            text,
+            reason,
+            author_user_id=author_user_id,
+            session_id=session_id,
+            force=force,
+        )
+
+    def record_restore(
+        self,
+        conn: sqlite3.Connection,
+        node_id: str,
+        previous_text: str,
+        restored_text: str,
+        *,
+        author_user_id: str,
+        session_id: str,
+    ) -> tuple[str, str]:
+        """Record both forced restore snapshots within the caller's transaction."""
+
+        self._acquire_write_lock(conn, node_id)
+        before_id = self._store_snapshot(
+            conn,
+            node_id,
+            previous_text,
+            "before-restore",
+            author_user_id=author_user_id,
+            session_id=session_id,
+            force=True,
+        )
+        if before_id is None:
+            raise NotVisible()
+        restored_id = self._store_snapshot(
+            conn,
+            node_id,
+            restored_text,
+            "restored",
+            author_user_id=author_user_id,
+            session_id=session_id,
+            force=True,
+        )
+        if restored_id is None:
+            raise NotVisible()
+        return before_id, restored_id
+
+    def _store_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        node_id: str,
+        text: str,
+        reason: SnapshotReason,
+        *,
+        author_user_id: str | None,
+        session_id: str | None,
+        force: bool,
+    ) -> str | None:
+        row = conn.execute(
+            """SELECT last_snapshot_sha256, pending_editors_json
+               FROM documents WHERE node_id = ?""",
+            (node_id,),
+        ).fetchone()
+        if row is None:
+            return None
+
         data = text.encode("utf-8")
         sha256 = hashlib.sha256(data).hexdigest()
-        if sha256 == row["last_snapshot_sha256"]:
+        if not force and sha256 == row["last_snapshot_sha256"]:
             return None
 
         if author_user_id is None and session_id is None:

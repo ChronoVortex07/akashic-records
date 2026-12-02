@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -42,7 +42,6 @@ from .schemas import (
 )
 from .sync.models import TreeOp as DomainTreeOp
 from .sync.policy import NotVisible, Permission, require_node
-from .sync.sync_client import SyncUnavailable
 
 _CREATE_VAULT = TypeAdapter(CreateVaultRequest)
 _APPLY_OPS = TypeAdapter(ApplyOpsRequest)
@@ -106,86 +105,6 @@ def _op_result(value: Any) -> OpResult:
     )
 
 
-@dataclass(frozen=True)
-class _SnapshotUndo:
-    version_id: str | None
-    last_snapshot_at: str | None
-    last_snapshot_sha256: str | None
-    pending_editors_json: str
-    blob_sha256: str | None
-    blob_existed: bool
-
-
-def _snapshot_before_restore(request: Request, node_id: str) -> _SnapshotUndo:
-    documents = request.app.state.documents
-    database = request.app.state.database
-    session = request.state.device_session
-    with database.connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute(
-            """SELECT last_snapshot_at, last_snapshot_sha256,
-                      pending_editors_json
-               FROM documents WHERE node_id = ?""",
-            (node_id,),
-        ).fetchone()
-        if row is None:
-            raise NotVisible()
-        existing_blobs = {
-            item[0] for item in connection.execute("SELECT sha256 FROM blobs")
-        }
-        version_id = documents.snapshot(
-            connection,
-            node_id,
-            "before-restore",
-            author_user_id=session.user_id,
-            session_id=session.id,
-        )
-        blob_sha256 = None
-        blob_existed = False
-        if version_id is not None:
-            blob_sha256 = connection.execute(
-                "SELECT sha256 FROM versions WHERE id = ?", (version_id,)
-            ).fetchone()[0]
-            blob_existed = blob_sha256 in existing_blobs
-        return _SnapshotUndo(
-            version_id=version_id,
-            last_snapshot_at=row["last_snapshot_at"],
-            last_snapshot_sha256=row["last_snapshot_sha256"],
-            pending_editors_json=row["pending_editors_json"],
-            blob_sha256=blob_sha256,
-            blob_existed=bool(blob_existed),
-        )
-
-
-def _undo_snapshot(request: Request, node_id: str, undo: _SnapshotUndo) -> None:
-    if undo.version_id is None:
-        return
-    with request.app.state.database.connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute("DELETE FROM versions WHERE id = ?", (undo.version_id,))
-        connection.execute(
-            """UPDATE documents
-               SET last_snapshot_at = ?, last_snapshot_sha256 = ?,
-                   pending_editors_json = ?
-               WHERE node_id = ?""",
-            (
-                undo.last_snapshot_at,
-                undo.last_snapshot_sha256,
-                undo.pending_editors_json,
-                node_id,
-            ),
-        )
-        if undo.blob_sha256 is not None and not undo.blob_existed:
-            connection.execute(
-                """DELETE FROM blobs
-                   WHERE sha256 = ?
-                     AND NOT EXISTS (
-                         SELECT 1 FROM versions WHERE sha256 = ?
-                     )""",
-                (undo.blob_sha256, undo.blob_sha256),
-            )
-
-
 def _restore_version(
     request: Request,
     node_id: str,
@@ -199,11 +118,11 @@ def _restore_version(
         require_node(connection, user_id, node_id, Permission.RESTORE)
     version_text = documents.version_text(user_id, node_id, version_id)
 
-    undo = _snapshot_before_restore(request, node_id)
     try:
-        request.app.state.sync_client.replace_text(node_id, version_text)
-    except SyncUnavailable:
-        _undo_snapshot(request, node_id, undo)
+        previous_text = request.app.state.sync_client.replace_text(
+            node_id, version_text
+        )
+    except Exception:
         raise ApiError(
             503,
             ErrorCode.SYNC_UNAVAILABLE,
@@ -212,10 +131,11 @@ def _restore_version(
 
     with database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        documents.snapshot(
+        documents.record_restore(
             connection,
             node_id,
-            "restored",
+            previous_text,
+            version_text,
             author_user_id=user_id,
             session_id=session.id,
         )
@@ -285,6 +205,12 @@ def build_sync_router(
         "/vaults",
         response_model=CreateVaultResponse,
         status_code=201,
+        responses={
+            200: {
+                "model": CreateVaultResponse,
+                "description": "Vault already existed",
+            }
+        },
         tags=["v2-sync"],
         dependencies=authenticated,
         openapi_extra=_request_body(CreateVaultRequest),
@@ -295,12 +221,8 @@ def build_sync_router(
         )
         service = request.app.state.tree_service
         user_id = request.state.user.id
-        existed = any(
-            vault.id == body.id
-            for vault in await run_in_threadpool(service.list_vaults, user_id)
-        )
         try:
-            vault = await run_in_threadpool(
+            vault, created = await run_in_threadpool(
                 service.create_vault,
                 user_id,
                 request.state.device_session.id,
@@ -309,7 +231,7 @@ def build_sync_router(
             )
         except NotVisible:
             raise _not_found() from None
-        response.status_code = 200 if existed else 201
+        response.status_code = 201 if created else 200
         return CreateVaultResponse(vault=_vault(vault))
 
     @router.get(

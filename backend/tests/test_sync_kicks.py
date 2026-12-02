@@ -53,7 +53,7 @@ class FakeSyncClient:
         if self.fail:
             raise SyncUnavailable
 
-    def replace_text(self, node_id: str, text: str) -> None:
+    def replace_text(self, node_id: str, text: str) -> str:
         raise AssertionError("replace_text was not expected")
 
 
@@ -473,6 +473,14 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
             if observed.get("fail"):
                 raise RuntimeError("request body must never escape")
 
+        def json(self):
+            payload = observed.get(
+                "response_json", {"previous_text": "previous value"}
+            )
+            if isinstance(payload, Exception):
+                raise payload
+            return payload
+
     class Client:
         def __init__(self, **kwargs):
             observed["client_kwargs"] = kwargs
@@ -493,7 +501,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
 
     client.kick("session", SESSION_ID)
     client.kick("user", USER_ID, timeout=1.25)
-    client.replace_text(NODE_ID, "replacement")
+    assert client.replace_text(NODE_ID, "replacement") == "previous value"
 
     kwargs = observed["client_kwargs"]
     assert kwargs["timeout"] == 3.0
@@ -515,3 +523,15 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
     with pytest.raises(SyncUnavailable) as failure:
         client.kick("session", SESSION_ID)
     assert "request body" not in str(failure.value)
+
+    observed["fail"] = False
+    for invalid in (
+        None,
+        {},
+        {"previous_text": 1},
+        {"previous_text": "value", "extra": True},
+        ValueError("not JSON"),
+    ):
+        observed["response_json"] = invalid
+        with pytest.raises(SyncUnavailable):
+            client.replace_text(NODE_ID, "replacement")

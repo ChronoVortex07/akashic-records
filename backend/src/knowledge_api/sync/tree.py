@@ -57,7 +57,7 @@ class TreeService:
         session_id: str,
         vault_id: str,
         name: str,
-    ) -> Vault:
+    ) -> tuple[Vault, bool]:
         self._validate_id(vault_id, "vault id")
         now = format_utc(self._clock.now())
         with self._db.connect() as conn:
@@ -69,7 +69,7 @@ class TreeService:
             if row is not None:
                 if policy.vault_role(conn, user_id, vault_id) is not VaultRole.OWNER:
                     raise policy.NotVisible()
-                return Vault(row["id"], row["name"], VaultRole.OWNER)
+                return Vault(row["id"], row["name"], VaultRole.OWNER), False
 
             conn.execute(
                 """INSERT INTO vaults(id, owner_id, name, created_at, updated_at)
@@ -84,7 +84,7 @@ class TreeService:
                 target_type="vault",
                 target_id=vault_id,
             )
-        return Vault(vault_id, name, VaultRole.OWNER)
+        return Vault(vault_id, name, VaultRole.OWNER), True
 
     def list_vaults(self, user_id: str) -> list[Vault]:
         with self._db.connect() as conn:

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -18,7 +21,6 @@ from knowledge_api.config import Settings
 from knowledge_api.db import Database
 from knowledge_api.sync.documents import Editor
 from knowledge_api.sync.models import TreeOp
-from knowledge_api.sync.sync_client import SyncUnavailable
 from tests.conftest import FakeClock
 from tests.test_api_v2 import _auth, _error, _exchange, _user
 from tests.test_route_inventory import assert_route_inventory, walk_routes
@@ -70,7 +72,8 @@ def _sync_settings(settings: Settings, tmp_path: Path) -> Settings:
 
 @dataclass
 class FakeSyncClient:
-    fail: bool = False
+    previous_text: str = "current text"
+    failure: Exception | None = None
     calls: list[tuple[str, str]] = field(default_factory=list)
     on_replace: Callable[[str, str], None] | None = None
 
@@ -83,12 +86,13 @@ class FakeSyncClient:
     ) -> None:
         del kind, target_id, timeout
 
-    def replace_text(self, node_id: str, text: str) -> None:
+    def replace_text(self, node_id: str, text: str) -> str:
         self.calls.append((node_id, text))
-        if self.fail:
-            raise SyncUnavailable("test failure")
+        if self.failure is not None:
+            raise self.failure
         if self.on_replace is not None:
             self.on_replace(node_id, text)
+        return self.previous_text
 
 
 @dataclass
@@ -187,10 +191,67 @@ def sync_case(
         )
 
 
-def _without_request_id(response: Any, status: int = 404, code: str = "not_found") -> dict[str, Any]:
-    error = _error(response, status, code)
-    error.pop("request_id")
-    return error
+_REQUEST_ID_VALUE = re.compile(rb'("request_id"\s*:\s*")([^"]*)(")')
+
+
+def _without_request_id(
+    response: Any,
+    status: int = 404,
+    code: str = "not_found",
+) -> bytes:
+    _error(response, status, code)
+    matches = list(_REQUEST_ID_VALUE.finditer(response.content))
+    assert len(matches) == 1
+    match = matches[0]
+    return (
+        response.content[: match.start(2)]
+        + b"<request-id>"
+        + response.content[match.end(2) :]
+    )
+
+
+def _set_stored_text(case: SyncCase, text: str) -> None:
+    encoded = text.encode("utf-8")
+    now = format_utc(case.app.clock.now())
+    with case.app.database.connect() as connection:
+        connection.execute(
+            """UPDATE documents
+               SET state = ?, text_sha256 = ?, text_size = ?, changed_at = ?,
+                   updated_at = ?
+               WHERE node_id = ?""",
+            (
+                _document_state(text),
+                hashlib.sha256(encoded).hexdigest(),
+                len(encoded),
+                now,
+                now,
+                NOTE_ID,
+            ),
+        )
+
+
+def _version_reasons_and_texts(case: SyncCase) -> list[tuple[str, str]]:
+    with case.app.database.connect() as connection:
+        rows = connection.execute(
+            "SELECT id, reason FROM versions WHERE node_id = ? ORDER BY rowid",
+            (NOTE_ID,),
+        ).fetchall()
+    return [
+        (
+            row["reason"],
+            case.app.documents.version_text(case.owner_id, NOTE_ID, row["id"]),
+        )
+        for row in rows
+    ]
+
+
+def _blob_files(case: SyncCase) -> dict[Path, bytes]:
+    root = case.app.database.path.parent / "blobs"
+    return {
+        path.relative_to(root): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
 
 
 def test_vault_tree_ops_feed_passes_versions_and_trash_happy_paths(sync_case: SyncCase) -> None:
@@ -311,6 +372,48 @@ def test_vault_tree_ops_feed_passes_versions_and_trash_happy_paths(sync_case: Sy
         json={},
     )
     assert emptied.status_code == 200 and emptied.json() == {"purged": 1}
+
+
+def test_concurrent_vault_repeats_return_one_created_and_one_existing(
+    sync_case: SyncCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = sync_case.app.tree_service
+    original = service.create_vault
+    both_ready = threading.Barrier(2)
+
+    def simultaneous_create(*args: Any) -> Any:
+        both_ready.wait(timeout=5)
+        return original(*args)
+
+    monkeypatch.setattr(service, "create_vault", simultaneous_create)
+
+    def create() -> Any:
+        return sync_case.client.post(
+            "/v2/vaults",
+            headers=sync_case.headers,
+            json={"id": NEW_VAULT_ID, "name": "Concurrent"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(lambda _index: create(), range(2)))
+
+    assert sorted(response.status_code for response in responses) == [200, 201]
+    assert responses[0].json() == responses[1].json() == {
+        "vault": {"id": NEW_VAULT_ID, "name": "Concurrent", "role": "owner"}
+    }
+
+
+def test_create_vault_openapi_declares_created_and_idempotent_responses(
+    sync_case: SyncCase,
+) -> None:
+    responses = sync_case.app.fastapi.openapi()["paths"]["/v2/vaults"]["post"][
+        "responses"
+    ]
+    for status in ("200", "201"):
+        assert responses[status]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/CreateVaultResponse"
+        }
 
 
 @pytest.mark.parametrize(
@@ -435,9 +538,11 @@ def test_batch_limits_use_too_many_ids(sync_case: SyncCase) -> None:
     _error(passes, 422, "too_many_ids")
 
 
-def test_restore_sync_failure_leaves_database_unchanged(sync_case: SyncCase) -> None:
+def test_restore_generic_failure_records_nothing_and_leaves_no_blob_file(
+    sync_case: SyncCase,
+) -> None:
     case = sync_case
-    case.sync.fail = True
+    case.sync.failure = RuntimeError("generic sync failure")
     with case.app.database.connect() as connection:
         before = {
             "document": tuple(
@@ -449,6 +554,7 @@ def test_restore_sync_failure_leaves_database_unchanged(sync_case: SyncCase) -> 
             "blobs": [tuple(row) for row in connection.execute("SELECT * FROM blobs ORDER BY sha256")],
             "audit": [tuple(row) for row in connection.execute("SELECT * FROM audit_events ORDER BY seq")],
         }
+    blob_files_before = _blob_files(case)
 
     response = case.client.post(
         f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
@@ -470,6 +576,100 @@ def test_restore_sync_failure_leaves_database_unchanged(sync_case: SyncCase) -> 
             "audit": [tuple(row) for row in connection.execute("SELECT * FROM audit_events ORDER BY seq")],
         }
     assert after == before
+    assert _blob_files(case) == blob_files_before
+
+
+def test_restore_forces_before_snapshot_when_current_matches_last_snapshot(
+    sync_case: SyncCase,
+) -> None:
+    case = sync_case
+    current_text = case.app.documents.current_text(NOTE_ID)
+    session_id = case.app.session_service.authenticate_access_token(
+        case.owner_token
+    ).id
+    with case.app.database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current_version_id = case.app.documents.snapshot(
+            connection,
+            NOTE_ID,
+            "idle",
+            author_user_id=case.owner_id,
+            session_id=session_id,
+        )
+    assert current_version_id is not None
+    _set_stored_text(case, "old text")
+    with case.app.database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        assert case.app.documents.snapshot(
+            connection,
+            NOTE_ID,
+            "idle",
+            author_user_id=case.owner_id,
+            session_id=session_id,
+        ) is not None
+    case.sync.previous_text = "old text"
+
+    response = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{current_version_id}/restore",
+        headers=case.headers,
+        json={},
+    )
+
+    assert response.status_code == 200
+    assert _version_reasons_and_texts(case)[-2:] == [
+        ("before-restore", "old text"),
+        ("restored", current_text),
+    ]
+
+
+def test_restore_forces_restored_snapshot_when_target_matches_current(
+    sync_case: SyncCase,
+) -> None:
+    case = sync_case
+    session_id = case.app.session_service.authenticate_access_token(
+        case.owner_token
+    ).id
+    with case.app.database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        assert case.app.documents.snapshot(
+            connection,
+            NOTE_ID,
+            "idle",
+            author_user_id=case.owner_id,
+            session_id=session_id,
+        ) is not None
+    _set_stored_text(case, "old text")
+    case.sync.previous_text = "old text"
+
+    response = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
+        headers=case.headers,
+        json={},
+    )
+
+    assert response.status_code == 200
+    assert _version_reasons_and_texts(case)[-2:] == [
+        ("before-restore", "old text"),
+        ("restored", "old text"),
+    ]
+
+
+def test_restore_snapshots_sync_servers_previous_text_not_python_state(
+    sync_case: SyncCase,
+) -> None:
+    sync_case.sync.previous_text = "newer live-server text"
+
+    response = sync_case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{sync_case.version_id}/restore",
+        headers=sync_case.headers,
+        json={},
+    )
+
+    assert response.status_code == 200
+    assert _version_reasons_and_texts(sync_case)[-2:] == [
+        ("before-restore", "newer live-server text"),
+        ("restored", "old text"),
+    ]
 
 
 def test_sync_capability_and_url_are_advertised_only_when_enabled(
