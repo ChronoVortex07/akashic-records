@@ -2,10 +2,12 @@ import { nameKey, validateName } from '@akashic-records/sync-shared';
 
 export type PathClassification = 'note' | 'folder' | 'excluded' | 'not-synced';
 
-const ROOT_EXCLUSIONS = new Set(['.trash', 'Akashic Records backups']);
+const ROOT_EXCLUSIONS = new Set(['.trash', 'Akashic Records backups'].map((name) => nameKey(name)));
 
-function isAtOrBelow(path: string, root: string): boolean {
-  return root !== '' && (path === root || path.startsWith(`${root}/`));
+function hasSegmentPrefix(path: readonly string[], prefix: readonly string[]): boolean {
+  return prefix.length > 0
+    && prefix.length <= path.length
+    && prefix.every((part, index) => nameKey(part) === nameKey(path[index] ?? ''));
 }
 
 function segments(path: string): string[] | null {
@@ -16,21 +18,23 @@ function segments(path: string): string[] | null {
 }
 
 /** Classifies a vault-relative path without normalising or rewriting the user's path. */
-export function classify(path: string, configDir: string): PathClassification {
-  if (isAtOrBelow(path, configDir)) return 'excluded';
-  const root = path.split('/', 1)[0];
-  if (root !== undefined && ROOT_EXCLUSIONS.has(root)) return 'excluded';
-
+export function classify(
+  path: string,
+  kind: 'file' | 'folder',
+  configDir: string,
+): PathClassification {
   const parts = segments(path);
   if (parts === null) return 'not-synced';
-  if (parts.length === 0) return 'folder';
+
+  const configParts = segments(configDir);
+  if (configParts !== null && hasSegmentPrefix(parts, configParts)) return 'excluded';
+  const root = parts[0];
+  if (root !== undefined && ROOT_EXCLUSIONS.has(nameKey(root))) return 'excluded';
+
+  if (kind === 'folder') return 'folder';
 
   const name = parts.at(-1);
-  if (name?.toLowerCase().endsWith('.md')) return 'note';
-
-  // With only a path (rather than a LocalEntry), a terminal extension is the
-  // available file signal. The adapter's kind remains authoritative to callers.
-  return name?.includes('.') ? 'not-synced' : 'folder';
+  return name !== undefined && nameKey(name).endsWith('.md') ? 'note' : 'not-synced';
 }
 
 /** Joins one validated name to a validated vault-relative parent path. */

@@ -39,24 +39,35 @@ describe('sync path mapping', () => {
   });
 
   it('classifies the configured root config directory instead of assuming .obsidian', () => {
-    expect(classify('_settings/plugins/example/data.json', '_settings')).toBe('excluded');
-    expect(classify('_settings', '_settings')).toBe('excluded');
-    expect(classify('settings/config/plugin/data.json', 'settings/config')).toBe('excluded');
-    expect(classify('.obsidian/Note.md', '_settings')).toBe('note');
+    expect(classify('_settings/plugins/example/data.json', 'file', '_settings')).toBe('excluded');
+    expect(classify('_settings', 'folder', '_settings')).toBe('excluded');
+    expect(classify('settings/config/plugin/data.json', 'file', 'settings/config')).toBe('excluded');
+    expect(classify('.obsidian/Note.md', 'file', '_settings')).toBe('note');
   });
 
-  it('excludes trash and backups only at the vault root', () => {
-    expect(classify('.trash/deleted.md', '.obsidian')).toBe('excluded');
-    expect(classify('Akashic Records backups/copy.md', '.obsidian')).toBe('excluded');
-    expect(classify('Projects/.trash/kept.md', '.obsidian')).toBe('note');
-    expect(classify('Projects/Akashic Records backups/kept.md', '.obsidian')).toBe('note');
+  it('compares root exclusions by shared name identity and keeps them root-only', () => {
+    expect(classify('.TRASH/deleted.md', 'file', '.obsidian')).toBe('excluded');
+    expect(classify('.Trash', 'folder', '.obsidian')).toBe('excluded');
+    expect(classify('akashic records backups/copy.md', 'file', '.obsidian')).toBe('excluded');
+    expect(classify('Projects/.trash/kept.md', 'file', '.obsidian')).toBe('note');
+    expect(classify('Projects/Akashic Records backups/kept.md', 'file', '.obsidian')).toBe('note');
   });
 
-  it('treats non-md files and invalid path segments as not synced', () => {
-    expect(classify('attachments/photo.png', '.obsidian')).toBe('not-synced');
-    expect(classify('bad:name/Note.md', '.obsidian')).toBe('not-synced');
-    expect(classify('Projects', '.obsidian')).toBe('folder');
-    expect(classify('Projects/Note.md', '.obsidian')).toBe('note');
+  it('compares every config path segment through shared name identity', () => {
+    expect(classify('SYSTEM/Cafe\u0301 Settings/plugin/data.json', 'file', 'system/Caf\u00e9 Settings')).toBe(
+      'excluded',
+    );
+  });
+
+  it('classifies files and folders from the actual entry kind', () => {
+    expect(classify('attachments/photo.png', 'file', '.obsidian')).toBe('not-synced');
+    expect(classify('LICENSE', 'file', '.obsidian')).toBe('not-synced');
+    expect(classify('Research.v2', 'folder', '.obsidian')).toBe('folder');
+    expect(classify('Notes.md', 'folder', '.obsidian')).toBe('folder');
+    expect(classify('Notes.md/inner.md', 'file', '.obsidian')).toBe('note');
+    expect(classify('bad:name/Note.md', 'file', '.obsidian')).toBe('not-synced');
+    expect(classify('Projects', 'folder', '.obsidian')).toBe('folder');
+    expect(classify('Projects/Note.md', 'file', '.obsidian')).toBe('note');
   });
 });
 
