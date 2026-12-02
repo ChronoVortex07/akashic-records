@@ -171,3 +171,20 @@ its own token. Obsidian and OS versions were not recorded.
 - ᵇ D9 needs the operator to revoke the device's token. Neither `android-phone` nor `ipad` was revoked and no
   throwaway token was issued after `windows-d9`, so it did not run on mobile. It's a server-side check, and it passed
   on Windows.
+
+## 4. Accounts (milestone 1) — owner device check
+
+Beta `0.2.0-beta.1` (GitHub pre-release, installed through BRAT) against `knowledge-api:062365165d4b`, deployed
+2026-12-02 14:21Z. Evidence per row: the audit log (`/admin/audit`, `auth.sign_in` per device) and the access log
+(`session_id`). Rows A1–A8 are pending until the owner runs them.
+
+| Row | Check | Windows | Android | iPad | iPhone |
+|---|---|---|---|---|---|
+| A1 | Install the beta through BRAT (*Add beta plugin* → `ChronoVortex07/akashic-records`, latest) | pending | pending | pending | pending |
+| A2 | Sign in with each configured method and land back in Obsidian (or use the typed code) | pending | pending | pending | pending |
+| A3 | The connection check shows the account and device name | pending | pending | pending | pending |
+| A4 | The devices list shows every signed-in device; signing one out makes its next check fail | pending | pending | pending | pending |
+| A5 | Kill Obsidian while the browser is open, then finish signing in | pending | pending | pending | pending |
+| A6 | Leave Obsidian closed for 20 minutes, reopen, check (refresh works) | pending | pending | pending | pending |
+| A7 | A second email address requests to join, the owner approves it on `/admin`, it signs in | pending | — | — | — |
+| A8 | The admin page refuses the member (404) | pending | — | — | — |
