@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import traceback
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, urlsplit
@@ -20,6 +22,16 @@ from knowledge_api.accounts.oidc import (
 from knowledge_api.config import ConfigError
 from tests.conftest import FakeClock
 from tests.fake_oidc import FakeOidcProvider
+
+
+class _StreamingBody(httpx2.SyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __iter__(self) -> Iterator[bytes]:
+        midpoint = len(self._body) // 2
+        yield self._body[:midpoint]
+        yield self._body[midpoint:]
 
 
 def _provider(fake: FakeOidcProvider, *, name: str = "google") -> OidcProvider:
@@ -72,6 +84,21 @@ def _write_provider_file(
     path = tmp_path / "providers.json"
     path.write_text(json.dumps([entry]))
     return path, secret
+
+
+def _assert_exception_is_sanitized(
+    exception: BaseException,
+    sentinel: str,
+    records: list[logging.LogRecord],
+) -> None:
+    assert sentinel not in str(exception)
+    assert sentinel not in repr(exception)
+    assert exception.__cause__ is None
+    assert exception.__context__ is None
+    assert sentinel not in "".join(traceback.format_exception(exception))
+    for record in records:
+        assert sentinel not in record.getMessage()
+        assert sentinel not in repr(record.args)
 
 
 def test_load_providers_reads_secret_and_applies_google_defaults(tmp_path: Path) -> None:
@@ -165,6 +192,35 @@ def test_load_providers_rejects_malformed_document_without_echoing_it(
         load_providers(path)
 
     assert secret not in str(caught.value)
+
+
+def test_load_providers_sanitizes_undecodable_secret_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sentinel = "sentinel-secret-file-credential"
+    secret_file = tmp_path / "client-secret"
+    secret_file.write_bytes(b"\xff" + sentinel.encode())
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            [
+                {
+                    "name": "google",
+                    "display_name": "Google",
+                    "issuer": "https://accounts.example.com",
+                    "client_id": "client-id",
+                    "client_secret_file": str(secret_file),
+                }
+            ]
+        )
+    )
+    caplog.set_level(logging.DEBUG, logger="knowledge_api.accounts.oidc")
+
+    with pytest.raises(ConfigError) as caught:
+        load_providers(providers_file)
+
+    _assert_exception_is_sanitized(caught.value, sentinel, caplog.records)
 
 
 def test_registry_lookup_names_and_authorization_url() -> None:
@@ -310,11 +366,33 @@ def test_complete_rejects_bad_signature() -> None:
         _complete(OidcRegistry([provider], fake.client(), fake.clock), provider)
 
 
-@pytest.mark.parametrize("algorithm", ["none", "HS256"])
-def test_complete_rejects_unsafe_algorithms(algorithm: str) -> None:
+def test_complete_rejects_none_algorithm() -> None:
     fake = FakeOidcProvider(FakeClock())
-    fake.signing_alg = algorithm
+    fake.signing_alg = "none"
     fake.signing_kid = "symmetric"
+    provider = _provider(fake)
+
+    with pytest.raises(OidcError):
+        _complete(OidcRegistry([provider], fake.client(), fake.clock), provider)
+
+
+@pytest.mark.parametrize("include_jwk_alg", [True, False])
+def test_complete_rejects_hs256_with_matching_published_key(
+    include_jwk_alg: bool,
+) -> None:
+    fake = FakeOidcProvider(FakeClock())
+    fake.use_symmetric_signing_key(include_jwk_alg=include_jwk_alg)
+    provider = _provider(fake)
+
+    with pytest.raises(OidcError):
+        _complete(OidcRegistry([provider], fake.client(), fake.clock), provider)
+
+
+def test_complete_rejects_valid_signature_with_algorithm_missing_from_discovery(
+) -> None:
+    fake = FakeOidcProvider(FakeClock())
+    fake.use_rs384_signing_key()
+    fake.discovery_overrides["id_token_signing_alg_values_supported"] = ["RS256"]
     provider = _provider(fake)
 
     with pytest.raises(OidcError):
@@ -491,14 +569,48 @@ def test_non_success_http_response_is_generic(status: int) -> None:
         _complete(OidcRegistry([provider], fake.client(), fake.clock), provider)
 
 
-@pytest.mark.parametrize("body", [b"not-json", b"x" * (1024 * 1024 + 1)])
-def test_non_json_and_oversize_http_responses_are_rejected(body: bytes) -> None:
+def test_non_json_http_response_is_rejected() -> None:
     fake = FakeOidcProvider(FakeClock())
-    fake.response_body = body
+    fake.response_body = b"not-json"
     provider = _provider(fake)
 
     with pytest.raises(OidcError):
         _complete(OidcRegistry([provider], fake.client(), fake.clock), provider)
+
+
+@pytest.mark.parametrize("declared_length", [True, False])
+def test_authorization_url_rejects_oversize_valid_discovery(
+    declared_length: bool,
+) -> None:
+    fake = FakeOidcProvider(FakeClock())
+    document = {**fake.discovery(), "padding": "x" * (1024 * 1024)}
+    body = json.dumps(document).encode()
+    assert len(body) > 1024 * 1024
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if declared_length:
+            response = httpx2.Response(200, content=body)
+            assert response.headers["content-length"] == str(len(body))
+            return response
+        response = httpx2.Response(200, stream=_StreamingBody(body))
+        assert "content-length" not in response.headers
+        return response
+
+    provider = _provider(fake)
+    registry = OidcRegistry(
+        [provider],
+        httpx2.Client(transport=httpx2.MockTransport(handler)),
+        fake.clock,
+    )
+
+    with pytest.raises(OidcError):
+        registry.authorization_url(
+            provider,
+            state="state",
+            nonce="nonce",
+            code_challenge="challenge",
+            redirect_uri="https://app.example/callback",
+        )
 
 
 def test_all_oidc_http_requests_have_eight_second_timeouts() -> None:
@@ -538,3 +650,32 @@ def test_failures_log_only_safe_metadata(
         fake.id_token(),
     ):
         assert sensitive not in log
+
+
+def test_transport_failure_is_sanitized_at_public_boundary(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sentinel = "sentinel-transport-credential"
+    fake = FakeOidcProvider(FakeClock())
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise RuntimeError(sentinel)
+
+    provider = _provider(fake)
+    registry = OidcRegistry(
+        [provider],
+        httpx2.Client(transport=httpx2.MockTransport(handler)),
+        fake.clock,
+    )
+    caplog.set_level(logging.DEBUG, logger="knowledge_api.accounts.oidc")
+
+    with pytest.raises(OidcError) as caught:
+        registry.authorization_url(
+            provider,
+            state="state",
+            nonce="nonce",
+            code_challenge="challenge",
+            redirect_uri="https://app.example/callback",
+        )
+
+    _assert_exception_is_sanitized(caught.value, sentinel, caplog.records)

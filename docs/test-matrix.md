@@ -36,6 +36,12 @@ On 2026-12-02, Task 6's isolated scratch checks removed the OIDC nonce compariso
 `test_complete_rejects_wrong_bound_claims[nonce-wrong-nonce]` fail (with the safe-logging nonce case also
 failing; 2 failed), and accepted every OIDC audience, making both wrong-audience cases of
 `test_complete_rejects_wrong_bound_claims` fail (2 failed). The real implementation was not mutated.
+On 2026-12-02, Task 6 fix round 1's isolated scratch checks admitted HS256, making both matching published `oct`
+JWK variants of `test_complete_rejects_hs256_with_matching_published_key` fail (2 failed); ignored the discovery
+algorithm list, making `test_complete_rejects_valid_signature_with_algorithm_missing_from_discovery` fail
+(1 failed); and removed both declared-length and streamed response-size enforcement, making both variants of
+`test_authorization_url_rejects_oversize_valid_discovery` fail (2 failed). The real implementation was not
+mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

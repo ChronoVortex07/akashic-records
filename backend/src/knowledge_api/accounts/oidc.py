@@ -115,8 +115,15 @@ def load_providers(path: Path) -> list[OidcProvider]:
     try:
         raw_document = path.read_text()
         document = json.loads(raw_document)
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ConfigError("OIDC providers file could not be read") from exc
+    except (OSError, UnicodeError, json.JSONDecodeError) as failure:
+        failure_type = type(failure).__name__
+        public_error = ConfigError("OIDC providers file could not be read")
+    else:
+        failure_type = None
+        public_error = None
+    if public_error is not None:
+        _log.debug("OIDC providers file read failed (%s)", failure_type)
+        raise public_error from None
     if not isinstance(document, list):
         raise ConfigError("OIDC providers file must contain a JSON list")
 
@@ -152,8 +159,17 @@ def load_providers(path: Path) -> list[OidcProvider]:
             raise _config_problem(index, "has an invalid client secret file")
         try:
             client_secret = Path(secret_path_value).read_text().strip()
-        except (OSError, UnicodeError) as exc:
-            raise _config_problem(index, "client secret file could not be read") from exc
+        except (OSError, UnicodeError) as failure:
+            failure_type = type(failure).__name__
+            public_error = _config_problem(
+                index, "client secret file could not be read"
+            )
+        else:
+            failure_type = None
+            public_error = None
+        if public_error is not None:
+            _log.debug("OIDC client secret file read failed (%s)", failure_type)
+            raise public_error from None
         if not client_secret:
             raise _config_problem(index, "client secret file is empty")
 
@@ -229,9 +245,16 @@ class OidcRegistry:
                 }
             )
             separator = "&" if "?" in discovery.authorization_endpoint else "?"
-            return f"{discovery.authorization_endpoint}{separator}{query}"
-        except Exception as exc:
-            raise self._public_error(provider, "authorization", exc) from exc
+            authorization_url = (
+                f"{discovery.authorization_endpoint}{separator}{query}"
+            )
+        except Exception as failure:
+            public_error = self._public_error(
+                provider, "authorization", failure
+            )
+        else:
+            return authorization_url
+        raise public_error from None
 
     def complete(
         self,
@@ -302,9 +325,12 @@ class OidcRegistry:
             claims = decoded.claims
             if not isinstance(claims, dict):
                 raise _OidcFailure("ID token claims are invalid")
-            return self._identity(provider, claims, nonce)
-        except Exception as exc:
-            raise self._public_error(provider, "completion", exc) from exc
+            identity = self._identity(provider, claims, nonce)
+        except Exception as failure:
+            public_error = self._public_error(provider, "completion", failure)
+        else:
+            return identity
+        raise public_error from None
 
     def _public_error(
         self,
@@ -312,12 +338,11 @@ class OidcRegistry:
         operation: str,
         failure: Exception,
     ) -> OidcError:
-        detail = failure.args[0] if isinstance(failure, _OidcFailure) else type(failure).__name__
         _log.debug(
-            "OIDC %s failed for provider %s: %s",
+            "OIDC %s failed for provider %s (%s)",
             operation,
             provider.name,
-            detail,
+            type(failure).__name__,
         )
         return OidcError(f"Sign-in with {provider.display_name} failed")
 

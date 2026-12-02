@@ -24,6 +24,10 @@ _OTHER_KEY = RSAKey.generate_key(
     2048,
     parameters={"kid": "other", "use": "sig", "alg": "RS256"},
 )
+_RS384_KEY = RSAKey.generate_key(
+    2048,
+    parameters={"kid": "rs384", "use": "sig", "alg": "RS384"},
+)
 
 
 def _encoded_json(value: object) -> str:
@@ -63,6 +67,10 @@ class FakeOidcProvider:
     @property
     def other_jwks(self) -> dict[str, Any]:
         return {"keys": [_OTHER_KEY.as_dict(private=False)]}
+
+    @property
+    def rs384_jwks(self) -> dict[str, Any]:
+        return {"keys": [_RS384_KEY.as_dict(private=False)]}
 
     def discovery(self) -> dict[str, Any]:
         document = {
@@ -104,9 +112,6 @@ class FakeOidcProvider:
         header = {"alg": self.signing_alg, "kid": self.signing_kid}
         if self.signing_alg == "none":
             return f"{_encoded_json(header)}.{_encoded_json(claims)}."
-        if self.signing_alg == "HS256":
-            key = OctKey.import_key(self.client_secret)
-            return jwt.encode(header, claims, key, algorithms=["HS256"])
         return jwt.encode(
             header,
             claims,
@@ -140,6 +145,22 @@ class FakeOidcProvider:
     def use_other_signing_key(self) -> None:
         self.signing_key = _OTHER_KEY
         self.signing_kid = "other"
+
+    def use_symmetric_signing_key(self, *, include_jwk_alg: bool) -> None:
+        self.signing_key = OctKey.import_key(self.client_secret)
+        self.signing_alg = "HS256"
+        self.signing_kid = "symmetric"
+        jwk = self.signing_key.as_dict(private=False)
+        jwk.update({"kid": self.signing_kid, "use": "sig"})
+        if include_jwk_alg:
+            jwk["alg"] = self.signing_alg
+        self.jwks_documents = [{"keys": [jwk]}]
+
+    def use_rs384_signing_key(self) -> None:
+        self.signing_key = _RS384_KEY
+        self.signing_alg = "RS384"
+        self.signing_kid = "rs384"
+        self.jwks_documents = [self.rs384_jwks]
 
     def token_form(self) -> dict[str, list[str]]:
         request = next(
