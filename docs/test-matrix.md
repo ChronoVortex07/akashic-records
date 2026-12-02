@@ -13,7 +13,7 @@ after someone has performed it on that device. Never record tokens in this file 
 | Lint | (in `check`) | `eslint-plugin-obsidianmd` recommended rules (the directory's rule set), run from the repo root | ✅ 0 errors, 1 known warning |
 | Typecheck | (in `check`) | `tsc` 6.0.3 against obsidian **1.11.4** typings (= minAppVersion) | ✅ |
 | Build + packaging | (in `check`) | esbuild `platform: browser` (Node builtins fail the build); manifest/versions/package consistency; `isDesktopOnly: false`; bundle requires only `obsidian`; no inline source map | ✅ |
-| Live contract | `scripts/e2e.sh` | Real `ConnectionService` vs the real image (read-only, cap-drop ALL, non-root): connected / revoked / forged / no token / raw 401 envelopes / unsupported version / unreachable → offline → recovery; server log scanned for token material | ✅ 8 passed (2026-11-30) |
+| Live contract | `scripts/e2e.sh` | Real image (read-only, cap-drop ALL, non-root): v1 valid / revoked / forged device tokens, raw 401 envelopes and unsupported version; v2 owner email-code sign-in through `SignInFlow` / `SessionManager`, account-labelled `ConnectionService`, offline → recovery, refresh rotation, grace retry and replacement-used reuse revocation; approval-mode waiting, owner web-session CSRF approval, approved-member sign-in, `/account` device sign-out → `auth_failed`; server log scan plus injected-line self-check | ✅ 9 passed; real log clean and injected scratch log rejected (2026-12-02) |
 | Compose safety | `validate-compose.sh` (`--prod` for cvms02) | loopback-only binds, no build/latest/source mounts in prod | ✅ |
 
 Mutation checks (2026-11-30). Each control was broken in a scratch copy and the intended test failed: revocation
@@ -80,6 +80,9 @@ resolved to `signed_in`; replacing pending SecretStorage reads/writes with an in
 (each run: 1 failed, 55 skipped). The first mutation was restored before applying the second; neither touched
 the real implementation. The real focused suite passed 56 tests, and the full plugin check passed 164 tests
 with 8 live tests skipped, lint 0 errors, both TypeScript projects, and the browser build/package check.
+On 2026-12-02, Task 14 copied the real server log to the live harness's scratch directory and injected a
+synthetic line containing a six-digit value after `code`; the extended credential scan rejected that copy while
+accepting the unchanged real log. The real image run passed all 9 live tests.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
