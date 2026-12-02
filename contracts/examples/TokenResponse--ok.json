@@ -1,0 +1,12 @@
+{
+  "access_token": "kat_0123456789abcdef_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq",
+  "refresh_token": "krt_fedcba9876543210_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq",
+  "expires_in": 900,
+  "device_session_id": "0123456789abcdef0123456789abcdef",
+  "user": {
+    "id": "11111111111111111111111111111111",
+    "email": null,
+    "display_name": "Alex",
+    "role": "member"
+  }
+}

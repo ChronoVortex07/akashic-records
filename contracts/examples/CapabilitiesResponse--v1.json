@@ -1,6 +1,6 @@
 {
   "service": {"name": "knowledge-api", "instance": "cvms02", "version": "0.1.0"},
-  "api": {"version": 1, "revision": 0, "supported_versions": [1]},
+  "api": {"version": 1, "revision": 0, "supported_versions": [1, 2]},
   "capabilities": [{"id": "connection-test", "version": 1}],
   "auth": {"token_id": "3f9a1c0be472", "token_name": "ipad"}
 }

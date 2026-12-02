@@ -42,6 +42,10 @@ algorithm list, making `test_complete_rejects_valid_signature_with_algorithm_mis
 (1 failed); and removed both declared-length and streamed response-size enforcement, making both variants of
 `test_authorization_url_rejects_oversize_valid_discovery` fail (2 failed). The real implementation was not
 mutated.
+On 2026-12-02, Task 7's isolated scratch checks removed the guard from `GET /v2/devices`, making
+`test_every_route_has_exactly_one_guard` fail (1 failed), and removed the user-ownership predicate from device
+revocation, making `test_deleting_another_users_device_matches_nonexistent` fail (1 failed). The real
+implementation was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

@@ -68,6 +68,7 @@ class RequestContextMiddleware:
                     "status": status["code"],
                     "duration_ms": round((time.perf_counter() - started) * 1000, 2),
                     "token_id": state.get("token_id"),
+                    "session_id": state.get("session_id"),
                 },
             )
 

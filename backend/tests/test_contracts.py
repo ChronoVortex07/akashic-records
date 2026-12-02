@@ -20,9 +20,13 @@ MODELS: dict[str, type[BaseModel]] = {
     for name in (
         "HealthResponse",
         "CapabilitiesResponse",
+        "CapabilitiesV2",
         "ConnectionTestRequest",
         "ConnectionTestResponse",
+        "DevicesResponse",
         "ErrorEnvelope",
+        "MeResponse",
+        "TokenResponse",
     )
 }
 VALID = sorted((CONTRACTS / "examples").glob("*.json"))

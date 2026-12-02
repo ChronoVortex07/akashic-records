@@ -420,24 +420,41 @@ class SessionService:
         return pair if replacement is not None else None
 
     def authenticate(self, access_token: str) -> DeviceSession | None:
+        """Authenticate for service callers which only need success or failure."""
+
+        try:
+            return self.authenticate_access_token(access_token)
+        except SessionError:
+            return None
+
+    def authenticate_access_token(self, access_token: str) -> DeviceSession:
+        """Authenticate an access token while preserving revoked-session state."""
+
         with self._refresh_lock:
             self._evict_expired_grace()
         if not looks_like("kat", access_token):
-            return None
+            raise SessionError("invalid_grant")
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now = self._clock.now()
             row = conn.execute(
-                """SELECT s.* FROM access_tokens AS t
+                """SELECT s.*, t.expires_at AS access_expires_at,
+                          u.status AS user_status
+                   FROM access_tokens AS t
                    JOIN device_sessions AS s ON s.id = t.device_session_id
                    JOIN users AS u ON u.id = s.user_id
-                   WHERE t.hash = ? AND julianday(t.expires_at) > julianday(?)
-                     AND s.revoked_at IS NULL AND julianday(s.expires_at) > julianday(?)
-                     AND u.status = 'active'""",
-                (hash_credential(access_token), format_utc(now), format_utc(now)),
+                   WHERE t.hash = ?""",
+                (hash_credential(access_token),),
             ).fetchone()
             if row is None:
-                return None
+                raise SessionError("invalid_grant")
+            if row["revoked_at"] is not None or row["user_status"] != UserStatus.ACTIVE:
+                raise SessionError("session_revoked")
+            if (
+                datetime.fromisoformat(row["access_expires_at"]) <= now
+                or datetime.fromisoformat(row["expires_at"]) <= now
+            ):
+                raise SessionError("invalid_grant")
             if self._touch_session(conn, row, now):
                 row = conn.execute("SELECT * FROM device_sessions WHERE id = ?", (row["id"],)).fetchone()
             return self._device(row)

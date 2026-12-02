@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -163,11 +164,11 @@ def test_body_limit_when_streamed_without_length(client: TestClient, token: str)
     assert_error(resp, 413, "payload_too_large")
 
 
-@pytest.mark.parametrize("value", ["2", "0", "abc", "1.5"])
+@pytest.mark.parametrize("value", ["0", "abc", "1.5", "3"])
 def test_unsupported_client_api_version(client: TestClient, token: str, value: str) -> None:
     resp = client.get("/v1/capabilities", headers={**auth(token), "X-Knowledge-Api-Version": value})
     err = assert_error(resp, 400, "unsupported_api_version")
-    assert err["supported_versions"] == [1]
+    assert err["supported_versions"] == [1, 2]
 
 
 def test_supported_client_api_version_header(client: TestClient, token: str) -> None:
@@ -182,7 +183,6 @@ def test_version_check_never_runs_before_auth(client: TestClient) -> None:
 
 def test_unknown_route_and_method(client: TestClient, token: str) -> None:
     assert_error(client.get("/nope"), 404, "not_found")
-    assert_error(client.get("/v2/capabilities", headers=auth(token)), 404, "not_found")
     assert_error(client.delete("/healthz"), 405, "method_not_allowed")
 
 
@@ -192,7 +192,7 @@ def test_docs_disabled_by_default(client: TestClient) -> None:
 
 
 def test_request_timeout_returns_503(settings: Settings, token: str) -> None:
-    app = create_app(Settings(tokens_file=settings.tokens_file, request_timeout_s=0.2))
+    app = create_app(replace(settings, request_timeout_s=0.2))
 
     @app.fastapi.get("/__slow")
     async def slow() -> dict:

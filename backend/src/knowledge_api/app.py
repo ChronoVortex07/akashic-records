@@ -1,4 +1,4 @@
-"""Application factory for knowledge-api v1 (Phase 0)."""
+"""Application factory for the versioned knowledge API."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx2
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
@@ -13,9 +14,21 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import API_REVISION, API_VERSION, API_VERSION_HEADER, SERVICE_NAME, SUPPORTED_API_VERSIONS, __version__
+from .accounts.email_codes import EmailCodes
+from .accounts.mailer import Mailer, build_mailer
+from .accounts.oidc import OidcRegistry, load_providers
+from .accounts.service import AccountService
+from .accounts.sessions import SessionService
+from .api_v2 import build_v2_router
+from .audit import AuditLog
+from .clock import Clock, SystemClock
 from .config import Settings
+from .credentials import load_secret_key
+from .db import Database
 from .errors import ApiError, ErrorCode, error_body
+from .guards import WebSessionRequired, public
 from .middleware import BodyLimitMiddleware, RequestContextMiddleware, TimeoutMiddleware
+from .ratelimit import RateLimiter
 from .schemas import (
     ApiInfo,
     AuthInfo,
@@ -65,7 +78,32 @@ def _now_rfc3339() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def build_fastapi(settings: Settings, store: TokenStore) -> FastAPI:
+def require_api_version(request: Request) -> None:
+    requested = request.headers.get(API_VERSION_HEADER)
+    if requested is None:
+        return
+    try:
+        version = int(requested.strip())
+    except ValueError:
+        version = None
+    if version not in SUPPORTED_API_VERSIONS:
+        raise ApiError(
+            400,
+            ErrorCode.UNSUPPORTED_API_VERSION,
+            f"API version {requested[:16]!r} is not supported by this server",
+            extra={"supported_versions": list(SUPPORTED_API_VERSIONS)},
+        )
+
+
+def build_fastapi(
+    settings: Settings,
+    store: TokenStore,
+    *,
+    account_service: AccountService | None = None,
+    session_service: SessionService | None = None,
+    rate_limiter: RateLimiter | None = None,
+    clock: Clock | None = None,
+) -> FastAPI:
     api = FastAPI(
         title="knowledge-api",
         version=__version__,
@@ -74,6 +112,10 @@ def build_fastapi(settings: Settings, store: TokenStore) -> FastAPI:
         redoc_url=None,
         openapi_url="/openapi.json" if settings.expose_docs else None,
     )
+    api.state.account_service = account_service
+    api.state.session_service = session_service
+    api.state.rate_limiter = rate_limiter
+    api.state.clock = clock if clock is not None else SystemClock()
 
     # --- error rendering ------------------------------------------------------------
 
@@ -84,6 +126,10 @@ def build_fastapi(settings: Settings, store: TokenStore) -> FastAPI:
     @api.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError) -> Response:
         return _validation_response(request, exc.errors())
+
+    @api.exception_handler(WebSessionRequired)
+    async def _web_session_required(request: Request, exc: WebSessionRequired) -> Response:
+        return Response(status_code=303, headers={"Location": "/auth/start?client=web"})
 
     @api.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
@@ -131,25 +177,14 @@ def build_fastapi(settings: Settings, store: TokenStore) -> FastAPI:
         request.state.token_id = principal.token_id  # picked up by the access log
         return principal
 
-    def require_api_version(request: Request) -> None:
-        requested = request.headers.get(API_VERSION_HEADER)
-        if requested is None:
-            return
-        try:
-            version = int(requested.strip())
-        except ValueError:
-            version = None
-        if version not in SUPPORTED_API_VERSIONS:
-            raise ApiError(
-                400,
-                ErrorCode.UNSUPPORTED_API_VERSION,
-                f"API version {requested[:16]!r} is not supported by this server",
-                extra={"supported_versions": list(SUPPORTED_API_VERSIONS)},
-            )
-
     # --- routes ---------------------------------------------------------------------
 
-    @api.get("/healthz", response_model=HealthResponse, tags=["health"])
+    @api.get(
+        "/healthz",
+        response_model=HealthResponse,
+        tags=["health"],
+        dependencies=[Depends(public)],
+    )
     async def healthz() -> HealthResponse:
         """Liveness only. Deliberately carries no version, instance or configuration details."""
         return HealthResponse(status="ok")
@@ -199,6 +234,7 @@ def build_fastapi(settings: Settings, store: TokenStore) -> FastAPI:
         return ConnectionTestResponse(nonce=body.nonce, server_time=_now_rfc3339(), request_id=_rid(request))
 
     api.include_router(v1)
+    api.include_router(build_v2_router(settings, require_api_version))
     return api
 
 
@@ -211,13 +247,49 @@ def _validation_response(request: Request, errors: Any) -> Response:
     return _json_error(request, 422, ErrorCode.VALIDATION_FAILED, "Request body failed validation", details=details)
 
 
-def create_app(settings: Settings, store: TokenStore | None = None):
+def create_app(
+    settings: Settings,
+    store: TokenStore | None = None,
+    *,
+    clock: Clock | None = None,
+    mailer: Mailer | None = None,
+    oidc_http: httpx2.Client | None = None,
+):
     """Return the ASGI application (FastAPI wrapped in the outer middleware)."""
-    store = store or TokenStore(settings.tokens_file)
-    api = build_fastapi(settings, store)
+    app_clock = clock if clock is not None else SystemClock()
+    database = Database(settings.data_dir / "akashic.db")
+    secret_key = load_secret_key(settings.secret_key_file)
+    store = store if store is not None else TokenStore(settings.tokens_file)
+    rate_limiter = RateLimiter(app_clock)
+    app_mailer = mailer if mailer is not None else build_mailer(settings)
+    audit_log = AuditLog(database, app_clock)
+    account_service = AccountService(database, audit_log, app_clock, settings)
+    session_service = SessionService(database, audit_log, app_clock)
+    email_codes = EmailCodes(database, app_mailer, rate_limiter, app_clock, secret_key)
+    providers = load_providers(settings.oidc_providers_file) if settings.oidc_providers_file is not None else []
+    app_oidc_http = oidc_http if oidc_http is not None else httpx2.Client()
+    oidc_registry = OidcRegistry(providers, app_oidc_http, app_clock)
+    api = build_fastapi(
+        settings,
+        store,
+        account_service=account_service,
+        session_service=session_service,
+        rate_limiter=rate_limiter,
+        clock=app_clock,
+    )
     app = RequestContextMiddleware(
         TimeoutMiddleware(BodyLimitMiddleware(api, settings.max_body_bytes), settings.request_timeout_s)
     )
     app.fastapi = api  # type: ignore[attr-defined]  # exposed for OpenAPI export and tests
     app.token_store = store  # type: ignore[attr-defined]
+    app.clock = app_clock  # type: ignore[attr-defined]
+    app.database = database  # type: ignore[attr-defined]
+    app.mailer = app_mailer  # type: ignore[attr-defined]
+    app.rate_limiter = rate_limiter  # type: ignore[attr-defined]
+    app.audit_log = audit_log  # type: ignore[attr-defined]
+    app.account_service = account_service  # type: ignore[attr-defined]
+    app.session_service = session_service  # type: ignore[attr-defined]
+    app.email_codes = email_codes  # type: ignore[attr-defined]
+    app.oidc_registry = oidc_registry  # type: ignore[attr-defined]
+    app.oidc_http = app_oidc_http  # type: ignore[attr-defined]
     return app

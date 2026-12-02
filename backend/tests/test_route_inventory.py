@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from typing import Any
+
+from fastapi.dependencies.models import Dependant
+from fastapi.routing import APIRoute
+from starlette.routing import Mount
+
+from knowledge_api.guards import GUARDS
+
+V1_PATHS_GUARDED_BY_TOKEN = {"/v1/capabilities", "/v1/connection-test"}
+
+
+def walk_dependants(dependant: Dependant) -> Iterator[Dependant]:
+    yield dependant
+    for child in dependant.dependencies:
+        yield from walk_dependants(child)
+
+
+def walk_routes(routes: Iterable[Any]) -> Iterator[APIRoute]:
+    """Flatten FastAPI's deferred included-router wrappers."""
+
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield route
+            continue
+        original_router = getattr(route, "original_router", None)
+        if original_router is not None:
+            yield from walk_routes(original_router.routes)
+
+
+def test_every_route_has_exactly_one_guard(app) -> None:
+    for route in walk_routes(app.fastapi.routes):
+        if route.path in V1_PATHS_GUARDED_BY_TOKEN:
+            continue
+        guards = [d.call for d in walk_dependants(route.dependant) if d.call in GUARDS]
+        assert len(guards) == 1, f"{route.methods} {route.path} has {len(guards)} guards"
+
+
+def test_static_is_the_only_allowed_mount(app) -> None:
+    mounts = [route for route in app.fastapi.routes if isinstance(route, Mount)]
+    assert len(mounts) <= 1
+    assert all(route.path == "/static" for route in mounts)

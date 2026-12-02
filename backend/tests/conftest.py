@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from knowledge_api.accounts.mailer import MemoryMailer
 from knowledge_api.app import create_app
 from knowledge_api.config import Settings
+from knowledge_api.db import Database
 from knowledge_api.tokens import create_token
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -36,12 +38,15 @@ def tokens_file(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def settings(tokens_file: Path, tmp_path: Path) -> Settings:
+    secret_key_file = tmp_path / "secret.key"
+    secret_key_file.write_bytes(b"s" * 32)
     return Settings(
         tokens_file=tokens_file,
         instance_name="test-instance",
         max_body_bytes=1024,
         request_timeout_s=5.0,
         data_dir=tmp_path,
+        secret_key_file=secret_key_file,
     )
 
 
@@ -52,8 +57,30 @@ def token(tokens_file: Path) -> str:
 
 
 @pytest.fixture
-def client(settings: Settings) -> Iterator[TestClient]:
-    with TestClient(create_app(settings), raise_server_exceptions=False) as c:
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def mailer() -> MemoryMailer:
+    return MemoryMailer()
+
+
+@pytest.fixture
+def database(settings: Settings) -> Database:
+    database = Database(settings.data_dir / "akashic.db")
+    database.migrate()
+    return database
+
+
+@pytest.fixture
+def app(settings: Settings, database: Database, clock: FakeClock, mailer: MemoryMailer):
+    return create_app(settings, clock=clock, mailer=mailer)
+
+
+@pytest.fixture
+def client(app) -> Iterator[TestClient]:
+    with TestClient(app, raise_server_exceptions=False) as c:
         yield c
 
 

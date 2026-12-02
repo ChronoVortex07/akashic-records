@@ -1,0 +1,5 @@
+{
+  "service": {"name": "knowledge-api", "instance": "cvms02", "version": "0.1.0"},
+  "api": {"version": 2, "revision": 0, "supported_versions": [1, 2]},
+  "capabilities": [{"id": "accounts", "version": 1}]
+}

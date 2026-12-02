@@ -10,4 +10,5 @@ Wire contract for knowledge-api. Two artefacts, both checked in CI:
   validator. Files under `examples/invalid/` must be rejected by both.
 
 Schemas: `HealthResponse`, `CapabilitiesResponse`, `ConnectionTestRequest`,
-`ConnectionTestResponse`, `ErrorEnvelope`. See `docs/api-contract.md` for the rules.
+`ConnectionTestResponse`, `ErrorEnvelope`, `TokenResponse`, `CapabilitiesV2`,
+`MeResponse`, and `DevicesResponse`. See `docs/api-contract.md` for the rules.
