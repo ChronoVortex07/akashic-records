@@ -4,7 +4,7 @@ h1 { font-size: 1.8rem; line-height: 1.3; }
 a { color: #174ea6; }
 form { margin: 2rem 0; }
 label { display: block; margin-bottom: .5rem; }
-input, button, .button { box-sizing: border-box; font: inherit; border: 1px solid #666; border-radius: .3rem; padding: .7rem 1rem; }
+input, select, button, .button { box-sizing: border-box; font: inherit; border: 1px solid #666; border-radius: .3rem; padding: .7rem 1rem; }
 input { display: block; width: 100%; margin-bottom: 1rem; background: #fff; color: inherit; }
 input[type=hidden] { display: none; }
 button, .button { display: inline-block; background: #174ea6; color: #fff; cursor: pointer; text-decoration: none; }
@@ -12,11 +12,24 @@ button, .button { display: inline-block; background: #174ea6; color: #fff; curso
 [role=alert] { font-weight: 600; }
 .code { font: bold 1.8rem ui-monospace, monospace; letter-spacing: .1em; }
 .operator-text { white-space: pre-wrap; }
+nav { margin-bottom: 2rem; }
+.item-list { padding: 0; list-style: none; }
+.item-list > li { padding: 1rem 0; border-bottom: 1px solid #aaa; }
+.compact { display: inline-block; margin: .5rem .5rem .5rem 0; }
+.compact label { display: inline-block; margin-right: .25rem; }
+.compact input, .compact select { display: inline-block; width: auto; margin: 0 .25rem 0 0; }
+.actions { margin-top: .5rem; }
+.danger { background: #a51d21; }
+.notice { padding: 1rem; border: 2px solid #174ea6; border-radius: .3rem; }
+.invite-link, code { font-family: ui-monospace, monospace; }
+table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+th, td { padding: .5rem; border-bottom: 1px solid #aaa; text-align: left; vertical-align: top; }
 footer { margin-top: 3rem; font-size: .9rem; }
 @media (prefers-color-scheme: dark) {
   :root { color: #eee; background: #17191c; }
   a { color: #9cc2ff; }
-  input { background: #24272c; border-color: #999; }
+  input, select { background: #24272c; border-color: #999; }
   button, .button { background: #9cc2ff; color: #101b2e; }
+  .danger { background: #ffb4ab; color: #3b080b; }
   :focus-visible { outline-color: #ffb965; }
 }

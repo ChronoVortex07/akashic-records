@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Invites{% endblock %}
+{% block content %}
+<h1>Invites</h1>
+<nav><a href="/admin">Requests</a> · <a href="/admin/users">Users</a> · <a href="/admin/audit">Audit</a> · <a href="/account">Account</a></nav>
+{% if invite_link %}
+<section class="notice" role="status">
+  <h2>New invite link</h2>
+  <p>This link is shown once. Copy it now:</p>
+  <p class="invite-link">{{ invite_link }}</p>
+</section>
+{% endif %}
+<form action="/admin/invites" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Create invite</button>
+</form>
+{% if invites %}
+<ul class="item-list">
+{% for invite in invites %}
+  <li>
+    Created {{ invite.created_at }} · expires {{ invite.expires_at }} · {{ invite_state(invite) }}
+    {% if invite_state(invite) == "active" %}
+    <form class="compact" action="/admin/invites/{{ invite.id }}/revoke" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="danger" type="submit">Revoke</button>
+    </form>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% else %}
+<p>No invites have been created.</p>
+{% endif %}
+{% endblock %}

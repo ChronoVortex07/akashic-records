@@ -33,6 +33,31 @@ class User:
 
 
 @dataclass(frozen=True)
+class LinkedIdentity:
+    provider: str
+    email: str | None
+    created_at: str
+    last_used_at: str | None
+
+
+@dataclass(frozen=True)
+class PendingRequest:
+    user: User
+    email: str | None
+    provider: str
+    requested_at: str
+
+
+@dataclass(frozen=True)
+class InviteSummary:
+    id: str
+    created_at: str
+    expires_at: str
+    used_at: str | None
+    revoked_at: str | None
+
+
+@dataclass(frozen=True)
 class VerifiedIdentity:
     provider: str
     subject: str

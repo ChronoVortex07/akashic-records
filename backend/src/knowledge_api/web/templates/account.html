@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Account{% endblock %}
+{% block content %}
+<h1>Your account</h1>
+<p><strong>{{ user.display_name }}</strong>{% if user.email %}<br>{{ user.email }}{% endif %}</p>
+<p>Role: {{ user.role }} · Storage: {{ usage }}</p>
+
+<h2>Signed-in devices</h2>
+{% if devices %}
+<ul class="item-list">
+{% for device in devices %}
+  <li>
+    <strong>{{ device.name or "Unnamed device" }}</strong>
+    {% if device.platform %}({{ device.platform }}){% endif %}<br>
+    Last seen {{ device.last_seen_at }}
+    <form class="compact" action="/account/devices/{{ device.id }}/sign-out" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit">Sign out</button>
+    </form>
+  </li>
+{% endfor %}
+</ul>
+{% else %}
+<p>No Obsidian devices are signed in.</p>
+{% endif %}
+
+<h2>Sign-in methods</h2>
+{% if identities %}
+<ul>
+{% for identity in identities %}
+  <li>{{ identity.provider }}{% if identity.email %} · {{ identity.email }}{% endif %}</li>
+{% endfor %}
+</ul>
+{% else %}
+<p>No linked sign-in methods.</p>
+{% endif %}
+<p><a class="button" href="/auth/start?purpose=link">Add a sign-in method</a></p>
+
+{% if user.role in ("owner", "admin") %}<p><a href="/admin">Administration</a></p>{% endif %}
+<form action="/account/sign-out" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Sign out of this browser</button>
+</form>
+{% endblock %}

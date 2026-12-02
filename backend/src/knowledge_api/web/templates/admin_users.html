@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Users{% endblock %}
+{% block content %}
+<h1>Users</h1>
+<nav><a href="/admin">Requests</a> · <a href="/admin/invites">Invites</a> · <a href="/admin/audit">Audit</a> · <a href="/account">Account</a></nav>
+<ul class="item-list">
+{% for user in users %}
+  <li>
+    <strong>{{ user.display_name }}</strong>{% if user.email %} · {{ user.email }}{% endif %}<br>
+    {{ user.role }} · {{ user.status }} · {{ human_bytes(user.used_bytes) }} of {{ human_bytes(user.quota_bytes) }}
+    <div class="actions">
+    {% if can_manage(viewer, user) %}
+      {% if user.status == "active" %}
+      <form class="compact" action="/admin/users/{{ user.id }}/suspend" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit">Suspend</button>
+      </form>
+      {% elif user.status == "suspended" %}
+      <form class="compact" action="/admin/users/{{ user.id }}/reactivate" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit">Reactivate</button>
+      </form>
+      {% endif %}
+      {% if user.status != "deleted" %}
+      <form class="compact" action="/admin/users/{{ user.id }}/sign-out-everywhere" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit">Sign out everywhere</button>
+      </form>
+      <form class="compact" action="/admin/users/{{ user.id }}/delete" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="danger" type="submit">Delete</button>
+      </form>
+      {% endif %}
+    {% endif %}
+    </div>
+    {% if user.status != "deleted" and (can_manage(viewer, user) or (viewer.role == "owner" and viewer.id == user.id)) %}
+    <form class="compact quota" action="/admin/users/{{ user.id }}/quota" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label for="quota-{{ user.id }}">Quota (GiB)</label>
+      <input id="quota-{{ user.id }}" name="quota_gib" type="number" min="0" max="1000000" step="0.01" required>
+      <button type="submit">Set quota</button>
+    </form>
+    {% endif %}
+    {% if viewer.role == "owner" and user.role != "owner" and user.status != "deleted" %}
+    <form class="compact role" action="/admin/users/{{ user.id }}/role" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label for="role-{{ user.id }}">Role</label>
+      <select id="role-{{ user.id }}" name="role">
+        <option value="member"{% if user.role == "member" %} selected{% endif %}>Member</option>
+        <option value="admin"{% if user.role == "admin" %} selected{% endif %}>Admin</option>
+      </select>
+      <button type="submit">Set role</button>
+    </form>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endblock %}

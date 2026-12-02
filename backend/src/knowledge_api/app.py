@@ -42,6 +42,8 @@ from .schemas import (
     ServiceInfo,
 )
 from .tokens import Principal, TokenStore, TokenStoreError
+from .web.account_pages import build_account_router
+from .web.admin_pages import build_admin_router
 from .web.auth_pages import build_auth_router
 from .web.security import WEB_ROOT, error_page, html_headers, is_html_path
 
@@ -247,6 +249,8 @@ def build_fastapi(
     api.include_router(v1)
     api.include_router(build_v2_router(settings, require_api_version))
     api.include_router(build_auth_router(settings))
+    api.include_router(build_account_router())
+    api.include_router(build_admin_router(settings))
     api.mount("/static", StaticFiles(directory=WEB_ROOT / "static"), name="static")
 
     default_openapi = api.openapi

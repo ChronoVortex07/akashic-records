@@ -14,7 +14,16 @@ from knowledge_api.credentials import hash_credential, looks_like, new_credentia
 from knowledge_api.db import Database
 
 from .email import normalize_email
-from .models import Role, SignInOutcome, User, UserStatus, VerifiedIdentity
+from .models import (
+    InviteSummary,
+    LinkedIdentity,
+    PendingRequest,
+    Role,
+    SignInOutcome,
+    User,
+    UserStatus,
+    VerifiedIdentity,
+)
 
 AccountsErrorCode = Literal["forbidden", "not_found", "conflict"]
 
@@ -288,6 +297,55 @@ class AccountService:
                    ORDER BY display_name COLLATE NOCASE, id"""
             ).fetchall()
         return [self._row_to_user(row) for row in rows]
+
+    def list_pending_requests(self) -> list[PendingRequest]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """SELECT u.*, r.created_at AS requested_at,
+                          coalesce(
+                              u.email,
+                              (SELECT i.email FROM identities AS i
+                               WHERE i.user_id = u.id
+                               ORDER BY i.created_at, i.id LIMIT 1)
+                          ) AS requested_email,
+                          coalesce(
+                              (SELECT i.provider FROM identities AS i
+                               WHERE i.user_id = u.id
+                               ORDER BY i.created_at, i.id LIMIT 1),
+                              'unknown'
+                          ) AS provider
+                   FROM enrolment_requests AS r
+                   JOIN users AS u ON u.id = r.user_id
+                   WHERE r.status = 'pending' AND u.status = 'pending'
+                   ORDER BY julianday(r.created_at), r.id"""
+            ).fetchall()
+        return [
+            PendingRequest(
+                user=self._row_to_user(row),
+                email=row["requested_email"],
+                provider=row["provider"],
+                requested_at=row["requested_at"],
+            )
+            for row in rows
+        ]
+
+    def list_identities(self, user_id: str) -> list[LinkedIdentity]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """SELECT provider, email, created_at, last_used_at
+                   FROM identities WHERE user_id = ?
+                   ORDER BY provider COLLATE NOCASE, id""",
+                (user_id,),
+            ).fetchall()
+        return [LinkedIdentity(**dict(row)) for row in rows]
+
+    def list_invites(self) -> list[InviteSummary]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """SELECT id, created_at, expires_at, used_at, revoked_at
+                   FROM invites ORDER BY julianday(created_at) DESC, id DESC"""
+            ).fetchall()
+        return [InviteSummary(**dict(row)) for row in rows]
 
     def approve(self, actor: User, user_id: str) -> None:
         now = format_utc(self._clock.now())

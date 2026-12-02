@@ -51,6 +51,10 @@ browser's flow cookie, making `test_oidc_callback_with_foreign_state_is_rejected
 1 failed). A separate scratch check bypassed flow CSRF verification, making all eight variants of
 `test_form_without_flow_csrf_is_rejected` fail (email request and verification; missing, wrong, non-ASCII,
 and foreign-flow tokens). The real implementation was not mutated; its full backend suite passed 465 tests.
+On 2026-12-02, Task 9's isolated scratch check replaced `web_admin` with `web_session` on `GET /admin/users`,
+making the route-table-driven
+`test_every_admin_route_is_indistinguishable_from_unknown_for_non_admins` fail for both anonymous and member
+visitors (2 failed). The real implementation was not mutated; its full backend suite passed 502 tests.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
