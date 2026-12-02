@@ -15,7 +15,7 @@ from typing import Any, Iterator
 import pytest
 from fastapi.routing import APIWebSocketRoute
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 import knowledge_api.feed_ws as feed_ws
 from knowledge_api.app import create_app
@@ -411,6 +411,93 @@ def test_unexpected_runtime_failure_logs_type_only_and_closes_1011(
     ]
     assert messages == ["feed websocket failed (RuntimeError)"]
     assert case.owner_token not in caplog.text
+
+
+def test_unexpected_failure_with_pending_close_logs_type_only_and_closes_1011(
+    feed_case: FeedCase,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = feed_case
+    sockets = case.app.feed_sockets
+    original_register = sockets.register
+
+    async def register_with_pending_close(websocket):
+        connection = await original_register(websocket)
+        sockets.close_matching("session", case.owner_session_id)
+        return connection
+
+    def fail_current_seq(websocket, vault_id):
+        del websocket, vault_id
+        raise ValueError(f"sensitive credential: {case.owner_token}")
+
+    monkeypatch.setattr(sockets, "register", register_with_pending_close)
+    monkeypatch.setattr(feed_ws, "_current_seq", fail_current_seq)
+    with caplog.at_level(logging.ERROR, logger="knowledge_api.feed_ws"):
+        with case.client.websocket_connect(
+            _url(), subprotocols=_protocols(case.owner_token)
+        ) as websocket:
+            with pytest.raises(WebSocketDisconnect) as caught:
+                websocket.receive_json()
+
+    assert caught.value.code == 1011
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "knowledge_api.feed_ws"
+    ]
+    assert messages == ["feed websocket failed (ValueError)"]
+    assert case.owner_token not in caplog.text
+
+
+def test_unexpected_runtime_failure_during_shutdown_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "shutdown-sensitive-value"
+
+    class FailingCloseSocket:
+        client_state = WebSocketState.CONNECTED
+        application_state = WebSocketState.CONNECTED
+
+        def __init__(self) -> None:
+            self.close_codes: list[int] = []
+
+        async def close(self, *, code: int) -> None:
+            self.close_codes.append(code)
+            if len(self.close_codes) == 1:
+                raise RuntimeError(secret)
+            self.application_state = WebSocketState.DISCONNECTED
+
+    websocket = FailingCloseSocket()
+    with caplog.at_level(logging.ERROR, logger="knowledge_api.feed_ws"):
+        asyncio.run(feed_ws._close_accepted(websocket, 4401))
+
+    assert websocket.close_codes == [4401, 1011]
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "knowledge_api.feed_ws"
+    ]
+    assert messages == ["feed websocket failed (RuntimeError)"]
+    assert secret not in caplog.text
+
+
+def test_genuine_client_disconnect_is_not_logged_as_error(
+    feed_case: FeedCase,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.ERROR, logger="knowledge_api.feed_ws"):
+        with feed_case.client.websocket_connect(
+            _url(), subprotocols=_protocols(feed_case.owner_token)
+        ) as websocket:
+            assert websocket.receive_json()["type"] == "seq"
+            websocket.close()
+
+    assert [
+        record
+        for record in caplog.records
+        if record.name == "knowledge_api.feed_ws" and record.levelno >= logging.ERROR
+    ] == []
 
 
 def test_feed_websocket_route_declares_device_session_ws_guard(feed_case: FeedCase) -> None:

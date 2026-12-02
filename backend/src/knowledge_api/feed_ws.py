@@ -9,7 +9,11 @@ from dataclasses import dataclass, field
 
 from fastapi import APIRouter, Depends, WebSocket
 from starlette.concurrency import run_in_threadpool
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import (
+    WebSocketDisconnect,
+    WebSocketDisconnected,
+    WebSocketState,
+)
 
 from .accounts.models import UserStatus
 from .accounts.sessions import SessionError
@@ -222,9 +226,28 @@ async def _close_accepted(websocket: WebSocket, code: int) -> None:
 
     try:
         await websocket.close(code=code)
-    except (RuntimeError, WebSocketDisconnect):
-        # A concurrent peer disconnect is expected while the route is shutting down.
+    except asyncio.CancelledError:
+        raise
+    except WebSocketDisconnect:
         return
+    except WebSocketDisconnected as exc:
+        if (
+            websocket.client_state is WebSocketState.DISCONNECTED
+            or websocket.application_state is WebSocketState.DISCONNECTED
+        ):
+            return
+        _log_failure(exc)
+    except Exception as exc:
+        _log_failure(exc)
+    else:
+        return
+
+    if (
+        code != _INTERNAL_ERROR_CLOSE
+        and websocket.client_state is not WebSocketState.DISCONNECTED
+        and websocket.application_state is not WebSocketState.DISCONNECTED
+    ):
+        await _close_accepted(websocket, _INTERNAL_ERROR_CLOSE)
 
 
 def _log_failure(exc: Exception) -> None:
@@ -321,15 +344,13 @@ def build_feed_ws_router() -> APIRouter:
                     if loop.time() >= next_ping:
                         await websocket.send_json({"type": "ping"})
                         next_ping = loop.time() + HEARTBEAT_SECONDS
+        except asyncio.CancelledError:
+            raise
         except WebSocketDisconnect:
             pass
         except Exception as exc:
-            requested = sockets.requested_close_code(connection)
-            if requested is not None:
-                shutdown_code = requested
-            else:
-                _log_failure(exc)
-                shutdown_code = _INTERNAL_ERROR_CLOSE
+            _log_failure(exc)
+            shutdown_code = _INTERNAL_ERROR_CLOSE
         finally:
             await _cancel(receiver, closed, expiry, feed_wait)
             try:
