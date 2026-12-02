@@ -32,6 +32,10 @@ pending, suspended, and deleted users (3 failed). The unchanged real implementat
 and the complete backend suite (254 passed).
 On 2026-12-02, Task 5's isolated scratch check removed the email-code five-attempt guard, making
 `test_sixth_attempt_fails_even_with_right_code` fail (1 failed). The real implementation was not mutated.
+On 2026-12-02, Task 6's isolated scratch checks removed the OIDC nonce comparison, making
+`test_complete_rejects_wrong_bound_claims[nonce-wrong-nonce]` fail (with the safe-logging nonce case also
+failing; 2 failed), and accepted every OIDC audience, making both wrong-audience cases of
+`test_complete_rejects_wrong_bound_claims` fail (2 failed). The real implementation was not mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
