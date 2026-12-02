@@ -266,6 +266,41 @@ def test_untrusted_provider_never_auto_links(
     assert stored == " Alex@Example.COM "
 
 
+def test_untrusted_verified_email_cannot_capture_later_trusted_sign_in(
+    svc: AccountService,
+    db: Database,
+) -> None:
+    untrusted = resolve(
+        svc,
+        db,
+        identity(
+            "untrusted-victim",
+            provider="oidc:work",
+            email="victim@example.com",
+            verified=True,
+            trusted=False,
+        ),
+    )
+    assert untrusted.kind == "active" and untrusted.user is not None
+    assert untrusted.user.email is None
+
+    trusted = resolve(
+        svc,
+        db,
+        identity(
+            "google-victim",
+            provider="google",
+            email="victim@example.com",
+            verified=True,
+            trusted=True,
+        ),
+    )
+
+    assert trusted.kind == "active" and trusted.user is not None
+    assert trusted.user.id != untrusted.user.id
+    assert trusted.user.email == "victim@example.com"
+
+
 def test_new_user_profile_and_verified_unique_email(
     svc: AccountService,
     db: Database,
@@ -502,7 +537,7 @@ def test_owner_and_admin_permissions_reread_actor_from_database(
     with db.connect() as connection:
         connection.execute("UPDATE users SET status = 'suspended' WHERE id = ?", (admin.id,))
     with pytest.raises(AccountsError) as stale_status:
-        svc.set_quota(admin, owner.id, 10)
+        svc.create_invite(admin)
     assert error_code(stale_status) == "forbidden"
 
 

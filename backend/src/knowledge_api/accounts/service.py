@@ -585,7 +585,11 @@ class AccountService:
         now: str,
     ) -> User:
         user_email = None
-        if identity.email_verified and normalized_email is not None:
+        if (
+            identity.email_verified
+            and identity.trusted_for_linking
+            and normalized_email is not None
+        ):
             holder = conn.execute(
                 "SELECT 1 FROM users WHERE email = ?",
                 (normalized_email,),
@@ -682,7 +686,7 @@ class AccountService:
             raise AccountsError("forbidden")
         if actor.role is Role.OWNER:
             return
-        if actor.role is Role.ADMIN and target.role is Role.MEMBER:
+        if actor.role is Role.ADMIN and target.role is not Role.ADMIN:
             return
         raise AccountsError("forbidden")
 
