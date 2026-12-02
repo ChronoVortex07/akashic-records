@@ -25,9 +25,9 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
   (2026-12-01). The access log holds three mobile round trips (`android-phone` ×2, `ipad` ×1), no iPhone token,
   and no `401` from mobile; D9 (operator revocation) did not run on mobile. Details in `docs/test-matrix.md` §3.
 
-## Milestone 1 (accounts) — built on branch `m1-accounts`, 2026-12-02
+## Milestone 1 (accounts) — built and merged to local `main`, 2026-12-02
 
-- **Tasks 1–15 are built and reviewed** on local branch `m1-accounts` (not pushed, not merged, not deployed):
+- **Tasks 1–15 are built, reviewed and merged** into local `main` (fast-forward from `m1-accounts`; not yet pushed, not deployed):
   SQLite + migrations, credentials/audit/rate limits, accounts with join modes and roles, device sessions with
   PKCE codes and rotating refresh tokens (30 s retry grace), email codes, Google/generic OIDC, API v2 with a
   guard on every route, browser sign-in/account/admin pages, deployment config + runbook "Accounts (API v2)",
@@ -36,11 +36,9 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 - Every task had a Codex review (Astra on the security-heavy ones) and fix rounds; a two-seat final review then a
   fix wave. `scripts/check.sh` passed at the branch head on 2026-12-02: backend 883, plugin 246, live e2e 9 with a
   clean log scan, compose safety. Mutation checks are in `docs/test-matrix.md` §1.
-- **Three residuals were parked** after the final review (see the SDD ledger
-  `.superpowers/sdd/2026-12-01-m1-accounts/progress.md`, gitignored): the mail sender's shutdown can block
-  (bounded in practice by Docker's stop timeout), and two tests that cannot fail as intended (post-write audit
-  rollback; audit-details escaping). A ~small follow-up fixes all three.
-- **Remaining = Task 16, owner-gated at each step:** merge, push, deploy to `/srv/prod/stacks/akashic-records`
+- The three residuals the final review left (mail-sender shutdown bound, two tests that could not fail) were fixed
+  and re-reviewed before the merge; `scripts/check.sh` on merged `main`: backend 886, plugin 246, live e2e 9.
+- **Remaining = Task 16, owner-gated at each step:** push, deploy to `/srv/prod/stacks/akashic-records`
   following the runbook (check that uid 1000 can write `/srv/prod/data/akashic-records` and read `secrets/`
   before rolling), `scripts/release.sh --beta 0.2.0-beta.1`, then the owner's device check (matrix §4 rows
   A1–A8). Google OAuth client and an SMTP sender are optional at first (email backend starts `disabled`).
