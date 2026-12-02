@@ -1,4 +1,6 @@
 packages:
   - plugins/*
+  - packages/*
+  - services/*
 allowBuilds:
   esbuild: false

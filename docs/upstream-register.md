@@ -6,7 +6,7 @@ unlicensed code needs explicit approval before it is incorporated. No vendored o
 ## 1. Dependencies in use (Phase 0)
 
 Versions are exact pins from `backend/requirements*.lock` (hash-locked) and `pnpm-lock.yaml`. Licenses were read
-from installed package metadata on 2026-11-30 and 2026-12-02, not from memory.
+from installed package metadata on 2026-11-30, 2026-12-02 and 2026-12-03, not from memory.
 
 ### Shipped at runtime: backend image (`knowledge-api`)
 
@@ -16,7 +16,7 @@ from installed package metadata on 2026-11-30 and 2026-12-02, not from memory.
 | starlette | 1.10.0 | BSD-3-Clause | ASGI toolkit (via fastapi) |
 | pydantic / pydantic-core | 2.14.4 / 2.50.5 | MIT | Schemas and validation |
 | uvicorn | 0.55.0 | BSD-3-Clause | ASGI server |
-| anyio | 4.16.0 | MIT | Timeouts (via starlette) |
+| anyio | 4.16.0 | MIT | Timeouts (via starlette and pycrdt) |
 | h11 | 0.16.0 | MIT | HTTP/1.1 parser (via uvicorn) |
 | click | 8.5.1 | BSD-3-Clause | via uvicorn |
 | idna | 3.20 | BSD-3-Clause | via anyio |
@@ -29,6 +29,7 @@ from installed package metadata on 2026-11-30 and 2026-12-02, not from memory.
 | httpx2 | 2.16.2 | BSD-3-Clause | Runtime OIDC HTTP client |
 | httpcore2 | 2.16.2 | BSD-3-Clause | via httpx2 |
 | truststore | 0.10.5 | MIT | via httpx2/httpcore2 |
+| pycrdt | 0.14.13 | MIT | Reads and merges stored Yjs document updates; depends on anyio |
 | opentelemetry-api | 1.45.2 | Apache-2.0 | via fastapi (new hard dependency; not configured or exporting) |
 | annotated-doc, annotated-types, typing-inspection | 0.0.7, 0.8.0, 0.4.5 | MIT | via fastapi/pydantic |
 | typing-extensions | 4.16.0 | PSF-2.0 | via pydantic |
@@ -39,6 +40,16 @@ from installed package metadata on 2026-11-30 and 2026-12-02, not from memory.
 **First-party code only.** `obsidian` is external (provided by the app). The bundle contains no third-party code,
 so it carries no third-party notices. `scripts/check-package.mjs` fails the release if the bundle `require`s
 anything other than `obsidian`.
+
+Task 1 adds the shared sync package but no plugin import yet, so these packages are locked and approved but are
+not in the current `main.js`. Installed package metadata was checked on 2026-12-03.
+
+| Package | Version | License | Why / transitive packages |
+|---|---|---|---|
+| fast-diff | 1.3.0 | Apache-2.0 | Character-level minimal text diff; no runtime dependencies |
+| yjs | 13.6.33 | MIT | CRDT peer dependency (also a test dev dependency); depends on lib0 |
+| lib0 | 0.2.120 | MIT | via yjs; depends on isomorphic.js |
+| isomorphic.js | 0.2.5 | MIT | via lib0; no runtime dependencies |
 
 ### Development and test only (never shipped)
 

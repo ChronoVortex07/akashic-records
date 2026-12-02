@@ -24,6 +24,9 @@ export default defineConfig([
     'plugins/core/vitest.config.ts',
     'plugins/core/scripts',
     'plugins/core/tests',
+    'packages/*/tests',
+    'packages/*/vitest.config.ts',
+    'services',
   ]),
   ...obsidianmd.configs.recommended,
   {

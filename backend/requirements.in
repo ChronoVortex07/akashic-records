@@ -4,3 +4,4 @@ pydantic
 jinja2
 joserfc
 httpx2==2.16.2
+pycrdt==0.14.13
