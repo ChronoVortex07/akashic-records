@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Iterator
 
 import pytest
@@ -15,11 +19,12 @@ from starlette.websockets import WebSocketDisconnect
 
 import knowledge_api.feed_ws as feed_ws
 from knowledge_api.app import create_app
-from knowledge_api.clock import SystemClock
+from knowledge_api.clock import SystemClock, format_utc
 from knowledge_api.db import Database
 from knowledge_api.guards import GUARDS
 from knowledge_api.logs import JsonFormatter
 from knowledge_api.sync.models import TreeOp
+from tests.conftest import FakeClock
 from tests.test_api_sync import FakeSyncClient, _sync_settings
 from tests.test_api_v2 import _auth, _exchange, _user
 from tests.test_route_inventory import walk_dependants, walk_routes
@@ -144,6 +149,38 @@ def test_feed_socket_sends_ping_every_25_seconds(
         assert websocket.receive_json() == {"type": "ping"}
 
 
+def test_feed_socket_closes_at_access_token_expiry(
+    feed_case: FeedCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = feed_case
+    monkeypatch.setattr(feed_ws, "HEARTBEAT_SECONDS", 1.0)
+    clock = FakeClock(case.app.clock.now())
+    case.app.clock = clock
+    case.app.fastapi.state.clock = clock
+    case.app.session_service._clock = clock
+    with case.app.database.connect() as connection:
+        connection.execute(
+            "UPDATE access_tokens SET expires_at = ? WHERE device_session_id = ?",
+            (
+                format_utc(clock.now() + timedelta(seconds=0.02)),
+                case.owner_session_id,
+            ),
+        )
+
+    with case.client.websocket_connect(
+        _url(), subprotocols=_protocols(case.owner_token)
+    ) as websocket:
+        assert websocket.receive_json()["type"] == "seq"
+        clock.advance(1)
+        started = time.monotonic()
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websocket.receive_json()
+
+    assert caught.value.code == 4401
+    assert time.monotonic() - started < 0.5
+
+
 @pytest.mark.parametrize(
     "protocols",
     [
@@ -170,6 +207,24 @@ def test_foreign_and_unknown_vaults_both_close_4401(feed_case: FeedCase) -> None
     protocols = _protocols(case.owner_token)
     assert _close_code(case.client, OTHER_VAULT_ID, protocols) == 4401
     assert _close_code(case.client, UNKNOWN_VAULT_ID, protocols) == 4401
+
+
+@pytest.mark.parametrize("bearer_offered", [False, True], ids=["empty", "bearer-only"])
+def test_missing_public_protocol_accepts_without_subprotocol_then_closes_4401(
+    feed_case: FeedCase,
+    bearer_offered: bool,
+) -> None:
+    protocols = (
+        [f"akashic.bearer.{feed_case.owner_token}"] if bearer_offered else []
+    )
+    with feed_case.client.websocket_connect(
+        _url(), subprotocols=protocols
+    ) as websocket:
+        assert websocket.accepted_subprotocol is None
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websocket.receive_json()
+
+    assert caught.value.code == 4401
 
 
 def test_sync_disabled_closes_4401_like_an_invisible_vault(client: TestClient, app) -> None:
@@ -218,6 +273,88 @@ def test_sign_out_closes_socket_before_response_returns(feed_case: FeedCase) -> 
     assert response.json() == {"signed_out": True}
 
 
+def test_sign_out_during_registration_closes_before_any_sequence(
+    feed_case: FeedCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = feed_case
+    registration_started = threading.Event()
+    allow_registration = threading.Event()
+    original_register = case.app.feed_sockets.register
+
+    async def paused_register(websocket):
+        registration_started.set()
+        assert await asyncio.to_thread(allow_registration.wait, 2)
+        return await original_register(websocket)
+
+    monkeypatch.setattr(case.app.feed_sockets, "register", paused_register)
+
+    with case.client.websocket_connect(
+        _url(), subprotocols=_protocols(case.owner_token)
+    ) as websocket:
+        assert registration_started.wait(2)
+        request_client = TestClient(case.app, raise_server_exceptions=False)
+        try:
+            response = request_client.post(
+                "/v2/auth/sign-out",
+                headers=_auth(case.owner_token),
+            )
+        finally:
+            allow_registration.set()
+        assert response.status_code == 200
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websocket.receive_json()
+
+    assert caught.value.code == 4401
+
+
+def test_fifth_session_socket_evicts_oldest_with_4409(
+    feed_case: FeedCase,
+) -> None:
+    case = feed_case
+    sockets = feed_ws.FeedSockets(global_limit=10)
+    case.app.fastapi.state.feed_sockets = sockets
+    case.app.feed_sockets = sockets
+
+    with ExitStack() as stack:
+        websockets = []
+        for _ in range(5):
+            websocket = stack.enter_context(
+                case.client.websocket_connect(
+                    _url(), subprotocols=_protocols(case.owner_token)
+                )
+            )
+            websockets.append(websocket)
+            websocket.receive_json()
+
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websockets[0].receive_json()
+        assert caught.value.code == 4409
+
+        moved = _create_folder(case, "6")
+        assert websockets[1].receive_json() == {"type": "seq", "seq": moved}
+
+
+def test_global_socket_saturation_closes_1013_and_recovers(
+    feed_case: FeedCase,
+) -> None:
+    case = feed_case
+    sockets = feed_ws.FeedSockets(per_session_limit=4, global_limit=1)
+    case.app.fastapi.state.feed_sockets = sockets
+    case.app.feed_sockets = sockets
+
+    with case.client.websocket_connect(
+        _url(), subprotocols=_protocols(case.owner_token)
+    ) as admitted:
+        admitted.receive_json()
+        assert _close_code(case.client, VAULT_ID, _protocols(case.owner_token)) == 1013
+
+    with case.client.websocket_connect(
+        _url(), subprotocols=_protocols(case.owner_token)
+    ) as recovered:
+        assert recovered.receive_json()["type"] == "seq"
+
+
 def test_user_kicks_close_feed_sockets_and_node_kicks_are_ignored(
     feed_case: FeedCase,
 ) -> None:
@@ -245,6 +382,35 @@ def test_user_kicks_close_feed_sockets_and_node_kicks_are_ignored(
         with pytest.raises(WebSocketDisconnect) as caught:
             websocket.receive_json()
         assert caught.value.code == 4401
+
+
+def test_unexpected_runtime_failure_logs_type_only_and_closes_1011(
+    feed_case: FeedCase,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = feed_case
+
+    def fail_current_seq(websocket, vault_id):
+        del websocket, vault_id
+        raise RuntimeError(f"sensitive credential: {case.owner_token}")
+
+    monkeypatch.setattr(feed_ws, "_current_seq", fail_current_seq)
+    with caplog.at_level(logging.ERROR, logger="knowledge_api.feed_ws"):
+        with case.client.websocket_connect(
+            _url(), subprotocols=_protocols(case.owner_token)
+        ) as websocket:
+            with pytest.raises(WebSocketDisconnect) as caught:
+                websocket.receive_json()
+
+    assert caught.value.code == 1011
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "knowledge_api.feed_ws"
+    ]
+    assert messages == ["feed websocket failed (RuntimeError)"]
+    assert case.owner_token not in caplog.text
 
 
 def test_feed_websocket_route_declares_device_session_ws_guard(feed_case: FeedCase) -> None:

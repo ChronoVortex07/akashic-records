@@ -80,13 +80,19 @@ def _authenticate_device_session(
 ) -> DeviceSession:
     """Validate one device token and publish its safe request/socket context."""
 
-    session = connection.app.state.session_service.authenticate_access_token(token)
+    authentication = (
+        connection.app.state.session_service.authenticate_access_token_with_expiry(
+            token
+        )
+    )
+    session = authentication.session
     user = connection.app.state.account_service.get_user(session.user_id)
     if user is None or user.status is not UserStatus.ACTIVE:
         raise SessionError("session_revoked")
     connection.state.session_id = session.id
     connection.state.device_session = session
     connection.state.user = user
+    connection.state.access_token_expires_at = authentication.expires_at
     return session
 
 
@@ -135,12 +141,16 @@ async def device_session_ws(
     """Authenticate and authorize a feed socket without exposing bearer material."""
 
     try:
+        offered = websocket.scope.get("subprotocols", ())
+        if FEED_SUBPROTOCOL not in offered:
+            raise SessionError("invalid_grant")
         if getattr(websocket.app.state, "tree_service", None) is None:
             raise NotVisible
+        token = _websocket_bearer(websocket)
         session = await run_in_threadpool(
             _authenticate_device_session,
             websocket,
-            _websocket_bearer(websocket),
+            token,
         )
         await run_in_threadpool(
             _require_feed_vault,
@@ -148,11 +158,17 @@ async def device_session_ws(
             session.user_id,
             vault_id,
         )
+        websocket.state.feed_access_token = token
         return session
     except (NotVisible, SessionError):
         # Rejecting before accept becomes HTTP 403/WS 1006 in ASGI servers. Accept
         # only the public protocol, never the bearer protocol, then conceal as 4401.
-        await websocket.accept(subprotocol=FEED_SUBPROTOCOL)
+        selected = (
+            FEED_SUBPROTOCOL
+            if FEED_SUBPROTOCOL in websocket.scope.get("subprotocols", ())
+            else None
+        )
+        await websocket.accept(subprotocol=selected)
         raise WebSocketException(code=4401) from None
 
 

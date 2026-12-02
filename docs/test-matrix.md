@@ -151,6 +151,15 @@ On 2026-12-03, Task 7's isolated scratch check bypassed the `Permission.READ` va
 WebSocketDisconnect`; 1 failed, 10 deselected). The mutation existed only in
 `/tmp/akashic-task7-mutation.LFcsjM`, was reverted, and both touched scratch files were byte-compared with the
 real files; the working-tree implementation was not mutated.
+On 2026-12-03, Task 7 fix round 1's isolated scratch checks replaced the access-expiry wake delay with the
+heartbeat interval, making `test_feed_socket_closes_at_access_token_expiry` fail its 0.5-second deadline (1 failed);
+removed the post-registration token revalidation, making
+`test_sign_out_during_registration_closes_before_any_sequence` receive a sequence instead of raising
+`WebSocketDisconnect` (1 failed); and changed the global-cap boundary from `>=` to `>`, making
+`test_global_socket_saturation_closes_1013_and_recovers` admit the over-cap socket instead of raising
+`WebSocketDisconnect` (1 failed). Each mutation existed only in
+`/tmp/akashic-task7-fix1-mutation.6cqiNd`, was reverted, and the scratch source and test files were byte-compared
+with the working tree; the real implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

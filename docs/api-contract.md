@@ -98,11 +98,16 @@ contain `seq` and live nodes (`id`, `parent_id`, `name`, `kind`, `revision`, `te
 (default 0) and `limit` from 1 through 500 (default 500), returning `events`, `last_seq`, and `reset`.
 
 The change-feed WebSocket client offers subprotocols `akashic.feed.v1` and
-`akashic.bearer.<access token>`; the server selects only `akashic.feed.v1`. Missing or invalid authentication,
-revoked sessions, disabled sync, and foreign or unknown vaults are all accepted and then closed with code `4401`.
-The server sends `{"type":"seq","seq":n}` on open and when the durable feed advances, plus
-`{"type":"ping"}` every 25 seconds. Client messages are ignored, and feed event bodies remain on the HTTP
-catch-up endpoint.
+`akashic.bearer.<access token>`; the server selects only `akashic.feed.v1`. If the public protocol was not offered,
+the server accepts without a subprotocol and closes `4401`. Missing or invalid authentication, access-token expiry,
+revoked sessions, disabled sync, and foreign or unknown vaults are likewise accepted and then closed `4401`.
+The server sends `{"type":"seq","seq":n}` on open and when the durable feed advances, plus `{"type":"ping"}`
+every 25 seconds. Client messages are ignored, and feed event bodies remain on the HTTP catch-up endpoint.
+
+A device session may hold at most four feed sockets. Admitting a fifth closes that session's oldest feed socket
+with `4409`. A process admits at most 1024 feed sockets; an otherwise authenticated connection beyond that cap is
+accepted and closed with `1013`, so clients should retry with backoff. An unexpected server failure after acceptance
+closes `1011`.
 
 Trash listing returns roots with their original parent, deletion time, and purge time. Emptying trash requires an
 empty JSON object and returns `{"purged":n}`. Pass issuance accepts `{"node_ids":[...]}` and silently omits ids

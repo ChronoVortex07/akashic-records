@@ -91,6 +91,12 @@ class DeviceSession:
 
 
 @dataclass(frozen=True)
+class AccessTokenAuthentication:
+    session: DeviceSession
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
 class WebSession:
     hash: str
     user_id: str
@@ -513,6 +519,14 @@ class SessionService:
     def authenticate_access_token(self, access_token: str) -> DeviceSession:
         """Authenticate an access token while preserving revoked-session state."""
 
+        return self.authenticate_access_token_with_expiry(access_token).session
+
+    def authenticate_access_token_with_expiry(
+        self,
+        access_token: str,
+    ) -> AccessTokenAuthentication:
+        """Authenticate an access token and retain its absolute expiry."""
+
         with self._refresh_lock:
             self._evict_expired_grace()
         if not looks_like("kat", access_token):
@@ -533,14 +547,18 @@ class SessionService:
                 raise SessionError("invalid_grant")
             if row["revoked_at"] is not None or row["user_status"] != UserStatus.ACTIVE:
                 raise SessionError("session_revoked")
+            access_expires_at = datetime.fromisoformat(row["access_expires_at"])
             if (
-                datetime.fromisoformat(row["access_expires_at"]) <= now
+                access_expires_at <= now
                 or datetime.fromisoformat(row["expires_at"]) <= now
             ):
                 raise SessionError("invalid_grant")
             if self._touch_session(conn, row, now):
                 row = conn.execute("SELECT * FROM device_sessions WHERE id = ?", (row["id"],)).fetchone()
-            return self._device(row)
+            return AccessTokenAuthentication(
+                session=self._device(row),
+                expires_at=access_expires_at,
+            )
 
     def list_devices(self, user_id: str) -> list[DeviceSession]:
         with self._refresh_lock:
