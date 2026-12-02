@@ -1,12 +1,68 @@
-# Akashic Records knowledge-api (Phase 0). Paste into /srv/infra/gateway/Caddyfile ABOVE the `:80`
-# catch-all, then reload the gateway. Stack: /srv/prod/stacks/akashic-records (joins `edge`, alias
-# `knowledge-api`, publishes nothing). Cloudflare dashboard route (owner step):
-#   knowledge-api.chronovortex.dev -> http://gateway-caddy-1:80
-# Cloudflare terminates TLS. No Access policy: Obsidian's requestUrl cannot complete an
-# interactive login, and every protected endpoint already requires a device bearer token.
+# Paste these blocks into /srv/infra/gateway/Caddyfile above the `:80` catch-all. From
+# /srv/infra/gateway, edit Caddyfile IN PLACE: it is a single-file bind mount, so replacing the file
+# leaves the container on the old inode. Reload with:
+#   docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+# Akashic Records (2026-12-02). One application, two public names (both routed by Cloudflare to
+# http://gateway-caddy-1:80):
+#   api.chronovortex.dev       SHARED server-side API host. The FIRST PATH SEGMENT names the application
+#                              (/akashic-records/...), and every response carries X-Application, so each
+#                              request identifies its app. Only API paths are forwarded; no browser pages.
+#   akashic-records.chronovortex.dev   user-side browser pages (sign-in, account, admin, terms, privacy).
+# knowledge-api.chronovortex.dev (above) is LEGACY for Phase 0 / directory 0.1.1 devices; remove it once
+# they have moved to the api host (milestone 4 at the latest).
+http://api.chronovortex.dev {
+	handle_path /akashic-records/* {
+		header X-Application akashic-records
+		request_body {
+			max_size 64KB
+		}
+		@akashic_api path /healthz /v1/* /v2/*
+		handle @akashic_api {
+			reverse_proxy knowledge-api:8080
+		}
+		# The plugin opens {service URL}/auth/start in the browser: hand that one hop to the user-side host.
+		@akashic_signin path /auth/start
+		handle @akashic_signin {
+			redir https://akashic-records.chronovortex.dev{uri} 302
+		}
+		handle {
+			respond "akashic-records: no API route for {path}" 404
+		}
+	}
+	handle {
+		respond "api.chronovortex.dev: no application at {path}" 404
+	}
+}
+
+http://akashic-records.chronovortex.dev {
+	header X-Application akashic-records
+	request_body {
+		max_size 64KB
+	}
+	@akashic_web path /auth /auth/* /account /account/* /admin /admin/* /terms /privacy /static/*
+	handle @akashic_web {
+		reverse_proxy knowledge-api:8080
+	}
+	handle / {
+		# Keep the `*`: bare `redir /account 302` is parsed by Caddy as matcher + target.
+		redir * /account 302
+	}
+	handle {
+		respond "Not found" 404
+	}
+}
+
 http://knowledge-api.chronovortex.dev {
 	request_body {
 		max_size 64KB
 	}
-	reverse_proxy knowledge-api:8080
+	# LEGACY (2026-12-02): browser pages moved to akashic-records.chronovortex.dev (KAPI_PUBLIC_URL); the API
+	# stays here for Phase 0 / directory 0.1.1 devices until they move to api.chronovortex.dev/akashic-records.
+	@legacy_web path /auth /auth/* /account /account/* /admin /admin/* /terms /privacy /static/*
+	handle @legacy_web {
+		redir https://akashic-records.chronovortex.dev{uri} 302
+	}
+	handle {
+		reverse_proxy knowledge-api:8080
+	}
 }

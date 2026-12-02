@@ -404,7 +404,7 @@ export function describeHttpFailure(response: HttpResponse): Outcome {
     return {
       kind: 'request_failed',
       message: 'No knowledge-api endpoint at this URL (HTTP 404)',
-      hint: 'Use the service’s base URL (for example https://knowledge-api.chronovortex.dev), without /v2.',
+      hint: 'Use the service’s base URL (for example https://api.chronovortex.dev/akashic-records), without /v2.',
       requestId,
     };
   }

@@ -14,9 +14,9 @@ import {
   parseTokenResponse,
   type Parsed,
 } from '../src/client/contract';
-import type { ConnectionSnapshot } from '../src/client/connection';
+import { describeHttpFailure, type ConnectionSnapshot } from '../src/client/connection';
 import { NetworkError } from '../src/client/transport';
-import { normalizeBaseUrl } from '../src/client/url';
+import { CANDIDATE_SERVICE_URL, normalizeBaseUrl } from '../src/client/url';
 import { obsidianTransport } from '../src/obsidianTransport';
 import { DEFAULT_SETTINGS, defaultDeviceName, platformName, sanitizeSettings } from '../src/settings';
 import { STATE_LABELS, describeSnapshot, formatAgo, noticeText } from '../src/ui/format';
@@ -62,6 +62,8 @@ describe('normalizeBaseUrl', () => {
   it.each([
     ['https://knowledge-api.chronovortex.dev', 'https://knowledge-api.chronovortex.dev'],
     ['  https://knowledge-api.chronovortex.dev/  ', 'https://knowledge-api.chronovortex.dev'],
+    ['https://api.chronovortex.dev/akashic-records', 'https://api.chronovortex.dev/akashic-records'],
+    ['https://api.chronovortex.dev/akashic-records/', 'https://api.chronovortex.dev/akashic-records'],
     ['https://example.test:8443/prefix//', 'https://example.test:8443/prefix'],
     ['http://localhost:8792', 'http://localhost:8792'],
     ['http://127.0.0.1:8792/', 'http://127.0.0.1:8792'],
@@ -81,10 +83,21 @@ describe('normalizeBaseUrl', () => {
     ['https://example.test/?token=x', /query/],
     ['https://example.test/#x', /fragment/],
     ['https://example.test/v1', /without the \/v1/],
+    ['https://api.chronovortex.dev/akashic-records/v2', /without the \/v1/],
   ])('rejects %j', (input, reason) => {
     const r = normalizeBaseUrl(input);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.reason).toMatch(reason);
+  });
+
+  it('uses the shared application API path as the candidate service URL', () => {
+    expect(CANDIDATE_SERVICE_URL).toBe('https://api.chronovortex.dev/akashic-records');
+  });
+
+  it('uses the shared application API path in 404 guidance', () => {
+    expect(describeHttpFailure({ status: 404, headers: {}, text: '' }).hint).toContain(
+      'https://api.chronovortex.dev/akashic-records',
+    );
   });
 });
 

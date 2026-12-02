@@ -3,9 +3,11 @@
 Connect Obsidian on each of your devices to your knowledge service. You do this **once per device**.
 
 **You need:**
+
 - Obsidian **1.11.4 or newer** (Settings → About).
-- Your knowledge service's URL, e.g. `https://knowledge-api.chronovortex.dev` (run your own: see the README's
-  *Self-hosting*).
+- Your knowledge service's URL. For the hosted accounts beta, use
+  `https://api.chronovortex.dev/akashic-records`; directory `0.1.1` users may switch to it too because it also
+  serves API v1. (Run your own: see the README's *Self-hosting*.)
 - For the account beta (API v2), an account approved or invited by the operator (unless that server allows open
   joining). For stable `0.1.1` (API v1), a device token from the operator.
 
@@ -13,10 +15,13 @@ Connect Obsidian on each of your devices to your knowledge service. You do this 
 
 ## Sign in from Obsidian (BRAT account beta, API v2)
 
-Install the account beta through BRAT (route B below), or select an account beta zip (route C). In Settings →
-**Akashic Records**, enter the **Service URL** and **Device name**. On the **Account** row, click **Sign in**.
+Install the account beta through BRAT (the section below), or select an account beta zip (route C). In Settings →
+**Akashic Records**, enter `https://api.chronovortex.dev/akashic-records` as the **Service URL**, set the
+**Device name**, and click **Sign in** on the **Account** row.
 Obsidian opens the service's page in the system browser; sign in with a configured identity provider or an email
 code. After success, the browser returns a one-time code to Obsidian, which exchanges it for that device's session.
+Once signed in, account and device-management pages are available at
+`https://akashic-records.chronovortex.dev/account`.
 
 If the browser cannot reopen Obsidian, it shows a short one-time fallback code instead. Return to Settings →
 Akashic Records → **Enter sign-in code**, click **Enter code**, and enter that code to finish. The command palette
@@ -51,16 +56,23 @@ Settings → **Community plugins** → *Turn on community plugins* if asked → 
 **Akashic Records** → *Install* → *Enable*. Updates then arrive through Obsidian's normal *Check for updates*.
 The community directory stays on `0.1.1` until milestone 4 while account-capable builds are tested privately.
 
-### B. BRAT (account beta, API v2): every platform, including iPad and iPhone
+### Install the beta with BRAT
 
-1. Settings → Community plugins → Browse → install and enable **BRAT** ("Beta Reviewers Auto-update Tester").
-2. Command palette → *BRAT: Add beta plugin* → enter `ChronoVortex07/akashic-records` → *Add plugin*.
-3. Choose **track latest** rather than freezing a tag, then enable **Akashic Records** under Community plugins.
-   BRAT follows the newest GitHub release or pre-release by semantic version, so account betas reach the owner's
-   devices without changing the community-directory version.
+These are the same on desktop and mobile, including Android, iPad and iPhone:
 
-The plugin ID is the same in both channels. Removing it from BRAT stops beta tracking; it does not replace the
-installed beta with stable `0.1.1`. To use the stable build, install that version and follow the v1 token setup below.
+1. Open Settings → **Community plugins** → **Browse**.
+2. Search for **BRAT** by **TfTHacker**, then choose **Install** and **Enable**.
+3. Open Settings → **BRAT** → **Add beta plugin**.
+4. For the repository, enter `ChronoVortex07/akashic-records`.
+5. For the version, choose **Latest version**, then choose **Add plugin**. Because the beta uses the same plugin
+   ID, this replaces a community-directory `0.1.1` installation in place.
+6. Return to Settings → **Community plugins** and make sure **Akashic Records** is enabled.
+7. Open Settings → **Akashic Records** → **Service URL**, enter
+   `https://api.chronovortex.dev/akashic-records`, then choose **Sign in**.
+
+BRAT updates the beta when a newer pre-release appears. Obsidian's own community-plugin updater will not downgrade
+it to `0.1.1`. Removing Akashic Records from BRAT stops beta tracking but does not replace the installed beta with
+the stable build; to return to stable, explicitly install that version and follow the v1 token setup below.
 
 ### C. Manually from the zip: desktop and Android
 
@@ -80,7 +92,9 @@ Download `akashic-records-<version>.zip` from the
 
 Settings → **Akashic Records**:
 
-1. **Service URL**: `https://knowledge-api.chronovortex.dev`
+1. **Service URL**: `https://api.chronovortex.dev/akashic-records`. API v1 is served there too, so existing
+   directory `0.1.1` users may switch to it. The legacy `https://knowledge-api.chronovortex.dev` host remains
+   available temporarily during the migration.
 2. **Access token**: choose *create a secret*, name it e.g. `knowledge-api-token`, and paste this device's token.
    The token stays in this device's secret storage. If the vault settings sync, other devices see only the
    *name*, and each stores its own token under that name.
@@ -93,7 +107,7 @@ view at any time.
 ## Updates
 
 Updates come from stable GitHub releases through Obsidian itself (route A: Settings → Community plugins →
-*Check for updates*) or from stable and beta pre-releases through BRAT when tracking latest (route B, automatic).
+*Check for updates*) or from stable and beta pre-releases through BRAT when tracking **Latest version** (automatic).
 A manual install (route C) is updated by repeating it.
 
 ## Troubleshooting

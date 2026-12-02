@@ -97,7 +97,7 @@ owner-gated step in section C.
    for a few users. Terms and privacy paths stay commented until their files exist under `$S/config`.
 
    ```dotenv
-   KAPI_PUBLIC_URL=https://knowledge-api.chronovortex.dev
+   KAPI_PUBLIC_URL=https://akashic-records.chronovortex.dev
    KAPI_JOIN_MODE=approval
    KAPI_SECRET_KEY_FILE=/run/secrets/kapi_secret_key
    KAPI_EMAIL_BACKEND=disabled
@@ -145,7 +145,7 @@ owner-gated step in section C.
 
 8. To enable Google sign-in, configure the Google OAuth consent screen and create a **Web application** OAuth
    client. Its redirect URI must be exactly
-   `https://knowledge-api.chronovortex.dev/auth/oidc/google/callback`; request only the `openid email profile`
+   `https://akashic-records.chronovortex.dev/auth/oidc/google/callback`; request only the `openid email profile`
    scopes. Store the client secret in its own file, then replace `GOOGLE_CLIENT_ID` below with the client id (the
    client id is non-secret).
 
@@ -194,7 +194,7 @@ owner-gated step in section C.
    ```
 
 10. Read account audit events as an owner/admin at
-    `https://knowledge-api.chronovortex.dev/admin/audit`. Application logs carry request/session identifiers and
+    `https://akashic-records.chronovortex.dev/admin/audit`. Application logs carry request/session identifiers and
     status, but never credentials, codes, or note content.
 
 11. Sign out a lost device immediately. A user opens `/account` and chooses **Sign out** beside that device; this
@@ -279,26 +279,46 @@ Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $S
 ## C. Exposure: needs owner approval (changes public ingress)
 
 1. **Gateway**: paste `deploy/cvms02/Caddyfile.snippet` into `/srv/infra/gateway/Caddyfile` above the `:80`
-   block, validate, then reload. This affects every hostname served by the gateway.
+   block. Edit that file **in place**: it is a single-file bind mount, so an editor that replaces it leaves the
+   container reading the old inode. Validate and reload from `/srv/infra/gateway`; this affects every hostname
+   served by the gateway.
    ```bash
-   docker exec gateway-caddy-1 caddy validate --config /etc/caddy/Caddyfile
-   docker exec gateway-caddy-1 caddy reload --config /etc/caddy/Caddyfile
-   curl -s -H 'Host: knowledge-api.chronovortex.dev' http://127.0.0.1/healthz   # {"status":"ok"}
+   cd /srv/infra/gateway
+   docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
+   docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+   curl -si -H 'Host: api.chronovortex.dev' http://127.0.0.1/akashic-records/healthz
+   curl -si -H 'Host: akashic-records.chronovortex.dev' http://127.0.0.1/
+   curl -si -H 'Host: knowledge-api.chronovortex.dev' http://127.0.0.1/healthz
    ```
-2. **Cloudflare (dashboard, owner)**: Zero Trust → Networks → Tunnels → the cvms02 tunnel → Public hostnames → add
-   `knowledge-api.chronovortex.dev` → service `http://gateway-caddy-1:80` (not `caddy`: two stacks use that alias).
-   No Access application (see ADR-007). If Bot Fight Mode or a WAF challenge is on for the zone, add a skip rule
-   for this hostname. Otherwise the plugin reports "blocked before reaching the service".
+2. **Cloudflare (dashboard, owner)**: Zero Trust → Networks → Tunnels → the cvms02 tunnel → Public hostnames.
+   Route both `api.chronovortex.dev` and `akashic-records.chronovortex.dev` to
+   `http://gateway-caddy-1:80` (not `caddy`: two stacks use that alias). Keep the existing
+   `knowledge-api.chronovortex.dev` route to the same service for Phase 0 / directory `0.1.1` devices until they
+   migrate, then remove it by milestone 4 at the latest. Do not add a Cloudflare Access application (see
+   ADR-007). If Bot Fight Mode or a WAF challenge is on for the zone, add skip rules for these hostnames.
+   Otherwise the plugin reports "blocked before reaching the service".
 3. Create one token per device: `docker compose run --rm tokens tokens create --name ipad` (and `windows-desktop`,
    `phone`). Transfer each one to its device through a password manager.
 
 ## D. Remote verification (from outside the server, e.g. a laptop on another network)
 
 ```bash
-H=https://knowledge-api.chronovortex.dev
-curl -sv $H/healthz 2>&1 | grep -E 'subject:|issuer:|HTTP/|status'    # valid cert, 200, {"status":"ok"}
-curl -s $H/v1/capabilities                                            # 401 auth_missing envelope
-read -rs T; curl -s -H "Authorization: Bearer $T" $H/v1/capabilities; unset T   # 200, your token_name
+API=https://api.chronovortex.dev/akashic-records
+WEB=https://akashic-records.chronovortex.dev
+LEGACY=https://knowledge-api.chronovortex.dev
+
+curl -si "$API/healthz"                    # 200; X-Application: akashic-records; {"status":"ok"}
+curl -si "$API/v2/me"                       # 401 auth_missing envelope
+curl -si "$API/account"                     # 404; browser pages are not served on the API host
+curl -si "$API/auth/start?probe=1"          # 302 Location: $WEB/auth/start?probe=1
+
+curl -si "$WEB/auth/start"                  # 200 sign-in page
+curl -si "$WEB/"                            # 302 Location: /account
+curl -si "$WEB/v2/me"                       # 404; API routes are not served on the user host
+
+curl -si "$LEGACY/healthz"                  # 200 while the Phase 0 compatibility host remains
+curl -s "$LEGACY/v1/capabilities"           # 401 auth_missing envelope
+read -rs T; curl -s -H "Authorization: Bearer $T" "$API/v1/capabilities"; unset T  # 200, your token_name
 ```
 
 Then run the device matrix in [test-matrix.md](test-matrix.md).

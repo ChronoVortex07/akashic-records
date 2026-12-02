@@ -10,9 +10,12 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 - **Phase 0 is built and verified locally** with `scripts/check.sh`: backend 72 tests; plugin lint (Obsidian's
   rules, 0 errors, 0 warnings) + typecheck + 84 tests + build + packaging gate; live client/server e2e 8 tests; compose
   checks. Key controls were mutation-checked.
-- **Remote:** the author's deployment answers at `https://knowledge-api.chronovortex.dev` through Cloudflare
-  Tunnel. S1–S3 and S5 pass. The shared tunnel showed about 1 in 10 requests slow or failing with a 520 (S6),
-  which is not this service.
+- **Remote:** the author's deployment uses the shared API host
+  `https://api.chronovortex.dev/akashic-records` and the user-side browser host
+  `https://akashic-records.chronovortex.dev` through Cloudflare Tunnel. The legacy
+  `https://knowledge-api.chronovortex.dev` host remains for Phase 0 / directory `0.1.1` devices until migration
+  (milestone 4 at the latest). S1–S3 and S5 pass. The shared tunnel showed about 1 in 10 requests slow or failing
+  with a 520 (S6), which is not this service.
 - **Distribution:** renamed from the provisional "Learning Suite" to **Akashic Records** (`akashic-records`),
   made public under MIT, released through GitHub Actions from `x.y.z` tags. **Listed in the community directory**
   by 2026-12-01 (in `community-plugins.json`); the `0.1.1` scan has one info-only note
@@ -35,6 +38,9 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
   guard on every route, browser sign-in/account/admin pages, deployment config + runbook "Accounts (API v2)",
   plugin PKCE/session manager/sign-in flow/UI, live e2e on v2, and a BRAT beta channel (GitHub pre-releases,
   ADR-012; BRAT ≥ 1.1.0 ignores `manifest-beta.json`, so there is none).
+- **Production host split:** API clients use `https://api.chronovortex.dev/akashic-records`; sign-in, account and
+  admin pages use `https://akashic-records.chronovortex.dev`; `https://knowledge-api.chronovortex.dev` remains
+  the legacy Phase 0 / directory `0.1.1` host until those devices migrate (milestone 4 at the latest).
 - Every task had a Codex review (Astra on the security-heavy ones) and fix rounds; a two-seat final review then a
   fix wave. `scripts/check.sh` passed at the branch head on 2026-12-02: backend 883, plugin 246, live e2e 9 with a
   clean log scan, compose safety. Mutation checks are in `docs/test-matrix.md` §1.

@@ -1,6 +1,6 @@
 // Service URL validation. HTTPS is required except for loopback development servers.
 
-export const CANDIDATE_SERVICE_URL = 'https://knowledge-api.chronovortex.dev';
+export const CANDIDATE_SERVICE_URL = 'https://api.chronovortex.dev/akashic-records';
 
 export type UrlCheck = { ok: true; url: string } | { ok: false; empty: boolean; reason: string };
 
