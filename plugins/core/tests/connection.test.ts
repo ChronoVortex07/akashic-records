@@ -34,13 +34,14 @@ function setup(
   const states: ConnectionSnapshot[] = [];
   service.subscribe((s) => states.push(s));
   const onUnauthorized = vi.fn(opts.onUnauthorized ?? (async () => null));
+  const getToken = vi.fn(async () => (opts.token === undefined ? TOKEN : opts.token));
   service.configure({
     baseUrl: opts.url ?? BASE,
     timeoutMs: opts.timeoutMs ?? 10_000,
-    getToken: async () => (opts.token === undefined ? TOKEN : opts.token),
+    getToken,
     onUnauthorized,
   });
-  return { clock, calls, onUnauthorized, service, states };
+  return { clock, calls, getToken, onUnauthorized, service, states };
 }
 
 const expectNoTokenLeak = (s: ConnectionSnapshot) => expect(JSON.stringify(s)).not.toContain(TOKEN);
@@ -128,12 +129,16 @@ describe('authentication failures', () => {
       request.headers.Authorization === `Bearer ${TOKEN}`
         ? json(401, errorBody('auth_invalid', 'Access token expired'))
         : capabilitiesRoute(request);
-    const { service, calls, onUnauthorized } = setup(routes, { onUnauthorized: async () => REFRESHED_TOKEN });
+    const { service, calls, getToken, onUnauthorized } = setup(routes, {
+      url: ` ${BASE}/// `,
+      onUnauthorized: async () => REFRESHED_TOKEN,
+    });
 
     const result = await service.test();
 
     expect(result.kind).toBe('connected');
-    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(getToken).toHaveBeenCalledExactlyOnceWith(BASE);
+    expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith(BASE);
     expect(calls).toHaveLength(3);
     expect(calls[1]?.headers.Authorization).toBe(`Bearer ${REFRESHED_TOKEN}`);
     expect(calls[2]?.headers.Authorization).toBe(`Bearer ${REFRESHED_TOKEN}`);
@@ -339,6 +344,16 @@ describe('safe error handling', () => {
 });
 
 describe('repeated requests, cancellation, reconfiguration and unload', () => {
+  it('sends no request when disposed before a cached token continuation runs', async () => {
+    const { service, clock, calls } = setup();
+    const pending = service.test();
+    service.dispose();
+    await pending;
+    await flush();
+    expect(calls).toHaveLength(0);
+    expect(clock.timers.size).toBe(0);
+  });
+
   it('shares one in-flight check between concurrent callers', async () => {
     const { service, calls } = setup();
     const [a, b] = await Promise.all([service.test(), service.test()]);
@@ -350,6 +365,7 @@ describe('repeated requests, cancellation, reconfiguration and unload', () => {
     const late = deferred<HttpResponse>();
     const { service, clock } = setup({ 'GET /v2/capabilities': () => late.promise }, { latency: 0 });
     const pending = service.test();
+    await flush();
     service.cancel();
     expect(service.getSnapshot()).toMatchObject({ kind: 'idle', message: 'Check cancelled' });
     expect((await pending).kind).toBe('idle');
@@ -373,6 +389,7 @@ describe('repeated requests, cancellation, reconfiguration and unload', () => {
     };
     const { service } = setup(routes, { latency: 0 });
     void service.test();
+    await flush();
     service.cancel();
     expect((await service.test()).kind).toBe('connected');
     late.resolve(json(401, errorBody('auth_invalid')));
@@ -384,6 +401,7 @@ describe('repeated requests, cancellation, reconfiguration and unload', () => {
     const late = deferred<HttpResponse>();
     const { service } = setup({ 'GET /v2/capabilities': () => late.promise }, { latency: 0 });
     void service.test();
+    await flush();
     service.configure({
       baseUrl: 'https://other.example.test',
       timeoutMs: 1000,
@@ -400,6 +418,7 @@ describe('repeated requests, cancellation, reconfiguration and unload', () => {
     const late = deferred<HttpResponse>();
     const { service, clock, states, calls } = setup({ 'GET /v2/capabilities': () => late.promise }, { latency: 0 });
     void service.test();
+    await flush();
     const seen = states.length;
     service.dispose();
     late.resolve(json(200, capabilities()));

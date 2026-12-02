@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { App } from 'obsidian';
 import type { SessionManager } from '../src/account/session';
-import { NetworkError, type HttpTransport } from '../src/client/transport';
+import { NetworkError, type HttpResponse, type HttpTransport } from '../src/client/transport';
 import { DevicesModal } from '../src/ui/DevicesModal';
 import { FakeEl, Setting } from './stubs/obsidian';
-import { BASE, TOKEN, flush, json } from './helpers';
+import { BASE, TOKEN, deferred, flush, json } from './helpers';
 
 const CURRENT_ID = '11111111111111111111111111111111';
 const OTHER_ID = '22222222222222222222222222222222';
@@ -38,6 +38,93 @@ function sessions(token: string | null = TOKEN): SessionManager {
 }
 
 describe('devices modal', () => {
+  it('binds both token getters to its request destination', async () => {
+    const manager = sessions();
+    const transport = vi.fn<HttpTransport>(async () => json(401, {}));
+    const modal = new DevicesModal({} as App, BASE, manager, transport);
+    modal.open();
+    await flush();
+    expect(manager.getAccessToken).toHaveBeenCalledExactlyOnceWith(BASE);
+    expect(manager.onUnauthorized).toHaveBeenCalledExactlyOnceWith(BASE);
+    modal.close();
+  });
+
+  it.each(['success', 'failure', 'unauthorized'] as const)('ignores a late list %s after close', async (outcome) => {
+    const answer = deferred<HttpResponse>();
+    const transport = vi.fn<HttpTransport>(() => answer.promise);
+    const manager = sessions();
+    const modal = new DevicesModal({} as App, BASE, manager, transport);
+    modal.open();
+    await flush();
+    expect(transport).toHaveBeenCalledTimes(1);
+    modal.close();
+    if (outcome === 'failure') answer.reject(new NetworkError('offline'));
+    else answer.resolve(outcome === 'success' ? json(200, devices()) : json(401, {}));
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    expect(content.textContent).toBe('');
+    expect(content.settings).toHaveLength(0);
+    expect(content.children).toHaveLength(0);
+    expect(manager.onUnauthorized).not.toHaveBeenCalled();
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['success', 'failure'] as const)('ignores a late revoke %s after close', async (outcome) => {
+    const answer = deferred<HttpResponse>();
+    const transport = vi.fn<HttpTransport>((request) => request.method === 'GET'
+      ? Promise.resolve(json(200, devices())) : answer.promise);
+    const modal = new DevicesModal({} as App, BASE, sessions(), transport);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const error = content.find('akashic-error')!;
+    const button = content.settings[1]?.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+    const revocation = button.handler();
+    await flush();
+    expect(transport).toHaveBeenCalledTimes(2);
+    modal.close();
+    if (outcome === 'failure') answer.reject(new NetworkError('offline'));
+    else answer.resolve(json(200, { revoked: true }));
+    await revocation;
+    expect(content.textContent).toBe('');
+    expect(content.settings).toHaveLength(0);
+    expect(content.children).toHaveLength(0);
+    expect(error.text).toBe('');
+    expect(button.disabled).toBe(true);
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not send a request when closed while waiting for a token refresh', async () => {
+    const answer = deferred<string | null>();
+    const manager = sessions();
+    vi.mocked(manager.getAccessToken).mockReturnValue(answer.promise);
+    const transport = vi.fn<HttpTransport>(async () => json(200, devices()));
+    const modal = new DevicesModal({} as App, BASE, manager, transport);
+    modal.open();
+    modal.close();
+    answer.resolve(TOKEN);
+    await flush();
+    expect(transport).not.toHaveBeenCalled();
+    expect((modal.contentEl as unknown as FakeEl).children).toHaveLength(0);
+  });
+
+  it('does not apply a response from an earlier opening after reopening', async () => {
+    const older = deferred<HttpResponse>();
+    const transport = vi.fn<HttpTransport>().mockReturnValueOnce(older.promise)
+      .mockResolvedValue(json(200, devices(false)));
+    const modal = new DevicesModal({} as App, BASE, sessions(), transport);
+    modal.open();
+    await flush();
+    modal.close();
+    modal.open();
+    await flush();
+    older.resolve(json(200, devices()));
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    expect(content.settings.map((row) => row.nameEl.text)).toEqual(['Linux desktop — This device']);
+    modal.close();
+  });
+
   it('lists devices, marks this device, and signs out another device before refreshing', async () => {
     let includeOther = true;
     const calls: Array<{ method: string; url: string }> = [];

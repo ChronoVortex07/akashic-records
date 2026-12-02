@@ -28,6 +28,7 @@ const USER_CODE_PATTERN = /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{10}$/;
 export class SignInFlow {
   private readonly secretName: string;
   private readonly completions = new Map<string, Promise<SessionState>>();
+  private disposed = false;
 
   constructor(
     private readonly sessions: SessionManager,
@@ -40,9 +41,15 @@ export class SignInFlow {
   }
 
   async begin(baseUrl: string, deviceName: string, platform: string): Promise<void> {
+    if (this.disposed) return;
     const normalized = normalizeBaseUrl(baseUrl);
     if (!normalized.ok) throw new Error(normalized.reason);
+    this.sessions.configure(normalized.url);
     const { verifier, challenge } = await createPkcePair();
+    if (this.disposed) return;
+    if (!this.sessions.isConfiguredFor(normalized.url)) {
+      throw new AuthRequestError('service_url_changed', 'The service URL changed after sign-in started');
+    }
     const pending: PendingSignIn = {
       v: 1,
       state: randomState(),
@@ -53,7 +60,6 @@ export class SignInFlow {
       platform,
     };
     this.writePending(JSON.stringify(pending));
-    this.sessions.configure(normalized.url);
 
     const url = new URL(`${normalized.url}/auth/start`);
     url.searchParams.set('client', 'obsidian');
@@ -66,10 +72,12 @@ export class SignInFlow {
   }
 
   async completeFromRedirect(params: { code?: string; state?: string }): Promise<SessionState> {
+    if (this.disposed) return this.sessions.getState();
     const pending = this.requirePending();
     if (!constantTimeEqual(pending.state, params.state ?? '')) {
       throw new Error('Sign-in link did not match the pending request');
     }
+    this.requireCurrentService(pending);
     const inFlight = this.completions.get(pending.state);
     if (inFlight !== undefined) return inFlight;
     if (this.isExpired(pending)) {
@@ -83,7 +91,9 @@ export class SignInFlow {
   }
 
   async completeFromTypedCode(code: string): Promise<SessionState> {
+    if (this.disposed) return this.sessions.getState();
     const pending = this.requirePending();
+    this.requireCurrentService(pending);
     const inFlight = this.completions.get(pending.state);
     if (inFlight !== undefined) return inFlight;
     if (this.isExpired(pending)) {
@@ -93,6 +103,17 @@ export class SignInFlow {
     const normalized = normalizeUserCode(code);
     if (normalized === null) throw new Error('Enter a valid 10-character code');
     return this.complete(pending, normalized);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.completions.clear();
+  }
+
+  private requireCurrentService(pending: PendingSignIn): void {
+    if (this.sessions.isConfiguredFor(pending.base_url)) return;
+    this.clearPending(pending);
+    throw new AuthRequestError('service_url_changed', 'The service URL changed after sign-in started');
   }
 
   private complete(pending: PendingSignIn, code: string): Promise<SessionState> {
@@ -106,12 +127,15 @@ export class SignInFlow {
   }
 
   private async exchange(pending: PendingSignIn, code: string): Promise<SessionState> {
-    this.sessions.configure(pending.base_url);
     try {
-      const state = await this.sessions.exchangeCode(code, pending.verifier, pending.device_name, pending.platform);
+      const state = await this.sessions.exchangeCode(
+        code, pending.verifier, pending.device_name, pending.platform, () => !this.disposed,
+      );
+      if (this.disposed) return this.sessions.getState();
       this.clearPending(pending);
       return state;
     } catch (error) {
+      if (this.disposed) return this.sessions.getState();
       if (error instanceof AuthRequestError && error.code === 'invalid_grant') this.clearPending(pending);
       throw error;
     }
@@ -139,10 +163,12 @@ export class SignInFlow {
   }
 
   private clearPending(pending: PendingSignIn): void {
+    if (this.disposed) return;
     if (this.readPending()?.state === pending.state) this.writePending('');
   }
 
   private writePending(value: string): void {
+    if (this.disposed) return;
     try {
       this.secrets.set(this.secretName, value);
     } catch {

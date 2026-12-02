@@ -1,9 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Notice, requestUrl } from 'obsidian';
 import type { App, PluginManifest } from 'obsidian';
 import AkashicRecordsPlugin from '../src/main';
-import { pendingSecretName } from '../src/account/session';
-import { BASE } from './helpers';
+import { pendingSecretName, sessionSecretName } from '../src/account/session';
+import * as connection from '../src/client/connection';
+import { DevicesModal } from '../src/ui/DevicesModal';
+import { SignInCodeModal } from '../src/ui/SignInCodeModal';
+import { FakeEl } from './stubs/obsidian';
+import { BASE, FakeClock, deferred, flush } from './helpers';
 
 const INSTALL_ID = '0123456789abcdef';
 const PENDING_STATE = 's'.repeat(32);
@@ -49,7 +53,13 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
   beforeEach(() => {
+    vi.stubGlobal('window', { open: vi.fn(), setTimeout, clearTimeout });
     (Notice as unknown as { messages: string[] }).messages.length = 0;
     (requestUrl as unknown as import('vitest').Mock).mockReset();
   });
@@ -92,6 +102,113 @@ describe('plugin account wiring', () => {
       'sign-out',
       'enter-sign-in-code',
     ]));
+  });
+
+  it.each(['typed code', 'redirect'] as const)('rejects an old %s completion after changing the service URL', async (path) => {
+    const { plugin, protocolHandlers, secrets } = setup();
+    await plugin.onload();
+    await plugin.signIn();
+    const flow = JSON.parse(secrets.get(pendingSecretName(INSTALL_ID)) ?? '') as { state: string };
+    const otherBase = 'https://other.example.test/root';
+    await plugin.updateSettings({ serviceUrl: `${otherBase}/` });
+    const configure = vi.spyOn(plugin.sessions, 'configure');
+    const message = 'The service URL changed after you started signing in. Sign in again.';
+
+    if (path === 'typed code') {
+      await expect(plugin.completeSignInCode('ABCDE12345')).resolves.toBe(message);
+    } else {
+      await protocolHandlers.get('akashic-records-auth')?.({ code: 'authorization-code', state: flow.state });
+      expect((Notice as unknown as { messages: string[] }).messages).toEqual([message]);
+    }
+
+    expect(configure).not.toHaveBeenCalled();
+    expect(secrets.get(pendingSecretName(INSTALL_ID))).toBe('');
+    expect(plugin.sessions.getState()).toEqual({ kind: 'signed_out' });
+    await expect(plugin.sessions.getAccessToken(otherBase)).resolves.toBeNull();
+    expect((await plugin.connection.test()).kind).toBe('auth_failed');
+    expect(requestUrl).not.toHaveBeenCalled();
+    plugin.onunload();
+  });
+
+  it('settles a refresh retry wait on unload without further requests, secret writes, timers, or notices', async () => {
+    const { app, plugin, secrets } = setup();
+    const clock = new FakeClock();
+    vi.stubGlobal('window', { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+    vi.spyOn(connection, 'defaultClock').mockReturnValue(clock);
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
+      v: 1, base_url: BASE, refresh_token: 'refresh-token',
+      device_session_id: '11111111111111111111111111111111', user: USER, device_name: 'Linux desktop',
+    }));
+    (requestUrl as unknown as import('vitest').Mock).mockRejectedValue(new Error('offline'));
+    await plugin.onload();
+    const write = vi.spyOn(app.secretStorage, 'setSecret');
+    const listener = vi.fn();
+    plugin.sessions.subscribe(listener);
+    const state = plugin.sessions.getState();
+    const check = plugin.testConnection({ notify: true });
+    const refresh = plugin.sessions.getAccessToken(BASE);
+    await flush();
+    expect(clock.timers.size).toBe(2);
+
+    plugin.onunload();
+
+    await expect(refresh).resolves.toBeNull();
+    await check;
+    clock.advance(10_000);
+    await flush();
+    expect(requestUrl).toHaveBeenCalledTimes(1);
+    expect(clock.timers.size).toBe(0);
+    expect(write).not.toHaveBeenCalled();
+    expect(listener).not.toHaveBeenCalled();
+    expect(plugin.sessions.getState()).toBe(state);
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([]);
+  });
+
+  it.each(['typed code', 'redirect'] as const)('ignores an in-flight %s completion after unload', async (path) => {
+    const { app, plugin, protocolHandlers, secrets } = setup();
+    secrets.set(pendingSecretName(INSTALL_ID), pending());
+    const answer = deferred<{ status: number; headers: Record<string, string>; text: string }>();
+    (requestUrl as unknown as import('vitest').Mock).mockReturnValue(answer.promise);
+    await plugin.onload();
+    const write = vi.spyOn(app.secretStorage, 'setSecret');
+    const state = plugin.sessions.getState();
+    const completion = path === 'typed code' ? plugin.completeSignInCode('ABCDE12345')
+      : protocolHandlers.get('akashic-records-auth')?.({ code: 'authorization-code', state: PENDING_STATE });
+    expect(requestUrl).toHaveBeenCalledTimes(1);
+
+    plugin.onunload();
+    answer.resolve({ status: 200, headers: {}, text: JSON.stringify({
+      access_token: 'access-token', refresh_token: 'refresh-token', expires_in: 900,
+      device_session_id: '11111111111111111111111111111111', user: USER,
+    }) });
+    await completion;
+
+    expect(write).not.toHaveBeenCalled();
+    expect(plugin.sessions.getState()).toBe(state);
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([]);
+  });
+
+  it('closes account modals on unload and ignores the pending devices response', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    vi.spyOn(plugin.sessions, 'getAccessToken').mockResolvedValue('access-token');
+    const answer = deferred<{ status: number; headers: Record<string, string>; text: string }>();
+    (requestUrl as unknown as import('vitest').Mock).mockReturnValue(answer.promise);
+    const devicesOpen = vi.spyOn(DevicesModal.prototype, 'onOpen');
+    const codeClose = vi.spyOn(SignInCodeModal.prototype, 'onClose');
+    plugin.openDevicesModal();
+    plugin.openSignInCodeModal();
+    await flush();
+    expect(requestUrl).toHaveBeenCalledTimes(1);
+    const modal = devicesOpen.mock.contexts[0] as DevicesModal;
+
+    plugin.onunload();
+    answer.resolve({ status: 200, headers: {}, text: JSON.stringify({ devices: [] }) });
+    await flush();
+
+    expect(codeClose).toHaveBeenCalledTimes(1);
+    expect((modal.contentEl as unknown as FakeEl).children).toHaveLength(0);
+    expect(requestUrl).toHaveBeenCalledTimes(1);
   });
 
   it.each(['typed code', 'redirect'] as const)('shows the account and device after successful sign-in by %s', async (path) => {

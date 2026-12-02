@@ -72,6 +72,8 @@ export class SessionManager {
   private session: PersistedSession | null = null;
   private accessToken: AccessToken | null = null;
   private readonly refreshes = new Map<string, Promise<string | null>>();
+  private readonly retryWaits = new Map<unknown, () => void>();
+  private disposed = false;
 
   constructor(
     private readonly transport: HttpTransport,
@@ -84,6 +86,7 @@ export class SessionManager {
   }
 
   configure(baseUrl: string): void {
+    if (this.disposed) return;
     const normalized = normalizeBaseUrl(baseUrl);
     const nextBaseUrl = normalized.ok ? normalized.url : null;
     if (nextBaseUrl === this.configuredBaseUrl) return;
@@ -104,11 +107,16 @@ export class SessionManager {
     this.setState(signedInState(stored));
   }
 
-  getAccessToken(): Promise<string | null> {
-    if (this.state.kind !== 'signed_in' || this.session === null || this.configuredBaseUrl === null) {
+  isConfiguredFor(baseUrl: string): boolean {
+    const normalized = normalizeBaseUrl(baseUrl);
+    return !this.disposed && normalized.ok && normalized.url === this.configuredBaseUrl;
+  }
+
+  getAccessToken(baseUrl: string): Promise<string | null> {
+    if (!this.canUseSession(baseUrl)) {
       return Promise.resolve(null);
     }
-    const inFlight = this.refreshes.get(refreshKey(this.session));
+    const inFlight = this.session === null ? undefined : this.refreshes.get(refreshKey(this.session));
     if (inFlight !== undefined) return inFlight;
     if (this.accessToken !== null && this.accessToken.expiresAt - this.clock.monotonic() > REFRESH_EARLY_MS) {
       return Promise.resolve(this.accessToken.value);
@@ -116,7 +124,15 @@ export class SessionManager {
     return this.refresh();
   }
 
-  async exchangeCode(code: string, verifier: string, deviceName: string, platform: string): Promise<SessionState> {
+  async exchangeCode(
+    code: string,
+    verifier: string,
+    deviceName: string,
+    platform: string,
+    isFlowActive: () => boolean = () => true,
+  ): Promise<SessionState> {
+    const cancelled = (): boolean => this.disposed || !isFlowActive();
+    if (cancelled()) return this.state;
     const baseUrl = this.configuredBaseUrl;
     if (baseUrl === null) throw new AuthRequestError('not_configured', 'No service URL is configured');
     const pendingState = this.readPendingState(baseUrl, verifier);
@@ -126,13 +142,20 @@ export class SessionManager {
     // Both completion paths belong to the flow whose verifier they send.
     // Only that flow may replace the session, regardless of intervening refreshes.
     const ownsPending = (): boolean => this.readPendingState(baseUrl, verifier) === pendingState;
-    const response = await this.sendTokenRequest(baseUrl, {
-      grant_type: 'authorization_code',
-      code,
-      code_verifier: verifier,
-      device_name: deviceName,
-      platform,
-    });
+    let response: HttpResponse;
+    try {
+      response = await this.sendTokenRequest(baseUrl, {
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: verifier,
+        device_name: deviceName,
+        platform,
+      });
+    } catch (error) {
+      if (cancelled()) return this.state;
+      throw error;
+    }
+    if (cancelled()) return this.state;
     const token = this.parseTokenSuccess(response);
     if (token !== null) {
       if (ownsPending()) this.storeToken(token, baseUrl, deviceName.trim(), this.configuredBaseUrl === baseUrl);
@@ -152,8 +175,8 @@ export class SessionManager {
     throw new AuthRequestError('request_failed', `Sign-in failed (HTTP ${response.status})`);
   }
 
-  onUnauthorized(): Promise<string | null> {
-    if (this.state.kind !== 'signed_in' || this.session === null || this.configuredBaseUrl === null) {
+  onUnauthorized(baseUrl: string): Promise<string | null> {
+    if (!this.canUseSession(baseUrl)) {
       return Promise.resolve(null);
     }
     // A rejected token must stay unavailable even if this refresh fails offline.
@@ -162,6 +185,7 @@ export class SessionManager {
   }
 
   async signOut(): Promise<void> {
+    if (this.disposed) return;
     const baseUrl = this.configuredBaseUrl;
     const accessToken = this.accessToken?.value ?? null;
     this.session = null;
@@ -187,13 +211,31 @@ export class SessionManager {
   }
 
   subscribe(listener: (state: SessionState) => void): () => void {
+    if (this.disposed) return () => undefined;
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.listeners.clear();
+    for (const [handle, settle] of this.retryWaits) {
+      this.clock.clearTimeout(handle);
+      settle();
+    }
+    this.retryWaits.clear();
+    this.refreshes.clear();
+  }
+
+  private canUseSession(baseUrl: string): boolean {
+    return this.isConfiguredFor(baseUrl) && this.state.kind === 'signed_in' &&
+      this.session !== null && this.session.base_url === this.configuredBaseUrl;
+  }
+
   private refresh(): Promise<string | null> {
     const session = this.session;
-    if (session === null || session.base_url !== this.configuredBaseUrl) return Promise.resolve(null);
+    if (this.disposed || session === null || session.base_url !== this.configuredBaseUrl) return Promise.resolve(null);
     const key = refreshKey(session);
     const inFlight = this.refreshes.get(key);
     if (inFlight !== undefined) return inFlight;
@@ -211,9 +253,9 @@ export class SessionManager {
 
     let response: HttpResponse | null = null;
     for (let attempt = 0; attempt <= REFRESH_RETRY_DELAYS_MS.length; attempt++) {
-      if (!this.isStoredSession(session)) return null;
+      if (this.disposed || !this.isStoredSession(session)) return null;
       if (attempt > 0) await this.wait(REFRESH_RETRY_DELAYS_MS[attempt - 1] ?? 0);
-      if (!this.isStoredSession(session)) return null;
+      if (this.disposed || !this.isStoredSession(session)) return null;
       try {
         response = await this.transport({
           url: endpoint(baseUrl, '/v2/auth/token'),
@@ -222,11 +264,13 @@ export class SessionManager {
           body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refresh_token }),
         });
       } catch (error) {
+        if (this.disposed) return null;
         if (!(error instanceof NetworkError)) {
           throw new AuthRequestError('request_failed', 'The session could not be refreshed');
         }
         response = null;
       }
+      if (this.disposed) return null;
 
       if (response === null || isRetryableStatus(response.status)) {
         if (attempt < REFRESH_RETRY_DELAYS_MS.length) continue;
@@ -291,6 +335,7 @@ export class SessionManager {
   }
 
   private storeToken(token: TokenResponse, baseUrl: string, deviceName: string, active: boolean): void {
+    if (this.disposed) return;
     const stored: PersistedSession = {
       v: 1,
       base_url: baseUrl,
@@ -347,6 +392,7 @@ export class SessionManager {
   }
 
   private writeSecret(value: string): void {
+    if (this.disposed) return;
     try {
       this.secrets.set(this.secretName, value);
     } catch {
@@ -355,6 +401,7 @@ export class SessionManager {
   }
 
   private clearSession(state: SessionState, active: boolean): void {
+    if (this.disposed) return;
     this.writeSecret('');
     if (!active) return;
     this.session = null;
@@ -363,12 +410,18 @@ export class SessionManager {
   }
 
   private wait(ms: number): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     return new Promise((resolve) => {
-      this.clock.setTimeout(resolve, ms);
+      const handle = this.clock.setTimeout(() => {
+        this.retryWaits.delete(handle);
+        resolve();
+      }, ms);
+      this.retryWaits.set(handle, resolve);
     });
   }
 
   private setState(state: SessionState): void {
+    if (this.disposed) return;
     this.state = state;
     for (const listener of this.listeners) listener(state);
   }

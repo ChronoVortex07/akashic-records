@@ -7,27 +7,41 @@ import { endpoint } from '../client/url';
 type RequestResult = { ok: true; response: HttpResponse } | { ok: false; message: string };
 
 export class DevicesModal extends Modal {
+  private generation = 0;
+  private active = false;
+
   constructor(
     app: App,
     private readonly baseUrl: string,
     private readonly sessions: SessionManager,
     private readonly transport: HttpTransport,
+    private readonly onClosed: () => void = () => undefined,
   ) {
     super(app);
   }
 
   override onOpen(): void {
+    this.active = true;
+    const generation = ++this.generation;
     this.setTitle('Signed-in devices');
     this.contentEl.setText('Loading devices…');
-    void this.refresh();
+    void this.refresh(generation);
   }
 
   override onClose(): void {
+    this.active = false;
+    this.generation++;
     this.contentEl.empty();
+    this.onClosed();
   }
 
-  private async refresh(): Promise<void> {
-    const result = await this.request('GET', '/v2/devices');
+  private isActive(generation: number): boolean {
+    return this.active && generation === this.generation;
+  }
+
+  private async refresh(generation: number): Promise<void> {
+    const result = await this.request('GET', '/v2/devices', generation);
+    if (result === null || !this.isActive(generation)) return;
     if (!result.ok) {
       this.showError(result.message);
       return;
@@ -41,10 +55,10 @@ export class DevicesModal extends Modal {
       this.showError('Could not load signed-in devices. Try again.');
       return;
     }
-    this.renderDevices(parsed.value.devices);
+    this.renderDevices(parsed.value.devices, generation);
   }
 
-  private renderDevices(devices: DeviceInfo[]): void {
+  private renderDevices(devices: DeviceInfo[], generation: number): void {
     this.contentEl.empty();
     const errorEl = this.contentEl.createDiv({ cls: 'akashic-error' });
     if (devices.length === 0) {
@@ -57,15 +71,17 @@ export class DevicesModal extends Modal {
         .setDesc(`${platformLabel(device.platform)} · Last seen ${formatLastSeen(device.last_seen_at)}`);
       if (!device.current) {
         setting.addButton((button) => button.setButtonText('Sign out').onClick(async () => {
+          if (!this.isActive(generation)) return;
           button.setDisabled(true);
           errorEl.setText('');
-          const result = await this.request('DELETE', `/v2/devices/${encodeURIComponent(device.id)}`);
+          const result = await this.request('DELETE', `/v2/devices/${encodeURIComponent(device.id)}`, generation);
+          if (result === null || !this.isActive(generation)) return;
           if (!result.ok || result.response.status !== 200) {
             errorEl.setText(result.ok ? 'Could not sign out that device. Try again.' : result.message);
             button.setDisabled(false);
             return;
           }
-          await this.refresh();
+          await this.refresh(generation);
         }));
       }
     }
@@ -76,13 +92,17 @@ export class DevicesModal extends Modal {
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
   }
 
-  private async request(method: 'GET' | 'DELETE', path: string): Promise<RequestResult> {
+  private async request(method: 'GET' | 'DELETE', path: string, generation: number): Promise<RequestResult | null> {
+    if (!this.isActive(generation)) return null;
     try {
-      let token = await this.sessions.getAccessToken();
+      let token = await this.sessions.getAccessToken(this.baseUrl);
+      if (!this.isActive(generation)) return null;
       if (token === null) return { ok: false, message: 'Sign in to view your devices.' };
       let response = await this.send(method, path, token);
+      if (!this.isActive(generation)) return null;
       if (response.status === 401) {
-        token = await this.sessions.onUnauthorized();
+        token = await this.sessions.onUnauthorized(this.baseUrl);
+        if (!this.isActive(generation)) return null;
         if (token === null) return { ok: false, message: 'Sign in again to view your devices.' };
         response = await this.send(method, path, token);
       }

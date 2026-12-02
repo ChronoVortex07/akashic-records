@@ -122,6 +122,41 @@ describe('session secret names', () => {
 });
 
 describe('SignInFlow', () => {
+  it('does not persist or open a browser when disposed during PKCE generation', async () => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    const sessions = newConfiguredManager(vi.fn(), secrets, clock);
+    const open = vi.fn();
+    const flow = new SignInFlow(sessions, secrets, ID, clock, open);
+    const begin = flow.begin(BASE, 'iPad', 'ios');
+    flow.dispose();
+    await begin;
+    await flow.begin(BASE, 'iPad', 'ios');
+    expect(secrets.writes).toHaveLength(0);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'invalid_grant', 'network failure'] as const)('ignores exchange %s after the flow alone is disposed', async (outcome) => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    const answer = deferred<HttpResponse>();
+    const requests = responseTransport(() => answer.promise);
+    const sessions = newConfiguredManager(requests.transport, secrets, clock);
+    const flow = new SignInFlow(sessions, secrets, ID, clock, vi.fn());
+    await flow.begin(BASE, 'iPad', 'ios');
+    const completion = flow.completeFromTypedCode(CODE);
+    const writes = secrets.writes.length;
+    const state = sessions.getState();
+    flow.dispose();
+    if (outcome === 'network failure') answer.reject(new NetworkError('offline'));
+    else answer.resolve(outcome === 'success' ? json(200, tokenResponse()) : json(400, errorBody(outcome)));
+    await expect(completion).resolves.toBe(state);
+    await flow.completeFromTypedCode(CODE);
+    expect(requests.calls).toHaveLength(1);
+    expect(secrets.writes).toHaveLength(writes);
+    expect(sessions.getState()).toBe(state);
+  });
+
   it.each(['success', 'invalid_grant', 'session_revoked'] as const)(
     'replaces the stored session when a refresh finishes with %s during the current sign-in',
     async (outcome) => {
@@ -133,7 +168,7 @@ describe('SignInFlow', () => {
       let count = 0;
       const requests = responseTransport(() => ++count === 1 ? refreshAnswer.promise : exchangeAnswer.promise);
       const sessions = newConfiguredManager(requests.transport, secrets, clock);
-      const refresh = sessions.getAccessToken();
+      const refresh = sessions.getAccessToken(BASE);
       const flow = new SignInFlow(sessions, secrets, ID, clock, vi.fn());
       await flow.begin(BASE, 'iPad', 'ios');
       const exchange = flow.completeFromTypedCode(CODE);
@@ -150,7 +185,7 @@ describe('SignInFlow', () => {
       await expect(exchange).resolves.toMatchObject({ kind: 'signed_in' });
       expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession());
       expect(secrets.get(pendingSecretName(ID))).toBe('');
-      await expect(sessions.getAccessToken()).resolves.toBe(ACCESS_1);
+      await expect(sessions.getAccessToken(BASE)).resolves.toBe(ACCESS_1);
       expect(requests.calls).toHaveLength(2);
     },
   );
@@ -220,7 +255,7 @@ describe('SignInFlow', () => {
         expect(secrets.writes).toHaveLength(writesAfter);
         expect(sessions.getState()).toBe(newerState);
         expect(listener).toHaveBeenCalledExactlyOnceWith(newerState);
-        await expect(sessions.getAccessToken()).resolves.toBe(ACCESS_2);
+        await expect(sessions.getAccessToken(baseUrl)).resolves.toBe(ACCESS_2);
         expect(requests.calls).toHaveLength(2);
       },
     );
@@ -330,6 +365,7 @@ describe('SignInFlow', () => {
       return json(200, tokenResponse());
     });
     const freshSessions = new SessionManager(exchange.transport, secrets, ID, clock);
+    freshSessions.configure(BASE);
     const fresh = new SignInFlow(freshSessions, secrets, ID, clock, (url) => opened.push(url));
     const state = await fresh.completeFromRedirect({ code: CODE, state: pendingState(opened[0] ?? '') });
 
@@ -435,7 +471,7 @@ describe('SignInFlow', () => {
         platform: 'ios',
       }),
     );
-    const flow = new SignInFlow(new SessionManager(vi.fn(), secrets, ID, clock), secrets, ID, clock, vi.fn());
+    const flow = new SignInFlow(newConfiguredManager(vi.fn(), secrets, clock), secrets, ID, clock, vi.fn());
 
     await expect(flow.completeFromRedirect({ code: CODE, state: 's'.repeat(32) })).rejects.toThrowError(
       'The pending sign-in has expired',
@@ -495,6 +531,55 @@ describe('SignInFlow', () => {
 });
 
 describe('SessionManager', () => {
+  it.each(['stored', 'cached', 'refreshing'] as const)('returns no token or refresh for a mismatched request URL with a %s token', async (phase) => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    secrets.set(sessionSecretName(ID), persistedSession());
+    const answer = deferred<HttpResponse>();
+    const requests = responseTransport(() => phase === 'refreshing' ? answer.promise : json(200, tokenResponse()));
+    const manager = newConfiguredManager(requests.transport, secrets, clock);
+    let refresh: Promise<string | null> | undefined;
+    if (phase === 'cached') await manager.getAccessToken(BASE);
+    if (phase === 'refreshing') refresh = manager.getAccessToken(BASE);
+    const count = requests.calls.length;
+    await expect(manager.getAccessToken(OTHER_BASE)).resolves.toBeNull();
+    await expect(manager.onUnauthorized(OTHER_BASE)).resolves.toBeNull();
+    expect(requests.calls).toHaveLength(count);
+    answer.resolve(json(200, tokenResponse()));
+    if (refresh) await refresh;
+    await expect(manager.getAccessToken(` ${BASE}/// `)).resolves.toBe(ACCESS_1);
+    expect(requests.calls.every((request) => request.url === `${BASE}/v2/auth/token`)).toBe(true);
+  });
+
+  it.each(['success', 'invalid_grant', 'session_revoked', 'network failure'] as const)('ignores a refresh %s after disposal and drops listeners', async (outcome) => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    secrets.set(sessionSecretName(ID), persistedSession());
+    const answer = deferred<HttpResponse>();
+    const requests = responseTransport(() => answer.promise);
+    const manager = newConfiguredManager(requests.transport, secrets, clock);
+    const listener = vi.fn();
+    manager.subscribe(listener);
+    const state = manager.getState();
+    const writes = secrets.writes.length;
+    const refresh = manager.getAccessToken(BASE);
+    manager.dispose();
+    manager.dispose();
+    manager.configure(OTHER_BASE);
+    if (outcome === 'network failure') answer.reject(new NetworkError('offline'));
+    else answer.resolve(outcome === 'success' ? json(200, tokenResponse()) : json(401, errorBody(outcome)));
+    await expect(refresh).resolves.toBeNull();
+    await manager.signOut();
+    await expect(manager.getAccessToken(BASE)).resolves.toBeNull();
+    await expect(manager.onUnauthorized(BASE)).resolves.toBeNull();
+    expect(requests.calls).toHaveLength(1);
+    expect(secrets.writes).toHaveLength(writes);
+    expect(manager.getState()).toBe(state);
+    expect(listener).not.toHaveBeenCalled();
+    expect(clock.timers.size).toBe(0);
+    expect((manager as unknown as { listeners: Set<unknown> }).listeners.size).toBe(0);
+  });
+
   it.each(['missing', 'different verifier'] as const)('rejects an exchange with a %s pending flow', async (pending) => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
@@ -524,7 +609,7 @@ describe('SessionManager', () => {
 
     await expect(exchange).resolves.toMatchObject({ kind: 'signed_in' });
     expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession());
-    await expect(manager.getAccessToken()).resolves.toBe(ACCESS_1);
+    await expect(manager.getAccessToken(BASE)).resolves.toBe(ACCESS_1);
     expect(requests.calls).toHaveLength(1);
   });
 
@@ -538,9 +623,9 @@ describe('SessionManager', () => {
     const manager = newConfiguredManager(requests.transport, secrets, clock);
     await manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
 
-    const forced = manager.onUnauthorized();
-    const proactive = manager.getAccessToken();
-    const anotherForced = manager.onUnauthorized();
+    const forced = manager.onUnauthorized(BASE);
+    const proactive = manager.getAccessToken(BASE);
+    const anotherForced = manager.onUnauthorized(BASE);
     expect(proactive).toBe(forced);
     expect(requests.calls).toHaveLength(2);
     answer.resolve(json(200, tokenResponse(ACCESS_2, REFRESH_2)));
@@ -562,7 +647,7 @@ describe('SessionManager', () => {
     });
     const manager = newConfiguredManager(requests.transport, secrets, clock);
     await manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
-    const first = manager.onUnauthorized();
+    const first = manager.onUnauthorized(BASE);
     await settle();
     clock.advance(1_000);
     await settle();
@@ -572,7 +657,7 @@ describe('SessionManager', () => {
     expect(manager.getState().kind).toBe('signed_in');
 
     clock.advance(31_000);
-    await expect(manager.getAccessToken()).resolves.toBe(outcome === 'success' ? ACCESS_2 : null);
+    await expect(manager.getAccessToken(BASE)).resolves.toBe(outcome === 'success' ? ACCESS_2 : null);
     expect(requests.calls.slice(1).map((request) => JSON.parse(request.body ?? ''))).toEqual(
       Array.from({ length: 4 }, () => ({ grant_type: 'refresh_token', refresh_token: REFRESH_1 })),
     );
@@ -598,12 +683,12 @@ describe('SessionManager', () => {
     exchangeAnswer.resolve(json(200, tokenResponse()));
     await expect(exchange).resolves.toMatchObject({ kind: 'signed_in' });
     manager.configure(`${BASE}/`);
-    await expect(manager.getAccessToken()).resolves.toBe(ACCESS_1);
+    await expect(manager.getAccessToken(BASE)).resolves.toBe(ACCESS_1);
     expect(requests.calls).toHaveLength(1);
 
-    const refresh = manager.onUnauthorized();
+    const refresh = manager.onUnauthorized(BASE);
     manager.configure(BASE);
-    const joined = manager.getAccessToken();
+    const joined = manager.getAccessToken(BASE);
     refreshAnswer.resolve(json(200, tokenResponse(ACCESS_2, REFRESH_2)));
     await expect(Promise.all([refresh, joined])).resolves.toEqual([ACCESS_2, ACCESS_2]);
     expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession(REFRESH_2));
@@ -619,7 +704,7 @@ describe('SessionManager', () => {
     let count = 0;
     const requests = responseTransport(() => ++count === 1 ? answer.promise : json(200, tokenResponse()));
     const manager = newConfiguredManager(requests.transport, secrets, clock);
-    const first = manager.getAccessToken();
+    const first = manager.getAccessToken(BASE);
     manager.configure(OTHER_BASE);
     const listener = vi.fn();
     manager.subscribe(listener);
@@ -629,9 +714,9 @@ describe('SessionManager', () => {
     expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession(REFRESH_2));
     expect(manager.getState()).toEqual({ kind: 'signed_out' });
     expect(listener).not.toHaveBeenCalled();
-    await expect(manager.getAccessToken()).resolves.toBeNull();
+    await expect(manager.getAccessToken(BASE)).resolves.toBeNull();
     manager.configure(BASE);
-    await expect(manager.getAccessToken()).resolves.toBe(ACCESS_1);
+    await expect(manager.getAccessToken(BASE)).resolves.toBe(ACCESS_1);
     expect(requests.calls.map((request) => request.url)).toEqual([`${BASE}/v2/auth/token`, `${BASE}/v2/auth/token`]);
     expect(JSON.parse(requests.calls[1]?.body ?? '')).toEqual({ grant_type: 'refresh_token', refresh_token: REFRESH_2 });
   });
@@ -643,10 +728,10 @@ describe('SessionManager', () => {
     const answer = deferred<HttpResponse>();
     const requests = responseTransport(() => answer.promise);
     const manager = newConfiguredManager(requests.transport, secrets, clock);
-    const first = manager.getAccessToken();
+    const first = manager.getAccessToken(BASE);
     manager.configure(OTHER_BASE);
     manager.configure(BASE);
-    const second = manager.getAccessToken();
+    const second = manager.getAccessToken(BASE);
     expect(requests.calls).toHaveLength(1);
     answer.resolve(json(200, tokenResponse(ACCESS_2, REFRESH_2)));
     await expect(Promise.all([first, second])).resolves.toEqual([ACCESS_2, ACCESS_2]);
@@ -659,7 +744,7 @@ describe('SessionManager', () => {
     secrets.set(sessionSecretName(ID), persistedSession());
     const answer = deferred<HttpResponse>();
     const manager = newConfiguredManager(responseTransport(() => answer.promise).transport, secrets, clock);
-    const first = manager.getAccessToken();
+    const first = manager.getAccessToken(BASE);
     manager.configure(OTHER_BASE);
     const listener = vi.fn();
     manager.subscribe(listener);
@@ -677,7 +762,7 @@ describe('SessionManager', () => {
     secrets.set(sessionSecretName(ID), persistedSession());
     const answer = deferred<HttpResponse>();
     const manager = newConfiguredManager(responseTransport(() => answer.promise).transport, secrets, clock);
-    const first = manager.getAccessToken();
+    const first = manager.getAccessToken(BASE);
     const state = manager.getState();
     const replacement = persistedSession(REFRESH_2);
     secrets.set(sessionSecretName(ID), replacement);
@@ -704,13 +789,13 @@ describe('SessionManager', () => {
         let count = 0;
         const requests = responseTransport(() => ++count === 1 ? answer.promise : json(200, tokenResponse(ACCESS_2, REFRESH_2)));
         const manager = newConfiguredManager(requests.transport, secrets, clock);
-        const first = operation === 'refresh' ? manager.getAccessToken() : manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
+        const first = operation === 'refresh' ? manager.getAccessToken(BASE) : manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
         manager.configure(baseUrl);
         secrets.set(pendingSecretName(ID), persistedPending(clock, baseUrl, 't'.repeat(32)));
         const newState = await manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
         expect(newState.kind).toBe('signed_in');
         secrets.set(pendingSecretName(ID), '');
-        await expect(manager.getAccessToken()).resolves.toBe(ACCESS_2);
+        await expect(manager.getAccessToken(baseUrl)).resolves.toBe(ACCESS_2);
         const listener = vi.fn();
         manager.subscribe(listener);
         answer.resolve(outcome === 'success' ? json(200, tokenResponse()) : json(401, errorBody(outcome)));
@@ -720,7 +805,7 @@ describe('SessionManager', () => {
         expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession(REFRESH_2, baseUrl));
         expect(manager.getState()).toBe(newState);
         expect(listener).not.toHaveBeenCalled();
-        await expect(manager.getAccessToken()).resolves.toBe(ACCESS_2);
+        await expect(manager.getAccessToken(baseUrl)).resolves.toBe(ACCESS_2);
         expect(requests.calls).toHaveLength(2);
       });
     });
@@ -732,7 +817,7 @@ describe('SessionManager', () => {
       secrets.set(pendingSecretName(ID), persistedPending(clock));
       const answer = deferred<HttpResponse>();
       const manager = newConfiguredManager(responseTransport(() => answer.promise).transport, secrets, clock);
-      const first = operation === 'refresh' ? manager.getAccessToken() : manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
+      const first = operation === 'refresh' ? manager.getAccessToken(BASE) : manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
       await manager.signOut();
       secrets.set(pendingSecretName(ID), '');
       answer.resolve(json(200, tokenResponse()));
@@ -753,7 +838,7 @@ describe('SessionManager', () => {
     answer.resolve(json(200, tokenResponse()));
     await expect(first).resolves.toEqual({ kind: 'signed_out' });
     expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession());
-    await expect(manager.getAccessToken()).resolves.toBeNull();
+    await expect(manager.getAccessToken(BASE)).resolves.toBeNull();
     manager.configure(BASE);
     expect(manager.getState().kind).toBe('signed_in');
   });
@@ -771,8 +856,8 @@ describe('SessionManager', () => {
     const manager = newConfiguredManager(requests.transport, secrets, clock);
     await manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
 
-    expect(await manager.getAccessToken()).toBe(ACCESS_1);
-    expect(await manager.onUnauthorized()).toBe(ACCESS_2);
+    expect(await manager.getAccessToken(BASE)).toBe(ACCESS_1);
+    expect(await manager.onUnauthorized(BASE)).toBe(ACCESS_2);
     expect(requests.calls).toHaveLength(2);
   });
 
@@ -790,8 +875,8 @@ describe('SessionManager', () => {
     const manager = newConfiguredManager(requests.transport, secrets, clock);
     await manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
 
-    const first = manager.onUnauthorized();
-    const second = manager.onUnauthorized();
+    const first = manager.onUnauthorized(BASE);
+    const second = manager.onUnauthorized(BASE);
     expect(requests.calls).toHaveLength(2);
     refreshAnswer.resolve(json(200, tokenResponse(ACCESS_2, REFRESH_2)));
 
@@ -807,8 +892,8 @@ describe('SessionManager', () => {
     const requests = responseTransport(() => answer.promise);
     const manager = newConfiguredManager(requests.transport, secrets, clock);
 
-    const first = manager.getAccessToken();
-    const second = manager.getAccessToken();
+    const first = manager.getAccessToken(BASE);
+    const second = manager.getAccessToken(BASE);
     expect(requests.calls).toHaveLength(1);
     answer.resolve(json(200, tokenResponse(ACCESS_1, REFRESH_2)));
 
@@ -830,7 +915,7 @@ describe('SessionManager', () => {
     const requests = responseTransport(() => json(200, tokenResponse(ACCESS_2, REFRESH_2)));
     const manager = newConfiguredManager(requests.transport, secrets, clock);
 
-    const access = await manager.getAccessToken().then((value) => {
+    const access = await manager.getAccessToken(BASE).then((value) => {
       events.push(`resolved-${value === ACCESS_2 ? 'new-access' : 'wrong-access'}`);
       return value;
     });
@@ -856,7 +941,7 @@ describe('SessionManager', () => {
     });
     const manager = newConfiguredManager(requests.transport, secrets, clock);
 
-    const access = manager.getAccessToken();
+    const access = manager.getAccessToken(BASE);
     await settle();
     expect(requests.calls).toHaveLength(1);
     clock.advance(999);
@@ -892,7 +977,7 @@ describe('SessionManager', () => {
     });
     const manager = newConfiguredManager(requests.transport, secrets, clock);
 
-    const access = manager.getAccessToken();
+    const access = manager.getAccessToken(BASE);
     await settle();
     clock.advance(1_000);
     await settle();
@@ -916,7 +1001,7 @@ describe('SessionManager', () => {
     );
     const manager = newConfiguredManager(requests.transport, secrets, clock);
 
-    await expect(manager.getAccessToken()).resolves.toBeNull();
+    await expect(manager.getAccessToken(BASE)).resolves.toBeNull();
     expect(manager.getState()).toEqual({ kind: 'revoked', message: 'This device session has been revoked.' });
     expect(JSON.stringify(manager.getState())).not.toContain(REFRESH_1);
     expect(secrets.get(sessionSecretName(ID))).toBe('');
@@ -929,7 +1014,7 @@ describe('SessionManager', () => {
     const requests = responseTransport(() => json(400, errorBody('invalid_grant')));
     const manager = newConfiguredManager(requests.transport, secrets, clock);
 
-    await expect(manager.getAccessToken()).resolves.toBeNull();
+    await expect(manager.getAccessToken(BASE)).resolves.toBeNull();
     expect(manager.getState()).toEqual({ kind: 'signed_out' });
     expect(secrets.get(sessionSecretName(ID))).toBe('');
   });
@@ -946,13 +1031,13 @@ describe('SessionManager', () => {
     const manager = newConfiguredManager(requests.transport, secrets, clock, `${OTHER_BASE}/`);
 
     expect(manager.getState()).toEqual({ kind: 'signed_out' });
-    await expect(manager.getAccessToken()).resolves.toBeNull();
+    await expect(manager.getAccessToken(BASE)).resolves.toBeNull();
     expect(requests.calls).toHaveLength(0);
     expect(secrets.get(sessionSecretName(ID))).toBe(original);
 
     manager.configure(`${BASE}/`);
     expect(manager.getState()).toMatchObject({ kind: 'signed_in' });
-    await expect(manager.getAccessToken()).resolves.toBe(ACCESS_1);
+    await expect(manager.getAccessToken(BASE)).resolves.toBe(ACCESS_1);
     expect(requests.calls).toHaveLength(1);
   });
 

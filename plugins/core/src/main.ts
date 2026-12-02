@@ -1,4 +1,4 @@
-import { Notice, Plugin } from 'obsidian';
+import { Notice, Plugin, type Modal } from 'obsidian';
 import { AuthRequestError, SessionManager, type SecretStore, type SessionState } from './account/session';
 import { SignInFlow } from './account/signin';
 import { ConnectionService, defaultClock, type ConnectionSnapshot } from './client/connection';
@@ -19,9 +19,13 @@ export default class AkashicRecordsPlugin extends Plugin {
   connection: ConnectionService = new ConnectionService(obsidianTransport);
   sessions!: SessionManager;
   private signInFlow!: SignInFlow;
+  private disposed = false;
+  private readonly accountModals = new Set<Modal>();
 
   override async onload(): Promise<void> {
-    this.settings = sanitizeSettings(await this.loadData());
+    const settings: unknown = await this.loadData();
+    if (this.disposed) return;
+    this.settings = sanitizeSettings(settings);
     const installId = this.getOrCreateInstallId();
     const secrets: SecretStore = {
       get: (name) => this.app.secretStorage.getSecret(name),
@@ -71,8 +75,12 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   override onunload(): void {
-    // Stops waiting on any request in flight and drops listeners; nothing keeps running.
+    this.disposed = true;
+    this.signInFlow?.dispose();
+    this.sessions?.dispose();
     this.connection.dispose();
+    for (const modal of this.accountModals) modal.close();
+    this.accountModals.clear();
   }
 
   private applyConnectionConfig(): void {
@@ -80,8 +88,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.connection.configure({
       baseUrl: this.settings.serviceUrl,
       timeoutMs: this.settings.timeoutSeconds * 1000,
-      getToken: () => this.sessions.getAccessToken(),
-      onUnauthorized: () => this.sessions.onUnauthorized(),
+      getToken: (baseUrl) => this.sessions.getAccessToken(baseUrl),
+      onUnauthorized: (baseUrl) => this.sessions.onUnauthorized(baseUrl),
     });
   }
 
@@ -96,67 +104,82 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   async updateSettings(patch: Partial<CoreSettings>): Promise<void> {
+    if (this.disposed) return;
     this.settings = sanitizeSettings({ ...this.settings, ...patch });
-    await this.saveData(this.settings);
     this.applyConnectionConfig();
+    await this.saveData(this.settings);
   }
 
   async signIn(): Promise<void> {
+    if (this.disposed) return;
     try {
       await this.signInFlow.begin(this.settings.serviceUrl, this.settings.deviceName, platformName());
     } catch (error) {
-      new Notice(signInFailureMessage(error));
+      if (!this.disposed) new Notice(signInFailureMessage(error));
     }
   }
 
   async signOut(): Promise<void> {
+    if (this.disposed) return;
     try {
       await this.sessions.signOut();
-      new Notice('Signed out.');
+      if (!this.disposed) new Notice('Signed out.');
     } catch {
-      new Notice('Obsidian could not clear the saved sign-in securely.');
+      if (!this.disposed) new Notice('Obsidian could not clear the saved sign-in securely.');
     }
   }
 
   openSignInCodeModal(): void {
-    new SignInCodeModal(this.app, this).open();
+    if (this.disposed) return;
+    const modal = new SignInCodeModal(this.app, this, () => this.accountModals.delete(modal));
+    this.accountModals.add(modal);
+    modal.open();
   }
 
   openDevicesModal(): void {
-    new DevicesModal(this.app, this.settings.serviceUrl, this.sessions, obsidianTransport).open();
+    if (this.disposed) return;
+    const modal = new DevicesModal(this.app, this.settings.serviceUrl, this.sessions, obsidianTransport,
+      () => this.accountModals.delete(modal));
+    this.accountModals.add(modal);
+    modal.open();
   }
 
   async completeSignInCode(code: string): Promise<string | null> {
+    if (this.disposed) return null;
     try {
       const state = await this.signInFlow.completeFromTypedCode(code);
       return this.finishSignIn(state);
     } catch (error) {
-      return signInFailureMessage(error);
+      return this.disposed ? null : signInFailureMessage(error);
     }
   }
 
   async testConnection(options: { notify?: boolean } = {}): Promise<ConnectionSnapshot> {
     const result = await this.connection.test();
-    if (options.notify) new Notice(noticeText(result));
+    if (options.notify && !this.disposed) new Notice(noticeText(result));
     return result;
   }
 
   async activateView(): Promise<void> {
+    if (this.disposed) return;
     const { workspace } = this.app;
     let leaf = workspace.getLeavesOfType(VIEW_TYPE_CONNECTION)[0];
     if (!leaf) {
       leaf = workspace.getRightLeaf(false) ?? workspace.getLeaf(true);
       await leaf.setViewState({ type: VIEW_TYPE_CONNECTION, active: true });
     }
+    if (this.disposed) return;
     await workspace.revealLeaf(leaf);
   }
 
   private async completeSignInRedirect(params: { code?: string; state?: string }): Promise<void> {
+    if (this.disposed) return;
     try {
       const state = await this.signInFlow.completeFromRedirect(params);
       const failure = this.finishSignIn(state);
       if (failure !== null) new Notice(failure);
     } catch (error) {
+      if (this.disposed) return;
       if (error instanceof Error && error.message === 'Sign-in link did not match the pending request') {
         new Notice('This sign-in link is not from this device. Start signing in again.');
         return;
@@ -166,6 +189,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private finishSignIn(state: SessionState): string | null {
+    if (this.disposed) return null;
     if (state.kind !== 'signed_in') return 'Sign-in could not be completed. Start signing in again.';
     const email = state.user.email === null ? '' : ` (${state.user.email})`;
     new Notice(`Signed in as ${state.user.display_name}${email} on ${this.settings.deviceName}.`);
@@ -176,6 +200,7 @@ export default class AkashicRecordsPlugin extends Plugin {
 function signInFailureMessage(error: unknown): string {
   if (error instanceof NetworkError) return 'Could not reach the service. Check your connection and try again.';
   if (error instanceof AuthRequestError) {
+    if (error.code === 'service_url_changed') return 'The service URL changed after you started signing in. Sign in again.';
     if (error.code === 'invalid_grant') return 'This sign-in code is invalid or has expired. Start signing in again.';
     if (error.code === 'not_configured') return 'Enter the service URL in settings first.';
     if (error.code === 'no_pending_signin') return 'Start signing in before entering a code.';

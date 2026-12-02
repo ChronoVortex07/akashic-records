@@ -52,9 +52,9 @@ export interface ConnectionConfig {
   baseUrl: string;
   timeoutMs: number;
   /** Read at check time so the credential is never held in long-lived state. */
-  getToken: () => Promise<string | null>;
+  getToken: (baseUrl: string) => Promise<string | null>;
   /** Refresh after one rejected access token. The returned token is retried once. */
-  onUnauthorized: () => Promise<string | null>;
+  onUnauthorized: (baseUrl: string) => Promise<string | null>;
 }
 
 export interface Clock {
@@ -116,6 +116,7 @@ export class ConnectionService {
   }
 
   subscribe(listener: (s: ConnectionSnapshot) => void): () => void {
+    if (this.disposed) return () => undefined;
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -210,6 +211,10 @@ export class ConnectionService {
     config: ConnectionConfig,
     timeoutMs: number,
   ): Promise<CheckResult> {
+    const generation = this.generation;
+    const ensureActive = (): void => {
+      if (this.disposed || generation !== this.generation) throw new Cancelled();
+    };
     let rejectWait: (e: Error) => void = () => undefined;
     const wait = new Promise<never>((_, reject) => {
       rejectWait = reject;
@@ -219,6 +224,7 @@ export class ConnectionService {
     this.abortWait = () => rejectWait(new Cancelled());
 
     const send = (request: HttpRequest): Promise<HttpResponse> => {
+      ensureActive();
       const pending = this.transport(request);
       pending.catch(() => undefined); // a late failure after timeout/cancel is expected, not unhandled
       return Promise.race([pending, wait]);
@@ -226,7 +232,8 @@ export class ConnectionService {
     const tokens: string[] = [];
 
     try {
-      let token = await Promise.race([config.getToken(), wait]);
+      let token = await Promise.race([config.getToken(baseUrl), wait]);
+      ensureActive();
       if (token === null) return { outcome: notSignedIn(), tokens };
       tokens.push(token);
 
@@ -234,7 +241,9 @@ export class ConnectionService {
         const result = await this.checkWithToken(baseUrl, token, send);
         if (!('unauthorized' in result)) return { ...result, tokens };
         if (attempt === 1) return { outcome: describeHttpFailure(result.unauthorized), tokens };
-        token = await Promise.race([config.onUnauthorized(), wait]);
+        ensureActive();
+        token = await Promise.race([config.onUnauthorized(baseUrl), wait]);
+        ensureActive();
         if (token === null) return { outcome: describeHttpFailure(result.unauthorized), tokens };
         tokens.push(token);
       }

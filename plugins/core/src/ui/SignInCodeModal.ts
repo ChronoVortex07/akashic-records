@@ -2,14 +2,17 @@ import { Modal, Setting, type App } from 'obsidian';
 import type AkashicRecordsPlugin from '../main';
 
 export class SignInCodeModal extends Modal {
+  private generation = 0;
   constructor(
     app: App,
     private readonly plugin: AkashicRecordsPlugin,
+    private readonly onClosed: () => void = () => undefined,
   ) {
     super(app);
   }
 
   override onOpen(): void {
+    const generation = ++this.generation;
     this.setTitle('Enter sign-in code');
     this.contentEl.empty();
     this.contentEl.createEl('p', {
@@ -25,8 +28,10 @@ export class SignInCodeModal extends Modal {
         errorEl.setText('');
       }))
       .addButton((button) => button.setButtonText('Continue').setCta().onClick(async () => {
+        if (generation !== this.generation) return;
         button.setDisabled(true);
         const error = await this.plugin.completeSignInCode(code);
+        if (generation !== this.generation) return;
         if (error === null) {
           this.close();
           return;
@@ -37,6 +42,8 @@ export class SignInCodeModal extends Modal {
   }
 
   override onClose(): void {
+    this.generation++;
     this.contentEl.empty();
+    this.onClosed();
   }
 }
