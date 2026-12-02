@@ -4,10 +4,14 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { requestUrl } from 'obsidian';
 import {
   parseCapabilities,
+  parseCapabilitiesV2,
   parseConnectionTest,
   parseConnectionTestRequest,
+  parseDevices,
   parseErrorEnvelope,
   parseHealth,
+  parseMe,
+  parseTokenResponse,
   type Parsed,
 } from '../src/client/contract';
 import type { ConnectionSnapshot } from '../src/client/connection';
@@ -21,9 +25,13 @@ const EXAMPLES = join(__dirname, '../../../contracts/examples');
 const VALIDATORS: Record<string, (v: unknown) => Parsed<unknown>> = {
   HealthResponse: parseHealth,
   CapabilitiesResponse: parseCapabilities,
+  CapabilitiesV2: parseCapabilitiesV2,
   ConnectionTestRequest: parseConnectionTestRequest,
   ConnectionTestResponse: parseConnectionTest,
+  DevicesResponse: parseDevices,
   ErrorEnvelope: parseErrorEnvelope,
+  MeResponse: parseMe,
+  TokenResponse: parseTokenResponse,
 };
 const fixtures = (dir: string) =>
   readdirSync(dir)

@@ -8,8 +8,8 @@
 
 import {
   API_VERSION_HEADER,
-  CLIENT_API_VERSION,
   REQUIRED_CAPABILITY,
+  V1_API_VERSION,
   parseCapabilities,
   parseConnectionTest,
   parseErrorEnvelope,
@@ -235,7 +235,7 @@ export class ConnectionService {
     const headers = {
       Authorization: `Bearer ${token}`,
       Accept: 'application/json',
-      [API_VERSION_HEADER]: String(CLIENT_API_VERSION),
+      [API_VERSION_HEADER]: String(V1_API_VERSION),
     };
 
     try {
@@ -244,11 +244,11 @@ export class ConnectionService {
       const caps = parseCapabilities(safeJson(capsResponse.text));
       if (!caps.ok) return { outcome: unexpectedResponse(caps.reason, capsResponse) };
       const { api, service, capabilities, auth } = caps.value;
-      if (api.version !== CLIENT_API_VERSION && !api.supported_versions.includes(CLIENT_API_VERSION)) {
+      if (api.version !== V1_API_VERSION && !api.supported_versions.includes(V1_API_VERSION)) {
         return {
           outcome: {
             kind: 'incompatible',
-            message: `The service speaks API v${api.version} (supports ${api.supported_versions.join(', ') || 'none'}); this plugin speaks v${CLIENT_API_VERSION}`,
+            message: `The service speaks API v${api.version} (supports ${api.supported_versions.join(', ') || 'none'}); this plugin speaks v${V1_API_VERSION}`,
             hint: 'Update the plugin or the service so they share an API version.',
             requestId: capsResponse.headers['x-request-id'],
           },
@@ -358,7 +358,7 @@ export function describeHttpFailure(response: HttpResponse): Outcome {
     const supported = error.supported_versions?.join(', ') ?? 'unknown';
     return {
       kind: 'incompatible',
-      message: `The service does not support API v${CLIENT_API_VERSION} (supports: ${supported})`,
+      message: `The service does not support API v${V1_API_VERSION} (supports: ${supported})`,
       hint: 'Update the plugin or the service so they share an API version.',
       requestId,
     };

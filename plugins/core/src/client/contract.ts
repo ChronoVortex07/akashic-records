@@ -1,9 +1,10 @@
-// Wire contract for knowledge-api v1, mirrored from backend/src/knowledge_api/schemas.py.
+// Wire contracts for knowledge-api, mirrored from backend/src/knowledge_api/schemas.py.
 // Shared fixtures in contracts/examples are validated by BOTH sides (see tests).
 // Validators are deliberately lenient about unknown fields: an API *revision* may add
 // fields, and clients must ignore what they do not understand.
 
-export const CLIENT_API_VERSION = 1;
+export const CLIENT_API_VERSION = 2;
+export const V1_API_VERSION = 1;
 export const API_VERSION_HEADER = 'X-Knowledge-Api-Version';
 export const SERVICE_NAME = 'knowledge-api';
 export const REQUIRED_CAPABILITY = 'connection-test';
@@ -30,6 +31,50 @@ export interface CapabilitiesResponse {
   api: ApiInfo;
   capabilities: Capability[];
   auth: { token_id: string; token_name: string };
+}
+
+export interface UserInfo {
+  id: string;
+  email: string | null;
+  display_name: string;
+  role: 'owner' | 'admin' | 'member';
+}
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  platform: 'windows' | 'macos' | 'linux' | 'android' | 'ios';
+  created_at: string;
+  last_seen_at: string;
+  current: boolean;
+}
+
+export interface CapabilitiesV2 {
+  service: ServiceInfo;
+  api: ApiInfo;
+  capabilities: Capability[];
+  auth: {
+    user: UserInfo;
+    device_session_id: string;
+    device_name: string;
+  };
+}
+
+export interface TokenResponse {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+  device_session_id: string;
+  user: UserInfo;
+}
+
+export interface MeResponse {
+  user: UserInfo;
+  device: DeviceInfo;
+}
+
+export interface DevicesResponse {
+  devices: DeviceInfo[];
 }
 
 export interface ConnectionTestRequest {
@@ -62,6 +107,9 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 const isStr = (v: unknown, max = 256): v is string => typeof v === 'string' && v.length > 0 && v.length <= max;
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
 const isIntList = (v: unknown): v is number[] => Array.isArray(v) && v.length <= 64 && v.every(isInt);
+const isRole = (v: unknown): v is UserInfo['role'] => v === 'owner' || v === 'admin' || v === 'member';
+const isPlatform = (v: unknown): v is DeviceInfo['platform'] =>
+  v === 'windows' || v === 'macos' || v === 'linux' || v === 'android' || v === 'ios';
 
 const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
@@ -97,6 +145,129 @@ export function parseCapabilities(v: unknown): Parsed<CapabilitiesResponse> {
       auth: { token_id: auth.token_id, token_name: auth.token_name },
     },
   };
+}
+
+function parseUser(v: unknown): Parsed<UserInfo> {
+  if (
+    !isObj(v) ||
+    !isStr(v.id, 64) ||
+    (v.email !== null && !isStr(v.email, 254)) ||
+    !isStr(v.display_name, 256) ||
+    !isRole(v.role)
+  ) {
+    return fail('user: missing or malformed id, email, display_name or role');
+  }
+  return {
+    ok: true,
+    value: { id: v.id, email: v.email, display_name: v.display_name, role: v.role },
+  };
+}
+
+function parseDevice(v: unknown): Parsed<DeviceInfo> {
+  if (
+    !isObj(v) ||
+    !isStr(v.id, 64) ||
+    !isStr(v.name, 256) ||
+    !isPlatform(v.platform) ||
+    !isStr(v.created_at, 64) ||
+    !isStr(v.last_seen_at, 64) ||
+    typeof v.current !== 'boolean'
+  ) {
+    return fail('device: missing or malformed device fields');
+  }
+  return {
+    ok: true,
+    value: {
+      id: v.id,
+      name: v.name,
+      platform: v.platform,
+      created_at: v.created_at,
+      last_seen_at: v.last_seen_at,
+      current: v.current,
+    },
+  };
+}
+
+export function parseTokenResponse(v: unknown): Parsed<TokenResponse> {
+  if (
+    !isObj(v) ||
+    !isStr(v.access_token, 4096) ||
+    !isStr(v.refresh_token, 4096) ||
+    !isInt(v.expires_in) ||
+    v.expires_in <= 0 ||
+    !isStr(v.device_session_id, 64)
+  ) {
+    return fail('token: missing or malformed token fields');
+  }
+  const user = parseUser(v.user);
+  if (!user.ok) return fail(`token: ${user.reason}`);
+  return {
+    ok: true,
+    value: {
+      access_token: v.access_token,
+      refresh_token: v.refresh_token,
+      expires_in: v.expires_in,
+      device_session_id: v.device_session_id,
+      user: user.value,
+    },
+  };
+}
+
+export function parseCapabilitiesV2(v: unknown): Parsed<CapabilitiesV2> {
+  if (!isObj(v)) return fail('capabilities v2: not an object');
+  const { service, api, capabilities, auth } = v;
+  if (!isObj(service) || service.name !== SERVICE_NAME || !isStr(service.instance, 64) || !isStr(service.version, 64)) {
+    return fail('capabilities v2: missing or unrecognised service identity');
+  }
+  if (!isObj(api) || !isInt(api.version) || !isInt(api.revision) || !isIntList(api.supported_versions)) {
+    return fail('capabilities v2: missing or malformed api version');
+  }
+  if (!Array.isArray(capabilities) || capabilities.length > 256) {
+    return fail('capabilities v2: missing capability list');
+  }
+  const caps: Capability[] = [];
+  for (const capability of capabilities) {
+    if (!isObj(capability) || !isStr(capability.id, 64) || !isInt(capability.version)) {
+      return fail('capabilities v2: malformed capability entry');
+    }
+    caps.push({ id: capability.id, version: capability.version });
+  }
+  if (!isObj(auth) || !isStr(auth.device_session_id, 64) || !isStr(auth.device_name, 256)) {
+    return fail('capabilities v2: missing auth info');
+  }
+  const user = parseUser(auth.user);
+  if (!user.ok) return fail(`capabilities v2: ${user.reason}`);
+  return {
+    ok: true,
+    value: {
+      service: { name: SERVICE_NAME, instance: service.instance, version: service.version },
+      api: { version: api.version, revision: api.revision, supported_versions: [...api.supported_versions] },
+      capabilities: caps,
+      auth: { user: user.value, device_session_id: auth.device_session_id, device_name: auth.device_name },
+    },
+  };
+}
+
+export function parseMe(v: unknown): Parsed<MeResponse> {
+  if (!isObj(v)) return fail('me: not an object');
+  const user = parseUser(v.user);
+  if (!user.ok) return fail(`me: ${user.reason}`);
+  const device = parseDevice(v.device);
+  if (!device.ok) return fail(`me: ${device.reason}`);
+  return { ok: true, value: { user: user.value, device: device.value } };
+}
+
+export function parseDevices(v: unknown): Parsed<DevicesResponse> {
+  if (!isObj(v) || !Array.isArray(v.devices) || v.devices.length > 256) {
+    return fail('devices: missing or malformed device list');
+  }
+  const devices: DeviceInfo[] = [];
+  for (const value of v.devices) {
+    const device = parseDevice(value);
+    if (!device.ok) return fail(`devices: ${device.reason}`);
+    devices.push(device.value);
+  }
+  return { ok: true, value: { devices } };
 }
 
 export function parseConnectionTest(v: unknown): Parsed<ConnectionTestResponse> {
