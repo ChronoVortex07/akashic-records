@@ -85,7 +85,7 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
     const body = parseErrorEnvelope(await res.json());
     expect(res.status).toBe(400);
     expect(body.ok && body.value.error.code).toBe('unsupported_api_version');
-    expect(body.ok && body.value.error.supported_versions).toEqual([1]);
+    expect(body.ok && body.value.error.supported_versions).toEqual([1, 2]);
   });
 
   it('reports offline for an unreachable service and recovers', async () => {

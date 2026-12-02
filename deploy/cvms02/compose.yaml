@@ -2,8 +2,8 @@
 # Image is built from /srv/dev/worktrees/akashic-records/main/backend and tagged with the commit
 # (`docker build -t knowledge-api:<sha> backend`); bump KAPI_TAG in .env to roll.
 # No published ports: the gateway caddy (edge network) is the only way in, behind the Cloudflare
-# tunnel hostname knowledge-api.chronovortex.dev. The server reads /data read-only; device tokens
-# are managed with: docker compose run --rm tokens tokens create --name <device>
+# tunnel hostname knowledge-api.chronovortex.dev. The server writes SQLite under /data; the directory
+# must be writable by uid 1000. Admin commands use: docker compose run --rm tokens <command>
 name: akashic-records
 
 x-hardening: &hardening
@@ -12,17 +12,36 @@ x-hardening: &hardening
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
 
+x-kapi-environment: &kapi-environment
+  KAPI_INSTANCE_NAME: "${KAPI_INSTANCE_NAME:-cvms02}"
+  KAPI_LOG_LEVEL: "${KAPI_LOG_LEVEL:-INFO}"
+  KAPI_DATA_DIR: /data
+  KAPI_PUBLIC_URL: "${KAPI_PUBLIC_URL:-}"
+  KAPI_JOIN_MODE: "${KAPI_JOIN_MODE:-approval}"
+  KAPI_SECRET_KEY_FILE: "${KAPI_SECRET_KEY_FILE:-/run/secrets/kapi_secret_key}"
+  KAPI_EMAIL_BACKEND: "${KAPI_EMAIL_BACKEND:-disabled}"
+  KAPI_SMTP_HOST: "${KAPI_SMTP_HOST:-}"
+  KAPI_SMTP_PORT: "${KAPI_SMTP_PORT:-587}"
+  KAPI_SMTP_USERNAME: "${KAPI_SMTP_USERNAME:-}"
+  KAPI_SMTP_PASSWORD_FILE: "${KAPI_SMTP_PASSWORD_FILE:-/run/secrets/smtp_password}"
+  KAPI_SMTP_FROM: "${KAPI_SMTP_FROM:-}"
+  KAPI_SMTP_STARTTLS: "${KAPI_SMTP_STARTTLS:-true}"
+  KAPI_OIDC_PROVIDERS_FILE: "${KAPI_OIDC_PROVIDERS_FILE:-/config/oidc-providers.json}"
+  KAPI_CLIENT_IP_HEADER: "${KAPI_CLIENT_IP_HEADER:-}"
+  KAPI_TERMS_FILE: "${KAPI_TERMS_FILE:-}"
+  KAPI_PRIVACY_FILE: "${KAPI_PRIVACY_FILE:-}"
+
 services:
   knowledge-api:
     image: knowledge-api:${KAPI_TAG:?set KAPI_TAG in .env}
     pull_policy: never
     restart: unless-stopped
     user: "1000:1000"
-    environment:
-      KAPI_INSTANCE_NAME: ${KAPI_INSTANCE_NAME:-cvms02}
-      KAPI_LOG_LEVEL: ${KAPI_LOG_LEVEL:-INFO}
+    environment: *kapi-environment
     volumes:
-      - /srv/prod/data/akashic-records:/data:ro
+      - /srv/prod/data/akashic-records:/data
+      - /srv/prod/stacks/akashic-records/secrets:/run/secrets:ro
+      - /srv/prod/stacks/akashic-records/config:/config:ro
     networks:
       edge:
         aliases:
@@ -41,8 +60,11 @@ services:
     user: "1000:1000"
     entrypoint: ["python", "-m", "knowledge_api.cli"]
     network_mode: none
+    environment: *kapi-environment
     volumes:
       - /srv/prod/data/akashic-records:/data
+      - /srv/prod/stacks/akashic-records/secrets:/run/secrets:ro
+      - /srv/prod/stacks/akashic-records/config:/config:ro
     <<: *hardening
 
 networks:

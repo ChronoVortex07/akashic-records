@@ -12,10 +12,17 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
 
 - **A self-hosted server is required.** The plugin talks to an Akashic Records *knowledge service* that you run
   (this repository's `backend/`; see [Self-hosting](#self-hosting)). It is useless without one.
-- **Network use.** The plugin sends requests **only** to the service URL you configure, and only when you click
-  *Test connection* or run that command. Nothing runs in the background, and nothing goes to any third party.
-- **An access token is required.** Each device uses its own token, issued by your server. Tokens are stored in
-  Obsidian's secret storage on that device, never in your vault or in the plugin's settings file.
+- **An account on the operator's server is required.** Each device signs in to that account. Legacy v1 device
+  tokens continue to work only through milestone 4.
+- **What the server stores.** In milestone 1 it stores the account email and display name, sign-in identities,
+  device names/platforms/last-seen times, and audit events. Notes begin being stored on the server in milestone 2.
+- **The operator can read server-side notes.** Akashic Records is not end-to-end encrypted; once note sync arrives,
+  whoever operates the server can read notes stored there.
+- **Network use.** The plugin connects to the service URL you configure for sign-in, session refresh, API requests,
+  and later sync. A browser sign-in may also contact an identity provider configured by the operator. There is no
+  telemetry or advertising traffic.
+- **Device credentials are secret.** API v2 refresh credentials and legacy v1 tokens are stored in Obsidian's
+  device-local secret storage, never in the vault or the plugin settings file.
 - No telemetry, no ads, no payment. Free and open source under the [MIT license](LICENSE).
 
 ## Install
@@ -26,17 +33,26 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
 - **Manually**: download `akashic-records-<version>.zip` from [Releases](https://github.com/ChronoVortex07/akashic-records/releases)
   and put the `akashic-records` folder into `<vault>/.obsidian/plugins/`.
 
-Then follow the **[setup guide](docs/setup-guide.md)**: service URL, device token, *Test connection*.
+Then follow the **[setup guide](docs/setup-guide.md)** for account sign-in, or for the legacy v1 device-token flow
+that remains available until milestone 4.
 
 ## Self-hosting
 
-The knowledge service is a small FastAPI app shipped as a Docker image. It needs no database for now:
-device tokens live hashed in a file.
+The knowledge service is a small FastAPI app shipped as a Docker image. Accounts and sessions use SQLite under
+`/data`; legacy device tokens remain hashed in `tokens.json`.
 
 ```bash
 git clone https://github.com/ChronoVortex07/akashic-records && cd akashic-records/deploy
-cp .env.example .env && mkdir -p ../.local-data          # set KAPI_UID/KAPI_GID to `id -u` / `id -g`
-docker compose up -d --build                             # listens on 127.0.0.1:8792 only
+cp .env.example .env                                     # set KAPI_UID/KAPI_GID to `id -u` / `id -g`
+mkdir -p ../.local-data ../.local-secrets ../.local-config
+chmod 700 ../.local-data ../.local-secrets ../.local-config
+printf '[]\n' > ../.local-config/oidc-providers.json
+docker compose build
+docker compose run --rm -v ../.local-secrets:/run/secrets-write tokens \
+  secret init --path /run/secrets-write/kapi_secret_key
+docker compose run --rm tokens check-config
+docker compose up -d                                     # listens on 127.0.0.1:8792 only
+docker compose run --rm tokens admin create-owner --email owner@example.com --name Owner
 docker compose run --rm tokens tokens create --name my-laptop   # prints a device token once
 ```
 
@@ -51,7 +67,7 @@ documents the endpoints.
 |---|---|
 | `manifest.json`, `versions.json` | Plugin release metadata (read by Obsidian from the repository root) |
 | `plugins/core/` | The Obsidian plugin (TypeScript, desktop + mobile, Obsidian ≥ 1.11.4) |
-| `backend/` | `knowledge-api`: Python 3.13 / FastAPI service, device-token auth, operator CLI |
+| `backend/` | `knowledge-api`: Python 3.13 / FastAPI service, accounts, SQLite, legacy device-token auth, operator CLI |
 | `contracts/` | OpenAPI spec (generated, drift-tested) + JSON fixtures validated by both sides |
 | `deploy/` | Docker Compose for local use; `cvms02/` is the author's production stack, as an example |
 | `docs/` | [setup guide](docs/setup-guide.md) · [roadmap](docs/roadmap.md) · [decisions](docs/decisions.md) · [API contract](docs/api-contract.md) · [runbook](docs/deployment-runbook.md) · [test matrix](docs/test-matrix.md) · [licenses](docs/upstream-register.md) · [community directory](docs/community-directory.md) · [open questions](docs/open-questions.md) |

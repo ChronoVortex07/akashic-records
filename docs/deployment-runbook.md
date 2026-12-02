@@ -6,9 +6,17 @@ storage or a password manager. Never paste them into notes, chat, tickets, scree
 ## A. Local (any machine with Docker)
 
 ```bash
-cd deploy && cp .env.example .env        # set KAPI_UID/KAPI_GID to `id -u` / `id -g`
-mkdir -p ../.local-data
-docker compose up -d --build              # publishes 127.0.0.1:8792 only
+cd deploy && cp .env.example .env          # set KAPI_UID/KAPI_GID to `id -u` / `id -g`
+mkdir -p ../.local-data ../.local-secrets ../.local-config
+chmod 700 ../.local-data ../.local-secrets ../.local-config
+printf '[]\n' > ../.local-config/oidc-providers.json
+docker compose build
+# A separate writable alias exists only for this command; /run/secrets remains read-only.
+docker compose run --rm -v ../.local-secrets:/run/secrets-write tokens \
+  secret init --path /run/secrets-write/kapi_secret_key
+docker compose run --rm tokens check-config
+docker compose up -d                        # publishes 127.0.0.1:8792 only
+docker compose run --rm tokens admin create-owner --email owner@example.com --name Owner
 docker compose run --rm tokens tokens create --name windows-desktop
 curl -s http://127.0.0.1:8792/healthz     # {"status":"ok"}
 ```
@@ -17,7 +25,8 @@ In Obsidian on the same machine, use the service URL `http://127.0.0.1:8792` (ht
 
 ## B. cvms02 — stage the stack (private, no public route)
 
-Run as the `chronovortex` account from the worktree. Steps 1–5 change nothing that is reachable from outside.
+Run as the `chronovortex` account from the worktree. These staging commands change nothing that is reachable from
+outside; continue with **Accounts (API v2)** before starting the service.
 
 ```bash
 W=/srv/dev/worktrees/akashic-records/main; cd "$W"
@@ -27,15 +36,211 @@ docker build -t knowledge-api:$SHA backend                # 1. image tagged by c
 KAPI_TAG=$SHA /srv/bootstrap/scripts/validate-compose.sh deploy/cvms02/compose.yaml --prod
 /srv/bootstrap/scripts/verify-no-secrets-in-image.sh knowledge-api:$SHA
 
-S=/srv/prod/stacks/akashic-records; D=/srv/prod/data/akashic-records
-mkdir -p "$S" "$D" && chmod 700 "$D"                      # 2. stack + data dirs (data owned by uid 1000)
+S=/srv/prod/stacks/akashic-records
+install -d -m 0700 "$S"                                   # 2. stage stack files
 install -m 0644 deploy/cvms02/compose.yaml "$S/compose.yaml"
 install -m 0600 deploy/cvms02/.env.example "$S/.env"      # 3. then set KAPI_TAG=$SHA in $S/.env
 sed -i "s/^KAPI_TAG=.*/KAPI_TAG=$SHA/" "$S/.env"
-cd "$S" && docker compose up -d                           # 4. joins `edge`, publishes nothing
-docker compose ps                                         #    expect (healthy)
-docker compose run --rm tokens tokens list                # 5. token admin (no network)
 ```
+
+## Accounts (API v2)
+
+The commands below configure the staged cvms02 stack. They do not add public ingress; that remains the
+owner-gated step in section C.
+
+1. Create the stack-local secrets and config directories. The secrets directory must be mode `0700`, and it and
+   every secret file must be owned by uid 1000. Start with an empty provider list; `/config` is always mounted
+   read-only in the containers.
+
+   ```bash
+   S=/srv/prod/stacks/akashic-records; D=/srv/prod/data/akashic-records
+   install -d -m 0700 -o 1000 -g 1000 "$S/secrets" "$S/config"
+   printf '[]\n' > "$S/config/oidc-providers.json"
+   chown 1000:1000 "$S/config/oidc-providers.json"
+   chmod 0644 "$S/config/oidc-providers.json"
+   ```
+
+2. Create the mandatory service secret. The additional `/run/secrets-write` bind is writable for this one command
+   only; the `knowledge-api` and `tokens` service definitions keep `/run/secrets` read-only. `secret init` creates
+   exactly 32 random bytes with mode `0600`, refuses to overwrite, and prints only the path.
+
+   ```bash
+   cd "$S"
+   docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
+     secret init --path /run/secrets-write/kapi_secret_key
+   ```
+
+3. Make `/data` writable by uid 1000. SQLite creates `/data/akashic.db` and its `-wal` and `-shm` files, so making
+   only the database file writable is insufficient.
+
+   ```bash
+   install -d -m 0700 -o 1000 -g 1000 "$D"
+   chown -R 1000:1000 "$D"
+   chmod 0700 "$D"
+   ```
+
+4. Update the stack `.env`. Keep the client-IP header empty until the complete Cloudflare → gateway → app chain
+   has been measured. Until then all rate limits key on the gateway address and are global, which is acceptable
+   for a few users. Terms and privacy paths stay commented until their files exist under `$S/config`.
+
+   ```dotenv
+   KAPI_PUBLIC_URL=https://knowledge-api.chronovortex.dev
+   KAPI_JOIN_MODE=approval
+   KAPI_SECRET_KEY_FILE=/run/secrets/kapi_secret_key
+   KAPI_EMAIL_BACKEND=disabled
+   KAPI_OIDC_PROVIDERS_FILE=/config/oidc-providers.json
+   KAPI_CLIENT_IP_HEADER=
+   # KAPI_TERMS_FILE=/config/terms.md
+   # KAPI_PRIVACY_FILE=/config/privacy.md
+   ```
+
+5. Roll the image. Build and verify it from the worktree, update the staged tag, validate all configuration before
+   starting, then recreate the service. Startup applies database migrations before accepting traffic and logs only
+   the schema version.
+
+   ```bash
+   W=/srv/dev/worktrees/akashic-records/main; cd "$W"
+   scripts/check.sh
+   SHA=$(git rev-parse --short=12 HEAD)
+   docker build -t knowledge-api:$SHA backend
+   /srv/bootstrap/scripts/verify-no-secrets-in-image.sh knowledge-api:$SHA
+   sed -i "s/^KAPI_TAG=.*/KAPI_TAG=$SHA/" "$S/.env"
+   cd "$S"
+   docker compose run --rm tokens check-config
+   docker compose up -d
+   docker compose ps                                      # knowledge-api should be healthy
+   ```
+
+6. Create the sole owner with the owner's email. This command is idempotently protected: it refuses to create a
+   second owner. The printed value is the new account id, not a credential.
+
+   ```bash
+   cd "$S"
+   read -rp "Owner email: " OWNER_EMAIL
+   docker compose run --rm tokens admin create-owner --email "$OWNER_EMAIL" --name Owner
+   unset OWNER_EMAIL
+   ```
+
+7. Choose the join mode in `$S/.env`: `approval` (the recommended default) queues unknown identities for an
+   owner/admin decision; `invite` admits only invited addresses; `open` admits any successfully verified identity.
+   Apply a change with:
+
+   ```bash
+   sed -i 's/^KAPI_JOIN_MODE=.*/KAPI_JOIN_MODE=approval/' "$S/.env"  # or invite / open
+   cd "$S" && docker compose up -d --force-recreate knowledge-api
+   ```
+
+8. To enable Google sign-in, configure the Google OAuth consent screen and create a **Web application** OAuth
+   client. Its redirect URI must be exactly
+   `https://knowledge-api.chronovortex.dev/auth/oidc/google/callback`; request only the `openid email profile`
+   scopes. Store the client secret in its own file, then replace `GOOGLE_CLIENT_ID` below with the client id (the
+   client id is non-secret).
+
+   ```bash
+   umask 077
+   read -rsp "Google client secret: " GOOGLE_SECRET; printf '\n'
+   printf '%s' "$GOOGLE_SECRET" > "$S/secrets/google_client_secret"
+   unset GOOGLE_SECRET
+   chown 1000:1000 "$S/secrets/google_client_secret"
+   chmod 0600 "$S/secrets/google_client_secret"
+   cat > "$S/config/oidc-providers.json" <<'JSON'
+   [
+     {
+       "name": "google",
+       "display_name": "Google",
+       "issuer": "https://accounts.google.com",
+       "client_id": "GOOGLE_CLIENT_ID",
+       "client_secret_file": "/run/secrets/google_client_secret",
+       "trusted_for_linking": true,
+       "scopes": ["openid", "email", "profile"]
+     }
+   ]
+   JSON
+   chown 1000:1000 "$S/config/oidc-providers.json"
+   chmod 0644 "$S/config/oidc-providers.json"
+   cd "$S" && docker compose run --rm tokens check-config
+   docker compose up -d --force-recreate knowledge-api
+   ```
+
+   Use one distinct `client_secret_file` under `/run/secrets` for every additional OIDC provider.
+
+9. To enable email codes, first provision an SMTP sender and publish/verify SPF and DKIM for its sending domain.
+   Store its password separately, set the non-secret relay fields in `$S/.env`, validate, and recreate the service.
+
+   ```bash
+   umask 077
+   read -rsp "SMTP password: " SMTP_SECRET; printf '\n'
+   printf '%s' "$SMTP_SECRET" > "$S/secrets/smtp_password"
+   unset SMTP_SECRET
+   chown 1000:1000 "$S/secrets/smtp_password"
+   chmod 0600 "$S/secrets/smtp_password"
+   sed -i 's/^KAPI_EMAIL_BACKEND=.*/KAPI_EMAIL_BACKEND=smtp/' "$S/.env"
+   $EDITOR "$S/.env"  # set KAPI_SMTP_HOST, KAPI_SMTP_PORT, KAPI_SMTP_USERNAME, KAPI_SMTP_FROM, KAPI_SMTP_STARTTLS
+   cd "$S" && docker compose run --rm tokens check-config
+   docker compose up -d --force-recreate knowledge-api
+   ```
+
+10. Read account audit events as an owner/admin at
+    `https://knowledge-api.chronovortex.dev/admin/audit`. Application logs carry request/session identifiers and
+    status, but never credentials, codes, or note content.
+
+11. Sign out a lost device immediately. An owner/admin opens `/admin/users`, selects the user, and chooses **Sign
+    out everywhere**. A user can open `/account` and sign out their own device or all of their devices. This revokes
+    API v2 device sessions; legacy v1 tokens are managed separately with `tokens list` / `tokens revoke`.
+
+12. Rotate secrets one at a time, validate, and recreate `knowledge-api` so it rereads the files.
+
+    - Service secret:
+
+      ```bash
+      cd "$S"
+      docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
+        secret init --path /run/secrets-write/kapi_secret_key.next
+      mv "$S/secrets/kapi_secret_key.next" "$S/secrets/kapi_secret_key"
+      docker compose run --rm tokens check-config
+      docker compose up -d --force-recreate knowledge-api
+      ```
+
+      Rotation voids pending email codes and CSRF tokens for in-progress sign-in forms only. It does **not** revoke
+      API v2 access/refresh tokens or device sessions, v1 device tokens, web-session cookies, or the per-web-session
+      CSRF tokens (those use a database-stored session secret); it does not change accounts or stored data.
+
+    - SMTP password: rotate the credential at the SMTP provider, then install that same value and recreate the
+      service:
+
+      ```bash
+      umask 077
+      read -rsp "New SMTP password: " SMTP_SECRET; printf '\n'
+      printf '%s' "$SMTP_SECRET" > "$S/secrets/smtp_password.next"
+      unset SMTP_SECRET
+      chown 1000:1000 "$S/secrets/smtp_password.next"
+      chmod 0600 "$S/secrets/smtp_password.next"
+      mv "$S/secrets/smtp_password.next" "$S/secrets/smtp_password"
+      cd "$S" && docker compose run --rm tokens check-config
+      docker compose up -d --force-recreate knowledge-api
+      ```
+
+    - OIDC client secrets: rotate a provider at its issuer, set `OIDC_SECRET_FILE` to that provider's configured
+      file name, and replace only that file. Repeat for every configured provider.
+
+      ```bash
+      OIDC_SECRET_FILE=google_client_secret
+      umask 077
+      read -rsp "New OIDC client secret: " OIDC_SECRET; printf '\n'
+      printf '%s' "$OIDC_SECRET" > "$S/secrets/$OIDC_SECRET_FILE.next"
+      unset OIDC_SECRET
+      chown 1000:1000 "$S/secrets/$OIDC_SECRET_FILE.next"
+      chmod 0600 "$S/secrets/$OIDC_SECRET_FILE.next"
+      mv "$S/secrets/$OIDC_SECRET_FILE.next" "$S/secrets/$OIDC_SECRET_FILE"
+      unset OIDC_SECRET_FILE
+      cd "$S" && docker compose run --rm tokens check-config
+      docker compose up -d --force-recreate knowledge-api
+      ```
+
+      Existing signed-in device and web sessions continue; only new sign-ins through a mismatched provider fail
+      during a bad rotation.
+
+Legacy v1 device tokens keep working alongside API v2 until milestone 4.
 
 Verify from inside `edge` (no public exposure needed). Use a short-lived token that never touches the terminal:
 
@@ -98,12 +303,15 @@ all take their files from there. If a release is bad, publish a fixed higher ver
 ## F. Operations
 
 - **Roll**: build a new `knowledge-api:<sha>`, bump `KAPI_TAG` in `$S/.env`, then `docker compose up -d`.
-  **Rollback**: set the previous tag back and `up -d`. There is no data migration in Phase 0.
-- **Revoke a device** (lost phone): `docker compose run --rm tokens tokens list`, then `… tokens revoke <id>`.
-  It is effective on the next request, with no restart.
-- **Rotate**: create the new token, update the device's secret, then revoke the old token.
-- **Logs**: `docker compose logs knowledge-api` emits JSON lines (`request_id`, `token_id`, status; never
-  tokens). A user-visible request id maps to exactly one line.
-- **Backup**: `/srv/prod/data/akashic-records/tokens.json` holds hashes only. Losing it means re-issuing tokens,
-  not a breach. Add it to the server's project-data backups when that tooling lands.
+  Startup applies pending migrations before serving. **Rollback** only to an image compatible with the current
+  schema, then set its tag and run `up -d`.
+- **Revoke a legacy v1 device**: `docker compose run --rm tokens tokens list`, then `… tokens revoke <id>`.
+  It is effective on the next request, with no restart. For API v2 devices, use `/account` or `/admin/users` as
+  described above.
+- **Rotate a v1 token**: create the replacement, update the device's secret, then revoke the old token.
+- **Logs**: `docker compose logs knowledge-api` emits JSON lines (`request_id`, `token_id` or `session_id`, status;
+  never tokens or codes). A user-visible request id maps to exactly one line.
+- **Backup**: back up the entire `/srv/prod/data/akashic-records` directory, including `akashic.db` and legacy
+  `tokens.json`, with a SQLite-consistent backup while the service is stopped or through SQLite's backup API. The
+  database contains account and audit data; `tokens.json` contains legacy token hashes only.
 - **Unexpose**: remove the gateway block and reload; delete the Cloudflare hostname.

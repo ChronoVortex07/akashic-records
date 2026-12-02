@@ -5,8 +5,9 @@
   tokens revoke ID            revoke a token (effective on the next request)
   admin create-owner --email E --name N
                               migrate the accounts database and create its sole owner
+  secret init --path P        create a new 32-byte secret without overwriting
   openapi                     print the OpenAPI document (for contracts/openapi.json)
-  check-config                validate KAPI_* settings and the tokens file
+  check-config                validate KAPI_* settings, files, and data directory
 
 The tokens file defaults to $KAPI_TOKENS_FILE (or /data/tokens.json); override with --file.
 """
@@ -15,13 +16,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import secrets
 import sys
 from pathlib import Path
 
+from .accounts.email import normalize_email
+from .accounts.oidc import load_providers
 from .accounts.service import AccountService, AccountsError
 from .audit import AuditLog
 from .clock import SystemClock
 from .config import ConfigError, Settings
+from .credentials import load_secret_key
 from .db import Database
 from .tokens import TokenAdminError, TokenStore, TokenStoreError, create_token, load_records, revoke_token
 
@@ -68,13 +74,99 @@ def _cmd_openapi(args: argparse.Namespace) -> int:
     return 0
 
 
+def _data_dir_is_writable(path: Path) -> bool:
+    probe = path / f".kapi-write-check-{secrets.token_hex(8)}"
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            probe,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        os.close(descriptor)
+        descriptor = None
+        probe.unlink()
+    except OSError:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    return True
+
+
 def _cmd_check_config(args: argparse.Namespace) -> int:
     settings = Settings.from_env()
-    active, error = TokenStore(settings.tokens_file).status()
-    print(f"instance={settings.instance_name!r} tokens_file={settings.tokens_file} active_tokens={active}")
+    problems: list[str] = []
+
+    try:
+        load_secret_key(settings.secret_key_file)
+    except ConfigError:
+        problems.append("secret key file is missing, unreadable, or shorter than 32 bytes")
+
+    providers = []
+    if settings.oidc_providers_file is not None:
+        try:
+            providers = load_providers(settings.oidc_providers_file)
+        except ConfigError:
+            problems.append("OIDC providers file or a client secret file is invalid or unreadable")
+
+    if settings.email_backend == "smtp":
+        if not settings.smtp_host:
+            problems.append("SMTP host is required")
+        if normalize_email(settings.smtp_from) is None:
+            problems.append("SMTP from address is invalid")
+        if settings.smtp_password_file is None:
+            problems.append("SMTP password file is required and must be readable")
+        else:
+            try:
+                settings.smtp_password_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                problems.append("SMTP password file is required and must be readable")
+
+    if (providers or settings.email_backend == "smtp") and not settings.public_url:
+        problems.append("public URL is required when OIDC or SMTP is enabled")
+
+    if not _data_dir_is_writable(settings.data_dir):
+        problems.append("data directory is not writable")
+
+    _active, error = TokenStore(settings.tokens_file).status()
     if error is not None:
-        print(f"tokens file error: {error}", file=sys.stderr)
+        problems.append("tokens file is invalid or unreadable")
+
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
         return 1
+    print("configuration valid")
+    return 0
+
+
+def _cmd_secret_init(args: argparse.Namespace) -> int:
+    path = Path(args.path)
+    material = secrets.token_bytes(32)
+    try:
+        descriptor = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+    except FileExistsError as exc:
+        raise ConfigError("secret key file already exists") from exc
+    except OSError as exc:
+        raise ConfigError("secret key file could not be created") from exc
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(material)
+    except BaseException:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    print(path)
     return 0
 
 
@@ -123,6 +215,12 @@ def build_parser() -> argparse.ArgumentParser:
     create_owner.add_argument("--email", required=True)
     create_owner.add_argument("--name", required=True)
     create_owner.set_defaults(func=_cmd_create_owner)
+
+    secret = sub.add_parser("secret", help="manage service secrets")
+    ssub = secret.add_subparsers(dest="secret_command", required=True)
+    secret_init = ssub.add_parser("init", help="create a new service secret")
+    secret_init.add_argument("--path", required=True)
+    secret_init.set_defaults(func=_cmd_secret_init)
 
     sub.add_parser("openapi").set_defaults(func=_cmd_openapi)
     sub.add_parser("check-config").set_defaults(func=_cmd_check_config)

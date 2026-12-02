@@ -3,6 +3,8 @@ node_modules/
 plugins/core/main.js
 plugins/core/dist/
 .local-data/
+.local-secrets/
+.local-config/
 .env
 *.token
 __pycache__/

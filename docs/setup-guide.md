@@ -6,11 +6,24 @@ Connect Obsidian on each of your devices to your knowledge service. You do this 
 - Obsidian **1.11.4 or newer** (Settings → About).
 - Your knowledge service's URL, e.g. `https://knowledge-api.chronovortex.dev` (run your own: see the README's
   *Self-hosting*).
-- A **device token** for each device (step 1).
+- An account approved or invited by the operator (unless that server allows open joining).
 
 ---
 
-## 1. Create a device token (on the server)
+## Sign in from Obsidian (API v2)
+
+On each device, give the account-capable plugin build the service URL and begin sign-in. Obsidian opens the
+service's page in the system browser; sign in with a configured identity provider or an email code. After success,
+the browser returns a one-time code to Obsidian, which exchanges it for that device's session.
+
+If the browser cannot reopen Obsidian, it shows a short one-time fallback code instead. Return to Obsidian and type
+that code to finish. The account UI is delivered separately from the API v2 backend, so this guide describes the
+flow without relying on button names or positions.
+
+Each device signs in separately and appears on the account's device list. Refresh credentials stay in Obsidian's
+device-local secret storage, not in the vault.
+
+## Legacy v1 device token (supported until milestone 4)
 
 One token per device, so a lost phone can be revoked on its own:
 
@@ -22,7 +35,7 @@ docker compose run --rm tokens tokens create --name ipad      # or: windows-desk
 The token (`kapi_…`) is printed **once**. Move it to the device through a password manager. Don't paste it into a
 note, a chat or a screenshot. To list or revoke tokens: `… tokens list`, `… tokens revoke <id>`.
 
-## 2. Install the plugin
+## Install the plugin
 
 Pick **one** route per device. All three install the same files, from the GitHub release.
 
@@ -54,7 +67,7 @@ Download `akashic-records-<version>.zip` from the
   enable it.
 - **iPad / iPhone:** the Files app can't open `.obsidian`. Use route A or B.
 
-## 3. Configure (every device)
+## Configure a legacy v1 client (every device)
 
 Settings → **Akashic Records**:
 
@@ -68,7 +81,7 @@ Settings → **Akashic Records**:
 The plug icon in the left ribbon (or the command *Akashic Records: Open connection status*) opens the status
 view at any time.
 
-## 4. Updates
+## Updates
 
 Updates come from new GitHub releases, through Obsidian itself (route A: Settings → Community plugins → *Check
 for updates*) or through BRAT (route B, automatic). A manual install (route C) is updated by repeating it.
@@ -77,8 +90,8 @@ for updates*) or through BRAT (route B, automatic). A manual install (route C) i
 
 | You see | Do this |
 |---|---|
-| **Not configured** — no access token | Step 3.2: pick or create the secret on *this* device |
-| **Authentication failed** | The token is wrong or was revoked: create a new one (step 1) and replace the secret's value |
+| **Not configured** — no access token | For a legacy v1 client, pick or create the secret on *this* device |
+| **Authentication failed** | For v1, replace a wrong/revoked token; for v2, start a fresh browser sign-in |
 | **Offline** / no response | Check the device's connection; Obsidian keeps working offline. Try again |
 | **Cloudflare could not get a response (HTTP 520)** | A transient tunnel problem: try again. If it keeps happening, the server's tunnel needs a look |
 | **Request blocked before reaching the service** | Something in front of the server (a login or bot challenge) intercepted the request |

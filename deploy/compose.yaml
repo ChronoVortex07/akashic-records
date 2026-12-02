@@ -1,8 +1,10 @@
 # knowledge-api, local/single-host run. Publishes on LOOPBACK only (127.0.0.1) — never 0.0.0.0.
-#   cp .env.example .env && edit; mkdir -p ../.local-data
-#   docker compose up -d --build
+#   cp .env.example .env && edit; mkdir -p ../.local-data ../.local-secrets ../.local-config
+#   docker compose build; docker compose run --rm -v ../.local-secrets:/run/secrets-write tokens secret init --path /run/secrets-write/kapi_secret_key
+#   printf '[]\n' > ../.local-config/oidc-providers.json; docker compose up -d
 #   docker compose run --rm tokens tokens create --name windows-desktop
-# The server mounts /data READ-ONLY; only the profile-gated `tokens` admin service can write it.
+# The server writes SQLite, WAL, and SHM files under /data. The profile-gated `tokens`
+# service remains the offline admin CLI for tokens, accounts, secrets, and config checks.
 name: akashic-records-local
 
 x-hardening: &hardening
@@ -11,17 +13,36 @@ x-hardening: &hardening
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
 
+x-kapi-environment: &kapi-environment
+  KAPI_INSTANCE_NAME: "${KAPI_INSTANCE_NAME:-local}"
+  KAPI_LOG_LEVEL: "${KAPI_LOG_LEVEL:-INFO}"
+  KAPI_DATA_DIR: /data
+  KAPI_PUBLIC_URL: "${KAPI_PUBLIC_URL:-http://127.0.0.1:8792}"
+  KAPI_JOIN_MODE: "${KAPI_JOIN_MODE:-approval}"
+  KAPI_SECRET_KEY_FILE: "${KAPI_SECRET_KEY_FILE:-/run/secrets/kapi_secret_key}"
+  KAPI_EMAIL_BACKEND: "${KAPI_EMAIL_BACKEND:-disabled}"
+  KAPI_SMTP_HOST: "${KAPI_SMTP_HOST:-}"
+  KAPI_SMTP_PORT: "${KAPI_SMTP_PORT:-587}"
+  KAPI_SMTP_USERNAME: "${KAPI_SMTP_USERNAME:-}"
+  KAPI_SMTP_PASSWORD_FILE: "${KAPI_SMTP_PASSWORD_FILE:-/run/secrets/smtp_password}"
+  KAPI_SMTP_FROM: "${KAPI_SMTP_FROM:-}"
+  KAPI_SMTP_STARTTLS: "${KAPI_SMTP_STARTTLS:-true}"
+  KAPI_OIDC_PROVIDERS_FILE: "${KAPI_OIDC_PROVIDERS_FILE:-/config/oidc-providers.json}"
+  KAPI_CLIENT_IP_HEADER: "${KAPI_CLIENT_IP_HEADER:-}"
+  KAPI_TERMS_FILE: "${KAPI_TERMS_FILE:-}"
+  KAPI_PRIVACY_FILE: "${KAPI_PRIVACY_FILE:-}"
+
 services:
   knowledge-api:
     build: ../backend
     image: knowledge-api:local
     restart: unless-stopped
     user: "${KAPI_UID:-1000}:${KAPI_GID:-1000}"
-    environment:
-      KAPI_INSTANCE_NAME: ${KAPI_INSTANCE_NAME:-local}
-      KAPI_LOG_LEVEL: ${KAPI_LOG_LEVEL:-INFO}
+    environment: *kapi-environment
     volumes:
-      - ${KAPI_DATA_DIR:-../.local-data}:/data:ro
+      - ${KAPI_DATA_DIR:-../.local-data}:/data
+      - ${KAPI_SECRETS_DIR:-../.local-secrets}:/run/secrets:ro
+      - ${KAPI_CONFIG_DIR:-../.local-config}:/config:ro
     ports:
       - "127.0.0.1:${KAPI_PORT:-8792}:8080"
     <<: *hardening
@@ -32,6 +53,9 @@ services:
     user: "${KAPI_UID:-1000}:${KAPI_GID:-1000}"
     entrypoint: ["python", "-m", "knowledge_api.cli"]
     network_mode: none
+    environment: *kapi-environment
     volumes:
       - ${KAPI_DATA_DIR:-../.local-data}:/data
+      - ${KAPI_SECRETS_DIR:-../.local-secrets}:/run/secrets:ro
+      - ${KAPI_CONFIG_DIR:-../.local-config}:/config:ro
     <<: *hardening
