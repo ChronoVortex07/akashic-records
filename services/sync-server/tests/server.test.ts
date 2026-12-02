@@ -5,7 +5,7 @@ import {
   HocuspocusProviderWebsocket,
   type HocuspocusProviderConfiguration,
 } from '@hocuspocus/provider';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 
 import {
@@ -220,6 +220,49 @@ describe('sync server', () => {
 
     await expect(server.replaceText(DOC_A, 'not durable yet')).rejects.toThrow('503');
     expect(server.isDocumentLoaded(DOC_A)).toBe(true);
+  });
+
+  it('serializes replacement stores without dropping an editor update between them', async () => {
+    const keys = testKeys();
+    let attempts = 0;
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const firstObserved = new Promise<void>((resolve) => { firstStarted = resolve; });
+    class OverlapKapi extends MemoryKapi {
+      override async store(nodeId: string, state: Uint8Array, editors: Parameters<MemoryKapi['store']>[2]) {
+        attempts += 1;
+        if (attempts === 1) {
+          firstStarted();
+          await firstGate;
+        }
+        await super.store(nodeId, state, editors);
+      }
+    }
+    const kapi = new OverlapKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    client.doc.getText('content').insert(0, 'initial editor update');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'initial edit was not acknowledged');
+
+    const firstReplacement = server.replaceText(DOC_A, 'first replacement');
+    await firstObserved;
+    const secondReplacement = server.replaceText(DOC_A, 'second replacement');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(attempts).toBe(1);
+
+    client.doc.getText('content').insert(client.doc.getText('content').length, '!');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'intervening edit was not acknowledged');
+    releaseFirst();
+    await Promise.all([firstReplacement, secondReplacement]);
+
+    expect(attempts).toBe(2);
+    expect(kapi.stores[1]?.editors).toEqual([
+      { user_id: 'user-1', session_id: 'session-1' },
+    ]);
+    client.provider.destroy();
   });
 
   it('never applies or stores an update from a read-only pass, and still relays its awareness', async () => {
@@ -591,6 +634,59 @@ describe('sync server', () => {
     expect(kapi.text(DOC_A)).toBe('flush me');
     expect(kapi.stores).toHaveLength(1);
     client.provider.destroy();
+  });
+
+  it('logs and cleans up a first store that outlives the shutdown deadline', async () => {
+    const keys = testKeys();
+    let rejectStore!: (error: Error) => void;
+    let storeStarted!: () => void;
+    const storeObserved = new Promise<void>((resolve) => { storeStarted = resolve; });
+    class BlockingKapi extends MemoryKapi {
+      override async store(): Promise<void> {
+        storeStarted();
+        await new Promise<void>((_, reject) => { rejectStore = reject; });
+      }
+
+      cancelPendingRequests(): void {
+        rejectStore(new Error('cancelled after shutdown deadline'));
+      }
+    }
+    const kapi = new BlockingKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({
+      kapi,
+      keys,
+      shutdownStoreWaitMs: 25,
+    });
+    running.add(server);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    client.doc.getText('content').insert(0, 'blocked first store');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'edit was not acknowledged');
+    client.provider.destroy();
+    await storeObserved;
+
+    const output: string[] = [];
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      output.push(String(chunk));
+      return true;
+    });
+    running.delete(server);
+    try {
+      await server.stop();
+    } finally {
+      stdout.mockRestore();
+    }
+
+    expect(output.join('')).toContain(JSON.stringify({
+      level: 'error',
+      event: 'shutdown_pending_stores',
+      node_ids: [DOC_A],
+    }));
+    expect(server.shutdownState()).toEqual({
+      pendingStores: 0,
+      trackedTimers: 0,
+      loadedDocuments: 0,
+    });
   });
 
   it('internal API answers 404 without the secret', async () => {

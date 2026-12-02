@@ -130,6 +130,7 @@ export interface TestServer {
   kick(kind: KickKind, id: string): Promise<{ closed: number }>;
   replaceText(nodeId: string, text: string): Promise<{ previous_text: string }>;
   isDocumentLoaded(nodeId: string): boolean;
+  shutdownState(): { pendingStores: number; trackedTimers: number; loadedDocuments: number };
   stop(): Promise<void>;
 }
 
@@ -138,6 +139,7 @@ export async function startTestServer(
     kapi?: MemoryKapi;
     keys?: TestKeys;
     now?: () => number;
+    shutdownStoreWaitMs?: number;
   } = {},
 ): Promise<TestServer> {
   const directory = await mkdtemp(join(tmpdir(), 'akashic-sync-test-'));
@@ -155,7 +157,12 @@ export async function startTestServer(
       kapiTimeoutMs: 10_000,
       secret,
     },
-    { kapi, verifier, now: options.now ?? (() => Date.now() / 1000) },
+    {
+      kapi,
+      verifier,
+      now: options.now ?? (() => Date.now() / 1000),
+      shutdownStoreWaitMs: options.shutdownStoreWaitMs,
+    },
   );
   await sync.listen();
   let stopped = false;
@@ -197,6 +204,7 @@ export async function startTestServer(
     kick: (kind, id) => post('/kick', { kind, id }),
     replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, { text }),
     isDocumentLoaded: (nodeId) => sync.hocuspocus.documents.has(nodeId),
+    shutdownState: () => sync.shutdownState(),
     async stop() {
       if (stopped) return;
       stopped = true;

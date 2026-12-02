@@ -31,12 +31,14 @@ export interface SyncServerDependencies {
   kapi: Kapi;
   verifier: PassVerifier;
   now: () => number;
+  shutdownStoreWaitMs?: number;
 }
 
 export interface SyncServer {
   hocuspocus: Hocuspocus<SyncContext>;
   listen(): Promise<void>;
   destroy(): Promise<void>;
+  shutdownState(): { pendingStores: number; trackedTimers: number; loadedDocuments: number };
   readonly url: string;
 }
 
@@ -58,7 +60,9 @@ interface PendingStore {
   document: Document;
   delayMs: number;
   timer?: ReturnType<typeof setTimeout>;
-  inFlight?: Promise<void>;
+  operations: Set<symbol>;
+  retryRequired: boolean;
+  unloadAfterRecovery: boolean;
 }
 
 const EXPIRED = { code: 4408, reason: 'pass-expired' } as const;
@@ -81,8 +85,9 @@ export function createSyncServer(
   let editorVersion = 0;
   let admissionVersion = 0;
   let destroyed = false;
-  let allowPendingUnload = false;
+  let shutdownDeadlineReached = false;
   let destroyPromise: Promise<void> | undefined;
+  const pendingStoreWaiters = new Set<() => void>();
 
   const publicServer = new Server<SyncContext>({
     port: config.port,
@@ -202,17 +207,11 @@ export function createSyncServer(
       });
     },
     onStoreDocument: async ({ documentName, document }) => {
-      try {
-        await persistDocument(documentName, document);
-        resolvePendingStore(documentName, document);
-      } catch (error) {
-        retainAndRetry(documentName, document);
-        throw error;
-      }
+      await runStoreAttempt(documentName, document, () => persistDocument(documentName, document));
     },
     beforeUnloadDocument: async ({ documentName, document }) => {
       const pending = pendingStores.get(documentName);
-      if (!allowPendingUnload && pending?.document === document) throw null;
+      if (!shutdownDeadlineReached && pending?.document === document) throw null;
     },
     onRequest: async ({ request, response }) => {
       if (request.method === 'GET' && request.url === '/healthz') {
@@ -241,21 +240,96 @@ export function createSyncServer(
     for (const [key, entry] of snapshot) {
       if (currentEditors?.get(key)?.version === entry.version) currentEditors.delete(key);
     }
-    if (currentEditors?.size === 0) editorVersions.delete(documentName);
+    if (
+      currentEditors?.size === 0
+      && editorVersions.get(documentName) === currentEditors
+    ) {
+      editorVersions.delete(documentName);
+    }
   }
 
-  function retainAndRetry(documentName: string, document: Document): void {
+  function pendingStore(documentName: string, document: Document): PendingStore {
+    if (shutdownDeadlineReached) throw new Error('store started after shutdown deadline');
     let pending = pendingStores.get(documentName);
-    if (pending?.document !== document) {
-      if (pending?.timer !== undefined) clearTimeout(pending.timer);
-      pending = { document, delayMs: STORE_RETRY_INITIAL_MS };
+    if (pending === undefined) {
+      pending = {
+        document,
+        delayMs: STORE_RETRY_INITIAL_MS,
+        operations: new Set(),
+        retryRequired: false,
+        unloadAfterRecovery: false,
+      };
       pendingStores.set(documentName, pending);
+    } else if (pending.document !== document) {
+      throw new Error('store document changed while persistence was pending');
     }
-    scheduleStoreRetry(documentName, pending);
+    return pending;
+  }
+
+  function runStoreAttempt(
+    documentName: string,
+    document: Document,
+    attempt: () => Promise<void>,
+    retry = false,
+  ): Promise<void> {
+    let pending: PendingStore;
+    try {
+      pending = pendingStore(documentName, document);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+    const operationId = Symbol('store-operation');
+    pending.operations.add(operationId);
+    const operation = (async () => {
+      try {
+        await attempt();
+        if (pending.retryRequired || retry) pending.unloadAfterRecovery = true;
+        pending.retryRequired = false;
+      } catch (error) {
+        pending.retryRequired = true;
+        pending.unloadAfterRecovery = false;
+        if (retry) {
+          pending.delayMs = Math.min(pending.delayMs * 2, STORE_RETRY_MAX_MS);
+          log('document_store_retry_failed', {
+            node_id: documentName,
+            error: errorName(error),
+            retry_ms: pending.delayMs,
+          }, 'warn');
+        }
+        throw error;
+      } finally {
+        pending.operations.delete(operationId);
+        settlePendingStore(documentName, pending);
+      }
+    })();
+    return operation;
+  }
+
+  function settlePendingStore(documentName: string, pending: PendingStore): void {
+    if (pendingStores.get(documentName) !== pending || pending.operations.size > 0) return;
+    if (pending.retryRequired) {
+      scheduleStoreRetry(documentName, pending);
+      return;
+    }
+    pendingStores.delete(documentName);
+    notifyPendingStoreWaiters();
+    if (pending.unloadAfterRecovery && !destroyed) {
+      log('document_store_recovered', { node_id: documentName });
+      void publicServer.hocuspocus.unloadDocument(pending.document);
+    }
   }
 
   function scheduleStoreRetry(documentName: string, pending: PendingStore): void {
-    if (allowPendingUnload || pending.timer !== undefined || pending.inFlight !== undefined) return;
+    if (
+      shutdownDeadlineReached
+      || pending.timer !== undefined
+      || pending.operations.size > 0
+      || pendingStores.get(documentName) !== pending
+    ) return;
     pending.timer = setTimeout(() => {
       pending.timer = undefined;
       runStoreRetry(documentName, pending);
@@ -263,39 +337,30 @@ export function createSyncServer(
   }
 
   function runStoreRetry(documentName: string, pending: PendingStore): void {
-    if (allowPendingUnload || pending.inFlight !== undefined) return;
-    const retry = pending.document.saveMutex.runExclusive(async () => {
-      await persistDocument(documentName, pending.document);
-    });
-    pending.inFlight = retry;
-    void retry.then(() => {
-      resolvePendingStore(documentName, pending.document);
-      log('document_store_recovered', { node_id: documentName });
-      setTimeout(() => void publicServer.hocuspocus.unloadDocument(pending.document), 0);
-    }).catch((error: unknown) => {
-      pending.delayMs = Math.min(pending.delayMs * 2, STORE_RETRY_MAX_MS);
-      log('document_store_retry_failed', {
-        node_id: documentName,
-        error: errorName(error),
-        retry_ms: pending.delayMs,
-      }, 'warn');
-    }).finally(() => {
-      pending.inFlight = undefined;
-      if (pendingStores.get(documentName) === pending) {
-        if (allowPendingUnload) {
-          void publicServer.hocuspocus.unloadDocument(pending.document);
-        } else {
-          scheduleStoreRetry(documentName, pending);
-        }
-      }
-    });
+    if (
+      shutdownDeadlineReached
+      || pending.operations.size > 0
+      || pendingStores.get(documentName) !== pending
+    ) return;
+    void runStoreAttempt(
+      documentName,
+      pending.document,
+      () => pending.document.saveMutex.runExclusive(
+        () => persistDocument(documentName, pending.document),
+      ),
+      true,
+    ).catch(() => undefined);
   }
 
-  function resolvePendingStore(documentName: string, document: Document): void {
-    const pending = pendingStores.get(documentName);
-    if (pending?.document !== document) return;
-    if (pending.timer !== undefined) clearTimeout(pending.timer);
-    pendingStores.delete(documentName);
+  function waitForPendingStores(): Promise<void> {
+    if (pendingStores.size === 0) return Promise.resolve();
+    return new Promise((resolve) => pendingStoreWaiters.add(resolve));
+  }
+
+  function notifyPendingStoreWaiters(): void {
+    if (pendingStores.size > 0) return;
+    for (const resolve of pendingStoreWaiters) resolve();
+    pendingStoreWaiters.clear();
   }
 
   function takeAdmission(admissionId: string | undefined): PendingAdmission | undefined {
@@ -433,11 +498,16 @@ export function createSyncServer(
         applyTextDiff(ytext, text, 'replace-text');
       });
       if (document === undefined) throw new Error('replace-text transaction did not run');
+      const storedDocument = document;
       try {
-        await persistDocument(nodeId, document);
-        resolvePendingStore(nodeId, document);
+        await runStoreAttempt(
+          nodeId,
+          storedDocument,
+          () => storedDocument.saveMutex.runExclusive(
+            () => persistDocument(nodeId, storedDocument),
+          ),
+        );
       } catch {
-        retainAndRetry(nodeId, document);
         throw new InternalUnavailableError();
       }
     } finally {
@@ -470,7 +540,7 @@ export function createSyncServer(
         for (const admission of pendingAdmissions.values()) clearTimeout(admission.cleanup);
         pendingAdmissions.clear();
         revokedAdmissions.clear();
-        await internalServer.destroy();
+        const internalDestroy = internalServer.destroy();
         for (const [documentName, pending] of pendingStores) {
           if (pending.timer !== undefined) {
             clearTimeout(pending.timer);
@@ -479,21 +549,41 @@ export function createSyncServer(
           runStoreRetry(documentName, pending);
         }
         const publicDestroy = publicServer.destroy();
-        const completed = await completesWithin(publicDestroy, SHUTDOWN_STORE_WAIT_MS);
+        const completed = await completesWithin(
+          Promise.all([internalDestroy, publicDestroy, waitForPendingStores()]).then(() => undefined),
+          deps.shutdownStoreWaitMs ?? SHUTDOWN_STORE_WAIT_MS,
+        );
         if (completed) return;
 
         const nodeIds = Array.from(pendingStores.keys()).sort();
-        log('shutdown_pending_stores', { node_ids: nodeIds }, 'error');
-        allowPendingUnload = true;
+        if (nodeIds.length > 0) {
+          log('shutdown_pending_stores', { node_ids: nodeIds }, 'error');
+        }
+        shutdownDeadlineReached = true;
         deps.kapi.cancelPendingRequests?.();
         for (const pending of pendingStores.values()) {
           if (pending.timer !== undefined) clearTimeout(pending.timer);
-          if (pending.inFlight === undefined) {
-            void publicServer.hocuspocus.unloadDocument(pending.document);
-          }
         }
+        pendingStores.clear();
+        notifyPendingStoreWaiters();
+        for (const document of publicServer.hocuspocus.documents.values()) document.destroy();
+        publicServer.hocuspocus.documents.clear();
       })();
       return destroyPromise;
+    },
+    shutdownState() {
+      let trackedTimers = pendingAdmissions.size;
+      for (const timers of connectionTimers.values()) {
+        trackedTimers += timers.renewal === undefined ? 1 : 2;
+      }
+      for (const pending of pendingStores.values()) {
+        if (pending.timer !== undefined) trackedTimers += 1;
+      }
+      return {
+        pendingStores: pendingStores.size,
+        trackedTimers,
+        loadedDocuments: publicServer.hocuspocus.documents.size,
+      };
     },
     get url() {
       return publicServer.webSocketURL;
