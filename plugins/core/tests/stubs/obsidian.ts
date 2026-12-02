@@ -22,7 +22,7 @@ export const Platform = {
   isPhone: false,
 };
 
-type ElOptions = { cls?: string; text?: string };
+type ElOptions = { cls?: string; text?: string; href?: string };
 
 /** The few HTMLElement helpers Obsidian adds that the plugin's UI code uses. */
 export class FakeEl {
@@ -30,12 +30,14 @@ export class FakeEl {
   text = '';
   cls: string;
   dataset: Record<string, string> = {};
+  href = '';
   /** Settings created with this element as their container, in order. */
   settings: Setting[] = [];
 
   constructor(opts: ElOptions = {}) {
     this.cls = opts.cls ?? '';
     this.text = opts.text ?? '';
+    this.href = opts.href ?? '';
   }
   createDiv(opts: ElOptions = {}): FakeEl {
     const el = new FakeEl(opts);

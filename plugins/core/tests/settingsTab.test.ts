@@ -7,12 +7,14 @@ import { DEFAULT_SETTINGS, type CoreSettings } from '../src/settings';
 import { AkashicSettingTab, type SettingRow } from '../src/ui/SettingsTab';
 import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
-const ROW_NAMES = ['Service URL', 'Account', 'Enter sign-in code', 'Signed-in devices', 'Device name', 'Timeout'];
+const ROW_NAMES = [
+  'Service URL', 'Account', 'Enter sign-in code', 'Signed-in devices', 'Device name', 'Timeout', 'Test connection',
+];
 
 function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionState = { kind: 'signed_out' }) {
   const listeners = new Set<() => void>();
   let sessionState = initialSession;
-  const snapshot: ConnectionSnapshot = { kind: 'idle', baseUrl: 'https://kapi.example.test', message: 'Ready to test.' };
+  let snapshot: ConnectionSnapshot = { kind: 'idle', baseUrl: 'https://kapi.example.test', message: 'Ready to test.' };
   const plugin = {
     settings: { ...DEFAULT_SETTINGS, ...settings },
     updateSettings: vi.fn(async (patch: Partial<CoreSettings>) => {
@@ -23,6 +25,7 @@ function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionStat
     openSignInCodeModal: vi.fn(),
     openDevicesModal: vi.fn(),
     testConnection: vi.fn(async () => {}),
+    prepareSignIn: vi.fn(async () => {}),
     sessions: {
       subscribe: (fn: () => void) => {
         listeners.add(fn);
@@ -50,6 +53,10 @@ function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionStat
     listeners,
     setSessionState: (state: SessionState) => {
       sessionState = state;
+      for (const listener of listeners) listener();
+    },
+    setSnapshot: (value: ConnectionSnapshot) => {
+      snapshot = value;
       for (const listener of listeners) listener();
     },
   };
@@ -101,6 +108,10 @@ describe('settings tab', () => {
     expect(imperative[3]?.controls).toEqual([['FakeButton', 'Manage devices']]);
     expect(imperative[4]?.controls).toEqual([['FakeText', 'Alex’s iPad']]);
     expect(imperative[5]?.controls).toEqual([['FakeSlider', 25]]);
+    expect(imperative[6]?.controls).toEqual([
+      ['FakeButton', 'Test connection'],
+      ['FakeButton', 'Cancel'],
+    ]);
     expect(imperative.some((row) => row.name === 'Access token')).toBe(false);
     expect(imperative.flatMap((row) => row.controls).some(([control]) => control === 'SecretComponent')).toBe(false);
   });
@@ -115,19 +126,30 @@ describe('settings tab', () => {
     expect(device?.controls[0]).toMatchObject({ value: 'Phone' });
   });
 
+  it('prepares sign-in when either settings rendering path is shown', () => {
+    for (const render of [
+      (tab: AkashicSettingTab) => renderImperatively(tab),
+      (tab: AkashicSettingTab) => renderDeclaratively(tab.getSettingDefinitions()).settings,
+    ]) {
+      const { tab, plugin } = setup();
+      render(tab);
+      expect(plugin.prepareSignIn).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('releases the account subscription when Obsidian 1.13+ tears the rows down', () => {
     const { tab, listeners } = setup();
     const { cleanups } = renderDeclaratively(tab.getSettingDefinitions());
-    expect(listeners.size).toBe(1);
+    expect(listeners.size).toBe(2);
     for (const cleanup of cleanups) cleanup();
     expect(listeners.size).toBe(0);
   });
 
-  it('releases the account subscription on re-display and hide (Obsidian < 1.13)', () => {
+  it('releases the account and connection subscriptions on re-display and hide (Obsidian < 1.13)', () => {
     const { tab, listeners } = setup();
     tab.display();
     tab.display();
-    expect(listeners.size).toBe(1);
+    expect(listeners.size).toBe(2);
     tab.hide();
     expect(listeners.size).toBe(0);
   });
@@ -146,6 +168,31 @@ describe('settings tab', () => {
 
     expect(account.descEl.textContent).toContain('Alex (alex@example.com)');
     expect(account.controls[0]).toMatchObject({ label: 'Sign out' });
+  });
+
+  it('renders live v2 connection details and releases that row subscription', () => {
+    const { tab, listeners, setSnapshot } = setup();
+    const { settings, cleanups } = renderDeclaratively(tab.getSettingDefinitions());
+    const connection = settings[6]!;
+    expect(connection.descEl.textContent).toContain('Service URL https://kapi.example.test');
+    expect(connection.descEl.textContent).toContain('State Not checked');
+    expect(connection.descEl.textContent).toContain('Details Ready to test.');
+
+    setSnapshot({
+      kind: 'connected',
+      baseUrl: 'https://kapi.example.test',
+      message: 'Connected to cvms02',
+      lastSuccess: {
+        at: Date.now(), latencyMs: 42, apiVersion: '2.0',
+        service: { name: 'knowledge-api', instance: 'cvms02', version: '0.2.0-beta.2' },
+        account: 'Owner (owner@example.com) on Android phone',
+      },
+    });
+    expect(connection.descEl.textContent).toContain('Details Connected to cvms02');
+    expect(connection.descEl.textContent).toContain('Account Owner (owner@example.com) on Android phone');
+
+    for (const cleanup of cleanups) cleanup();
+    expect(listeners.size).toBe(0);
   });
 
   it('validates the service URL as it is typed, in both rendering paths', async () => {
@@ -168,7 +215,7 @@ describe('settings tab', () => {
 
   it('writes every control through the plugin', async () => {
     const { tab, plugin } = setup();
-    const [, account, code, devices, device, timeout] = renderDeclaratively(tab.getSettingDefinitions()).settings;
+    const [, account, code, devices, device, timeout, connection] = renderDeclaratively(tab.getSettingDefinitions()).settings;
     type Fires<T> = { handler: (v: T) => unknown };
     (account!.controls[0] as unknown as { handler: () => void }).handler();
     expect(plugin.signIn).toHaveBeenCalledTimes(1);
@@ -180,6 +227,10 @@ describe('settings tab', () => {
     expect(plugin.updateSettings).toHaveBeenLastCalledWith({ deviceName: 'Phone' });
     await (timeout!.controls[0] as unknown as Fires<number>).handler(30);
     expect(plugin.updateSettings).toHaveBeenLastCalledWith({ timeoutSeconds: 30 });
+    (connection!.controls[0] as unknown as { handler: () => void }).handler();
+    expect(plugin.testConnection).toHaveBeenCalledTimes(1);
+    (connection!.controls[1] as unknown as { handler: () => void }).handler();
+    expect(plugin.connection.cancel).toHaveBeenCalledTimes(1);
   });
 
   it('signs out from the account row when a session is present', () => {

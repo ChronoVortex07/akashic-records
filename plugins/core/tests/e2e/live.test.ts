@@ -219,10 +219,9 @@ async function pluginEmailSignIn(
   deviceName: string,
   platform: string,
 ): Promise<void> {
-  const previous = opened.length;
-  await flow.begin(URL_ ?? '', deviceName, platform);
-  const startUrl = opened[previous];
-  if (startUrl === undefined) throw new Error('SignInFlow did not open the browser');
+  const startUrl = await flow.begin(URL_ ?? '', deviceName, platform);
+  if (startUrl === null) throw new Error('SignInFlow did not return the browser URL');
+  opened.push(startUrl);
   const browser = new BrowserSession();
   const verified = await emailSignIn(browser, startUrl, address);
   expect(locationOf(verified)).toBe('/auth/done');
@@ -329,7 +328,6 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
       ownerSecrets,
       OWNER_INSTALL_ID,
       nodeClock,
-      (url) => ownerOpened.push(url),
     );
     await pluginEmailSignIn(ownerFlow, ownerOpened, OWNER_EMAIL, 'E2E Owner Device', 'linux');
 
@@ -379,9 +377,10 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
       memberSecrets,
       MEMBER_INSTALL_ID,
       nodeClock,
-      (url) => memberOpened.push(url),
     );
-    await memberFlow.begin(URL_!, 'E2E Member Device', 'android');
+    const memberStartUrl = await memberFlow.begin(URL_!, 'E2E Member Device', 'android');
+    if (memberStartUrl === null) throw new Error('SignInFlow did not return the browser URL');
+    memberOpened.push(memberStartUrl);
     const pendingBrowser = new BrowserSession();
     const pending = await emailSignIn(pendingBrowser, memberOpened[0]!, MEMBER_EMAIL);
     expect(locationOf(pending)).toBe('/auth/waiting');

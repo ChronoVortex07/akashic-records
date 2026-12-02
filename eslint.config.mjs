@@ -11,6 +11,7 @@ export default defineConfig([
     'node_modules',
     '.pnpm-store',
     '.claude',
+    '.superpowers',
     'backend',
     'contracts',
     'deploy',

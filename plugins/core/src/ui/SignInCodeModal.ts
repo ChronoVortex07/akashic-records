@@ -12,6 +12,7 @@ export class SignInCodeModal extends Modal {
   }
 
   override onOpen(): void {
+    void this.plugin.prepareSignIn();
     const generation = ++this.generation;
     this.setTitle('Enter sign-in code');
     this.contentEl.empty();

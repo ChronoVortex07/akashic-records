@@ -5,6 +5,7 @@ import AkashicRecordsPlugin from '../src/main';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { DevicesModal } from '../src/ui/DevicesModal';
+import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
 import { FakeEl } from './stubs/obsidian';
 import { BASE, FakeClock, deferred, flush } from './helpers';
@@ -33,6 +34,7 @@ function pending() {
 function setup() {
   const secrets = new Map<string, string>();
   const protocolHandlers = new Map<string, (params: Record<string, string>) => unknown>();
+  const layoutReadyCallbacks: Array<() => void> = [];
   const app = {
     pluginData: { serviceUrl: BASE, deviceName: 'Linux desktop', timeoutSeconds: 10 },
     secretStorage: {
@@ -41,7 +43,9 @@ function setup() {
     },
     loadLocalStorage: vi.fn<() => string | null>(() => INSTALL_ID),
     saveLocalStorage: vi.fn(),
-    workspace: {},
+    workspace: {
+      onLayoutReady: vi.fn((callback: () => void) => layoutReadyCallbacks.push(callback)),
+    },
   };
   const plugin = new AkashicRecordsPlugin(app as unknown as App, { id: 'akashic-records' } as PluginManifest);
   const originalRegister = plugin.registerObsidianProtocolHandler.bind(plugin);
@@ -49,7 +53,7 @@ function setup() {
     protocolHandlers.set(action, handler as (params: Record<string, string>) => unknown);
     originalRegister(action, handler);
   });
-  return { app, plugin, protocolHandlers, secrets };
+  return { app, plugin, protocolHandlers, secrets, layoutReadyCallbacks };
 }
 
 describe('plugin account wiring', () => {
@@ -102,6 +106,89 @@ describe('plugin account wiring', () => {
       'sign-out',
       'enter-sign-in-code',
     ]));
+  });
+
+  it.each(['command', 'settings'] as const)(
+    'opens the prepared sign-in URL from the %s click before its handler returns or a microtask runs',
+    async (entry) => {
+      const { app, plugin, layoutReadyCallbacks, secrets } = setup();
+      await plugin.onload();
+      expect(layoutReadyCallbacks).toHaveLength(1);
+      layoutReadyCallbacks[0]?.();
+      await plugin.prepareSignIn();
+      const command = (plugin as unknown as { commands: Array<{ id: string; callback?: () => unknown }> }).commands
+        .find(({ id }) => id === 'sign-in');
+      let microtaskRan = false;
+      void Promise.resolve().then(() => { microtaskRan = true; });
+
+      if (entry === 'command') command?.callback?.();
+      else {
+        const tab = new AkashicSettingTab(app as unknown as App, plugin);
+        tab.display();
+        const account = (tab.containerEl as unknown as FakeEl).settings
+          .find((setting) => setting.nameEl.text === 'Account');
+        (account?.controls[0] as unknown as { handler: () => void }).handler();
+      }
+
+      expect(window.open).toHaveBeenCalledOnce();
+      expect(microtaskRan).toBe(false);
+      const url = new URL((window.open as import('vitest').Mock).mock.calls[0]?.[0] as string);
+      expect(`${url.origin}${url.pathname}`).toBe(`${BASE}/auth/start`);
+      expect(secrets.get(pendingSecretName(INSTALL_ID))).toContain(url.searchParams.get('state'));
+    },
+  );
+
+  it('renders a real sign-in anchor when no prepared flow is available and does not rely on window.open', async () => {
+    const { plugin, protocolHandlers } = setup();
+    await plugin.onload();
+    const command = (plugin as unknown as { commands: Array<{ id: string; callback?: () => unknown }> }).commands
+      .find(({ id }) => id === 'sign-in');
+
+    command?.callback?.();
+    expect(window.open).not.toHaveBeenCalled();
+    await flush();
+
+    const modals = (plugin as unknown as {
+      accountModals: Set<{ contentEl: FakeEl; titleEl: FakeEl; opened: boolean }>;
+    }).accountModals;
+    const modal = [...modals][0];
+    const anchor = modal?.contentEl.find('external-link');
+    expect(modal?.titleEl.textContent).toBe('Continue in your browser');
+    expect(modal?.contentEl.textContent).toContain('If your browser did not open, tap the link.');
+    expect(anchor?.textContent).toBe('Open the sign-in page');
+    expect(anchor?.href).toMatch(/^https:\/\/knowledge-api\.example\.test\/auth\/start\?/);
+    expect(window.open).not.toHaveBeenCalled();
+
+    (requestUrl as unknown as import('vitest').Mock).mockResolvedValue({
+      status: 200,
+      headers: {},
+      text: JSON.stringify({
+        access_token: 'access-token', refresh_token: 'refresh-token', expires_in: 900,
+        device_session_id: '11111111111111111111111111111111', user: USER,
+      }),
+    });
+    const state = new URL(anchor?.href ?? '').searchParams.get('state') ?? '';
+    await protocolHandlers.get('akashic-records-auth')?.({ code: 'authorization-code', state });
+    expect(modal?.opened).toBe(false);
+    expect(modals.has(modal!)).toBe(false);
+  });
+
+  it('discards a prepared flow on service URL change and explicit sign-out', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const command = (plugin as unknown as { commands: Array<{ id: string; callback?: () => unknown }> }).commands
+      .find(({ id }) => id === 'sign-in');
+    await plugin.prepareSignIn();
+    await plugin.updateSettings({ serviceUrl: 'https://other.example.test' });
+
+    command?.callback?.();
+    expect(window.open).not.toHaveBeenCalled();
+    await flush();
+    await plugin.prepareSignIn();
+    await plugin.signOut();
+
+    command?.callback?.();
+    expect(window.open).not.toHaveBeenCalled();
   });
 
   it.each(['typed code', 'redirect'] as const)('rejects an old %s completion after changing the service URL', async (path) => {
@@ -196,6 +283,7 @@ describe('plugin account wiring', () => {
     (requestUrl as unknown as import('vitest').Mock).mockReturnValue(answer.promise);
     const devicesOpen = vi.spyOn(DevicesModal.prototype, 'onOpen');
     const codeClose = vi.spyOn(SignInCodeModal.prototype, 'onClose');
+    const prepare = vi.spyOn(plugin, 'prepareSignIn');
     plugin.openDevicesModal();
     plugin.openSignInCodeModal();
     await flush();
@@ -207,6 +295,7 @@ describe('plugin account wiring', () => {
     await flush();
 
     expect(codeClose).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledTimes(1);
     expect((modal.contentEl as unknown as FakeEl).children).toHaveLength(0);
     expect(requestUrl).toHaveBeenCalledTimes(1);
   });

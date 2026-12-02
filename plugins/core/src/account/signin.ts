@@ -19,6 +19,12 @@ interface PendingSignIn {
   platform: string;
 }
 
+interface PreparedSignIn {
+  verifier: string;
+  challenge: string;
+  state: string;
+}
+
 const PENDING_LIFETIME_MS = 10 * 60_000;
 const MAX_FUTURE_SKEW_MS = 5 * 60_000;
 const STATE_PATTERN = /^[A-Za-z0-9_-]{32}$/;
@@ -31,32 +37,71 @@ export class SignInFlow {
   private disposed = false;
   private generation = 0;
   private beginnings = 0;
+  private prepared: PreparedSignIn | null = null;
+  private preparation: Promise<void> | null = null;
+  private preparationGeneration = 0;
 
   constructor(
     private readonly sessions: SessionManager,
     private readonly secrets: SecretStore,
     installId: string,
     private readonly clock: Clock,
-    private readonly openUrl: (url: string) => void,
   ) {
     this.secretName = pendingSecretName(installId);
   }
 
-  async begin(baseUrl: string, deviceName: string, platform: string): Promise<void> {
-    if (this.disposed) return;
+  prepare(): Promise<void> {
+    if (this.disposed || this.prepared !== null) return Promise.resolve();
+    if (this.preparation !== null) return this.preparation;
+    const generation = this.preparationGeneration;
+    const run = createPkcePair().then(({ verifier, challenge }) => {
+      if (this.disposed || generation !== this.preparationGeneration) return;
+      this.prepared = { verifier, challenge, state: randomState() };
+    });
+    this.preparation = run;
+    const clear = (): void => {
+      if (this.preparation === run) this.preparation = null;
+    };
+    void run.then(clear, clear);
+    return run;
+  }
+
+  beginPrepared(baseUrl: string, deviceName: string, platform: string): string | null {
+    if (this.disposed) return null;
+    ++this.beginnings;
+    return this.consumePrepared(baseUrl, deviceName, platform);
+  }
+
+  async begin(baseUrl: string, deviceName: string, platform: string): Promise<string | null> {
+    if (this.disposed) return null;
     const generation = ++this.beginnings;
+    await this.prepare();
+    if (this.disposed || generation !== this.beginnings) return null;
+    return this.consumePrepared(baseUrl, deviceName, platform);
+  }
+
+  discardPrepared(): void {
+    if (this.disposed) return;
+    this.preparationGeneration++;
+    this.beginnings++;
+    this.prepared = null;
+    this.preparation = null;
+  }
+
+  private consumePrepared(baseUrl: string, deviceName: string, platform: string): string | null {
     const normalized = normalizeBaseUrl(baseUrl);
     if (!normalized.ok) throw new Error(normalized.reason);
     this.sessions.configure(normalized.url);
-    const { verifier, challenge } = await createPkcePair();
-    if (this.disposed || generation !== this.beginnings) return;
     if (!this.sessions.isConfiguredFor(normalized.url)) {
       throw new AuthRequestError('service_url_changed', 'The service URL changed after sign-in started');
     }
+    const prepared = this.prepared;
+    if (prepared === null) return null;
+    this.prepared = null;
     const pending: PendingSignIn = {
       v: 1,
-      state: randomState(),
-      verifier,
+      state: prepared.state,
+      verifier: prepared.verifier,
       started_at: this.clock.now(),
       base_url: normalized.url,
       device_name: deviceName,
@@ -66,12 +111,13 @@ export class SignInFlow {
 
     const url = new URL(`${normalized.url}/auth/start`);
     url.searchParams.set('client', 'obsidian');
-    url.searchParams.set('code_challenge', challenge);
+    url.searchParams.set('code_challenge', prepared.challenge);
     url.searchParams.set('code_challenge_method', 'S256');
     url.searchParams.set('state', pending.state);
     url.searchParams.set('device_name', deviceName);
     url.searchParams.set('platform', platform);
-    this.openUrl(url.toString());
+    void this.prepare().catch(() => undefined);
+    return url.toString();
   }
 
   async completeFromRedirect(params: { code?: string; state?: string }): Promise<SessionState> {
@@ -111,13 +157,17 @@ export class SignInFlow {
   dispose(): void {
     this.disposed = true;
     this.generation++;
+    this.beginnings++;
+    this.preparationGeneration++;
+    this.prepared = null;
+    this.preparation = null;
     this.completions.clear();
   }
 
   cancel(): void {
     if (this.disposed) return;
     this.generation++;
-    this.beginnings++;
+    this.discardPrepared();
     const pending = this.readPending();
     if (pending !== null) this.clearPending(pending);
     this.completions.clear();

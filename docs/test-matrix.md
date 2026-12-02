@@ -8,8 +8,8 @@ after someone has performed it on that device. Never record tokens in this file 
 | Suite | Command | Covers | Last result |
 |---|---|---|---|
 | Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 885 passed (2026-12-02) |
-| Plugin unit | `scripts/plugin.sh check` | URL rules; settings never persist a token; state machine for all 8 states; 401→auth_failed; version/capability incompatibility; additive revision accepted; network error → offline → recovery; timeout + late-response ignored; invalid/foreign/proxy responses; nonce mismatch; token redaction on every displayed path; dedupe; cancel; reconfigure mid-check; dispose/unload; `requestUrl` adapter; shared fixtures | ✅ 246 passed (2026-12-02) |
-| Settings tab | `scripts/plugin.sh check` | `display()` (Obsidian < 1.13) and `getSettingDefinitions()` (1.13+) build identical rows; settings read at render time, not at `addSettingTab()`; status subscription released by row cleanup and by `hide()`/re-display; URL validation and every control write through the plugin, in both paths. Mutation-checked | ✅ 7 passed (2026-11-30) |
+| Plugin unit | `scripts/plugin.sh check` | URL rules; settings never persist a token; state machine for all 8 states; 401→auth_failed; version/capability incompatibility; additive revision accepted; network error → offline → recovery; timeout + late-response ignored; invalid/foreign/proxy responses; nonce mismatch; token redaction on every displayed path; dedupe; cancel; reconfigure mid-check; dispose/unload; `requestUrl` adapter; shared fixtures | ✅ 258 passed (2026-12-02) |
+| Settings tab | `scripts/plugin.sh check` | `display()` (Obsidian < 1.13) and `getSettingDefinitions()` (1.13+) build identical rows; settings read at render time, not at `addSettingTab()`; status subscription released by row cleanup and by `hide()`/re-display; URL validation and every control write through the plugin, in both paths. Mutation-checked | ✅ 11 passed (2026-12-02) |
 | Lint | (in `check`) | `eslint-plugin-obsidianmd` recommended rules (the directory's rule set), run from the repo root | ✅ 0 errors, 1 known warning |
 | Typecheck | (in `check`) | `tsc` 6.0.3 against obsidian **1.11.4** typings (= minAppVersion) | ✅ |
 | Build + packaging | (in `check`) | esbuild `platform: browser` (Node builtins fail the build); manifest/versions/package consistency; `isDesktopOnly: false`; bundle requires only `obsidian`; no inline source map | ✅ |
@@ -107,6 +107,10 @@ remained suspended (1 failed). A separate scratch copy added `| safe` only to th
 `test_audit_page_shows_actions_actor_names_and_escaped_details` fail because the unique escaped details marker was
 absent (1 failed). The real implementation was not mutated; its focused residual set passed 6 tests, its full
 backend suite passed 885 tests, and the live e2e suite passed 9/9 with a clean server-log scan.
+On 2026-12-02, beta 0.2.0-beta.2's isolated plugin checks inserted an `await` immediately before `window.open`,
+making both same-tick sign-in tests (command and settings button) fail (2 failed, 13 passed), and removed the
+fallback continuation modal, making `renders a real sign-in anchor when no prepared flow is available and does
+not rely on window.open` fail (1 failed, 14 passed). Neither mutation touched the real tree.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.
@@ -182,11 +186,13 @@ pages `https://akashic-records.chronovortex.dev`.
 Notes: on Android, BRAT installed the beta but Obsidian kept running the loaded 0.1.1 code until the app was fully
 closed and reopened. Sign-out from Obsidian is evidenced server-side (audit #11, #15 `device.signed_out`; `/v2/auth/sign-out` 200).
 
+iPad 0.2.0-beta.1: Sign in did not open the browser (iOS blocks window.open after an await); fixed in 0.2.0-beta.2.
+
 | Row | Check | Windows | Android | iPad | iPhone |
 |---|---|---|---|---|---|
 | A1 | Install the beta through BRAT (*Add beta plugin* → `ChronoVortex07/akashic-records`, latest) | pending | ✅ 2026-12-02 (after a full app restart; v2 calls from 15:26Z) | pending | pending |
 | A2 | Sign in with each configured method and land back in Obsidian (or use the typed code) | pending | ✅ 2026-12-02 Google: audit #10 `auth.sign_in` obsidian/android, `/v2/auth/token` 200 | pending | pending |
-| A3 | The connection check shows the account and device name | pending | pending | pending | pending |
+| A3 | The connection check shows the account and device name | pending | ✅ 2026-12-02 via the *Test connection* command: `/v2/capabilities` + `/v2/connection-test` 200 on session `c534e852` (Owner, Android phone; audit #19) | pending | pending |
 | A4 | The devices list shows every signed-in device; signing one out makes its next check fail | pending | pending | pending | pending |
 | A5 | Kill Obsidian while the browser is open, then finish signing in | pending | pending | pending | pending |
 | A6 | Leave Obsidian closed for 20 minutes, reopen, check (refresh works) | pending | pending | pending | pending |

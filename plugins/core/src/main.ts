@@ -5,6 +5,8 @@ import { ConnectionService, defaultClock, type ConnectionSnapshot } from './clie
 import { NetworkError } from './client/transport';
 import { obsidianTransport } from './obsidianTransport';
 import { platformName, sanitizeSettings, type CoreSettings } from './settings';
+import { normalizeBaseUrl } from './client/url';
+import { BrowserContinuationModal } from './ui/BrowserContinuationModal';
 import { ConnectionView, VIEW_TYPE_CONNECTION } from './ui/ConnectionView';
 import { DevicesModal } from './ui/DevicesModal';
 import { AkashicSettingTab } from './ui/SettingsTab';
@@ -22,6 +24,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private disposed = false;
   private signOutGeneration = 0;
   private readonly accountModals = new Set<Modal>();
+  private browserContinuationModal: BrowserContinuationModal | null = null;
 
   override async onload(): Promise<void> {
     const settings: unknown = await this.loadData();
@@ -34,10 +37,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     };
     const clock = defaultClock();
     this.sessions = new SessionManager(obsidianTransport, secrets, installId, clock);
-    this.signInFlow = new SignInFlow(this.sessions, secrets, installId, clock, (url) => {
-      window.open(url);
-    });
+    this.signInFlow = new SignInFlow(this.sessions, secrets, installId, clock);
     this.applyConnectionConfig();
+    this.app.workspace.onLayoutReady(() => void this.prepareSignIn());
 
     this.registerObsidianProtocolHandler('akashic-records-auth', (params) => this.completeSignInRedirect({
       code: params.code,
@@ -106,15 +108,37 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async updateSettings(patch: Partial<CoreSettings>): Promise<void> {
     if (this.disposed) return;
+    const previousService = serviceUrlIdentity(this.settings.serviceUrl);
     this.settings = sanitizeSettings({ ...this.settings, ...patch });
+    if (serviceUrlIdentity(this.settings.serviceUrl) !== previousService) this.signInFlow.discardPrepared();
     this.applyConnectionConfig();
     await this.saveData(this.settings);
   }
 
-  async signIn(): Promise<void> {
+  async prepareSignIn(): Promise<void> {
     if (this.disposed) return;
     try {
-      await this.signInFlow.begin(this.settings.serviceUrl, this.settings.deviceName, platformName());
+      await this.signInFlow.prepare();
+    } catch {
+      // A foreground sign-in will retry and report a useful failure if preparation remains unavailable.
+    }
+  }
+
+  async signIn(): Promise<void> {
+    if (this.disposed) return;
+    const generation = this.signOutGeneration;
+    try {
+      const preparedUrl = this.signInFlow.beginPrepared(
+        this.settings.serviceUrl, this.settings.deviceName, platformName(),
+      );
+      if (preparedUrl !== null) {
+        window.open(preparedUrl);
+        return;
+      }
+      const url = await this.signInFlow.begin(this.settings.serviceUrl, this.settings.deviceName, platformName());
+      if (url !== null && !this.disposed && generation === this.signOutGeneration) {
+        this.openBrowserContinuationModal(url);
+      }
     } catch (error) {
       if (!this.disposed) new Notice(signInFailureMessage(error));
     }
@@ -125,6 +149,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.signOutGeneration++;
     try {
       this.signInFlow.cancel();
+      this.closeBrowserContinuationModal();
       const revoked = await this.sessions.signOut();
       if (!this.disposed) new Notice(revoked ? 'Signed out.'
         : 'Signed out on this device. The server could not be reached, so also sign this device out from your account page.');
@@ -199,10 +224,32 @@ export default class AkashicRecordsPlugin extends Plugin {
   private finishSignIn(state: SessionState): string | null {
     if (this.disposed) return null;
     if (state.kind !== 'signed_in') return 'Sign-in could not be completed. Start signing in again.';
+    this.closeBrowserContinuationModal();
     const email = state.user.email === null ? '' : ` (${state.user.email})`;
     new Notice(`Signed in as ${state.user.display_name}${email} on ${state.deviceName}.`);
     return null;
   }
+
+  private openBrowserContinuationModal(url: string): void {
+    this.closeBrowserContinuationModal();
+    const modal = new BrowserContinuationModal(this.app, url, () => {
+      this.accountModals.delete(modal);
+      if (this.browserContinuationModal === modal) this.browserContinuationModal = null;
+    });
+    this.browserContinuationModal = modal;
+    this.accountModals.add(modal);
+    modal.open();
+  }
+
+  private closeBrowserContinuationModal(): void {
+    this.browserContinuationModal?.close();
+    this.browserContinuationModal = null;
+  }
+}
+
+function serviceUrlIdentity(value: string): string {
+  const normalized = normalizeBaseUrl(value);
+  return normalized.ok ? normalized.url : value.trim();
 }
 
 function signInFailureMessage(error: unknown): string {

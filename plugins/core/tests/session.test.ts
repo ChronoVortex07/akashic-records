@@ -121,18 +121,39 @@ describe('session secret names', () => {
 });
 
 describe('SignInFlow', () => {
-  it('does not persist or open a browser when disposed during PKCE generation', async () => {
+  it('consumes a prepared flow synchronously, replenishes it, and discards it on cancel and dispose', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
     const sessions = newConfiguredManager(vi.fn(), secrets, clock);
-    const open = vi.fn();
-    const flow = new SignInFlow(sessions, secrets, ID, clock, open);
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+    await flow.prepare();
+    expect(secrets.writes).toHaveLength(0);
+
+    const first = flow.beginPrepared(BASE, 'iPad', 'ios');
+
+    expect(first).toMatch(/^https:\/\/knowledge-api\.example\.test\/auth\/start\?/);
+    expect(secrets.get(pendingSecretName(ID))).toContain(new URL(first ?? '').searchParams.get('state'));
+    expect(flow.beginPrepared(BASE, 'iPad', 'ios')).toBeNull();
+    await flow.prepare();
+    expect(flow.beginPrepared(BASE, 'iPad', 'ios')).not.toBeNull();
+    await flow.prepare();
+    flow.cancel();
+    expect(flow.beginPrepared(BASE, 'iPad', 'ios')).toBeNull();
+    await flow.prepare();
+    flow.dispose();
+    expect(flow.beginPrepared(BASE, 'iPad', 'ios')).toBeNull();
+  });
+
+  it('does not persist or return a URL when disposed during PKCE generation', async () => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    const sessions = newConfiguredManager(vi.fn(), secrets, clock);
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
     const begin = flow.begin(BASE, 'iPad', 'ios');
     flow.dispose();
-    await begin;
-    await flow.begin(BASE, 'iPad', 'ios');
+    await expect(begin).resolves.toBeNull();
+    await expect(flow.begin(BASE, 'iPad', 'ios')).resolves.toBeNull();
     expect(secrets.writes).toHaveLength(0);
-    expect(open).not.toHaveBeenCalled();
   });
 
   it.each(['success', 'invalid_grant', 'network failure'] as const)('ignores exchange %s after the flow alone is disposed', async (outcome) => {
@@ -141,7 +162,7 @@ describe('SignInFlow', () => {
     const answer = deferred<HttpResponse>();
     const requests = responseTransport(() => answer.promise);
     const sessions = newConfiguredManager(requests.transport, secrets, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, vi.fn());
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
     await flow.begin(BASE, 'iPad', 'ios');
     const completion = flow.completeFromTypedCode(CODE);
     const writes = secrets.writes.length;
@@ -168,7 +189,7 @@ describe('SignInFlow', () => {
       const requests = responseTransport(() => ++count === 1 ? refreshAnswer.promise : exchangeAnswer.promise);
       const sessions = newConfiguredManager(requests.transport, secrets, clock);
       const refresh = sessions.getAccessToken(BASE);
-      const flow = new SignInFlow(sessions, secrets, ID, clock, vi.fn());
+      const flow = new SignInFlow(sessions, secrets, ID, clock);
       await flow.begin(BASE, 'iPad', 'ios');
       const exchange = flow.completeFromTypedCode(CODE);
       const pending = secrets.get(pendingSecretName(ID));
@@ -201,10 +222,10 @@ describe('SignInFlow', () => {
         let count = 0;
         const requests = responseTransport(() => ++count === 1 ? olderAnswer.promise : newerAnswer.promise);
         const sessions = newConfiguredManager(requests.transport, secrets, clock);
-        const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
-        await flow.begin(BASE, 'iPad', 'ios');
+        const flow = new SignInFlow(sessions, secrets, ID, clock);
+        opened.push((await flow.begin(BASE, 'iPad', 'ios')) ?? '');
         const older = flow.completeFromRedirect({ code: CODE, state: pendingState(opened[0] ?? '') });
-        await flow.begin(baseUrl, 'Phone', 'android');
+        opened.push((await flow.begin(baseUrl, 'Phone', 'android')) ?? '');
         const pending = secrets.get(pendingSecretName(ID));
         const newer = flow.completeFromTypedCode(CODE);
         const stateBefore = sessions.getState();
@@ -267,8 +288,8 @@ describe('SignInFlow', () => {
     const answer = deferred<HttpResponse>();
     const requests = responseTransport(() => answer.promise);
     const sessions = newConfiguredManager(requests.transport, secrets, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
-    await flow.begin(BASE, 'iPad', 'ios');
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+    opened.push((await flow.begin(BASE, 'iPad', 'ios')) ?? '');
     const redirect = () => flow.completeFromRedirect({ code: CODE, state: pendingState(opened[0] ?? '') });
 
     const first = mode === 'typed' ? flow.completeFromTypedCode(CODE) : redirect();
@@ -289,7 +310,7 @@ describe('SignInFlow', () => {
     const answer = deferred<HttpResponse>();
     const requests = responseTransport(() => answer.promise);
     const sessions = newConfiguredManager(requests.transport, secrets, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, vi.fn());
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
     await flow.begin(BASE, 'iPad', 'ios');
     const results = Promise.allSettled([
       flow.completeFromTypedCode(CODE),
@@ -313,10 +334,10 @@ describe('SignInFlow', () => {
     let count = 0;
     const requests = responseTransport(() => ++count === 1 ? answer.promise : json(200, tokenResponse(ACCESS_2, REFRESH_2)));
     const sessions = newConfiguredManager(requests.transport, secrets, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
-    await flow.begin(BASE, 'iPad', 'ios');
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+    opened.push((await flow.begin(BASE, 'iPad', 'ios')) ?? '');
     const first = flow.completeFromRedirect({ code: CODE, state: pendingState(opened[0] ?? '') });
-    await flow.begin(OTHER_BASE, 'Phone', 'android');
+    opened.push((await flow.begin(OTHER_BASE, 'Phone', 'android')) ?? '');
     const replacement = secrets.get(pendingSecretName(ID));
     expect(pendingState(opened[1] ?? '')).not.toBe(pendingState(opened[0] ?? ''));
 
@@ -345,7 +366,7 @@ describe('SignInFlow', () => {
       throw new Error('the first plugin instance must not exchange the code');
     });
     const sessionsA = new SessionManager(firstTransport.transport, secrets, ID, clock);
-    await new SignInFlow(sessionsA, secrets, ID, clock, (url) => opened.push(url)).begin(BASE, 'iPad', 'ios');
+    opened.push((await new SignInFlow(sessionsA, secrets, ID, clock).begin(BASE, 'iPad', 'ios')) ?? '');
 
     const exchange = responseTransport((request) => {
       expect(request.url).toBe(`${BASE}/v2/auth/token`);
@@ -365,7 +386,8 @@ describe('SignInFlow', () => {
     });
     const freshSessions = new SessionManager(exchange.transport, secrets, ID, clock);
     freshSessions.configure(BASE);
-    const fresh = new SignInFlow(freshSessions, secrets, ID, clock, (url) => opened.push(url));
+    const fresh = new SignInFlow(freshSessions, secrets, ID, clock);
+    await fresh.prepare();
     const state = await fresh.completeFromRedirect({ code: CODE, state: pendingState(opened[0] ?? '') });
 
     expect(state).toEqual({ kind: 'signed_in', user: USER, deviceSessionId: DEVICE_ID, deviceName: 'iPad' });
@@ -380,7 +402,7 @@ describe('SignInFlow', () => {
     });
   });
 
-  it('opens the normalized browser URL only after persisting the complete pending flow', async () => {
+  it('returns the normalized browser URL only after persisting the complete pending flow', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
     const events: string[] = [];
@@ -390,23 +412,22 @@ describe('SignInFlow', () => {
       originalSet(name, value);
     };
     const sessions = new SessionManager(vi.fn(), secrets, ID, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => {
-      events.push('opened');
-      const parsed = new URL(url);
-      expect(`${parsed.origin}${parsed.pathname}`).toBe(`${BASE}/auth/start`);
-      expect(Object.fromEntries(parsed.searchParams)).toEqual({
-        client: 'obsidian',
-        code_challenge: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
-        code_challenge_method: 'S256',
-        state: expect.stringMatching(/^[A-Za-z0-9_-]{32}$/),
-        device_name: 'Phone & tablet',
-        platform: 'android',
-      });
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+
+    const returned = await flow.begin(`${BASE}/`, 'Phone & tablet', 'android');
+    events.push('returned');
+
+    expect(events).toEqual(['stored', 'returned']);
+    const parsed = new URL(returned ?? '');
+    expect(`${parsed.origin}${parsed.pathname}`).toBe(`${BASE}/auth/start`);
+    expect(Object.fromEntries(parsed.searchParams)).toEqual({
+      client: 'obsidian',
+      code_challenge: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      code_challenge_method: 'S256',
+      state: expect.stringMatching(/^[A-Za-z0-9_-]{32}$/),
+      device_name: 'Phone & tablet',
+      platform: 'android',
     });
-
-    await flow.begin(`${BASE}/`, 'Phone & tablet', 'android');
-
-    expect(events).toEqual(['stored', 'opened']);
     const pending = JSON.parse(secrets.get(pendingSecretName(ID)) ?? '') as Record<string, unknown>;
     expect(pending).toEqual({
       v: 1,
@@ -425,8 +446,8 @@ describe('SignInFlow', () => {
     const opened: string[] = [];
     const exchange = responseTransport(() => json(200, tokenResponse()));
     const sessions = new SessionManager(exchange.transport, secrets, ID, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
-    await flow.begin(BASE, 'iPad', 'ios');
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+    opened.push((await flow.begin(BASE, 'iPad', 'ios')) ?? '');
     const pending = secrets.get(pendingSecretName(ID));
 
     await expect(flow.completeFromRedirect({ code: CODE, state: 'hostile-state' })).rejects.toThrowError(
@@ -444,8 +465,8 @@ describe('SignInFlow', () => {
     const opened: string[] = [];
     const exchange = responseTransport(() => json(200, tokenResponse()));
     const sessions = new SessionManager(exchange.transport, secrets, ID, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
-    await flow.begin(BASE, 'iPad', 'ios');
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+    opened.push((await flow.begin(BASE, 'iPad', 'ios')) ?? '');
     clock.advance(10 * 60_000 + 1);
 
     await expect(
@@ -470,7 +491,7 @@ describe('SignInFlow', () => {
         platform: 'ios',
       }),
     );
-    const flow = new SignInFlow(newConfiguredManager(vi.fn(), secrets, clock), secrets, ID, clock, vi.fn());
+    const flow = new SignInFlow(newConfiguredManager(vi.fn(), secrets, clock), secrets, ID, clock);
 
     await expect(flow.completeFromRedirect({ code: CODE, state: 's'.repeat(32) })).rejects.toThrowError(
       'The pending sign-in has expired',
@@ -488,8 +509,8 @@ describe('SignInFlow', () => {
       return json(200, tokenResponse());
     });
     const sessions = new SessionManager(exchange.transport, secrets, ID, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
-    await flow.begin(BASE, 'iPad', 'ios');
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+    opened.push((await flow.begin(BASE, 'iPad', 'ios')) ?? '');
 
     await expect(flow.completeFromTypedCode(' 0O1IL-0o1il ')).resolves.toMatchObject({ kind: 'signed_in' });
     expect(secrets.get(pendingSecretName(ID))).toBe('');
@@ -503,8 +524,8 @@ describe('SignInFlow', () => {
     const serverMessage = `rejected ${CODE} ${VERIFIER}`;
     const exchange = responseTransport(() => json(400, errorBody('invalid_grant', serverMessage)));
     const sessions = new SessionManager(exchange.transport, secrets, ID, clock);
-    const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
-    await flow.begin(BASE, 'iPad', 'ios');
+    const flow = new SignInFlow(sessions, secrets, ID, clock);
+    opened.push((await flow.begin(BASE, 'iPad', 'ios')) ?? '');
 
     const error = await flow
       .completeFromRedirect({ code: CODE, state: pendingState(opened[0] ?? '') })
@@ -520,7 +541,7 @@ describe('SignInFlow', () => {
   it('keeps a valid pending flow after malformed typed input', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
-    const flow = new SignInFlow(new SessionManager(vi.fn(), secrets, ID, clock), secrets, ID, clock, vi.fn());
+    const flow = new SignInFlow(new SessionManager(vi.fn(), secrets, ID, clock), secrets, ID, clock);
     await flow.begin(BASE, 'iPad', 'ios');
     const pending = secrets.get(pendingSecretName(ID));
 

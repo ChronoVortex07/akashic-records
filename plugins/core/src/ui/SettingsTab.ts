@@ -3,6 +3,7 @@ import type AkashicRecordsPlugin from '../main';
 import type { SessionState } from '../account/session';
 import { CANDIDATE_SERVICE_URL, normalizeBaseUrl } from '../client/url';
 import { TIMEOUT_LIMITS } from '../settings';
+import { renderSnapshot } from './render';
 
 type Cleanup = () => void;
 
@@ -73,6 +74,7 @@ export class AkashicSettingTab extends PluginSettingTab {
       this.devicesRow(),
       this.deviceNameRow(),
       this.timeoutRow(),
+      this.testConnectionRow(),
     ];
   }
 
@@ -82,6 +84,7 @@ export class AkashicSettingTab extends PluginSettingTab {
       desc: `Base URL of your knowledge service, e.g. ${CANDIDATE_SERVICE_URL}. Must use https:// unless it is localhost.`,
       aliases: ['server', 'address', 'endpoint', 'knowledge service'],
       render: (setting) => {
+        void this.plugin.prepareSignIn();
         const feedback = setting.descEl.createDiv({ cls: 'akashic-error' });
         const showFeedback = (value: string) => {
           const check = normalizeBaseUrl(value);
@@ -180,6 +183,26 @@ export class AkashicSettingTab extends PluginSettingTab {
               await this.plugin.updateSettings({ timeoutSeconds: value });
             }),
         );
+      },
+    };
+  }
+
+  private testConnectionRow(): SettingRow {
+    return {
+      name: 'Test connection',
+      desc: 'Runs one authenticated round trip. Nothing is checked in the background.',
+      aliases: ['status', 'check connection'],
+      render: (setting) => {
+        setting
+          .addButton((button) => button.setButtonText('Test connection').setCta()
+            .onClick(() => void this.plugin.testConnection()))
+          .addButton((button) => button.setButtonText('Cancel').onClick(() => this.plugin.connection.cancel()));
+        const statusEl = setting.descEl.createDiv();
+        const render = (): void => renderSnapshot(
+          statusEl, this.plugin.connection.getSnapshot(), Date.now(),
+        );
+        render();
+        return this.plugin.connection.subscribe(render);
       },
     };
   }
