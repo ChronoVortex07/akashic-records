@@ -85,8 +85,8 @@ class IndexedDbLocalStore implements LocalStore {
   async getBinding(): Promise<Binding | null> {
     const record = await this.readMeta('binding');
     if (record === undefined) return null;
-    if (!isBinding(record)) throw invalidStoredValue('binding');
-    return record;
+    if (!isBinding(record.value)) throw invalidStoredValue('binding');
+    return record.value;
   }
 
   async setBinding(binding: Binding | null): Promise<void> {
@@ -150,8 +150,8 @@ class IndexedDbLocalStore implements LocalStore {
   async cursor(): Promise<number> {
     const record = await this.readMeta('cursor');
     if (record === undefined) return 0;
-    if (!isCursor(record)) throw invalidStoredValue('cursor');
-    return record;
+    if (!isCursor(record.value)) throw invalidStoredValue('cursor');
+    return record.value;
   }
 
   async setCursor(sequence: number): Promise<void> {
@@ -200,13 +200,13 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
-  private async readMeta(key: string): Promise<unknown> {
+  private async readMeta(key: string): Promise<MetaRecord | undefined> {
     const transaction = this.database.transaction(META, 'readonly');
     const record = await requestResult(transaction.objectStore(META).get(key));
     await transactionDone(transaction);
     if (record === undefined) return undefined;
     if (!isObject(record) || record.key !== key || !('value' in record)) throw invalidStoredValue('metadata');
-    return record.value;
+    return { key, value: record.value };
   }
 }
 

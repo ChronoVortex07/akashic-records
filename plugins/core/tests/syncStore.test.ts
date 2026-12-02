@@ -127,18 +127,20 @@ describe('LocalStore', () => {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
-    const transaction = database.transaction('meta', 'readwrite');
-    transaction.objectStore('meta').put({ key: 'cursor', value: 'not-a-sequence' });
-    await new Promise<void>((resolve, reject) => {
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
-      transaction.onabort = () => reject(transaction.error);
-    });
+    for (const value of [undefined, 'not-a-sequence'] as const) {
+      const transaction = database.transaction('meta', 'readwrite');
+      transaction.objectStore('meta').put({ key: 'cursor', value });
+      await new Promise<void>((resolve, reject) => {
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error);
+      });
 
-    await expect(store.cursor()).rejects.toMatchObject({
-      name: 'LocalStoreError',
-      kind: 'corrupt',
-      message: 'Local sync storage contains invalid cursor',
-    });
+      await expect(store.cursor()).rejects.toMatchObject({
+        name: 'LocalStoreError',
+        kind: 'corrupt',
+        message: 'Local sync storage contains invalid cursor',
+      });
+    }
   });
 });
