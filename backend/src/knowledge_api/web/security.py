@@ -47,8 +47,8 @@ def is_html_path(path: str) -> bool:
     )
 
 
-def set_flow_cookie(response: Response, value: str) -> None:
-    response.set_cookie(FLOW_COOKIE, value, max_age=900, httponly=True,
+def set_flow_cookie(response: Response, value: str, *, max_age: int = 900) -> None:
+    response.set_cookie(FLOW_COOKIE, value, max_age=max_age, httponly=True,
                         secure=True, samesite="lax", path="/")
 
 

@@ -107,6 +107,7 @@ def _finish(request: Request, flow: Flow, identity: VerifiedIdentity) -> Respons
 
     assert code is not None
     response = _redirect("/auth/done")
+    set_flow_cookie(response, request.cookies[FLOW_COOKIE], max_age=300)
     set_done_cookie(response, code)
     return response
 

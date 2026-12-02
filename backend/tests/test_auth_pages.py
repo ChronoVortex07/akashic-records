@@ -8,6 +8,7 @@ import json
 import logging
 import re
 from contextlib import ExitStack
+from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 from dataclasses import replace
 
@@ -99,6 +100,23 @@ def assert_cookie(response, name, max_age=None):
         assert f"Max-Age={max_age}" in value
 
 
+def response_cookie(response, name):
+    header = next(c for c in response.headers.get_list("set-cookie") if c.startswith(name + "="))
+    parts = [part.strip() for part in header.split(";")]
+    value = parts[0].split("=", 1)[1]
+    max_age = int(next(part.split("=", 1)[1] for part in parts if part.lower().startswith("max-age=")))
+    return value, max_age
+
+
+def cookie_header_at(response, elapsed):
+    values = []
+    for name in (FLOW, DONE):
+        value, max_age = response_cookie(response, name)
+        if elapsed < max_age:
+            values.append(f"{name}={value}")
+    return "; ".join(values)
+
+
 def auth_code(client):
     done = client.get("/auth/done")
     assert_html(done)
@@ -123,6 +141,7 @@ def test_email_verify_redirects_to_done_page_not_obsidian(site, mailer):
     assert f'name="csrf" value="{csrf(client)}"' in response.text
     response = email_sign_in(client, mailer, " Alex@Example.COM ")
     assert response.status_code == 303 and response.headers["location"] == "/auth/done"
+    assert_cookie(response, FLOW, 300)
     assert_cookie(response, DONE, 300)
     done = client.get("/auth/done")
     assert_html(done)
@@ -500,12 +519,32 @@ def test_link_cannot_attach_to_another_or_signed_out_user(site, mailer, failure)
 
 
 def test_done_uses_code_expiry_even_if_original_flow_has_expired(site, mailer, clock):
-    _, client, _ = site()
+    app, client, _ = site()
     start(client)
+    original_flow = client.cookies[FLOW]
     clock.advance(899)
-    email_sign_in(client, mailer)
-    clock.advance(2)
-    assert auth_code(client)
+    completion = email_sign_in(client, mailer)
+
+    with app.database.connect() as conn:
+        expires_at = conn.execute("SELECT auth_code_expires_at FROM auth_flows").fetchone()[0]
+    remaining = int((datetime.fromisoformat(expires_at) - clock.now()).total_seconds())
+    flow_value, flow_max_age = response_cookie(completion, FLOW)
+    _, done_max_age = response_cookie(completion, DONE)
+    assert flow_value == original_flow
+    assert remaining <= flow_max_age <= 300
+    assert remaining <= done_max_age <= 300
+
+    client.cookies.clear()
+    clock.advance(201)
+    done = client.get("/auth/done", headers={"Cookie": cookie_header_at(completion, 201)})
+    assert_html(done)
+    assert "obsidian://akashic-records-auth?code=" in done.text
+    assert EXPIRED not in done.text
+
+    clock.advance(101)
+    expired = client.get("/auth/done", headers={"Cookie": cookie_header_at(completion, 302)})
+    assert_html(expired)
+    assert EXPIRED in expired.text and "obsidian://" not in expired.text
 
 
 @pytest.mark.parametrize("failure", ["wrong", "expired", "sixth_attempt"])
