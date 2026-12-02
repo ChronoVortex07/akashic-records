@@ -38,7 +38,7 @@ export function describeSnapshot(s: ConnectionSnapshot, now: number): Row[] {
     rows.push(
       { label: 'Service', value: `${last.service.instance} (knowledge-api ${last.service.version})` },
       { label: 'API version', value: last.apiVersion },
-      { label: 'Device token', value: last.tokenName },
+      { label: 'Account', value: last.account },
       { label: 'Last success', value: `${new Date(last.at).toLocaleString()} (${formatAgo(last.at, now)})` },
       { label: 'Round-trip latency', value: `${last.latencyMs} ms` },
     );

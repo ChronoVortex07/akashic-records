@@ -4,7 +4,6 @@
 // fields, and clients must ignore what they do not understand.
 
 export const CLIENT_API_VERSION = 2;
-export const V1_API_VERSION = 1;
 export const API_VERSION_HEADER = 'X-Knowledge-Api-Version';
 export const SERVICE_NAME = 'knowledge-api';
 export const REQUIRED_CAPABILITY = 'connection-test';

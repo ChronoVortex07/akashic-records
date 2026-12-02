@@ -33,7 +33,7 @@ const nodeClock: Clock = {
 
 function serviceFor(token: string | null, baseUrl = URL_ ?? '') {
   const service = new ConnectionService(fetchTransport, nodeClock);
-  service.configure({ baseUrl, timeoutMs: 5000, getToken: () => token });
+  service.configure({ baseUrl, timeoutMs: 5000, getToken: async () => token, onUnauthorized: async () => null });
   return service;
 }
 
@@ -50,8 +50,8 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
     const s = await serviceFor(readToken('valid')).test();
     expect(s.kind, s.message).toBe('connected');
     expect(s.lastSuccess?.service.instance).toBe(process.env.KAPI_E2E_INSTANCE);
-    expect(s.lastSuccess?.tokenName).toBe('e2e-valid');
-    expect(s.lastSuccess?.apiVersion).toMatch(/^1\.\d+$/);
+    expect(s.lastSuccess?.account).toContain('e2e-valid');
+    expect(s.lastSuccess?.apiVersion).toMatch(/^2\.\d+$/);
     expect(s.requestId).toMatch(/^req_[0-9a-f]{32}$/);
   });
 
@@ -93,7 +93,12 @@ describe.skipIf(!URL_)('live knowledge-api', () => {
     expect(offline.kind).toBe('offline');
     const service = serviceFor(readToken('valid'), 'http://127.0.0.1:1');
     await service.test();
-    service.configure({ baseUrl: URL_!, timeoutMs: 5000, getToken: () => readToken('valid') });
+    service.configure({
+      baseUrl: URL_!,
+      timeoutMs: 5000,
+      getToken: async () => readToken('valid'),
+      onUnauthorized: async () => null,
+    });
     expect((await service.test()).kind).toBe('connected');
   });
 

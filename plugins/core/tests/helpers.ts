@@ -41,9 +41,18 @@ export const json = (status: number, body: unknown, headers: Record<string, stri
 
 export const capabilities = (overrides: Record<string, unknown> = {}) => ({
   service: { name: 'knowledge-api', instance: 'cvms02', version: '0.1.0' },
-  api: { version: 1, revision: 0, supported_versions: [1] },
+  api: { version: 2, revision: 0, supported_versions: [2] },
   capabilities: [{ id: 'connection-test', version: 1 }],
-  auth: { token_id: '3f9a1c0be472', token_name: 'ipad' },
+  auth: {
+    user: {
+      id: '22222222222222222222222222222222',
+      email: 'alex@example.com',
+      display_name: 'Alex',
+      role: 'member',
+    },
+    device_session_id: '11111111111111111111111111111111',
+    device_name: 'iPad',
+  },
   ...overrides,
 });
 
@@ -68,8 +77,8 @@ export function scripted(routes: Record<string, Handler>, clock?: FakeClock, lat
 }
 
 export const happyRoutes = (): Record<string, Handler> => ({
-  'GET /v1/capabilities': () => json(200, capabilities(), { 'x-request-id': 'req_caps' }),
-  'POST /v1/connection-test': (req) => {
+  'GET /v2/capabilities': () => json(200, capabilities(), { 'x-request-id': 'req_caps' }),
+  'POST /v2/connection-test': (req) => {
     const { nonce } = JSON.parse(req.body ?? '{}') as { nonce: string };
     return json(200, { nonce, server_time: '2026-11-30T08:15:02.481Z', request_id: 'req_rt' });
   },

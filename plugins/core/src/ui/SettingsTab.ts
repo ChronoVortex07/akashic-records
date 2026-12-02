@@ -1,8 +1,8 @@
-import { PluginSettingTab, SecretComponent, Setting, type App } from 'obsidian';
+import { PluginSettingTab, Setting, type App } from 'obsidian';
 import type AkashicRecordsPlugin from '../main';
+import type { SessionState } from '../account/session';
 import { CANDIDATE_SERVICE_URL, normalizeBaseUrl } from '../client/url';
 import { TIMEOUT_LIMITS } from '../settings';
-import { renderSnapshot } from './render';
 
 type Cleanup = () => void;
 
@@ -41,7 +41,7 @@ export class AkashicSettingTab extends PluginSettingTab {
    * settings when they render, never when they are defined.
    */
   getSettingDefinitions(): SettingRow[] {
-    return [this.serviceUrlRow(), this.tokenRow(), this.timeoutRow(), this.testConnectionRow()];
+    return this.rows();
   }
 
   display(): void {
@@ -63,6 +63,17 @@ export class AkashicSettingTab extends PluginSettingTab {
     const cleanups = this.cleanups;
     this.cleanups = [];
     for (const cleanup of cleanups) cleanup();
+  }
+
+  private rows(): SettingRow[] {
+    return [
+      this.serviceUrlRow(),
+      this.accountRow(),
+      this.signInCodeRow(),
+      this.devicesRow(),
+      this.deviceNameRow(),
+      this.timeoutRow(),
+    ];
   }
 
   private serviceUrlRow(): SettingRow {
@@ -90,18 +101,66 @@ export class AkashicSettingTab extends PluginSettingTab {
     };
   }
 
-  private tokenRow(): SettingRow {
+  private accountRow(): SettingRow {
     return {
-      name: 'Access token',
-      desc:
-        'The secret holding this device’s token, kept in Obsidian’s secret storage on this device. ' +
-        'Plugin settings store only the secret’s name, never the token. Use a separate token per device.',
-      aliases: ['device token', 'secret', 'credentials'],
+      name: 'Account',
+      desc: 'Sign in to use the knowledge service from this device.',
+      aliases: ['sign in', 'sign out', 'user', 'profile'],
       render: (setting) => {
-        setting.addComponent((el) =>
-          new SecretComponent(this.app, el).setValue(this.plugin.settings.tokenSecretName).onChange(async (value) => {
-            await this.plugin.updateSettings({ tokenSecretName: value ?? '' });
-          }),
+        let updateButton = (_state: SessionState): void => undefined;
+        setting.addButton((button) => {
+          updateButton = (state) => button.setButtonText(state.kind === 'signed_in' ? 'Sign out' : 'Sign in');
+          return button.setCta().onClick(() => {
+            if (this.plugin.sessions.getState().kind === 'signed_in') void this.plugin.signOut();
+            else void this.plugin.signIn();
+          });
+        });
+        const render = (): void => {
+          const state = this.plugin.sessions.getState();
+          setting.setDesc(accountDescription(state));
+          updateButton(state);
+        };
+        render();
+        return this.plugin.sessions.subscribe(render);
+      },
+    };
+  }
+
+  private signInCodeRow(): SettingRow {
+    return {
+      name: 'Enter sign-in code',
+      desc: 'Use the one-time code shown in the browser when the link back to Obsidian does not open.',
+      aliases: ['fallback code', 'authentication code'],
+      render: (setting) => {
+        setting.addButton((button) => button.setButtonText('Enter code').onClick(() => this.plugin.openSignInCodeModal()));
+      },
+    };
+  }
+
+  private devicesRow(): SettingRow {
+    return {
+      name: 'Signed-in devices',
+      desc: 'View devices signed in to your account and sign out devices you no longer use.',
+      aliases: ['sessions', 'sign out device'],
+      render: (setting) => {
+        setting.addButton((button) => button.setButtonText('Manage devices').onClick(() => this.plugin.openDevicesModal()));
+      },
+    };
+  }
+
+  private deviceNameRow(): SettingRow {
+    return {
+      name: 'Device name',
+      desc: 'A name for this device, shown in your account’s signed-in device list.',
+      aliases: ['computer name', 'phone name', 'tablet name'],
+      render: (setting) => {
+        setting.addText((text) =>
+          text
+            .setPlaceholder('My device')
+            .setValue(this.plugin.settings.deviceName)
+            .onChange(async (value) => {
+              await this.plugin.updateSettings({ deviceName: value });
+            }),
         );
       },
     };
@@ -109,7 +168,7 @@ export class AkashicSettingTab extends PluginSettingTab {
 
   private timeoutRow(): SettingRow {
     return {
-      name: 'Connection timeout',
+      name: 'Timeout',
       desc: 'Seconds to wait before reporting the service as unreachable.',
       render: (setting) => {
         setting.addSlider((slider) =>
@@ -125,25 +184,13 @@ export class AkashicSettingTab extends PluginSettingTab {
     };
   }
 
-  private testConnectionRow(): SettingRow {
-    return {
-      name: 'Test connection',
-      desc: 'Runs one authenticated round trip. Nothing is checked in the background.',
-      aliases: ['status', 'check connection'],
-      render: (setting) => {
-        setting
-          .addButton((button) =>
-            button
-              .setButtonText('Test connection')
-              .setCta()
-              .onClick(() => void this.plugin.testConnection()),
-          )
-          .addButton((button) => button.setButtonText('Cancel').onClick(() => this.plugin.connection.cancel()));
-        const statusEl = setting.descEl.createDiv();
-        const render = () => renderSnapshot(statusEl, this.plugin.connection.getSnapshot(), Date.now());
-        render();
-        return this.plugin.connection.subscribe(render);
-      },
-    };
+}
+
+function accountDescription(state: SessionState): string {
+  if (state.kind === 'signed_in') {
+    const email = state.user.email === null ? '' : ` (${state.user.email})`;
+    return `Signed in as ${state.user.display_name}${email}.`;
   }
+  if (state.kind === 'revoked') return 'This device session has been revoked. Sign in again.';
+  return 'Not signed in.';
 }

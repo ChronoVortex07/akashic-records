@@ -6,8 +6,21 @@ import { vi } from 'vitest';
 
 export const requestUrl = vi.fn();
 export class Notice {
-  constructor(public message: string) {}
+  static readonly messages: string[] = [];
+  constructor(public message: string) {
+    Notice.messages.push(message);
+  }
 }
+
+export const Platform = {
+  isWin: false,
+  isMacOS: false,
+  isLinux: true,
+  isAndroidApp: false,
+  isIosApp: false,
+  isTablet: false,
+  isPhone: false,
+};
 
 type ElOptions = { cls?: string; text?: string };
 
@@ -32,6 +45,13 @@ export class FakeEl {
   createSpan(opts: ElOptions = {}): FakeEl {
     return this.createDiv(opts);
   }
+  createEl(_tag: string, opts: ElOptions = {}): FakeEl {
+    return this.createDiv(opts);
+  }
+  addClass(cls: string): void {
+    this.cls = this.cls ? `${this.cls} ${cls}` : cls;
+  }
+  addEventListener(_event: string, _handler: () => unknown): void {}
   empty(): void {
     this.children = [];
     this.text = '';
@@ -97,6 +117,7 @@ class FakeSlider {
 class FakeButton {
   label = '';
   cta = false;
+  disabled = false;
   handler: (() => unknown) | null = null;
   setButtonText(t: string) {
     this.label = t;
@@ -104,6 +125,10 @@ class FakeButton {
   }
   setCta() {
     this.cta = true;
+    return this;
+  }
+  setDisabled(disabled: boolean) {
+    this.disabled = disabled;
     return this;
   }
   onClick(h: () => unknown) {
@@ -182,4 +207,58 @@ export class PluginSettingTab {
     public plugin: unknown,
   ) {}
   hide(): void {}
+}
+
+export class Modal {
+  contentEl = new FakeEl();
+  titleEl = new FakeEl();
+  opened = false;
+  constructor(public app: unknown) {}
+  setTitle(title: string) {
+    this.titleEl.setText(title);
+    return this;
+  }
+  open(): void {
+    this.opened = true;
+    void this.onOpen();
+  }
+  close(): void {
+    this.opened = false;
+    this.onClose();
+  }
+  onOpen(): Promise<void> | void {}
+  onClose(): void {}
+}
+
+export class ItemView {
+  contentEl = new FakeEl();
+  constructor(public leaf: unknown) {}
+}
+
+export class Plugin {
+  readonly commands: Array<{ id: string; name: string; callback?: () => unknown }> = [];
+  readonly protocolHandlers = new Map<string, (params: Record<string, string>) => unknown>();
+  constructor(
+    public app: Record<string, unknown>,
+    public manifest: Record<string, unknown>,
+  ) {}
+  loadData(): Promise<unknown> {
+    return Promise.resolve(this.app.pluginData);
+  }
+  saveData(data: unknown): Promise<void> {
+    this.app.pluginData = data;
+    return Promise.resolve();
+  }
+  registerView(_type: string, _creator: (leaf: unknown) => unknown): void {}
+  addSettingTab(_tab: unknown): void {}
+  addRibbonIcon(_icon: string, _title: string, _callback: () => unknown): FakeEl {
+    return new FakeEl();
+  }
+  addCommand(command: { id: string; name: string; callback?: () => unknown }): typeof command {
+    this.commands.push(command);
+    return command;
+  }
+  registerObsidianProtocolHandler(action: string, handler: (params: Record<string, string>) => unknown): void {
+    this.protocolHandlers.set(action, handler);
+  }
 }

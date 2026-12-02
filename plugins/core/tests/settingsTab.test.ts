@@ -1,22 +1,37 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { App, Setting as ObsidianSetting } from 'obsidian';
 import type AkashicRecordsPlugin from '../src/main';
+import type { SessionState } from '../src/account/session';
 import type { ConnectionSnapshot } from '../src/client/connection';
 import { DEFAULT_SETTINGS, type CoreSettings } from '../src/settings';
 import { AkashicSettingTab, type SettingRow } from '../src/ui/SettingsTab';
 import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
-const ROW_NAMES = ['Service URL', 'Access token', 'Connection timeout', 'Test connection'];
+const ROW_NAMES = ['Service URL', 'Account', 'Enter sign-in code', 'Signed-in devices', 'Device name', 'Timeout'];
 
-function setup(settings: Partial<CoreSettings> = {}) {
+function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionState = { kind: 'signed_out' }) {
   const listeners = new Set<() => void>();
+  let sessionState = initialSession;
   const snapshot: ConnectionSnapshot = { kind: 'idle', baseUrl: 'https://kapi.example.test', message: 'Ready to test.' };
   const plugin = {
     settings: { ...DEFAULT_SETTINGS, ...settings },
     updateSettings: vi.fn(async (patch: Partial<CoreSettings>) => {
       Object.assign(plugin.settings, patch);
     }),
+    signIn: vi.fn(async () => {}),
+    signOut: vi.fn(async () => {}),
+    openSignInCodeModal: vi.fn(),
+    openDevicesModal: vi.fn(),
     testConnection: vi.fn(async () => {}),
+    sessions: {
+      subscribe: (fn: () => void) => {
+        listeners.add(fn);
+        return () => {
+          listeners.delete(fn);
+        };
+      },
+      getState: () => sessionState,
+    },
     connection: {
       subscribe: (fn: () => void) => {
         listeners.add(fn);
@@ -29,7 +44,15 @@ function setup(settings: Partial<CoreSettings> = {}) {
     },
   };
   const tab = new AkashicSettingTab({} as App, plugin as unknown as AkashicRecordsPlugin);
-  return { tab, plugin, listeners };
+  return {
+    tab,
+    plugin,
+    listeners,
+    setSessionState: (state: SessionState) => {
+      sessionState = state;
+      for (const listener of listeners) listener();
+    },
+  };
 }
 
 /** What Obsidian 1.13+ does with a render definition (read from the 1.15.1 app): name, desc, then render(setting). */
@@ -67,30 +90,32 @@ describe('settings tab', () => {
   });
 
   it('builds the same rows through display() (Obsidian < 1.13) and the definitions (1.13+)', () => {
-    const settings = { serviceUrl: 'https://kapi.example.test', tokenSecretName: 'ipad', timeoutSeconds: 25 };
+    const settings = { serviceUrl: 'https://kapi.example.test', deviceName: 'Alex’s iPad', timeoutSeconds: 25 };
     const imperative = summary(renderImperatively(setup(settings).tab));
     const declarative = summary(renderDeclaratively(setup(settings).tab.getSettingDefinitions()).settings);
     expect(imperative.map((r) => r.name)).toEqual(ROW_NAMES);
     expect(declarative).toEqual(imperative);
     expect(imperative[0]?.controls).toEqual([['FakeText', 'https://kapi.example.test']]);
-    expect(imperative[1]?.controls).toEqual([['SecretComponent', 'ipad']]);
-    expect(imperative[2]?.controls).toEqual([['FakeSlider', 25]]);
-    expect(imperative[3]?.controls).toEqual([
-      ['FakeButton', 'Test connection'],
-      ['FakeButton', 'Cancel'],
-    ]);
-    expect(imperative[3]?.desc).toContain('Ready to test.');
+    expect(imperative[1]?.controls).toEqual([['FakeButton', 'Sign in']]);
+    expect(imperative[2]?.controls).toEqual([['FakeButton', 'Enter code']]);
+    expect(imperative[3]?.controls).toEqual([['FakeButton', 'Manage devices']]);
+    expect(imperative[4]?.controls).toEqual([['FakeText', 'Alex’s iPad']]);
+    expect(imperative[5]?.controls).toEqual([['FakeSlider', 25]]);
+    expect(imperative.some((row) => row.name === 'Access token')).toBe(false);
+    expect(imperative.flatMap((row) => row.controls).some(([control]) => control === 'SecretComponent')).toBe(false);
   });
 
   it('reads settings when a row renders, not when Obsidian indexes the definitions', () => {
     const { tab, plugin } = setup({ serviceUrl: 'https://old.example.test' });
     const defs = tab.getSettingDefinitions(); // Obsidian 1.13+ calls this once, from addSettingTab()
     plugin.settings.serviceUrl = 'https://new.example.test';
-    const [url] = renderDeclaratively(defs).settings;
+    plugin.settings.deviceName = 'Phone';
+    const [url, , , , device] = renderDeclaratively(defs).settings;
     expect(url?.controls[0]).toMatchObject({ value: 'https://new.example.test' });
+    expect(device?.controls[0]).toMatchObject({ value: 'Phone' });
   });
 
-  it('releases the status subscription when Obsidian 1.13+ tears the rows down', () => {
+  it('releases the account subscription when Obsidian 1.13+ tears the rows down', () => {
     const { tab, listeners } = setup();
     const { cleanups } = renderDeclaratively(tab.getSettingDefinitions());
     expect(listeners.size).toBe(1);
@@ -98,13 +123,29 @@ describe('settings tab', () => {
     expect(listeners.size).toBe(0);
   });
 
-  it('releases the status subscription on re-display and hide (Obsidian < 1.13)', () => {
+  it('releases the account subscription on re-display and hide (Obsidian < 1.13)', () => {
     const { tab, listeners } = setup();
     tab.display();
     tab.display();
     expect(listeners.size).toBe(1);
     tab.hide();
     expect(listeners.size).toBe(0);
+  });
+
+  it('updates the account row when the session state changes', () => {
+    const { tab, setSessionState } = setup();
+    const account = renderDeclaratively(tab.getSettingDefinitions()).settings[1]!;
+    expect(account.descEl.textContent).toContain('Not signed in');
+    expect(account.controls[0]).toMatchObject({ label: 'Sign in' });
+
+    setSessionState({
+      kind: 'signed_in',
+      user: { id: 'user-1', email: 'alex@example.com', display_name: 'Alex', role: 'member' },
+      deviceSessionId: 'device-1',
+    });
+
+    expect(account.descEl.textContent).toContain('Alex (alex@example.com)');
+    expect(account.controls[0]).toMatchObject({ label: 'Sign out' });
   });
 
   it('validates the service URL as it is typed, in both rendering paths', async () => {
@@ -127,17 +168,29 @@ describe('settings tab', () => {
 
   it('writes every control through the plugin', async () => {
     const { tab, plugin } = setup();
-    const [, token, timeout, test] = renderDeclaratively(tab.getSettingDefinitions()).settings;
+    const [, account, code, devices, device, timeout] = renderDeclaratively(tab.getSettingDefinitions()).settings;
     type Fires<T> = { handler: (v: T) => unknown };
-    await (token!.controls[0] as unknown as Fires<string | null>).handler(null);
-    expect(plugin.updateSettings).toHaveBeenLastCalledWith({ tokenSecretName: '' });
-    await (token!.controls[0] as unknown as Fires<string>).handler('ipad');
-    expect(plugin.updateSettings).toHaveBeenLastCalledWith({ tokenSecretName: 'ipad' });
+    (account!.controls[0] as unknown as { handler: () => void }).handler();
+    expect(plugin.signIn).toHaveBeenCalledTimes(1);
+    (code!.controls[0] as unknown as { handler: () => void }).handler();
+    expect(plugin.openSignInCodeModal).toHaveBeenCalledTimes(1);
+    (devices!.controls[0] as unknown as { handler: () => void }).handler();
+    expect(plugin.openDevicesModal).toHaveBeenCalledTimes(1);
+    await (device!.controls[0] as unknown as Fires<string>).handler('Phone');
+    expect(plugin.updateSettings).toHaveBeenLastCalledWith({ deviceName: 'Phone' });
     await (timeout!.controls[0] as unknown as Fires<number>).handler(30);
     expect(plugin.updateSettings).toHaveBeenLastCalledWith({ timeoutSeconds: 30 });
-    (test!.controls[0] as unknown as { handler: () => void }).handler();
-    expect(plugin.testConnection).toHaveBeenCalledTimes(1);
-    (test!.controls[1] as unknown as { handler: () => void }).handler();
-    expect(plugin.connection.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs out from the account row when a session is present', () => {
+    const session: SessionState = {
+      kind: 'signed_in',
+      user: { id: 'user-1', email: null, display_name: 'Alex', role: 'member' },
+      deviceSessionId: 'device-1',
+    };
+    const { tab, plugin } = setup({}, session);
+    const account = renderDeclaratively(tab.getSettingDefinitions()).settings[1]!;
+    (account.controls[0] as unknown as { handler: () => void }).handler();
+    expect(plugin.signOut).toHaveBeenCalledTimes(1);
   });
 });

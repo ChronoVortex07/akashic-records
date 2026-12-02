@@ -18,7 +18,7 @@ import type { ConnectionSnapshot } from '../src/client/connection';
 import { NetworkError } from '../src/client/transport';
 import { normalizeBaseUrl } from '../src/client/url';
 import { obsidianTransport } from '../src/obsidianTransport';
-import { DEFAULT_SETTINGS, sanitizeSettings } from '../src/settings';
+import { DEFAULT_SETTINGS, defaultDeviceName, platformName, sanitizeSettings } from '../src/settings';
 import { STATE_LABELS, describeSnapshot, formatAgo, noticeText } from '../src/ui/format';
 
 const EXAMPLES = join(__dirname, '../../../contracts/examples');
@@ -95,17 +95,30 @@ describe('sanitizeSettings', () => {
     expect(sanitizeSettings({ timeoutSeconds: 'x', serviceUrl: 5 })).toEqual(DEFAULT_SETTINGS);
   });
 
-  it('keeps only known keys, so a token can never be persisted to data.json', () => {
+  it('keeps only known keys and drops the legacy token secret name', () => {
     const s = sanitizeSettings({ serviceUrl: 'https://a.test', tokenSecretName: 'knowledge-api', token: 'kapi_x', apiKey: 'y' });
-    expect(Object.keys(s).sort()).toEqual(['serviceUrl', 'timeoutSeconds', 'tokenSecretName']);
+    expect(Object.keys(s).sort()).toEqual(['deviceName', 'serviceUrl', 'timeoutSeconds']);
     expect(JSON.stringify(s)).not.toContain('kapi_');
+    expect(JSON.stringify(s)).not.toContain('tokenSecretName');
   });
 
-  it('clamps the timeout and validates the secret name format', () => {
+  it('clamps the timeout and device name', () => {
     expect(sanitizeSettings({ timeoutSeconds: 0 }).timeoutSeconds).toBe(2);
     expect(sanitizeSettings({ timeoutSeconds: 999 }).timeoutSeconds).toBe(60);
-    expect(sanitizeSettings({ tokenSecretName: 'Not Valid!' }).tokenSecretName).toBe('');
-    expect(sanitizeSettings({ tokenSecretName: 'knowledge-api-token' }).tokenSecretName).toBe('knowledge-api-token');
+    expect(sanitizeSettings({ deviceName: `  ${'x'.repeat(80)}  ` }).deviceName).toBe('x'.repeat(64));
+  });
+
+  it.each([
+    [{ isIosApp: true, isAndroidApp: false, isTablet: true, isPhone: false, isWin: false, isMacOS: true, isLinux: false }, 'iPad', 'ios'],
+    [{ isIosApp: true, isAndroidApp: false, isTablet: false, isPhone: true, isWin: false, isMacOS: true, isLinux: false }, 'iPhone', 'ios'],
+    [{ isIosApp: false, isAndroidApp: true, isTablet: true, isPhone: false, isWin: false, isMacOS: false, isLinux: false }, 'Android tablet', 'android'],
+    [{ isIosApp: false, isAndroidApp: true, isTablet: false, isPhone: true, isWin: false, isMacOS: false, isLinux: false }, 'Android phone', 'android'],
+    [{ isIosApp: false, isAndroidApp: false, isTablet: false, isPhone: false, isWin: true, isMacOS: false, isLinux: false }, 'Windows desktop', 'windows'],
+    [{ isIosApp: false, isAndroidApp: false, isTablet: false, isPhone: false, isWin: false, isMacOS: true, isLinux: false }, 'Mac desktop', 'macos'],
+    [{ isIosApp: false, isAndroidApp: false, isTablet: false, isPhone: false, isWin: false, isMacOS: false, isLinux: true }, 'Linux desktop', 'linux'],
+  ] as const)('uses the platform flags for the default device name', (platform, deviceName, name) => {
+    expect(defaultDeviceName(platform)).toBe(deviceName);
+    expect(platformName(platform)).toBe(name);
   });
 });
 
@@ -163,7 +176,7 @@ describe('status formatting', () => {
         kind: 'offline',
         message: 'No response within 10 s',
         hint: 'Check network',
-        lastSuccess: { at, latencyMs: 87, apiVersion: '1.0', tokenName: 'ipad', service: { name: 'knowledge-api', instance: 'cvms02', version: '0.1.0' } },
+        lastSuccess: { at, latencyMs: 87, apiVersion: '2.0', account: 'Alex (alex@example.com) on iPad', service: { name: 'knowledge-api', instance: 'cvms02', version: '0.1.0' } },
       },
       at + 120_000,
     );
@@ -171,7 +184,8 @@ describe('status formatting', () => {
     expect(byLabel['State']).toBe('Offline');
     expect(byLabel['What to do']).toBe('Check network');
     expect(byLabel['Service']).toBe('cvms02 (knowledge-api 0.1.0)');
-    expect(byLabel['API version']).toBe('1.0');
+    expect(byLabel['API version']).toBe('2.0');
+    expect(byLabel['Account']).toBe('Alex (alex@example.com) on iPad');
     expect(byLabel['Round-trip latency']).toBe('87 ms');
     expect(byLabel['Last success']).toContain('2 min ago');
   });

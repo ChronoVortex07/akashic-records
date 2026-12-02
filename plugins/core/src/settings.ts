@@ -1,32 +1,56 @@
 // Plugin settings persisted in data.json. data.json lives in the vault's config folder and
-// may be synced between devices, so it holds NO credential: only the *name* of the
-// SecretStorage entry that holds this device's token (the value stays on the device).
+// may be synced between devices, so it holds no credentials or per-install identifiers.
+
+import { Platform } from 'obsidian';
+import type { DeviceInfo } from './client/contract';
 
 export interface CoreSettings {
   serviceUrl: string;
-  tokenSecretName: string;
+  deviceName: string;
   timeoutSeconds: number;
+}
+
+export interface PlatformFlags {
+  isWin: boolean;
+  isMacOS: boolean;
+  isLinux: boolean;
+  isAndroidApp: boolean;
+  isIosApp: boolean;
+  isTablet: boolean;
+  isPhone: boolean;
+}
+
+export function platformName(platform: PlatformFlags = Platform): DeviceInfo['platform'] {
+  if (platform.isIosApp) return 'ios';
+  if (platform.isAndroidApp) return 'android';
+  if (platform.isWin) return 'windows';
+  if (platform.isMacOS) return 'macos';
+  return 'linux';
+}
+
+export function defaultDeviceName(platform: PlatformFlags = Platform): string {
+  if (platform.isIosApp) return platform.isTablet ? 'iPad' : 'iPhone';
+  if (platform.isAndroidApp) return platform.isTablet ? 'Android tablet' : 'Android phone';
+  if (platform.isWin) return 'Windows desktop';
+  if (platform.isMacOS) return 'Mac desktop';
+  return 'Linux desktop';
 }
 
 export const DEFAULT_SETTINGS: Readonly<CoreSettings> = Object.freeze({
   serviceUrl: '',
-  tokenSecretName: '',
+  deviceName: defaultDeviceName(),
   timeoutSeconds: 10,
 });
 
 export const TIMEOUT_LIMITS = { min: 2, max: 60 } as const;
 
-const SECRET_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-
 /** Accept whatever is on disk (missing, old or hand-edited) and return only known keys. */
 export function sanitizeSettings(raw: unknown): CoreSettings {
   const src = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
   const serviceUrl = typeof src.serviceUrl === 'string' ? src.serviceUrl.trim().slice(0, 2048) : DEFAULT_SETTINGS.serviceUrl;
-  const tokenSecretName =
-    typeof src.tokenSecretName === 'string' && SECRET_NAME_RE.test(src.tokenSecretName) && src.tokenSecretName.length <= 64
-      ? src.tokenSecretName
-      : DEFAULT_SETTINGS.tokenSecretName;
+  const suppliedDeviceName = typeof src.deviceName === 'string' ? [...src.deviceName.trim()].slice(0, 64).join('') : '';
+  const deviceName = suppliedDeviceName || DEFAULT_SETTINGS.deviceName;
   const t = typeof src.timeoutSeconds === 'number' && Number.isFinite(src.timeoutSeconds) ? Math.round(src.timeoutSeconds) : DEFAULT_SETTINGS.timeoutSeconds;
   const timeoutSeconds = Math.min(TIMEOUT_LIMITS.max, Math.max(TIMEOUT_LIMITS.min, t));
-  return { serviceUrl, tokenSecretName, timeoutSeconds };
+  return { serviceUrl, deviceName, timeoutSeconds };
 }

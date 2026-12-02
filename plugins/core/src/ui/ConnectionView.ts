@@ -43,7 +43,7 @@ export class ConnectionView extends ItemView {
     this.cancelButton.addEventListener('click', () => this.plugin.connection.cancel());
     root.createEl('p', {
       cls: 'setting-item-description',
-      text: 'Checks run only when you ask. Configure the URL and token in Settings → Akashic Records.',
+      text: 'Checks run only when you ask. Configure the service URL and account in Settings → Akashic Records.',
     });
     this.unsubscribe = this.plugin.connection.subscribe((s) => this.update(s));
     this.update(this.plugin.connection.getSnapshot());

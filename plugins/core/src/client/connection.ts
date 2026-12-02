@@ -1,16 +1,16 @@
 // Connection state machine: one authenticated round trip on demand, never in the background.
 //
-//   GET  /v1/capabilities     -> identity, API version, required capability
-//   POST /v1/connection-test  -> nonce echo; its duration is the reported latency
+//   GET  /v2/capabilities     -> account, API version, required capability
+//   POST /v2/connection-test  -> nonce echo; its duration is the reported latency
 //
 // requestUrl cannot be aborted, so "cancel" and "timeout" work by generation: the check
 // stops waiting, settles its state immediately, and any late response is ignored.
 
 import {
   API_VERSION_HEADER,
+  CLIENT_API_VERSION,
   REQUIRED_CAPABILITY,
-  V1_API_VERSION,
-  parseCapabilities,
+  parseCapabilitiesV2,
   parseConnectionTest,
   parseErrorEnvelope,
   safeJson,
@@ -34,7 +34,7 @@ export interface LastSuccess {
   readonly latencyMs: number;
   readonly service: ServiceInfo;
   readonly apiVersion: string;
-  readonly tokenName: string;
+  readonly account: string;
 }
 
 export interface ConnectionSnapshot {
@@ -52,7 +52,9 @@ export interface ConnectionConfig {
   baseUrl: string;
   timeoutMs: number;
   /** Read at check time so the credential is never held in long-lived state. */
-  getToken: () => string | null;
+  getToken: () => Promise<string | null>;
+  /** Refresh after one rejected access token. The returned token is retried once. */
+  onUnauthorized: () => Promise<string | null>;
 }
 
 export interface Clock {
@@ -84,9 +86,15 @@ class Cancelled extends Error {}
 
 export type Outcome = Pick<ConnectionSnapshot, 'kind' | 'message' | 'hint' | 'requestId'>;
 
-const TOKEN_HINT =
-  "Check that the secret selected under Settings → Akashic Records → Access token holds this device's current token. " +
-  'A revoked token must be replaced with a new one from the server operator.';
+const SIGN_IN_HINT = 'Sign in again under Settings → Akashic Records → Account.';
+
+interface CheckResult {
+  outcome: Outcome;
+  success?: Omit<LastSuccess, 'at'>;
+  tokens: string[];
+}
+
+type AttemptResult = Omit<CheckResult, 'tokens'> | { unauthorized: HttpResponse };
 
 export class ConnectionService {
   private config: ConnectionConfig | null = null;
@@ -141,33 +149,16 @@ export class ConnectionService {
       });
       return Promise.resolve(this.snapshot);
     }
-    let token: string | null = null;
-    try {
-      token = config.getToken();
-    } catch {
-      token = null;
-    }
     const lastSuccess = this.snapshot.baseUrl === url.url ? this.snapshot.lastSuccess : undefined;
-    if (!token) {
-      this.set({
-        kind: 'not_configured',
-        baseUrl: url.url,
-        message: 'No access token set for this device',
-        hint: 'Settings → Akashic Records → Access token: choose or create a secret holding this device’s token.',
-        lastSuccess,
-      });
-      return Promise.resolve(this.snapshot);
-    }
-
     const generation = ++this.generation;
     const timeoutMs = clampTimeout(config.timeoutMs);
     this.set({ kind: 'checking', baseUrl: url.url, message: 'Checking connection…', lastSuccess });
-    const run = this.check(url.url, token, timeoutMs).then((result) => {
+    const run = this.check(url.url, config, timeoutMs).then((result) => {
       if (generation === this.generation && !this.disposed) {
         this.inFlight = null;
         this.abortWait = null;
         const at = this.clock.now();
-        const outcome = redactOutcome(result.outcome, token);
+        const outcome = redactOutcome(result.outcome, result.tokens);
         this.set({
           ...outcome,
           baseUrl: url.url,
@@ -216,9 +207,9 @@ export class ConnectionService {
 
   private async check(
     baseUrl: string,
-    token: string,
+    config: ConnectionConfig,
     timeoutMs: number,
-  ): Promise<{ outcome: Outcome; success?: Omit<LastSuccess, 'at'> }> {
+  ): Promise<CheckResult> {
     let rejectWait: (e: Error) => void = () => undefined;
     const wait = new Promise<never>((_, reject) => {
       rejectWait = reject;
@@ -232,69 +223,22 @@ export class ConnectionService {
       pending.catch(() => undefined); // a late failure after timeout/cancel is expected, not unhandled
       return Promise.race([pending, wait]);
     };
-    const headers = {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-      [API_VERSION_HEADER]: String(V1_API_VERSION),
-    };
+    const tokens: string[] = [];
 
     try {
-      const capsResponse = await send({ url: endpoint(baseUrl, '/v1/capabilities'), method: 'GET', headers });
-      if (capsResponse.status !== 200) return { outcome: describeHttpFailure(capsResponse) };
-      const caps = parseCapabilities(safeJson(capsResponse.text));
-      if (!caps.ok) return { outcome: unexpectedResponse(caps.reason, capsResponse) };
-      const { api, service, capabilities, auth } = caps.value;
-      if (api.version !== V1_API_VERSION && !api.supported_versions.includes(V1_API_VERSION)) {
-        return {
-          outcome: {
-            kind: 'incompatible',
-            message: `The service speaks API v${api.version} (supports ${api.supported_versions.join(', ') || 'none'}); this plugin speaks v${V1_API_VERSION}`,
-            hint: 'Update the plugin or the service so they share an API version.',
-            requestId: capsResponse.headers['x-request-id'],
-          },
-        };
-      }
-      if (!capabilities.some((c) => c.id === REQUIRED_CAPABILITY)) {
-        return {
-          outcome: {
-            kind: 'incompatible',
-            message: `The service does not offer the ${REQUIRED_CAPABILITY} capability`,
-            hint: 'Update the service to a version that supports this plugin.',
-            requestId: capsResponse.headers['x-request-id'],
-          },
-        };
-      }
+      let token = await Promise.race([config.getToken(), wait]);
+      if (token === null) return { outcome: notSignedIn(), tokens };
+      tokens.push(token);
 
-      const nonce = this.makeNonce();
-      const started = this.clock.monotonic();
-      const rtResponse = await send({
-        url: endpoint(baseUrl, '/v1/connection-test'),
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nonce }),
-      });
-      const latencyMs = Math.max(0, Math.round(this.clock.monotonic() - started));
-      if (rtResponse.status !== 200) return { outcome: describeHttpFailure(rtResponse) };
-      const rt = parseConnectionTest(safeJson(rtResponse.text));
-      if (!rt.ok) return { outcome: unexpectedResponse(rt.reason, rtResponse) };
-      if (rt.value.nonce !== nonce) {
-        return {
-          outcome: {
-            kind: 'request_failed',
-            message: 'Round-trip check failed: the reply did not echo this request’s nonce',
-            hint: 'A proxy or cache may be answering instead of the service.',
-            requestId: rt.value.request_id,
-          },
-        };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await this.checkWithToken(baseUrl, token, send);
+        if (!('unauthorized' in result)) return { ...result, tokens };
+        if (attempt === 1) return { outcome: describeHttpFailure(result.unauthorized), tokens };
+        token = await Promise.race([config.onUnauthorized(), wait]);
+        if (token === null) return { outcome: describeHttpFailure(result.unauthorized), tokens };
+        tokens.push(token);
       }
-      return {
-        outcome: {
-          kind: 'connected',
-          message: `Connected to ${service.instance} (knowledge-api ${service.version})`,
-          requestId: rt.value.request_id,
-        },
-        success: { latencyMs, service, apiVersion: `${api.version}.${api.revision}`, tokenName: auth.token_name },
-      };
+      return { outcome: notSignedIn(), tokens };
     } catch (err) {
       if (err instanceof DeadlineExceeded) {
         return {
@@ -303,9 +247,10 @@ export class ConnectionService {
             message: `No response within ${Math.round(timeoutMs / 1000)} s`,
             hint: 'Check that this device is online and the service URL is reachable from this network, or raise the timeout.',
           },
+          tokens,
         };
       }
-      if (err instanceof Cancelled) return { outcome: { kind: 'idle', message: 'Check cancelled' } };
+      if (err instanceof Cancelled) return { outcome: { kind: 'idle', message: 'Check cancelled' }, tokens };
       if (err instanceof NetworkError) {
         return {
           outcome: {
@@ -313,12 +258,95 @@ export class ConnectionService {
             message: `Could not reach the service: ${err.message}`,
             hint: 'Check that this device is online and the URL (including https://) is correct. Obsidian keeps working offline.',
           },
+          tokens,
         };
       }
-      return { outcome: { kind: 'request_failed', message: `Unexpected client error: ${describeError(err)}` } };
+      return {
+        outcome: {
+          kind: 'request_failed',
+          message: tokens.length === 0 ? 'Could not read the account session' : `Unexpected client error: ${describeError(err)}`,
+        },
+        tokens,
+      };
     } finally {
       this.clock.clearTimeout(timer);
     }
+  }
+
+  private async checkWithToken(
+    baseUrl: string,
+    token: string,
+    send: (request: HttpRequest) => Promise<HttpResponse>,
+  ): Promise<AttemptResult> {
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      [API_VERSION_HEADER]: String(CLIENT_API_VERSION),
+    };
+    const capsResponse = await send({ url: endpoint(baseUrl, '/v2/capabilities'), method: 'GET', headers });
+    if (capsResponse.status === 401) return { unauthorized: capsResponse };
+    if (capsResponse.status !== 200) return { outcome: describeHttpFailure(capsResponse) };
+    const caps = parseCapabilitiesV2(safeJson(capsResponse.text));
+    if (!caps.ok) return { outcome: unexpectedResponse(caps.reason, capsResponse) };
+    const { api, service, capabilities, auth } = caps.value;
+    if (api.version !== CLIENT_API_VERSION && !api.supported_versions.includes(CLIENT_API_VERSION)) {
+      return {
+        outcome: {
+          kind: 'incompatible',
+          message: `The service speaks API v${api.version} (supports ${api.supported_versions.join(', ') || 'none'}); this plugin speaks v${CLIENT_API_VERSION}`,
+          hint: 'Update the plugin or the service so they share an API version.',
+          requestId: capsResponse.headers['x-request-id'],
+        },
+      };
+    }
+    if (!capabilities.some((c) => c.id === REQUIRED_CAPABILITY)) {
+      return {
+        outcome: {
+          kind: 'incompatible',
+          message: `The service does not offer the ${REQUIRED_CAPABILITY} capability`,
+          hint: 'Update the service to a version that supports this plugin.',
+          requestId: capsResponse.headers['x-request-id'],
+        },
+      };
+    }
+
+    const nonce = this.makeNonce();
+    const started = this.clock.monotonic();
+    const rtResponse = await send({
+      url: endpoint(baseUrl, '/v2/connection-test'),
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonce }),
+    });
+    const latencyMs = Math.max(0, Math.round(this.clock.monotonic() - started));
+    if (rtResponse.status === 401) return { unauthorized: rtResponse };
+    if (rtResponse.status !== 200) return { outcome: describeHttpFailure(rtResponse) };
+    const rt = parseConnectionTest(safeJson(rtResponse.text));
+    if (!rt.ok) return { outcome: unexpectedResponse(rt.reason, rtResponse) };
+    if (rt.value.nonce !== nonce) {
+      return {
+        outcome: {
+          kind: 'request_failed',
+          message: 'Round-trip check failed: the reply did not echo this request’s nonce',
+          hint: 'A proxy or cache may be answering instead of the service.',
+          requestId: rt.value.request_id,
+        },
+      };
+    }
+    const email = auth.user.email === null ? '' : ` (${auth.user.email})`;
+    return {
+      outcome: {
+        kind: 'connected',
+        message: `Connected to ${service.instance} (knowledge-api ${service.version})`,
+        requestId: rt.value.request_id,
+      },
+      success: {
+        latencyMs,
+        service,
+        apiVersion: `${api.version}.${api.revision}`,
+        account: `${auth.user.display_name}${email} on ${auth.device_name}`,
+      },
+    };
   }
 }
 
@@ -349,8 +377,8 @@ export function describeHttpFailure(response: HttpResponse): Outcome {
       message:
         error?.code === 'auth_missing'
           ? 'The service did not receive a token'
-          : `The service rejected this device’s token${detail}`,
-      hint: TOKEN_HINT,
+          : `The service rejected this device session${detail}`,
+      hint: SIGN_IN_HINT,
       requestId,
     };
   }
@@ -358,7 +386,7 @@ export function describeHttpFailure(response: HttpResponse): Outcome {
     const supported = error.supported_versions?.join(', ') ?? 'unknown';
     return {
       kind: 'incompatible',
-      message: `The service does not support API v${V1_API_VERSION} (supports: ${supported})`,
+      message: `The service does not support API v${CLIENT_API_VERSION} (supports: ${supported})`,
       hint: 'Update the plugin or the service so they share an API version.',
       requestId,
     };
@@ -367,7 +395,7 @@ export function describeHttpFailure(response: HttpResponse): Outcome {
     return {
       kind: 'request_failed',
       message: 'No knowledge-api endpoint at this URL (HTTP 404)',
-      hint: 'Use the service’s base URL (for example https://knowledge-api.chronovortex.dev), without /v1. A service that only speaks a newer API would also answer 404.',
+      hint: 'Use the service’s base URL (for example https://knowledge-api.chronovortex.dev), without /v2.',
       requestId,
     };
   }
@@ -390,8 +418,8 @@ export function describeHttpFailure(response: HttpResponse): Outcome {
   if (error?.code === 'auth_unavailable') {
     return {
       kind: 'request_failed',
-      message: 'The service cannot check tokens right now (HTTP 503)',
-      hint: 'This is a server-side problem: the operator should check the service logs and tokens file.',
+      message: 'The service cannot check sessions right now (HTTP 503)',
+      hint: 'This is a server-side problem: the operator should check the service logs.',
       requestId,
     };
   }
@@ -410,11 +438,24 @@ function redact(text: string | undefined, token: string): string | undefined {
   return cleaned.length > 400 ? `${cleaned.slice(0, 399)}…` : cleaned;
 }
 
-function redactOutcome(outcome: Outcome, token: string): Outcome {
+function notSignedIn(): Outcome {
+  return { kind: 'auth_failed', message: 'Sign in to test the connection', hint: SIGN_IN_HINT };
+}
+
+function redactOutcome(outcome: Outcome, tokens: string[]): Outcome {
+  let redacted = outcome;
+  for (const token of tokens) {
+    redacted = {
+      kind: redacted.kind,
+      message: redact(redacted.message, token) ?? '',
+      hint: redact(redacted.hint, token),
+      requestId: redact(redacted.requestId, token),
+    };
+  }
   return {
-    kind: outcome.kind,
-    message: redact(outcome.message, token) ?? '',
-    hint: redact(outcome.hint, token),
-    requestId: redact(outcome.requestId, token),
+    kind: redacted.kind,
+    message: redacted.message,
+    hint: redacted.hint,
+    requestId: redacted.requestId,
   };
 }
