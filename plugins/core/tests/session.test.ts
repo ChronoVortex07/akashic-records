@@ -64,6 +64,18 @@ function persistedSession(refreshToken = REFRESH_1, baseUrl = BASE): string {
   });
 }
 
+function persistedPending(clock: FakeClock, baseUrl = BASE, state = 's'.repeat(32)): string {
+  return JSON.stringify({
+    v: 1,
+    state,
+    verifier: VERIFIER,
+    started_at: clock.now(),
+    base_url: baseUrl,
+    device_name: 'iPad',
+    platform: 'ios',
+  });
+}
+
 function responseTransport(handler: (request: HttpRequest) => HttpResponse | Promise<HttpResponse>): {
   transport: HttpTransport;
   calls: HttpRequest[];
@@ -110,6 +122,110 @@ describe('session secret names', () => {
 });
 
 describe('SignInFlow', () => {
+  it.each(['success', 'invalid_grant', 'session_revoked'] as const)(
+    'replaces the stored session when a refresh finishes with %s during the current sign-in',
+    async (outcome) => {
+      const clock = new FakeClock();
+      const secrets = new MemorySecrets();
+      secrets.set(sessionSecretName(ID), persistedSession());
+      const refreshAnswer = deferred<HttpResponse>();
+      const exchangeAnswer = deferred<HttpResponse>();
+      let count = 0;
+      const requests = responseTransport(() => ++count === 1 ? refreshAnswer.promise : exchangeAnswer.promise);
+      const sessions = newConfiguredManager(requests.transport, secrets, clock);
+      const refresh = sessions.getAccessToken();
+      const flow = new SignInFlow(sessions, secrets, ID, clock, vi.fn());
+      await flow.begin(BASE, 'iPad', 'ios');
+      const exchange = flow.completeFromTypedCode(CODE);
+      const pending = secrets.get(pendingSecretName(ID));
+
+      refreshAnswer.resolve(outcome === 'success'
+        ? json(200, tokenResponse(ACCESS_2, REFRESH_2))
+        : json(401, errorBody(outcome)));
+      await refresh;
+      expect(secrets.get(pendingSecretName(ID))).toBe(pending);
+      expect(secrets.get(sessionSecretName(ID))).toBe(outcome === 'success' ? persistedSession(REFRESH_2) : '');
+      exchangeAnswer.resolve(json(200, tokenResponse()));
+
+      await expect(exchange).resolves.toMatchObject({ kind: 'signed_in' });
+      expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession());
+      expect(secrets.get(pendingSecretName(ID))).toBe('');
+      await expect(sessions.getAccessToken()).resolves.toBe(ACCESS_1);
+      expect(requests.calls).toHaveLength(2);
+    },
+  );
+
+  describe.each([BASE, OTHER_BASE])('overlapping sign-ins at %s', (baseUrl) => {
+    it.each(['older first', 'newer first', 'older invalid_grant', 'older session_revoked'] as const)(
+      'keeps the newest flow when responses arrive: %s',
+      async (order) => {
+        const clock = new FakeClock();
+        const secrets = new MemorySecrets();
+        const opened: string[] = [];
+        const olderAnswer = deferred<HttpResponse>();
+        const newerAnswer = deferred<HttpResponse>();
+        let count = 0;
+        const requests = responseTransport(() => ++count === 1 ? olderAnswer.promise : newerAnswer.promise);
+        const sessions = newConfiguredManager(requests.transport, secrets, clock);
+        const flow = new SignInFlow(sessions, secrets, ID, clock, (url) => opened.push(url));
+        await flow.begin(BASE, 'iPad', 'ios');
+        const older = flow.completeFromRedirect({ code: CODE, state: pendingState(opened[0] ?? '') });
+        await flow.begin(baseUrl, 'Phone', 'android');
+        const pending = secrets.get(pendingSecretName(ID));
+        const newer = flow.completeFromTypedCode(CODE);
+        const stateBefore = sessions.getState();
+        const writesBefore = secrets.writes.length;
+        const listener = vi.fn();
+        sessions.subscribe(listener);
+        expect(requests.calls).toHaveLength(2);
+        expect(requests.calls[1]?.url).toBe(`${baseUrl}/v2/auth/token`);
+        expect(JSON.parse(requests.calls[1]?.body ?? '')).toMatchObject({
+          code_verifier: (JSON.parse(pending ?? '') as { verifier: string }).verifier,
+          device_name: 'Phone',
+          platform: 'android',
+        });
+
+        const finishOlder = async () => {
+          if (order === 'older invalid_grant') {
+            olderAnswer.resolve(json(400, errorBody('invalid_grant')));
+            await expect(older).rejects.toMatchObject({ code: 'invalid_grant' });
+          } else {
+            olderAnswer.resolve(order === 'older session_revoked'
+              ? json(401, errorBody('session_revoked'))
+              : json(200, tokenResponse()));
+            await older;
+          }
+        };
+
+        if (order !== 'newer first') {
+          await finishOlder();
+          expect(secrets.get(sessionSecretName(ID))).toBeNull();
+          expect(secrets.get(pendingSecretName(ID))).toBe(pending);
+          expect(secrets.writes).toHaveLength(writesBefore);
+          expect(sessions.getState()).toBe(stateBefore);
+          expect(listener).not.toHaveBeenCalled();
+        }
+
+        newerAnswer.resolve(json(200, tokenResponse(ACCESS_2, REFRESH_2)));
+        const newerState = await newer;
+        expect(newerState.kind).toBe('signed_in');
+        const writesAfter = secrets.writes.length;
+        if (order === 'newer first') await finishOlder();
+
+        expect(JSON.parse(secrets.get(sessionSecretName(ID)) ?? '')).toEqual({
+          ...(JSON.parse(persistedSession(REFRESH_2, baseUrl)) as Record<string, unknown>),
+          device_name: 'Phone',
+        });
+        expect(secrets.get(pendingSecretName(ID))).toBe('');
+        expect(secrets.writes).toHaveLength(writesAfter);
+        expect(sessions.getState()).toBe(newerState);
+        expect(listener).toHaveBeenCalledExactlyOnceWith(newerState);
+        await expect(sessions.getAccessToken()).resolves.toBe(ACCESS_2);
+        expect(requests.calls).toHaveLength(2);
+      },
+    );
+  });
+
   it.each(['redirect', 'typed', 'mixed'] as const)('shares duplicate %s completions for one pending flow', async (mode) => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
@@ -174,6 +290,7 @@ describe('SignInFlow', () => {
     if (outcome === 'success') await first;
     else await expect(first).rejects.toMatchObject({ code: 'invalid_grant' });
     expect(secrets.get(pendingSecretName(ID))).toBe(replacement);
+    expect(secrets.get(sessionSecretName(ID))).toBeNull();
 
     await expect(flow.completeFromTypedCode(CODE)).resolves.toMatchObject({ kind: 'signed_in' });
     expect(requests.calls).toHaveLength(2);
@@ -378,9 +495,43 @@ describe('SignInFlow', () => {
 });
 
 describe('SessionManager', () => {
+  it.each(['missing', 'different verifier'] as const)('rejects an exchange with a %s pending flow', async (pending) => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    if (pending === 'different verifier') secrets.set(pendingSecretName(ID), persistedPending(clock));
+    const requests = responseTransport(() => json(200, tokenResponse()));
+    const manager = newConfiguredManager(requests.transport, secrets, clock);
+
+    await expect(manager.exchangeCode(CODE, 'x'.repeat(43), 'iPad', 'ios')).rejects.toMatchObject({
+      code: 'no_pending_signin',
+    });
+    expect(secrets.get(sessionSecretName(ID))).toBeNull();
+    expect(requests.calls).toHaveLength(0);
+  });
+
+  it.each(['stored externally', 'signed out'] as const)('persists the current flow after the session was %s', async (change) => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
+    const answer = deferred<HttpResponse>();
+    const requests = responseTransport(() => answer.promise);
+    const manager = newConfiguredManager(requests.transport, secrets, clock);
+    const exchange = manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
+
+    if (change === 'stored externally') secrets.set(sessionSecretName(ID), persistedSession(REFRESH_2));
+    else await manager.signOut();
+    answer.resolve(json(200, tokenResponse()));
+
+    await expect(exchange).resolves.toMatchObject({ kind: 'signed_in' });
+    expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession());
+    await expect(manager.getAccessToken()).resolves.toBe(ACCESS_1);
+    expect(requests.calls).toHaveLength(1);
+  });
+
   it('joins a forced refresh before returning a locally fresh cached access token', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
     const answer = deferred<HttpResponse>();
     let count = 0;
     const requests = responseTransport(() => ++count === 1 ? json(200, tokenResponse()) : answer.promise);
@@ -401,6 +552,7 @@ describe('SessionManager', () => {
   it.each(['success', 'session_revoked'] as const)('re-sends the same token on a later call after retry exhaustion: %s', async (outcome) => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
     let count = 0;
     const requests = responseTransport(() => {
       count++;
@@ -431,6 +583,7 @@ describe('SessionManager', () => {
   it('treats equivalent configuration as a no-op during exchanges, cached access, and refreshes', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
     const exchangeAnswer = deferred<HttpResponse>();
     const refreshAnswer = deferred<HttpResponse>();
     let count = 0;
@@ -518,43 +671,45 @@ describe('SessionManager', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
+  it.each(['success', 'invalid_grant', 'session_revoked'] as const)('preserves an externally stored session after a stale refresh returns %s', async (outcome) => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    secrets.set(sessionSecretName(ID), persistedSession());
+    const answer = deferred<HttpResponse>();
+    const manager = newConfiguredManager(responseTransport(() => answer.promise).transport, secrets, clock);
+    const first = manager.getAccessToken();
+    const state = manager.getState();
+    const replacement = persistedSession(REFRESH_2);
+    secrets.set(sessionSecretName(ID), replacement);
+    const writes = secrets.writes.length;
+    const listener = vi.fn();
+    manager.subscribe(listener);
+    answer.resolve(outcome === 'success' ? json(200, tokenResponse()) : json(401, errorBody(outcome)));
+
+    await first;
+    expect(secrets.get(sessionSecretName(ID))).toBe(replacement);
+    expect(secrets.writes).toHaveLength(writes);
+    expect(manager.getState()).toBe(state);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
   describe.each(['refresh', 'exchange'] as const)('late %s outcomes', (operation) => {
-    it.each(['success', 'invalid_grant', 'session_revoked'] as const)('preserves a newer session stored externally on %s', async (outcome) => {
-      const clock = new FakeClock();
-      const secrets = new MemorySecrets();
-      secrets.set(sessionSecretName(ID), persistedSession());
-      const answer = deferred<HttpResponse>();
-      const manager = newConfiguredManager(responseTransport(() => answer.promise).transport, secrets, clock);
-      const first = operation === 'refresh' ? manager.getAccessToken() : manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
-      const state = manager.getState();
-      const replacement = persistedSession(REFRESH_2);
-      secrets.set(sessionSecretName(ID), replacement);
-      const writes = secrets.writes.length;
-      const listener = vi.fn();
-      manager.subscribe(listener);
-      answer.resolve(outcome === 'success' ? json(200, tokenResponse()) : json(401, errorBody(outcome)));
-
-      if (operation === 'exchange' && outcome === 'invalid_grant') await expect(first).rejects.toMatchObject({ code: outcome });
-      else await first;
-      expect(secrets.get(sessionSecretName(ID))).toBe(replacement);
-      expect(secrets.writes).toHaveLength(writes);
-      expect(manager.getState()).toBe(state);
-      expect(listener).not.toHaveBeenCalled();
-    });
-
     describe.each([BASE, OTHER_BASE])('with a newer sign-in at %s', (baseUrl) => {
       it.each(['success', 'invalid_grant', 'session_revoked'] as const)('ignores stale %s and preserves the newer access token', async (outcome) => {
         const clock = new FakeClock();
         const secrets = new MemorySecrets();
         secrets.set(sessionSecretName(ID), persistedSession());
+        secrets.set(pendingSecretName(ID), persistedPending(clock));
         const answer = deferred<HttpResponse>();
         let count = 0;
         const requests = responseTransport(() => ++count === 1 ? answer.promise : json(200, tokenResponse(ACCESS_2, REFRESH_2)));
         const manager = newConfiguredManager(requests.transport, secrets, clock);
         const first = operation === 'refresh' ? manager.getAccessToken() : manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
         manager.configure(baseUrl);
+        secrets.set(pendingSecretName(ID), persistedPending(clock, baseUrl, 't'.repeat(32)));
         const newState = await manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
         expect(newState.kind).toBe('signed_in');
+        secrets.set(pendingSecretName(ID), '');
         await expect(manager.getAccessToken()).resolves.toBe(ACCESS_2);
         const listener = vi.fn();
         manager.subscribe(listener);
@@ -570,14 +725,16 @@ describe('SessionManager', () => {
       });
     });
 
-    it('does not resurrect a session after sign-out', async () => {
+    it('does not resurrect a session after sign-out and pending-flow cancellation', async () => {
       const clock = new FakeClock();
       const secrets = new MemorySecrets();
       if (operation === 'refresh') secrets.set(sessionSecretName(ID), persistedSession());
+      secrets.set(pendingSecretName(ID), persistedPending(clock));
       const answer = deferred<HttpResponse>();
       const manager = newConfiguredManager(responseTransport(() => answer.promise).transport, secrets, clock);
       const first = operation === 'refresh' ? manager.getAccessToken() : manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
       await manager.signOut();
+      secrets.set(pendingSecretName(ID), '');
       answer.resolve(json(200, tokenResponse()));
       await first;
       expect(secrets.get(sessionSecretName(ID))).toBe('');
@@ -588,6 +745,7 @@ describe('SessionManager', () => {
   it('persists an exchange for its original URL without signing into a different configuration', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
     const answer = deferred<HttpResponse>();
     const manager = newConfiguredManager(responseTransport(() => answer.promise).transport, secrets, clock);
     const first = manager.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
@@ -603,6 +761,7 @@ describe('SessionManager', () => {
   it('refreshes on 401 even when the monotonic clock says the token is fresh', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
     const requests = responseTransport((request) => {
       const body = JSON.parse(request.body ?? '') as { grant_type: string };
       if (body.grant_type === 'authorization_code') return json(200, tokenResponse(ACCESS_1, REFRESH_1));
@@ -620,6 +779,7 @@ describe('SessionManager', () => {
   it('shares one forced refresh when several requests receive 401 together', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
     const refreshAnswer = deferred<HttpResponse>();
     const requests = responseTransport((request) => {
       const body = JSON.parse(request.body ?? '') as { grant_type: string };
@@ -799,6 +959,7 @@ describe('SessionManager', () => {
   it('signOut posts with an available access token and always clears local state', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
     const requests = responseTransport((request) => {
       const path = new URL(request.url).pathname;
       if (path === '/v2/auth/token') return json(200, tokenResponse());
@@ -837,6 +998,8 @@ describe('SessionManager', () => {
   it('never exposes tokens, codes, or verifiers through errors, state, or non-secret storage', async () => {
     const clock = new FakeClock();
     const secrets = new MemorySecrets();
+    secrets.set(pendingSecretName(ID), persistedPending(clock));
+    secrets.writes.length = 0;
     const requests = responseTransport(() =>
       json(422, errorBody('validation_failed', `${ACCESS_1} ${REFRESH_1} ${CODE} ${VERIFIER}`)),
     );

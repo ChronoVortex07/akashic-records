@@ -65,13 +65,13 @@ export function pendingSecretName(installId: string): string {
 
 export class SessionManager {
   private readonly secretName: string;
+  private readonly pendingName: string;
   private readonly listeners = new Set<(state: SessionState) => void>();
   private state: SessionState = { kind: 'signed_out' };
   private configuredBaseUrl: string | null = null;
   private session: PersistedSession | null = null;
   private accessToken: AccessToken | null = null;
   private readonly refreshes = new Map<string, Promise<string | null>>();
-  private secretRevision = 0;
 
   constructor(
     private readonly transport: HttpTransport,
@@ -80,6 +80,7 @@ export class SessionManager {
     private readonly clock: Clock,
   ) {
     this.secretName = sessionSecretName(installId);
+    this.pendingName = pendingSecretName(installId);
   }
 
   configure(baseUrl: string): void {
@@ -118,12 +119,13 @@ export class SessionManager {
   async exchangeCode(code: string, verifier: string, deviceName: string, platform: string): Promise<SessionState> {
     const baseUrl = this.configuredBaseUrl;
     if (baseUrl === null) throw new AuthRequestError('not_configured', 'No service URL is configured');
-    const session = this.session;
-    const stored = this.readSecret();
-    const revision = this.secretRevision;
-    // A URL change does not invalidate a result for the still-stored session.
-    // The revision also catches a local sign-out when the secret was already empty.
-    const canReplace = (): boolean => this.secretRevision === revision && this.readSecret() === stored;
+    const pendingState = this.readPendingState(baseUrl, verifier);
+    if (pendingState === null) {
+      throw new AuthRequestError('no_pending_signin', 'No matching sign-in request is pending');
+    }
+    // Both completion paths belong to the flow whose verifier they send.
+    // Only that flow may replace the session, regardless of intervening refreshes.
+    const ownsPending = (): boolean => this.readPendingState(baseUrl, verifier) === pendingState;
     const response = await this.sendTokenRequest(baseUrl, {
       grant_type: 'authorization_code',
       code,
@@ -133,14 +135,14 @@ export class SessionManager {
     });
     const token = this.parseTokenSuccess(response);
     if (token !== null) {
-      if (canReplace()) this.storeToken(token, baseUrl, deviceName.trim(), this.isActiveSession(baseUrl, session));
+      if (ownsPending()) this.storeToken(token, baseUrl, deviceName.trim(), this.configuredBaseUrl === baseUrl);
       return this.state;
     }
 
     const errorCode = responseErrorCode(response);
     if (errorCode === 'session_revoked') {
-      if (canReplace()) {
-        this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE }, this.isActiveSession(baseUrl, session));
+      if (ownsPending()) {
+        this.clearSession({ kind: 'revoked', message: REVOKED_MESSAGE }, this.configuredBaseUrl === baseUrl);
       }
       return this.state;
     }
@@ -326,10 +328,27 @@ export class SessionManager {
     }
   }
 
+  private readPendingState(baseUrl: string, verifier: string): string | null {
+    let raw: string | null;
+    try {
+      raw = this.secrets.get(this.pendingName);
+    } catch {
+      throw new AuthRequestError('secret_storage_failed', 'The pending sign-in could not be read securely');
+    }
+    const pending = safeJson(raw ?? '');
+    if (
+      !isObject(pending) || pending.v !== 1 ||
+      typeof pending.state !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(pending.state) ||
+      pending.base_url !== baseUrl || pending.verifier !== verifier
+    ) {
+      return null;
+    }
+    return pending.state;
+  }
+
   private writeSecret(value: string): void {
     try {
       this.secrets.set(this.secretName, value);
-      this.secretRevision++;
     } catch {
       throw new AuthRequestError('secret_storage_failed', 'The session could not be saved securely');
     }
