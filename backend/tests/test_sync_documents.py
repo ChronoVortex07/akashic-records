@@ -466,9 +466,18 @@ def test_deleted_or_absent_version_author_has_no_display_name(
 ) -> None:
     docs.store(note, client_doc(note, "hello"), [editor])
     with database.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE documents SET state = ? WHERE node_id = ?",
+            (client_doc(note, "no author"), note),
+        )
+        version_without_author = docs.snapshot(conn, note, "idle")
         conn.execute("UPDATE users SET status = 'deleted' WHERE id = ?", (owner,))
 
-    assert docs.list_versions(owner, note)[0].author_display_name is None
+    assert version_without_author is not None
+    versions = docs.list_versions(owner, note)
+    assert len(versions) == 2
+    assert all(version.author_display_name is None for version in versions)
 
 
 def test_versions_of_another_users_note_are_not_visible(

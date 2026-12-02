@@ -87,9 +87,7 @@ def run_maintenance(
             (now,),
         ).rowcount
 
-    deleted_blob_ids: list[str] = []
     with db.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
             """SELECT b.sha256 FROM blobs AS b
                WHERE NOT EXISTS (
@@ -97,18 +95,37 @@ def run_maintenance(
                )
                ORDER BY b.sha256"""
         ).fetchall()
-        for row in rows:
-            deleted = conn.execute(
-                """DELETE FROM blobs
-                   WHERE sha256 = ? AND NOT EXISTS (
-                       SELECT 1 FROM versions WHERE sha256 = ?
+
+    blobs_deleted = 0
+    for row in rows:
+        sha256 = row["sha256"]
+        deleted = False
+        delete_failed = False
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            candidate = conn.execute(
+                """SELECT 1 FROM blobs AS b
+                   WHERE b.sha256 = ? AND NOT EXISTS (
+                       SELECT 1 FROM versions AS v WHERE v.sha256 = b.sha256
                    )""",
-                (row["sha256"], row["sha256"]),
-            ).rowcount
-            if deleted:
-                deleted_blob_ids.append(row["sha256"])
-    for sha256 in deleted_blob_ids:
-        blobs.delete(sha256)
+                (sha256,),
+            ).fetchone()
+            if candidate is None:
+                continue
+            try:
+                blobs.delete(sha256)
+            except Exception:
+                conn.rollback()
+                delete_failed = True
+            if not delete_failed:
+                deleted = bool(
+                    conn.execute(
+                        "DELETE FROM blobs WHERE sha256 = ?",
+                        (sha256,),
+                    ).rowcount
+                )
+        if deleted:
+            blobs_deleted += 1
 
     tree_ops_cutoff = format_utc(now_value - timedelta(days=7))
     with db.connect() as conn:
@@ -130,7 +147,7 @@ def run_maintenance(
         idle_snapshots=idle_snapshots,
         versions_deleted=versions_deleted,
         nodes_purged=nodes_purged,
-        blobs_deleted=len(deleted_blob_ids),
+        blobs_deleted=blobs_deleted,
         tree_ops_deleted=tree_ops_deleted,
         feed_events_deleted=feed_events_deleted,
     )

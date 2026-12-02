@@ -215,6 +215,7 @@ class DocumentService:
 
         if reason not in _SNAPSHOT_REASONS:
             raise ValueError("invalid snapshot reason")
+        self._acquire_write_lock(conn, node_id)
         row = conn.execute(
             """SELECT state, last_snapshot_sha256, pending_editors_json
                FROM documents WHERE node_id = ?""",
@@ -271,6 +272,21 @@ class DocumentService:
             (now, sha256, node_id),
         )
         return version_id
+
+    @staticmethod
+    def _acquire_write_lock(conn: sqlite3.Connection, node_id: str) -> None:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+
+        # A caller may have opened a deferred transaction. Force its promotion to
+        # a writer before touching the blob store so GC cannot unlink this hash
+        # between the physical write and the version insert.
+        conn.execute(
+            """UPDATE documents SET updated_at = updated_at
+               WHERE node_id = ?""",
+            (node_id,),
+        )
 
     @staticmethod
     def _require_live_note(

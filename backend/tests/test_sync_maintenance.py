@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -63,10 +65,68 @@ class OrderingBlobStore:
             version_exists = conn.execute(
                 "SELECT 1 FROM versions WHERE sha256 = ?", (sha256,)
             ).fetchone()
-        assert blob_exists is None
+        assert blob_exists is not None
         assert version_exists is None
         self.delegate.delete(sha256)
         self.deleted.append(sha256)
+
+
+@dataclass
+class InterleavingBlobStore:
+    delegate: LocalBlobStore
+    start_snapshot: Callable[[], None] | None = None
+    snapshot_started: threading.Event = field(default_factory=threading.Event)
+    snapshot_thread: threading.Thread | None = None
+    snapshot_errors: list[BaseException] = field(default_factory=list)
+    snapshot_waited_for_gc: bool = False
+
+    def put(self, data: bytes) -> str:
+        return self.delegate.put(data)
+
+    def get(self, sha256: str) -> bytes:
+        return self.delegate.get(sha256)
+
+    def delete(self, sha256: str) -> None:
+        assert self.start_snapshot is not None
+
+        def run_snapshot() -> None:
+            self.snapshot_started.set()
+            try:
+                assert self.start_snapshot is not None
+                self.start_snapshot()
+            except BaseException as exc:
+                self.snapshot_errors.append(exc)
+
+        self.snapshot_thread = threading.Thread(target=run_snapshot)
+        self.snapshot_thread.start()
+        assert self.snapshot_started.wait(timeout=1)
+        self.snapshot_thread.join(timeout=0.25)
+        self.snapshot_waited_for_gc = self.snapshot_thread.is_alive()
+        self.delegate.delete(sha256)
+
+    def wait_for_snapshot(self) -> None:
+        assert self.snapshot_thread is not None
+        self.snapshot_thread.join(timeout=5)
+        assert not self.snapshot_thread.is_alive()
+        assert self.snapshot_errors == []
+
+
+@dataclass
+class FailingOnceBlobStore:
+    delegate: LocalBlobStore
+    delete_calls: list[str] = field(default_factory=list)
+
+    def put(self, data: bytes) -> str:
+        return self.delegate.put(data)
+
+    def get(self, sha256: str) -> bytes:
+        return self.delegate.get(sha256)
+
+    def delete(self, sha256: str) -> None:
+        self.delete_calls.append(sha256)
+        if len(self.delete_calls) == 1:
+            raise OSError("simulated unlink failure")
+        self.delegate.delete(sha256)
 
 
 def _setup_account(database: Database, clock: FakeClock) -> None:
@@ -283,7 +343,7 @@ def test_trash_purge_cascades_and_gc_deletes_only_unreferenced_blobs(
     assert store.get(shared) == b"shared"
 
 
-def test_unreferenced_blob_is_garbage_collected_after_its_row(
+def test_unreferenced_blob_is_garbage_collected_while_its_row_is_tracked(
     database: Database,
     tmp_path: Path,
     clock: FakeClock,
@@ -296,6 +356,87 @@ def test_unreferenced_blob_is_garbage_collected_after_its_row(
 
     assert report.blobs_deleted == 1
     assert store.deleted == [sha256]
+
+
+def test_snapshot_waits_for_gc_and_recreates_same_hash_bytes(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    _insert_note(database, clock, NOTE_ID)
+    store = InterleavingBlobStore(LocalBlobStore(tmp_path / "blobs"))
+    sha256 = _insert_blob(database, store, clock, b"same text")
+    docs = DocumentService(database, store, clock, NullNotifier())
+    store.start_snapshot = lambda: docs.store(
+        NOTE_ID,
+        client_doc("same text"),
+        [Editor(OWNER_ID, SESSION_ID)],
+    )
+
+    report = run_maintenance(database, store, clock)
+    store.wait_for_snapshot()
+
+    versions = docs.list_versions(OWNER_ID, NOTE_ID)
+    assert store.snapshot_waited_for_gc is True
+    assert report.blobs_deleted == 1
+    assert len(versions) == 1
+    assert docs.version_text(OWNER_ID, NOTE_ID, versions[0].id) == "same text"
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT sha256 FROM blobs WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+    assert row is not None
+
+
+def test_blob_delete_failure_keeps_row_and_next_run_retries(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    store = FailingOnceBlobStore(LocalBlobStore(tmp_path / "blobs"))
+    sha256 = _insert_blob(database, store, clock, b"retry me")
+
+    first = run_maintenance(database, store, clock)
+
+    with database.connect() as conn:
+        row_after_failure = conn.execute(
+            "SELECT 1 FROM blobs WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+    assert first.blobs_deleted == 0
+    assert row_after_failure is not None
+    assert store.get(sha256) == b"retry me"
+
+    second = run_maintenance(database, store, clock)
+
+    with database.connect() as conn:
+        row_after_retry = conn.execute(
+            "SELECT 1 FROM blobs WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+    assert second.blobs_deleted == 1
+    assert row_after_retry is None
+    assert store.delete_calls == [sha256, sha256]
+
+
+def test_missing_unreferenced_blob_file_is_cleaned_up(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    store = LocalBlobStore(tmp_path / "blobs")
+    sha256 = _insert_blob(database, store, clock, b"already missing")
+    store.delete(sha256)
+
+    report = run_maintenance(database, store, clock)
+
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM blobs WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+    assert report.blobs_deleted == 1
+    assert row is None
 
 
 def test_tree_ops_and_feed_events_expire_only_when_older_than_cutoff(
