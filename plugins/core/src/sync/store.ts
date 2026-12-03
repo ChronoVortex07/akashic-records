@@ -125,6 +125,8 @@ export interface BindingJournalEntry {
   reservedPaths?: string[];
   ordinal?: number;
   deferredKey?: string;
+  /** Detached, completed remote journal row retained until its file rename event is consumed. */
+  pendingFileRename?: boolean;
 }
 
 export interface TreeMutation {
@@ -768,7 +770,8 @@ function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
       Array.isArray(value.reservedPaths) && value.reservedPaths.every((path) => typeof path === 'string')) &&
     (value.ordinal === undefined ||
       typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1) &&
-    (value.deferredKey === undefined || typeof value.deferredKey === 'string');
+    (value.deferredKey === undefined || typeof value.deferredKey === 'string') &&
+    (value.pendingFileRename === undefined || typeof value.pendingFileRename === 'boolean');
 }
 
 function isRetryCount(value: unknown): value is number {

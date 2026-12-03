@@ -92,6 +92,20 @@ const makeTree = (
   tree: new TreeSync({ api, store, adapter, vaultId: VAULT_ID, deviceName: 'Phone', docs, files, maxFileBytes }),
 });
 
+function captureFileRenames(adapter: MemoryVault): (tree: TreeSync) => Promise<void> {
+  const events: { oldPath: string; path: string }[] = [];
+  const rename = adapter.rename.bind(adapter);
+  adapter.rename = async (oldPath, path) => {
+    await rename(oldPath, path);
+    events.push({ oldPath, path });
+  };
+  return async (tree) => {
+    for (const event of events.splice(0)) {
+      await tree.onLocalChange({ type: 'rename', kind: 'file', ...event });
+    }
+  };
+}
+
 const okFor = (op: TreeOp, revision = 1): OpResult => ({
   op_id: op.op_id,
   status: 'ok',
@@ -1321,8 +1335,10 @@ describe('TreeSync file nodes', () => {
   it('a different untracked file at a server file\'s path is kept beside', async () => {
     const store = await makeStore();
     const adapter = new MemoryVault({ 'scan.pdf': 'local' });
+    const deliverRenames = captureFileRenames(adapter);
     const { tree, files } = makeTree(fileApi(), store, adapter);
     await tree.applyRemotePage([upsertFile()], false, 1);
+    await deliverRenames(tree);
     const copy = (await store.nodes()).find((node) => node.id !== NOTE_ID)!;
     expect(copy).toMatchObject({ path: 'scan (from Phone).pdf', kind: 'file', contentVersionId: null });
     expect(await adapter.readText(copy.path)).toBe('local');
@@ -1432,10 +1448,62 @@ describe('TreeSync file nodes', () => {
       .toContainEqual(expect.objectContaining({ type: 'rename', node_id: NOTE_ID }));
   });
 
-  it.each(['planned', 'local-renamed', 'conflict-linked'] as const)('recovers an occupied file split after a crash at %s', async (stage) => {
+  it.each(['feed', 'relist'] as const)('retains syncable split copies and recreates removed ancestors through %s', async (route) => {
     const store = await makeStore();
+    const root = view({ id: SERVER_FOLDER_ID, kind: 'folder', name: 'Library' });
+    await store.mutate({ putNodes: [
+      localNode({ id: root.id, kind: 'folder', name: 'Library', path: 'Library' }),
+      localNode({ id: FOLDER_ID, parentId: root.id, kind: 'folder', name: 'Assets', path: 'Library/Assets' }),
+      localNode({ id: CHILD_ID, parentId: FOLDER_ID, kind: 'folder', name: 'Nested', path: 'Library/Assets/Nested' }),
+      fileNode({ parentId: CHILD_ID, path: 'Library/Assets/Nested/scan.pdf' }),
+    ] });
+    const adapter = new MemoryVault({ 'Library/Assets/Nested/scan.pdf': 'unsent' });
+    const files = new RecordingFiles();
+    const api = fileApi([root]);
+    api.applyOps = vi.fn(async () => { throw new Error('offline'); });
+    const { tree } = makeTree(api, store, adapter, undefined, files);
+    files.beforeRemoteRemoval = vi.fn(async (id: string) => { await tree.splitOccupiedFile(id); });
+    if (route === 'feed') {
+      await tree.applyRemotePage([{ seq: 2, kind: 'node.removed', node_id: FOLDER_ID, node: null }], false, 2);
+    } else await tree.relist();
+    tree.dispose();
+    const copyPath = 'Library/Assets/Nested/scan (from Phone).pdf';
+    expect(await adapter.readText(copyPath)).toBe('unsent');
+    expect(files.beforeRemoteRemoval).toHaveBeenCalledTimes(1);
+    expect(files.removed).toEqual([NOTE_ID]);
+    const nodes = await store.nodes();
+    const copy = nodes.find((node) => node.path === copyPath);
+    expect(copy).toMatchObject({ kind: 'file' });
+    expect(nodes.map((node) => node.id)).not.toContain(FOLDER_ID);
+    expect(nodes.map((node) => node.id)).not.toContain(CHILD_ID);
+    expect(nodes.map((node) => node.id)).not.toContain(NOTE_ID);
+    const queued = await store.queued();
+    expect(queued.map((op) => op.name)).toEqual(['Assets', 'Nested', 'scan (from Phone).pdf']);
+    const server = new Map([[root.id, root]]);
+    api.applyOps = vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+      results: ops.map((op) => {
+        expect(op.type).toBe('create');
+        expect(op.parent_id === null || server.has(op.parent_id!)).toBe(true);
+        const result = okFor(op);
+        if (result.node !== null) server.set(op.node_id, result.node);
+        return result;
+      }),
+    }));
+    const restarted = makeTree(api, store, adapter).tree;
+    await restarted.start();
+    expect(await store.queued()).toEqual([]);
+    expect(server.get(copy!.id)).toMatchObject({ kind: 'file', name: 'scan (from Phone).pdf' });
+    expect(restarted.trackedNodes().get(copy!.id)?.parentId).toBe(server.get(copy!.id)?.parent_id);
+    expect(await adapter.readText(copyPath)).toBe('unsent');
+  });
+
+  it.each(['planned', 'local-renamed', 'conflict-linked'] as const)('recovers an occupied file split after a crash at %s', async (stage) => {
+    const idb = new IDBFactory();
+    const databaseName = `tree-file-rename-receipt-${stage}`;
+    let store = await openLocalStore(databaseName, idb);
     await store.mutate({ putNodes: [fileNode()] });
     const adapter = new MemoryVault({ 'scan.pdf': 'local' });
+    const deliverRenames = captureFileRenames(adapter);
     const api = fileApi();
     const first = makeTree(api, store, adapter).tree;
     await first.start();
@@ -1447,8 +1515,17 @@ describe('TreeSync file nodes', () => {
     await expect(first.splitOccupiedFile(NOTE_ID)).rejects.toThrow('split crash');
     first.dispose();
     crash.mockRestore();
+    store.close();
+    store = await openLocalStore(databaseName, idb);
+    const recovered = makeTree(api, store, adapter).tree;
+    await recovered.start();
+    recovered.dispose();
+    store.close();
+    store = await openLocalStore(databaseName, idb);
+    // The event can arrive even after recovery itself has completed and restarted.
     const { tree, files } = makeTree(api, store, adapter);
     await tree.start();
+    await deliverRenames(tree);
     expect(await adapter.readText('scan (from Phone).pdf')).toBe('local');
     expect(tree.trackedNodes().get(NOTE_ID)?.path).toBe('scan.pdf');
     expect([...tree.trackedNodes().values()].filter((node) => node.id !== NOTE_ID))
@@ -1456,6 +1533,41 @@ describe('TreeSync file nodes', () => {
     expect(await store.bindingJournal()).toEqual([]);
     expect(files.beforeRemoval).toEqual([]);
     expect(vi.mocked(api.applyOps).mock.calls.flatMap((call) => call[1]).every((op) => op.type === 'create')).toBe(true);
+  });
+
+  it.each(['local-renamed', 'conflict-linked'] as const)('does not restore a consumed rename expectation after a crash at %s', async (stage) => {
+    const idb = new IDBFactory();
+    const databaseName = `tree-file-consumed-rename-${stage}`;
+    const store = await openLocalStore(databaseName, idb);
+    await store.mutate({ putNodes: [fileNode()] });
+    const adapter = new MemoryVault({ 'scan.pdf': 'local' });
+    const api = fileApi();
+    let active = makeTree(api, store, adapter).tree;
+    await active.start();
+    const rename = adapter.rename.bind(adapter);
+    adapter.rename = async (from, to) => {
+      await rename(from, to);
+      await active.onLocalChange({ type: 'rename', oldPath: from, path: to, kind: 'file' });
+    };
+    const mutate = store.mutate.bind(store);
+    const crash = vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
+      await mutate(mutation);
+      if (mutation.putBindingJournal?.some((entry) => entry.stage === stage)) throw new Error('split crash');
+    });
+    await expect(active.splitOccupiedFile(NOTE_ID)).rejects.toThrow('split crash');
+    active.dispose();
+    crash.mockRestore();
+    store.close();
+    const reopened = await openLocalStore(databaseName, idb);
+    active = makeTree(api, reopened, adapter).tree;
+    await active.start();
+    expect(await reopened.bindingJournal()).toEqual([]);
+    expect(active.trackedNodes().get(NOTE_ID)?.path).toBe('scan.pdf');
+    await adapter.writeText('scan.pdf', 'later change');
+    await adapter.trash('scan (from Phone).pdf');
+    await adapter.rename('scan.pdf', 'scan (from Phone).pdf');
+    expect(vi.mocked(api.applyOps).mock.calls.flatMap((call) => call[1]))
+      .toContainEqual(expect.objectContaining({ type: 'rename', node_id: NOTE_ID }));
   });
 
   it('adoptUntrackedFiles creates only untracked syncable files and reports counts', async () => {
@@ -1518,6 +1630,70 @@ describe('TreeSync file nodes', () => {
 });
 
 describe('TreeSync file adoption recovery', () => {
+  it.each([
+    ['identical', false], ['empty', false], ['identical', true], ['empty', true],
+  ] as const)('retargets offline edits atomically when adopting a %s server file (move: %s)', async (mode, move) => {
+    const store = await makeStore();
+    const adapter = new MemoryVault({ 'scan.pdf': 'data' });
+    if (move) {
+      await store.mutate({ putNodes: [localNode({ id: FOLDER_ID, kind: 'folder', name: 'Assets', path: 'Assets' })] });
+      await adapter.createFolder('Assets');
+    }
+    const renamedPath = move ? 'Assets/Renamed.pdf' : 'Renamed.pdf';
+    let server = fileView({
+      revision: 7,
+      content: mode === 'empty' ? null : {
+        ...fileContent, sha256: await sha256Bytes(new TextEncoder().encode('data')),
+      },
+    });
+    const api = fileApi();
+    api.applyOps = vi.fn(async () => { throw new Error('offline'); });
+    const first = makeTree(api, store, adapter).tree;
+    await first.onLocalChange({ type: 'create', path: 'scan.pdf', kind: 'file' });
+    await adapter.rename('scan.pdf', renamedPath);
+    await first.onLocalChange({ type: 'rename', oldPath: 'scan.pdf', path: renamedPath, kind: 'file' });
+    const original = await store.queued();
+    expect(original.map((op) => op.type)).toEqual(move ? ['create', 'rename', 'move'] : ['create', 'rename']);
+    first.dispose();
+    const provisionalId = original[0]!.node_id;
+    const sent: TreeOp[] = [];
+    api.applyOps = vi.fn(async (_vaultId: string, ops: TreeOp[]) => {
+      sent.push(...ops);
+      return { results: ops.map((op): OpResult => {
+        if (op.type === 'create') return { op_id: op.op_id, status: 'name_taken', node: server };
+        if (op.node_id !== server.id) return { op_id: op.op_id, status: 'not_found', node: null };
+        expect(op.expected_revision).toBe(server.revision);
+        expect(original.map((operation) => operation.op_id)).not.toContain(op.op_id);
+        server = { ...server, revision: server.revision + 1,
+          ...(op.type === 'move' ? { parent_id: op.parent_id! } : { name: op.name! }),
+        };
+        return { op_id: op.op_id, status: 'ok', node: server };
+      }) };
+    });
+    const mutate = store.mutate.bind(store);
+    const crash = vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
+      await mutate(mutation);
+      if (mutation.deleteNodeIds?.includes(provisionalId)) throw new Error('adoption committed');
+    });
+    const recovering = makeTree(api, store, adapter).tree;
+    await expect(recovering.start()).rejects.toThrow('adoption committed');
+    recovering.dispose();
+    crash.mockRestore();
+    expect(await store.queued()).toMatchObject([
+      { type: 'rename', node_id: NOTE_ID, expected_revision: 7, name: 'Renamed.pdf' },
+      ...(move ? [{ type: 'move', node_id: NOTE_ID, expected_revision: 8, parent_id: FOLDER_ID }] : []),
+    ]);
+    const restarted = makeTree(api, store, adapter).tree;
+    await restarted.start();
+    expect(await store.queued()).toEqual([]);
+    expect(server.name).toBe('Renamed.pdf');
+    expect(server.parent_id).toBe(move ? FOLDER_ID : null);
+    expect((await store.nodes()).find((node) => node.id === NOTE_ID))
+      .toMatchObject({ name: server.name, path: renamedPath, parentId: server.parent_id });
+    expect(sent.filter((op) => op.node_id === NOTE_ID)).toHaveLength(move ? 2 : 1);
+    expect(await adapter.readText(renamedPath)).toBe('data');
+  });
+
   it.each(['identical', 'empty', 'different'] as const)('reconciles a simultaneous file create when the server file is %s', async (mode) => {
     const store = await makeStore();
     const adapter = new MemoryVault({ 'scan.pdf': 'data' });
@@ -1585,6 +1761,7 @@ describe('TreeSync file adoption recovery', () => {
     const store = await makeStore();
     await store.mutate({ putNodes: [fileNode()] });
     const adapter = new MemoryVault({ 'scan.pdf': 'local' });
+    const deliverRenames = captureFileRenames(adapter);
     const first = makeTree(fileApi(), store, adapter).tree;
     await first.start();
     const rename = adapter.rename.bind(adapter);
@@ -1596,6 +1773,8 @@ describe('TreeSync file adoption recovery', () => {
     first.dispose();
     crash.mockRestore();
     const { tree } = makeTree(fileApi(), store, adapter);
+    // Deliver before start too: onLocalChange must load and consume the durable receipt.
+    await deliverRenames(tree);
     await tree.start();
     expect((await adapter.list()).filter((entry) => entry.kind === 'file').map((entry) => entry.path))
       .toEqual(['scan (from Phone).pdf']);

@@ -87,7 +87,7 @@ export class TreeSync {
   private readonly localNodes = new Map<string, LocalNode>();
   private readonly unsyncableByPath = new Map<string, UnsyncableRecord>();
   private readonly removedHooks = new Set<string>();
-  private readonly expectedFileRenames = new Map<string, number>();
+  private readonly expectedFileRenames = new Map<string, BindingJournalEntry>();
   private linkedFiles = 0;
   private copiedFiles = 0;
   private loading: Promise<void> | null = null;
@@ -180,10 +180,12 @@ export class TreeSync {
 
   async onLocalChange(change: LocalChange): Promise<void> {
     // Consume before ensureReady: vault.rename may deliver its event while journal recovery is loading.
-    if (change.type === 'rename' && this.consumeExpectedFileRename(change.oldPath, change.path)) return;
+    if (change.type === 'rename' && await this.consumeExpectedFileRename(change.oldPath, change.path)) return;
     const classification = this.classifyLocal(change.path, change.kind);
     if (classification === null || change.type === 'modify' && classification !== 'file') return;
     await this.ensureReady();
+    // A delayed event can be the first call after restart, before receipts have loaded.
+    if (change.type === 'rename' && await this.consumeExpectedFileRename(change.oldPath, change.path)) return;
 
     const previousPath = change.type === 'rename' ? change.oldPath : change.path;
     const tooLarge = this.unsyncableByPath.get(previousPath);
@@ -346,8 +348,8 @@ export class TreeSync {
       .map((local) => local.id));
     for (const local of [...this.localNodes.values()]) {
       if (!missingIds.has(local.id) || local.parentId !== null && missingIds.has(local.parentId)) continue;
-      await this.removeTrackedEntries(local.id);
-      await this.commitRemoval(local.id, undefined, true);
+      const removalIds = await this.removeTrackedEntries(local.id);
+      await this.commitRemoval(local.id, undefined, true, undefined, removalIds);
     }
   }
 
@@ -643,8 +645,20 @@ export class TreeSync {
         const local = this.localNodes.get(operation.node_id);
         if (local !== undefined && await this.canLinkFile(result.node, local.path)) {
           const adopted = await this.localFromView(result.node, local.path);
+          const dependent = (await this.store.queued()).filter((candidate) =>
+            candidate.op_id !== operation.op_id && candidate.node_id === local.id);
+          let revision = result.node.revision;
+          const replacements = dependent.map((candidate) => ({
+            ...candidate,
+            op_id: newId(),
+            node_id: adopted.id,
+            expected_revision: revision++,
+            retryCount: 0,
+          }));
           await this.store.mutate({
-            putTreeNodes: [adopted], deleteNodeIds: [local.id], dequeueOpIds: [operation.op_id],
+            putTreeNodes: [adopted], deleteNodeIds: [local.id],
+            dequeueOpIds: [operation.op_id, ...dependent.map((candidate) => candidate.op_id)],
+            enqueueOps: replacements,
             putPendingHooks: [
               ...removedHooks(local),
               ...(result.node.content === null ? createdHooks(adopted) : changedHooks(adopted)),
@@ -1192,9 +1206,8 @@ export class TreeSync {
       return;
     }
     if (event.kind === 'node.removed') {
-      const local = this.localNodes.get(event.node_id);
-      if (local !== undefined) await this.removeTrackedEntries(local.id);
-      await this.commitRemoval(event.node_id, undefined, true, record.key);
+      const removalIds = await this.removeTrackedEntries(event.node_id);
+      await this.commitRemoval(event.node_id, undefined, true, record.key, removalIds);
       return;
     }
     await this.store.mutate({
@@ -1339,7 +1352,12 @@ export class TreeSync {
   private async resumeRemoteConflicts(): Promise<void> {
     const journals = (await this.store.bindingJournal())
       .filter((journal) => journal.vaultId === this.vaultId && journal.action === 'remote');
-    for (const journal of journals) await this.resumeRemoteConflict(journal);
+    for (const journal of journals) {
+      if (journal.pendingFileRename) this.expectedFileRenames.set(journal.id, journal);
+    }
+    for (const journal of journals) {
+      if (!journal.pendingFileRename) await this.resumeRemoteConflict(journal);
+    }
   }
 
   private async resumeRemoteConflict(initial: BindingJournalEntry): Promise<void> {
@@ -1349,7 +1367,7 @@ export class TreeSync {
       const target = await this.adapter.stat(journal.conflictPath);
       if (target === null) {
         if (source === null) throw new Error(`Could not recover occupied local item: ${journal.node.id}`);
-        if (journal.node.kind === 'file') await this.renameFileForSplit(journal.path, journal.conflictPath);
+        if (journal.node.kind === 'file') await this.renameFileForSplit(journal);
         else await this.adapter.rename(journal.path, journal.conflictPath);
       } else if (source !== null) {
         throw new Error(`Conflict-copy path became occupied: ${journal.conflictPath}`);
@@ -1389,28 +1407,45 @@ export class TreeSync {
     }
   }
 
-  private consumeExpectedFileRename(from: string, to: string): boolean {
-    const key = JSON.stringify([from, to]);
-    const count = this.expectedFileRenames.get(key) ?? 0;
-    if (count === 0) return false;
-    if (count === 1) this.expectedFileRenames.delete(key);
-    else this.expectedFileRenames.set(key, count - 1);
+  private async consumeExpectedFileRename(from: string, to: string): Promise<boolean> {
+    const receipt = [...this.expectedFileRenames.values()]
+      .find((entry) => entry.path === from && entry.conflictPath === to);
+    if (receipt === undefined) return false;
+    this.expectedFileRenames.delete(receipt.id);
+    try {
+      await this.store.mutate({ deleteBindingJournalIds: [receipt.id] });
+    } catch (error) {
+      this.expectedFileRenames.set(receipt.id, receipt);
+      throw error;
+    }
     return true;
   }
 
-  private async renameFileForSplit(from: string, to: string): Promise<void> {
-    const key = JSON.stringify([from, to]);
-    this.expectedFileRenames.set(key, (this.expectedFileRenames.get(key) ?? 0) + 1);
-    try {
-      await this.adapter.rename(from, to);
-    } catch (error) {
-      this.consumeExpectedFileRename(from, to);
-      throw error;
-    }
+  private async renameFileForSplit(journal: RemoteConflictJournal): Promise<void> {
+    // A separate row lets recovery advance/delete the work journal without restoring a
+    // consumed event or forgetting an event that arrives after the work has completed.
+    const receipt: BindingJournalEntry = {
+      id: `${journal.id}:rename:${journal.conflictNodeId}`,
+      vaultId: this.vaultId,
+      action: 'remote', stage: 'done', kind: 'file',
+      path: journal.path, conflictPath: journal.conflictPath,
+      pendingFileRename: true,
+    };
+    await this.store.mutate({ putBindingJournal: [receipt] });
+    this.expectedFileRenames.set(receipt.id, receipt);
+    // Keep the receipt on failure: rename may have reached disk before rejecting.
+    await this.adapter.rename(journal.path, journal.conflictPath);
   }
 
-  private async removeTrackedEntries(nodeId: string): Promise<void> {
-    const nodes = [...this.subtreeIds(nodeId)]
+  private async removeTrackedEntries(nodeId: string): Promise<Set<string>> {
+    const ids = this.subtreeIds(nodeId);
+    // Unsent creates belong to local edits, not to the remotely removed tree.
+    for (const operation of await this.store.queued()) {
+      if (operation.type === 'create') {
+        for (const id of this.subtreeIds(operation.node_id)) ids.delete(id);
+      }
+    }
+    const nodes = [...ids]
       .map((id) => this.localNodes.get(id))
       .filter((node): node is LocalNode => node !== undefined);
     const files = nodes.filter((node) => node.kind !== 'folder')
@@ -1432,6 +1467,7 @@ export class TreeSync {
       }
       if (empty) await this.adapter.trash(folder.path);
     }
+    return ids;
   }
 
   private async commitRemoval(
@@ -1439,8 +1475,39 @@ export class TreeSync {
     opId?: string,
     notify = false,
     deferredKey?: string,
+    removalIds?: ReadonlySet<string>,
   ): Promise<void> {
-    const ids = this.subtreeIds(nodeId);
+    const ids = removalIds ?? this.subtreeIds(nodeId);
+    const recreated = new Map<string, LocalNode>();
+    const survivingParent = (parentId: string | null): string | null => {
+      if (parentId === null || !ids.has(parentId)) return parentId;
+      const existing = recreated.get(parentId);
+      if (existing !== undefined) return existing.id;
+      const removed = this.localNodes.get(parentId);
+      if (removed?.kind !== 'folder') throw new Error(`Cannot recreate removed parent: ${parentId}`);
+      const parent = survivingParent(removed.parentId);
+      const replacement: LocalNode = { ...removed, id: newId(), parentId: parent, revision: 1, syncedSha256: null };
+      recreated.set(parentId, replacement);
+      return replacement.id;
+    };
+    const retained = [...this.localNodes.values()]
+      .filter((node) => !ids.has(node.id) && node.parentId !== null && ids.has(node.parentId))
+      .map((node) => ({ ...node, parentId: survivingParent(node.parentId) }));
+    const queued = await this.store.queued();
+    const obsolete = queued.filter((operation) => operation.op_id === opId || ids.has(operation.node_id));
+    const reparentedIds = new Set(retained.map((node) => node.id));
+    for (const operation of queued) {
+      if (operation.parent_id != null && ids.has(operation.parent_id)) reparentedIds.add(operation.node_id);
+    }
+    const dependent = queued.filter((operation) => !obsolete.includes(operation) && reparentedIds.has(operation.node_id));
+    const replacements = dependent.map((operation) => ({
+      ...operation, op_id: newId(),
+      ...(operation.parent_id == null ? {} : { parent_id: survivingParent(operation.parent_id) }),
+    }));
+    const creates: QueuedOp[] = [...recreated.values()].map((node) => ({
+      op_id: newId(), type: 'create', node_id: node.id, parent_id: node.parentId,
+      name: node.name, kind: node.kind, retryCount: 0, originPath: node.path,
+    }));
     const hooks: PendingHook[] = [];
     for (const id of ids) {
       const local = this.localNodes.get(id);
@@ -1452,14 +1519,17 @@ export class TreeSync {
       hooks.push({ kind: 'noteRemoved', nodeId });
     }
     await this.store.mutate({
+      putTreeNodes: [...recreated.values(), ...retained],
       deleteNodeIds: [...ids],
-      dequeueOpIds: opId === undefined ? [] : [opId],
+      dequeueOpIds: [...obsolete, ...dependent].map((operation) => operation.op_id),
+      enqueueOps: [...creates, ...replacements],
       deleteDeferredKeys: deferredKey === undefined ? [] : [deferredKey],
       putPendingHooks: hooks,
     });
     for (const id of ids) {
       this.deleteNode(id);
     }
+    for (const node of [...recreated.values(), ...retained]) this.applyNode(node);
     for (const hook of hooks) this.removedHooks.add(hook.nodeId);
     await this.replayPendingHooks();
   }
