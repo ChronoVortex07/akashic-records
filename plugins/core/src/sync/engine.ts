@@ -8,7 +8,7 @@ import { defaultClock, type Clock } from '../client/connection';
 import { effectiveMobileDownloadBytes } from '../settings';
 import { formatBytes } from '../ui/format';
 import type { VaultAdapter } from './adapter';
-import { SyncApiError } from './api';
+import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
@@ -16,6 +16,8 @@ import { FileManager, type FileNotice, type FilesApi, type FilesStatus } from '.
 import type { PassApi } from './passes';
 import { PathIndex } from './paths';
 import type { Binding, LocalStore } from './store';
+import type { ThumbnailRenderer } from './thumbnailRenderer';
+import { ThumbnailService } from './thumbnails';
 import { TreeSync, type TreeApi } from './tree';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
@@ -49,7 +51,8 @@ export interface InitialBindResult {
   connected: boolean;
 }
 
-export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi {
+export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi,
+  Pick<SyncApi, 'putThumbnail' | 'getThumbnail'> {
   capabilities(): Promise<CapabilitiesV2>;
 }
 
@@ -73,6 +76,7 @@ export interface SyncEngineDeps {
   isMobile?: boolean;
   mobileDownloadMb?: () => number | null;
   clock?: Clock;
+  createThumbnailRenderer: () => ThumbnailRenderer;
 }
 
 /** Composes tree, feed, document and editor lifecycles around one durable local store. */
@@ -88,6 +92,7 @@ export class SyncEngine {
   private readonly now: () => number;
   private readonly clock: Clock;
   private readonly random?: () => number;
+  private readonly createThumbnailRenderer: () => ThumbnailRenderer;
   private readonly listeners = new Set<() => void>();
   private readonly nodeListeners = new Set<() => void>();
   private readonly explicitLive = new Map<string, number>();
@@ -104,6 +109,7 @@ export class SyncEngine {
   private docs: DocManager | null = null;
   private tree: TreeSync | null = null;
   private files: FileManager | null = null;
+  private thumbnails: ThumbnailService | null = null;
   private feed: FeedClient | null = null;
   private offVault: (() => void) | null = null;
   private offOpenNotes: (() => void) | null = null;
@@ -136,6 +142,7 @@ export class SyncEngine {
     this.clock = deps.clock ?? defaultClock();
     this.now = deps.now ?? (() => this.clock.now() / 1_000);
     this.random = deps.random;
+    this.createThumbnailRenderer = deps.createThumbnailRenderer;
     this.isMobile = deps.isMobile ?? Platform.isMobile;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
   }
@@ -279,9 +286,10 @@ export class SyncEngine {
     nodeId: string,
     versionId: string,
   ): Promise<{ url: string; revoke(): void } | null> {
-    void nodeId;
-    void versionId;
-    return null;
+    const thumbnails = this.thumbnails;
+    return !this.acceptingWork || thumbnails === null
+      ? null
+      : thumbnails.thumbnailFor(nodeId, versionId);
   }
 
   async openPlaceholder(path: string): Promise<'downloaded' | 'offline' | 'failed' | null> {
@@ -348,6 +356,15 @@ export class SyncEngine {
       };
       let tree!: TreeSync;
       let files!: FileManager;
+      const thumbnails = new ThumbnailService({
+        api: this.api,
+        store: this.store,
+        renderer: this.createThumbnailRenderer(),
+        clock: this.clock,
+        nodes: () => tree.trackedNodes(),
+        fileStates: () => this.store.fileStates(),
+      });
+      this.thumbnails = thumbnails;
       type StorageInfo = Awaited<ReturnType<SyncEngineApi['storage']>>;
       let cachedStorage: StorageInfo | null = null;
       let filesStarted = false;
@@ -453,6 +470,8 @@ export class SyncEngine {
         nodes: () => tree.trackedNodes(),
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
+        afterCommit: (nodeId, versionId, path) => { void thumbnails.afterCommit(nodeId, versionId, path); },
+        prefetchThumbnail: (nodeId, versionId) => thumbnails.prefetch(nodeId, versionId),
         vaultId: binding.vaultId,
         isMobile: this.isMobile,
         downloadThreshold: () => effectiveMobileDownloadBytes(
@@ -575,7 +594,9 @@ export class SyncEngine {
             }
             // Tree reconciliation completes before activation; transfers remain background work.
             filesStarted = true;
-            void files.start().catch(() => undefined);
+            void files.start().then(() => {
+              if (filesStartActive() && this.thumbnails === thumbnails) thumbnails.startBackfill();
+            }).catch(() => undefined);
             this.filesStartError = null;
             filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
             await this.refreshStatus(this.transportState());
@@ -687,6 +708,7 @@ export class SyncEngine {
     this.feed = null;
     this.tree = null;
     this.files = null;
+    this.thumbnails = null;
     await this.changeTail;
     this.docs = null;
     await disposing;
@@ -709,6 +731,8 @@ export class SyncEngine {
     this.feed?.stop();
     this.tree?.dispose();
     this.files?.dispose();
+    this.thumbnails?.dispose();
+    this.thumbnails = null;
     // dispose() marks the manager first and synchronously rejects network waits.
     void this.docs?.dispose();
   }

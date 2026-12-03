@@ -18,6 +18,7 @@ import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { detectOtherSync } from './sync/otherSync';
 import { classify } from './sync/paths';
 import { openLocalStore, type Binding, type LocalStore } from './sync/store';
+import { createBrowserThumbnailRenderer } from './sync/thumbnailRenderer';
 import { obsidianTransport } from './obsidianTransport';
 import { platformName, sanitizeSettings, type CoreSettings } from './settings';
 import { normalizeBaseUrl } from './client/url';
@@ -658,6 +659,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       adapter: new ObsidianVaultAdapter(this.app),
       deviceName: state.deviceName,
       deviceSessionId: state.deviceSessionId,
+      createThumbnailRenderer: () => createBrowserThumbnailRenderer(this.app),
       openNotes: workspaceOpenNotes(this.app),
       mobileDownloadMb: () => this.settings.mobileDownloadMb,
     });

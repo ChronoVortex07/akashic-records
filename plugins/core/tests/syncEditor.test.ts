@@ -320,6 +320,7 @@ function makeEngine(server: TestServer, store: LocalStore, vault: MemoryVault): 
     adapter: vault,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
+    createThumbnailRenderer: () => ({ render: async () => null }),
     openFeedSocket: () => new FeedSocket(),
     createDocSocket: (url) => new HocuspocusProviderWebsocket({
       url,
@@ -377,6 +378,8 @@ function apiFor(server: TestServer): SyncEngineApi {
     cancelUpload: async () => undefined,
     cancelUploadIntent: async () => undefined,
     downloadRange: async () => new Uint8Array(),
+    putThumbnail: async () => undefined,
+    getThumbnail: async () => null,
   };
 }
 

@@ -533,6 +533,7 @@ async function bindRuntime(
     adapter: vault,
     deviceName: auth.capabilities.auth.device_name,
     deviceSessionId: auth.capabilities.auth.device_session_id,
+    createThumbnailRenderer: () => ({ render: async () => null }),
     openFeedSocket: (url, protocols) => {
       const socket = new WebSocket(url, protocols);
       feedSockets.push({ path: `feed:${new URL(url).pathname}`, socket });

@@ -158,9 +158,12 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     await store.mutate({ putTreeNodes: [node] });
     nodes.set(id, node);
   });
+  const afterCommit = vi.fn((_nodeId: string, _versionId: string, _path: string) => undefined);
+  const prefetchThumbnail = vi.fn((_nodeId: string, _versionId: string) => undefined);
   const onStatus = vi.fn();
   const deps = {
     api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
+    afterCommit, prefetchThumbnail,
     isMobile: options.mobile ?? false, downloadThreshold: () => options.threshold ?? 20_971_520,
     maxFileBytes: () => options.max ?? 268_435_456, pieceBytes: () => api.info.piece_bytes,
     onNotice: (notice: FileNotice) => notices.push(notice), onStatus, clock,
@@ -187,7 +190,10 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
       mtime: stat?.mtime ?? 0, status: 'synced', pinned: false, ...overrides,
     });
   };
-  return { api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, onStatus, deps, makeManager, remote, baseline, manager: makeManager() };
+  return {
+    api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, afterCommit, prefetchThumbnail,
+    onStatus, deps, makeManager, remote, baseline, manager: makeManager(),
+  };
 }
 
 const waitFor = async (predicate: () => boolean | Promise<boolean>) => {
@@ -473,6 +479,20 @@ describe('FileManager', () => {
     expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', versionId: OTHER }]);
     expect(f.api.downloadRange).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('placeholder creation and a server version change each prefetch the current thumbnail', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+
+    await f.manager.start();
+    expect(f.prefetchThumbnail).toHaveBeenCalledExactlyOnceWith(FILE, VERSION);
+
+    await f.remote('new large', OTHER);
+    await f.manager.fileContentChanged(FILE);
+    await idle(f.manager);
+
+    expect(f.prefetchThumbnail).toHaveBeenCalledTimes(2);
+    expect(f.prefetchThumbnail).toHaveBeenLastCalledWith(FILE, OTHER);
   });
 
   it('content written into a placeholder uploads as a new version of the same node', async () => {
@@ -1641,22 +1661,61 @@ describe('FileManager', () => {
 
   it('commit acknowledgement precedes FileState and transfer deletion', async () => {
     const f = await fixture({ local: 'winner' });
+    const order: string[] = [];
     const record = f.recordCommitted.getMockImplementation()!;
     f.recordCommitted.mockImplementation(async (...args) => {
       expect(f.api.committed).toHaveLength(1);
       expect(await f.store.fileStates()).toEqual([]);
       expect(await f.store.transfers()).toHaveLength(1);
       await record(...args);
+      order.push('recordCommitted');
     });
     const put = f.store.putFileState.bind(f.store);
     vi.spyOn(f.store, 'putFileState').mockImplementation(async (state) => {
       expect((await f.store.nodes())[0]!.contentVersionId).toBe(state.versionId);
       expect(await f.store.transfers()).toHaveLength(1);
       await put(state);
+      order.push('putFileState');
     });
+    f.afterCommit.mockImplementation(() => { order.push('afterCommit'); });
     await changed(f.manager, FILE);
     expect(f.recordCommitted).toHaveBeenCalledTimes(1);
+    expect(f.afterCommit).toHaveBeenCalledExactlyOnceWith(
+      FILE,
+      f.api.committed[0]!.result.version_id,
+      'asset.bin',
+    );
+    expect(order).toEqual(['recordCommitted', 'putFileState', 'afterCommit']);
     expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('a thumbnail callback failure never affects committed sync state', async () => {
+    const f = await fixture({ local: 'winner' });
+    f.afterCommit.mockImplementationOnce(() => { throw new Error('thumbnail failed'); });
+
+    await changed(f.manager, FILE);
+
+    expect(f.afterCommit).toHaveBeenCalledTimes(1);
+    expect(await f.store.fileStates()).toMatchObject([{
+      nodeId: FILE,
+      versionId: f.api.committed[0]!.result.version_id,
+      status: 'synced',
+    }]);
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('dispose prevents later thumbnail callbacks', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    f.prefetchThumbnail.mockClear();
+
+    f.manager.dispose();
+    await f.remote('new large', OTHER);
+    await f.manager.fileContentChanged(FILE);
+    await idle(f.manager);
+
+    expect(f.prefetchThumbnail).not.toHaveBeenCalled();
+    expect(f.afterCommit).not.toHaveBeenCalled();
   });
 
   it('a synced file missing on disk is downloaded again, including after restart', async () => {

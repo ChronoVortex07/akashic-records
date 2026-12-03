@@ -56,6 +56,8 @@ export interface FileManagerDeps {
   splitOccupied: (nodeId: string, localOnly?: boolean) => Promise<string | null>;
   /** Durably updates TreeSync's content fields before FileState/Transfer acknowledge a commit. */
   recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
+  afterCommit(nodeId: string, versionId: string, path: string): void;
+  prefetchThumbnail(nodeId: string, versionId: string): void;
   vaultId: string;
   isMobile: boolean;
   downloadThreshold: () => number;
@@ -675,12 +677,16 @@ export class FileManager implements FileHooks {
 
   private async materializePlaceholder(node: LocalNode): Promise<void> {
     const state = this.stateFor(node);
+    const previousVersionId = state?.status === 'placeholder' ? state.versionId : null;
     const stat = await this.deps.adapter.stat(node.path);
     if (this.disposed) return;
     if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
     if (stat !== null) {
       if (this.ownsPlaceholder(node) && stat.size === 0) {
         await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder', mtime: stat.mtime });
+        if (typeof node.contentVersionId === 'string' && node.contentVersionId !== previousVersionId) {
+          this.prefetchThumbnail(node.id, node.contentVersionId);
+        }
       } else {
         // A pending row (including a migrated v6 row) proves intent, not ownership.
         // Even an empty occupied path must be linked or preserved beside.
@@ -697,6 +703,7 @@ export class FileManager implements FileHooks {
     catch (error: unknown) { this.placeholderOwners.delete(node.id); throw error; }
     if (created) {
       await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder' });
+      if (typeof node.contentVersionId === 'string') this.prefetchThumbnail(node.id, node.contentVersionId);
       // A writer may have filled it during creation; handle those bytes as a same-node edit.
       await this.reconcile(node.id, false);
     } else {
@@ -895,12 +902,27 @@ export class FileManager implements FileHooks {
     }
     await this.mutate(() => this.deps.recordCommitted(nodeId, content));
     await this.recordSynced(nodeId, content, disk);
+    this.afterCommit(nodeId, content.version_id, disk.path);
     await this.deleteUpload(nodeId, false, true);
     this.unparkQuota();
     this.quotaNotified = false;
     if (result.replaced !== null) this.deps.onNotice({
       kind: 'replaced', path: this.node(nodeId)?.path ?? disk.path, deviceName: result.replaced.device_name,
     });
+  }
+
+  private afterCommit(nodeId: string, versionId: string, path: string): void {
+    if (this.disposed) return;
+    try { this.deps.afterCommit(nodeId, versionId, path); } catch {
+      // Thumbnail work is optional and must never roll back an acknowledged commit.
+    }
+  }
+
+  private prefetchThumbnail(nodeId: string, versionId: string): void {
+    if (this.disposed) return;
+    try { this.deps.prefetchThumbnail(nodeId, versionId); } catch {
+      // Placeholder state is authoritative even when its optional preview cannot be queued.
+    }
   }
 
   private async fetchFile(nodeId: string): Promise<void> {

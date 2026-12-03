@@ -13,6 +13,8 @@ import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engi
 import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
+import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
+import { ThumbnailService } from '../src/sync/thumbnails';
 import { TreeSync } from '../src/sync/tree';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { deferred, FakeClock } from './helpers';
@@ -24,6 +26,8 @@ const FILE_ID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const VAULT_ID = '22222222222222222222222222222222';
 const USER_ID = '33333333333333333333333333333333';
 const SESSION_ID = '44444444444444444444444444444444';
+const THUMBNAIL_VERSION = '55555555555555555555555555555555';
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0x01]);
 
 const runningServers: TestServer[] = [];
 const runningEngines: SyncEngine[] = [];
@@ -37,6 +41,56 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('owns one thumbnail service per generation and starts backfill after files', async () => {
+    const order: string[] = [];
+    const startFiles = FileManager.prototype.start;
+    vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager) {
+      order.push('files');
+      return startFiles.call(this);
+    });
+    const startBackfill = ThumbnailService.prototype.startBackfill;
+    vi.spyOn(ThumbnailService.prototype, 'startBackfill').mockImplementation(function (this: ThumbnailService) {
+      order.push('backfill');
+      startBackfill.call(this);
+    });
+    const dispose = vi.spyOn(ThumbnailService.prototype, 'dispose');
+    const createThumbnailRenderer = vi.fn((): ThumbnailRenderer => ({ render: async () => null }));
+    const fixture = await makeFixture({ createThumbnailRenderer });
+
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => order.includes('backfill'), 'thumbnail backfill did not start');
+    expect(order.indexOf('files')).toBeLessThan(order.indexOf('backfill'));
+    expect(createThumbnailRenderer).toHaveBeenCalledTimes(1);
+
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => order.filter((item) => item === 'backfill').length === 2, 'replacement backfill did not start');
+    expect(createThumbnailRenderer).toHaveBeenCalledTimes(2);
+    expect(dispose).toHaveBeenCalledTimes(1);
+
+    await fixture.engine.stop();
+    expect(dispose).toHaveBeenCalledTimes(2);
+  });
+
+  it('thumbnailFor delegates to the active generation and returns null after disposal', async () => {
+    const getThumbnail = vi.fn(async () => JPEG);
+    const fixture = await makeFixture({ getThumbnail });
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:engine-thumbnail');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    await fixture.engine.start(binding(fixture.server));
+
+    const thumbnail = await fixture.engine.thumbnailFor(FILE_ID, THUMBNAIL_VERSION);
+
+    expect(getThumbnail).toHaveBeenCalledExactlyOnceWith(FILE_ID, THUMBNAIL_VERSION);
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(thumbnail?.url).toBe('blob:engine-thumbnail');
+    thumbnail?.revoke();
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:engine-thumbnail');
+
+    await fixture.engine.stop();
+    await expect(fixture.engine.thumbnailFor(FILE_ID, '6'.repeat(32))).resolves.toBeNull();
+    expect(getThumbnail).toHaveBeenCalledTimes(1);
+  });
+
   it('file-open of a placeholder routes to openPlaceholder and waits for real bytes', async () => {
     const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
     const fixture = await makeFixture({
@@ -1117,6 +1171,8 @@ interface FixtureOptions {
   createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
   storage?: SyncEngineApi['storage'];
   startUpload?: SyncEngineApi['startUpload'];
+  getThumbnail?: SyncEngineApi['getThumbnail'];
+  createThumbnailRenderer?: () => ThumbnailRenderer;
   clock?: Clock;
   mobileDownloadMb?: () => number | null;
   isMobile?: boolean;
@@ -1147,6 +1203,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   if (options.onUnauthorized !== undefined) api.onUnauthorized = options.onUnauthorized;
   if (options.storage !== undefined) api.storage = options.storage;
   if (options.startUpload !== undefined) api.startUpload = options.startUpload;
+  if (options.getThumbnail !== undefined) api.getThumbnail = options.getThumbnail;
   if (options.applyOps !== undefined) {
     api.applyOps = (vaultId, operations) => options.applyOps!(server, vaultId, operations);
   }
@@ -1156,6 +1213,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     adapter: vault,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
+    createThumbnailRenderer: options.createThumbnailRenderer ?? (() => ({ render: async () => null })),
     ...(options.openPaths === undefined ? {} : {
       openNotes: {
         current: () => options.openPaths ?? [],
@@ -1232,6 +1290,8 @@ function apiFor(server: TestServer): SyncEngineApi {
     cancelUpload: vi.fn(async () => undefined),
     cancelUploadIntent: vi.fn(async () => undefined),
     downloadRange: vi.fn(async () => new Uint8Array()),
+    putThumbnail: vi.fn(async () => undefined),
+    getThumbnail: vi.fn(async () => null),
   };
 }
 

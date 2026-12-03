@@ -625,6 +625,7 @@ async function bindRuntime(
     adapter: vault,
     deviceName: auth.capabilities.auth.device_name,
     deviceSessionId: auth.capabilities.auth.device_session_id,
+    createThumbnailRenderer: () => ({ render: async () => null }),
     openFeedSocket: (url, protocols) => new WebSocket(url, protocols) as unknown as WebSocketLike,
     createDocSocket: (url) => new HocuspocusProviderWebsocket({
       url,
