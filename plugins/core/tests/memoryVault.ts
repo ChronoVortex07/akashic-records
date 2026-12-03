@@ -4,6 +4,7 @@ export type MemoryVaultCall =
   | { method: 'list' }
   | { method: 'readText'; path: string }
   | { method: 'writeText'; path: string; text: string }
+  | { method: 'processText'; path: string }
   | { method: 'createFolder'; path: string }
   | { method: 'rename'; from: string; to: string }
   | { method: 'trash'; path: string }
@@ -55,6 +56,20 @@ export class MemoryVault implements VaultAdapter {
     const existing = this.entries.get(path);
     if (existing?.kind === 'folder') throw new Error(`Expected a file at vault path: ${path}`);
     this.addParents(path);
+    this.entries.set(path, {
+      path,
+      kind: 'file',
+      mtime: this.nextMtime++,
+      size: byteLength(text),
+      text,
+    });
+  }
+
+  async processText(path: string, fn: (current: string) => string): Promise<void> {
+    this.calls.push({ method: 'processText', path });
+    const existing = this.entries.get(path);
+    if (existing?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
+    const text = fn(existing.text ?? '');
     this.entries.set(path, {
       path,
       kind: 'file',

@@ -46,11 +46,13 @@ describe('ObsidianVaultAdapter', () => {
     const createFolder = vi.spyOn(vault, 'createFolder');
 
     await adapter.writeText('Existing.md', 'new');
+    await adapter.processText('Existing.md', (current) => `${current} processed`);
     await adapter.writeText('Parent/Child/New.md', 'created');
 
-    expect(process).toHaveBeenCalledOnce();
+    expect(process).toHaveBeenCalledTimes(2);
     expect(process.mock.calls[0]?.[0]).toBe(existing);
-    expect(await vault.read(existing)).toBe('new');
+    expect(process.mock.calls[1]?.[0]).toBe(existing);
+    expect(await vault.read(existing)).toBe('new processed');
     expect(createFolder.mock.calls.map(([path]) => path)).toEqual(['Parent', 'Parent/Child']);
     expect(create).toHaveBeenCalledWith('Parent/Child/New.md', 'created');
   });

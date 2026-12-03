@@ -50,6 +50,7 @@ describe('DocManager', () => {
     expect(await vault.readText('Note.md')).toBe('hello');
     const persisted = await persistedText(store, NOTE_ID);
     expect(persisted).toBe('hello');
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
   });
 
   it('a locally created note initializes its Yjs history exactly once', async () => {
@@ -103,6 +104,73 @@ describe('DocManager', () => {
 
     expect(document.getText('content').toString()).toBe('hello remote');
     expect(updates).toBe(0);
+  });
+
+  it('merges a modify concurrent with a blocked write-back instead of overwriting it', async () => {
+    const server = await serverWith([[NOTE_ID, 'abc']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'abc' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+    const document = await manager.attach(NOTE_ID, 'live');
+    await server.replaceText(NOTE_ID, 'abc remote');
+    await waitFor(
+      () => document.getText('content').toString() === 'abc remote',
+      'remote edit did not reach the manager',
+    );
+
+    let releaseProcess!: () => void;
+    let processStarted!: () => void;
+    const processGate = new Promise<void>((resolve) => { releaseProcess = resolve; });
+    const started = new Promise<void>((resolve) => { processStarted = resolve; });
+    const processText = vault.processText.bind(vault);
+    vi.spyOn(vault, 'processText').mockImplementationOnce(async (path, fn) => {
+      processStarted();
+      await processGate;
+      await processText(path, fn);
+    });
+
+    const writeBack = manager.writeBack(NOTE_ID);
+    await started;
+    await vault.writeText('Note.md', 'local abc');
+    releaseProcess();
+    await writeBack;
+
+    expect(await vault.readText('Note.md')).toBe('local abc remote');
+    expect(document.getText('content').toString()).toBe('local abc remote');
+  });
+
+  it('keeps a live promotion attached while one-shot cleanup is finishing', async () => {
+    const server = await serverWith([[NOTE_ID, 'remote']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'local' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+
+    let releaseProcess!: () => void;
+    let processStarted!: () => void;
+    const processGate = new Promise<void>((resolve) => { releaseProcess = resolve; });
+    const started = new Promise<void>((resolve) => { processStarted = resolve; });
+    const processText = vault.processText.bind(vault);
+    vi.spyOn(vault, 'processText').mockImplementationOnce(async (path, fn) => {
+      processStarted();
+      await processGate;
+      await processText(path, fn);
+    });
+
+    const oneShot = manager.noteChangedRemotely([NOTE_ID]);
+    await started;
+    const live = manager.attach(NOTE_ID, 'live');
+    releaseProcess();
+    await oneShot;
+    const document = await live;
+
+    expect(manager.awareness(NOTE_ID)).not.toBeNull();
+    document.getText('content').insert(document.getText('content').length, ' live');
+    await waitFor(
+      () => server.liveText(NOTE_ID)?.endsWith(' live') === true,
+      'promoted document did not stay live',
+    );
   });
 
   it('an external edit while closed becomes a minimal diff and keeps a concurrent remote edit', async () => {
@@ -164,6 +232,51 @@ describe('DocManager', () => {
     expect((await durable.updates(NOTE_ID)).length).toBeGreaterThan(1);
   });
 
+  it('rejects a local hook on append failure and retries the retained update in order', async () => {
+    const server = await serverWith([[NOTE_ID, '']]);
+    const durable = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(durable, vault, NOTE_ID, 'Note.md');
+    let attempts = 0;
+    const store = storeWithAppend(durable, async (nodeId, update) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('IndexedDB append failed');
+      await durable.appendUpdate(nodeId, update);
+    });
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+
+    await expect(manager.noteCreatedLocally(NOTE_ID)).rejects.toThrow('IndexedDB append failed');
+    expect(await durable.updates(NOTE_ID)).toHaveLength(0);
+    await waitFor(
+      async () => (await persistedText(durable, NOTE_ID)) === 'hello',
+      'failed local update was not retried',
+      3_000,
+    );
+    await expect(manager.noteCreatedLocally(NOTE_ID)).resolves.toBeUndefined();
+  });
+
+  it('retries a rejected remote append before exposing the update to the editor', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const durable = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(durable, vault, NOTE_ID, 'Note.md');
+    let attempts = 0;
+    const store = storeWithAppend(durable, async (nodeId, update) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('IndexedDB append failed');
+      await durable.appendUpdate(nodeId, update);
+    });
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+
+    await expect(manager.attach(NOTE_ID, 'live')).rejects.toThrow('IndexedDB append failed');
+    expect(manager.ydoc(NOTE_ID)?.getText('content').toString()).toBe('');
+    await waitFor(
+      () => manager.ydoc(NOTE_ID)?.getText('content').toString() === 'hello',
+      'failed remote update was not retried before reaching the editor',
+      3_000,
+    );
+  });
+
   it('resume with expired pass renews and sends edits made while disconnected', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();
@@ -172,6 +285,7 @@ describe('DocManager', () => {
     const { manager, sockets, api } = makeManager(server, store, vault, [NOTE_ID], 2);
     const document = await manager.attach(NOTE_ID, 'live');
     const socket = sockets[0]!;
+    const callsBeforeDisconnect = vi.mocked(api.issuePasses).mock.calls.length;
 
     socket.disconnect();
     await delay(50);
@@ -184,7 +298,7 @@ describe('DocManager', () => {
       () => server.liveText(NOTE_ID) === 'hello offline',
       'offline edit was not sent after resume',
     );
-    expect(vi.mocked(api.issuePasses).mock.calls.length).toBeGreaterThan(1);
+    expect(vi.mocked(api.issuePasses).mock.calls.length).toBeGreaterThan(callsBeforeDisconnect);
   }, 10_000);
 
   it('a server-expired document fetches a fresh pass and re-attaches', async () => {
@@ -197,11 +311,12 @@ describe('DocManager', () => {
     const callsBeforeExpiry = vi.mocked(api.issuePasses).mock.calls.length;
 
     await waitFor(
-      () => vi.mocked(api.issuePasses).mock.calls.length > callsBeforeExpiry,
-      'the expired logical document did not request another pass',
+      () => vi.mocked(api.issuePasses).mock.calls.length > callsBeforeExpiry
+        && manager.getNoteState(NOTE_ID)?.kind === 'live',
+      'the expired logical document did not finish re-attaching',
       5_000,
     );
-    await waitFor(() => manager.awareness(NOTE_ID) !== null, 'expired document did not re-attach');
+    expect(manager.awareness(NOTE_ID)).not.toBeNull();
     document.getText('content').insert(5, ' renewed');
 
     await waitFor(
@@ -209,6 +324,46 @@ describe('DocManager', () => {
       'edit was not relayed after logical pass renewal',
     );
   }, 10_000);
+
+  it('surfaces a failed renewal and retries until a replacement pass recovers it', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID], 2);
+    const issuePasses = vi.mocked(api.issuePasses);
+    const issue = issuePasses.getMockImplementation();
+    if (issue === undefined) throw new Error('missing pass mock');
+    let failRenewal = false;
+    issuePasses.mockImplementation(async (nodeIds) => {
+      if (failRenewal) throw new Error('pass endpoint unavailable');
+      return issue(nodeIds);
+    });
+    const document = await manager.attach(NOTE_ID, 'live');
+    failRenewal = true;
+
+    await waitFor(
+      () => manager.getNoteState(NOTE_ID)?.kind === 'renewal_retry',
+      'renewal failure was not exposed',
+      5_000,
+    );
+    expect(manager.getNoteState(NOTE_ID)?.error).toContain('pass endpoint unavailable');
+    failRenewal = false;
+    try {
+      await waitFor(
+        () => manager.getNoteState(NOTE_ID)?.kind === 'live',
+        'failed renewal did not recover',
+        5_000,
+      );
+    } catch {
+      throw new Error(`failed renewal did not recover: ${JSON.stringify(manager.getNoteState(NOTE_ID))}`);
+    }
+    document.getText('content').insert(5, ' recovered');
+    await waitFor(
+      () => server.liveText(NOTE_ID) === 'hello recovered',
+      'edit was not sent after renewal recovery',
+    );
+  }, 12_000);
 
   it('fifty open notes share one socket', async () => {
     const ids = Array.from({ length: 50 }, (_, index) => (index + 1).toString(16).padStart(32, '0'));
@@ -244,6 +399,63 @@ describe('DocManager', () => {
 
     expect(document.getText('content').toString()).toBe('hello local');
     expect(server.kapi.text(NOTE_ID)).toBe('hello');
+  });
+
+  it('never re-attaches a document after a 4403 revocation', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, api, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+    await manager.attach(NOTE_ID, 'live');
+    await server.kick('node', NOTE_ID);
+    await waitFor(
+      () => manager.getNoteState(NOTE_ID)?.kind === 'revoked',
+      'document revocation was not exposed',
+    );
+    const callsAfterKick = vi.mocked(api.issuePasses).mock.calls.length;
+
+    await manager.attach(NOTE_ID, 'live');
+    await delay(75);
+
+    expect(vi.mocked(api.issuePasses)).toHaveBeenCalledTimes(callsAfterKick);
+    expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
+    expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
+  });
+
+  it('releases documents and listeners after detach persistence completes', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+    const document = await manager.attach(NOTE_ID, 'live');
+    const observed = vi.fn();
+    document.on('update', observed);
+
+    manager.detach(NOTE_ID);
+    await waitFor(() => manager.ydoc(NOTE_ID) === null, 'detached state was not released');
+
+    expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
+    expect(manager.getNoteState(NOTE_ID)).toBeNull();
+  });
+
+  it('dispose releases every document and destroys the shared socket', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello'], [OTHER_ID, 'other']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello', 'Other.md': 'other' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    await putNote(store, vault, OTHER_ID, 'Other.md');
+    const { manager, sockets } = makeManager(server, store, vault, [NOTE_ID, OTHER_ID]);
+    await manager.attach(NOTE_ID, 'live');
+    await manager.attach(OTHER_ID, 'live');
+    const destroy = vi.spyOn(sockets[0]!, 'destroy');
+
+    await manager.dispose();
+
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(manager.ydoc(OTHER_ID)).toBeNull();
+    expect(destroy).toHaveBeenCalledOnce();
   });
 });
 
@@ -355,6 +567,10 @@ function makeManager(
       return socket;
     },
     now: () => Date.now() / 1_000,
+    retryScheduler: {
+      set: (callback, delayMs) => setTimeout(callback, delayMs),
+      clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+    },
   });
   attached.push({ manager, nodeIds });
   return { manager, sockets, api };

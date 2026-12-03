@@ -41,12 +41,16 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     checkedSegments(path);
     const existing = this.app.vault.getAbstractFileByPath(path);
     if (existing instanceof TFile) {
-      await this.app.vault.process(existing, () => text);
+      await this.processText(path, () => text);
       return;
     }
     if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
     await this.ensureParentFolders(path);
     await this.app.vault.create(path, text);
+  }
+
+  async processText(path: string, fn: (current: string) => string): Promise<void> {
+    await this.app.vault.process(this.requireFile(path), fn);
   }
 
   async createFolder(path: string): Promise<void> {

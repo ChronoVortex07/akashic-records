@@ -15,6 +15,8 @@ export interface VaultAdapter {
   list(): Promise<LocalEntry[]>;
   readText(path: string): Promise<string>;
   writeText(path: string, text: string): Promise<void>;
+  /** Atomically replaces an existing file from its current text. */
+  processText(path: string, fn: (current: string) => string): Promise<void>;
   createFolder(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   trash(path: string): Promise<void>;

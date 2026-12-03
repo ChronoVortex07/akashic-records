@@ -206,6 +206,15 @@ echo `hello` (1 failed, 10 skipped). Both mutations existed only in
 `/tmp/akashic-task12-mutation.7lviHB/docs.ts`, mounted read-only over the container source; the scratch file was
 restored and byte-compared with the working-tree source after each check, and the real implementation was never
 mutated.
+On 2026-12-03, Task 12 fix round 1's isolated mounted-source checks broke two revised controls. Suppressing both
+pending and immediate durability failures made
+`rejects a local hook on append failure and retries the retained update in order` fail because the hook resolved
+instead of rejecting (1 failed, 18 skipped). Omitting the atomic write-back's ingestion of the current disk text
+made `merges a modify concurrent with a blocked write-back instead of overwriting it` fail because `abc remote`
+overwrote the concurrent `local ` insertion (1 failed, 18 skipped). Both mutations existed only in
+`/tmp/akashic-task12-fix1-mutation-20261203/docs.ts`, mounted read-only over the container source; the scratch file
+was restored and byte-compared with the working-tree source after each check, and the real implementation was
+never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

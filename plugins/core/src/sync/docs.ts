@@ -13,6 +13,9 @@ import type { DocHooks } from './tree';
 
 const LOCAL_RELAY = Symbol('akashic-local-relay');
 const REMOTE_RELAY = Symbol('akashic-remote-relay');
+const INITIAL_RETRY_MS = 1_000;
+const MAX_RETRY_MS = 60_000;
+type RetryTimer = number | object;
 
 interface CloseSignal {
   type: 'akashic-close';
@@ -25,18 +28,57 @@ interface SyncWaiter {
   reject(error: Error): void;
 }
 
+interface DurabilityWaiter extends SyncWaiter {
+  target: number;
+}
+
+interface PendingUpdate {
+  sequence: number;
+  update: Uint8Array;
+  direction: 'local' | 'remote';
+}
+
+export type NoteStateKind =
+  | 'inactive'
+  | 'connecting'
+  | 'live'
+  | 'once'
+  | 'renewing'
+  | 'renewal_retry'
+  | 'persistence_retry'
+  | 'revoked';
+
+export interface NoteState {
+  kind: NoteStateKind;
+  error: string | null;
+}
+
 interface ManagedDoc {
   nodeId: string;
   document: Y.Doc;
   networkDocument: Y.Doc;
+  diskDocument: Y.Doc;
+  needsServerDiskBaseline: boolean;
   provider: HocuspocusProvider | null;
-  operationTail: Promise<void>;
-  connecting: Promise<void> | null;
+  lifecycleTail: Promise<void>;
+  lifecycleQueued: number;
   once: Promise<void> | null;
-  renewing: Promise<void> | null;
-  live: boolean;
   onceActive: boolean;
   revoked: boolean;
+  releaseRequested: boolean;
+  releaseRetryTimer: RetryTimer | null;
+  pendingUpdates: PendingUpdate[];
+  nextUpdateSequence: number;
+  durableSequence: number;
+  persistenceRunning: boolean;
+  persistenceError: Error | null;
+  persistenceRetryTimer: RetryTimer | null;
+  persistenceRetryMs: number;
+  durabilityWaiters: Set<DurabilityWaiter>;
+  renewalQueued: boolean;
+  renewalRetryTimer: RetryTimer | null;
+  renewalRetryMs: number;
+  status: NoteState;
   syncWaiters: Set<SyncWaiter>;
   settledWaiters: Set<() => void>;
   onDocumentUpdate: (update: Uint8Array, origin: unknown) => void;
@@ -50,61 +92,90 @@ export interface DocManagerDeps {
   syncUrl: string;
   createSocket: (url: string) => HocuspocusProviderWebsocket;
   now: () => number;
+  retryScheduler?: {
+    set(callback: () => void, delay: number): RetryTimer;
+    clear(timer: RetryTimer): void;
+  };
 }
 
 /** Owns local Yjs state and multiplexes live documents over one provider socket. */
 export class DocManager implements DocHooks {
-  private readonly api: PassApi;
   private readonly store: LocalStore;
   private readonly adapter: VaultAdapter;
   private readonly syncUrl: string;
   private readonly createSocket: (url: string) => HocuspocusProviderWebsocket;
   private readonly passes: PassCache;
+  private readonly retryScheduler: NonNullable<DocManagerDeps['retryScheduler']>;
   private readonly states = new Map<string, ManagedDoc>();
   private readonly loading = new Map<string, Promise<ManagedDoc>>();
-  private readonly pendingWrites = new Map<string, Promise<void>>();
   private readonly liveRequests = new Set<string>();
   private readonly startup: Promise<void>;
   private socket: HocuspocusProviderWebsocket | null = null;
+  private disposed = false;
 
   isOpenInEditor: (nodeId: string) => boolean = () => false;
 
   constructor(deps: DocManagerDeps) {
-    this.api = deps.api;
     this.store = deps.store;
     this.adapter = deps.adapter;
     this.syncUrl = deps.syncUrl;
     this.createSocket = deps.createSocket;
-    this.passes = new PassCache(this.api, deps.now);
+    this.passes = new PassCache(deps.api, deps.now);
+    this.retryScheduler = deps.retryScheduler ?? {
+      set: (callback, delay) => window.setTimeout(callback, delay),
+      clear: (timer) => { if (typeof timer === 'number') window.clearTimeout(timer); },
+    };
     this.startup = Promise.resolve().then(() => this.reconcileStartup());
   }
 
   async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
+    this.ensureActive();
     if (mode === 'live') this.liveRequests.add(nodeId);
     await this.startup;
-    const state = await this.state(nodeId);
-    if (mode === 'live') state.live = this.liveRequests.has(nodeId);
-    if (mode === 'live' && !state.live) return state.document;
-    if (state.revoked) return state.document;
-    await this.connect(state);
-    await state.operationTail;
-
-    if (mode === 'once' && !state.live) {
-      state.once ??= this.finishOnce(state).finally(() => {
-        state.once = null;
+    const state = await this.stateForAttachment(nodeId);
+    if (mode === 'live') {
+      await this.enqueueLifecycle(state, async () => {
+        if (!this.liveRequests.has(nodeId)) {
+          state.releaseRequested = true;
+          await this.releaseState(state);
+          return;
+        }
+        if (state.revoked) return;
+        this.setStatus(state, 'connecting');
+        await this.connect(state);
+        await this.awaitDurable(state);
+        this.alignDiskBaseline(state);
+        this.setStatus(state, 'live');
       });
-      await state.once;
+      return state.document;
     }
+
+    if (state.once === null) {
+      const once = this.enqueueLifecycle(state, () => this.finishOnce(state));
+      state.once = once;
+      void once.then(
+        () => { if (state.once === once) state.once = null; },
+        () => { if (state.once === once) state.once = null; },
+      );
+    }
+    await state.once;
     return state.document;
   }
 
   detach(nodeId: string): void {
     this.liveRequests.delete(nodeId);
-    const state = this.states.get(nodeId);
-    if (state === undefined) return;
-    state.live = false;
-    this.resolveSyncWaiters(state);
-    void this.detachAndCompact(state).catch(() => undefined);
+    const loaded = this.states.get(nodeId);
+    const pending = loaded === undefined ? this.loading.get(nodeId) : Promise.resolve(loaded);
+    if (pending === undefined) return;
+    void pending.then((state) => {
+      state.releaseRequested = true;
+      return this.enqueueLifecycle(state, () => this.releaseState(state));
+    }).catch((error: unknown) => {
+      const state = this.states.get(nodeId);
+      if (state === undefined) return;
+      this.setStatus(state, 'persistence_retry', asError(error));
+      this.scheduleReleaseRetry(state);
+    });
   }
 
   ydoc(nodeId: string): Y.Doc | null {
@@ -115,54 +186,77 @@ export class DocManager implements DocHooks {
     return this.states.get(nodeId)?.provider?.awareness ?? null;
   }
 
+  getNoteState(nodeId: string): NoteState | null {
+    const status = this.states.get(nodeId)?.status;
+    return status === undefined ? null : { ...status };
+  }
+
   async ingestDisk(nodeId: string, text: string): Promise<void> {
+    this.ensureActive();
     await this.startup;
     await this.ingestDiskAfterStartup(nodeId, text);
   }
 
   async writeBack(nodeId: string): Promise<void> {
+    this.ensureActive();
     await this.startup;
     const state = await this.state(nodeId);
-    await this.writeBackState(state);
+    await this.enqueueLifecycle(state, () => this.performWriteBack(state));
   }
 
   async noteCreatedLocally(nodeId: string): Promise<void> {
+    this.ensureActive();
     await this.startup;
     const state = await this.state(nodeId);
-    if ((await this.store.updates(nodeId)).length > 0) return;
-    const node = await this.note(nodeId);
-    if (node === null) return;
-    const text = await this.adapter.readText(node.path);
-    applyTextDiff(state.document.getText(TEXT_KEY), text, 'disk');
-    await state.operationTail;
-    await this.enqueue(state, () => this.store.compact(
-      nodeId,
-      Y.encodeStateAsUpdate(state.document),
-    ));
+    await this.enqueueLifecycle(state, async () => {
+      if ((await this.store.updates(nodeId)).length > 0) return;
+      const node = await this.note(nodeId);
+      if (node === null) return;
+      this.applyDiskText(state, await this.adapter.readText(node.path));
+      await this.awaitDurable(state);
+      await this.compactStable(state);
+    });
   }
 
   async noteChangedRemotely(nodeIds: string[]): Promise<void> {
+    this.ensureActive();
     await this.startup;
     await Promise.all([...new Set(nodeIds)].map((nodeId) => this.attach(nodeId, 'once')));
   }
 
   async noteRemoved(nodeId: string): Promise<void> {
+    this.ensureActive();
     await this.startup;
+    this.liveRequests.delete(nodeId);
     const state = this.states.get(nodeId);
-    if (state !== undefined) {
-      state.live = false;
-      this.liveRequests.delete(nodeId);
+    if (state === undefined) {
+      await this.store.deleteDoc(nodeId);
+      return;
+    }
+    await this.enqueueLifecycle(state, async () => {
+      state.releaseRequested = true;
+      this.cancelStateTimers(state);
       this.rejectSyncWaiters(state, new Error('Document was removed'));
-      await this.detachAndCompact(state);
-      state.document.off('update', state.onDocumentUpdate);
-      state.networkDocument.off('update', state.onNetworkUpdate);
-    }
-    await this.store.deleteDoc(nodeId);
-    if (state !== undefined) {
-      state.document.destroy();
-      state.networkDocument.destroy();
-      this.states.delete(nodeId);
-    }
+      if (state.provider !== null) this.destroyProvider(state, state.provider);
+      await this.awaitDurable(state);
+      await this.store.deleteDoc(nodeId);
+      this.unloadState(state);
+    });
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.liveRequests.clear();
+    await this.startup.catch(() => undefined);
+    const releases = [...this.states.values()].map((state) => {
+      state.releaseRequested = true;
+      return this.enqueueLifecycle(state, () => this.releaseState(state, true));
+    });
+    await Promise.all(releases);
+    const socket = this.socket;
+    this.socket = null;
+    socket?.destroy();
   }
 
   private async reconcileStartup(): Promise<void> {
@@ -176,123 +270,191 @@ export class DocManager implements DocHooks {
 
   private async ingestDiskAfterStartup(nodeId: string, text: string): Promise<void> {
     const hash = await sha256(text);
-    await this.pendingWrites.get(nodeId);
     const node = await this.note(nodeId);
     if (node === null || node.syncedSha256 === hash) return;
-
     const state = await this.state(nodeId);
-    if (state.revoked) {
-      applyTextDiff(state.document.getText(TEXT_KEY), text, 'disk');
-      await state.operationTail;
-      return;
-    }
-    const keepAttached = state.live;
-    state.onceActive = !keepAttached;
-    try {
-      await this.connect(state);
-      await state.operationTail;
-      applyTextDiff(state.document.getText(TEXT_KEY), text, 'disk');
-      await state.operationTail;
-      await this.waitUntilSettled(state);
-      await this.writeBackState(state);
-    } finally {
-      state.onceActive = false;
-      if (!keepAttached) await this.detachAndCompact(state);
-    }
+    await this.enqueueLifecycle(state, async () => {
+      const currentNode = await this.note(nodeId);
+      if (currentNode === null || currentNode.syncedSha256 === hash) return;
+      if (state.revoked) {
+        this.applyDiskText(state, text);
+        await this.awaitDurable(state);
+        return;
+      }
+
+      state.onceActive = true;
+      let complete = false;
+      try {
+        this.setStatus(state, 'connecting');
+        await this.connect(state);
+        await this.awaitDurable(state);
+        this.alignDiskBaseline(state);
+        this.applyDiskText(state, text);
+        await this.awaitDurable(state);
+        await this.waitUntilSettled(state);
+        await this.performWriteBack(state);
+        complete = true;
+      } finally {
+        state.onceActive = false;
+      }
+      if (complete && !this.liveRequests.has(nodeId)) {
+        state.releaseRequested = true;
+        await this.releaseState(state);
+      } else if (this.liveRequests.has(nodeId)) {
+        this.setStatus(state, 'live');
+      }
+    });
   }
 
   private async finishOnce(state: ManagedDoc): Promise<void> {
+    if (state.revoked) return;
     state.onceActive = true;
+    let complete = false;
     try {
+      this.setStatus(state, 'connecting');
+      await this.connect(state);
+      await this.awaitDurable(state);
+      this.alignDiskBaseline(state);
+      this.setStatus(state, this.liveRequests.has(state.nodeId) ? 'live' : 'once');
       await this.waitUntilSettled(state);
-      await this.writeBackState(state);
+      await this.performWriteBack(state);
+      complete = true;
     } finally {
       state.onceActive = false;
-      await this.detachAndCompact(state);
     }
-  }
-
-  private async writeBackState(state: ManagedDoc): Promise<void> {
-    const previous = this.pendingWrites.get(state.nodeId) ?? Promise.resolve();
-    const pending = previous.then(() => this.performWriteBack(state));
-    this.pendingWrites.set(state.nodeId, pending);
-    try {
-      await pending;
-    } finally {
-      if (this.pendingWrites.get(state.nodeId) === pending) this.pendingWrites.delete(state.nodeId);
+    if (complete && !this.liveRequests.has(state.nodeId)) {
+      state.releaseRequested = true;
+      await this.releaseState(state);
+    } else if (this.liveRequests.has(state.nodeId)) {
+      this.setStatus(state, 'live');
     }
   }
 
   private async performWriteBack(state: ManagedDoc): Promise<void> {
     if (this.isOpenInEditor(state.nodeId)) return;
-    await state.operationTail;
-    const node = await this.note(state.nodeId);
-    if (node === null) return;
-    const text = state.document.getText(TEXT_KEY).toJSON();
-    const hash = await sha256(text);
-    const currentStats = await this.adapter.stat(node.path);
-    if (
-      node.syncedSha256 === hash
-      && currentStats !== null
-      && currentStats.mtime === node.mtime
-      && currentStats.size === node.size
-    ) return;
+    await this.awaitDurable(state);
 
-    await this.adapter.writeText(node.path, text);
-    const stats = await this.adapter.stat(node.path);
-    if (stats === null) throw new Error('The synced note disappeared during write-back');
-    await this.store.mutate({
-      putNodes: [{
-        ...node,
-        syncedSha256: hash,
-        mtime: stats.mtime,
-        size: stats.size,
-      }],
-    });
+    while (true) {
+      const startedNode = await this.note(state.nodeId);
+      if (startedNode === null || this.isOpenInEditor(state.nodeId)) return;
+      let output = '';
+      let skipped = false;
+      try {
+        await this.adapter.processText(startedNode.path, (current) => {
+          if (this.isOpenInEditor(state.nodeId)) {
+            skipped = true;
+            return current;
+          }
+          this.applyDiskText(state, current);
+          output = state.document.getText(TEXT_KEY).toJSON();
+          return output;
+        });
+      } catch (error) {
+        const latest = await this.note(state.nodeId);
+        if (latest !== null && !sameNode(startedNode, latest)) continue;
+        throw error;
+      }
+      if (skipped) return;
+
+      await this.awaitDurable(state);
+      this.resetDiskDocument(state);
+      const hash = await sha256(output);
+      const stats = await this.adapter.stat(startedNode.path);
+      if (stats === null) {
+        const latest = await this.note(state.nodeId);
+        if (latest !== null && !sameNode(startedNode, latest)) continue;
+        throw new Error('The synced note disappeared during write-back');
+      }
+      const latest = await this.note(state.nodeId);
+      if (latest === null) return;
+      if (!sameNode(startedNode, latest)) continue;
+      await this.store.mutate({
+        putNodes: [{
+          ...latest,
+          syncedSha256: hash,
+          mtime: stats.mtime,
+          size: stats.size,
+        }],
+      });
+      return;
+    }
   }
 
-  private state(nodeId: string): Promise<ManagedDoc> {
+  private stateForAttachment(nodeId: string): Promise<ManagedDoc> {
     const existing = this.states.get(nodeId);
     if (existing !== undefined) return Promise.resolve(existing);
     const pending = this.loading.get(nodeId);
     if (pending !== undefined) return pending;
-    const loading = this.loadState(nodeId).finally(() => this.loading.delete(nodeId));
+    return this.loadAttachmentState(nodeId);
+  }
+
+  private async loadAttachmentState(nodeId: string): Promise<ManagedDoc> {
+    const node = await this.note(nodeId);
+    let diskText: string | undefined;
+    if (node !== null) {
+      try {
+        diskText = await this.adapter.readText(node.path);
+      } catch {
+        diskText = undefined;
+      }
+    }
+    return this.state(nodeId, diskText);
+  }
+
+  private state(nodeId: string, initialDiskText?: string): Promise<ManagedDoc> {
+    const existing = this.states.get(nodeId);
+    if (existing !== undefined) return Promise.resolve(existing);
+    const pending = this.loading.get(nodeId);
+    if (pending !== undefined) return pending;
+    const loading = this.loadState(nodeId, initialDiskText).finally(() => this.loading.delete(nodeId));
     this.loading.set(nodeId, loading);
     return loading;
   }
 
-  private async loadState(nodeId: string): Promise<ManagedDoc> {
+  private async loadState(nodeId: string, initialDiskText?: string): Promise<ManagedDoc> {
     const document = new Y.Doc();
-    for (const update of await this.store.updates(nodeId)) Y.applyUpdate(document, update);
-    const networkDocument = new Y.Doc();
-    Y.applyUpdate(networkDocument, Y.encodeStateAsUpdate(document), LOCAL_RELAY);
+    const storedUpdates = await this.store.updates(nodeId);
+    for (const update of storedUpdates) Y.applyUpdate(document, update);
+    const networkDocument = cloneDocument(document);
+    const diskDocument = cloneDocument(document);
+    if (initialDiskText !== undefined) {
+      applyTextDiff(diskDocument.getText(TEXT_KEY), initialDiskText, 'disk');
+    }
     const state: ManagedDoc = {
       nodeId,
       document,
       networkDocument,
+      diskDocument,
+      needsServerDiskBaseline: initialDiskText === undefined && storedUpdates.length === 0,
       provider: null,
-      operationTail: Promise.resolve(),
-      connecting: null,
+      lifecycleTail: Promise.resolve(),
+      lifecycleQueued: 0,
       once: null,
-      renewing: null,
-      live: false,
       onceActive: false,
       revoked: false,
+      releaseRequested: false,
+      releaseRetryTimer: null,
+      pendingUpdates: [],
+      nextUpdateSequence: 0,
+      durableSequence: 0,
+      persistenceRunning: false,
+      persistenceError: null,
+      persistenceRetryTimer: null,
+      persistenceRetryMs: INITIAL_RETRY_MS,
+      durabilityWaiters: new Set(),
+      renewalQueued: false,
+      renewalRetryTimer: null,
+      renewalRetryMs: INITIAL_RETRY_MS,
+      status: { kind: 'inactive', error: null },
       syncWaiters: new Set(),
       settledWaiters: new Set(),
       onDocumentUpdate: (update, origin) => {
         if (origin === REMOTE_RELAY) return;
-        void this.enqueue(state, async () => {
-          await this.store.appendUpdate(nodeId, update);
-          Y.applyUpdate(networkDocument, update, LOCAL_RELAY);
-        }).catch(() => undefined);
+        this.retainUpdate(state, update, 'local');
       },
       onNetworkUpdate: (update, origin) => {
         if (origin === LOCAL_RELAY) return;
-        void this.enqueue(state, async () => {
-          await this.store.appendUpdate(nodeId, update);
-          Y.applyUpdate(document, update, REMOTE_RELAY);
-        }).catch(() => undefined);
+        this.retainUpdate(state, update, 'remote');
       },
     };
     document.on('update', state.onDocumentUpdate);
@@ -301,44 +463,105 @@ export class DocManager implements DocHooks {
     return state;
   }
 
+  private retainUpdate(
+    state: ManagedDoc,
+    update: Uint8Array,
+    direction: PendingUpdate['direction'],
+  ): void {
+    state.pendingUpdates.push({
+      sequence: ++state.nextUpdateSequence,
+      update: update.slice(),
+      direction,
+    });
+    this.startPersistence(state);
+  }
+
+  private startPersistence(state: ManagedDoc): void {
+    if (state.persistenceRunning || state.persistenceRetryTimer !== null) return;
+    state.persistenceRunning = true;
+    state.persistenceError = null;
+    void this.runPersistence(state);
+  }
+
+  private async runPersistence(state: ManagedDoc): Promise<void> {
+    while (state.pendingUpdates.length > 0) {
+      const pending = state.pendingUpdates[0]!;
+      try {
+        await this.store.appendUpdate(state.nodeId, pending.update);
+      } catch (error) {
+        state.persistenceRunning = false;
+        state.persistenceError = asError(error);
+        this.setStatus(state, 'persistence_retry', state.persistenceError);
+        this.rejectDurabilityWaiters(state, pending.sequence, state.persistenceError);
+        this.schedulePersistenceRetry(state);
+        return;
+      }
+      state.pendingUpdates.shift();
+      if (pending.direction === 'local') {
+        Y.applyUpdate(state.networkDocument, pending.update, LOCAL_RELAY);
+      } else {
+        Y.applyUpdate(state.document, pending.update, REMOTE_RELAY);
+      }
+      state.durableSequence = pending.sequence;
+      this.resolveDurabilityWaiters(state);
+    }
+    state.persistenceRunning = false;
+    state.persistenceError = null;
+    state.persistenceRetryMs = INITIAL_RETRY_MS;
+    this.restoreStatus(state);
+  }
+
+  private schedulePersistenceRetry(state: ManagedDoc): void {
+    if (state.persistenceRetryTimer !== null) return;
+    const delay = state.persistenceRetryMs;
+    state.persistenceRetryMs = Math.min(MAX_RETRY_MS, delay * 2);
+    state.persistenceRetryTimer = this.retryScheduler.set(() => {
+      state.persistenceRetryTimer = null;
+      this.startPersistence(state);
+    }, delay);
+  }
+
+  private awaitDurable(state: ManagedDoc, target = state.nextUpdateSequence): Promise<void> {
+    if (state.durableSequence >= target) return Promise.resolve();
+    if (state.persistenceError !== null) return Promise.reject(state.persistenceError);
+    return new Promise((resolve, reject) => {
+      state.durabilityWaiters.add({ target, resolve, reject });
+    });
+  }
+
+  private resolveDurabilityWaiters(state: ManagedDoc): void {
+    for (const waiter of state.durabilityWaiters) {
+      if (waiter.target > state.durableSequence) continue;
+      state.durabilityWaiters.delete(waiter);
+      waiter.resolve();
+    }
+  }
+
+  private rejectDurabilityWaiters(state: ManagedDoc, sequence: number, error: Error): void {
+    for (const waiter of state.durabilityWaiters) {
+      if (waiter.target < sequence) continue;
+      state.durabilityWaiters.delete(waiter);
+      waiter.reject(error);
+    }
+  }
+
   private connect(state: ManagedDoc): Promise<void> {
     if (state.revoked) return Promise.resolve();
-    if (state.connecting !== null) return state.connecting;
-    state.connecting = this.runConnect(state).finally(() => {
-      state.connecting = null;
-    });
-    return state.connecting;
+    return this.runConnect(state);
   }
 
   private async runConnect(state: ManagedDoc): Promise<void> {
     let provider = state.provider;
-    if (provider?.synced === true) return;
+    if (provider?.synced === true) {
+      void this.sharedSocket().connect();
+      return;
+    }
 
     const grants = await this.passes.get([state.nodeId]);
     if (!grants.has(state.nodeId)) throw new Error('No sync pass was issued for this note');
     const synced = this.waitForSync(state);
     if (provider === null) {
-      provider = new HocuspocusProvider({
-        name: state.nodeId,
-        document: state.networkDocument,
-        websocketProvider: this.sharedSocket(),
-        token: async () => {
-          const current = await this.passes.get([state.nodeId]);
-          const grant = current.get(state.nodeId);
-          if (grant === undefined) throw new Error('No sync pass was issued for this note');
-          return grant.pass;
-        },
-        onSynced: () => this.resolveSyncWaiters(state),
-        onAuthenticationFailed: ({ reason }) => {
-          this.rejectSyncWaiters(state, new Error(`Document authentication failed: ${reason}`));
-        },
-        onStateless: ({ payload }) => this.receiveCloseSignal(state, provider!, payload),
-        onUnsyncedChanges: ({ number }) => {
-          if (number !== 0) return;
-          for (const resolve of state.settledWaiters) resolve();
-          state.settledWaiters.clear();
-        },
-      });
+      provider = this.createProvider(state);
       state.provider = provider;
       provider.attach();
     } else {
@@ -347,11 +570,36 @@ export class DocManager implements DocHooks {
 
     try {
       await synced;
-      await state.operationTail;
     } catch (error) {
       if (state.provider === provider) this.destroyProvider(state, provider);
       throw error;
     }
+  }
+
+  private createProvider(state: ManagedDoc): HocuspocusProvider {
+    let provider!: HocuspocusProvider;
+    provider = new HocuspocusProvider({
+      name: state.nodeId,
+      document: state.networkDocument,
+      websocketProvider: this.sharedSocket(),
+      token: async () => {
+        const current = await this.passes.get([state.nodeId]);
+        const grant = current.get(state.nodeId);
+        if (grant === undefined) throw new Error('No sync pass was issued for this note');
+        return grant.pass;
+      },
+      onSynced: () => this.resolveSyncWaiters(state),
+      onAuthenticationFailed: ({ reason }) => {
+        this.rejectSyncWaiters(state, new Error(`Document authentication failed: ${reason}`));
+      },
+      onStateless: ({ payload }) => this.receiveCloseSignal(state, provider, payload),
+      onUnsyncedChanges: ({ number }) => {
+        if (number !== 0) return;
+        for (const resolve of state.settledWaiters) resolve();
+        state.settledWaiters.clear();
+      },
+    });
+    return provider;
   }
 
   private sharedSocket(): HocuspocusProviderWebsocket {
@@ -361,7 +609,8 @@ export class DocManager implements DocHooks {
       if (event.code !== 4403) return;
       socket.disconnect();
       for (const state of this.states.values()) {
-        if (state.provider !== null) this.revoke(state, state.provider);
+        const provider = state.provider;
+        if (provider !== null) this.queueRevocation(state, provider);
       }
     });
     this.socket = socket;
@@ -376,28 +625,83 @@ export class DocManager implements DocHooks {
     const signal = closeSignal(payload);
     if (signal === null || state.provider !== provider) return;
     if (signal.code === 4403) {
-      this.revoke(state, provider);
+      this.queueRevocation(state, provider);
       return;
     }
-    state.renewing ??= this.renew(state, provider)
-      .catch(() => undefined)
-      .finally(() => {
-        state.renewing = null;
-      });
+    this.queueRenewal(state, provider);
   }
 
-  private revoke(state: ManagedDoc, provider: HocuspocusProvider): void {
-    if (state.provider !== provider) return;
-    state.revoked = true;
-    this.rejectSyncWaiters(state, new Error('Document access was revoked'));
-    this.destroyProvider(state, provider);
+  private queueRevocation(state: ManagedDoc, provider: HocuspocusProvider): void {
+    void this.enqueueLifecycle(state, () => {
+      if (state.provider !== provider) return;
+      state.revoked = true;
+      state.releaseRequested = false;
+      this.cancelRenewal(state);
+      this.rejectSyncWaiters(state, new Error('Document access was revoked'));
+      this.destroyProvider(state, provider);
+      this.setStatus(state, 'revoked', new Error('Document access was revoked'));
+    }).catch((error: unknown) => this.setStatus(state, 'revoked', asError(error)));
   }
 
-  private async renew(state: ManagedDoc, provider: HocuspocusProvider): Promise<void> {
-    if (state.provider !== provider || state.revoked) return;
-    this.destroyProvider(state, provider);
+  private queueRenewal(state: ManagedDoc, provider: HocuspocusProvider | null): void {
+    if (state.renewalQueued || state.renewalRetryTimer !== null || state.revoked) return;
+    state.renewalQueued = true;
+    const renewal = this.enqueueLifecycle(state, () => this.renew(state, provider));
+    void renewal.then(
+      () => { state.renewalQueued = false; },
+      (error: unknown) => {
+        state.renewalQueued = false;
+        this.renewalFailed(state, asError(error));
+      },
+    );
+  }
+
+  private async renew(state: ManagedDoc, provider: HocuspocusProvider | null): Promise<void> {
+    if (state.revoked || provider !== null && state.provider !== provider) return;
+    this.setStatus(state, 'renewing');
     this.passes.invalidate(state.nodeId);
-    await this.connect(state);
+    try {
+      const grants = await this.passes.get([state.nodeId]);
+      if (!grants.has(state.nodeId)) throw new Error('No sync pass was issued for this note');
+    } catch (error) {
+      this.renewalFailed(state, asError(error));
+      return;
+    }
+    if (state.revoked || provider !== null && state.provider !== provider) return;
+    try {
+      const current = state.provider;
+      if (current === null) {
+        await this.runConnect(state);
+      } else {
+        const synced = this.waitForSync(state);
+        await current.sendToken();
+        current.startSync();
+        await synced;
+      }
+      await this.awaitDurable(state);
+    } catch (error) {
+      this.renewalFailed(state, asError(error));
+      return;
+    }
+    state.renewalRetryMs = INITIAL_RETRY_MS;
+    this.setStatus(state, this.liveRequests.has(state.nodeId) ? 'live' : 'once');
+  }
+
+  private renewalFailed(state: ManagedDoc, error: Error): void {
+    if (state.revoked || state.renewalRetryTimer !== null) return;
+    this.setStatus(state, 'renewal_retry', error);
+    const delay = state.renewalRetryMs;
+    state.renewalRetryMs = Math.min(MAX_RETRY_MS, delay * 2);
+    state.renewalRetryTimer = this.retryScheduler.set(() => {
+      state.renewalRetryTimer = null;
+      this.queueRenewal(state, state.provider);
+    }, delay);
+  }
+
+  private cancelRenewal(state: ManagedDoc): void {
+    if (state.renewalRetryTimer !== null) this.retryScheduler.clear(state.renewalRetryTimer);
+    state.renewalRetryTimer = null;
+    state.renewalQueued = false;
   }
 
   private destroyProvider(state: ManagedDoc, provider: HocuspocusProvider): void {
@@ -409,12 +713,12 @@ export class DocManager implements DocHooks {
   }
 
   private async waitUntilSettled(state: ManagedDoc): Promise<void> {
-    await state.operationTail;
+    await this.awaitDurable(state);
     const provider = state.provider;
     if (provider === null || !provider.hasUnsyncedChanges) return;
     await new Promise<void>((resolve) => state.settledWaiters.add(resolve));
     if (state.provider !== null && state.provider !== provider) await this.waitUntilSettled(state);
-    await state.operationTail;
+    await this.awaitDurable(state);
   }
 
   private waitForSync(state: ManagedDoc): Promise<void> {
@@ -431,23 +735,124 @@ export class DocManager implements DocHooks {
     state.syncWaiters.clear();
   }
 
-  private detachAndCompact(state: ManagedDoc): Promise<void> {
-    const provider = state.provider;
-    if (provider !== null) this.destroyProvider(state, provider);
-    return this.enqueue(state, () => this.store.compact(
-      state.nodeId,
-      Y.encodeStateAsUpdate(state.document),
-    ));
+  private async releaseState(state: ManagedDoc, force = false): Promise<void> {
+    if (!force && (
+      this.liveRequests.has(state.nodeId)
+      || state.onceActive
+      || state.lifecycleQueued > 1
+    )) return;
+    state.releaseRequested = true;
+    this.cancelRenewal(state);
+    if (state.provider !== null) this.destroyProvider(state, state.provider);
+    await this.awaitDurable(state);
+    await this.compactStable(state);
+    if (!force && (
+      this.liveRequests.has(state.nodeId)
+      || state.onceActive
+      || state.lifecycleQueued > 1
+    )) return;
+    this.unloadState(state);
   }
 
-  private enqueue(state: ManagedDoc, task: () => Promise<void>): Promise<void> {
-    const result = state.operationTail.then(task);
-    state.operationTail = result.catch(() => undefined);
+  private async compactStable(state: ManagedDoc): Promise<void> {
+    while (true) {
+      const sequence = state.nextUpdateSequence;
+      await this.awaitDurable(state, sequence);
+      await this.store.compact(state.nodeId, Y.encodeStateAsUpdate(state.document));
+      if (sequence === state.nextUpdateSequence) return;
+    }
+  }
+
+  private unloadState(state: ManagedDoc): void {
+    if (this.states.get(state.nodeId) !== state) return;
+    this.cancelStateTimers(state);
+    state.document.off('update', state.onDocumentUpdate);
+    state.networkDocument.off('update', state.onNetworkUpdate);
+    state.document.destroy();
+    state.networkDocument.destroy();
+    state.diskDocument.destroy();
+    this.states.delete(state.nodeId);
+  }
+
+  private cancelStateTimers(state: ManagedDoc): void {
+    if (state.persistenceRetryTimer !== null) this.retryScheduler.clear(state.persistenceRetryTimer);
+    if (state.releaseRetryTimer !== null) this.retryScheduler.clear(state.releaseRetryTimer);
+    state.persistenceRetryTimer = null;
+    state.releaseRetryTimer = null;
+    this.cancelRenewal(state);
+  }
+
+  private scheduleReleaseRetry(state: ManagedDoc): void {
+    if (state.releaseRetryTimer !== null || !state.releaseRequested) return;
+    state.releaseRetryTimer = this.retryScheduler.set(() => {
+      state.releaseRetryTimer = null;
+      void this.enqueueLifecycle(state, () => this.releaseState(state)).catch((error: unknown) => {
+        this.setStatus(state, 'persistence_retry', asError(error));
+        this.scheduleReleaseRetry(state);
+      });
+    }, INITIAL_RETRY_MS);
+  }
+
+  private enqueueLifecycle<T>(state: ManagedDoc, task: () => Promise<T> | T): Promise<T> {
+    state.lifecycleQueued += 1;
+    const result = state.lifecycleTail.then(task);
+    state.lifecycleTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    void result.then(
+      () => { state.lifecycleQueued -= 1; },
+      () => { state.lifecycleQueued -= 1; },
+    );
     return result;
+  }
+
+  private applyDiskText(state: ManagedDoc, text: string): void {
+    const updates: Uint8Array[] = [];
+    const capture = (update: Uint8Array) => updates.push(update);
+    state.diskDocument.on('update', capture);
+    try {
+      applyTextDiff(state.diskDocument.getText(TEXT_KEY), text, 'disk');
+    } finally {
+      state.diskDocument.off('update', capture);
+    }
+    if (updates.length > 0) {
+      Y.applyUpdate(state.document, Y.mergeUpdates(updates), 'disk');
+    }
+  }
+
+  private alignDiskBaseline(state: ManagedDoc): void {
+    if (
+      !state.needsServerDiskBaseline
+      && state.diskDocument.getText(TEXT_KEY).toJSON() !== state.document.getText(TEXT_KEY).toJSON()
+    ) return;
+    this.resetDiskDocument(state);
+    state.needsServerDiskBaseline = false;
+  }
+
+  private resetDiskDocument(state: ManagedDoc): void {
+    state.diskDocument.destroy();
+    state.diskDocument = cloneDocument(state.document);
+  }
+
+  private restoreStatus(state: ManagedDoc): void {
+    if (state.status.kind !== 'persistence_retry') return;
+    if (state.revoked) this.setStatus(state, 'revoked', new Error('Document access was revoked'));
+    else if (this.liveRequests.has(state.nodeId) && state.provider !== null) this.setStatus(state, 'live');
+    else if (state.onceActive && state.provider !== null) this.setStatus(state, 'once');
+    else this.setStatus(state, 'inactive');
+  }
+
+  private setStatus(state: ManagedDoc, kind: NoteStateKind, error?: Error): void {
+    state.status = { kind, error: error?.message ?? null };
   }
 
   private async note(nodeId: string): Promise<LocalNode | null> {
     return (await this.store.nodes()).find((node) => node.id === nodeId && node.kind === 'note') ?? null;
+  }
+
+  private ensureActive(): void {
+    if (this.disposed) throw new Error('Document manager is disposed');
   }
 }
 
@@ -464,6 +869,28 @@ function closeSignal(payload: string): CloseSignal | null {
   if (signal.code === 4403 && signal.reason === 'access-revoked') return signal as CloseSignal;
   if (signal.code === 4408 && signal.reason === 'pass-expired') return signal as CloseSignal;
   return null;
+}
+
+function cloneDocument(source: Y.Doc): Y.Doc {
+  const clone = new Y.Doc();
+  Y.applyUpdate(clone, Y.encodeStateAsUpdate(source));
+  return clone;
+}
+
+function sameNode(left: LocalNode, right: LocalNode): boolean {
+  return left.id === right.id
+    && left.parentId === right.parentId
+    && left.name === right.name
+    && left.kind === right.kind
+    && left.revision === right.revision
+    && left.path === right.path
+    && left.syncedSha256 === right.syncedSha256
+    && left.mtime === right.mtime
+    && left.size === right.size;
+}
+
+function asError(value: unknown): Error {
+  return value instanceof Error ? value : new Error('Document synchronization failed');
 }
 
 async function sha256(text: string): Promise<string> {
