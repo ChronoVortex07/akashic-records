@@ -64,7 +64,7 @@ export interface FileManagerDeps {
 
 interface HookJob { nodeId: string; kind: 'local' | 'remote' | 'removed' }
 interface Job { nodeId: string; direction: 'up' | 'down' }
-interface DiskSnapshot { data: Uint8Array; sha256: string; size: number; mtime: number; path: string }
+interface DiskSnapshot { data: Uint8Array | null; sha256: string; size: number; mtime: number; path: string }
 interface RemovalWaiter { resolve(): void; reject(error: Error): void }
 
 /** Owns attachment bytes. TreeSync owns paths and forwards vault events to localChanged. */
@@ -323,7 +323,7 @@ export class FileManager implements FileHooks {
 
   private maxBytes(): number { return Math.min(this.deps.maxFileBytes(), this.serverMaxBytes); }
 
-  private async readDisk(nodeId: string, limit = this.maxBytes()): Promise<DiskSnapshot | null> {
+  private async readDisk(nodeId: string, limit = this.maxBytes(), retainData = false): Promise<DiskSnapshot | null> {
     while (!this.disposed) {
       const node = this.node(nodeId);
       if (!node) return null;
@@ -336,7 +336,8 @@ export class FileManager implements FileHooks {
       if (this.disposed) return null;
       if (this.node(nodeId)?.path === node.path && after !== null &&
           sameStat(before, after) && data.length === after.size) {
-        return { data, sha256, ...after, path: node.path };
+        // Only the piece sender needs to retain bytes; reconciliation and verification keep metadata.
+        return { data: retainData ? data : null, sha256, ...after, path: node.path };
       }
     }
     return null;
@@ -353,9 +354,9 @@ export class FileManager implements FileHooks {
     const state = this.states.get(node.id);
     await this.saveState({
       nodeId: node.id, versionId: state?.versionId ?? null, sha256: state?.sha256 ?? null,
-      ...stat, status: 'too-large', pinned: state?.pinned ?? false,
+      mtime: stat.mtime, size: stat.size, status: 'too-large', pinned: state?.pinned ?? false,
     });
-    await this.deleteUpload(node.id);
+    await this.deleteUpload(node.id, true);
     if (state?.status !== 'too-large') this.deps.onNotice({ kind: 'too-large', path: node.path });
   }
 
@@ -382,10 +383,14 @@ export class FileManager implements FileHooks {
     return transfer;
   }
 
-  private async deleteUpload(nodeId: string): Promise<void> {
+  private async deleteUpload(nodeId: string, reconcileRemote = false): Promise<void> {
+    const hadUpload = this.uploads.has(nodeId);
     await this.deps.store.deleteTransfer(nodeId);
     this.uploads.delete(nodeId);
     this.removeJobs(nodeId, 'up');
+    // Remote hooks may have run while this transfer owned the path. An abandoned upload
+    // must reconsider the current nodes() content, even with no further hook or restart.
+    if (hadUpload && reconcileRemote) void this.enqueueHook(nodeId, 'remote');
   }
 
   private async queueDownload(node: LocalNode, missing = false): Promise<void> {
@@ -440,7 +445,7 @@ export class FileManager implements FileHooks {
           if (error.details && 'maxFileBytes' in error.details) this.serverMaxBytes = error.details.maxFileBytes;
           const stat = await this.deps.adapter.stat(node.path);
           const refused = this.uploads.get(node.id);
-          if (stat === null) await this.deleteUpload(node.id);
+          if (stat === null) await this.deleteUpload(node.id, true);
           else if (stat.size <= this.maxBytes()) {
             const disk = await this.readDisk(node.id);
             if (disk && disk.sha256 !== refused?.sha256) await this.queueUpload(node.id, disk);
@@ -473,65 +478,80 @@ export class FileManager implements FileHooks {
       const node = this.node(nodeId);
       if (!node) return;
       const stat = await this.deps.adapter.stat(node.path);
-      if (stat === null) { await this.deleteUpload(nodeId); return; }
+      if (stat === null) { await this.deleteUpload(nodeId, true); return; }
       if (stat.size > this.maxBytes()) { await this.markTooLarge(node, stat); return; }
-      const disk = await this.readDisk(nodeId);
-      if (!disk || this.disposed) return;
+      const disk = await this.readDisk(nodeId, this.maxBytes(), true);
+      if (this.disposed) return;
+      if (!disk) { await this.deleteUpload(nodeId, true); return; }
       const previous = this.states.get(nodeId);
       if (previous?.status === 'synced' && previous.sha256 === disk.sha256) {
+        disk.data = null;
         await this.saveState({ ...previous, mtime: disk.mtime, size: disk.size });
-        await this.deleteUpload(nodeId);
+        await this.deleteUpload(nodeId, true);
         return;
       }
-      const transfer = await this.queueUpload(nodeId, disk);
+      const sent = await this.sendUpload(nodeId, disk);
       if (this.disposed) return;
-      this.setProgress(node.path, 'up', 0, disk.size);
-      const started = await this.deps.api.startUpload(this.deps.vaultId, {
-        node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
-      });
-      if (this.disposed) return;
-      if (started.status === 'committed') {
-        if (started.result === null) throw invalidResponse();
-        await this.finishUpload(nodeId, disk, started.result);
-      } else {
-        const uploadId = started.upload_id;
-        const pieceBytes = started.piece_bytes;
-        if (uploadId === null || !Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
-        const checkpoint = { ...transfer, uploadId };
-        await this.deps.store.putTransfer(checkpoint);
-        this.uploads.set(nodeId, checkpoint);
-        const missing = [...new Set(started.missing)].sort((a, b) => a - b);
-        if (missing.some((index) => !Number.isSafeInteger(index) || index < 0 || index >= Math.ceil(disk.size / pieceBytes))) {
-          throw invalidResponse();
-        }
-        let done = disk.size - missing.reduce((total, index) => total + Math.min(pieceBytes, disk.size - index * pieceBytes), 0);
-        this.setProgress(node.path, 'up', done, disk.size);
-        let changed = false;
-        for (const index of missing) {
-          if (this.disposed) return;
-          const current = this.node(nodeId);
-          const currentStat = current ? await this.deps.adapter.stat(current.path) : null;
-          if (currentStat === null || current?.path !== disk.path || !sameStat(currentStat, disk)) { changed = true; break; }
-          const piece = disk.data.subarray(index * pieceBytes, Math.min((index + 1) * pieceBytes, disk.size));
-          const hash = await sha256Bytes(piece);
-          if (this.disposed) return;
-          await this.deps.api.putPiece(uploadId, index, piece, hash);
-          if (this.disposed) return;
-          done += piece.length;
-          this.setProgress(node.path, 'up', done, disk.size);
-        }
-        if (changed) continue;
-        // A suspended app may resume with edited bytes even if its original buffer is intact.
+      if (sent === null) continue;
+      if (typeof sent === 'string') {
+        // sendUpload released the original payload and its piece views before this reread.
         const latest = await this.readDisk(nodeId);
-        if (!latest || this.disposed) return;
+        if (this.disposed) return;
+        if (!latest) { await this.deleteUpload(nodeId, true); return; }
         if (latest.sha256 !== disk.sha256) continue;
-        const committed = await this.deps.api.commitUpload(uploadId);
+        const committed = await this.deps.api.commitUpload(sent);
         if (this.disposed) return;
         await this.finishUpload(nodeId, latest, committed);
-      }
+      } else await this.finishUpload(nodeId, disk, sent);
       if (this.disposed) return;
       await this.reconcile(nodeId, false);
       if (!this.uploads.has(nodeId)) return;
+    }
+  }
+
+  /** Owns the upload payload only until piece sending ends (including failure/restart). */
+  private async sendUpload(nodeId: string, disk: DiskSnapshot): Promise<string | CommitResponse | null> {
+    try {
+      if (disk.data === null) throw invalidResponse();
+      const transfer = await this.queueUpload(nodeId, disk);
+      if (this.disposed) return null;
+      this.setProgress(disk.path, 'up', 0, disk.size);
+      const started = await this.deps.api.startUpload(this.deps.vaultId, {
+        node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
+      });
+      if (this.disposed) return null;
+      if (started.status === 'committed') {
+        if (started.result === null) throw invalidResponse();
+        return started.result;
+      }
+      const uploadId = started.upload_id;
+      const pieceBytes = started.piece_bytes;
+      if (uploadId === null || !Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
+      const checkpoint = { ...transfer, uploadId };
+      await this.deps.store.putTransfer(checkpoint);
+      this.uploads.set(nodeId, checkpoint);
+      const missing = [...new Set(started.missing)].sort((a, b) => a - b);
+      if (missing.some((index) => !Number.isSafeInteger(index) || index < 0 || index >= Math.ceil(disk.size / pieceBytes))) {
+        throw invalidResponse();
+      }
+      let done = disk.size - missing.reduce((total, index) => total + Math.min(pieceBytes, disk.size - index * pieceBytes), 0);
+      this.setProgress(disk.path, 'up', done, disk.size);
+      for (const index of missing) {
+        if (this.disposed) return null;
+        const current = this.node(nodeId);
+        const currentStat = current ? await this.deps.adapter.stat(current.path) : null;
+        if (currentStat === null || current?.path !== disk.path || !sameStat(currentStat, disk)) return null;
+        const piece = disk.data.subarray(index * pieceBytes, Math.min((index + 1) * pieceBytes, disk.size));
+        const hash = await sha256Bytes(piece);
+        if (this.disposed) return null;
+        await this.deps.api.putPiece(uploadId, index, piece, hash);
+        if (this.disposed) return null;
+        done += piece.length;
+        this.setProgress(disk.path, 'up', done, disk.size);
+      }
+      return uploadId;
+    } finally {
+      disk.data = null;
     }
   }
 
@@ -557,7 +577,7 @@ export class FileManager implements FileHooks {
       const pieceBytes = this.deps.pieceBytes();
       if (!Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
       // Exactly one destination buffer: ranges are copied at their offsets, never concatenated.
-      const data = new Uint8Array(content.size);
+      let data: Uint8Array | null = new Uint8Array(content.size);
       this.setProgress(node.path, 'down', 0, content.size);
       for (let offset = 0; offset < content.size; offset += pieceBytes) {
         const end = Math.min(offset + pieceBytes, content.size);
@@ -580,6 +600,7 @@ export class FileManager implements FileHooks {
       // R10: no awaited operation between the final disk guard and writeBinary.
       // A writer racing the write call itself is outside the adapter's guarantee.
       await this.deps.adapter.writeBinary(node.path, data);
+      data = null; // Release the destination before allocating the post-write verification read.
       if (this.disposed) return;
       // Permit verification of a downloaded version above a subsequently lowered upload limit,
       // but do not allocate a newly grown local file beyond both limits.

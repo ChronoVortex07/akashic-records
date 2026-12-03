@@ -5,6 +5,7 @@ import { SyncApiError } from '../src/sync/api';
 import type { CommitResponse, FileContent, StartUploadRequest, StartUploadResponse, StorageInfo } from '../src/sync/contract';
 import { FileManager, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
+import * as hashing from '../src/sync/hash';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
 import { FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -239,6 +240,47 @@ describe('FileManager', () => {
     expect(f.api.committed[0]!.data).toEqual(bytes('new contents'));
   });
 
+  it.each(['commit', 'change', 'retry'] as const)('upload snapshots release their payload before rereading or committing (%s)', async (phase) => {
+    const f = await fixture({ local: 'abcdefgh' });
+    // Observe the actual snapshots held by the manager, without relying on GC timing.
+    const reader = f.manager as unknown as {
+      readDisk(nodeId: string, limit?: number, retainData?: boolean): Promise<{ data: Uint8Array | null } | null>;
+    };
+    const snapshots: Array<{ data: Uint8Array | null }> = [];
+    const readDisk = reader.readDisk.bind(reader);
+    vi.spyOn(reader, 'readDisk').mockImplementation(async (...args) => {
+      const snapshot = await readDisk(...args);
+      if (snapshot) snapshots.push(snapshot);
+      return snapshot;
+    });
+    const ownedAtRead: boolean[] = [];
+    const read = f.vault.readBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path) => {
+      ownedAtRead.push(snapshots.some((snapshot) => snapshot.data !== null));
+      return read(path);
+    });
+    const ownedAtCommit: boolean[] = [];
+    const commit = f.api.commitUpload.getMockImplementation()!;
+    f.api.commitUpload.mockImplementation(async (...args) => {
+      ownedAtCommit.push(snapshots.some((snapshot) => snapshot.data !== null));
+      return commit(...args);
+    });
+    const piece = f.api.putPiece.getMockImplementation()!;
+    if (phase === 'change') f.api.putPiece.mockImplementationOnce(async (...args) => {
+      const response = await piece(...args);
+      await f.vault.writeBinary('asset.bin', bytes('new contents'));
+      return response;
+    });
+    if (phase === 'retry') f.api.putPiece.mockRejectedValueOnce(networkError());
+    await f.manager.localChanged(FILE);
+    if (phase === 'retry') { f.clock.advance(1000); await idle(f.manager); }
+    expect(f.api.committed).toHaveLength(1);
+    expect(ownedAtRead.length).toBeGreaterThanOrEqual(3);
+    expect(ownedAtRead).not.toContain(true);
+    expect(ownedAtCommit).toEqual([false]);
+    expect(snapshots.every((snapshot) => snapshot.data === null)).toBe(true);
+  });
+
   it('a failed piece retries with backoff from 1 second to 60 seconds', async () => {
     const f = await fixture({ local: 'abcdefgh' });
     f.api.putPiece.mockRejectedValue(networkError());
@@ -265,6 +307,59 @@ describe('FileManager', () => {
     expect(f.vault.calls.filter((call) => call.method === 'writeBinary')).toHaveLength(1);
     expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', versionId: VERSION, ...await f.vault.stat('asset.bin') }]);
   });
+
+  it('download ranges, hashing, digest and writeBinary share the same destination buffer', async () => {
+    const f = await fixture({ remote: 'abcdefghij' });
+    const destinations: Uint8Array[] = [];
+    const set = Uint8Array.prototype.set;
+    vi.spyOn(Uint8Array.prototype, 'set').mockImplementation(function (this: Uint8Array, source, offset) {
+      if (this.length === 10) destinations.push(this);
+      return set.call(this, source, offset);
+    });
+    const hash = vi.spyOn(hashing, 'sha256Bytes');
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    const write = vi.spyOn(f.vault, 'writeBinary');
+    await f.manager.download(FILE);
+    expect(destinations).toHaveLength(3);
+    const destination = destinations[0]!;
+    expect(destinations.every((data) => data === destination)).toBe(true);
+    expect(hash.mock.calls[0]![0]).toBe(destination);
+    expect(digest.mock.calls[0]![1]).toBe(destination);
+    expect(write.mock.calls[0]![1]).toBe(destination);
+    expect(destination).toEqual(bytes('abcdefghij'));
+  });
+
+  it.each(['revert', 'grow', 'server-refusal', 'disappear'] as const)(
+    'a remote version received during a pending upload converges when the upload ends without committing (%s)', async (ending) => {
+      const f = await fixture({ local: 'A', remote: 'A', max: 4 });
+      await f.manager.start();
+      await f.vault.writeBinary('asset.bin', bytes('B'));
+      f.api.putPiece.mockRejectedValueOnce(networkError());
+      await f.manager.localChanged(FILE);
+      expect(await f.store.transfers()).toHaveLength(1);
+      await f.remote('C', '5'.repeat(32));
+      await f.manager.fileContentChanged(FILE);
+      await idle(f.manager);
+      expect(f.api.downloadRange).not.toHaveBeenCalled();
+      if (ending === 'revert') await f.vault.writeBinary('asset.bin', bytes('A'));
+      else if (ending === 'grow') await f.vault.writeBinary('asset.bin', bytes('too large'));
+      else if (ending === 'disappear') await f.vault.trash('asset.bin');
+      else f.api.startUpload.mockRejectedValueOnce(new SyncApiError('file_too_large', 'limit', { maxFileBytes: 0 }));
+      // Only the existing retry fires: no local hook, new remote event, or restart.
+      f.clock.advance(1000);
+      await idle(f.manager);
+      expect(f.vault.binary('asset.bin')).toEqual(bytes('C'));
+      expect(await f.store.transfers()).toEqual([]);
+      expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', versionId: '5'.repeat(32) }]);
+      expect(f.api.committed).toEqual([]);
+      if (ending === 'grow' || ending === 'server-refusal') {
+        expect(f.splitOccupied).toHaveBeenCalledOnce();
+        expect(f.vault.binary('asset (from iPad).bin')).toEqual(bytes(ending === 'grow' ? 'too large' : 'B'));
+      } else expect(f.splitOccupied).not.toHaveBeenCalled();
+      expect(f.manager.status()).toMatchObject({ transfer: null, queued: 0 });
+      expect(f.clock.timers.size).toBe(0);
+    },
+  );
 
   it("a download's own create and modify events upload nothing, including delayed echoes", async () => {
     const f = await fixture({ remote: 'first' });

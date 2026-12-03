@@ -521,6 +521,21 @@ describe('SyncApi', () => {
 });
 
 describe('sha256Bytes', () => {
+  it('passes the caller view directly to digest, preserving its offset and length', async () => {
+    const backing = new TextEncoder().encode('beforeabcafter');
+    const data = backing.subarray(6, 9);
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    try {
+      await expect(sha256Bytes(data)).resolves.toBe(
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      );
+      expect(digest.mock.calls[0]![1]).toBe(data);
+      expect(new TextDecoder().decode(backing)).toBe('beforeabcafter');
+    } finally {
+      digest.mockRestore();
+    }
+  });
+
   it('matches the SHA-256 known vector for abc', async () => {
     await expect(sha256Bytes(new TextEncoder().encode('abc'))).resolves.toBe(
       'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
