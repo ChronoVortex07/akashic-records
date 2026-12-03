@@ -8,7 +8,7 @@ from dataclasses import asdict
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request, Response
-from pydantic import TypeAdapter
+from pydantic import BeforeValidator, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
 from .api_v2 import _ERROR_RESPONSES, _json_body
@@ -45,6 +45,7 @@ _COMMIT_UPLOAD = TypeAdapter(CommitUploadRequest)
 _RESTORE_FILE = TypeAdapter(RestoreFileRequest)
 _REQUEST_MODELS = (StartUploadRequest, CommitUploadRequest, RestoreFileRequest)
 _RANGE = re.compile(r"bytes=([0-9]+)-([0-9]+)")
+_PIECE_INDEX = re.compile(r"[0-9]+")
 
 _DOWNLOAD_HEADERS = {
     "Content-Type": "application/octet-stream",
@@ -98,6 +99,15 @@ def _piece_request_body() -> dict[str, Any]:
 
 def _fields(model: type[Any]) -> frozenset[str]:
     return frozenset(model.model_fields)
+
+
+def _parse_piece_index(value: Any) -> int:
+    if not isinstance(value, str) or _PIECE_INDEX.fullmatch(value) is None:
+        raise ValueError("Piece index must contain only unsigned decimal digits")
+    return int(value)
+
+
+PieceIndex = Annotated[int, BeforeValidator(_parse_piece_index)]
 
 
 def _not_found() -> ApiError:
@@ -338,7 +348,7 @@ def build_file_router(
     )
     async def put_piece(
         upload_id: str,
-        index: int,
+        index: PieceIndex,
         request: Request,
         piece_sha256: Annotated[
             str,

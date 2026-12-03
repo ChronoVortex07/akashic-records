@@ -377,6 +377,58 @@ def test_download_headers_never_render(
     }
 
 
+def test_ranged_download_has_safe_headers(file_case: FileCase) -> None:
+    data = b"ranged attachment"
+    result = _direct_upload(file_case, FILE_ID, data)
+    response = file_case.client.get(
+        f"/v2/files/{FILE_ID}/content?version_id={result.version_id}",
+        headers={**file_case.headers, "Range": "bytes=2-6"},
+    )
+
+    assert response.status_code == 206 and response.content == data[2:7]
+    assert {
+        name: response.headers[name]
+        for name in (
+            "content-type",
+            "content-disposition",
+            "x-content-type-options",
+            "cache-control",
+        )
+    } == {
+        "content-type": "application/octet-stream",
+        "content-disposition": "attachment",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+    }
+
+
+def test_range_end_beyond_eof_is_clamped(file_case: FileCase) -> None:
+    data = b"small"
+    result = _direct_upload(file_case, FILE_ID, data)
+    response = file_case.client.get(
+        f"/v2/files/{FILE_ID}/content?version_id={result.version_id}",
+        headers={**file_case.headers, "Range": "bytes=2-999"},
+    )
+
+    assert response.status_code == 206 and response.content == data[2:]
+    assert response.headers["content-range"] == "bytes 2-4/5"
+
+
+def test_zero_byte_download_range_behavior(file_case: FileCase) -> None:
+    result = _direct_upload(file_case, FILE_ID, b"")
+    url = f"/v2/files/{FILE_ID}/content?version_id={result.version_id}"
+
+    whole = file_case.client.get(url, headers=file_case.headers)
+    assert whole.status_code == 200 and whole.content == b""
+
+    for value in ("bytes=0-0", "bytes=0-1", "bytes=1-1", "bytes=-1"):
+        ranged = file_case.client.get(
+            url, headers={**file_case.headers, "Range": value}
+        )
+        _error(ranged, 416, "range_not_satisfiable")
+        assert ranged.headers["content-range"] == "bytes */0"
+
+
 def test_large_download_requires_bounded_range(file_case: FileCase) -> None:
     data = b"a" * PIECE_BYTES + b"z"
     result = _direct_upload(file_case, LARGE_ID, data)
@@ -538,6 +590,69 @@ def test_piece_requires_octet_stream(file_case: FileCase) -> None:
         content=b"x",
     )
     _error(response, 415, "unsupported_media_type")
+
+
+def test_piece_index_path_accepts_only_unsigned_decimal_syntax(
+    file_case: FileCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received_indexes: list[int] = []
+
+    def record_piece(
+        _user_id: str,
+        _session_id: str,
+        _upload_id: str,
+        index: int,
+        _data: bytes,
+        _piece_sha256: str,
+    ) -> list[int]:
+        received_indexes.append(index)
+        return []
+
+    monkeypatch.setattr(file_case.app.files, "put_piece", record_piece)
+    headers = {
+        **file_case.headers,
+        "Content-Type": "application/octet-stream",
+        "X-Piece-Sha256": hashlib.sha256(b"x").hexdigest(),
+    }
+
+    leading_zero = file_case.client.put(
+        f"/v2/uploads/{UNKNOWN_ID}/pieces/01", headers=headers, content=b"x"
+    )
+    assert leading_zero.status_code == 200
+    assert received_indexes == [1]
+
+    for spelling in ("-0", "+1", "1e3"):
+        response = file_case.client.put(
+            f"/v2/uploads/{UNKNOWN_ID}/pieces/{spelling}",
+            headers=headers,
+            content=b"x",
+        )
+        _error(response, 422, "validation_failed")
+
+    missing = file_case.client.put(
+        f"/v2/uploads/{UNKNOWN_ID}/pieces/", headers=headers, content=b"x"
+    )
+    assert missing.status_code == 404
+    assert received_indexes == [1]
+
+
+@pytest.mark.parametrize("piece_sha256", [None, "not-a-sha256", "A" * 64])
+def test_piece_requires_valid_sha256_header(
+    file_case: FileCase, piece_sha256: str | None
+) -> None:
+    headers = {
+        **file_case.headers,
+        "Content-Type": "application/octet-stream",
+    }
+    if piece_sha256 is not None:
+        headers["X-Piece-Sha256"] = piece_sha256
+
+    response = file_case.client.put(
+        f"/v2/uploads/{UNKNOWN_ID}/pieces/0",
+        headers=headers,
+        content=b"x",
+    )
+    _error(response, 422, "validation_failed")
 
 
 def test_download_checks_read_permission(file_case: FileCase) -> None:
