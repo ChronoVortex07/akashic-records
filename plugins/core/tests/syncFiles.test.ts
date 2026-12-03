@@ -193,6 +193,144 @@ const networkError = () => new SyncApiError('network', 'offline');
 const quotaError = () => new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
 
 describe('FileManager', () => {
+  it('a disposed manager receiving upload_mismatch cannot replace a newer pending commit intent', async () => {
+    const f = await fixture({ local: 'A' });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    f.api.startUpload.mockImplementationOnce(async () => {
+      await gate;
+      throw new SyncApiError('upload_mismatch', 'late mismatch');
+    });
+    const oldRequest = changed(f.manager, FILE);
+    await waitFor(() => f.api.startUpload.mock.calls.length === 1);
+    f.manager.dispose();
+
+    await f.vault.writeBinary('asset.bin', bytes('B'));
+    f.recordCommitted.mockRejectedValueOnce(new Error('interrupted acknowledgement'));
+    const replacement = f.makeManager();
+    await replacement.start();
+    const pendingB = (await f.store.transfers())[0]!;
+    expect(pendingB.intentId).toBe(f.api.committed[0]!.request.intent_id);
+    replacement.dispose();
+
+    const hashC = await sha256Bytes(bytes('C'));
+    const other = await f.api.startUpload(VAULT, {
+      node_id: FILE, intent_id: 'c'.repeat(32), sha256: hashC, size: 1, base_version_id: null,
+    });
+    await f.api.putPiece(other.upload_id!, 0, bytes('C'), hashC);
+    const winner = await f.api.commitUpload(other.upload_id!);
+    await f.remote('C', winner.version_id);
+    await f.store.mutate({ putTreeNodes: [...f.nodes.values()] });
+    const cancellations = f.api.cancelUploadIntent.mock.calls.length;
+    release();
+    await oldRequest;
+    expect.soft(await f.store.transfers()).toEqual([pendingB]);
+    expect.soft(f.api.cancelUploadIntent).toHaveBeenCalledTimes(cancellations);
+
+    await f.makeManager().start();
+    expect.soft(f.api.committed.map((entry) => entry.data)).toEqual([bytes('B'), bytes('C')]);
+    expect.soft(f.vault.binary('asset.bin')).toEqual(bytes('C'));
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it.each([
+    'upload', 'committed replay', 'superseded upload', 'removed intent', 'legacy removal',
+    'mismatch', 'expired upload', 'too large', 'server refusal', 'unchanged queued file',
+    'download', 'occupied download', 'deferred download', 'preservation',
+  ] as const)('refuses every durable write after disposal across %s awaits', async (scenario) => {
+    const exercise = async (stopAfter: number) => {
+      const downloading = scenario.includes('download');
+      const f = await fixture(downloading
+        ? { remote: 'remote', ...(scenario === 'occupied download' ? { local: 'occupied' } : {}),
+          mobile: scenario === 'deferred download', threshold: 0 }
+        : { local: scenario === 'unchanged queued file' ? 'A' : 'B', max: scenario === 'too large' ? 0 : 100 });
+      if (['superseded upload', 'removed intent', 'legacy removal', 'unchanged queued file', 'too large'].includes(scenario)) {
+        await f.baseline('A');
+        await f.store.putTransfer({
+          nodeId: FILE, uploadId: VERSION, sha256: await sha256Bytes(bytes('A')), size: 1,
+          baseVersionId: null, queuedAt: 1,
+          ...(scenario === 'legacy removal' ? {} : { intentId: 'a'.repeat(32) }),
+        });
+        if (scenario === 'removed intent' || scenario === 'legacy removal') f.nodes.clear();
+      }
+      if (scenario === 'committed replay') {
+        f.recordCommitted.mockRejectedValueOnce(networkError());
+        await changed(f.manager, FILE);
+        f.manager.dispose();
+        f.manager = f.makeManager();
+      }
+      if (scenario === 'mismatch') f.api.startUpload.mockRejectedValue(new SyncApiError('upload_mismatch', 'mismatch'));
+      if (scenario === 'expired upload') f.api.putPiece.mockRejectedValue(new SyncApiError('not_found', 'expired'));
+      if (scenario === 'server refusal') f.api.startUpload.mockRejectedValue(new SyncApiError('file_too_large', 'limit'));
+      if (scenario === 'preservation') f.api.startUpload.mockRejectedValue(quotaError());
+
+      const boundaries: string[] = [];
+      const lateWrites: string[] = [];
+      let disposed = false;
+      const dispose = () => { f.manager.dispose(); disposed = true; };
+      // Complete an operation already in flight, then dispose before its caller resumes.
+      // Sweep every observed boundary, including rejected operations and repeated writes.
+      const observe = <Args extends unknown[], Result>(name: string, call: (...args: Args) => Promise<Result>, writes = false) =>
+        async (...args: Args): Promise<Result> => {
+          if (writes && disposed) lateWrites.push(name);
+          try { return await call(...args); }
+          finally {
+            boundaries.push(name);
+            if (boundaries.length === stopAfter) dispose();
+          }
+        };
+      f.store.fileStates = observe('fileStates', f.store.fileStates.bind(f.store));
+      f.store.transfers = observe('transfers', f.store.transfers.bind(f.store));
+      f.store.putTransfer = observe('putTransfer', f.store.putTransfer.bind(f.store), true);
+      f.store.deleteTransfer = observe('deleteTransfer', f.store.deleteTransfer.bind(f.store), true);
+      f.store.putFileState = observe('putFileState', f.store.putFileState.bind(f.store), true);
+      f.store.deleteFileState = observe('deleteFileState', f.store.deleteFileState.bind(f.store), true);
+      f.store.mutate = observe('tree acknowledgement', f.store.mutate.bind(f.store), true);
+      f.vault.stat = observe('stat', f.vault.stat.bind(f.vault));
+      f.vault.readBinary = observe('readBinary', f.vault.readBinary.bind(f.vault));
+      f.vault.writeBinary = observe('writeBinary', f.vault.writeBinary.bind(f.vault), true);
+      f.recordCommitted.mockImplementation(observe('recordCommitted', f.recordCommitted.getMockImplementation()!, true));
+      f.splitOccupied.mockImplementation(observe('splitOccupied', f.splitOccupied.getMockImplementation()!, true));
+      f.api.startUpload.mockImplementation(observe('startUpload', f.api.startUpload.getMockImplementation()!, true));
+      f.api.putPiece.mockImplementation(observe('putPiece', f.api.putPiece.getMockImplementation()!, true));
+      f.api.commitUpload.mockImplementation(observe('commitUpload', f.api.commitUpload.getMockImplementation()!, true));
+      f.api.cancelUpload.mockImplementation(observe('cancelUpload', f.api.cancelUpload.getMockImplementation()!, true));
+      f.api.cancelUploadIntent.mockImplementation(observe('cancelUploadIntent', f.api.cancelUploadIntent.getMockImplementation()!, true));
+      f.api.downloadRange.mockImplementation(observe('downloadRange', f.api.downloadRange.getMockImplementation()!));
+
+      try {
+        if (stopAfter === 0) dispose();
+        const operation = scenario === 'preservation' ? f.manager.beforeRemoteRemoval(FILE)
+          : scenario === 'download' ? f.manager.downloadAll() : f.manager.start();
+        await operation.catch((error: unknown) => { if (!disposed) throw error; });
+        await idle(f.manager);
+        if (Number.isFinite(stopAfter)) {
+          expect(disposed, `unreached boundary ${stopAfter}`).toBe(true);
+          // Public entry points and scheduled retries must remain inert too.
+          await f.manager.start();
+          await f.manager.fileCreatedLocally(FILE);
+          await f.manager.localChanged(FILE);
+          await f.manager.fileContentChanged(FILE);
+          await f.manager.fileRemoved(FILE);
+          await f.manager.download(FILE);
+          await f.manager.downloadAll();
+          await f.manager.refreshStorage();
+          await expect(f.manager.beforeRemoteRemoval(FILE)).rejects.toThrow('disposed');
+          f.clock.advance(60 * 60_000);
+          await idle(f.manager);
+          expect(lateWrites, `disposed after ${stopAfter}: ${boundaries[stopAfter - 1] ?? 'entry'}`).toEqual([]);
+        }
+        return boundaries;
+      } finally {
+        f.manager.dispose();
+        f.store.close();
+      }
+    };
+    const uninterrupted = await exercise(Infinity);
+    expect(uninterrupted.length).toBeGreaterThan(0);
+    for (let boundary = 0; boundary <= uninterrupted.length; boundary++) await exercise(boundary);
+  });
+
   it('cancelling a start that never reached the server cannot recommit abandoned owner-held bytes', async () => {
     const f = await fixture({ local: 'A' });
     await changed(f.manager, FILE);

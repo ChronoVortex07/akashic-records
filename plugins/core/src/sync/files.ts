@@ -156,7 +156,7 @@ export class FileManager implements FileHooks {
 
   private async forget(nodeId: string): Promise<void> {
     await this.deleteUpload(nodeId);
-    await this.deps.store.deleteFileState(nodeId);
+    await this.mutate(() => this.deps.store.deleteFileState(nodeId));
     this.states.delete(nodeId);
     this.removeJobs(nodeId);
     this.deps.onStatus();
@@ -285,6 +285,19 @@ export class FileManager implements FileHooks {
     return operation;
   }
 
+  /**
+   * All durable writes and server mutations pass here, including delegated tree writes.
+   * Each callback initiates just one operation, without awaiting first: every write after
+   * an await must re-enter this boundary. An in-flight operation may settle after disposal,
+   * but its continuation must not acknowledge it or initiate another mutation.
+   */
+  private async mutate<T>(write: () => Promise<T>): Promise<T> {
+    if (this.disposed) throw new Error('File synchronization was disposed');
+    const result = await write();
+    if (this.disposed) throw new Error('File synchronization was disposed');
+    return result;
+  }
+
   private async load(): Promise<void> {
     if (this.loaded) return;
     for (const state of await this.deps.store.fileStates()) this.states.set(state.nodeId, state);
@@ -304,7 +317,7 @@ export class FileManager implements FileHooks {
   }
 
   private async saveState(state: FileState): Promise<void> {
-    await this.deps.store.putFileState(state);
+    await this.mutate(() => this.deps.store.putFileState(state));
     this.states.set(state.nodeId, state);
     this.deps.onStatus();
   }
@@ -407,8 +420,8 @@ export class FileManager implements FileHooks {
   }
 
   private async split(node: LocalNode, localOnly?: boolean): Promise<void> {
-    if (localOnly) await this.deps.splitOccupied(node.id, true);
-    else await this.deps.splitOccupied(node.id);
+    if (localOnly) await this.mutate(() => this.deps.splitOccupied(node.id, true));
+    else await this.mutate(() => this.deps.splitOccupied(node.id));
     if (this.disposed) return;
     if (await this.deps.adapter.stat(node.path) !== null) {
       throw new Error('Occupied attachment path was not preserved');
@@ -428,7 +441,7 @@ export class FileManager implements FileHooks {
       baseVersionId: same && existing.intentId ? existing.baseVersionId : this.states.get(nodeId)?.versionId ?? null,
       queuedAt: existing?.queuedAt ?? Math.max(this.deps.clock.now(), this.queuedAt + 1),
     };
-    await this.deps.store.putTransfer(transfer);
+    await this.mutate(() => this.deps.store.putTransfer(transfer));
     this.uploads.set(nodeId, transfer);
     this.queuedAt = Math.max(this.queuedAt, transfer.queuedAt);
     this.addJob(nodeId, 'up');
@@ -439,7 +452,7 @@ export class FileManager implements FileHooks {
     const hadUpload = this.uploads.has(nodeId);
     const transfer = this.uploads.get(nodeId);
     if (transfer && !acknowledged) await this.cancelTransfer(transfer);
-    await this.deps.store.deleteTransfer(nodeId);
+    await this.mutate(() => this.deps.store.deleteTransfer(nodeId));
     this.uploads.delete(nodeId);
     this.uploadFailures.delete(nodeId);
     this.removeJobs(nodeId, 'up');
@@ -449,9 +462,10 @@ export class FileManager implements FileHooks {
   }
 
   private async cancelTransfer(transfer: Transfer): Promise<void> {
-    if (transfer.intentId) await this.deps.api.cancelUploadIntent(transfer.intentId);
+    const { intentId, uploadId } = transfer;
+    if (intentId) await this.mutate(() => this.deps.api.cancelUploadIntent(intentId));
     // Pre-intent v6 rows can only cancel a known upload; never start work for cleanup.
-    else if (transfer.uploadId !== null) await this.deps.api.cancelUpload(transfer.uploadId);
+    else if (uploadId !== null) await this.mutate(() => this.deps.api.cancelUpload(uploadId));
   }
 
   private async queueDownload(node: LocalNode, missing = false): Promise<void> {
@@ -520,7 +534,7 @@ export class FileManager implements FileHooks {
             const transfer = this.uploads.get(job.nodeId);
             if (transfer) {
               const fresh = { ...transfer, uploadId: null };
-              await this.deps.store.putTransfer(fresh);
+              await this.mutate(() => this.deps.store.putTransfer(fresh));
               this.uploads.set(job.nodeId, fresh);
             }
           }
@@ -551,7 +565,7 @@ export class FileManager implements FileHooks {
             baseVersionId: this.states.get(nodeId)?.versionId ?? this.node(nodeId)?.contentVersionId ?? null,
             queuedAt: transfer.queuedAt,
           };
-          await this.deps.store.putTransfer(fresh);
+          await this.mutate(() => this.deps.store.putTransfer(fresh));
           this.uploads.set(nodeId, fresh);
         }
       }
@@ -585,7 +599,7 @@ export class FileManager implements FileHooks {
         if (this.disposed) return;
         if (!latest) { await this.deleteUpload(nodeId, true); return; }
         if (latest.sha256 !== disk.sha256) continue;
-        const committed = await this.deps.api.commitUpload(sent);
+        const committed = await this.mutate(() => this.deps.api.commitUpload(sent));
         if (this.disposed) return;
         await this.finishUpload(nodeId, latest, committed);
       } else await this.finishUpload(nodeId, disk, sent);
@@ -602,10 +616,10 @@ export class FileManager implements FileHooks {
       const transfer = await this.queueUpload(nodeId, disk);
       if (this.disposed) return null;
       this.setProgress(disk.path, 'up', 0, disk.size);
-      const started = await this.deps.api.startUpload(this.deps.vaultId, {
+      const started = await this.mutate(() => this.deps.api.startUpload(this.deps.vaultId, {
         intent_id: transfer.intentId,
         node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
-      });
+      }));
       if (this.disposed) return null;
       if (started.status === 'committed') {
         if (started.result === null) throw invalidResponse();
@@ -615,7 +629,7 @@ export class FileManager implements FileHooks {
       const pieceBytes = started.piece_bytes;
       if (uploadId === null || !Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
       const checkpoint = { ...transfer, uploadId };
-      await this.deps.store.putTransfer(checkpoint);
+      await this.mutate(() => this.deps.store.putTransfer(checkpoint));
       this.uploads.set(nodeId, checkpoint);
       const missing = [...new Set(started.missing)].sort((a, b) => a - b);
       if (missing.some((index) => !Number.isSafeInteger(index) || index < 0 || index >= Math.ceil(disk.size / pieceBytes))) {
@@ -631,7 +645,7 @@ export class FileManager implements FileHooks {
         const piece = disk.data.subarray(index * pieceBytes, Math.min((index + 1) * pieceBytes, disk.size));
         const hash = await sha256Bytes(piece);
         if (this.disposed) return null;
-        await this.deps.api.putPiece(uploadId, index, piece, hash);
+        await this.mutate(() => this.deps.api.putPiece(uploadId, index, piece, hash));
         if (this.disposed) return null;
         done += piece.length;
         this.setProgress(disk.path, 'up', done, disk.size);
@@ -649,10 +663,10 @@ export class FileManager implements FileHooks {
     const transfer = this.uploads.get(nodeId);
     if (transfer) {
       const checkpoint = { ...transfer, acknowledgedSeq: content.seq };
-      await this.deps.store.putTransfer(checkpoint);
+      await this.mutate(() => this.deps.store.putTransfer(checkpoint));
       this.uploads.set(nodeId, checkpoint);
     }
-    await this.deps.recordCommitted(nodeId, content);
+    await this.mutate(() => this.deps.recordCommitted(nodeId, content));
     await this.recordSynced(nodeId, content, disk);
     await this.deleteUpload(nodeId, false, true);
     this.unparkQuota();
@@ -692,7 +706,7 @@ export class FileManager implements FileHooks {
       if (latest.path !== node.path || !sameContent(contentOf(latest), content)) continue;
       // R10: no awaited operation between the final disk guard and writeBinary.
       // A writer racing the write call itself is outside the adapter's guarantee.
-      await this.deps.adapter.writeBinary(node.path, data);
+      await this.mutate(() => this.deps.adapter.writeBinary(node.path, data!));
       data = null; // Release the destination before allocating the post-write verification read.
       if (this.disposed) return;
       // Permit verification of a downloaded version above a subsequently lowered upload limit,
