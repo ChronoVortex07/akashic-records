@@ -98,4 +98,4 @@ volumes:
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: "uid=1000,gid=1000,mode=0770"
+      o: "uid=${KAPI_UID:-1000},gid=${KAPI_GID:-1000},mode=0770"
