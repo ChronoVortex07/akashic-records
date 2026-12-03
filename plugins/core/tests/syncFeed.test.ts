@@ -9,6 +9,7 @@ import {
   type WebSocketLike,
 } from '../src/sync/feed';
 import { openLocalStore, type LocalStore } from '../src/sync/store';
+import { deferred } from './helpers';
 
 const VAULT_ID = '10101010101010101010101010101010';
 const NOTE_ID = '20202020202020202020202020202020';
@@ -274,6 +275,44 @@ describe('FeedClient WebSocket lifecycle', () => {
     expect(client.status).toBe('signed-out');
     expect(statuses.at(-1)).toBe('signed-out');
     expect(sockets).toHaveLength(2);
+  });
+
+  it('does not report recovery when catch-up finishes after a second 4401 signs out', async () => {
+    const store = await makeStore();
+    const response = deferred<FeedPage>();
+    const api = apiWith();
+    api.getFeed.mockReturnValueOnce(response.promise);
+    const sockets: FakeSocket[] = [];
+    const onCaughtUp = vi.fn();
+    const client = new FeedClient({
+      api,
+      store,
+      vaultId: VAULT_ID,
+      wsUrl: 'wss://service.test/feed/ws',
+      openSocket: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onEvents: commitPage(store),
+      now: () => 1_000,
+      onCaughtUp,
+    });
+    client.start();
+    await tick();
+    sockets[0]!.open();
+    const catchingUp = client.catchUp();
+    await tick();
+
+    sockets[0]!.serverClose(4401);
+    await tick();
+    sockets[1]!.serverClose(4401);
+    await tick();
+    response.resolve({ events: [], last_seq: 0, reset: false });
+    await catchingUp;
+
+    expect(client.status).toBe('signed-out');
+    expect(onCaughtUp).not.toHaveBeenCalled();
   });
 
   it('allows another one-time refresh after a successful sequence-bearing open', async () => {

@@ -94,6 +94,51 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.engine.getStatus().lastError).toBeUndefined();
   });
 
+  it('does not recover work when a catch-up response arrives after a second 4401 signs out', async () => {
+    let runRetry: (() => void) | undefined;
+    vi.stubGlobal('window', {
+      setTimeout: vi.fn((callback: () => void) => {
+        runRetry = callback;
+        return 1;
+      }),
+      clearTimeout: vi.fn(),
+      setInterval: vi.fn(() => 2),
+      clearInterval: vi.fn(),
+    });
+    const response = deferred<FeedPage>();
+    const getFeed = vi.fn()
+      .mockRejectedValueOnce(new Error('initial catch-up failed'))
+      .mockReturnValueOnce(response.promise);
+    const onUnauthorized = vi.fn().mockResolvedValueOnce('renewed-feed-token');
+    const fixture = await makeFixture({ getFeed, onUnauthorized });
+    const selected = binding(fixture.server);
+    const plan: BindingPlan = {
+      identical: [{ path: 'Note.md', nodeId: NOTE_ID, kind: 'note', node: nodeView() }],
+      differ: [],
+      localOnly: [],
+      serverOnly: [],
+      notSynced: [],
+      reservedLocalPaths: ['Note.md'],
+    };
+    await fixture.engine.bind(selected, plan, vi.fn());
+
+    runRetry?.();
+    await waitFor(() => getFeed.mock.calls.length === 2, 'feed catch-up was not retried');
+    fixture.feedSockets[0]!.serverClose(4401);
+    await waitFor(() => fixture.feedSockets.length === 2, 'feed did not reconnect after token renewal');
+    fixture.feedSockets[1]!.serverClose(4401);
+    await waitFor(() => fixture.engine.getStatus().state === 'signed-out', 'engine did not sign out');
+
+    response.resolve({ events: [], last_seq: 0, reset: false });
+    await response.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+    expect(fixture.engine.getStatus().state).toBe('signed-out');
+    await expect(fixture.engine.nodeIdForPath('Note.md')).resolves.toBeNull();
+    await expect(fixture.engine.attach(NOTE_ID, 'live')).rejects.toThrow('not running');
+  });
+
   it('engine stops cleanly on sign-out and leaves files untouched', async () => {
     const fixture = await makeFixture();
     const before = await vaultTexts(fixture.vault);
@@ -224,6 +269,10 @@ class FeedSocket implements WebSocketLike {
     this.closes.push({ code, reason });
     this.readyState = 3;
   }
+  serverClose(code: number): void {
+    this.readyState = 3;
+    this.onclose?.({ code });
+  }
 }
 
 interface Fixture {
@@ -239,6 +288,7 @@ interface Fixture {
 interface FixtureOptions {
   openPaths?: string[];
   getFeed?: SyncEngineApi['getFeed'];
+  onUnauthorized?: SyncEngineApi['onUnauthorized'];
   wrapStore?: (store: LocalStore) => LocalStore;
 }
 
@@ -257,6 +307,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const docSockets: HocuspocusProviderWebsocket[] = [];
   const api = apiFor(server);
   if (options.getFeed !== undefined) api.getFeed = options.getFeed;
+  if (options.onUnauthorized !== undefined) api.onUnauthorized = options.onUnauthorized;
   const engine = new SyncEngine({
     api,
     store,

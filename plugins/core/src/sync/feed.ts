@@ -229,10 +229,11 @@ export class FeedClient {
   }
 
   private catchUpCompleted(): void {
+    if (!this.running) return;
     this.clearCatchUpRetry();
     this.catchUpRetryMs = INITIAL_RETRY_MS;
     this.onCaughtUp?.();
-    if (!this.running || this.status !== 'connected' || this.socket?.readyState !== 1) return;
+    if (this.status !== 'connected' || this.socket?.readyState !== 1) return;
     this.retryMs = INITIAL_RETRY_MS;
     this.unauthorizedCloses = 0;
   }

@@ -152,7 +152,7 @@ export class SyncEngine {
         ...[...live].map((nodeId) => docs.attach(nodeId, 'live').then(() => undefined)),
       ]);
       if (generation !== this.generation || this.feed !== feed) return;
-      await this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live');
+      await this.refreshFeedStatus(generation, feed);
     });
   }
 
@@ -296,9 +296,9 @@ export class SyncEngine {
         ...(this.random === undefined ? {} : { random: this.random }),
         onStatus: (status) => this.feedStatus(status),
         onCaughtUp: () => {
-          if (generation !== this.generation || this.feed !== feed) return;
+          if (this.feedRecoveryState(generation, feed) === null) return;
           this.acceptingWork = true;
-          void this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live').catch(() => undefined);
+          void this.refreshFeedStatus(generation, feed).catch(() => undefined);
         },
       });
       this.feed = feed;
@@ -312,12 +312,12 @@ export class SyncEngine {
       }
       feed.start();
       await feed.catchUp();
-      if (generation !== this.generation || this.feed !== feed) return { committed, connected: false };
+      if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
       this.acceptingWork = true;
       // Status may already be live from the socket; editor hosts still need the readiness transition.
       for (const listener of this.listeners) listener();
-      await this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live');
-      return { committed, connected: true };
+      const connected = await this.refreshFeedStatus(generation, feed);
+      return { committed, connected };
     } catch (error) {
       if (generation !== this.generation) return { committed, connected: false };
       const message = error instanceof Error ? error.message : 'Note synchronization failed';
@@ -414,7 +414,32 @@ export class SyncEngine {
   private feedStatus(status: FeedClientStatus): void {
     if (status === 'connected') this.setState('live');
     else if (status === 'offline') this.setState('offline');
-    else if (status === 'signed-out') this.setState('signed-out');
+    else if (status === 'signed-out') {
+      this.acceptingWork = false;
+      this.setState('signed-out');
+    }
+  }
+
+  private feedRecoveryState(
+    generation: number,
+    feed: FeedClient,
+  ): Extract<SyncStatus['state'], 'live' | 'offline'> | null {
+    if (generation !== this.generation || this.feed !== feed
+      || this.status.state === 'off' || this.status.state === 'signed-out') return null;
+    if (feed.status === 'offline') return 'offline';
+    return feed.status === 'connecting' || feed.status === 'connected' ? 'live' : null;
+  }
+
+  private async refreshFeedStatus(generation: number, feed: FeedClient): Promise<boolean> {
+    const [queued, unsyncable] = await Promise.all([this.store.queued(), this.store.unsyncable()]);
+    const state = this.feedRecoveryState(generation, feed);
+    if (state === null) return false;
+    this.setStatus({
+      state,
+      queued: queued.length,
+      notSynced: unsyncable.map((record) => record.path).sort(),
+    });
+    return true;
   }
 
   private setState(state: SyncStatus['state']): void {
