@@ -80,14 +80,15 @@ shrinks under the limit it syncs.
 
 - `nodes` gains `current_version_id` (files only; NULL until the first commit). A file node with no committed
   version has **no content**: devices never create a local file for it (anti-goal 1).
-- `versions` gains `kind` (`text` | `file`) and the reasons `upload` and `file-restored`; SQLite needs a table
-  rebuild for the CHECK change. File versions reference `blobs` exactly as text versions do.
+- `versions` gains `kind` (`text` | `file`) and the reason `upload` (a file restore reuses `restored`); SQLite
+  needs a table rebuild for the CHECK change. File versions reference `blobs` exactly as text versions do.
 - `uploads` (staging): id, vault id, node id, uploading user and device session, expected sha256 and size, base
   version id, bytes received (piece bitmap), created/last-activity time. Staged bytes live under the data
   directory (`staging/<upload id>`), never in the blob store until verified.
-- `feed_events` gains the kind `file.content` (a committed version changed the file's content), mirroring
-  `note.content`. A content commit does **not** bump the node's tree `revision`, so a rename racing an upload is
-  not a spurious conflict.
+- A committed version is announced as an ordinary `node.upsert` feed event whose node carries the new `content`
+  (refined at planning: no new feed kind, because the 2A beta's feed parser rejects unknown kinds and would stall
+  a device that has not upgraded yet). A content commit does **not** bump the node's tree `revision`, so a rename
+  racing an upload is not a spurious conflict; devices compare `content`, not the revision.
 - `NodeView` gains `content: {version_id, sha256, size} | null` for files.
 
 ### 5.3 Upload protocol
@@ -104,7 +105,7 @@ shrinks under the limit it syncs.
    started the upload may send pieces.
 3. **Commit** — `POST …/uploads/{id}/commit`. The server verifies the whole-file sha256 from the staged bytes,
    moves them into the blob store, and in one transaction: re-checks quota, creates the version, sets the node's
-   current version (newest wins, §5.5), writes a `file.content` feed event and updates `used_bytes`. Committing
+   current version (newest wins, §5.5), writes a `node.upsert` feed event and updates `used_bytes`. Committing
    twice returns the same result.
 
 Abandoned uploads expire after 24 hours without activity (maintenance job). A user may hold at most 8 open
