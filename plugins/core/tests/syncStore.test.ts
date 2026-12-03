@@ -5,8 +5,10 @@ import {
   LocalStoreError,
   openLocalStore,
   type Binding,
+  type DeferredRemote,
   type LocalNode,
   type QueuedOp,
+  type UnsyncableRecord,
 } from '../src/sync/store';
 
 const binding: Binding = {
@@ -36,15 +38,55 @@ const op: QueuedOp = {
 };
 
 describe('LocalStore', () => {
+  it('atomically commits tree state, queue, deferred events, status and cursor', async () => {
+    const store = await openLocalStore('akashic-records-sync:atomic-mutation', new IDBFactory());
+    const deferred: DeferredRemote = {
+      key: 'feed:8',
+      event: { seq: 8, kind: 'note.content', node_id: node.id, node: null },
+    };
+    const status: UnsyncableRecord = {
+      path: node.path,
+      reason: 'invalid_name',
+      nodeId: node.id,
+      kind: node.kind,
+    };
+
+    await store.mutate({
+      putNodes: [node],
+      enqueueOps: [{ ...op, retryCount: 1, originPath: node.path }],
+      putDeferred: [deferred],
+      putUnsyncable: [status],
+      cursor: 8,
+    });
+
+    expect(await store.nodes()).toEqual([node]);
+    expect(await store.queued()).toEqual([{ ...op, retryCount: 1, originPath: node.path }]);
+    expect(await store.deferred()).toEqual([deferred]);
+    expect(await store.unsyncable()).toEqual([status]);
+    expect(await store.cursor()).toBe(8);
+  });
+
+  it('aborts every tree-state write when one part of an atomic mutation fails', async () => {
+    const store = await openLocalStore('akashic-records-sync:atomic-abort', new IDBFactory());
+
+    await expect(store.mutate({
+      putNodes: [node],
+      enqueueOps: [op, op],
+      cursor: 9,
+    })).rejects.toBeDefined();
+
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.queued()).toEqual([]);
+    expect(await store.cursor()).toBe(0);
+  });
+
   it('round trips binding, nodes, queued operations, cursor and document updates', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000001', new IDBFactory());
 
     expect(await store.getBinding()).toBeNull();
     expect(await store.cursor()).toBe(0);
     await store.setBinding(binding);
-    await store.putNode(node);
-    await store.enqueue(op);
-    await store.setCursor(7);
+    await store.mutate({ putNodes: [node], enqueueOps: [op], cursor: 7 });
     await store.appendUpdate(node.id, new Uint8Array([1, 2, 3]));
     await store.appendUpdate(node.id, new Uint8Array([4, 5]));
 
@@ -55,8 +97,7 @@ describe('LocalStore', () => {
     expect(await store.updates(node.id)).toEqual([new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])]);
 
     await store.setBinding(null);
-    await store.deleteNode(node.id);
-    await store.dequeue(op.op_id);
+    await store.mutate({ deleteNodeIds: [node.id], dequeueOpIds: [op.op_id] });
     await store.deleteDoc(node.id);
     expect(await store.getBinding()).toBeNull();
     expect(await store.nodes()).toEqual([]);
@@ -68,8 +109,8 @@ describe('LocalStore', () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000002', new IDBFactory());
     const first = { ...op, op_id: 'ffffffffffffffffffffffffffffffff' };
     const second = { ...op, op_id: '00000000000000000000000000000000' };
-    await store.enqueue(first);
-    await store.enqueue(second);
+    await store.mutate({ enqueueOps: [first] });
+    await store.mutate({ enqueueOps: [second] });
     expect(await store.queued()).toEqual([first, second]);
   });
 
@@ -86,9 +127,7 @@ describe('LocalStore', () => {
   it('clear empties every store and resets the cursor', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000004', new IDBFactory());
     await store.setBinding(binding);
-    await store.putNode(node);
-    await store.enqueue(op);
-    await store.setCursor(42);
+    await store.mutate({ putNodes: [node], enqueueOps: [op], cursor: 42 });
     await store.appendUpdate(node.id, new Uint8Array([1]));
 
     await store.clear();
@@ -105,7 +144,7 @@ describe('LocalStore', () => {
     const first = await openLocalStore('akashic-records-sync:aaaaaaaaaaaaaaaa', idb);
     const second = await openLocalStore('akashic-records-sync:bbbbbbbbbbbbbbbb', idb);
     await first.setBinding(binding);
-    await first.putNode(node);
+    await first.mutate({ putNodes: [node] });
 
     expect(await second.getBinding()).toBeNull();
     expect(await second.nodes()).toEqual([]);
@@ -116,11 +155,11 @@ describe('LocalStore', () => {
     const name = 'akashic-records-sync:corrupt-cursor';
     const store = await openLocalStore(name, idb);
 
-    await expect(store.setCursor(-1)).rejects.toMatchObject({
+    await expect(store.mutate({ cursor: -1 })).rejects.toMatchObject({
       name: 'LocalStoreError',
       kind: 'invalid_argument',
     });
-    await expect(store.setCursor(Number.MAX_SAFE_INTEGER + 1)).rejects.toBeInstanceOf(LocalStoreError);
+    await expect(store.mutate({ cursor: Number.MAX_SAFE_INTEGER + 1 })).rejects.toBeInstanceOf(LocalStoreError);
 
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = idb.open(name);

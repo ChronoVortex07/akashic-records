@@ -189,6 +189,15 @@ On 2026-12-03, Task 11's isolated scratch check removed persistence of a local n
 `flush`, making `persists an op before sending and retries it after a network failure without duplicating` fail
 because the durable queue had length 0 instead of 1 (1 failed, 9 skipped). The scratch source was restored and
 byte-compared with the working-tree file; the working-tree implementation was never mutated.
+On 2026-12-03, Task 11 fix round 1's isolated mounted-source checks broke three revised controls. Omitting the
+queue half of the atomic node-and-operation mutation made `persists an op before sending and retries it after a
+network failure without duplicating` fail because the queue had length 0 (1 failed, 16 skipped). Advancing the
+feed cursor without inserting the page's deferred event made `reopens and replays a deferred page after an
+offline acknowledgement` fail because no deferred event survived (1 failed, 16 skipped). Resetting reconnect
+backoff in `onopen` made `keeps increasing reconnect backoff when opened sockets close before catch-up` fail by
+opening a third socket before the required two-second delay (1 failed, 9 skipped). All mutations existed only in
+scratch files under `/tmp/akashic-task11-fix-mutation-20261203` mounted read-only over the container source; the
+working-tree implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

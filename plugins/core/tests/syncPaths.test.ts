@@ -99,10 +99,10 @@ describe('MemoryVault', () => {
 
     await vault.writeText('Note.md', 'local write');
     expect(changes).toEqual([]);
-    vault.emit({ type: 'modify', path: 'Note.md' });
+    vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
     unsubscribe();
     unsubscribe();
-    vault.emit({ type: 'delete', path: 'Note.md' });
+    vault.emit({ type: 'delete', path: 'Note.md', kind: 'file' });
 
     expect(changes).toEqual(['modify:Note.md']);
   });

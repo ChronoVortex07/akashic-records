@@ -11,7 +11,14 @@ import type {
   TreeSnapshot,
 } from './contract';
 import { childPath, classify, PathIndex } from './paths';
-import type { LocalNode, LocalStore, QueuedOp } from './store';
+import type {
+  DeferredRemote,
+  LocalNode,
+  LocalStore,
+  QueuedOp,
+  TreeMutation,
+  UnsyncableRecord,
+} from './store';
 
 const MAX_BATCH = 100;
 const INITIAL_RETRY_MS = 1_000;
@@ -37,7 +44,7 @@ interface TreeSyncDeps {
   docs: DocHooks;
 }
 
-/** Reconciles vault paths with the durable server tree and its idempotent operation queue. */
+/** Reconciles vault paths with one durable tree-state mutation boundary. */
 export class TreeSync {
   private readonly api: TreeApi;
   private readonly store: LocalStore;
@@ -47,8 +54,7 @@ export class TreeSync {
   private readonly docs: DocHooks;
   private readonly index = new PathIndex();
   private readonly localNodes = new Map<string, LocalNode>();
-  private readonly retriedConflicts = new Set<string>();
-  private readonly pendingRemote: FeedEvent[] = [];
+  private readonly unsyncableByPath = new Map<string, UnsyncableRecord>();
   private readonly removedHooks = new Set<string>();
   private loading: Promise<void> | null = null;
   private flushing: Promise<void> | null = null;
@@ -65,93 +71,64 @@ export class TreeSync {
   }
 
   async onLocalChange(change: LocalChange): Promise<void> {
-    if (change.type === 'modify' || !this.safePath(change.path)) return;
+    if (change.type === 'modify' || this.classifyLocal(change.path, change.kind) === null) return;
     await this.ensureLoaded();
 
+    const blocked = this.unsyncableAt(change.type === 'rename' ? change.oldPath : change.path);
+    if (blocked !== null) {
+      if (change.type === 'rename') await this.renameUnsyncable(change, blocked);
+      return;
+    }
+
     if (change.type === 'create') {
-      const kind = this.newLocalKind(change.path, change.kind);
-      if (kind === null) return;
-      await this.createLocal(change.path, kind);
+      const kind = this.classifyLocal(change.path, change.kind);
+      if (kind !== null) await this.createLocal(change.path, kind);
       await this.flush();
       return;
     }
 
     if (change.type === 'delete') {
       const nodeId = this.index.byPath(change.path);
-      if (nodeId === null) return;
-      const node = this.localNodes.get(nodeId);
+      const node = nodeId === null ? undefined : this.localNodes.get(nodeId);
       if (node === undefined) return;
-      await this.store.enqueue({
-        op_id: newId(),
-        type: 'delete',
-        node_id: node.id,
-        expected_revision: node.revision,
+      await this.store.mutate({
+        enqueueOps: [{
+          op_id: newId(),
+          type: 'delete',
+          node_id: node.id,
+          expected_revision: node.revision,
+          retryCount: 0,
+          originPath: node.path,
+        }],
       });
       await this.flush();
       return;
     }
 
-    if (change.type !== 'rename' || !this.safePath(change.oldPath)) return;
-    const nodeId = this.index.byPath(change.oldPath);
-    if (nodeId === null) return;
-    const node = this.localNodes.get(nodeId);
-    if (node === undefined) return;
-    if (node.kind === 'note' && classify(change.path, 'file', this.adapter.configDir) !== 'note') return;
-    if (node.kind === 'folder' && classify(change.path, 'folder', this.adapter.configDir) !== 'folder') return;
-
-    const nextName = baseName(change.path);
-    const nextParentId = this.parentId(change.path);
-    const oldParentPath = parentPath(change.oldPath);
-    const newParentPath = parentPath(change.path);
-    if (oldParentPath !== newParentPath && newParentPath !== '' && nextParentId === null) return;
-
-    const operations: QueuedOp[] = [];
-    if (node.name !== nextName) {
-      operations.push({
-        op_id: newId(),
-        type: 'rename',
-        node_id: node.id,
-        name: nextName,
-        expected_revision: node.revision,
-      });
-    }
-    if (node.parentId !== nextParentId) {
-      operations.push({
-        op_id: newId(),
-        type: 'move',
-        node_id: node.id,
-        parent_id: nextParentId,
-        expected_revision: node.revision,
-      });
-    }
-    if (operations.length === 0) return;
-
-    await this.repathSubtree(node.path, change.path);
-    const moved = this.localNodes.get(node.id);
-    if (moved !== undefined) {
-      await this.saveLocal({ ...moved, name: nextName, parentId: nextParentId });
-    }
-    for (const operation of operations) await this.store.enqueue(operation);
+    if (change.type !== 'rename' || this.classifyLocal(change.oldPath, change.kind) === null) return;
+    await this.renameLocal(change);
     await this.flush();
+  }
+
+  /** Durably represents a feed page and its cursor before returning to FeedClient. */
+  async applyRemotePage(events: FeedEvent[], reset: boolean, cursor: number): Promise<void> {
+    await this.ensureLoaded();
+    if (reset) await this.relist();
+    await this.store.mutate({
+      putDeferred: events.map((event) => deferredEvent(`feed:${event.seq}`, event)),
+      cursor,
+    });
+    await this.drainDeferred();
+    if ((await this.store.deferred()).length > 0) await this.flush();
   }
 
   async applyRemote(events: FeedEvent[]): Promise<void> {
     await this.ensureLoaded();
-    const queued = await this.store.queued();
-    const blockedIds = new Set(queued.map((operation) => operation.node_id));
-    const blockedPaths = new Set(queued.flatMap((operation) => {
-      const path = this.intentPath(operation);
-      return path === null ? [] : [pathIdentity(path)];
-    }));
-    const ready: FeedEvent[] = [];
-    for (const event of events) {
-      const eventPath = event.node === null ? null : this.pathForNode(event.node);
-      if (blockedIds.has(event.node_id) || eventPath !== null && blockedPaths.has(pathIdentity(eventPath))) {
-        this.pendingRemote.push(event);
-      } else ready.push(event);
-    }
-    await this.applyEvents(ready);
-    if (this.pendingRemote.length > 0) await this.flush();
+    await this.store.mutate({
+      putDeferred: events.map((event) => deferredEvent(`direct:${event.seq}:${event.kind}:${event.node_id}`, event)),
+    });
+    await this.drainDeferred();
+    if ((await this.store.deferred()).length > 0) await this.flush();
   }
 
   flush(): Promise<void> {
@@ -168,127 +145,176 @@ export class TreeSync {
     const snapshot = await this.api.getTree(this.vaultId);
     const entries = await this.adapter.list();
     const entryPaths = new Set(entries.map((entry) => entry.path));
-    const remoteIds = new Set(snapshot.nodes.map((node) => node.id));
-    const queuedIds = new Set((await this.store.queued()).map((operation) => operation.node_id));
+    const queued = await this.store.queued();
+    const queuedIds = new Set(queued.map((operation) => operation.node_id));
+    const blockedPaths = this.queuedPaths(queued);
+    const snapshotById = new Map(snapshot.nodes.map((node) => [node.id, node]));
+    const deferred: DeferredRemote[] = [];
 
     for (const node of orderParentsFirst(snapshot.nodes)) {
       const desiredPath = this.pathForNode(node);
-      if (desiredPath === null) continue;
-      const existing = this.localNodes.get(node.id);
-      if (existing !== undefined && existing.path !== desiredPath) {
-        const sourceExists = entryPaths.has(existing.path) || await this.adapter.stat(existing.path) !== null;
-        const targetExists = entryPaths.has(desiredPath) || await this.adapter.stat(desiredPath) !== null;
-        if (sourceExists && !targetExists) {
-          await this.adapter.rename(existing.path, desiredPath);
-          await this.repathSubtree(existing.path, desiredPath);
-          entryPaths.delete(existing.path);
-          entryPaths.add(desiredPath);
-        }
+      const blocked = this.snapshotNodeBlocked(node, snapshotById, queuedIds) ||
+        desiredPath !== null && blockedPaths.has(pathIdentity(desiredPath));
+      if (blocked) {
+        deferred.push(deferredEvent(`relist:${snapshot.seq}:${node.id}`, {
+          seq: snapshot.seq,
+          kind: 'node.upsert',
+          node_id: node.id,
+          node,
+        }));
+        continue;
       }
-
-      if (!entryPaths.has(desiredPath) && await this.adapter.stat(desiredPath) === null) {
-        await this.createRemoteEntry(node.kind, desiredPath);
-        entryPaths.add(desiredPath);
-      }
-      await this.saveView(node, desiredPath);
+      await this.applyUpsert(node, undefined, true, entryPaths);
     }
+    if (deferred.length > 0) await this.store.mutate({ putDeferred: deferred });
 
+    const remoteIds = new Set(snapshot.nodes.map((node) => node.id));
     for (const local of [...this.localNodes.values()]) {
       if (remoteIds.has(local.id) || queuedIds.has(local.id)) continue;
       if (await this.adapter.stat(local.path) !== null) await this.adapter.trash(local.path);
-      await this.removeSubtree(local.id, true);
+      await this.commitRemoval(local.id, undefined, true);
     }
   }
 
   private ensureLoaded(): Promise<void> {
-    this.loading ??= this.loadNodes();
+    this.loading ??= this.loadState();
     return this.loading;
   }
 
-  private async loadNodes(): Promise<void> {
-    for (const node of await this.store.nodes()) {
-      this.localNodes.set(node.id, node);
-      this.index.set(node.id, node.path);
-    }
+  private async loadState(): Promise<void> {
+    for (const node of await this.store.nodes()) this.applyNode(node);
+    for (const status of await this.store.unsyncable()) this.unsyncableByPath.set(status.path, status);
   }
 
-  private safePath(path: string): boolean {
-    return classify(path, 'folder', this.adapter.configDir) === 'folder';
-  }
-
-  private newLocalKind(path: string, entryKind?: 'file' | 'folder'): 'note' | 'folder' | null {
-    if (entryKind === 'folder') {
-      return classify(path, 'folder', this.adapter.configDir) === 'folder' ? 'folder' : null;
-    }
-    const fileClass = classify(path, 'file', this.adapter.configDir);
-    if (fileClass === 'note') return 'note';
-    if (entryKind === 'file') return null;
-    if (fileClass === 'excluded' || fileClass === 'not-synced' && baseName(path).includes('.')) return null;
-    return classify(path, 'folder', this.adapter.configDir) === 'folder' ? 'folder' : null;
+  private classifyLocal(path: string, kind: 'file' | 'folder'): 'note' | 'folder' | null {
+    const classification = classify(path, kind, this.adapter.configDir);
+    if (classification === 'note') return 'note';
+    if (classification === 'folder') return 'folder';
+    return null;
   }
 
   private async createLocal(path: string, kind: 'note' | 'folder'): Promise<void> {
     if (this.index.byPath(path) !== null) return;
-    await this.ensureLocalParents(path);
-    const parentId = this.parentId(path);
-    if (parentPath(path) !== '' && parentId === null) return;
-    const stats = await this.adapter.stat(path);
-    if (stats === null) return;
-    const id = newId();
-    const node: LocalNode = {
-      id,
-      parentId,
-      name: baseName(path),
-      kind,
-      revision: 1,
-      path,
-      syncedSha256: null,
-      mtime: stats.mtime,
-      size: stats.size,
-    };
-    await this.saveLocal(node);
-    await this.store.enqueue({
-      op_id: newId(),
-      type: 'create',
-      node_id: id,
-      parent_id: parentId,
-      name: node.name,
-      kind,
-    });
-    if (kind === 'note') await this.docs.noteCreatedLocally(id);
-  }
+    const stagedByPath = new Map<string, LocalNode>();
+    const nodes: LocalNode[] = [];
+    const operations: QueuedOp[] = [];
+    const parts = path.split('/');
 
-  private async ensureLocalParents(path: string): Promise<void> {
-    const segments = path.split('/');
-    segments.pop();
-    let current = '';
-    for (const segment of segments) {
-      current = current === '' ? segment : `${current}/${segment}`;
-      if (this.index.byPath(current) !== null) continue;
+    for (let index = 0; index < parts.length; index++) {
+      const current = parts.slice(0, index + 1).join('/');
+      if (this.index.byPath(current) !== null || stagedByPath.has(current)) continue;
+      const currentKind = index === parts.length - 1 ? kind : 'folder';
       const stats = await this.adapter.stat(current);
       if (stats === null) return;
-      const id = newId();
-      const parentId = this.parentId(current);
-      await this.saveLocal({
-        id,
+      const parent = parentPath(current);
+      const parentId = parent === ''
+        ? null
+        : this.index.byPath(parent) ?? stagedByPath.get(parent)?.id ?? null;
+      if (parent !== '' && parentId === null) return;
+      const node: LocalNode = {
+        id: newId(),
         parentId,
-        name: segment,
-        kind: 'folder',
+        name: baseName(current),
+        kind: currentKind,
         revision: 1,
         path: current,
         syncedSha256: null,
         mtime: stats.mtime,
         size: stats.size,
-      });
-      await this.store.enqueue({
+      };
+      stagedByPath.set(current, node);
+      nodes.push(node);
+      operations.push({
         op_id: newId(),
         type: 'create',
-        node_id: id,
-        parent_id: parentId,
-        name: segment,
-        kind: 'folder',
+        node_id: node.id,
+        parent_id: node.parentId,
+        name: node.name,
+        kind: node.kind,
+        retryCount: 0,
+        originPath: node.path,
       });
     }
+    if (nodes.length === 0) return;
+    await this.store.mutate({ putNodes: nodes, enqueueOps: operations });
+    for (const node of nodes) this.applyNode(node);
+    const created = nodes.at(-1)!;
+    if (created.kind === 'note') await this.docs.noteCreatedLocally(created.id);
+  }
+
+  private async renameLocal(change: Extract<LocalChange, { type: 'rename' }>): Promise<void> {
+    const nodeId = this.index.byPath(change.oldPath);
+    const node = nodeId === null ? undefined : this.localNodes.get(nodeId);
+    if (node === undefined) return;
+    const targetKind = this.classifyLocal(change.path, change.kind);
+    if (targetKind === null || targetKind !== node.kind) return;
+    const nextName = baseName(change.path);
+    const nextParentId = this.parentId(change.path);
+    const nextParentPath = parentPath(change.path);
+    if (nextParentPath !== '' && nextParentId === null) return;
+
+    const operations: QueuedOp[] = [];
+    if (node.name !== nextName) {
+      operations.push({
+        op_id: newId(),
+        type: 'rename',
+        node_id: node.id,
+        name: nextName,
+        expected_revision: node.revision,
+        retryCount: 0,
+        originPath: change.path,
+      });
+    }
+    if (node.parentId !== nextParentId) {
+      operations.push({
+        op_id: newId(),
+        type: 'move',
+        node_id: node.id,
+        parent_id: nextParentId,
+        expected_revision: node.revision,
+        retryCount: 0,
+        originPath: change.path,
+      });
+    }
+    if (operations.length === 0) return;
+
+    const moved = this.repathedNodes(node.path, change.path).map((candidate) => candidate.id === node.id
+      ? { ...candidate, name: nextName, parentId: nextParentId }
+      : candidate);
+    await this.store.mutate({ putNodes: moved, enqueueOps: operations });
+    for (const candidate of moved) this.applyNode(candidate);
+  }
+
+  private async renameUnsyncable(
+    change: Extract<LocalChange, { type: 'rename' }>,
+    status: UnsyncableRecord,
+  ): Promise<void> {
+    const node = this.localNodes.get(status.nodeId);
+    const kind = this.classifyLocal(change.path, change.kind);
+    if (node === undefined || kind === null || kind !== node.kind) return;
+    const parentId = this.parentId(change.path);
+    if (parentPath(change.path) !== '' && parentId === null) return;
+    const moved = this.repathedNodes(node.path, change.path).map((candidate) => candidate.id === node.id
+      ? { ...candidate, path: change.path, name: baseName(change.path), parentId }
+      : candidate);
+    const operation: QueuedOp = {
+      op_id: newId(),
+      type: 'create',
+      node_id: node.id,
+      parent_id: parentId,
+      name: baseName(change.path),
+      kind: node.kind,
+      retryCount: 0,
+      originPath: change.path,
+    };
+    await this.store.mutate({
+      putNodes: moved,
+      enqueueOps: [operation],
+      deleteUnsyncablePaths: [status.path],
+    });
+    this.unsyncableByPath.delete(status.path);
+    for (const candidate of moved) this.applyNode(candidate);
+    await this.flush();
   }
 
   private async runFlush(): Promise<void> {
@@ -297,18 +323,17 @@ export class TreeSync {
       const queued = await this.store.queued();
       if (queued.length === 0) {
         this.clearRetry();
-        await this.drainPendingRemote();
+        await this.drainDeferred();
         return;
       }
       const batch = queued.slice(0, MAX_BATCH);
       let response: ApplyOpsResponse;
       try {
-        response = await this.api.applyOps(this.vaultId, batch);
+        response = await this.api.applyOps(this.vaultId, batch.map(wireOperation));
       } catch {
         this.scheduleRetry();
         return;
       }
-      this.clearRetry();
       if (response.results.length !== batch.length) {
         this.scheduleRetry();
         return;
@@ -328,31 +353,39 @@ export class TreeSync {
 
   private async handleResult(operation: QueuedOp, result: OpResult): Promise<boolean> {
     if (result.status === 'ok') {
-      await this.store.dequeue(operation.op_id);
       await this.acceptSuccess(operation, result.node);
       return true;
     }
 
     if (result.status === 'conflict') {
       if (result.node !== null && this.intentMatches(operation, result.node)) {
-        await this.store.dequeue(operation.op_id);
         await this.acceptSuccess(operation, result.node);
         return true;
       }
-      if (result.node !== null && !this.retriedConflicts.has(operation.op_id)) {
-        await this.store.dequeue(operation.op_id);
-        const retry = {
+      if (operation.type === 'delete') {
+        await this.resolveTerminalConflict(operation, result.node);
+        return true;
+      }
+      if (result.node !== null && (operation.retryCount ?? 0) < 1) {
+        const local = this.localNodes.get(operation.node_id);
+        const retry: QueuedOp = {
           ...operation,
           op_id: newId(),
           expected_revision: result.node.revision,
+          retryCount: (operation.retryCount ?? 0) + 1,
+          originPath: operation.originPath ?? local?.path,
         };
-        this.retriedConflicts.add(retry.op_id);
-        await this.store.enqueue(retry);
-        const local = this.localNodes.get(operation.node_id);
-        if (local !== undefined) await this.saveLocal({ ...local, revision: result.node.revision });
+        const updated = local === undefined ? undefined : { ...local, revision: result.node.revision };
+        await this.store.mutate({
+          putNodes: updated === undefined ? [] : [updated],
+          dequeueOpIds: [operation.op_id],
+          enqueueOps: [retry],
+        });
+        if (updated !== undefined) this.applyNode(updated);
         return true;
       }
-      return false;
+      await this.resolveTerminalConflict(operation, result.node);
+      return true;
     }
 
     if (result.status === 'name_taken' && result.node !== null && operation.type === 'create') {
@@ -367,20 +400,25 @@ export class TreeSync {
     }
 
     if (result.status === 'invalid_name') {
-      await this.store.dequeue(operation.op_id);
       const local = this.localNodes.get(operation.node_id);
-      if (local !== undefined) {
-        this.localNodes.delete(local.id);
-        this.index.delete(local.id);
-        await this.store.deleteNode(local.id);
-        if (local.kind === 'note') await this.docs.noteRemoved(local.id);
+      const path = operation.originPath ?? local?.path;
+      if (local !== undefined && path !== undefined) {
+        const status: UnsyncableRecord = {
+          path,
+          reason: 'invalid_name',
+          nodeId: local.id,
+          kind: local.kind,
+        };
+        await this.store.mutate({ dequeueOpIds: [operation.op_id], putUnsyncable: [status] });
+        this.unsyncableByPath.set(status.path, status);
+      } else {
+        await this.store.mutate({ dequeueOpIds: [operation.op_id] });
       }
       return true;
     }
 
     if (result.status === 'not_found' && operation.type === 'delete') {
-      await this.store.dequeue(operation.op_id);
-      await this.removeSubtree(operation.node_id, true);
+      await this.commitRemoval(operation.node_id, operation.op_id, true);
       return true;
     }
     return false;
@@ -388,19 +426,81 @@ export class TreeSync {
 
   private async acceptSuccess(operation: QueuedOp, node: NodeView | null): Promise<void> {
     if (operation.type === 'delete') {
-      await this.removeSubtree(operation.node_id, true);
+      await this.commitRemoval(operation.node_id, operation.op_id, true);
       return;
     }
-    if (node === null) return;
-    const local = this.localNodes.get(node.id);
-    const path = local?.path ?? this.pathForNode(node);
-    if (path !== null) await this.saveView(node, path);
+    if (node === null) {
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      return;
+    }
+    const current = this.localNodes.get(node.id);
+    const path = current?.path ?? this.pathForNode(node);
+    if (path === null) {
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      return;
+    }
+    const local = await this.localFromView(node, path);
+    await this.store.mutate({
+      putNodes: [local],
+      dequeueOpIds: [operation.op_id],
+      deleteUnsyncablePaths: operation.originPath === undefined ? [] : [operation.originPath],
+    });
+    if (operation.originPath !== undefined) this.unsyncableByPath.delete(operation.originPath);
+    this.applyNode(local);
+  }
+
+  private async resolveTerminalConflict(operation: QueuedOp, server: NodeView | null): Promise<void> {
+    const local = this.localNodes.get(operation.node_id);
+    if (server === null) {
+      const path = operation.originPath ?? local?.path ?? operation.node_id;
+      const status: UnsyncableRecord = {
+        path,
+        reason: `conflict could not be reconciled for ${path}`,
+        nodeId: operation.node_id,
+        kind: local?.kind ?? operation.kind ?? 'file',
+      };
+      await this.store.mutate({ dequeueOpIds: [operation.op_id], putUnsyncable: [status] });
+      this.unsyncableByPath.set(status.path, status);
+      return;
+    }
+
+    const serverPath = this.pathForNode(server) ?? local?.path ?? operation.originPath;
+    if (serverPath === undefined) {
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      return;
+    }
+    if (operation.type === 'delete') {
+      await this.ensureServerPlacement(local, server, serverPath);
+      const restored = await this.localFromView(server, serverPath);
+      await this.store.mutate({ putNodes: [restored], dequeueOpIds: [operation.op_id] });
+      this.applyNode(restored);
+      this.removedHooks.delete(server.id);
+      if (server.kind === 'note') await this.docs.noteChangedRemotely([server.id]);
+      return;
+    }
+
+    await this.ensureServerPlacement(local, server, serverPath);
+    const adopted = await this.localFromView(server, serverPath);
+    const localPath = operation.originPath ?? local?.path ?? serverPath;
+    const status: UnsyncableRecord = {
+      path: serverPath,
+      reason: `kept ${serverPath}; your change was ${localPath}`,
+      nodeId: server.id,
+      kind: server.kind,
+    };
+    await this.store.mutate({
+      putNodes: [adopted],
+      dequeueOpIds: [operation.op_id],
+      putUnsyncable: [status],
+    });
+    this.applyNode(adopted);
+    this.unsyncableByPath.set(status.path, status);
   }
 
   private intentMatches(operation: QueuedOp, node: NodeView): boolean {
     if (operation.type === 'create') {
-      return node.id === operation.node_id && node.parent_id === (operation.parent_id ?? null)
-        && node.name === operation.name && node.kind === operation.kind;
+      return node.id === operation.node_id && node.parent_id === (operation.parent_id ?? null) &&
+        node.name === operation.name && node.kind === operation.kind;
     }
     if (operation.type === 'rename') return node.name === operation.name;
     if (operation.type === 'move') return node.parent_id === (operation.parent_id ?? null);
@@ -409,48 +509,64 @@ export class TreeSync {
 
   private async adoptFolder(operation: QueuedOp, serverFolder: NodeView): Promise<void> {
     const provisional = this.localNodes.get(operation.node_id);
-    if (provisional === undefined) return;
-    await this.store.dequeue(operation.op_id);
-    await this.store.deleteNode(provisional.id);
-    this.localNodes.delete(provisional.id);
-    this.index.delete(provisional.id);
-    await this.saveView(serverFolder, provisional.path);
-
-    for (const child of [...this.localNodes.values()]) {
-      if (child.parentId === provisional.id) {
-        await this.saveLocal({ ...child, parentId: serverFolder.id });
-      }
+    if (provisional === undefined) {
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      return;
     }
-    for (const queued of await this.store.queued()) {
-      if (queued.parent_id !== provisional.id) continue;
-      await this.store.dequeue(queued.op_id);
-      await this.store.enqueue({ ...queued, op_id: newId(), parent_id: serverFolder.id });
-    }
+    const serverLocal = await this.localFromView(serverFolder, provisional.path);
+    const children = [...this.localNodes.values()]
+      .filter((node) => node.parentId === provisional.id)
+      .map((node) => ({ ...node, parentId: serverFolder.id }));
+    const queued = await this.store.queued();
+    const replaced = queued.filter((candidate) => candidate.parent_id === provisional.id);
+    const replacements = replaced.map((candidate) => ({
+      ...candidate,
+      op_id: newId(),
+      parent_id: serverFolder.id,
+    }));
+    await this.store.mutate({
+      putNodes: [serverLocal, ...children],
+      deleteNodeIds: [provisional.id],
+      dequeueOpIds: [operation.op_id, ...replaced.map((candidate) => candidate.op_id)],
+      enqueueOps: replacements,
+    });
+    this.deleteNode(provisional.id);
+    this.applyNode(serverLocal);
+    for (const child of children) this.applyNode(child);
   }
 
   private async keepBothNotes(operation: QueuedOp, serverNote: NodeView): Promise<void> {
     const local = this.localNodes.get(operation.node_id);
-    if (local === undefined) return;
+    if (local === undefined) {
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      return;
+    }
     const renamed = await this.availableConflictPath(local.path);
     await this.adapter.rename(local.path, renamed);
-    await this.store.dequeue(operation.op_id);
-    await this.saveLocal({ ...local, path: renamed, name: baseName(renamed) });
-
     if (await this.adapter.stat(local.path) === null) await this.adapter.writeText(local.path, '');
-    await this.saveView(serverNote, local.path);
-    await this.docs.noteChangedRemotely([serverNote.id]);
-    await this.store.enqueue({
+    const conflictCopy = { ...local, path: renamed, name: baseName(renamed) };
+    const serverLocal = await this.localFromView(serverNote, local.path);
+    const retry: QueuedOp = {
       ...operation,
       op_id: newId(),
       name: baseName(renamed),
+      retryCount: 0,
+      originPath: renamed,
+    };
+    await this.store.mutate({
+      putNodes: [conflictCopy, serverLocal],
+      dequeueOpIds: [operation.op_id],
+      enqueueOps: [retry],
     });
+    this.applyNode(conflictCopy);
+    this.applyNode(serverLocal);
+    await this.docs.noteChangedRemotely([serverNote.id]);
   }
 
   private async availableConflictPath(path: string): Promise<string> {
     const parent = parentPath(path);
     const name = baseName(path);
-    const lower = nameKey(name);
-    const extension = lower.endsWith('.md') ? name.slice(-3) : '';
+    const extension = nameKey(name).endsWith('.md') ? name.slice(-3) : '';
     const stem = extension === '' ? name : name.slice(0, -3);
     let counter = 1;
     while (true) {
@@ -463,48 +579,141 @@ export class TreeSync {
     }
   }
 
-  private async applyEvents(events: FeedEvent[]): Promise<void> {
-    const contentIds: string[] = [];
-    const upserts = events
-      .filter((event): event is FeedEvent & { node: NodeView } => event.kind === 'node.upsert' && event.node !== null);
-    for (const node of orderParentsFirst(upserts.map((event) => event.node))) {
-      await this.applyUpsert(node);
+  private async drainDeferred(): Promise<void> {
+    while (true) {
+      const queued = await this.store.queued();
+      const blockedIds = new Set(queued.map((operation) => operation.node_id));
+      const blockedPaths = this.queuedPaths(queued);
+      const heldNodes = new Set<string>();
+      const records = await this.store.deferred();
+      for (const record of records) {
+        const event = record.event;
+        const eventPath = event.node === null ? null : this.pathForNode(event.node);
+        const blocked = blockedIds.has(event.node_id) || heldNodes.has(event.node_id) ||
+          eventPath !== null && blockedPaths.has(pathIdentity(eventPath));
+        if (blocked) {
+          heldNodes.add(event.node_id);
+          continue;
+        }
+        await this.applyDeferred(record);
+      }
+      if ((await this.store.deferred()).length >= records.length) return;
     }
-    for (const event of events) {
-      if (event.kind === 'node.removed') await this.applyRemoval(event.node_id);
-      if (event.kind === 'note.content' && !contentIds.includes(event.node_id)) contentIds.push(event.node_id);
-    }
-    if (contentIds.length > 0) await this.docs.noteChangedRemotely(contentIds);
   }
 
-  private async applyUpsert(node: NodeView): Promise<void> {
+  private async applyDeferred(record: DeferredRemote): Promise<void> {
+    const { event } = record;
+    if (event.kind === 'node.upsert') {
+      if (event.node === null) {
+        await this.store.mutate({ deleteDeferredKeys: [record.key] });
+      } else {
+        await this.applyUpsert(event.node, record.key);
+      }
+      return;
+    }
+    if (event.kind === 'node.removed') {
+      const local = this.localNodes.get(event.node_id);
+      if (local !== undefined && await this.adapter.stat(local.path) !== null) {
+        await this.adapter.trash(local.path);
+      }
+      await this.commitRemoval(event.node_id, undefined, true, record.key);
+      return;
+    }
+    await this.docs.noteChangedRemotely([event.node_id]);
+    await this.store.mutate({ deleteDeferredKeys: [record.key] });
+  }
+
+  private async applyUpsert(
+    node: NodeView,
+    deferredKey?: string,
+    force = false,
+    knownPaths?: Set<string>,
+  ): Promise<void> {
     const existing = this.localNodes.get(node.id);
-    if (existing !== undefined && node.revision <= existing.revision) return;
+    if (!force && existing !== undefined && node.revision <= existing.revision) {
+      if (deferredKey !== undefined) await this.store.mutate({ deleteDeferredKeys: [deferredKey] });
+      return;
+    }
     const desiredPath = this.pathForNode(node);
     if (desiredPath === null) return;
     if (existing !== undefined && existing.path !== desiredPath) {
-      if (await this.adapter.stat(existing.path) !== null) {
-        const occupied = await this.adapter.stat(desiredPath);
-        if (occupied !== null && nameKey(existing.path) !== nameKey(desiredPath)) return;
+      const sourceExists = knownPaths?.has(existing.path) ?? await this.adapter.stat(existing.path) !== null;
+      const targetExists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
+      if (sourceExists && (!targetExists || nameKey(existing.path) === nameKey(desiredPath))) {
         await this.adapter.rename(existing.path, desiredPath);
-        await this.repathSubtree(existing.path, desiredPath);
+        knownPaths?.delete(existing.path);
+        knownPaths?.add(desiredPath);
+      } else if (sourceExists && targetExists) {
+        return;
       }
-    } else if (existing === undefined && await this.adapter.stat(desiredPath) === null) {
-      await this.createRemoteEntry(node.kind, desiredPath);
+    } else if (existing === undefined) {
+      const exists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
+      if (!exists) {
+        await this.createRemoteEntry(node.kind, desiredPath);
+        knownPaths?.add(desiredPath);
+      }
     }
-    await this.saveView(node, desiredPath);
+    const local = await this.localFromView(node, desiredPath);
+    const mutation: TreeMutation = { putNodes: [local] };
+    if (deferredKey !== undefined) mutation.deleteDeferredKeys = [deferredKey];
+    await this.store.mutate(mutation);
+    this.applyNode(local);
+    this.removedHooks.delete(node.id);
   }
 
-  private async applyRemoval(nodeId: string): Promise<void> {
-    const local = this.localNodes.get(nodeId);
-    if (local !== undefined && await this.adapter.stat(local.path) !== null) {
-      await this.adapter.trash(local.path);
+  private async commitRemoval(
+    nodeId: string,
+    opId?: string,
+    notify = false,
+    deferredKey?: string,
+  ): Promise<void> {
+    const ids = this.subtreeIds(nodeId);
+    await this.store.mutate({
+      deleteNodeIds: [...ids],
+      dequeueOpIds: opId === undefined ? [] : [opId],
+      deleteDeferredKeys: deferredKey === undefined ? [] : [deferredKey],
+    });
+    for (const id of ids) {
+      const local = this.localNodes.get(id);
+      this.deleteNode(id);
+      if (local?.kind === 'note' && notify && !this.removedHooks.has(id)) {
+        this.removedHooks.add(id);
+        await this.docs.noteRemoved(id);
+      }
     }
-    await this.removeSubtree(nodeId, true);
-    if (!this.removedHooks.has(nodeId)) {
+    if (notify && !this.removedHooks.has(nodeId)) {
       this.removedHooks.add(nodeId);
       await this.docs.noteRemoved(nodeId);
     }
+  }
+
+  private subtreeIds(nodeId: string): Set<string> {
+    const ids = new Set([nodeId]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const node of this.localNodes.values()) {
+        if (node.parentId !== null && ids.has(node.parentId) && !ids.has(node.id)) {
+          ids.add(node.id);
+          changed = true;
+        }
+      }
+    }
+    return ids;
+  }
+
+  private async ensureServerPlacement(
+    local: LocalNode | undefined,
+    server: NodeView,
+    serverPath: string,
+  ): Promise<void> {
+    if (local !== undefined && local.path !== serverPath && await this.adapter.stat(local.path) !== null) {
+      if (await this.adapter.stat(serverPath) === null || nameKey(local.path) === nameKey(serverPath)) {
+        await this.adapter.rename(local.path, serverPath);
+        return;
+      }
+    }
+    if (await this.adapter.stat(serverPath) === null) await this.createRemoteEntry(server.kind, serverPath);
   }
 
   private async createRemoteEntry(kind: NodeKind, path: string): Promise<void> {
@@ -512,10 +721,37 @@ export class TreeSync {
     else if (kind === 'note') await this.adapter.writeText(path, '');
   }
 
-  private async drainPendingRemote(): Promise<void> {
-    if (this.pendingRemote.length === 0) return;
-    const events = this.pendingRemote.splice(0);
-    await this.applyEvents(events);
+  private async localFromView(node: NodeView, path: string): Promise<LocalNode> {
+    const stats = await this.adapter.stat(path);
+    const current = this.localNodes.get(node.id);
+    return {
+      id: node.id,
+      parentId: node.parent_id,
+      name: node.name,
+      kind: node.kind,
+      revision: node.revision,
+      path,
+      syncedSha256: node.text_sha256,
+      mtime: stats?.mtime ?? current?.mtime ?? 0,
+      size: stats?.size ?? current?.size ?? 0,
+    };
+  }
+
+  private applyNode(node: LocalNode): void {
+    this.localNodes.set(node.id, node);
+    this.index.set(node.id, node.path);
+  }
+
+  private deleteNode(id: string): void {
+    this.localNodes.delete(id);
+    this.index.delete(id);
+  }
+
+  private repathedNodes(from: string, to: string): LocalNode[] {
+    return [...this.localNodes.values()]
+      .filter((node) => node.path === from || node.path.startsWith(`${from}/`))
+      .sort((left, right) => left.path.length - right.path.length)
+      .map((node) => ({ ...node, path: `${to}${node.path.slice(from.length)}` }));
   }
 
   private pathForNode(node: NodeView): string | null {
@@ -531,7 +767,7 @@ export class TreeSync {
 
   private intentPath(operation: QueuedOp): string | null {
     const local = this.localNodes.get(operation.node_id);
-    if (local === undefined) return null;
+    if (local === undefined) return operation.originPath ?? null;
     if (operation.type === 'create') return local.path;
     if (operation.type === 'rename' && operation.name !== undefined && operation.name !== null) {
       return childPath(parentPath(local.path), operation.name);
@@ -545,59 +781,32 @@ export class TreeSync {
     return local.path;
   }
 
-  private async saveView(node: NodeView, path: string): Promise<void> {
-    const stats = await this.adapter.stat(path);
-    const current = this.localNodes.get(node.id);
-    await this.saveLocal({
-      id: node.id,
-      parentId: node.parent_id,
-      name: node.name,
-      kind: node.kind,
-      revision: node.revision,
-      path,
-      syncedSha256: node.text_sha256,
-      mtime: stats?.mtime ?? current?.mtime ?? 0,
-      size: stats?.size ?? current?.size ?? 0,
-    });
+  private queuedPaths(queued: readonly QueuedOp[]): Set<string> {
+    return new Set(queued.flatMap((operation) => {
+      const path = this.intentPath(operation);
+      return path === null ? [] : [pathIdentity(path)];
+    }));
   }
 
-  private async saveLocal(node: LocalNode): Promise<void> {
-    this.localNodes.set(node.id, node);
-    this.index.set(node.id, node.path);
-    await this.store.putNode(node);
+  private snapshotNodeBlocked(
+    node: NodeView,
+    snapshot: ReadonlyMap<string, NodeView>,
+    queuedIds: ReadonlySet<string>,
+  ): boolean {
+    let current: NodeView | undefined = node;
+    const seen = new Set<string>();
+    while (current !== undefined && !seen.has(current.id)) {
+      if (queuedIds.has(current.id)) return true;
+      seen.add(current.id);
+      current = current.parent_id === null ? undefined : snapshot.get(current.parent_id);
+    }
+    return false;
   }
 
-  private async repathSubtree(from: string, to: string): Promise<void> {
-    const affected = [...this.localNodes.values()]
-      .filter((node) => node.path === from || node.path.startsWith(`${from}/`))
-      .sort((left, right) => left.path.length - right.path.length);
-    for (const node of affected) {
-      await this.saveLocal({ ...node, path: `${to}${node.path.slice(from.length)}` });
-    }
-  }
-
-  private async removeSubtree(nodeId: string, notify: boolean): Promise<void> {
-    const ids = new Set([nodeId]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const node of this.localNodes.values()) {
-        if (node.parentId !== null && ids.has(node.parentId) && !ids.has(node.id)) {
-          ids.add(node.id);
-          changed = true;
-        }
-      }
-    }
-    for (const id of ids) {
-      const local = this.localNodes.get(id);
-      if (local?.kind === 'note' && notify && !this.removedHooks.has(id)) {
-        this.removedHooks.add(id);
-        await this.docs.noteRemoved(id);
-      }
-      this.localNodes.delete(id);
-      this.index.delete(id);
-      await this.store.deleteNode(id);
-    }
+  private unsyncableAt(path: string): UnsyncableRecord | null {
+    const identity = pathIdentity(path);
+    return [...this.unsyncableByPath.values()].find((record) =>
+      record.reason === 'invalid_name' && pathIdentity(record.path) === identity) ?? null;
   }
 
   private scheduleRetry(): void {
@@ -615,6 +824,15 @@ export class TreeSync {
     this.retryTimer = null;
     this.retryMs = INITIAL_RETRY_MS;
   }
+}
+
+function wireOperation(operation: QueuedOp): TreeOp {
+  const { retryCount: _retryCount, originPath: _originPath, ...wire } = operation;
+  return wire;
+}
+
+function deferredEvent(key: string, event: FeedEvent): DeferredRemote {
+  return { key, event };
 }
 
 function baseName(path: string): string {
@@ -645,4 +863,3 @@ function orderParentsFirst(nodes: NodeView[]): NodeView[] {
   };
   return [...nodes].sort((left, right) => depth(left) - depth(right));
 }
-

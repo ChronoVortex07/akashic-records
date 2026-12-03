@@ -8,7 +8,7 @@ import {
   type FeedClientStatus,
   type WebSocketLike,
 } from '../src/sync/feed';
-import { openLocalStore } from '../src/sync/store';
+import { openLocalStore, type LocalStore } from '../src/sync/store';
 
 const VAULT_ID = '10101010101010101010101010101010';
 const NOTE_ID = '20202020202020202020202020202020';
@@ -76,10 +76,15 @@ const apiWith = (pages: FeedPage[] = []): FeedApi & {
   getFeed: vi.fn(async () => pages.shift() ?? { events: [], last_seq: 0, reset: false }),
 });
 
+const commitPage = (store: LocalStore) =>
+  async (_events: FeedEvent[], _reset: boolean, cursor: number): Promise<void> => {
+    await store.mutate({ cursor });
+  };
+
 describe('FeedClient HTTP catch-up', () => {
   it('pages until caught up and stores the cursor', async () => {
     const store = await makeStore();
-    await store.setCursor(2);
+    await store.mutate({ cursor: 2 });
     const api = apiWith([
       { events: [event(3), event(4)], last_seq: 4, reset: false },
       { events: [event(5)], last_seq: 5, reset: false },
@@ -92,8 +97,9 @@ describe('FeedClient HTTP catch-up', () => {
       vaultId: VAULT_ID,
       wsUrl: 'wss://service.test/feed/ws',
       openSocket: () => new FakeSocket(),
-      onEvents: async (events, reset) => {
+      onEvents: async (events, reset, cursor) => {
         received.push({ events, reset });
+        await store.mutate({ cursor });
       },
       now: () => 1_000,
     });
@@ -120,9 +126,10 @@ describe('FeedClient HTTP catch-up', () => {
       vaultId: VAULT_ID,
       wsUrl: 'wss://service.test/feed/ws',
       openSocket: () => new FakeSocket(),
-      onEvents: async (_events, reset) => {
+      onEvents: async (_events, reset, cursor) => {
         expect(reset).toBe(true);
         cursorsSeen.push(await store.cursor());
+        await store.mutate({ cursor });
       },
       now: () => 1_000,
     });
@@ -162,7 +169,7 @@ describe('FeedClient WebSocket lifecycle', () => {
         opened.push({ url, protocols: [...protocols] });
         return socket;
       },
-      onEvents: vi.fn(async () => undefined),
+      onEvents: commitPage(store),
       now: () => 1_000,
     });
 
@@ -191,7 +198,7 @@ describe('FeedClient WebSocket lifecycle', () => {
       vaultId: VAULT_ID,
       wsUrl: 'wss://service.test/feed/ws',
       openSocket: () => socket,
-      onEvents: vi.fn(async () => undefined),
+      onEvents: commitPage(store),
       now: () => 1_000,
     });
     client.start();
@@ -216,7 +223,7 @@ describe('FeedClient WebSocket lifecycle', () => {
       vaultId: VAULT_ID,
       wsUrl: 'wss://service.test/feed/ws',
       openSocket: () => { throw new Error('socket unavailable'); },
-      onEvents: vi.fn(async () => undefined),
+      onEvents: commitPage(store),
       now: () => 1_000,
     });
 
@@ -246,7 +253,7 @@ describe('FeedClient WebSocket lifecycle', () => {
         sockets.push(socket);
         return socket;
       },
-      onEvents: vi.fn(async () => undefined),
+      onEvents: commitPage(store),
       now: () => 1_000,
       onStatus: (status) => statuses.push(status),
     });
@@ -286,7 +293,7 @@ describe('FeedClient WebSocket lifecycle', () => {
         sockets.push(socket);
         return socket;
       },
-      onEvents: vi.fn(async () => undefined),
+      onEvents: commitPage(store),
       now: () => 1_000,
     });
     client.start();
@@ -321,7 +328,7 @@ describe('FeedClient WebSocket lifecycle', () => {
         sockets.push(socket);
         return socket;
       },
-      onEvents: vi.fn(async () => undefined),
+      onEvents: commitPage(store),
       now: () => time,
     });
     client.start();
@@ -329,6 +336,8 @@ describe('FeedClient WebSocket lifecycle', () => {
 
     for (const code of [4409, 1013, 1011]) {
       const current = sockets.at(-1)!;
+      current.open();
+      await tick();
       current.serverClose(code);
       time += 1_000;
       await vi.runOnlyPendingTimersAsync();
@@ -339,6 +348,84 @@ describe('FeedClient WebSocket lifecycle', () => {
       await vi.runOnlyPendingTimersAsync();
       expect(sockets).toHaveLength(count);
     }
+    client.stop();
+  });
+
+  it('backs off instead of immediately looping when the target stays ahead', async () => {
+    const store = await makeStore();
+    const api = apiWith();
+    const socket = new FakeSocket();
+    const client = new FeedClient({
+      api,
+      store,
+      vaultId: VAULT_ID,
+      wsUrl: 'wss://service.test/feed/ws',
+      openSocket: () => socket,
+      onEvents: commitPage(store),
+      now: () => 1_000,
+      random: () => 0.5,
+    });
+    client.start();
+    await tick();
+    socket.open();
+    await client.catchUp();
+    await tick();
+    const baseline = api.getFeed.mock.calls.length;
+
+    socket.message({ type: 'seq', seq: 10 });
+    await client.catchUp();
+    expect(api.getFeed).toHaveBeenCalledTimes(baseline + 1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(api.getFeed).toHaveBeenCalledTimes(baseline + 1);
+    await vi.advanceTimersByTimeAsync(1);
+    await tick();
+    expect(api.getFeed).toHaveBeenCalledTimes(baseline + 2);
+    await tick();
+    await vi.runOnlyPendingTimersAsync();
+    await tick();
+    expect(api.getFeed).toHaveBeenCalledTimes(baseline + 3);
+    client.stop();
+  });
+
+  it('keeps increasing reconnect backoff when opened sockets close before catch-up', async () => {
+    const store = await makeStore();
+    const api = apiWith();
+    api.getFeed.mockRejectedValue(new Error('catch-up failed'));
+    const sockets: FakeSocket[] = [];
+    const client = new FeedClient({
+      api,
+      store,
+      vaultId: VAULT_ID,
+      wsUrl: 'wss://service.test/feed/ws',
+      openSocket: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onEvents: commitPage(store),
+      now: () => 1_000,
+      random: () => 0.5,
+    });
+    client.start();
+    await tick();
+
+    sockets[0]!.open();
+    await tick();
+    sockets[0]!.serverClose(1013);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await tick();
+    expect(sockets).toHaveLength(2);
+
+    sockets[1]!.open();
+    await tick();
+    sockets[1]!.serverClose(1011);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await tick();
+    expect(sockets).toHaveLength(3);
     client.stop();
   });
 });

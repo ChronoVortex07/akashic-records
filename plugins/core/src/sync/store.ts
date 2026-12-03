@@ -1,4 +1,4 @@
-import { parseTreeOp, type NodeKind, type TreeOp } from './contract';
+import { parseFeedEvent, parseTreeOp, type FeedEvent, type NodeKind, type TreeOp } from './contract';
 
 export interface Binding {
   serviceUrl: string;
@@ -20,7 +20,34 @@ export interface LocalNode {
   size: number;
 }
 
-export type QueuedOp = TreeOp;
+export type QueuedOp = TreeOp & {
+  retryCount?: number;
+  originPath?: string;
+};
+
+export interface DeferredRemote {
+  key: string;
+  event: FeedEvent;
+}
+
+export interface UnsyncableRecord {
+  path: string;
+  reason: string;
+  nodeId: string;
+  kind: NodeKind;
+}
+
+export interface TreeMutation {
+  putNodes?: readonly LocalNode[];
+  deleteNodeIds?: readonly string[];
+  enqueueOps?: readonly QueuedOp[];
+  dequeueOpIds?: readonly string[];
+  putDeferred?: readonly DeferredRemote[];
+  deleteDeferredKeys?: readonly string[];
+  putUnsyncable?: readonly UnsyncableRecord[];
+  deleteUnsyncablePaths?: readonly string[];
+  cursor?: number;
+}
 
 export type LocalStoreErrorKind = 'corrupt' | 'invalid_argument';
 
@@ -35,13 +62,11 @@ export interface LocalStore {
   getBinding(): Promise<Binding | null>;
   setBinding(binding: Binding | null): Promise<void>;
   nodes(): Promise<LocalNode[]>;
-  putNode(node: LocalNode): Promise<void>;
-  deleteNode(id: string): Promise<void>;
-  enqueue(op: QueuedOp): Promise<void>;
   queued(): Promise<QueuedOp[]>;
-  dequeue(opId: string): Promise<void>;
+  deferred(): Promise<DeferredRemote[]>;
+  unsyncable(): Promise<UnsyncableRecord[]>;
   cursor(): Promise<number>;
-  setCursor(sequence: number): Promise<void>;
+  mutate(mutation: TreeMutation): Promise<void>;
   appendUpdate(nodeId: string, update: Uint8Array): Promise<void>;
   updates(nodeId: string): Promise<Uint8Array[]>;
   compact(nodeId: string, state: Uint8Array): Promise<void>;
@@ -49,10 +74,12 @@ export interface LocalStore {
   clear(): Promise<void>;
 }
 
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const META = 'meta';
 const NODES = 'nodes';
 const QUEUE = 'queue';
+const DEFERRED = 'deferred';
+const UNSYNCABLE = 'unsyncable';
 const UPDATES = 'updates';
 const OP_ID = 'op_id';
 const NODE_ID = 'node_id';
@@ -65,8 +92,12 @@ interface MetaRecord {
 interface QueueRecord {
   sequence?: number;
   op_id: string;
-  op: QueuedOp;
+  op: TreeOp;
+  retry_count?: number;
+  origin_path?: string;
 }
+
+type DeferredRecord = DeferredRemote;
 
 interface UpdateRecord {
   sequence?: number;
@@ -104,24 +135,6 @@ class IndexedDbLocalStore implements LocalStore {
     return stored;
   }
 
-  async putNode(node: LocalNode): Promise<void> {
-    const transaction = this.database.transaction(NODES, 'readwrite');
-    transaction.objectStore(NODES).put(node);
-    await transactionDone(transaction);
-  }
-
-  async deleteNode(id: string): Promise<void> {
-    const transaction = this.database.transaction(NODES, 'readwrite');
-    transaction.objectStore(NODES).delete(id);
-    await transactionDone(transaction);
-  }
-
-  async enqueue(op: QueuedOp): Promise<void> {
-    const transaction = this.database.transaction(QUEUE, 'readwrite');
-    transaction.objectStore(QUEUE).add({ op_id: op.op_id, op } satisfies QueueRecord);
-    await transactionDone(transaction);
-  }
-
   async queued(): Promise<QueuedOp[]> {
     const transaction = this.database.transaction(QUEUE, 'readonly');
     const stored = await requestResult(transaction.objectStore(QUEUE).getAll());
@@ -132,19 +145,40 @@ class IndexedDbLocalStore implements LocalStore {
       if (!isObject(record) || typeof record.op_id !== 'string') throw invalidStoredValue('operation queue');
       const operation = parseTreeOp(record.op);
       if (!operation.ok || operation.value.op_id !== record.op_id) throw invalidStoredValue('operation queue');
-      operations.push(operation.value);
+      if (record.retry_count !== undefined && !isRetryCount(record.retry_count)) {
+        throw invalidStoredValue('operation queue');
+      }
+      if (record.origin_path !== undefined && typeof record.origin_path !== 'string') {
+        throw invalidStoredValue('operation queue');
+      }
+      const queued: QueuedOp = operation.value;
+      if (record.retry_count !== undefined) queued.retryCount = record.retry_count;
+      if (record.origin_path !== undefined) queued.originPath = record.origin_path;
+      operations.push(queued);
     }
     return operations;
   }
 
-  async dequeue(opId: string): Promise<void> {
-    const transaction = this.database.transaction(QUEUE, 'readwrite');
-    const store = transaction.objectStore(QUEUE);
-    const keyRequest = store.index(OP_ID).getKey(opId);
-    keyRequest.onsuccess = () => {
-      if (keyRequest.result !== undefined) store.delete(keyRequest.result);
-    };
+  async deferred(): Promise<DeferredRemote[]> {
+    const transaction = this.database.transaction(DEFERRED, 'readonly');
+    const stored = await requestResult(transaction.objectStore(DEFERRED).getAll());
     await transactionDone(transaction);
+    if (!Array.isArray(stored) || !stored.every(isDeferredRecord)) {
+      throw invalidStoredValue('deferred remote events');
+    }
+    return stored
+      .map(({ key, event }) => ({ key, event }))
+      .sort((left, right) => left.event.seq - right.event.seq || left.key.localeCompare(right.key));
+  }
+
+  async unsyncable(): Promise<UnsyncableRecord[]> {
+    const transaction = this.database.transaction(UNSYNCABLE, 'readonly');
+    const stored = await requestResult(transaction.objectStore(UNSYNCABLE).getAll());
+    await transactionDone(transaction);
+    if (!Array.isArray(stored) || !stored.every(isUnsyncableRecord)) {
+      throw invalidStoredValue('unsyncable status');
+    }
+    return stored;
   }
 
   async cursor(): Promise<number> {
@@ -154,12 +188,39 @@ class IndexedDbLocalStore implements LocalStore {
     return record.value;
   }
 
-  async setCursor(sequence: number): Promise<void> {
-    if (!isCursor(sequence)) {
+  async mutate(mutation: TreeMutation): Promise<void> {
+    if (mutation.cursor !== undefined && !isCursor(mutation.cursor)) {
       throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
     }
-    const transaction = this.database.transaction(META, 'readwrite');
-    transaction.objectStore(META).put({ key: 'cursor', value: sequence } satisfies MetaRecord);
+    const transaction = this.database.transaction(
+      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE],
+      'readwrite',
+    );
+    const nodes = transaction.objectStore(NODES);
+    const queue = transaction.objectStore(QUEUE);
+    const deferred = transaction.objectStore(DEFERRED);
+    const unsyncable = transaction.objectStore(UNSYNCABLE);
+
+    for (const node of mutation.putNodes ?? []) nodes.put(node);
+    for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
+    for (const opId of mutation.dequeueOpIds ?? []) deleteQueued(queue, opId);
+    for (const operation of mutation.enqueueOps ?? []) {
+      const { retryCount, originPath, ...op } = operation;
+      const record: QueueRecord = { op_id: op.op_id, op };
+      if (retryCount !== undefined) record.retry_count = retryCount;
+      if (originPath !== undefined) record.origin_path = originPath;
+      queue.add(record);
+    }
+    for (const record of mutation.putDeferred ?? []) deferred.put(record);
+    for (const key of mutation.deleteDeferredKeys ?? []) deferred.delete(key);
+    for (const record of mutation.putUnsyncable ?? []) unsyncable.put(record);
+    for (const path of mutation.deleteUnsyncablePaths ?? []) unsyncable.delete(path);
+    if (mutation.cursor !== undefined) {
+      transaction.objectStore(META).put({
+        key: 'cursor',
+        value: mutation.cursor,
+      } satisfies MetaRecord);
+    }
     await transactionDone(transaction);
   }
 
@@ -192,10 +253,15 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   async clear(): Promise<void> {
-    const transaction = this.database.transaction([META, NODES, QUEUE, UPDATES], 'readwrite');
+    const transaction = this.database.transaction(
+      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, UPDATES],
+      'readwrite',
+    );
     transaction.objectStore(META).clear();
     transaction.objectStore(NODES).clear();
     transaction.objectStore(QUEUE).clear();
+    transaction.objectStore(DEFERRED).clear();
+    transaction.objectStore(UNSYNCABLE).clear();
     transaction.objectStore(UPDATES).clear();
     await transactionDone(transaction);
   }
@@ -215,12 +281,22 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
     const request = idb.open(name, DATABASE_VERSION);
     request.onupgradeneeded = () => {
       const database = request.result;
-      database.createObjectStore(META, { keyPath: 'key' });
-      database.createObjectStore(NODES, { keyPath: 'id' });
-      const queue = database.createObjectStore(QUEUE, { keyPath: 'sequence', autoIncrement: true });
-      queue.createIndex(OP_ID, OP_ID, { unique: true });
-      const updates = database.createObjectStore(UPDATES, { keyPath: 'sequence', autoIncrement: true });
-      updates.createIndex(NODE_ID, NODE_ID);
+      if (!database.objectStoreNames.contains(META)) database.createObjectStore(META, { keyPath: 'key' });
+      if (!database.objectStoreNames.contains(NODES)) database.createObjectStore(NODES, { keyPath: 'id' });
+      if (!database.objectStoreNames.contains(QUEUE)) {
+        const queue = database.createObjectStore(QUEUE, { keyPath: 'sequence', autoIncrement: true });
+        queue.createIndex(OP_ID, OP_ID, { unique: true });
+      }
+      if (!database.objectStoreNames.contains(DEFERRED)) {
+        database.createObjectStore(DEFERRED, { keyPath: 'key' });
+      }
+      if (!database.objectStoreNames.contains(UNSYNCABLE)) {
+        database.createObjectStore(UNSYNCABLE, { keyPath: 'path' });
+      }
+      if (!database.objectStoreNames.contains(UPDATES)) {
+        const updates = database.createObjectStore(UPDATES, { keyPath: 'sequence', autoIncrement: true });
+        updates.createIndex(NODE_ID, NODE_ID);
+      }
     };
     request.onerror = () => reject(request.error ?? new Error('Could not open local sync storage'));
     request.onblocked = () => reject(new Error('Local sync storage upgrade was blocked'));
@@ -254,6 +330,13 @@ function replaceUpdates(store: IDBObjectStore, nodeId: string, state: Uint8Array
   };
 }
 
+function deleteQueued(store: IDBObjectStore, opId: string): void {
+  const keyRequest = store.index(OP_ID).getKey(opId);
+  keyRequest.onsuccess = () => {
+    if (keyRequest.result !== undefined) store.delete(keyRequest.result);
+  };
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -282,6 +365,24 @@ function isLocalNode(value: unknown): value is LocalNode {
 
 function isUpdateRecord(value: unknown): value is UpdateRecord {
   return isObject(value) && typeof value.node_id === 'string' && value.update instanceof Uint8Array;
+}
+
+function isDeferredRecord(value: unknown): value is DeferredRecord {
+  if (!isObject(value) || typeof value.key !== 'string') return false;
+  const event = parseFeedEvent(value.event);
+  return event.ok;
+}
+
+function isUnsyncableRecord(value: unknown): value is UnsyncableRecord {
+  return isObject(value) &&
+    typeof value.path === 'string' &&
+    typeof value.reason === 'string' &&
+    typeof value.nodeId === 'string' &&
+    (value.kind === 'folder' || value.kind === 'note' || value.kind === 'file');
+}
+
+function isRetryCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isCursor(value: unknown): value is number {

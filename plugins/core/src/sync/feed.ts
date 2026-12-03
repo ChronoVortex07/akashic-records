@@ -44,12 +44,13 @@ interface FeedClientDeps {
   vaultId: string;
   wsUrl: string;
   openSocket: (url: string, protocols: string[]) => WebSocketLike;
-  onEvents: (events: FeedEvent[], reset: boolean) => Promise<void> | void;
+  onEvents: (events: FeedEvent[], reset: boolean, cursor: number) => Promise<void> | void;
   now: () => number;
+  random?: () => number;
   onStatus?: (status: FeedClientStatus) => void;
 }
 
-/** Uses WebSocket sequence notifications while keeping HTTP as the durable source of feed events. */
+/** Uses WebSocket notifications while HTTP pages remain the durable event source. */
 export class FeedClient {
   status: FeedClientStatus = 'stopped';
   private readonly api: FeedApi;
@@ -58,14 +59,16 @@ export class FeedClient {
   private readonly wsUrl: string;
   private readonly openSocket: FeedClientDeps['openSocket'];
   private readonly onEvents: FeedClientDeps['onEvents'];
-  private readonly now: () => number;
+  private readonly random: () => number;
   private readonly onStatus?: (status: FeedClientStatus) => void;
   private running = false;
   private socket: WebSocketLike | null = null;
   private token: string | null = null;
   private unauthorizedCloses = 0;
   private retryMs = INITIAL_RETRY_MS;
+  private catchUpRetryMs = INITIAL_RETRY_MS;
   private reconnectTimer: number | null = null;
+  private catchUpTimer: number | null = null;
   private pollTimer: number | null = null;
   private catchingUp: Promise<void> | null = null;
   private targetSequence: number | null = null;
@@ -77,7 +80,7 @@ export class FeedClient {
     this.wsUrl = deps.wsUrl;
     this.openSocket = deps.openSocket;
     this.onEvents = deps.onEvents;
-    this.now = deps.now;
+    this.random = deps.random ?? Math.random;
     this.onStatus = deps.onStatus;
   }
 
@@ -91,6 +94,7 @@ export class FeedClient {
   stop(): void {
     this.running = false;
     this.clearReconnect();
+    this.clearCatchUpRetry();
     this.stopPolling();
     const socket = this.socket;
     this.socket = null;
@@ -99,13 +103,22 @@ export class FeedClient {
   }
 
   catchUp(): Promise<void> {
-    this.catchingUp ??= this.runCatchUp().finally(() => {
-      this.catchingUp = null;
-      if (this.running && this.targetSequence !== null) {
-        void this.catchUp().catch(() => undefined);
-      }
-    });
-    return this.catchingUp;
+    if (this.catchingUp !== null) return this.catchingUp;
+    let tracked: Promise<void>;
+    tracked = this.runCatchUp()
+      .then((caughtUp) => {
+        if (caughtUp) this.catchUpCompleted();
+        else this.scheduleCatchUpRetry();
+      })
+      .catch((error: unknown) => {
+        this.scheduleCatchUpRetry();
+        throw error;
+      })
+      .finally(() => {
+        if (this.catchingUp === tracked) this.catchingUp = null;
+      });
+    this.catchingUp = tracked;
+    return tracked;
   }
 
   private async connect(): Promise<void> {
@@ -132,7 +145,6 @@ export class FeedClient {
     this.socket = socket;
     socket.onopen = () => {
       if (!this.running || this.socket !== socket) return;
-      this.retryMs = INITIAL_RETRY_MS;
       this.clearReconnect();
       this.stopPolling();
       this.setStatus('connected');
@@ -142,7 +154,6 @@ export class FeedClient {
       if (!this.running || this.socket !== socket) return;
       const sequence = sequenceMessage(message.data);
       if (sequence === null) return;
-      this.unauthorizedCloses = 0;
       this.targetSequence = Math.max(this.targetSequence ?? 0, sequence);
       void this.catchUp().catch(() => undefined);
     };
@@ -188,7 +199,7 @@ export class FeedClient {
     this.setStatus('offline');
     this.startPolling();
     if (this.reconnectTimer !== null) return;
-    const delay = jitter(this.retryMs, this.now());
+    const delay = jitter(this.retryMs, this.random());
     this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -196,23 +207,45 @@ export class FeedClient {
     }, delay);
   }
 
-  private async runCatchUp(): Promise<void> {
+  private async runCatchUp(): Promise<boolean> {
     let cursor = await this.store.cursor();
     while (true) {
       const previousCursor = cursor;
       const page = await this.api.getFeed(this.vaultId, cursor);
-      if (page.reset || page.events.length > 0) await this.onEvents(page.events, page.reset);
-      if (page.last_seq > cursor) {
-        cursor = page.last_seq;
-        await this.store.setCursor(cursor);
+      if (page.reset || page.events.length > 0 || page.last_seq > cursor) {
+        await this.onEvents(page.events, page.reset, page.last_seq);
       }
+      cursor = await this.store.cursor();
       const target = this.targetSequence;
       if (target !== null && cursor >= target) {
         this.targetSequence = null;
-        return;
+        return true;
       }
-      if (page.events.length === 0 || cursor <= previousCursor) return;
+      if (page.events.length === 0 || cursor <= previousCursor) return target === null;
     }
+  }
+
+  private catchUpCompleted(): void {
+    this.clearCatchUpRetry();
+    this.catchUpRetryMs = INITIAL_RETRY_MS;
+    if (!this.running || this.status !== 'connected' || this.socket?.readyState !== 1) return;
+    this.retryMs = INITIAL_RETRY_MS;
+    this.unauthorizedCloses = 0;
+  }
+
+  private scheduleCatchUpRetry(): void {
+    if (!this.running || this.catchUpTimer !== null) return;
+    const delay = jitter(this.catchUpRetryMs, this.random());
+    this.catchUpRetryMs = Math.min(MAX_RETRY_MS, this.catchUpRetryMs * 2);
+    this.catchUpTimer = window.setTimeout(() => {
+      this.catchUpTimer = null;
+      void this.catchUp().catch(() => undefined);
+    }, delay);
+  }
+
+  private clearCatchUpRetry(): void {
+    if (this.catchUpTimer !== null) window.clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = null;
   }
 
   private startPolling(): void {
@@ -236,6 +269,7 @@ export class FeedClient {
     this.running = false;
     this.socket = null;
     this.clearReconnect();
+    this.clearCatchUpRetry();
     this.stopPolling();
     this.setStatus('signed-out');
   }
@@ -258,14 +292,13 @@ function sequenceMessage(data: unknown): number | null {
   }
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const message = value as Record<string, unknown>;
-  return message.type === 'seq' && typeof message.seq === 'number'
-    && Number.isSafeInteger(message.seq) && message.seq >= 0
+  return message.type === 'seq' && typeof message.seq === 'number' &&
+    Number.isSafeInteger(message.seq) && message.seq >= 0
     ? message.seq
     : null;
 }
 
-function jitter(base: number, now: number): number {
-  const fraction = Math.abs(Math.trunc(now)) % 501;
-  return Math.max(1, Math.round(base * (0.75 + fraction / 1_000)));
+function jitter(base: number, entropy: number): number {
+  const fraction = Number.isFinite(entropy) ? Math.min(1, Math.max(0, entropy)) : 0.5;
+  return Math.max(1, Math.round(base * (0.75 + fraction / 2)));
 }
-

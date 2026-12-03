@@ -101,18 +101,20 @@ describe('TreeSync local operation queue', () => {
       getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
       applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => {
         calls.push(ops);
-        expect(await store.queued()).toEqual(ops);
+        expect((await store.queued()).map(
+          ({ retryCount: _retryCount, originPath: _originPath, ...wire }) => wire,
+        )).toEqual(ops);
         if (attempt++ === 0) throw new Error('offline');
         return { results: ops.map((op) => okFor(op)) };
       }),
     };
     const { tree, docs } = makeTree(api, store, adapter);
 
-    await tree.onLocalChange({ type: 'create', path: 'Note.md' });
+    await tree.onLocalChange({ type: 'create', path: 'Note.md', kind: 'file' });
     const queued = await store.queued();
     expect(queued).toHaveLength(1);
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toEqual(queued);
+    expect(calls[0]).toEqual(queued.map(({ retryCount: _retryCount, originPath: _originPath, ...wire }) => wire));
 
     await tree.flush();
 
@@ -124,7 +126,7 @@ describe('TreeSync local operation queue', () => {
 
   it('case-only rename round trips', async () => {
     const store = await makeStore();
-    await store.putNode(localNode({ name: 'note.md', path: 'note.md' }));
+    await store.mutate({ putNodes: [localNode({ name: 'note.md', path: 'note.md' })] });
     const adapter = new MemoryVault({ 'note.md': 'text' });
     await adapter.rename('note.md', 'Note.md');
     adapter.calls.splice(0);
@@ -138,7 +140,7 @@ describe('TreeSync local operation queue', () => {
     };
     const { tree } = makeTree(api, store, adapter);
 
-    await tree.onLocalChange({ type: 'rename', oldPath: 'note.md', path: 'Note.md' });
+    await tree.onLocalChange({ type: 'rename', oldPath: 'note.md', path: 'Note.md', kind: 'file' });
     expect(sent).toMatchObject([{ type: 'rename', node_id: NOTE_ID, name: 'Note.md' }]);
 
     await tree.applyRemote([{
@@ -154,7 +156,7 @@ describe('TreeSync local operation queue', () => {
 
   it('re-applies a conflicting rename once on the current revision with a fresh operation id', async () => {
     const store = await makeStore();
-    await store.putNode(localNode({ name: 'Before.md', path: 'Before.md' }));
+    await store.mutate({ putNodes: [localNode({ name: 'Before.md', path: 'Before.md' })] });
     const adapter = new MemoryVault({ 'Before.md': 'text' });
     await adapter.rename('Before.md', 'Local.md');
     const sent: TreeOp[] = [];
@@ -207,23 +209,23 @@ describe('TreeSync local operation queue', () => {
       size: 0,
     });
     const child = localNode({ id: CHILD_ID, parentId: FOLDER_ID, name: 'Child.md', path: 'Shared/Child.md' });
-    await store.putNode(provisionalFolder);
-    await store.putNode(child);
-    await store.enqueue({
-      op_id: '70707070707070707070707070707070',
-      type: 'create',
-      node_id: FOLDER_ID,
-      parent_id: null,
-      name: 'Shared',
-      kind: 'folder',
-    });
-    await store.enqueue({
-      op_id: '80808080808080808080808080808080',
-      type: 'create',
-      node_id: CHILD_ID,
-      parent_id: FOLDER_ID,
-      name: 'Child.md',
-      kind: 'note',
+    await store.mutate({
+      putNodes: [provisionalFolder, child],
+      enqueueOps: [{
+        op_id: '70707070707070707070707070707070',
+        type: 'create',
+        node_id: FOLDER_ID,
+        parent_id: null,
+        name: 'Shared',
+        kind: 'folder',
+      }, {
+        op_id: '80808080808080808080808080808080',
+        type: 'create',
+        node_id: CHILD_ID,
+        parent_id: FOLDER_ID,
+        name: 'Child.md',
+        kind: 'note',
+      }],
     });
     const adapter = new MemoryVault({ 'Shared/Child.md': 'child' });
     const batches: TreeOp[][] = [];
@@ -283,7 +285,7 @@ describe('TreeSync local operation queue', () => {
     };
     const { tree } = makeTree(api, store, adapter);
 
-    await tree.onLocalChange({ type: 'create', path: 'Note.md' });
+    await tree.onLocalChange({ type: 'create', path: 'Note.md', kind: 'file' });
 
     expect(sent.map((op) => op.name)).toEqual(['Note.md', 'Note (from Phone).md']);
     expect(adapter.calls).toContainEqual({
@@ -300,7 +302,7 @@ describe('TreeSync local operation queue', () => {
     const store = await makeStore();
     for (let index = 0; index < 101; index++) {
       const suffix = index.toString(16).padStart(32, '0');
-      await store.enqueue({ op_id: suffix, type: 'delete', node_id: suffix });
+      await store.mutate({ enqueueOps: [{ op_id: suffix, type: 'delete', node_id: suffix }] });
     }
     const sizes: number[] = [];
     const api: TreeApi = {
@@ -322,6 +324,7 @@ describe('TreeSync local operation queue', () => {
     const store = await makeStore();
     const adapter = new MemoryVault({
       'photo.png': 'binary-ish',
+      README: 'extensionless',
       'bad:name.md': 'invalid',
     });
     const api: TreeApi = {
@@ -334,6 +337,10 @@ describe('TreeSync local operation queue', () => {
       { type: 'modify', path: 'photo.png', kind: 'file' },
       { type: 'rename', oldPath: 'old.png', path: 'photo.png', kind: 'file' },
       { type: 'delete', path: 'photo.png', kind: 'file' },
+      { type: 'create', path: 'README', kind: 'file' },
+      { type: 'modify', path: 'README', kind: 'file' },
+      { type: 'rename', oldPath: 'OLD', path: 'README', kind: 'file' },
+      { type: 'delete', path: 'README', kind: 'file' },
       { type: 'create', path: 'bad:name.md', kind: 'file' },
       { type: 'modify', path: 'bad:name.md', kind: 'file' },
       { type: 'rename', oldPath: 'old.md', path: 'bad:name.md', kind: 'file' },
@@ -346,18 +353,141 @@ describe('TreeSync local operation queue', () => {
     expect(adapter.calls).toEqual([]);
     expect(api.applyOps).not.toHaveBeenCalled();
   });
+
+  it('does not expose local metadata when the atomic node-and-queue commit fails', async () => {
+    const durable = await makeStore();
+    let fail = true;
+    const store = new Proxy(durable, {
+      get(target, property, receiver) {
+        if (property === 'mutate') {
+          return async (mutation: Parameters<LocalStore['mutate']>[0]) => {
+            if (fail) throw new Error('simulated transaction abort');
+            await durable.mutate(mutation);
+          };
+        }
+        const value: unknown = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const adapter = new MemoryVault({ 'Crash.md': 'text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async () => { throw new Error('offline'); }),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await expect(tree.onLocalChange({ type: 'create', path: 'Crash.md', kind: 'file' }))
+      .rejects.toThrow('simulated transaction abort');
+    expect(await durable.nodes()).toEqual([]);
+    expect(await durable.queued()).toEqual([]);
+
+    fail = false;
+    await tree.onLocalChange({ type: 'create', path: 'Crash.md', kind: 'file' });
+    expect(await durable.nodes()).toHaveLength(1);
+    expect(await durable.queued()).toHaveLength(1);
+  });
+
+  it('persists invalid-name status, leaves the file, and retries only after rename', async () => {
+    const store = await makeStore();
+    const adapter = new MemoryVault({ 'Rejected.md': 'local' });
+    const seen: TreeOp[] = [];
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => {
+        seen.push(...ops);
+        return {
+          results: ops.map((operation) => seen.length === 1
+            ? { op_id: operation.op_id, status: 'invalid_name' as const, node: null }
+            : okFor(operation)),
+        };
+      }),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.onLocalChange({ type: 'create', path: 'Rejected.md', kind: 'file' });
+    expect(await adapter.readText('Rejected.md')).toBe('local');
+    expect(await store.unsyncable()).toEqual([
+      expect.objectContaining({ path: 'Rejected.md', reason: 'invalid_name' }),
+    ]);
+
+    adapter.calls.splice(0);
+    await tree.onLocalChange({ type: 'create', path: 'Rejected.md', kind: 'file' });
+    expect(seen).toHaveLength(1);
+    expect(adapter.calls).toEqual([]);
+
+    await adapter.rename('Rejected.md', 'Accepted.md');
+    await tree.onLocalChange({
+      type: 'rename',
+      oldPath: 'Rejected.md',
+      path: 'Accepted.md',
+      kind: 'file',
+    });
+    expect(seen.at(-1)).toMatchObject({ type: 'create', name: 'Accepted.md' });
+    expect(await store.unsyncable()).toEqual([]);
+  });
 });
 
 describe('TreeSync remote reconciliation', () => {
+  it('reopens and replays a deferred page after an offline acknowledgement', async () => {
+    const idb = new IDBFactory();
+    const databaseName = 'tree-sync-deferred-restart';
+    const firstStore = await openLocalStore(databaseName, idb);
+    await firstStore.mutate({
+      putNodes: [localNode({ name: 'Local.md', path: 'Local.md' })],
+      enqueueOps: [{
+        op_id: '91919191919191919191919191919191',
+        type: 'rename',
+        node_id: NOTE_ID,
+        name: 'Local.md',
+        expected_revision: 1,
+        retryCount: 0,
+        originPath: 'Local.md',
+      }],
+    });
+    const adapter = new MemoryVault({ 'Local.md': 'text' });
+    const offline: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async () => { throw new Error('offline'); }),
+    };
+    const first = makeTree(offline, firstStore, adapter).tree;
+    const remote = {
+      seq: 2,
+      kind: 'node.upsert' as const,
+      node_id: NOTE_ID,
+      node: view({ name: 'Remote.md', revision: 3 }),
+    };
+
+    await first.applyRemotePage([remote], false, 2);
+    expect(await firstStore.cursor()).toBe(2);
+    expect(await firstStore.deferred()).toHaveLength(1);
+    expect(await adapter.stat('Local.md')).not.toBeNull();
+
+    const reopened = await openLocalStore(databaseName, idb);
+    const online: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: ops.map((operation) => okFor(operation, 2)),
+      })),
+    };
+    const second = makeTree(online, reopened, adapter).tree;
+    await second.flush();
+
+    expect(await reopened.queued()).toEqual([]);
+    expect(await reopened.deferred()).toEqual([]);
+    expect(await adapter.stat('Remote.md')).not.toBeNull();
+  });
+
   it('remote events for a path with unsent local ops wait for the queue', async () => {
     const store = await makeStore();
-    await store.putNode(localNode({ name: 'Local.md', path: 'Local.md' }));
-    await store.enqueue({
-      op_id: '90909090909090909090909090909090',
-      type: 'rename',
-      node_id: NOTE_ID,
-      name: 'Local.md',
-      expected_revision: 1,
+    await store.mutate({
+      putNodes: [localNode({ name: 'Local.md', path: 'Local.md' })],
+      enqueueOps: [{
+        op_id: '90909090909090909090909090909090',
+        type: 'rename',
+        node_id: NOTE_ID,
+        name: 'Local.md',
+        expected_revision: 1,
+      }],
     });
     const adapter = new MemoryVault({ 'Local.md': 'text' });
     let online = false;
@@ -416,9 +546,143 @@ describe('TreeSync remote reconciliation', () => {
     expect(await store.nodes()).toHaveLength(2);
   });
 
+  it('relist defers snapshot placement for nodes whose queue remains offline', async () => {
+    const store = await makeStore();
+    await store.mutate({
+      putNodes: [localNode({ name: 'Local.md', path: 'Local.md' })],
+      enqueueOps: [{
+        op_id: '92929292929292929292929292929292',
+        type: 'rename',
+        node_id: NOTE_ID,
+        name: 'Local.md',
+        expected_revision: 1,
+        retryCount: 0,
+        originPath: 'Local.md',
+      }],
+    });
+    const adapter = new MemoryVault({ 'Local.md': 'text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({
+        seq: 4,
+        nodes: [view({ name: 'Server.md', revision: 2 })],
+      })),
+      applyOps: vi.fn(async () => { throw new Error('offline'); }),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.relist();
+
+    expect(await adapter.stat('Local.md')).not.toBeNull();
+    expect(await adapter.stat('Server.md')).toBeNull();
+    expect(await store.deferred()).toHaveLength(1);
+  });
+
+  it('persists the conflict retry and adopts the server placement after restart', async () => {
+    const idb = new IDBFactory();
+    const name = 'tree-sync-conflict-restart';
+    const firstStore = await openLocalStore(name, idb);
+    await firstStore.mutate({ putNodes: [localNode({ name: 'Local.md', path: 'Local.md' })] });
+    const adapter = new MemoryVault({ 'Local.md': 'text' });
+    let attempts = 0;
+    const firstApi: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => {
+        attempts++;
+        if (attempts > 1) throw new Error('offline after retry persisted');
+        return {
+          results: [{
+            op_id: ops[0]!.op_id,
+            status: 'conflict' as const,
+            node: view({ name: 'Server.md', revision: 2 }),
+          }],
+        };
+      }),
+    };
+    const first = makeTree(firstApi, firstStore, adapter).tree;
+
+    await adapter.rename('Local.md', 'Mine.md');
+    await first.onLocalChange({ type: 'rename', oldPath: 'Local.md', path: 'Mine.md', kind: 'file' });
+    const retry = (await firstStore.queued())[0]!;
+    expect(retry).toMatchObject({ retryCount: 1, originPath: 'Mine.md', expected_revision: 2 });
+
+    const reopened = await openLocalStore(name, idb);
+    const secondApi: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: [{
+          op_id: ops[0]!.op_id,
+          status: 'conflict' as const,
+          node: view({ name: 'Server.md', revision: 3 }),
+        }],
+      })),
+    };
+    await makeTree(secondApi, reopened, adapter).tree.flush();
+
+    expect(await reopened.queued()).toEqual([]);
+    expect(await adapter.stat('Server.md')).not.toBeNull();
+    expect(await reopened.unsyncable()).toContainEqual({
+      path: 'Server.md',
+      reason: 'kept Server.md; your change was Mine.md',
+      nodeId: NOTE_ID,
+      kind: 'note',
+    });
+  });
+
+  it('drops a repeatedly conflicting delete and restores the server node', async () => {
+    const store = await makeStore();
+    await store.mutate({
+      putNodes: [localNode()],
+      enqueueOps: [{
+        op_id: '93939393939393939393939393939393',
+        type: 'delete',
+        node_id: NOTE_ID,
+        expected_revision: 1,
+        retryCount: 0,
+        originPath: 'Note.md',
+      }],
+    });
+    const adapter = new MemoryVault();
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: [{
+          op_id: ops[0]!.op_id,
+          status: 'conflict' as const,
+          node: view({ revision: 3 }),
+        }],
+      })),
+    };
+
+    await makeTree(api, store, adapter).tree.flush();
+
+    expect(await store.queued()).toEqual([]);
+    expect(await adapter.stat('Note.md')).not.toBeNull();
+  });
+
+  it('preserves lifecycle sequence and clears removal dedup after restoration', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [localNode()] });
+    const adapter = new MemoryVault({ 'Note.md': 'text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async () => ({ results: [] })),
+    };
+    const { tree, docs } = makeTree(api, store, adapter);
+
+    await tree.applyRemote([
+      { seq: 1, kind: 'node.removed', node_id: NOTE_ID, node: null },
+      { seq: 2, kind: 'node.upsert', node_id: NOTE_ID, node: view({ revision: 2 }) },
+    ]);
+    expect(await adapter.stat('Note.md')).not.toBeNull();
+    expect(docs.removed).toEqual([NOTE_ID]);
+
+    await tree.applyRemote([{ seq: 3, kind: 'node.removed', node_id: NOTE_ID, node: null }]);
+    expect(docs.removed).toEqual([NOTE_ID, NOTE_ID]);
+  });
+
   it('uses adapter rename and trash for remote moves and removals and batches content hooks', async () => {
     const store = await makeStore();
-    await store.putNode(localNode({ name: 'Old.md', path: 'Old.md' }));
+    await store.mutate({ putNodes: [localNode({ name: 'Old.md', path: 'Old.md' })] });
     const adapter = new MemoryVault({ 'Old.md': 'text' });
     const api: TreeApi = {
       getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),

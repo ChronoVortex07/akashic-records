@@ -6,8 +6,8 @@ export interface LocalEntry {
 }
 
 export type LocalChange =
-  | { type: 'create' | 'modify' | 'delete'; path: string; kind?: LocalEntry['kind'] }
-  | { type: 'rename'; path: string; oldPath: string; kind?: LocalEntry['kind'] };
+  | { type: 'create' | 'modify' | 'delete'; path: string; kind: LocalEntry['kind'] }
+  | { type: 'rename'; path: string; oldPath: string; kind: LocalEntry['kind'] };
 
 /** The only vault surface used by the sync engine. */
 export interface VaultAdapter {
