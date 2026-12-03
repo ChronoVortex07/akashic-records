@@ -415,26 +415,29 @@ describe('plugin account wiring', () => {
     };
     await plugin.syncStore.mutate({ putTreeNodes: [tracked] });
     nodesChanged();
-    await flush();
+    await vi.waitFor(() => {
+      expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['scan.pdf']));
+    });
     setActiveFile({ path: 'scan.pdf' });
     expect(command.checkCallback?.(true)).toBe(true);
-    expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['scan.pdf']));
 
     await plugin.syncStore.mutate({
       putTreeNodes: [{ ...tracked, name: 'renamed.pdf', path: 'renamed.pdf', revision: 2 }],
     });
     nodesChanged();
-    await flush();
+    await vi.waitFor(() => {
+      expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['renamed.pdf']));
+    });
     expect(command.checkCallback?.(true)).toBe(false);
-    expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['renamed.pdf']));
     setActiveFile({ path: 'renamed.pdf' });
     expect(command.checkCallback?.(true)).toBe(true);
 
     await plugin.syncStore.mutate({ deleteNodeIds: [tracked.id] });
     nodesChanged();
-    await flush();
+    await vi.waitFor(() => {
+      expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set());
+    });
     expect(command.checkCallback?.(true)).toBe(false);
-    expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set());
   });
 
   it('the mobile threshold setting reads the current value in render', async () => {
