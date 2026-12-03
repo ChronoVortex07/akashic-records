@@ -89,6 +89,7 @@ export class FileManager implements FileHooks {
   private readonly placeholderDeletes = new Set<string>();
   private activeJob: Job | null = null;
   private tail: Promise<void> = Promise.resolve();
+  private ownershipTail: Promise<void> = Promise.resolve();
   private loaded = false;
   private loading: Promise<void> | null = null;
   private started = false;
@@ -152,18 +153,24 @@ export class FileManager implements FileHooks {
   private observePlaceholderChange(change: LocalChange): void {
     if (change.type !== 'rename' && change.type !== 'delete') return;
     if (change.type === 'rename') {
-      void this.run(async () => {
+      // Verify vault-originated moves independently of transfers: TreeSync can
+      // advance the path while a download still holds the serial write queue.
+      this.ownershipTail = this.ownershipTail.then(async () => {
+        if (this.disposed) return;
+        await this.load();
         for (const [nodeId, owner] of this.placeholderOwners) {
+          if (this.disposed) return;
           const from = owner.path;
           if (from !== change.oldPath && !(change.kind === 'folder' && from.startsWith(`${change.oldPath}/`))) continue;
           const to = `${change.path}${from.slice(change.oldPath.length)}`;
           // A delayed echo may refer to an earlier occupant of this path, even
           // across restart. It cannot move a placeholder that is still at source.
           if (await this.deps.adapter.stat(from) !== null || await this.deps.adapter.stat(to) === null) continue;
+          if (this.disposed) return;
           if (this.placeholderOwners.get(nodeId) === owner && owner.path === from) owner.path = to;
         }
-        await this.saveOwnership();
       }).catch(() => this.scheduleRetry());
+      this.persistOwnership();
       return;
     }
     const from = change.path;
@@ -173,6 +180,12 @@ export class FileManager implements FileHooks {
       this.placeholderOwners.delete(nodeId);
     }
     this.persistOwnership();
+  }
+
+  private async flushOwnership(): Promise<void> {
+    // A second vault rename may arrive while the first one's stats are pending.
+    let pending: Promise<void>;
+    do { pending = this.ownershipTail; await pending; } while (pending !== this.ownershipTail);
   }
 
   private persistOwnership(): void {
@@ -429,6 +442,7 @@ export class FileManager implements FileHooks {
     const operation = this.tail.then(async () => {
       if (this.disposed) return;
       await this.load();
+      await this.flushOwnership();
       if (!this.disposed) await task();
     });
     this.tail = operation.catch(() => undefined);
@@ -505,14 +519,20 @@ export class FileManager implements FileHooks {
   }
 
   private async reconcile(nodeId: string, remote: boolean): Promise<void> {
+    await this.flushOwnership();
     const node = this.node(nodeId);
     if (!node || this.disposed) return;
     // The durable queue proves ownership of an unsent local file even before its first FileState.
     if (this.uploads.has(nodeId)) { this.addJob(nodeId, 'up'); return; }
     const state = this.stateFor(node);
     const content = contentOf(node);
+    const ownership = this.ownershipTail;
     const stat = await this.deps.adapter.stat(node.path);
     if (this.disposed) return;
+    if (ownership !== this.ownershipTail || this.node(nodeId)?.path !== node.path) {
+      await this.reconcile(nodeId, remote);
+      return;
+    }
     if (stat === null) {
       this.placeholderOwners.delete(nodeId);
       if (remote) await this.queueDownload(node, true);
@@ -979,9 +999,13 @@ export class FileManager implements FileHooks {
 
   private async mayWrite(node: LocalNode, content: FileContent): Promise<boolean> {
     while (!this.disposed) {
+      await this.flushOwnership();
+      if (this.disposed) return false;
       if (this.node(node.id)?.path !== node.path) return false;
+      const ownership = this.ownershipTail;
       const stat = await this.deps.adapter.stat(node.path);
       if (this.disposed) return false;
+      if (ownership !== this.ownershipTail) continue;
       if (stat === null) { this.placeholderOwners.delete(node.id); return true; }
       const state = this.stateFor(node);
       if (state?.status === 'placeholder' && stat.size === 0) return true;

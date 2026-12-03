@@ -396,25 +396,97 @@ describe('FileManager', () => {
     expect(f.vault.binary('asset (from iPad).bin')).toEqual(bytes(''));
   });
 
-  it.each([false, true])('a verified placeholder rename retains ownership across restart (folder=%s)', async (folder) => {
+  it.each([[false, false], [true, false], [false, true], [true, true]])(
+    'a verified placeholder rename retains ownership across restart (folder=%s, vaultOrigin=%s)', async (folder, vaultOrigin) => {
+      const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+      if (folder) f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path: 'Media/asset.bin' });
+      await f.manager.start();
+      const from = folder ? 'Media' : 'asset.bin';
+      const to = folder ? 'Moved' : 'moved.bin';
+      const path = folder ? 'Moved/asset.bin' : to;
+      if (vaultOrigin) {
+        await MemoryVault.prototype.rename.call(f.vault, from, to);
+        f.vault.emit({ type: 'rename', oldPath: from, path: to, kind: folder ? 'folder' : 'file' });
+      } else await f.vault.rename(from, to);
+      f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path });
+      await idle(f.manager);
+      expect(f.manager.isPlaceholder(path)).toBe(true);
+      f.manager.dispose();
+      f.manager = f.makeManager();
+      await f.manager.start();
+      expect(f.manager.isPlaceholder(path)).toBe(true);
+      expect(f.splitOccupied).not.toHaveBeenCalled();
+      await f.manager.beforeRemoteRemoval(FILE);
+      expect(await f.vault.stat(path)).toBeNull();
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { local: '', delayedVerification: false }, { local: 'pasted content', delayedVerification: false },
+    { local: '', delayedVerification: true }, { local: 'pasted content', delayedVerification: true },
+  ])('a vault rename during a deferred download retains placeholder ownership ($local, delayedVerification=$delayedVerification)', async ({ local, delayedVerification }) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
     const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
-    if (folder) f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path: 'Media/asset.bin' });
     await f.manager.start();
-    const from = folder ? 'Media' : 'asset.bin';
-    const to = folder ? 'Moved' : 'moved.bin';
-    const path = folder ? 'Moved/asset.bin' : to;
-    await f.vault.rename(from, to);
-    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path });
-    await idle(f.manager);
-    expect(f.manager.isPlaceholder(path)).toBe(true);
-    f.manager.dispose();
-    f.manager = f.makeManager();
-    await f.manager.start();
-    expect(f.manager.isPlaceholder(path)).toBe(true);
-    expect(f.splitOccupied).not.toHaveBeenCalled();
-    await f.manager.beforeRemoteRemoval(FILE);
-    expect(await f.vault.stat(path)).toBeNull();
-    expect(f.api.startUpload).not.toHaveBeenCalled();
+    const tree = new TreeSync({
+      api: { getTree: vi.fn(), applyOps: vi.fn().mockRejectedValue(networkError()) }, store: f.store, adapter: f.vault,
+      vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100,
+      docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() },
+    });
+    let rename = Promise.resolve();
+    const off = f.vault.onChange((change) => {
+      if (change.type === 'rename') rename = tree.onLocalChange(change);
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let releaseVerification!: () => void;
+    const verificationGate = new Promise<void>((resolve) => { releaseVerification = resolve; });
+    const range = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementationOnce(async (...args) => { await gate; return range(...args); });
+    try {
+      await tree.start();
+      f.deps.nodes = () => tree.trackedNodes();
+      f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
+      f.recordCommitted.mockImplementation((id, content) => tree.recordFileCommitted(id, content));
+      const pending = f.manager.download(FILE);
+      await waitFor(() => f.api.downloadRange.mock.calls.length === 1);
+      // Obsidian moved the file itself: bypass FileManager's wrapped adapter method.
+      await MemoryVault.prototype.rename.call(f.vault, 'asset.bin', 'moved.bin');
+      let verifying = false;
+      if (delayedVerification) {
+        const stat = f.vault.stat.bind(f.vault);
+        vi.spyOn(f.vault, 'stat').mockImplementationOnce(async (path) => {
+          expect(path).toBe('asset.bin');
+          verifying = true;
+          await verificationGate;
+          return stat(path);
+        });
+      }
+      f.vault.emit({ type: 'rename', oldPath: 'asset.bin', path: 'moved.bin', kind: 'file' });
+      await rename;
+      expect(tree.trackedNodes().get(FILE)?.path).toBe('moved.bin');
+      if (local) await f.vault.writeBinary('moved.bin', bytes(local));
+      if (delayedVerification) await waitFor(() => verifying);
+      else await waitFor(() => f.manager.isPlaceholder('moved.bin'));
+      release();
+      if (delayedVerification) {
+        // Both path attempts finish fetching while ownership verification is held.
+        await waitFor(() => f.api.downloadRange.mock.calls.length === 4);
+        expect(f.splitOccupied).not.toHaveBeenCalled();
+        expect(f.vault.binary('moved.bin')).toEqual(bytes(local));
+      }
+      releaseVerification();
+      await pending;
+      await idle(f.manager);
+      expect(f.splitOccupied).not.toHaveBeenCalled();
+      expect(await f.vault.stat('asset.bin')).toBeNull();
+      expect(await f.vault.stat('moved (from iPad).bin')).toBeNull();
+      expect(f.vault.binary('moved.bin')).toEqual(bytes(local || 'large'));
+      expect(f.api.committed).toHaveLength(local ? 1 : 0);
+      if (local) expect(f.api.committed[0]!.request).toMatchObject({ node_id: FILE, base_version_id: VERSION });
+      expect(await f.store.fileStates()).toMatchObject([{ nodeId: FILE, status: 'synced', pinned: true }]);
+    } finally { release(); releaseVerification(); off(); tree.dispose(); }
   });
 
   it.each([false, true])('a delayed rename echo cannot move ownership of a new placeholder at the old path (restart=%s)', async (restart) => {
