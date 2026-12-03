@@ -84,6 +84,37 @@ describe('ObsidianVaultAdapter', () => {
     expect(new Uint8Array(createBinary.mock.calls[0]![1])).toEqual(bytes);
   });
 
+  it('creates an empty file only when the path is unoccupied', async () => {
+    const { adapter, vault } = makeAdapter();
+    await vault.create('Existing.bin', 'content');
+    const createBinary = vi.spyOn(vault, 'createBinary');
+
+    await expect(adapter.createEmptyFile('Existing.bin')).resolves.toBe(false);
+    await expect(adapter.createEmptyFile('Parent/Placeholder.bin')).resolves.toBe(true);
+    await expect(adapter.readBinary('Parent/Placeholder.bin')).resolves.toEqual(new Uint8Array());
+
+    expect(createBinary).toHaveBeenCalledOnce();
+    expect(createBinary.mock.calls[0]?.[0]).toBe('Parent/Placeholder.bin');
+    expect(createBinary.mock.calls[0]?.[1].byteLength).toBe(0);
+  });
+
+  it('permanently deletes a file without moving it to trash', async () => {
+    const { adapter, vault } = makeAdapter();
+    const file = await vault.createBinary('Placeholder.bin', new ArrayBuffer(0));
+    const permanentDelete = vi.spyOn(vault, 'delete');
+    const trash = vi.spyOn(vault, 'trash');
+    const changes: unknown[] = [];
+    const unsubscribe = adapter.onChange((change) => changes.push(change));
+
+    await adapter.deleteFile('Placeholder.bin');
+    unsubscribe();
+
+    expect(permanentDelete).toHaveBeenCalledExactlyOnceWith(file);
+    expect(trash).not.toHaveBeenCalled();
+    expect(vault.getAbstractFileByPath('Placeholder.bin')).toBeNull();
+    expect(changes).toEqual([{ type: 'delete', path: 'Placeholder.bin', kind: 'file' }]);
+  });
+
   it('reads binary files and replaces an existing file through modifyBinary', async () => {
     const { adapter, vault } = makeAdapter();
     const existing = await vault.createBinary('photo.png', Uint8Array.from([1, 2]).buffer);
@@ -198,6 +229,24 @@ describe('MemoryVault binary access', () => {
     expect(changes).toEqual([
       { type: 'create', path: 'photo.png', kind: 'file' },
       { type: 'modify', path: 'photo.png', kind: 'file' },
+    ]);
+  });
+
+  it('creates and deletes empty files while firing create and delete events', async () => {
+    const vault = new MemoryVault({ 'Existing.bin': 'content' });
+    const changes: unknown[] = [];
+    vault.onChange((change) => changes.push(change));
+
+    await expect(vault.createEmptyFile('Existing.bin')).resolves.toBe(false);
+    await expect(vault.createEmptyFile('Placeholder.bin')).resolves.toBe(true);
+    await expect(vault.createEmptyFile('Placeholder.bin')).resolves.toBe(false);
+    await expect(vault.readBinary('Placeholder.bin')).resolves.toEqual(new Uint8Array());
+    await vault.deleteFile('Placeholder.bin');
+
+    await expect(vault.stat('Placeholder.bin')).resolves.toBeNull();
+    expect(changes).toEqual([
+      { type: 'create', path: 'Placeholder.bin', kind: 'file' },
+      { type: 'delete', path: 'Placeholder.bin', kind: 'file' },
     ]);
   });
 });

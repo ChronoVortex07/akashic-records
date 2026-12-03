@@ -26,6 +26,10 @@ export interface VaultAdapter {
   readBinary(path: string): Promise<Uint8Array>;
   writeText(path: string, text: string): Promise<void>;
   writeBinary(path: string, data: Uint8Array): Promise<void>;
+  /** Creates a zero-byte file only when the exact path is unoccupied. */
+  createEmptyFile(path: string): Promise<boolean>;
+  /** Permanently deletes a file. Reserved for plugin-created empty placeholders. */
+  deleteFile(path: string): Promise<void>;
   /** Atomically replaces an existing file from its current text. */
   processText(path: string, fn: (current: string) => string): Promise<void>;
   createFolder(path: string): Promise<void>;

@@ -1000,7 +1000,7 @@ describe('FileManager', () => {
 
   it.each([false, true])('a file appearing with the same bytes is marked synced (not-downloaded=%s)', async (hasState) => {
     const f = await fixture({ local: 'same', remote: 'same', mobile: true, threshold: 0 });
-    if (hasState) await f.baseline('same', { status: 'not-downloaded', mtime: 0 });
+    if (hasState) await f.baseline('same', { status: 'placeholder-pending', mtime: 0 });
     await changed(f.manager, FILE);
     expect(await f.store.fileStates()).toMatchObject([{ status: 'synced' }]);
     expect(f.api.startUpload).not.toHaveBeenCalled();
@@ -1010,7 +1010,7 @@ describe('FileManager', () => {
 
   it.each([false, true])('a different appearing file is split beside, never uploaded over the server version (not-downloaded=%s)', async (hasState) => {
     const f = await fixture({ local: '', remote: 'server', mobile: true, threshold: 0 });
-    if (hasState) await f.baseline('server', { status: 'not-downloaded', mtime: 0 });
+    if (hasState) await f.baseline('server', { status: 'placeholder-pending', mtime: 0 });
     await changed(f.manager, FILE);
     expect(f.splitOccupied).toHaveBeenCalledWith(FILE);
     expect(await f.vault.stat('asset (from iPad).bin')).toMatchObject({ size: 0 });

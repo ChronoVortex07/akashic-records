@@ -250,7 +250,7 @@ export class FileManager implements FileHooks {
     for (const state of this.states.values()) {
       const node = this.node(state.nodeId);
       if (!node) continue;
-      if (state.status === 'not-downloaded') notDownloaded.push({ nodeId: node.id, path: node.path, size: state.size });
+      if (state.status === 'placeholder-pending') notDownloaded.push({ nodeId: node.id, path: node.path, size: state.size });
       if (state.status === 'too-large') tooLarge.add(node.path);
     }
     return {
@@ -342,7 +342,7 @@ export class FileManager implements FileHooks {
       if (remote) await this.queueDownload(node, true);
       return;
     }
-    if (!state || state.status === 'not-downloaded') {
+    if (!state || state.status === 'placeholder-pending') {
       if (content !== null) {
         // Do not allocate an oversized, untracked local file just to resolve an occupied path.
         if (stat.size <= this.maxBytes()) {
@@ -743,7 +743,7 @@ export class FileManager implements FileHooks {
         await this.recordSynced(node.id, content, disk);
         return false;
       }
-      if (!state || state.status === 'not-downloaded' || state.status === 'too-large') {
+      if (!state || state.status === 'placeholder-pending' || state.status === 'too-large') {
         await this.split(node);
         continue;
       }
@@ -811,7 +811,7 @@ function remoteState(node: LocalNode, pinned: boolean): FileState {
   const content = contentOf(node);
   return {
     nodeId: node.id, versionId: content?.version_id ?? null, sha256: content?.sha256 ?? null,
-    size: content?.size ?? 0, mtime: 0, status: 'not-downloaded', pinned,
+    size: content?.size ?? 0, mtime: 0, status: 'placeholder-pending', pinned,
     ...(content === null ? {} : { seq: content.seq }),
   };
 }

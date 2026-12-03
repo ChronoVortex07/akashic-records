@@ -94,6 +94,9 @@ export class Vault {
   private readonly refs = new Set<EventRef>();
   private nextRef = 1;
   private nextMtime = 1;
+  adapter = {
+    exists: async (path: string) => this.entries.has(path),
+  };
 
   getAbstractFileByPath(path: string): TAbstractFile | null {
     return this.entries.get(path) ?? null;
@@ -185,6 +188,7 @@ export class Vault {
   }
   async delete(file: TAbstractFile, _force?: boolean): Promise<void> {
     this.remove(file);
+    this.trigger('delete', file);
   }
   on(name: VaultEvent, callback: VaultCallback): EventRef {
     const ref = { id: this.nextRef++, name, callback };

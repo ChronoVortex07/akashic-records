@@ -13,6 +13,8 @@ export type MemoryVaultCall =
   | { method: 'readBinary'; path: string }
   | { method: 'writeText'; path: string; text: string }
   | { method: 'writeBinary'; path: string; data: Uint8Array }
+  | { method: 'createEmptyFile'; path: string }
+  | { method: 'deleteFile'; path: string }
   | { method: 'processText'; path: string }
   | { method: 'createFolder'; path: string }
   | { method: 'rename'; from: string; to: string }
@@ -136,6 +138,31 @@ export class MemoryVault implements VaultAdapter {
       binary: copy,
     });
     this.emit({ type: existing === undefined ? 'create' : 'modify', path, kind: 'file' });
+  }
+
+  async createEmptyFile(path: string): Promise<boolean> {
+    this.calls.push({ method: 'createEmptyFile', path });
+    if (this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path)) {
+      return false;
+    }
+    this.addParents(path);
+    this.entries.set(path, {
+      path,
+      kind: 'file',
+      mtime: this.nextMtime++,
+      size: 0,
+      binary: new Uint8Array(),
+    });
+    this.emit({ type: 'create', path, kind: 'file' });
+    return true;
+  }
+
+  async deleteFile(path: string): Promise<void> {
+    this.calls.push({ method: 'deleteFile', path });
+    const existing = this.entries.get(path);
+    if (existing?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
+    this.entries.delete(path);
+    this.emit({ type: 'delete', path, kind: 'file' });
   }
 
   binary(path: string): Uint8Array | null {

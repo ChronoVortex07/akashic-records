@@ -87,8 +87,15 @@ export interface FileState {
   sha256: string | null;
   size: number;
   mtime: number;
-  status: 'synced' | 'not-downloaded' | 'too-large';
+  status: 'synced' | 'placeholder-pending' | 'placeholder' | 'too-large';
   pinned: boolean;
+}
+
+export interface ThumbnailRecord {
+  versionId: string;
+  data: Uint8Array | null;
+  type: string | null;
+  fetchedAt: number;
 }
 
 export interface Transfer {
@@ -178,6 +185,9 @@ export interface LocalStore {
   fileStates(): Promise<FileState[]>;
   putFileState(state: FileState): Promise<void>;
   deleteFileState(nodeId: string): Promise<void>;
+  thumbnail(versionId: string): Promise<ThumbnailRecord | null>;
+  putThumbnail(record: ThumbnailRecord): Promise<void>;
+  deleteThumbnailsExcept(versionIds: Set<string>): Promise<void>;
   transfers(): Promise<Transfer[]>;
   putTransfer(transfer: Transfer): Promise<void>;
   deleteTransfer(nodeId: string): Promise<void>;
@@ -192,7 +202,7 @@ export interface LocalStore {
   clear(): Promise<void>;
 }
 
-const DATABASE_VERSION = 6;
+const DATABASE_VERSION = 7;
 const META = 'meta';
 const NODES = 'nodes';
 const QUEUE = 'queue';
@@ -202,6 +212,7 @@ const PENDING_HOOKS = 'pendingHooks';
 const BINDING_JOURNAL = 'bindingJournal';
 const UPDATES = 'updates';
 const FILE_STATES = 'fileStates';
+const THUMBNAILS = 'thumbnails';
 const TRANSFERS = 'transfers';
 const OP_ID = 'op_id';
 const NODE_ID = 'node_id';
@@ -383,6 +394,27 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
+  async thumbnail(versionId: string): Promise<ThumbnailRecord | null> {
+    const transaction = this.database.transaction(THUMBNAILS, 'readonly');
+    const stored = await requestResult(transaction.objectStore(THUMBNAILS).get(versionId));
+    await transactionDone(transaction);
+    if (stored === undefined) return null;
+    if (!isThumbnailRecord(stored)) throw invalidStoredValue('thumbnail');
+    return stored;
+  }
+
+  async putThumbnail(record: ThumbnailRecord): Promise<void> {
+    const transaction = this.database.transaction(THUMBNAILS, 'readwrite');
+    transaction.objectStore(THUMBNAILS).put(record);
+    await transactionDone(transaction);
+  }
+
+  async deleteThumbnailsExcept(versionIds: Set<string>): Promise<void> {
+    const transaction = this.database.transaction(THUMBNAILS, 'readwrite');
+    deleteExcept(transaction.objectStore(THUMBNAILS), versionIds);
+    await transactionDone(transaction);
+  }
+
   async transfers(): Promise<Transfer[]> {
     const transaction = this.database.transaction(TRANSFERS, 'readonly');
     const stored = await requestResult(transaction.objectStore(TRANSFERS).getAll());
@@ -522,6 +554,7 @@ class IndexedDbLocalStore implements LocalStore {
         BINDING_JOURNAL,
         UPDATES,
         FILE_STATES,
+        THUMBNAILS,
         TRANSFERS,
       ],
       'readwrite',
@@ -535,6 +568,7 @@ class IndexedDbLocalStore implements LocalStore {
     transaction.objectStore(BINDING_JOURNAL).clear();
     transaction.objectStore(UPDATES).clear();
     transaction.objectStore(FILE_STATES).clear();
+    transaction.objectStore(THUMBNAILS).clear();
     transaction.objectStore(TRANSFERS).clear();
     await transactionDone(transaction);
   }
@@ -580,11 +614,17 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
       if (!database.objectStoreNames.contains(FILE_STATES)) {
         database.createObjectStore(FILE_STATES, { keyPath: 'nodeId' });
       }
+      if (!database.objectStoreNames.contains(THUMBNAILS)) {
+        database.createObjectStore(THUMBNAILS, { keyPath: 'versionId' });
+      }
       if (!database.objectStoreNames.contains(TRANSFERS)) {
         database.createObjectStore(TRANSFERS, { keyPath: 'nodeId' });
       }
       if (event.oldVersion < 5 && database.objectStoreNames.contains(BINDING_JOURNAL)) {
         discardLegacyBindingJournals(request.transaction!.objectStore(BINDING_JOURNAL));
+      }
+      if (event.oldVersion < 7 && database.objectStoreNames.contains(FILE_STATES)) {
+        migrateLegacyFileStates(request.transaction!.objectStore(FILE_STATES));
       }
     };
     request.onerror = () => reject(request.error ?? new Error('Could not open local sync storage'));
@@ -640,6 +680,29 @@ function discardLegacyBindingJournals(store: IDBObjectStore): void {
     if (cursor === null) return;
     const value: unknown = cursor.value;
     if (!isObject(value) || typeof value.vaultId !== 'string') cursor.delete();
+    cursor.continue();
+  };
+}
+
+function migrateLegacyFileStates(store: IDBObjectStore): void {
+  const request = store.openCursor();
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (cursor === null) return;
+    const value: unknown = cursor.value;
+    if (isObject(value) && value.status === 'not-downloaded') {
+      cursor.update({ ...value, status: 'placeholder-pending' });
+    }
+    cursor.continue();
+  };
+}
+
+function deleteExcept(store: IDBObjectStore, retained: Set<string>): void {
+  const request = store.openCursor();
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (cursor === null) return;
+    if (typeof cursor.key !== 'string' || !retained.has(cursor.key)) cursor.delete();
     cursor.continue();
   };
 }
@@ -719,8 +782,17 @@ function isFileState(value: unknown): value is FileState {
     (value.sha256 === null || typeof value.sha256 === 'string') &&
     isNonNegativeNumber(value.size) &&
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
-    (value.status === 'synced' || value.status === 'not-downloaded' || value.status === 'too-large') &&
+    (value.status === 'synced' || value.status === 'placeholder-pending' ||
+      value.status === 'placeholder' || value.status === 'too-large') &&
     typeof value.pinned === 'boolean';
+}
+
+function isThumbnailRecord(value: unknown): value is ThumbnailRecord {
+  return isObject(value) &&
+    typeof value.versionId === 'string' &&
+    (value.data === null || value.data instanceof Uint8Array) &&
+    (value.type === null || typeof value.type === 'string') &&
+    isTimestamp(value.fetchedAt);
 }
 
 function isTransfer(value: unknown): value is Transfer {
