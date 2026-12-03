@@ -220,7 +220,7 @@ describe('plugin account wiring', () => {
     expect(app.workspace.detachLeavesOfType).toHaveBeenCalledExactlyOnceWith('akashic-records-sync');
   });
 
-  it('shows the first attachment reconciliation summary as a Notice only once', async () => {
+  it('shows one attachment reconciliation Notice again after turn-off and rebind', async () => {
     const { plugin, secrets } = setup();
     secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
       v: 1,
@@ -236,8 +236,9 @@ describe('plugin account wiring', () => {
       return () => undefined;
     });
     await plugin.onload();
-    const summary = '2 attachments matched, 1 queued, 0 kept beside';
-    vi.spyOn(plugin.syncEngine!, 'getStatus').mockReturnValue({
+    const firstSummary = '2 attachments matched, 1 queued, 0 kept beside';
+    let summary = firstSummary;
+    vi.spyOn(plugin.syncEngine!, 'getStatus').mockImplementation(() => ({
       state: 'live',
       queued: 0,
       notSynced: [],
@@ -253,13 +254,50 @@ describe('plugin account wiring', () => {
         maxFileBytes: 268_435_456,
       },
       filesSummary: summary,
+    }));
+
+    for (const listener of statusListeners) listener();
+    for (const listener of statusListeners) listener();
+
+    const notices = (Notice as unknown as { messages: string[] }).messages;
+    expect(notices.filter((message) => message === firstSummary))
+      .toHaveLength(1);
+
+    const binding: Binding = {
+      serviceUrl: BASE,
+      vaultId: 'a'.repeat(32),
+      vaultName: 'First vault',
+      userId: USER.id,
+      boundAt: 1,
+    };
+    Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: binding });
+    const originalOpen = Modal.prototype.open;
+    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
+      originalOpen.call(this);
+      const confirm = (this.contentEl as unknown as FakeEl).settings[0]?.controls[1] as unknown as {
+        handler: () => void;
+      };
+      confirm.handler();
     });
 
+    await plugin.turnOffSync();
+    vi.spyOn(plugin.syncEngine!, 'bind').mockResolvedValue({ committed: true, connected: true });
+    await plugin.startBinding({
+      target: { kind: 'existing', vault: { id: 'b'.repeat(32), name: 'Second vault', role: 'owner' } },
+      plan: {
+        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+        reservedLocalPaths: [],
+      },
+      localNotePaths: [],
+    }, false, vi.fn());
+
+    const secondSummary = '1 attachment matched, 2 queued, 0 kept beside';
+    summary = secondSummary;
     for (const listener of statusListeners) listener();
     for (const listener of statusListeners) listener();
 
-    expect((Notice as unknown as { messages: string[] }).messages.filter((message) => message === summary))
-      .toHaveLength(1);
+    expect(notices.filter((message) => message === firstSummary)).toHaveLength(1);
+    expect(notices.filter((message) => message === secondSummary)).toHaveLength(1);
   });
 
   it('getNotSyncedFiles retains binding duplicates and actionable inventory exclusions', async () => {

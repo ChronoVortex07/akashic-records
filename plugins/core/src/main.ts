@@ -643,6 +643,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.closeSyncModals();
     await this.syncEngine?.stop();
     await this.syncStore.clear();
+    this.filesSummaryNoticeShown = false;
     this.syncCacheGeneration++;
     this.syncBinding = null;
     this.bindingNotSynced = [];
