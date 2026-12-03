@@ -161,3 +161,35 @@ release name and released manifest version must match. Account-capable betas the
 GitHub pre-releases while root directory metadata remains at `0.1.1` until milestone 4. Verified 2026-12-02 against
 the [BRAT developer guide](https://github.com/TfTHacker/obsidian42-brat/blob/main/BRAT-DEVELOPER-GUIDE.md).
 
+## ADR-013 — Milestone 2A sync: Hocuspocus relay, Python system of record (2026-12-03)
+
+Milestone 2A implements the two-service choice from ADR-011. **Hocuspocus 4.9.0** is the live Yjs relay: at the
+reviewed version it enforces read-only document connections while retaining awareness, multiplexes many documents
+over one socket, renews tokens on an open connection, closes selected connections, exposes load/store hooks, and
+flushes stores during shutdown. y-sweet 0.9.1 was rejected because it has no forced-disconnect mechanism, uses one
+socket per document, owns a separate storage format, and had not released since 2025-09. The sync server runs as a
+separate non-root, read-only-rootfs Node service; Python remains the only system of record and the only service that
+decides access.
+
+The two services expose their internal APIs only on `0660` Unix sockets under the shared tmpfs volume
+`/run/akashic`; there are no internal TCP listeners. Both read the same raw 32-byte secret file. The internal
+`Authorization` bearer is the lowercase hexadecimal encoding of those bytes, compared in constant time, and Node
+places a 10-second deadline on Python calls. The sync service fetches public pass keys from Python rather than
+reading the Ed25519 private key. Passes last 300 seconds; kicks are delivered from a durable outbox outside database
+transactions, retried, and may be duplicated harmlessly. A committed revocation whose immediate kick is incomplete
+logs `kick delivery pending`; if the services cannot communicate, an existing connection expires within one pass
+lifetime.
+
+**Note content enters and leaves only through the sync server.** Python's public HTTP API carries tree operations,
+passes, feed events, and version previews, but never current note bodies. The Hocuspocus load/store hooks use
+Python's internal API; Python CRDT-merges every stored update so a stale store cannot discard content. Failed stores
+keep the document loaded and retry with bounded backoff, and restore uses the sync server's internal `replace-text`
+path before Python atomically records the before/after versions and audit event. Logical per-document revocation and
+expiry notices use the built `akashic-close` messages before closing, because one WebSocket can carry many notes.
+
+Change-feed rows are stored **once per vault and filtered against current access when read**, rather than fanned out
+per user at write time. This avoids stale per-user rows after later sharing changes and preserves concealment of
+foreign resources. Client application of a feed page, cursor advancement, deferred events, queued operations, and
+post-commit hooks is durable and atomic in IndexedDB; open notes use the live relay and closed notes catch up on
+demand instead of keeping hundreds of mobile document connections alive.
+

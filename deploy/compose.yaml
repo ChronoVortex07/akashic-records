@@ -1,6 +1,6 @@
 # knowledge-api, local/single-host run. Publishes on LOOPBACK only (127.0.0.1) — never 0.0.0.0.
 #   cp .env.example .env && edit; mkdir -p ../.local-data ../.local-secrets ../.local-config
-#   docker compose build; docker compose run --rm -v ../.local-secrets:/run/secrets-write tokens secret init --path /run/secrets-write/kapi_secret_key
+#   docker compose build; create the three service secrets as documented in docs/deployment-runbook.md
 #   printf '[]\n' > ../.local-config/oidc-providers.json; docker compose up -d
 #   docker compose run --rm tokens tokens create --name windows-desktop
 # The server writes SQLite, WAL, and SHM files under /data. The profile-gated `tokens`
@@ -31,6 +31,13 @@ x-kapi-environment: &kapi-environment
   KAPI_CLIENT_IP_HEADER: "${KAPI_CLIENT_IP_HEADER:-}"
   KAPI_TERMS_FILE: "${KAPI_TERMS_FILE:-}"
   KAPI_PRIVACY_FILE: "${KAPI_PRIVACY_FILE:-}"
+  KAPI_INTERNAL_SOCKET: /run/akashic/kapi.sock
+  KAPI_SYNC_SOCKET: /run/akashic/sync.sock
+  KAPI_INTERNAL_SECRET_FILE: /run/secrets/kapi_internal_secret
+  KAPI_PASS_SIGNING_KEY_FILE: /run/secrets/kapi_pass_signing_key
+  KAPI_PASS_PREVIOUS_KEY_FILE: "${KAPI_PASS_PREVIOUS_KEY_FILE:-}"
+  KAPI_SYNC_URL: "${KAPI_SYNC_URL:-ws://127.0.0.1:8793/sync}"
+  KAPI_MAX_CONNECTIONS: "${KAPI_MAX_CONNECTIONS:-256}"
 
 services:
   knowledge-api:
@@ -43,8 +50,33 @@ services:
       - ${KAPI_DATA_DIR:-../.local-data}:/data
       - ${KAPI_SECRETS_DIR:-../.local-secrets}:/run/secrets:ro
       - ${KAPI_CONFIG_DIR:-../.local-config}:/config:ro
+      - akashic-run:/run/akashic
     ports:
       - "127.0.0.1:${KAPI_PORT:-8792}:8080"
+    <<: *hardening
+
+  sync-server:
+    build:
+      context: ..
+      dockerfile: services/sync-server/Dockerfile
+    image: akashic-sync:${SYNC_TAG:-local}
+    restart: unless-stopped
+    user: "${KAPI_UID:-1000}:${KAPI_GID:-1000}"
+    environment:
+      SYNC_PORT: "8090"
+      SYNC_HOST: "0.0.0.0"
+      SYNC_INTERNAL_SOCKET: /run/akashic/sync.sock
+      KAPI_INTERNAL_SOCKET: /run/akashic/kapi.sock
+      SYNC_INTERNAL_SECRET_FILE: /run/secrets/kapi_internal_secret
+      SYNC_KAPI_TIMEOUT_MS: "${SYNC_KAPI_TIMEOUT_MS:-10000}"
+    volumes:
+      - ${KAPI_SECRETS_DIR:-../.local-secrets}/kapi_internal_secret:/run/secrets/kapi_internal_secret:ro
+      - akashic-run:/run/akashic
+    ports:
+      - "127.0.0.1:8793:8090"
+    depends_on:
+      knowledge-api:
+        condition: service_healthy
     <<: *hardening
 
   tokens:
@@ -59,3 +91,11 @@ services:
       - ${KAPI_SECRETS_DIR:-../.local-secrets}:/run/secrets:ro
       - ${KAPI_CONFIG_DIR:-../.local-config}:/config:ro
     <<: *hardening
+
+volumes:
+  akashic-run:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=1000,gid=1000,mode=0770"

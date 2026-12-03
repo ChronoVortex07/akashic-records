@@ -1,4 +1,4 @@
-# Deployment runbook — knowledge-api
+# Deployment runbook — Akashic Records services
 
 Secrets rule: tokens are printed **once** by `tokens create` and must go straight into the device's Obsidian secret
 storage or a password manager. Never paste them into notes, chat, tickets, screenshots or env files.
@@ -14,14 +14,19 @@ docker compose build
 # A separate writable alias exists only for this command; /run/secrets remains read-only.
 docker compose run --rm -v ../.local-secrets:/run/secrets-write tokens \
   secret init --path /run/secrets-write/kapi_secret_key
+docker compose run --rm -v ../.local-secrets:/run/secrets-write tokens \
+  secret init --path /run/secrets-write/kapi_internal_secret
+docker compose run --rm -v ../.local-secrets:/run/secrets-write tokens \
+  secret init-pass-key --path /run/secrets-write/kapi_pass_signing_key
 docker compose run --rm tokens check-config
-docker compose up -d                        # publishes 127.0.0.1:8792 only
+docker compose up -d                        # API :8792 and sync :8793, both on 127.0.0.1 only
 docker compose run --rm tokens admin create-owner --email owner@example.com --name Owner
 docker compose run --rm tokens tokens create --name windows-desktop
 curl -s http://127.0.0.1:8792/healthz     # {"status":"ok"}
 ```
 
-In Obsidian on the same machine, use the service URL `http://127.0.0.1:8792` (http is allowed only for loopback).
+In Obsidian on the same machine, use the service URL `http://127.0.0.1:8792` (http and `ws` are allowed only for
+loopback). Python advertises the local sync endpoint as `ws://127.0.0.1:8793/sync`.
 
 ## B. cvms02 — stage the stack (private, no public route)
 
@@ -33,14 +38,17 @@ W=/srv/dev/worktrees/akashic-records/main; cd "$W"
 scripts/check.sh                                          # all gates green first
 SHA=$(git rev-parse --short=12 HEAD)
 docker build -t knowledge-api:$SHA backend                # 1. image tagged by commit
-KAPI_TAG=$SHA /srv/bootstrap/scripts/validate-compose.sh deploy/cvms02/compose.yaml --prod
+docker build -t akashic-sync:$SHA -f services/sync-server/Dockerfile .
+KAPI_TAG=$SHA SYNC_TAG=$SHA /srv/bootstrap/scripts/validate-compose.sh deploy/cvms02/compose.yaml --prod
 /srv/bootstrap/scripts/verify-no-secrets-in-image.sh knowledge-api:$SHA
+/srv/bootstrap/scripts/verify-no-secrets-in-image.sh akashic-sync:$SHA
 
 S=/srv/prod/stacks/akashic-records
 install -d -m 0700 "$S"                                   # 2. stage stack files
 install -m 0644 deploy/cvms02/compose.yaml "$S/compose.yaml"
-install -m 0600 deploy/cvms02/.env.example "$S/.env"      # 3. then set KAPI_TAG=$SHA in $S/.env
+install -m 0600 deploy/cvms02/.env.example "$S/.env"      # 3. then set both image tags in $S/.env
 sed -i "s/^KAPI_TAG=.*/KAPI_TAG=$SHA/" "$S/.env"
+sed -i "s/^SYNC_TAG=.*/SYNC_TAG=$SHA/" "$S/.env"
 ```
 
 ## Accounts (API v2)
@@ -60,9 +68,10 @@ owner-gated step in section C.
    chmod 0644 "$S/config/oidc-providers.json"
    ```
 
-2. Create the mandatory service secret. The additional `/run/secrets-write` bind is writable for this one command
-   only; the `knowledge-api` and `tokens` service definitions keep `/run/secrets` read-only. `secret init` creates
-   exactly 32 random bytes with mode `0600`, refuses to overwrite, and prints only the path.
+2. Create the three mandatory service secrets. The additional `/run/secrets-write` bind is writable for these
+   commands only; the running services keep their secret mounts read-only. `secret init` creates exactly 32 random
+   bytes with mode `0600`, and `secret init-pass-key` creates an Ed25519 PKCS#8 private key with mode `0600`.
+   Both commands refuse to overwrite and print only the path.
 
    `secret init` exists only in the accounts image, and the new compose file is what mounts `secrets/` and
    `config/`: on a stack still running the Phase 0 image, first back up `$D`, `$S/compose.yaml` and `$S/.env`,
@@ -72,16 +81,28 @@ owner-gated step in section C.
    W=/srv/dev/worktrees/akashic-records/main; cd "$W"
    SHA=$(git rev-parse --short=12 HEAD)
    docker build -t knowledge-api:$SHA backend
+   docker build -t akashic-sync:$SHA -f services/sync-server/Dockerfile .
    /srv/bootstrap/scripts/verify-no-secrets-in-image.sh knowledge-api:$SHA   # flags pip's public certifi bundle only
+   /srv/bootstrap/scripts/verify-no-secrets-in-image.sh akashic-sync:$SHA
    cp deploy/cvms02/compose.yaml "$S/compose.yaml"
    sed -i "s/^KAPI_TAG=.*/KAPI_TAG=$SHA/" "$S/.env"
+   sed -i "s/^SYNC_TAG=.*/SYNC_TAG=$SHA/" "$S/.env"
    ```
 
    ```bash
    cd "$S"
    docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
      secret init --path /run/secrets-write/kapi_secret_key
+   docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
+     secret init --path /run/secrets-write/kapi_internal_secret
+   docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
+     secret init-pass-key --path /run/secrets-write/kapi_pass_signing_key
    ```
+
+   `knowledge-api` and `sync-server` read the same `kapi_internal_secret` file. The bearer sent on their private
+   Unix-socket APIs is the lowercase hexadecimal encoding of those raw secret bytes; never create or configure a
+   second textual bearer. Only Python reads the pass-signing private key; the sync server fetches public keys over
+   the authenticated internal socket.
 
 3. Make `/data` writable by uid 1000. SQLite creates `/data/akashic.db` and its `-wal` and `-shm` files, so making
    only the database file writable is insufficient.
@@ -103,25 +124,39 @@ owner-gated step in section C.
    KAPI_EMAIL_BACKEND=disabled
    KAPI_OIDC_PROVIDERS_FILE=/config/oidc-providers.json
    KAPI_CLIENT_IP_HEADER=
+   KAPI_INTERNAL_SOCKET=/run/akashic/kapi.sock
+   KAPI_SYNC_SOCKET=/run/akashic/sync.sock
+   KAPI_INTERNAL_SECRET_FILE=/run/secrets/kapi_internal_secret
+   KAPI_PASS_SIGNING_KEY_FILE=/run/secrets/kapi_pass_signing_key
+   KAPI_PASS_PREVIOUS_KEY_FILE=
+   KAPI_SYNC_URL=wss://api.chronovortex.dev/akashic-records/sync
+   KAPI_MAX_CONNECTIONS=256
+   SYNC_INTERNAL_SOCKET=/run/akashic/sync.sock
+   SYNC_INTERNAL_SECRET_FILE=/run/secrets/kapi_internal_secret
+   SYNC_KAPI_TIMEOUT_MS=10000
    # KAPI_TERMS_FILE=/config/terms.md
    # KAPI_PRIVACY_FILE=/config/privacy.md
    ```
 
-5. Roll the image. Build and verify it from the worktree, update the staged tag, validate all configuration before
-   starting, then recreate the service. Startup applies database migrations before accepting traffic and logs only
-   the schema version. (If step 2 already built the image and set `KAPI_TAG`, skip to `cd "$S"`.)
+5. Roll both images. Build and verify them from the worktree, update both staged tags to the same commit, validate
+   all configuration before starting, then recreate the services. Python startup applies database migrations
+   before accepting traffic and logs only the schema version. (If step 2 already built the images and set both
+   tags, skip to `cd "$S"`.)
 
    ```bash
    W=/srv/dev/worktrees/akashic-records/main; cd "$W"
    scripts/check.sh
    SHA=$(git rev-parse --short=12 HEAD)
    docker build -t knowledge-api:$SHA backend
+   docker build -t akashic-sync:$SHA -f services/sync-server/Dockerfile .
    /srv/bootstrap/scripts/verify-no-secrets-in-image.sh knowledge-api:$SHA
+   /srv/bootstrap/scripts/verify-no-secrets-in-image.sh akashic-sync:$SHA
    sed -i "s/^KAPI_TAG=.*/KAPI_TAG=$SHA/" "$S/.env"
+   sed -i "s/^SYNC_TAG=.*/SYNC_TAG=$SHA/" "$S/.env"
    cd "$S"
    docker compose run --rm tokens check-config
    docker compose up -d
-   docker compose ps                                      # knowledge-api should be healthy
+   docker compose ps                                      # knowledge-api and sync-server should be healthy
    ```
 
 6. Create the sole owner with the owner's email. This command is idempotently protected: it refuses to create a
@@ -203,7 +238,8 @@ owner-gated step in section C.
     and chooses **Sign out everywhere**. Legacy v1 tokens are managed separately with `tokens list` / `tokens
     revoke`.
 
-12. Rotate secrets one at a time, validate, and recreate `knowledge-api` so it rereads the files.
+12. Rotate secrets one at a time. Validate before each restart; the service or services named below must be
+    recreated so they reread the files.
 
     - Service secret:
 
@@ -219,6 +255,39 @@ owner-gated step in section C.
       Rotation voids pending email codes and CSRF tokens for in-progress sign-in forms only. It does **not** revoke
       API v2 access/refresh tokens or device sessions, v1 device tokens, web-session cookies, or the per-web-session
       CSRF tokens (those use a database-stored session secret); it does not change accounts or stored data.
+
+    - Pass-signing key: retain the old key through one full pass lifetime (**300 seconds**) so already-issued
+      passes remain verifiable. Python publishes both public keys during this overlap; the sync server fetches
+      the new set when it sees the new key id.
+
+      ```bash
+      cd "$S"
+      docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
+        secret init-pass-key --path /run/secrets-write/kapi_pass_signing_key.next
+      mv "$S/secrets/kapi_pass_signing_key" "$S/secrets/kapi_pass_signing_key.previous"
+      mv "$S/secrets/kapi_pass_signing_key.next" "$S/secrets/kapi_pass_signing_key"
+      sed -i 's|^KAPI_PASS_PREVIOUS_KEY_FILE=.*|KAPI_PASS_PREVIOUS_KEY_FILE=/run/secrets/kapi_pass_signing_key.previous|' "$S/.env"
+      docker compose run --rm tokens check-config
+      docker compose up -d --force-recreate knowledge-api
+      # Wait at least 300 seconds from this restart before removing the previous key.
+      sed -i 's|^KAPI_PASS_PREVIOUS_KEY_FILE=.*|KAPI_PASS_PREVIOUS_KEY_FILE=|' "$S/.env"
+      rm "$S/secrets/kapi_pass_signing_key.previous"
+      docker compose run --rm tokens check-config
+      docker compose up -d --force-recreate knowledge-api
+      ```
+
+    - Internal secret: create the replacement, install it, then recreate **both** services in the same Compose
+      operation. Never restart just one service onto a different internal secret. A brief mismatch fails closed;
+      duplicate kick delivery is harmless.
+
+      ```bash
+      cd "$S"
+      docker compose run --rm -v "$S/secrets:/run/secrets-write" tokens \
+        secret init --path /run/secrets-write/kapi_internal_secret.next
+      mv "$S/secrets/kapi_internal_secret.next" "$S/secrets/kapi_internal_secret"
+      docker compose run --rm tokens check-config
+      docker compose up -d --force-recreate knowledge-api sync-server
+      ```
 
     - SMTP password: rotate the credential at the SMTP provider, then install that same value and recreate the
       service:
@@ -278,10 +347,12 @@ Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $S
 
 ## C. Exposure: needs owner approval (changes public ingress)
 
-1. **Gateway**: paste `deploy/cvms02/Caddyfile.snippet` into `/srv/infra/gateway/Caddyfile` above the `:80`
+1. **Gateway (owner approval required)**: paste `deploy/cvms02/Caddyfile.snippet` into
+   `/srv/infra/gateway/Caddyfile` above the `:80`
    block. Edit that file **in place**: it is a single-file bind mount, so an editor that replaces it leaves the
-   container reading the old inode. Validate and reload from `/srv/infra/gateway`; this affects every hostname
-   served by the gateway.
+   container reading the old inode. The `/akashic-records/sync` WebSocket route goes to `akashic-sync:8090` and
+   must remain before the API matcher. Validate and reload from `/srv/infra/gateway`; this affects every hostname
+   served by the gateway and must not be done before the owner approves it.
    ```bash
    cd /srv/infra/gateway
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
@@ -321,13 +392,18 @@ curl -s "$LEGACY/v1/capabilities"           # 401 auth_missing envelope
 read -rs T; curl -s -H "Authorization: Bearer $T" "$API/v1/capabilities"; unset T  # 200, your token_name
 ```
 
-Then run the device matrix in [test-matrix.md](test-matrix.md).
+After the approved sync rollout, run the controller's WebSocket S-checks through
+`wss://api.chronovortex.dev/akashic-records/sync`: an upgrade with a valid per-note pass must answer `101`, and an
+upgrade without a pass must close without gaining document access. Do not put a pass in a command line, URL, log,
+or this matrix. Then run the milestone 2A matrix in [test-matrix.md](test-matrix.md) §5.
 
 ## E. Plugin releases (GitHub → community directory, ADR-010)
 
 ```bash
 cd /srv/dev/worktrees/akashic-records/main
 scripts/release.sh 0.1.1     # clean main only: bumps manifest/versions/package, runs every check, commits, tags, pushes
+# Milestone 2A controller step after the approved rollout and S-checks:
+scripts/release.sh --beta 0.3.0-beta.1
 ```
 
 The tag triggers `.github/workflows/release.yml`. It verifies the tag equals `manifest.json`'s version, runs lint
@@ -337,16 +413,24 @@ all take their files from there. If a release is bad, publish a fixed higher ver
 
 ## F. Operations
 
-- **Roll**: build a new `knowledge-api:<sha>`, bump `KAPI_TAG` in `$S/.env`, then `docker compose up -d`.
-  Startup applies pending migrations before serving. **Rollback** only to an image compatible with the current
-  schema, then set its tag and run `up -d`.
+- **Roll**: build `knowledge-api:<sha>` and `akashic-sync:<sha>` from the same worktree commit, bump `KAPI_TAG` and
+  `SYNC_TAG` together in `$S/.env`, validate, then `docker compose up -d`. Startup applies pending migrations
+  before serving. **Rollback** only to a pair of images compatible with the current schema, then set both tags and
+  run `up -d`.
 - **Revoke a legacy v1 device**: `docker compose run --rm tokens tokens list`, then `… tokens revoke <id>`.
   It is effective on the next request, with no restart. For API v2, a user signs out one device at a time (or the
   current browser session) at `/account`; an owner/admin signs the user out everywhere at `/admin/users`.
 - **Rotate a v1 token**: create the replacement, update the device's secret, then revoke the old token.
-- **Logs**: `docker compose logs knowledge-api` emits JSON lines (`request_id`, `token_id` or `session_id`, status;
-  never tokens or codes). A user-visible request id maps to exactly one line.
-- **Backup**: back up the entire `/srv/prod/data/akashic-records` directory, including `akashic.db` and legacy
-  `tokens.json`, with a SQLite-consistent backup while the service is stopped or through SQLite's backup API. The
-  database contains account and audit data; `tokens.json` contains legacy token hashes only.
+- **Logs**: `docker compose logs knowledge-api sync-server` emits structured lines and never tokens, passes, the
+  internal secret, note text, or note/folder names or paths. A user-visible request id maps to one Python access-log
+  line. If Python commits a revocation but cannot complete its kick before the response deadline, it logs the exact
+  warning `kick delivery pending` with counts only and retries in the background. In that degraded mode, if Python
+  cannot reach the sync server, a revoked device can keep an already-live connection for at most one pass lifetime
+  (**300 seconds**); delivery duplicates are harmless.
+- **Backup**: back up the entire `/srv/prod/data/akashic-records` directory, including `akashic.db`, `blobs/`, and
+  legacy `tokens.json`, with a SQLite-consistent backup while the services are stopped or through SQLite's backup
+  API. `akashic.db` contains accounts, audit data, document CRDT state, and version metadata; `blobs/` contains the
+  content-addressed version bodies; `tokens.json` contains legacy token hashes only. Keep the database and `blobs/`
+  from the same backup point. Milestone 4 runs and records the full restore drill; until then, a backup is not
+  considered restore-verified.
 - **Unexpose**: remove the gateway block and reload; delete the Cloudflare hostname.

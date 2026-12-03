@@ -16,6 +16,10 @@ http://api.chronovortex.dev {
 		request_body {
 			max_size 64KB
 		}
+		@akashic_sync path /sync /sync/*
+		handle @akashic_sync {
+			reverse_proxy akashic-sync:8090
+		}
 		@akashic_api path /healthz /v1/* /v2/*
 		handle @akashic_api {
 			reverse_proxy knowledge-api:8080

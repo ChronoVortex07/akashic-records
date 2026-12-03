@@ -9,10 +9,10 @@ step "backend tests";            scripts/test-backend.sh
 step "plugin check";             scripts/plugin.sh check
 step "live contract e2e";        scripts/e2e.sh
 step "compose config";           docker compose -f deploy/compose.yaml config -q
-( cd deploy/cvms02 && KAPI_TAG=check docker compose -f compose.yaml config -q )
+( cd deploy/cvms02 && KAPI_TAG=check SYNC_TAG=check docker compose -f compose.yaml config -q )
 if [[ -x /srv/bootstrap/scripts/validate-compose.sh ]]; then
   step "cvms02 compose safety"
-  ( cd deploy/cvms02 && KAPI_TAG=check /srv/bootstrap/scripts/validate-compose.sh compose.yaml --prod )
+  ( cd deploy/cvms02 && KAPI_TAG=check SYNC_TAG=check /srv/bootstrap/scripts/validate-compose.sh compose.yaml --prod )
   /srv/bootstrap/scripts/validate-compose.sh deploy/compose.yaml
 fi
 step "all gates passed"

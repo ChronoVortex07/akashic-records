@@ -1,9 +1,9 @@
 # HANDOFF — Akashic Records
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
-project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and **Phase 1
-(capture sessions + handwriting evaluation) is approved and starting**. Design decisions are in `docs/decisions.md`
-(ADR-012 is the latest), and evidence is in `docs/test-matrix.md`.
+project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and the **Phase 1
+platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-013 is the latest), and evidence is in
+`docs/test-matrix.md`.
 
 ## State (Phase 0, 2026-12-01)
 
@@ -52,12 +52,29 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
   Two pending/approved test accounts exist (`Zedong Lin` member, `John Skibidi` pending). Google client is in
   Testing mode: only its listed test users can sign in.
 
+## Milestone 2A (notes sync) — BUILT 2026-12-03, not yet deployed
+
+- The complete notes-sync slice is built and container-tested: vault/tree operations and a filtered per-vault
+  change feed; Yjs documents, versions and 30-day trash; 300-second Ed25519 per-note passes and revocation kicks;
+  the hardened Hocuspocus sync service; durable IndexedDB client state; live CodeMirror binding; offline merge;
+  binding/import with backup; version/trash UI; and two-device headless end-to-end coverage. Task 16 measured
+  **21.6 ms p95** loopback propagation (21.2 ms after its fix round) across 50 edits.
+- Deployment configuration is prepared for `knowledge-api:<commit>` plus `akashic-sync:<commit>`, a private shared
+  Unix-socket tmpfs, stack-local internal/pass secrets, and the public
+  `wss://api.chronovortex.dev/akashic-records/sync` route. It has **not** been copied to `/srv/prod`, rolled, or
+  released; the live gateway has not been edited.
+- Deployment needs the owner's approval for the shared gateway change that routes `/akashic-records/sync` to
+  `akashic-sync:8090`. After approval, the controller builds and rolls both images from the reviewed commit, runs
+  the public-path S-checks, publishes beta `0.3.0-beta.1`, and asks the owner to run `docs/test-matrix.md` §5 on
+  Android and iPad. Windows and iPhone are skipped by the owner's 2026-12-03 ruling.
+
 ## Next steps
 
-1. **Milestone 2 (personal sync)** gets its own plan next. The design is
-   `docs/superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md` (ADR-011); milestones are accounts →
-   personal sync → sharing → hardening and go-live. Capture sessions and the handwriting evaluation (brief §6)
-   are designed afterwards, on top of the platform.
+1. Get owner approval, deploy milestone 2A, publish beta `0.3.0-beta.1`, and complete the Android + iPad notes-sync
+   matrix. Then start **milestone 2B (attachments)**; its design is
+   `docs/superpowers/specs/2026-12-03-m2-personal-sync-design.md`. Sharing follows in milestone 3, then hardening
+   and go-live in milestone 4. Capture sessions and the handwriting evaluation are designed afterwards on top of
+   the platform.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 
