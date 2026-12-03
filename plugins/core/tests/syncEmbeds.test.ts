@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { EditorState, type Extension } from '@codemirror/state';
-import { Decoration, EditorView } from '@codemirror/view';
+import { Decoration, EditorView, WidgetType } from '@codemirror/view';
 import {
   editorInfoField,
   editorLivePreviewField,
@@ -16,6 +16,9 @@ import { NotDownloadedIndex, registerDownloadButtons } from '../src/sync/embeds'
 const VIDEO_ID = '10101010101010101010101010101010';
 const PHOTO_ID = '20202020202020202020202020202020';
 const MANUAL_ID = '30303030303030303030303030303030';
+const VIDEO_VERSION = '40404040404040404040404040404040';
+const PHOTO_VERSION = '50505050505050505050505050505050';
+const MANUAL_VERSION = '60606060606060606060606060606060';
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -26,14 +29,14 @@ describe('NotDownloadedIndex', () => {
   it('resolve matches exact, relative and unique basename paths', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: PHOTO_ID, path: 'photo.png', size: 1_024 },
-      { nodeId: MANUAL_ID, path: 'Notes/manual.pdf', size: 2_048 },
-      { nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024 },
+      { nodeId: PHOTO_ID, path: 'photo.png', size: 1_024, versionId: PHOTO_VERSION },
+      { nodeId: MANUAL_ID, path: 'Notes/manual.pdf', size: 2_048, versionId: MANUAL_VERSION },
+      { nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION },
     ]);
 
-    expect(index.resolve('PHOTO.PNG', 'Notes/Page.md')).toEqual({ nodeId: PHOTO_ID, size: 1_024 });
-    expect(index.resolve('MANUAL.PDF', 'Notes/Page.md')).toEqual({ nodeId: MANUAL_ID, size: 2_048 });
-    expect(index.resolve('VIDEO.MP4', 'Notes/Page.md')).toEqual({
+    expect(index.resolve('PHOTO.PNG', 'Notes/Page.md')).toMatchObject({ nodeId: PHOTO_ID, size: 1_024 });
+    expect(index.resolve('MANUAL.PDF', 'Notes/Page.md')).toMatchObject({ nodeId: MANUAL_ID, size: 2_048 });
+    expect(index.resolve('VIDEO.MP4', 'Notes/Page.md')).toMatchObject({
       nodeId: VIDEO_ID,
       size: 25 * 1_024 * 1_024,
     });
@@ -42,8 +45,8 @@ describe('NotDownloadedIndex', () => {
   it('an ambiguous basename resolves to nothing', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: PHOTO_ID, path: 'First/photo.png', size: 1_024 },
-      { nodeId: VIDEO_ID, path: 'Second/PHOTO.PNG', size: 2_048 },
+      { nodeId: PHOTO_ID, path: 'First/photo.png', size: 1_024, versionId: PHOTO_VERSION },
+      { nodeId: VIDEO_ID, path: 'Second/PHOTO.PNG', size: 2_048, versionId: VIDEO_VERSION },
     ]);
 
     expect(index.resolve('photo.png', 'Notes/Page.md')).toBeNull();
@@ -51,13 +54,13 @@ describe('NotDownloadedIndex', () => {
 
   it('headings and aliases are ignored', () => {
     const index = new NotDownloadedIndex();
-    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024 }]);
+    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION }]);
 
-    expect(index.resolve('Media/video.mp4#t=30|Watch this', 'Notes/Page.md')).toEqual({
+    expect(index.resolve('Media/video.mp4#t=30|Watch this', 'Notes/Page.md')).toMatchObject({
       nodeId: VIDEO_ID,
       size: 25 * 1_024 * 1_024,
     });
-    expect(index.resolve('Media/video.mp4|Watch this#later', 'Notes/Page.md')).toEqual({
+    expect(index.resolve('Media/video.mp4|Watch this#later', 'Notes/Page.md')).toMatchObject({
       nodeId: VIDEO_ID,
       size: 25 * 1_024 * 1_024,
     });
@@ -65,7 +68,7 @@ describe('NotDownloadedIndex', () => {
 });
 
 describe('registerDownloadButtons', () => {
-  it('rerenders reading previews when the index arrives and replaces a downloaded button with the embed', async () => {
+  it('download from the card re-renders the real embed', async () => {
     const index = new NotDownloadedIndex();
     const fixture = pluginFixture(index);
     const root = document.createElement('div');
@@ -76,11 +79,14 @@ describe('registerDownloadButtons', () => {
     });
     root.innerHTML = markup;
     fixture.processor(root, context('Notes/Page.md'));
-    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 }]);
+    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25, versionId: VIDEO_VERSION }]);
     expect(fixture.rerender).toHaveBeenCalledWith(true);
-    const button = root.querySelector<HTMLButtonElement>('.akashic-download-button');
+    const button = root.querySelector<HTMLButtonElement>('.akashic-preview-card button');
     expect(button).not.toBeNull();
-    fixture.download.mockImplementation(async () => { index.update([]); });
+    fixture.download.mockImplementation(async () => {
+      index.update([]);
+      return 'downloaded';
+    });
     button!.click();
     await Promise.resolve();
     await Promise.resolve();
@@ -88,11 +94,54 @@ describe('registerDownloadButtons', () => {
     expect(root.querySelector('.internal-embed')).not.toBeNull();
   });
 
+  it('an image embed of a placeholder renders the thumbnail card', async () => {
+    const index = new NotDownloadedIndex();
+    index.update([{ nodeId: PHOTO_ID, path: 'Media/photo.png', size: 1_024, versionId: PHOTO_VERSION }]);
+    const fixture = pluginFixture(index);
+    fixture.thumbnailFor.mockResolvedValue({ url: 'blob:photo', revoke: vi.fn() });
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/photo.png"></span>';
+
+    fixture.processor(root, context('Notes/Page.md'));
+    await flushPromises();
+
+    expect(root.querySelector<HTMLImageElement>('.akashic-preview-card img')).toMatchObject({
+      alt: 'photo.png',
+    });
+    expect(root.querySelector<HTMLImageElement>('.akashic-preview-card img')?.src).toBe('blob:photo');
+    expect(fixture.thumbnailFor).toHaveBeenCalledWith(PHOTO_ID, PHOTO_VERSION);
+  });
+
+  it('a placeholder without a thumbnail renders the info card', async () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    const view = editorView('Before\n![[Media/video.mp4]]', fixture.extension);
+
+    await flushPromises();
+
+    expect(view.dom.querySelector('.akashic-preview-card')).not.toBeNull();
+    expect(view.dom.querySelector('.akashic-preview-card img')).toBeNull();
+    expect(view.dom.querySelector('.akashic-preview-card-icon')?.getAttribute('aria-label')).toBe('MP4 file');
+    view.destroy();
+  });
+
+  it('a non-placeholder embed is untouched', () => {
+    const fixture = pluginFixture(new NotDownloadedIndex());
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/photo.png"></span>';
+
+    fixture.processor(root, context('Notes/Page.md'));
+
+    expect(root.querySelector('.internal-embed')).not.toBeNull();
+    expect(root.querySelector('.akashic-preview-card')).toBeNull();
+    expect(fixture.thumbnailFor).not.toHaveBeenCalled();
+  });
+
   it('resolves ordinary Markdown links and encoded destinations while keeping wiki filenames literal', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: VIDEO_ID, path: 'Media/my video(1).mp4', size: 25 },
-      { nodeId: PHOTO_ID, path: 'literal%20name.png', size: 25 },
+      { nodeId: VIDEO_ID, path: 'Media/my video(1).mp4', size: 25, versionId: VIDEO_VERSION },
+      { nodeId: PHOTO_ID, path: 'literal%20name.png', size: 25, versionId: PHOTO_VERSION },
     ]);
     const fixture = pluginFixture(index);
     const view = editorView([
@@ -104,7 +153,8 @@ describe('registerDownloadButtons', () => {
       '%% [Video](Media/my%20video(1).mp4) %%',
       String.raw`\[Video](Media/my%20video(1).mp4)`,
     ].join('\n'), fixture.extension);
-    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(4);
+    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(3);
+    expect(view.dom.querySelectorAll('.akashic-preview-card')).toHaveLength(1);
     view.destroy();
   });
 
@@ -114,7 +164,7 @@ describe('registerDownloadButtons', () => {
     },
   );
 
-  it('the reading-view processor adds one button per unresolved target', () => {
+  it('the reading-view processor replaces an embed and keeps a plain link inline', () => {
     const index = videoIndex();
     const fixture = pluginFixture(index);
     const root = document.createElement('div');
@@ -127,15 +177,13 @@ describe('registerDownloadButtons', () => {
     fixture.processor(root, context('Notes/Page.md'));
 
     const buttons = root.querySelectorAll<HTMLButtonElement>('.akashic-download-button');
-    expect([...buttons].map((button) => button.textContent)).toEqual([
-      'Download (25 MB)',
-      'Download (25 MB)',
-    ]);
+    expect([...buttons].map((button) => button.textContent)).toEqual(['Download (25 MB)']);
+    expect(root.querySelector('.akashic-preview-card')).not.toBeNull();
     expect(root.querySelector('.internal-embed')).toBeNull();
-    expect(root.querySelector('a.internal-link')?.nextElementSibling).toBe(buttons[1]);
+    expect(root.querySelector('a.internal-link')?.nextElementSibling).toBe(buttons[0]);
   });
 
-  it('the live-preview plugin adds a widget only for not-downloaded targets', () => {
+  it('the live-preview plugin renders cards for embeds and inline buttons for links', () => {
     const index = videoIndex();
     const fixture = pluginFixture(index);
     const view = editorView(
@@ -144,13 +192,11 @@ describe('registerDownloadButtons', () => {
     );
 
     const buttons = view.dom.querySelectorAll<HTMLButtonElement>('.akashic-download-button');
-    expect([...buttons].map((button) => button.textContent)).toEqual([
-      'Download (25 MB)',
-      'Download (25 MB)',
-      'Download (25 MB)',
-    ]);
+    expect([...buttons].map((button) => button.textContent)).toEqual(['Download (25 MB)']);
+    expect(view.dom.querySelectorAll('.akashic-preview-card')).toHaveLength(2);
     index.update([]);
     expect(view.dom.querySelector('.akashic-download-button')).toBeNull();
+    expect(view.dom.querySelector('.akashic-preview-card')).toBeNull();
     view.destroy();
   });
 
@@ -197,8 +243,8 @@ describe('registerDownloadButtons', () => {
   it('the live-preview scanner supports CommonMark image destinations and titles', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: VIDEO_ID, path: 'Media/video(1).mp4', size: 25 * 1_024 * 1_024 },
-      { nodeId: PHOTO_ID, path: 'Media/my photo.png', size: 1_024 },
+      { nodeId: VIDEO_ID, path: 'Media/video(1).mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION },
+      { nodeId: PHOTO_ID, path: 'Media/my photo.png', size: 1_024, versionId: PHOTO_VERSION },
     ]);
     const fixture = pluginFixture(index);
     const view = editorView([
@@ -209,7 +255,7 @@ describe('registerDownloadButtons', () => {
       '![](<../Media/my photo.png> (Photo title))',
     ].join('\n'), fixture.extension);
 
-    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(5);
+    expect(view.dom.querySelectorAll('.akashic-preview-card')).toHaveLength(5);
     view.destroy();
   });
 
@@ -221,7 +267,7 @@ describe('registerDownloadButtons', () => {
       '![](\t<../Media/video.mp4>\t)',
     ].join('\n'), fixture.extension);
 
-    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(2);
+    expect(view.dom.querySelectorAll('.akashic-preview-card')).toHaveLength(2);
     view.destroy();
   });
 
@@ -234,44 +280,69 @@ describe('registerDownloadButtons', () => {
     const view = editorView('X ![[Media/video.mp4]]', [otherDecoration, fixture.extension]);
 
     expect(view.dom.querySelector('.other-decoration')?.textContent).toBe('X');
-    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(1);
+    expect(view.dom.querySelectorAll('.akashic-preview-card')).toHaveLength(1);
     view.destroy();
   });
 
-  it('clicking calls download with the node id', async () => {
+  it('the live-preview card takes precedence over Obsidian\'s embed widget range', () => {
+    const fixture = pluginFixture(videoIndex());
+    const text = 'X ![[Media/video.mp4]]';
+    const start = text.indexOf('!');
+    const nativeEmbed = EditorView.decorations.of(Decoration.set([
+      Decoration.replace({ widget: new NativeEmbedWidget() }).range(start, text.length),
+    ]));
+    const view = editorView(text, [nativeEmbed, fixture.extension]);
+
+    expect(view.dom.querySelector('.akashic-preview-card')).not.toBeNull();
+    expect(view.dom.querySelector('.native-embed-widget')).toBeNull();
+    view.destroy();
+  });
+
+  it('the live-preview card reveals editable Markdown when the cursor enters the embed', () => {
+    const fixture = pluginFixture(videoIndex());
+    const text = 'Before ![[Media/video.mp4]] after';
+    const view = editorView(text, fixture.extension);
+
+    expect(view.dom.querySelector('.akashic-preview-card')).not.toBeNull();
+    view.dispatch({ selection: { anchor: text.indexOf('video.mp4') } });
+    expect(view.dom.querySelector('.akashic-preview-card')).toBeNull();
+    expect(view.dom.textContent).toContain('Media/video.mp4');
+    view.destroy();
+  });
+
+  it('clicking a card calls download with the node id', async () => {
     const index = videoIndex();
     const fixture = pluginFixture(index);
     const root = document.createElement('div');
     root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
     fixture.processor(root, context('Notes/Page.md'));
 
-    root.querySelector<HTMLButtonElement>('.akashic-download-button')!.click();
+    root.querySelector<HTMLButtonElement>('.akashic-preview-card button')!.click();
     await Promise.resolve();
     await Promise.resolve();
 
     expect(fixture.download).toHaveBeenCalledOnce();
     expect(fixture.download).toHaveBeenCalledWith(VIDEO_ID);
-    expect(fixture.updateOptions).toHaveBeenCalledOnce();
+    expect(fixture.updateOptions).toHaveBeenCalled();
   });
 
-  it('a failed download shows path-free feedback, stays retryable and does not rerender', async () => {
+  it('download failure shows the failed state and keeps the card', async () => {
     const index = videoIndex();
     const fixture = pluginFixture(index);
     fixture.download.mockRejectedValueOnce(new Error('private path: Media/video.mp4'));
     const root = document.createElement('div');
     root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
     fixture.processor(root, context('Notes/Page.md'));
-    const button = root.querySelector<HTMLButtonElement>('.akashic-download-button')!;
+    const button = root.querySelector<HTMLButtonElement>('.akashic-preview-card button')!;
 
     button.click();
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(fixture.updateOptions).not.toHaveBeenCalled();
-    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
-      'The file could not be downloaded. Try again from the Sync panel.',
-    ]);
+    expect(fixture.updateOptions).toHaveBeenCalled();
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([]);
+    expect(root.querySelector('[role="status"]')?.textContent).toBe('Download failed — try again');
     expect(button.disabled).toBe(false);
 
     button.click();
@@ -279,24 +350,125 @@ describe('registerDownloadButtons', () => {
     await Promise.resolve();
     expect(fixture.download).toHaveBeenCalledTimes(2);
   });
+
+  it('an offline download keeps the card with no-connection feedback', async () => {
+    const fixture = pluginFixture(videoIndex());
+    fixture.download.mockResolvedValueOnce('offline');
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
+    fixture.processor(root, context('Notes/Page.md'));
+
+    root.querySelector<HTMLButtonElement>('.akashic-preview-card button')?.click();
+    await flushPromises();
+
+    expect(root.querySelector('[role="status"]')?.textContent).toBe('Not downloaded — no connection');
+    expect(root.querySelector('.akashic-preview-card')).not.toBeNull();
+  });
+
+  it('a download transfer renders progress on the card', () => {
+    const index = new NotDownloadedIndex();
+    index.update(
+      [{
+        nodeId: VIDEO_ID,
+        path: 'Media/video.mp4',
+        size: 25 * 1_024 * 1_024,
+        versionId: VIDEO_VERSION,
+      }],
+      {
+        path: 'Media/video.mp4',
+        doneBytes: 5 * 1_024 * 1_024,
+        totalBytes: 25 * 1_024 * 1_024,
+        direction: 'down',
+      },
+    );
+    const fixture = pluginFixture(index);
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
+
+    fixture.processor(root, context('Notes/Page.md'));
+
+    expect(root.querySelector('[role="status"]')?.textContent).toBe('Downloading… 20%');
+    expect(root.querySelector<HTMLProgressElement>('progress')?.value).toBe(0.2);
+    expect(root.querySelector<HTMLButtonElement>('.akashic-preview-card button')?.disabled).toBe(true);
+  });
+
+  it('a plain link keeps the inline Download button', () => {
+    const fixture = pluginFixture(videoIndex());
+    const root = document.createElement('div');
+    root.innerHTML = '<a class="internal-link" data-href="Media/video.mp4">video</a>';
+
+    fixture.processor(root, context('Notes/Page.md'));
+
+    expect(root.querySelector('.akashic-preview-card')).toBeNull();
+    expect(root.querySelector<HTMLButtonElement>('.akashic-download-button')?.textContent).toBe('Download (25 MB)');
+  });
+
+  it('revokes a thumbnail object URL when a card is unrendered', async () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    const revoke = vi.fn();
+    fixture.thumbnailFor.mockResolvedValue({ url: 'blob:video', revoke });
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
+    const children: RenderChild[] = [];
+
+    fixture.processor(root, context('Notes/Page.md', children));
+    await flushPromises();
+    children[0]?.unload();
+
+    expect(revoke).toHaveBeenCalledOnce();
+  });
+
+  it('revokes a live-preview thumbnail when its widget is destroyed', async () => {
+    const fixture = pluginFixture(videoIndex());
+    const revoke = vi.fn();
+    fixture.thumbnailFor.mockResolvedValue({ url: 'blob:video', revoke });
+    const view = editorView('Before\n![[Media/video.mp4]]', fixture.extension);
+    await flushPromises();
+
+    view.destroy();
+
+    expect(revoke).toHaveBeenCalledOnce();
+  });
 });
 
 function videoIndex(): NotDownloadedIndex {
   const index = new NotDownloadedIndex();
-  index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024 }]);
+  index.update([{
+    nodeId: VIDEO_ID,
+    path: 'Media/video.mp4',
+    size: 25 * 1_024 * 1_024,
+    versionId: VIDEO_VERSION,
+  }]);
   return index;
+}
+
+type DownloadResult = 'downloaded' | 'offline' | 'failed';
+type RenderChild = { load(): void; unload(): void };
+
+class NativeEmbedWidget extends WidgetType {
+  override toDOM(view: EditorView): HTMLElement {
+    const element = view.dom.ownerDocument.createElement('span');
+    element.className = 'native-embed-widget';
+    return element;
+  }
 }
 
 function pluginFixture(index: NotDownloadedIndex): {
   processor: MarkdownPostProcessor;
   extension: Extension;
-  download: ReturnType<typeof vi.fn<(nodeId: string) => Promise<void>>>;
+  download: ReturnType<typeof vi.fn<(nodeId: string) => Promise<DownloadResult>>>;
+  thumbnailFor: ReturnType<typeof vi.fn<(nodeId: string, versionId: string) => Promise<{
+    url: string;
+    revoke(): void;
+  } | null>>>;
   updateOptions: ReturnType<typeof vi.fn>;
   rerender: ReturnType<typeof vi.fn>;
 } {
   let processor: MarkdownPostProcessor | null = null;
   let extension: Extension | null = null;
-  const download = vi.fn<(nodeId: string) => Promise<void>>(async () => {});
+  const download = vi.fn<(nodeId: string) => Promise<DownloadResult>>(async () => 'downloaded');
+  const thumbnailFor = vi.fn(async () => null);
   const updateOptions = vi.fn();
   const rerender = vi.fn();
   const plugin = {
@@ -310,14 +482,15 @@ function pluginFixture(index: NotDownloadedIndex): {
       extension = next;
     }),
   } as unknown as Plugin;
-  registerDownloadButtons(plugin, index, download);
+  registerDownloadButtons(plugin, index, download, thumbnailFor);
   if (processor === null || extension === null) throw new Error('Download buttons were not registered');
-  return { processor, extension, download, updateOptions, rerender };
+  return { processor, extension, download, thumbnailFor, updateOptions, rerender };
 }
 
 function editorView(text: string, extension: Extension): EditorView {
   const state = EditorState.create({
     doc: text,
+    selection: { anchor: text.length },
     extensions: [
       editorInfoField.init(() => ({ file: { path: 'Notes/Page.md' } } as never)),
       editorLivePreviewField.init(() => true),
@@ -327,6 +500,18 @@ function editorView(text: string, extension: Extension): EditorView {
   return new EditorView({ state, parent: document.body });
 }
 
-function context(sourcePath: string): Parameters<MarkdownPostProcessor>[1] {
-  return { sourcePath } as Parameters<MarkdownPostProcessor>[1];
+function context(sourcePath: string, children: RenderChild[] = []): Parameters<MarkdownPostProcessor>[1] {
+  return {
+    sourcePath,
+    addChild(child: RenderChild) {
+      children.push(child);
+      child.load();
+    },
+  } as unknown as Parameters<MarkdownPostProcessor>[1];
+}
+
+async function flushPromises(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
 }

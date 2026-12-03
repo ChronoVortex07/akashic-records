@@ -275,6 +275,15 @@ export class SyncEngine {
     await files.download(nodeId);
   }
 
+  async thumbnailFor(
+    nodeId: string,
+    versionId: string,
+  ): Promise<{ url: string; revoke(): void } | null> {
+    void nodeId;
+    void versionId;
+    return null;
+  }
+
   async openPlaceholder(path: string): Promise<'downloaded' | 'offline' | 'failed' | null> {
     const files = this.files;
     if (!this.acceptingWork || files === null || !files.isPlaceholder(path)) return null;

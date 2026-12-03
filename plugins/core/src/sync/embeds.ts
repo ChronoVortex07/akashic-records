@@ -1,5 +1,5 @@
 import { nameKey } from '@akashic-records/sync-shared';
-import { StateEffect, type EditorState } from '@codemirror/state';
+import { Prec, StateEffect, type EditorState } from '@codemirror/state';
 import {
   Decoration,
   EditorView,
@@ -8,30 +8,51 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
-import { editorInfoField, editorLivePreviewField, Notice, type Plugin } from 'obsidian';
+import {
+  editorInfoField,
+  editorLivePreviewField,
+  MarkdownRenderChild,
+  Notice,
+  type Plugin,
+} from 'obsidian';
 
 import { formatBytes } from '../ui/format';
+import { renderPreviewCard, type PreviewCardInput } from '../ui/PreviewCard';
 
 interface NotDownloadedEntry {
   nodeId: string;
   path: string;
   size: number;
+  versionId: string;
 }
 
-interface ResolvedDownload {
-  nodeId: string;
-  size: number;
+interface ResolvedDownload extends NotDownloadedEntry {
+  extension: string;
+  name: string;
+  progress?: number;
+  state: PreviewCardInput['state'];
 }
 
-type Download = (nodeId: string) => Promise<void>;
+type DownloadResult = 'downloaded' | 'offline' | 'failed';
+type Download = (nodeId: string) => Promise<DownloadResult>;
+type Thumbnail = { url: string; revoke(): void };
+type ThumbnailFor = (nodeId: string, versionId: string) => Promise<Thumbnail | null>;
+type DownloadTransfer = {
+  path: string;
+  doneBytes: number;
+  totalBytes: number;
+  direction: 'up' | 'down';
+} | null;
 
 const DOWNLOAD_BUTTON_CLASS = 'akashic-download-button';
-const DOWNLOAD_FAILURE_NOTICE = 'The file could not be downloaded. Try again from the Sync panel.';
+const DOWNLOAD_FAILURE_NOTICE = 'The file could not be downloaded. Try again.';
 const refreshDownloads = StateEffect.define<void>();
 
 interface DownloadLink {
   end: number;
+  embedded: boolean;
   linkpath: string;
+  start: number;
 }
 
 /** Resolves note linkpaths against the files deliberately left off this device. */
@@ -39,21 +60,30 @@ export class NotDownloadedIndex {
   private byPath = new Map<string, NotDownloadedEntry>();
   private byBasename = new Map<string, NotDownloadedEntry | null>();
   private readonly listeners = new Set<() => void>();
+  private readonly downloadStates = new Map<string, Exclude<PreviewCardInput['state'], 'idle'>>();
+  private nodeIds = new Set<string>();
   private signature = '';
+  private transfer: DownloadTransfer = null;
 
-  update(entries: Array<{ nodeId: string; path: string; size: number }>): void {
-    const signature = JSON.stringify(entries);
+  update(entries: NotDownloadedEntry[], transfer: DownloadTransfer = null): void {
+    const download = transfer?.direction === 'down' ? transfer : null;
+    const signature = JSON.stringify([entries, download]);
     if (signature === this.signature) return;
     this.signature = signature;
+    this.transfer = download;
     this.byPath = new Map();
     this.byBasename = new Map();
+    this.nodeIds = new Set(entries.map((entry) => entry.nodeId));
+    for (const nodeId of this.downloadStates.keys()) {
+      if (!this.nodeIds.has(nodeId)) this.downloadStates.delete(nodeId);
+    }
     for (const value of entries) {
       const entry = { ...value };
       this.byPath.set(pathKey(entry.path), entry);
       const basename = pathKey(fileName(entry.path));
       this.byBasename.set(basename, this.byBasename.has(basename) ? null : entry);
     }
-    for (const listener of this.listeners) listener();
+    this.emit();
   }
 
   resolve(linkpath: string, sourcePath: string): ResolvedDownload | null {
@@ -61,21 +91,57 @@ export class NotDownloadedIndex {
     if (clean === '' || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(clean)) return null;
 
     const exact = this.byPath.get(pathKey(clean));
-    if (exact !== undefined) return resolved(exact);
+    if (exact !== undefined) return this.resolved(exact);
 
     const relative = normalizeRelativePath(folderPath(sourcePath), clean);
     if (relative !== null) {
       const match = this.byPath.get(pathKey(relative));
-      if (match !== undefined) return resolved(match);
+      if (match !== undefined) return this.resolved(match);
     }
 
     const basename = this.byBasename.get(pathKey(fileName(clean)));
-    return basename === undefined || basename === null ? null : resolved(basename);
+    return basename === undefined || basename === null ? null : this.resolved(basename);
   }
 
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  setDownloadState(
+    nodeId: string,
+    state: Exclude<PreviewCardInput['state'], 'idle'> | null,
+  ): void {
+    if (state === null) {
+      if (!this.downloadStates.delete(nodeId)) return;
+    } else {
+      if (!this.nodeIds.has(nodeId)) return;
+      if (this.downloadStates.get(nodeId) === state) return;
+      this.downloadStates.set(nodeId, state);
+    }
+    this.emit();
+  }
+
+  private resolved(entry: NotDownloadedEntry): ResolvedDownload {
+    const name = fileName(entry.path);
+    const transfer = this.transfer?.direction === 'down'
+      && pathKey(this.transfer.path) === pathKey(entry.path) ? this.transfer : null;
+    const state = transfer === null
+      ? this.downloadStates.get(entry.nodeId) ?? 'idle'
+      : 'downloading';
+    const progress = transfer === null ? undefined
+      : transfer.totalBytes <= 0 ? 0 : transfer.doneBytes / transfer.totalBytes;
+    return {
+      ...entry,
+      extension: fileExtension(name),
+      name,
+      state,
+      ...(progress === undefined ? {} : { progress }),
+    };
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) listener();
   }
 }
 
@@ -84,6 +150,7 @@ export function registerDownloadButtons(
   plugin: Plugin,
   index: NotDownloadedIndex,
   download: Download,
+  thumbnailFor: ThumbnailFor,
 ): void {
   const rerender = () => {
     plugin.app.workspace.updateOptions();
@@ -106,18 +173,30 @@ export function registerDownloadButtons(
       if (match === null) continue;
 
       if (target.classList.contains('internal-embed')) {
-        target.replaceWith(downloadButton(target.ownerDocument, match, download, rerender));
+        const container = target.ownerDocument.createElement('span');
+        target.replaceWith(container);
+        context.addChild(new PreviewCardChild(
+          container,
+          match,
+          index,
+          download,
+          thumbnailFor,
+          rerender,
+        ));
       } else if (!target.nextElementSibling?.classList.contains(DOWNLOAD_BUTTON_CLASS)) {
         target.after(downloadButton(target.ownerDocument, match, download, rerender));
       }
     }
   });
-  plugin.registerEditorExtension(livePreviewDownloads(index, download, rerender));
+  plugin.registerEditorExtension(Prec.highest(
+    livePreviewDownloads(index, download, thumbnailFor, rerender),
+  ));
 }
 
 function livePreviewDownloads(
   index: NotDownloadedIndex,
   download: Download,
+  thumbnailFor: ThumbnailFor,
   rerender: () => void,
 ) {
   return ViewPlugin.fromClass(class {
@@ -126,7 +205,7 @@ function livePreviewDownloads(
     private readonly unsubscribe: () => void;
 
     constructor(private readonly view: EditorView) {
-      this.decorations = downloadDecorations(view.state, index, download, rerender);
+      this.decorations = downloadDecorations(view.state, index, download, thumbnailFor, rerender);
       this.unsubscribe = index.subscribe(() => {
         if (!this.destroyed) this.view.dispatch({ effects: refreshDownloads.of() });
       });
@@ -135,13 +214,14 @@ function livePreviewDownloads(
     update(update: ViewUpdate): void {
       if (
         update.docChanged
+        || update.selectionSet
         || update.viewportChanged
         || editorPath(update.startState) !== editorPath(update.state)
         || isLivePreview(update.startState) !== isLivePreview(update.state)
         || update.transactions.some((transaction) =>
           transaction.effects.some((effect) => effect.is(refreshDownloads)))
       ) {
-        this.decorations = downloadDecorations(update.state, index, download, rerender);
+        this.decorations = downloadDecorations(update.state, index, download, thumbnailFor, rerender);
       }
     }
 
@@ -156,6 +236,7 @@ function downloadDecorations(
   state: EditorState,
   index: NotDownloadedIndex,
   download: Download,
+  thumbnailFor: ThumbnailFor,
   rerender: () => void,
 ): DecorationSet {
   if (!isLivePreview(state)) return Decoration.none;
@@ -165,7 +246,7 @@ function downloadDecorations(
   const ranges: ReturnType<ReturnType<typeof Decoration.widget>['range']>[] = [];
 
   for (const link of scanDownloadLinks(text)) {
-    addDownloadDecoration(ranges, link, sourcePath, index, download, rerender);
+    addDownloadDecoration(ranges, link, state, sourcePath, index, download, thumbnailFor, rerender);
   }
   return Decoration.set(ranges, true);
 }
@@ -181,17 +262,30 @@ function isLivePreview(state: EditorState): boolean {
 function addDownloadDecoration(
   ranges: ReturnType<ReturnType<typeof Decoration.widget>['range']>[],
   link: DownloadLink,
+  state: EditorState,
   sourcePath: string,
   index: NotDownloadedIndex,
   download: Download,
+  thumbnailFor: ThumbnailFor,
   rerender: () => void,
 ): void {
   const match = index.resolve(link.linkpath, sourcePath);
   if (match === null) return;
-  ranges.push(Decoration.widget({
-    widget: new DownloadWidget(match, download, rerender),
-    side: 1,
-  }).range(link.end));
+  if (link.embedded && !selectionInside(state, link)) {
+    ranges.push(Decoration.replace({
+      widget: new PreviewCardWidget(match, index, download, thumbnailFor, rerender),
+    }).range(link.start, link.end));
+  } else {
+    ranges.push(Decoration.widget({
+      widget: new DownloadWidget(match, download, rerender),
+      side: 1,
+    }).range(link.end));
+  }
+}
+
+function selectionInside(state: EditorState, link: DownloadLink): boolean {
+  return state.selection.ranges.some((range) =>
+    range.from < link.end && range.to >= link.start);
 }
 
 class DownloadWidget extends WidgetType {
@@ -216,6 +310,169 @@ class DownloadWidget extends WidgetType {
   }
 }
 
+class PreviewCardWidget extends WidgetType {
+  private controller: PreviewCardController | null = null;
+
+  constructor(
+    private readonly match: ResolvedDownload,
+    private readonly index: NotDownloadedIndex,
+    private readonly download: Download,
+    private readonly thumbnailFor: ThumbnailFor,
+    private readonly rerender: () => void,
+  ) {
+    super();
+  }
+
+  override eq(other: PreviewCardWidget): boolean {
+    return sameResolved(this.match, other.match);
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const container = view.dom.ownerDocument.createElement('span');
+    this.controller = new PreviewCardController(
+      container,
+      this.match,
+      this.index,
+      this.download,
+      this.thumbnailFor,
+      this.rerender,
+    );
+    this.controller.mount();
+    return container;
+  }
+
+  override destroy(): void {
+    this.controller?.dispose();
+    this.controller = null;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    const target = event.target as Node | null;
+    return target?.nodeType === Node.ELEMENT_NODE
+      && (target as Element).closest('button') !== null;
+  }
+}
+
+class PreviewCardChild extends MarkdownRenderChild {
+  private controller: PreviewCardController | null = null;
+
+  constructor(
+    container: HTMLElement,
+    private readonly match: ResolvedDownload,
+    private readonly index: NotDownloadedIndex,
+    private readonly download: Download,
+    private readonly thumbnailFor: ThumbnailFor,
+    private readonly rerender: () => void,
+  ) {
+    super(container);
+  }
+
+  override onload(): void {
+    this.controller = new PreviewCardController(
+      this.containerEl,
+      this.match,
+      this.index,
+      this.download,
+      this.thumbnailFor,
+      this.rerender,
+    );
+    this.controller.mount();
+  }
+
+  override onunload(): void {
+    this.controller?.dispose();
+    this.controller = null;
+  }
+}
+
+class PreviewCardController {
+  private disposed = false;
+  private thumbnail: Thumbnail | null = null;
+  private state: PreviewCardInput['state'];
+  private progress: number | undefined;
+
+  constructor(
+    private readonly container: HTMLElement,
+    private readonly match: ResolvedDownload,
+    private readonly index: NotDownloadedIndex,
+    private readonly download: Download,
+    private readonly thumbnailFor: ThumbnailFor,
+    private readonly rerender: () => void,
+  ) {
+    this.state = match.state;
+    this.progress = match.progress;
+  }
+
+  mount(): void {
+    this.render();
+    void this.loadThumbnail();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.thumbnail?.revoke();
+    this.thumbnail = null;
+  }
+
+  private async loadThumbnail(): Promise<void> {
+    const thumbnail = await this.thumbnailFor(this.match.nodeId, this.match.versionId).catch(() => null);
+    if (thumbnail === null) return;
+    if (this.disposed) {
+      thumbnail.revoke();
+      return;
+    }
+    this.thumbnail?.revoke();
+    this.thumbnail = thumbnail;
+    this.render();
+  }
+
+  private render(): void {
+    if (this.disposed) return;
+    renderPreviewCard(this.container, {
+      name: this.match.name,
+      size: this.match.size,
+      extension: this.match.extension,
+      thumbnail: this.thumbnail === null ? null : { url: this.thumbnail.url },
+      state: this.state,
+      ...(this.progress === undefined ? {} : { progress: this.progress }),
+      onDownload: () => { void this.startDownload(); },
+    });
+  }
+
+  private async startDownload(): Promise<void> {
+    if (this.state === 'downloading') return;
+    this.state = 'downloading';
+    this.progress = 0;
+    this.render();
+    this.index.setDownloadState(this.match.nodeId, 'downloading');
+    let result: DownloadResult;
+    try {
+      result = await this.download(this.match.nodeId);
+    } catch {
+      result = 'failed';
+    }
+    if (result === 'downloaded') {
+      this.index.setDownloadState(this.match.nodeId, null);
+      this.rerender();
+      return;
+    }
+    this.state = result;
+    this.progress = undefined;
+    this.index.setDownloadState(this.match.nodeId, result);
+    this.render();
+  }
+}
+
+function sameResolved(left: ResolvedDownload, right: ResolvedDownload): boolean {
+  return left.nodeId === right.nodeId
+    && left.versionId === right.versionId
+    && left.path === right.path
+    && left.size === right.size
+    && left.state === right.state
+    && left.progress === right.progress;
+}
+
 function downloadButton(
   document: Document,
   match: ResolvedDownload,
@@ -227,13 +484,15 @@ function downloadButton(
   button.type = 'button';
   button.className = DOWNLOAD_BUTTON_CLASS;
   button.textContent = `Download (${formatBytes(match.size)})`;
+  button.disabled = match.state === 'downloading';
   button.addEventListener('click', () => {
     if (button.disabled) return;
     button.disabled = true;
     void (async () => {
       try {
-        await download(match.nodeId);
-        rerender();
+        const result = await download(match.nodeId);
+        if (result === 'downloaded') rerender();
+        else new Notice(DOWNLOAD_FAILURE_NOTICE);
       } catch {
         new Notice(DOWNLOAD_FAILURE_NOTICE);
       } finally {
@@ -433,7 +692,7 @@ function wikiLinkAt(text: string, start: number): DownloadLink | null {
   const contentStart = start + (embedded ? 3 : 2);
   const end = text.indexOf(']]', contentStart);
   if (end < 0 || text.slice(contentStart, end).includes('\n')) return null;
-  return { end: end + 2, linkpath: text.slice(contentStart, end) };
+  return { start, end: end + 2, embedded, linkpath: text.slice(contentStart, end) };
 }
 
 function markdownLinkAt(text: string, start: number): DownloadLink | null {
@@ -442,7 +701,8 @@ function markdownLinkAt(text: string, start: number): DownloadLink | null {
   if ((!image && !link) || text.startsWith('![[', start) || text.startsWith('[[', start)) return null;
   const labelEnd = markdownLabelEnd(text, start + (image ? 2 : 1));
   if (labelEnd === null || text[labelEnd] !== '(') return null;
-  return markdownDestinationAt(text, labelEnd + 1);
+  const destination = markdownDestinationAt(text, labelEnd + 1);
+  return destination === null ? null : { ...destination, embedded: image, start };
 }
 
 function markdownLabelEnd(text: string, contentStart: number): number | null {
@@ -460,7 +720,10 @@ function markdownLabelEnd(text: string, contentStart: number): number | null {
   return null;
 }
 
-function markdownDestinationAt(text: string, contentStart: number): DownloadLink | null {
+function markdownDestinationAt(
+  text: string,
+  contentStart: number,
+): Pick<DownloadLink, 'end' | 'linkpath'> | null {
   const leading = linkWhitespaceEnd(text, contentStart);
   if (leading === null) return null;
   const destination = text[leading.end] === '<'
@@ -596,6 +859,9 @@ function normalizeRelativePath(folder: string, linkpath: string): string | null 
   return result.join('/');
 }
 
-function resolved(entry: NotDownloadedEntry): ResolvedDownload {
-  return { nodeId: entry.nodeId, size: entry.size };
+function fileExtension(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot <= 0 || dot === name.length - 1
+    ? ''
+    : name.slice(dot + 1).toLocaleLowerCase('en-US');
 }

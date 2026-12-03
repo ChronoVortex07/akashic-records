@@ -75,3 +75,68 @@
   color: var(--text-muted);
   font-size: var(--font-ui-small);
 }
+.akashic-preview-card {
+  display: inline-grid;
+  grid-template-columns: minmax(4.5rem, 7rem) minmax(8rem, 1fr) max-content;
+  align-items: center;
+  gap: var(--size-4-3);
+  width: min(100%, 34rem);
+  margin: var(--size-4-2) 0;
+  padding: var(--size-4-2);
+  border: var(--border-width) solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  vertical-align: middle;
+}
+.akashic-preview-card-media {
+  display: grid;
+  place-items: center;
+  min-height: 4.5rem;
+  overflow: hidden;
+  border-radius: var(--radius-s);
+  background: var(--background-primary-alt);
+}
+.akashic-preview-card-thumbnail {
+  display: block;
+  width: 100%;
+  max-height: 7rem;
+  object-fit: cover;
+}
+.akashic-preview-card-icon {
+  color: var(--text-muted);
+}
+.akashic-preview-card-icon svg {
+  width: 2rem;
+  height: 2rem;
+}
+.akashic-preview-card-details {
+  display: grid;
+  min-width: 0;
+  gap: var(--size-2-1);
+}
+.akashic-preview-card-name {
+  overflow-wrap: anywhere;
+  font-weight: var(--font-semibold);
+}
+.akashic-preview-card-meta,
+.akashic-preview-card-status {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.akashic-preview-card[data-state='failed'] .akashic-preview-card-status {
+  color: var(--text-error);
+}
+.akashic-preview-card-progress {
+  width: 100%;
+}
+.akashic-preview-card-download {
+  min-height: 2.25rem;
+}
+@media (max-width: 400px) {
+  .akashic-preview-card {
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+  }
+  .akashic-preview-card-download {
+    grid-column: 1 / -1;
+  }
+}

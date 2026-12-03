@@ -6,7 +6,7 @@ import { AuthRequestError, SessionManager, type SecretStore, type SessionState }
 import { SignInFlow } from './account/signin';
 import { ConnectionService, defaultClock, type ConnectionSnapshot } from './client/connection';
 import { NetworkError } from './client/transport';
-import { SyncApi } from './sync/api';
+import { SyncApi, SyncApiError } from './sync/api';
 import { backupNotes } from './sync/backup';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
 import type { VaultInfo } from './sync/contract';
@@ -90,7 +90,12 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.sessions = new SessionManager(obsidianTransport, secrets, installId, clock);
     this.signInFlow = new SignInFlow(this.sessions, secrets, installId, clock);
     this.applyConnectionConfig();
-    registerDownloadButtons(this, this.notDownloadedIndex, (nodeId) => this.downloadFile(nodeId));
+    registerDownloadButtons(
+      this,
+      this.notDownloadedIndex,
+      (nodeId) => this.downloadPreviewFile(nodeId),
+      (nodeId, versionId) => this.thumbnailFor(nodeId, versionId),
+    );
     this.registerEvent(this.app.workspace.on('file-open', (file) => {
       if (file === null) return;
       const engine = this.syncEngine;
@@ -356,6 +361,26 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async downloadFile(nodeId: string): Promise<void> {
     await this.syncEngine?.downloadFile(nodeId);
+  }
+
+  private async downloadPreviewFile(nodeId: string): Promise<'downloaded' | 'offline' | 'failed'> {
+    const engine = this.syncEngine;
+    if (engine === null) return 'failed';
+    try {
+      await engine.downloadFile(nodeId);
+      return this.syncEngine === engine ? 'downloaded' : 'failed';
+    } catch (error: unknown) {
+      return error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
+        ? 'offline'
+        : 'failed';
+    }
+  }
+
+  private thumbnailFor(
+    nodeId: string,
+    versionId: string,
+  ): Promise<{ url: string; revoke(): void } | null> {
+    return this.syncEngine?.thumbnailFor(nodeId, versionId) ?? Promise.resolve(null);
   }
 
   async downloadAllFiles(): Promise<void> {
@@ -638,7 +663,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     });
     this.syncEngine = engine;
     this.offSyncStatus = engine.subscribe(() => {
-      this.notDownloadedIndex.update(engine.getStatus().files.placeholders);
+      const status = engine.getStatus().files;
+      this.notDownloadedIndex.update(status.placeholders, status.transfer);
       this.notifySyncUi();
     });
     this.offSyncNodes = engine.subscribeNodes(() => {

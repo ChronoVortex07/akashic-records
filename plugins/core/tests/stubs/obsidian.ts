@@ -37,6 +37,32 @@ export class Notice {
   }
 }
 
+export function setIcon(parent: HTMLElement, iconId: string): void {
+  parent.dataset.icon = iconId;
+}
+
+export class Component {
+  private loaded = false;
+  load(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    this.onload();
+  }
+  unload(): void {
+    if (!this.loaded) return;
+    this.loaded = false;
+    this.onunload();
+  }
+  onload(): void {}
+  onunload(): void {}
+}
+
+export class MarkdownRenderChild extends Component {
+  constructor(public containerEl: HTMLElement) {
+    super();
+  }
+}
+
 export const Platform = {
   isWin: false,
   isMacOS: false,
