@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 from pathlib import Path
 
@@ -79,6 +80,60 @@ def test_adopt_existing_blob_discards_source(tmp_path: Path) -> None:
     assert not source.exists()
     assert destination.read_bytes() == data
     assert destination.stat().st_ino == destination_inode
+
+
+def test_adopt_concurrent_same_hash_preserves_first_installed_blob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_root = tmp_path / "data"
+    blobs = LocalBlobStore(data_root / "blobs")
+    data = b"same verified bytes"
+    digest = hashlib.sha256(data).hexdigest()
+    destination = data_root / "blobs" / digest[:2] / digest[2:4] / digest
+    sources = [
+        data_root / "staging" / upload_id
+        for upload_id in ("01" * 16, "02" * 16)
+    ]
+    sources[0].parent.mkdir(parents=True)
+    for source in sources:
+        source.write_bytes(data)
+
+    replace_barrier = threading.Barrier(2)
+    replace_lock = threading.Lock()
+    installed_inodes: list[int] = []
+    real_replace = os.replace
+
+    def synchronised_replace(source: Path, target: Path) -> None:
+        try:
+            replace_barrier.wait(timeout=2)
+        except threading.BrokenBarrierError:
+            pass
+        with replace_lock:
+            real_replace(source, target)
+            installed_inodes.append(target.stat().st_ino)
+
+    monkeypatch.setattr(os, "replace", synchronised_replace)
+    errors: list[BaseException] = []
+
+    def adopt(source: Path) -> None:
+        try:
+            blobs.adopt(source, digest)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=adopt, args=(source,)) for source in sources]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert all(not source.exists() for source in sources)
+    assert len(installed_inodes) == 1
+    assert destination.stat().st_ino == installed_inodes[0]
+    assert blobs.get(digest) == data
 
 
 def test_read_range_returns_exact_slice(tmp_path: Path) -> None:

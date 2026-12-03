@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 from typing import Protocol
 
+from knowledge_api.sync.staging import KeyedLocks
+
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -43,6 +45,7 @@ class LocalBlobStore:
 
     def __init__(self, root: Path):
         self.root = root
+        self._adopt_locks = KeyedLocks()
 
     def put(self, data: bytes) -> str:
         sha256 = hashlib.sha256(data).hexdigest()
@@ -83,11 +86,12 @@ class LocalBlobStore:
     def adopt(self, source: Path, sha256: str) -> None:
         destination = self._path(sha256)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            source.unlink()
-            return
-        os.replace(source, destination)
-        self._fsync_directory(destination.parent)
+        with self._adopt_locks.hold(sha256):
+            if destination.exists():
+                source.unlink()
+                return
+            os.replace(source, destination)
+            self._fsync_directory(destination.parent)
 
     def size(self, sha256: str) -> int:
         return self._path(sha256).stat().st_size
