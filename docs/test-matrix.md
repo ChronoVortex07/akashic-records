@@ -25,6 +25,18 @@ selectors below with `-o addopts= --strict-markers -q`:
 | Quota admission | `test_quota_refusal_audits_and_reserves_nothing`, `test_concurrent_starts_cannot_both_pass_quota` | 2 failed; no `QuotaExceeded`, both concurrent starts admitted |
 | Vault-owner scope of deduplication | `test_start_never_skips_for_blob_held_by_another_owner` | 1 failed; returned `committed` instead of `open` |
 
+Milestone 2B Task 5 (2026-12-03): the focused route/contract command
+`scripts/test-backend.sh tests/test_api_files.py tests/test_route_inventory.py tests/test_contracts.py -q`
+passed. The final complete backend run, `scripts/test-backend.sh -q`, also passed with exit code 0. Isolated
+mutation checks ran only in `/tmp/akashic-task5-mutations.gTlIAv`; the working implementation was never mutated.
+Each used `-o addopts= --strict-markers -q`:
+
+| Control disabled in scratch copy | Test(s) in `tests/test_api_files.py` | Observed failure |
+|---|---|---|
+| 4,259,840-byte piece body override reduced to 16 KiB | `test_piece_route_accepts_4_mib_and_rejects_more` | 1 failed; valid 4 MiB piece returned 413 instead of 200 |
+| `Content-Disposition: attachment` removed | `test_download_headers_never_render` | 2 failed; header absent for uploaded HTML and SVG |
+| Content read-permission check removed | `test_download_checks_read_permission` | 1 failed; another user received private bytes with 200 instead of concealed 404 |
+
 | Suite | Command | Covers | Last result |
 |---|---|---|---|
 | Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 885 passed (2026-12-02) |

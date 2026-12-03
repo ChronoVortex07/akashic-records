@@ -134,15 +134,22 @@ class RequestContextMiddleware:
 class TimeoutMiddleware:
     """Bound total request handling time (including slow request bodies)."""
 
-    def __init__(self, app: ASGIApp, timeout_s: float) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        timeout_s: float,
+        overrides: list[tuple[re.Pattern[str], float]] | None = None,
+    ) -> None:
         self.app = app
         self.timeout_s = timeout_s
+        self.overrides = list(overrides or [])
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        deadline = time.monotonic() + self.timeout_s
+        timeout_s = self._timeout_for(str(scope.get("path", "")))
+        deadline = time.monotonic() + timeout_s
         scope.setdefault("state", {})["request_deadline"] = deadline
         started = False
 
@@ -155,12 +162,18 @@ class TimeoutMiddleware:
             await send(message)
 
         try:
-            with anyio.fail_after(self.timeout_s):
+            with anyio.fail_after(timeout_s):
                 await self.app(scope, receive, send_wrapper)
         except TimeoutError:
             if started:
                 raise
             await _request_error(scope, send, 503, ErrorCode.REQUEST_TIMEOUT, "Request processing timed out", request_id_of(scope))
+
+    def _timeout_for(self, path: str) -> float:
+        for pattern, timeout_s in self.overrides:
+            if pattern.fullmatch(path) is not None:
+                return timeout_s
+        return self.timeout_s
 
 
 class BodyTooLarge(HTTPException):

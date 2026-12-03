@@ -8,7 +8,8 @@ SERVICE_NAME = "knowledge-api"
 # bump API_REVISION for additive, backward-compatible changes.
 API_VERSION = 1
 # Revision history: 1 added the plugin-updates capability; 2 withdrew it (plugin delivery moved to the
-# Obsidian community directory, ADR-010). Clients must check capabilities, never assume them.
-API_REVISION = 3
+# Obsidian community directory, ADR-010); 3 added notes sync; 4 added attachment sync.
+# Clients must check capabilities, never assume them.
+API_REVISION = 4
 SUPPORTED_API_VERSIONS = (1, 2)
 API_VERSION_HEADER = "X-Knowledge-Api-Version"

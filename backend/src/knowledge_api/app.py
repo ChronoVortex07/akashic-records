@@ -25,6 +25,7 @@ from .accounts.oidc import OidcRegistry, load_providers
 from .accounts.service import AccountService
 from .accounts.sessions import SessionService
 from .api_v2 import build_v2_router, register_v2_openapi_schemas
+from .api_files import build_file_router, register_file_openapi_schemas
 from .api_sync import build_sync_router, register_sync_openapi_schemas
 from .audit import AuditLog
 from .clock import Clock, SystemClock
@@ -282,6 +283,7 @@ def build_fastapi(
     api.include_router(v1)
     api.include_router(build_v2_router(settings, require_api_version))
     api.include_router(build_sync_router(settings, require_api_version))
+    api.include_router(build_file_router(settings, require_api_version))
     api.include_router(build_feed_ws_router())
     api.include_router(build_auth_router(settings))
     api.include_router(build_account_router())
@@ -294,6 +296,7 @@ def build_fastapi(
         document = default_openapi()
         register_v2_openapi_schemas(document)
         register_sync_openapi_schemas(document)
+        register_file_openapi_schemas(document)
         return document
 
     api.openapi = openapi  # type: ignore[method-assign]
@@ -476,6 +479,21 @@ def create_app(
     body_limit_overrides = [
         (re.compile(r"/v2/vaults/[^/]+/ops"), 64 * 1024),
         (re.compile(r"/v2/passes"), 64 * 1024),
+        (re.compile(r"/v2/uploads/[^/]+/pieces/[0-9]+"), 4_259_840),
+    ]
+    timeout_overrides = [
+        (
+            re.compile(r"/v2/uploads/[^/]+/pieces/[0-9]+"),
+            settings.file_request_timeout_s,
+        ),
+        (
+            re.compile(r"/v2/uploads/[^/]+/commit"),
+            settings.file_request_timeout_s,
+        ),
+        (
+            re.compile(r"/v2/files/[^/]+/content"),
+            settings.file_request_timeout_s,
+        ),
     ]
     app = RequestContextMiddleware(
         TimeoutMiddleware(
@@ -503,6 +521,7 @@ def create_app(
                 account_service,
             ),
             settings.request_timeout_s,
+            timeout_overrides,
         )
     )
     app.fastapi = api  # type: ignore[attr-defined]  # exposed for OpenAPI export and tests

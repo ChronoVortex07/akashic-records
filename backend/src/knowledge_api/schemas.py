@@ -135,6 +135,10 @@ class ErrorBody(_Model):
     request_id: str
     details: list[ErrorDetail] | None = None
     supported_versions: list[int] | None = None
+    used_bytes: int | None = Field(default=None, ge=0)
+    quota_bytes: int | None = Field(default=None, ge=0)
+    owner: str | None = None
+    max_file_bytes: int | None = Field(default=None, ge=0)
 
 
 class ErrorEnvelope(_Model):

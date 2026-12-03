@@ -789,7 +789,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
 ) -> None:
     enabled = sync_case.client.get("/v2/capabilities", headers=sync_case.headers)
     assert enabled.status_code == 200
-    assert enabled.json()["api"]["revision"] == 3
+    assert enabled.json()["api"]["revision"] == 4
     assert {item["id"] for item in enabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",
@@ -800,7 +800,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
     pair = _exchange(client, app)
     disabled = client.get("/v2/capabilities", headers=_auth(pair.access_token))
     assert disabled.status_code == 200
-    assert disabled.json()["api"]["revision"] == 3
+    assert disabled.json()["api"]["revision"] == 4
     assert {item["id"] for item in disabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",

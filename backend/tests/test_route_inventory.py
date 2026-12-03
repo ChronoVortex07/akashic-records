@@ -21,6 +21,15 @@ from knowledge_api.tokens import TokenStore
 
 V1_PATHS_GUARDED_BY_TOKEN = {"/v1/capabilities", "/v1/connection-test"}
 DOCS_ROUTES = {"/docs", "/docs/oauth2-redirect", "/openapi.json"}
+FILE_ROUTES = {
+    ("GET", "/v2/storage"),
+    ("POST", "/v2/vaults/{vault_id}/uploads"),
+    ("PUT", "/v2/uploads/{upload_id}/pieces/{index}"),
+    ("POST", "/v2/uploads/{upload_id}/commit"),
+    ("GET", "/v2/files/{node_id}/content"),
+    ("GET", "/v2/files/{node_id}/versions"),
+    ("POST", "/v2/files/{node_id}/versions/{version_id}/restore"),
+}
 
 
 def walk_dependants(dependant: Dependant) -> Iterator[Dependant]:
@@ -133,6 +142,17 @@ def assert_route_inventory(
 
 def test_every_route_has_exactly_one_guard(app) -> None:
     assert_route_inventory(app.fastapi.routes, expose_docs=False)
+
+
+def test_public_file_route_inventory_is_complete(app) -> None:
+    found = {
+        (method, route.path)
+        for route in walk_routes(app.fastapi.routes)
+        if isinstance(route, APIRoute)
+        for method in route.methods
+        if (method, route.path) in FILE_ROUTES
+    }
+    assert found == FILE_ROUTES
 
 
 def test_docs_routes_are_allowed_only_when_enabled(settings) -> None:

@@ -174,6 +174,42 @@ def test_committed_openapi_matches_code() -> None:
     )
 
 
+def test_attachment_openapi_exposes_all_public_routes_and_raw_piece_body() -> None:
+    settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
+    document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()
+    expected = {
+        ("get", "/v2/storage"),
+        ("post", "/v2/vaults/{vault_id}/uploads"),
+        ("put", "/v2/uploads/{upload_id}/pieces/{index}"),
+        ("post", "/v2/uploads/{upload_id}/commit"),
+        ("get", "/v2/files/{node_id}/content"),
+        ("get", "/v2/files/{node_id}/versions"),
+        ("post", "/v2/files/{node_id}/versions/{version_id}/restore"),
+    }
+    assert {
+        (method, path)
+        for path, path_item in document["paths"].items()
+        for method in path_item
+        if (method, path) in expected
+    } == expected
+
+    piece = document["paths"]["/v2/uploads/{upload_id}/pieces/{index}"]["put"]
+    assert piece["requestBody"] == {
+        "required": True,
+        "content": {
+            "application/octet-stream": {
+                "schema": {"type": "string", "format": "binary"}
+            }
+        },
+    }
+    piece_hash = next(
+        parameter
+        for parameter in piece["parameters"]
+        if parameter["in"] == "header" and parameter["name"] == "X-Piece-Sha256"
+    )
+    assert piece_hash["required"] is True
+
+
 def test_tree_op_conditionals_make_operation_fields_non_null() -> None:
     settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
     tree_op = build_fastapi(

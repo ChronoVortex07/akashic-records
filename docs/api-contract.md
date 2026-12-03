@@ -30,6 +30,13 @@ Machine-readable: [`contracts/openapi.json`](../contracts/openapi.json) (generat
 | GET | `/v2/notes/{node_id}/versions` | device bearer | List a note's text snapshots. |
 | GET | `/v2/notes/{node_id}/versions/{version_id}` | device bearer | Read one snapshot's text. |
 | POST | `/v2/notes/{node_id}/versions/{version_id}/restore` | device bearer | Restore one snapshot through the live sync service. |
+| GET | `/v2/storage` | device bearer | Read storage usage, quota, and file-transfer limits. |
+| POST | `/v2/vaults/{vault_id}/uploads` | device bearer | Start or resume an attachment upload. |
+| PUT | `/v2/uploads/{upload_id}/pieces/{index}` | device bearer | Upload one raw 4 MiB piece with its SHA-256. |
+| POST | `/v2/uploads/{upload_id}/commit` | device bearer | Verify and commit an immutable file version. |
+| GET | `/v2/files/{node_id}/content?version_id={version_id}` | device bearer | Download a small file or one bounded range. |
+| GET | `/v2/files/{node_id}/versions` | device bearer | List an attachment's immutable versions. |
+| POST | `/v2/files/{node_id}/versions/{version_id}/restore` | device bearer | Restore an attachment version. |
 
 `/docs` and `/openapi.json` are served only when `KAPI_EXPOSE_DOCS=true` (off by default).
 
@@ -129,6 +136,34 @@ snapshot; a replacement failure returns 503 while retaining the already committe
 Per device session, passes are limited to 600/minute, tree-operation batches to 120/minute, and restores to
 30/minute. A rejected request returns 429 `rate_limited` with `Retry-After: 60`.
 
+## API v2 attachment sync
+
+All attachment routes use the notes-sync device-session, API-version, and sync-enabled checks. Unknown,
+foreign, wrong-kind, deleted, or unauthorized resources are concealed as the same 404 `not_found`. File bytes,
+names, paths, and bearer material are never logged.
+
+`GET /v2/storage` returns `used_bytes`, `quota_bytes`, `max_file_bytes`, `piece_bytes`, and
+`mobile_download_bytes`. Starting an upload accepts `node_id`, the whole-file `sha256`, `size`, and nullable
+`base_version_id`. Its response is either `open`, with an `upload_id` and missing zero-based piece indexes, or
+`committed`, with the same `CommitResponse` returned by the commit route. A repeated commit returns its stored
+result. At most eight uploads may be open for one user.
+
+Pieces use `Content-Type: application/octet-stream` and a required `X-Piece-Sha256` lowercase-hex header. The
+piece body is raw bytes; every other attachment request body is JSON, and commit and restore require `{}`.
+Commit responses contain the updated file node, `version_id`, and an optional replaced version/device. Version
+history entries contain `id`, `created_at`, `reason`, `size`, `sha256`, and nullable device and author names.
+
+Content requests require `version_id`. A file no larger than 4,194,304 bytes may be returned whole with 200.
+Larger files require a single explicit `Range: bytes=a-b` of at most 4,194,304 bytes and return 206 with
+`Content-Range`; malformed, missing, overlong, or unsatisfiable ranges return 416. Every successful content
+response uses `Content-Type: application/octet-stream`, `Content-Disposition: attachment`,
+`X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` (plus `Content-Range` for 206).
+
+Per device session per minute, upload starts and commits are limited to 120, pieces and content ranges to 600,
+restores to 30, and storage reads to 60. File versions have no additional route-specific limit. A quota refusal
+returns `quota_exceeded` with `used_bytes`, `quota_bytes`, and `owner` (`"you"` for the requester; otherwise the
+vault owner's display name).
+
 ## HTTP authentication
 
 `Authorization: Bearer kapi_<12-hex id>_<43-char secret>` — one **device token** per device, created and revoked
@@ -149,8 +184,8 @@ token returns `auth_invalid`; a token belonging to a revoked session or non-acti
 - **`api.revision`** = changes within v1 that don't break the endpoints listed here: new optional fields,
   capabilities added or withdrawn. Revision 1 added `plugin-updates`, and revision 2 withdrew it (plugin delivery moved
   to the Obsidian community directory, ADR-010). Clients **must ignore unknown fields** and check capabilities
-  rather than assume them. Revision 3 added personal notes sync. The plugin's validators are lenient by design,
-  while the server validates requests strictly.
+  rather than assume them. Revision 3 added personal notes sync; revision 4 added attachment sync. The plugin's
+  validators are lenient by design, while the server validates requests strictly.
 - **Request header** `X-Knowledge-Api-Version: <int>` (optional; the plugin always sends it). An unsupported value
   gets 400 `unsupported_api_version` with `supported_versions`.
 - **Capabilities**: the client checks `api.supported_versions` and that the capabilities it needs are listed;
@@ -173,9 +208,15 @@ Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with
 | 404 | `sync_disabled` | Sync is not configured on this server |
 | 405 | `method_not_allowed` | Wrong method |
 | 413 | `payload_too_large` | Body over `KAPI_MAX_BODY_BYTES` (by Content-Length or streamed) |
+| 413 | `file_too_large` | Attachment exceeds `KAPI_MAX_FILE_BYTES` (`max_file_bytes` included) |
 | 415 | `unsupported_media_type` | POST body not `application/json` |
 | 422 | `validation_failed` | Body failed validation; `details: [{loc, msg}]` (no input values) |
 | 422 | `too_many_ids` | A sync batch exceeds its operation or node-id limit |
+| 422 | `piece_mismatch` | Piece bounds, size, hash, or upload state does not match |
+| 422 | `upload_mismatch` | Complete staged bytes do not match the declared file |
+| 409 | `quota_exceeded` | Owner storage is full (`used_bytes`, `quota_bytes`, and `owner` included) |
+| 409 | `too_many_uploads` | The user already has eight open uploads |
+| 416 | `range_not_satisfiable` | File range is missing, malformed, over one piece, or outside the version |
 | 429 | `rate_limited` | Too many requests for the endpoint (`Retry-After` included) |
 | 500 | `internal_error` | Unhandled error (details only in server log, by `request_id`) |
 | 503 | `auth_unavailable` | Token file unreadable/corrupt: fails closed |
@@ -184,8 +225,10 @@ Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with
 
 ## Limits and headers
 
-- Body ≤ 16 KiB (`KAPI_MAX_BODY_BYTES`), except `/v2/passes` and `/v2/vaults/{vault_id}/ops` at 64 KiB;
-  request handling ≤ 10 s (`KAPI_REQUEST_TIMEOUT_S`), keep-alive 5 s,
+- Body ≤ 16 KiB (`KAPI_MAX_BODY_BYTES`), except `/v2/passes` and `/v2/vaults/{vault_id}/ops` at 64 KiB and
+  `/v2/uploads/{upload_id}/pieces/{index}` at 4,259,840 bytes. Request handling ≤ 10 s
+  (`KAPI_REQUEST_TIMEOUT_S`), except piece, commit, and file-content requests at 60 s
+  (`KAPI_FILE_REQUEST_TIMEOUT_S`); keep-alive 5 s,
   ≤ 256 concurrent connections per process by default (`KAPI_MAX_CONNECTIONS`, configurable from 64 to 4096),
   16 KiB max incomplete HTTP event.
 - All responses: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
