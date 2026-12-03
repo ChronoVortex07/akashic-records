@@ -111,10 +111,11 @@ def _insert_upload(
 ) -> None:
     conn.execute(
         """INSERT INTO uploads
-           (id, vault_id, node_id, user_id, device_session_id, sha256, size,
+           (id, intent_id, vault_id, node_id, user_id, device_session_id, sha256, size,
             status, created_at, last_activity_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
+            _id(upload_number),
             _id(upload_number),
             vault_id,
             node_id,

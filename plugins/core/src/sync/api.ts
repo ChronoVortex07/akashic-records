@@ -116,6 +116,13 @@ export class SyncApi {
     );
   }
 
+  async cancelUpload(uploadId: string): Promise<void> {
+    const response = await this.authenticatedResponse(
+      `/v2/uploads/${segment(uploadId)}`, 'DELETE', { timeoutMs: this.timeoutMs },
+    );
+    if (response.status !== 204) throw responseError(response);
+  }
+
   putPiece(uploadId: string, index: number, data: Uint8Array, sha256: string): Promise<PieceResponse> {
     return this.requestWithOptions(
       `/v2/uploads/${segment(uploadId)}/pieces/${encodeURIComponent(String(index))}`,

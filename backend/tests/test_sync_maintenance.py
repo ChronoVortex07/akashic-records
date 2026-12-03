@@ -60,6 +60,12 @@ class OrderingBlobStore:
     delegate: LocalBlobStore
     deleted: list[str] = field(default_factory=list)
 
+    def older_than(self, cutoff: float) -> list[str]:
+        return self.delegate.older_than(cutoff)
+
+    def mtime(self, sha256: str) -> float:
+        return self.delegate.mtime(sha256)
+
     def put(self, data: bytes) -> str:
         return self.delegate.put(data)
 
@@ -88,6 +94,12 @@ class InterleavingBlobStore:
     snapshot_thread: threading.Thread | None = None
     snapshot_errors: list[BaseException] = field(default_factory=list)
     snapshot_waited_for_gc: bool = False
+
+    def older_than(self, cutoff: float) -> list[str]:
+        return self.delegate.older_than(cutoff)
+
+    def mtime(self, sha256: str) -> float:
+        return self.delegate.mtime(sha256)
 
     def put(self, data: bytes) -> str:
         return self.delegate.put(data)
@@ -124,6 +136,12 @@ class InterleavingBlobStore:
 class FailingOnceBlobStore:
     delegate: LocalBlobStore
     delete_calls: list[str] = field(default_factory=list)
+
+    def older_than(self, cutoff: float) -> list[str]:
+        return self.delegate.older_than(cutoff)
+
+    def mtime(self, sha256: str) -> float:
+        return self.delegate.mtime(sha256)
 
     def put(self, data: bytes) -> str:
         return self.delegate.put(data)
@@ -361,6 +379,29 @@ def test_thinning_keeps_all_30_days_one_per_utc_day_then_none_after_365(
     }
 
 
+def test_retention_recomputes_usage_before_its_transaction_commits(database, tmp_path, clock, monkeypatch):
+    _setup_account(database, clock)
+    _insert_note(database, clock, NOTE_ID)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    sha = _insert_blob(database, blobs, clock, b"expired")
+    _insert_version(database, "expired", NOTE_ID, format_utc(clock.now() - timedelta(days=366)), sha, 7)
+    with database.connect() as conn:
+        quota.recompute(conn, OWNER_ID)
+    connect = database.connect
+
+    @contextmanager
+    def checked_connect():
+        with connect() as conn:
+            yield conn
+        with connect() as conn:
+            if conn.execute("SELECT 1 FROM versions WHERE id = 'expired'").fetchone() is None:
+                stored = conn.execute("SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)).fetchone()[0]
+                assert stored == quota.recompute(conn, OWNER_ID)
+
+    monkeypatch.setattr(database, "connect", checked_connect)
+    run_maintenance(database, blobs, clock)
+
+
 def test_file_versions_survive_thinning_and_365_day_cutoff(
     database: Database,
     tmp_path: Path,
@@ -511,7 +552,7 @@ def test_expired_upload_deletes_staging_and_releases_reservation(
         FILE_ID,
         hashlib.sha256(data).hexdigest(),
         len(data),
-        None,
+        None, "aa" * 16,
     )
     assert upload.upload_id is not None
     clock.advance(24 * 60 * 60 + 1)
@@ -593,10 +634,11 @@ def test_orphan_cleanup_locks_candidate_before_rechecking_upload_row(
         with database.connect() as conn:
             conn.execute(
                 """INSERT INTO uploads
-                   (id, vault_id, node_id, user_id, device_session_id,
+                   (id, intent_id, vault_id, node_id, user_id, device_session_id,
                     sha256, size, created_at, last_activity_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
+                    staging_id,
                     staging_id,
                     VAULT_ID,
                     FILE_ID,
@@ -636,7 +678,7 @@ def test_blob_gc_never_removes_a_blob_adopted_by_a_concurrent_commit(
         FILE_ID,
         sha256,
         len(data),
-        None,
+        None, "aa" * 16,
     )
     assert upload.upload_id is not None
     files.put_piece(

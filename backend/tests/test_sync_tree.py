@@ -145,8 +145,8 @@ def test_file_node_view_carries_content(
         )
         connection.execute(
             """INSERT INTO versions
-               (id, node_id, created_at, kind, reason, sha256, size)
-               VALUES (?, ?, ?, 'file', 'upload', ?, 123)""",
+               (id, node_id, created_at, kind, reason, sha256, size, content_seq)
+               VALUES (?, ?, ?, 'file', 'upload', ?, 123, 1)""",
             (
                 version_id,
                 file_result.node.id,
@@ -155,7 +155,7 @@ def test_file_node_view_carries_content(
             ),
         )
         connection.execute(
-            "UPDATE nodes SET current_version_id = ? WHERE id = ?",
+            "UPDATE nodes SET current_version_id = ?, content_seq = 1 WHERE id = ?",
             (version_id, file_result.node.id),
         )
 
@@ -165,6 +165,7 @@ def test_file_node_view_carries_content(
         version_id=version_id,
         sha256=sha256,
         size=123,
+        seq=1,
     )
     assert by_id[note_result.node.id].content is None
 
@@ -196,12 +197,12 @@ def test_file_content_changes_are_emitted_as_node_upsert(
         )
         connection.execute(
             """INSERT INTO versions
-               (id, node_id, created_at, kind, reason, sha256, size)
-               VALUES (?, ?, ?, 'file', 'upload', ?, 456)""",
+               (id, node_id, created_at, kind, reason, sha256, size, content_seq)
+               VALUES (?, ?, ?, 'file', 'upload', ?, 456, 1)""",
             (version_id, created.node.id, format_utc(clock.now()), sha256),
         )
         connection.execute(
-            "UPDATE nodes SET current_version_id = ? WHERE id = ?",
+            "UPDATE nodes SET current_version_id = ?, content_seq = 1 WHERE id = ?",
             (version_id, created.node.id),
         )
         write_event(
@@ -231,6 +232,7 @@ def test_file_content_changes_are_emitted_as_node_upsert(
         version_id=version_id,
         sha256=sha256,
         size=456,
+        seq=1,
     )
 
 

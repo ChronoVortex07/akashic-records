@@ -475,4 +475,10 @@ all take their files from there. If a release is bad, publish a fixed higher ver
   contains the content-addressed note and attachment version bodies; `tokens.json` contains legacy token hashes
   only. Keep the database and `blobs/` from the same backup point. Milestone 4 runs and records the full restore
   drill; until then, a backup is not considered restore-verified.
+- **Restore incomplete uploads**: restore the database and `blobs/` from the same backup with services stopped,
+  leave `staging/` empty and writable by the API container user, then start the matching API and relay images.
+  Devices replay their saved upload intents. The API recreates missing or incorrectly sized staging files and
+  clears their received-piece bitmaps on upload start or a piece write, so devices resend the missing pieces.
+  Reservations remain counted once until completion, cancellation, or 24 hours of inactivity. Committed
+  receipts remain usable without staging; do not delete upload rows manually.
 - **Unexpose**: remove the gateway block and reload; delete the Cloudflare hostname.

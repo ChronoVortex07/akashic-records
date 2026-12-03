@@ -330,6 +330,7 @@ def build_file_router(
             body.sha256,
             body.size,
             body.base_version_id,
+            body.intent_id,
         )
         return StartUploadResponse(
             status=value.status,
@@ -338,6 +339,19 @@ def build_file_router(
             missing=value.missing,
             result=None if value.result is None else _commit(value.result),
         )
+
+    @router.delete(
+        "/uploads/{upload_id}",
+        status_code=204,
+        tags=["v2-files"],
+        dependencies=[*authenticated, Depends(commit_rate_limit)],
+    )
+    async def cancel_upload(upload_id: str, request: Request) -> Response:
+        await _service_call(
+            request, request.app.state.files.cancel_upload,
+            request.state.user.id, request.state.device_session.id, upload_id,
+        )
+        return Response(status_code=204)
 
     @router.put(
         "/uploads/{upload_id}/pieces/{index}",

@@ -42,6 +42,24 @@ import { sha256Bytes } from '../src/sync/hash';
 import type { Parsed } from '../src/client/contract';
 
 const EXAMPLES = join(__dirname, '../../../contracts/examples/sync');
+
+it('requires ordered file content but accepts contentless 2A nodes', () => {
+  const node = { id: 'a'.repeat(32), parent_id: null, name: 'asset.bin', kind: 'file', revision: 1, text_sha256: null };
+  expect(parseNodeView(node).ok).toBe(true);
+  const content = { version_id: 'b'.repeat(32), sha256: 'c'.repeat(64), size: 1 };
+  expect(parseNodeView({ ...node, content }).ok).toBe(false);
+  expect(parseNodeView({ ...node, content: { ...content, seq: 2 } }).ok).toBe(true);
+  expect(parseNodeView({ ...node, content: { ...content, seq: 0 } }).ok).toBe(false);
+});
+
+it('requires a 32 hex upload intent', () => {
+  const request = { node_id: 'a'.repeat(32), sha256: 'c'.repeat(64), size: 1, base_version_id: null };
+  expect(parseStartUploadRequest(request).ok).toBe(false);
+  expect(parseStartUploadRequest({ ...request, intent_id: 'b'.repeat(32) }).ok).toBe(true);
+  expect(parseStartUploadRequest({ ...request, intent_id: 'bad' }).ok).toBe(false);
+});
+
+
 const VALIDATORS: Record<string, (value: unknown) => Parsed<unknown>> = {
   ApplyOpsRequest: parseApplyOpsRequest,
   ApplyOpsResponse: parseApplyOpsResponse,
@@ -187,7 +205,7 @@ const fileNode = {
   kind: 'file',
   revision: 2,
   text_sha256: null,
-  content: { version_id: versionId, sha256: fileSha256, size: 3 },
+  content: { version_id: versionId, sha256: fileSha256, size: 3, seq: 1 },
 };
 const commitResponse = { node: fileNode, version_id: versionId, replaced: null };
 
@@ -198,6 +216,16 @@ describe('SyncApi', () => {
 
   afterAll(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('cancels an upload with an authenticated DELETE and accepts 204', async () => {
+    const transport = vi.fn(async (): Promise<HttpResponse> => ({ status: 204, headers: {}, text: '' }));
+    const api = new SyncApi(transport, authSource(), 'https://service.test/base', 1000);
+    await expect(api.cancelUpload('a'.repeat(32))).resolves.toBeUndefined();
+    expect(transport).toHaveBeenCalledWith(expect.objectContaining({
+      method: 'DELETE', url: `https://service.test/base/v2/uploads/${'a'.repeat(32)}`,
+      headers: expect.objectContaining({ Authorization: 'Bearer access-token-1' }),
+    }));
   });
 
   it('refreshes after one 401 and retries exactly once', async () => {
@@ -356,7 +384,7 @@ describe('SyncApi', () => {
       return replies.shift()!;
     };
     const api = new SyncApi(transport, authSource(), 'https://service.test/base', 1_000, 60_000);
-    const uploadRequest = { node_id: nodeId, sha256: fileSha256, size: 3, base_version_id: null };
+    const uploadRequest = { intent_id: 'a'.repeat(32), node_id: nodeId, sha256: fileSha256, size: 3, base_version_id: null };
     const pieceSource = Uint8Array.from([99, 1, 2, 3, 88]);
     const piece = pieceSource.subarray(1, 4);
 
@@ -489,6 +517,7 @@ describe('SyncApi', () => {
 
     await expect(quotaApi.startUpload(vaultId, {
       node_id: nodeId,
+      intent_id: 'a'.repeat(32),
       sha256: fileSha256,
       size: 3,
       base_version_id: null,
@@ -498,6 +527,7 @@ describe('SyncApi', () => {
     });
     await expect(sizeApi.startUpload(vaultId, {
       node_id: nodeId,
+      intent_id: 'a'.repeat(32),
       sha256: fileSha256,
       size: 3,
       base_version_id: null,

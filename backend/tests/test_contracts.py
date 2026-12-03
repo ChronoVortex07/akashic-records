@@ -99,7 +99,7 @@ def test_fixture_sets_cover_every_schema() -> None:
 
 def test_sync_fixture_sets_cover_every_sync_schema() -> None:
     assert {p.name.split("--")[0] for p in SYNC_VALID} == set(ALL_SYNC_MODELS)
-    assert {p.name.split("--")[0] for p in SYNC_INVALID} == set(SYNC_MODELS)
+    assert {p.name.split("--")[0] for p in SYNC_INVALID} == set(SYNC_MODELS) | {"StartUploadRequest"}
     assert OP_SPECIFIC_INVALID <= {path.name for path in SYNC_INVALID}
 
 
@@ -159,7 +159,7 @@ def test_attachment_error_codes_are_pinned() -> None:
 @pytest.mark.parametrize("path", SYNC_INVALID, ids=lambda p: p.name)
 def test_invalid_sync_fixture_is_rejected_by_server_model(path: Path) -> None:
     with pytest.raises(ValidationError):
-        SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
+        ALL_SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
             json.loads(path.read_text()), strict=True
         )
 
@@ -182,6 +182,7 @@ def test_attachment_openapi_exposes_all_public_routes_and_raw_piece_body() -> No
         ("post", "/v2/vaults/{vault_id}/uploads"),
         ("put", "/v2/uploads/{upload_id}/pieces/{index}"),
         ("post", "/v2/uploads/{upload_id}/commit"),
+        ("delete", "/v2/uploads/{upload_id}"),
         ("get", "/v2/files/{node_id}/content"),
         ("get", "/v2/files/{node_id}/versions"),
         ("post", "/v2/files/{node_id}/versions/{version_id}/restore"),

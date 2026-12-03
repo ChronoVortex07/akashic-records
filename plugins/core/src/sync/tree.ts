@@ -12,6 +12,7 @@ import type {
   TreeSnapshot,
 } from './contract';
 import type { FileHooks } from './files';
+import { withNewestFileContent } from './store';
 import { sha256Bytes } from './hash';
 import { childPath, classify, conflictCopyPath, pathKey, PathIndex } from './paths';
 import type {
@@ -120,15 +121,20 @@ export class TreeSync {
   async recordFileCommitted(nodeId: string, content: FileContent): Promise<void> {
     await this.ensureLoaded();
     const node = this.localNodes.get(nodeId);
-    if (node?.kind !== 'file') return;
+    if (node?.kind !== 'file' || content.seq <= (node.contentSeq ?? 0)) return;
     const updated: LocalNode = {
       ...node,
       syncedSha256: content.sha256,
       contentVersionId: content.version_id,
       contentSize: content.size,
+      contentSeq: content.seq,
     };
     await this.store.mutate({ putTreeNodes: [updated] });
-    this.applyNode(updated);
+    const current = this.localNodes.get(nodeId);
+    if (current) this.applyNode(withNewestFileContent({ ...current,
+      syncedSha256: content.sha256, contentVersionId: content.version_id,
+      contentSize: content.size, contentSeq: content.seq,
+    }, current));
   }
 
   async adoptUntrackedFiles(): Promise<{ created: number; linked: number; copies: number }> {
@@ -159,6 +165,7 @@ export class TreeSync {
         version_id: local.contentVersionId,
         sha256: local.syncedSha256,
         size: local.contentSize ?? 0,
+        seq: local.contentSeq ?? 0,
       },
     }, local.path);
     // FileManager may call this from a removal inside runFlush; never await that flush recursively.
@@ -1634,7 +1641,7 @@ export class TreeSync {
       syncedSha256: node.kind === 'file' ? node.content?.sha256 ?? null : node.text_sha256,
       ...(node.kind === 'file' ? {
         contentVersionId: node.content?.version_id ?? null,
-        ...(node.content === null ? {} : { contentSize: node.content.size }),
+        ...(node.content === null ? {} : { contentSize: node.content.size, contentSeq: node.content.seq }),
       } : {}),
       mtime: stats?.mtime ?? current?.mtime ?? 0,
       size: stats?.size ?? current?.size ?? 0,
@@ -1643,6 +1650,7 @@ export class TreeSync {
   }
 
   private applyNode(node: LocalNode): void {
+    node = withNewestFileContent(node, this.localNodes.get(node.id));
     this.localNodes.set(node.id, node);
     this.index.set(node.id, node.path);
   }

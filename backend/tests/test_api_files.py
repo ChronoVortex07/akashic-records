@@ -150,7 +150,7 @@ def _direct_upload(case: FileCase, node_id: str, data: bytes):
         node_id,
         digest,
         len(data),
-        None,
+        None, "aa" * 16,
     )
     assert started.upload_id is not None
     for index in started.missing:
@@ -190,7 +190,7 @@ def test_file_routes_happy_paths(file_case: FileCase) -> None:
             "node_id": FILE_ID,
             "sha256": digest,
             "size": len(data),
-            "base_version_id": None,
+            "intent_id": "aa" * 16, "base_version_id": None,
         },
     )
     assert started.status_code == 200
@@ -225,6 +225,7 @@ def test_file_routes_happy_paths(file_case: FileCase) -> None:
         "version_id": version_id,
         "sha256": digest,
         "size": len(data),
+        "seq": 1,
     }
     assert committed.json()["replaced"] is None
 
@@ -283,7 +284,7 @@ def test_piece_route_accepts_4_mib_and_rejects_more(file_case: FileCase) -> None
             "node_id": LARGE_ID,
             "sha256": digest,
             "size": len(data),
-            "base_version_id": None,
+            "intent_id": "aa" * 16, "base_version_id": None,
         },
     )
     upload_id = started.json()["upload_id"]
@@ -494,7 +495,7 @@ def test_quota_error_names_the_owner(file_case: FileCase) -> None:
             "node_id": FILE_ID,
             "sha256": hashlib.sha256(b"x").hexdigest(),
             "size": 1,
-            "base_version_id": None,
+            "intent_id": "aa" * 16, "base_version_id": None,
         },
     )
     error = _error(response, 409, "quota_exceeded")
@@ -515,7 +516,7 @@ def test_file_service_exceptions_are_mapped(
             files.FileTooLarge(123),
             "POST",
             f"/v2/vaults/{VAULT_ID}/uploads",
-            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "base_version_id": None}},
+            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "intent_id": "aa" * 16, "base_version_id": None}},
             413,
             "file_too_large",
             {"max_file_bytes": 123},
@@ -548,7 +549,7 @@ def test_file_service_exceptions_are_mapped(
             files.TooManyUploads(),
             "POST",
             f"/v2/vaults/{VAULT_ID}/uploads",
-            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "base_version_id": None}},
+            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "intent_id": "aa" * 16, "base_version_id": None}},
             409,
             "too_many_uploads",
             {},
@@ -558,7 +559,7 @@ def test_file_service_exceptions_are_mapped(
             quota.QuotaExceeded(10, 20, file_case.owner_id, "owner"),
             "POST",
             f"/v2/vaults/{VAULT_ID}/uploads",
-            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "base_version_id": None}},
+            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "intent_id": "aa" * 16, "base_version_id": None}},
             409,
             "quota_exceeded",
             {"used_bytes": 10, "quota_bytes": 20, "owner": "you"},
@@ -684,6 +685,7 @@ def test_download_checks_read_permission(file_case: FileCase) -> None:
             },
         ),
         ("POST", f"/v2/uploads/{UNKNOWN_ID}/commit", {"json": {}}),
+        ("DELETE", f"/v2/uploads/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/versions", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
@@ -703,7 +705,7 @@ def test_every_file_route_requires_authentication(
         (
             "POST",
             f"/v2/vaults/{VAULT_ID}/uploads",
-            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "base_version_id": None}},
+            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "intent_id": "aa" * 16, "base_version_id": None}},
         ),
         (
             "PUT",
@@ -714,6 +716,7 @@ def test_every_file_route_requires_authentication(
             },
         ),
         ("POST", f"/v2/uploads/{UNKNOWN_ID}/commit", {"json": {}}),
+        ("DELETE", f"/v2/uploads/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
     ],
@@ -751,7 +754,7 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
         (
             "POST",
             f"/v2/vaults/{VAULT_ID}/uploads",
-            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "base_version_id": None}},
+            {"json": {"node_id": FILE_ID, "sha256": "a" * 64, "size": 1, "intent_id": "aa" * 16, "base_version_id": None}},
         ),
         (
             "PUT",
@@ -762,6 +765,7 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
             },
         ),
         ("POST", f"/v2/uploads/{UNKNOWN_ID}/commit", {"json": {}}),
+        ("DELETE", f"/v2/uploads/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
     ]
@@ -775,6 +779,23 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
         (f"sync-upload-start:{sid}", 120, 60),
         (f"sync-piece:{sid}", 600, 60),
         (f"sync-commit:{sid}", 120, 60),
+        (f"sync-commit:{sid}", 120, 60),
         (f"sync-content:{sid}", 600, 60),
         (f"sync-file-restore:{sid}", 30, 60),
     ]
+
+
+def test_cancel_route_releases_reservation_and_conceals_foreign_upload(file_case):
+    case = file_case
+    request = {"node_id": FILE_ID, "sha256": "a" * 64, "size": 3,
+               "base_version_id": None, "intent_id": "bb" * 16}
+    response = case.client.post(f"/v2/vaults/{VAULT_ID}/uploads", headers=case.headers, json=request)
+    assert response.status_code == 200
+    upload_id = response.json()["upload_id"]
+    path = f"/v2/uploads/{upload_id}"
+    _error(case.client.delete(path, headers=_auth(case.other_token)), 404, "not_found")
+    assert case.app.files.storage(case.owner_id).used_bytes == 3
+    for _ in range(2):
+        cancelled = case.client.delete(path, headers=case.headers)
+        assert cancelled.status_code == 204 and cancelled.content == b""
+    assert case.app.files.storage(case.owner_id).used_bytes == 0

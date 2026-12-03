@@ -108,7 +108,7 @@ class TreeService:
             rows = conn.execute(
                 """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
                           d.text_sha256, v.id AS content_version_id,
-                          v.sha256 AS content_sha256, v.size AS content_size
+                          v.sha256 AS content_sha256, v.size AS content_size, v.content_seq
                    FROM nodes AS n
                    LEFT JOIN documents AS d ON d.node_id = n.id
                    LEFT JOIN versions AS v
@@ -741,7 +741,7 @@ class TreeService:
         return conn.execute(
             """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
                       d.text_sha256, v.id AS content_version_id,
-                      v.sha256 AS content_sha256, v.size AS content_size
+                      v.sha256 AS content_sha256, v.size AS content_size, v.content_seq
                FROM nodes AS n
                LEFT JOIN documents AS d ON d.node_id = n.id
                LEFT JOIN versions AS v
@@ -761,7 +761,7 @@ class TreeService:
         row = conn.execute(
             """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
                       d.text_sha256, v.id AS content_version_id,
-                      v.sha256 AS content_sha256, v.size AS content_size
+                      v.sha256 AS content_sha256, v.size AS content_size, v.content_seq
                FROM nodes AS n
                LEFT JOIN documents AS d ON d.node_id = n.id
                LEFT JOIN versions AS v
@@ -779,6 +779,7 @@ class TreeService:
                 version_id=row["content_version_id"],
                 sha256=row["content_sha256"],
                 size=row["content_size"],
+                seq=row["content_seq"],
             )
         return NodeView(
             id=row["id"],
@@ -825,6 +826,7 @@ class TreeService:
                         "version_id": result.node.content.version_id,
                         "sha256": result.node.content.sha256,
                         "size": result.node.content.size,
+                        "seq": result.node.content.seq,
                     }
                 ),
             }
@@ -848,6 +850,7 @@ class TreeService:
                     version_id=raw_content["version_id"],
                     sha256=raw_content["sha256"],
                     size=raw_content["size"],
+                    seq=raw_content["seq"],
                 )
             )
             node = NodeView(

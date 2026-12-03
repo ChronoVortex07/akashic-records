@@ -40,6 +40,7 @@ export interface FileContent {
   version_id: string;
   sha256: string;
   size: number;
+  seq: number;
 }
 
 export interface NodeView {
@@ -61,6 +62,7 @@ export interface StorageInfo {
 }
 
 export interface StartUploadRequest {
+  intent_id: string;
   node_id: string;
   sha256: string;
   size: number;
@@ -280,13 +282,13 @@ export function parseCreateVaultResponse(value: unknown): Parsed<CreateVaultResp
 function parseFileContent(value: unknown): Parsed<FileContent> {
   if (
     !isObj(value) || !isId(value.version_id) || !isSha256(value.sha256) ||
-    !isIntAtLeast(value.size, 0)
+    !isIntAtLeast(value.size, 0) || !isIntAtLeast(value.seq, 1)
   ) {
     return fail('file content: missing or malformed fields');
   }
   return {
     ok: true,
-    value: { version_id: value.version_id, sha256: value.sha256, size: value.size },
+    value: { version_id: value.version_id, sha256: value.sha256, size: value.size, seq: value.seq },
   };
 }
 
@@ -339,8 +341,8 @@ export function parseStorageInfo(value: unknown): Parsed<StorageInfo> {
 
 export function parseStartUploadRequest(value: unknown): Parsed<StartUploadRequest> {
   if (
-    !isObj(value) || !hasOnlyKeys(value, ['node_id', 'sha256', 'size', 'base_version_id']) ||
-    !isId(value.node_id) || !isSha256(value.sha256) || !isIntAtLeast(value.size, 0) ||
+    !isObj(value) || !hasOnlyKeys(value, ['intent_id', 'node_id', 'sha256', 'size', 'base_version_id']) ||
+    !isId(value.intent_id) || !isId(value.node_id) || !isSha256(value.sha256) || !isIntAtLeast(value.size, 0) ||
     (value.base_version_id !== null && !isId(value.base_version_id))
   ) {
     return fail('start upload request: missing, extra or malformed fields');
@@ -352,6 +354,7 @@ export function parseStartUploadRequest(value: unknown): Parsed<StartUploadReque
       sha256: value.sha256,
       size: value.size,
       base_version_id: value.base_version_id,
+      intent_id: value.intent_id,
     },
   };
 }

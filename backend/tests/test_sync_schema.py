@@ -29,6 +29,7 @@ SYNC_COLUMNS = {
         "original_parent_id",
         "purge_after",
         "current_version_id",
+        "content_seq",
     ],
     "documents": [
         "node_id",
@@ -51,9 +52,11 @@ SYNC_COLUMNS = {
         "device_session_id",
         "sha256",
         "size",
+        "content_seq",
     ],
     "uploads": [
         "id",
+        "intent_id",
         "vault_id",
         "node_id",
         "user_id",
@@ -253,7 +256,7 @@ def test_migration_0004_from_schema_3_keeps_versions(tmp_path: Path) -> None:
     assert database.migrate() == 4
     with database.connect() as connection:
         rows = connection.execute(
-            """SELECT id, kind, reason, sha256, size
+            """SELECT id, kind, reason, sha256, size, content_seq
                FROM versions ORDER BY id"""
         ).fetchall()
         indexes = {
@@ -262,10 +265,12 @@ def test_migration_0004_from_schema_3_keeps_versions(tmp_path: Path) -> None:
         }
 
     assert [tuple(row) for row in rows] == [
-        ("version-1", "text", "idle", "a" * 64, 7),
-        ("version-2", "text", "restored", "a" * 64, 7),
+        ("version-1", "text", "idle", "a" * 64, 7, None),
+        ("version-2", "text", "restored", "a" * 64, 7, None),
     ]
     assert "versions_sha256" in indexes
+    with database.connect() as connection:
+        assert connection.execute("SELECT content_seq FROM nodes").fetchone()[0] == 0
 
 
 def test_versions_reject_unknown_kind_and_reason(database: Database) -> None:
@@ -303,10 +308,10 @@ def test_uploads_unique_resume_key(database: Database) -> None:
         _insert_node(connection, "file-1", name="photo.png", kind="file")
         connection.execute(
             """INSERT INTO uploads
-               (id, vault_id, node_id, user_id, device_session_id, sha256,
+               (id, intent_id, vault_id, node_id, user_id, device_session_id, sha256,
                 size, status, version_id, replaced_version_id, created_at,
                 last_activity_at)
-               VALUES ('upload-1', 'vault-1', 'file-1', 'user-1', 'session-1',
+               VALUES ('upload-1', 'intent-1', 'vault-1', 'file-1', 'user-1', 'session-1',
                        ?, 123, 'committed', 'version-1', 'version-0', ?, ?)""",
             ("b" * 64, NOW, NOW),
         )
@@ -316,12 +321,21 @@ def test_uploads_unique_resume_key(database: Database) -> None:
         ).fetchone()
 
     assert tuple(stored) == ("committed", "version-1", "version-0")
+    with database.connect() as connection:
+        connection.execute(
+            """INSERT INTO uploads
+               (id, intent_id, vault_id, node_id, user_id, device_session_id, sha256,
+                size, created_at, last_activity_at)
+               VALUES ('new-intent', 'intent-2', 'vault-1', 'file-1', 'user-1', 'session-1',
+                       ?, 123, ?, ?)""",
+            ("b" * 64, NOW, NOW),
+        )
     with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
         connection.execute(
             """INSERT INTO uploads
-               (id, vault_id, node_id, user_id, device_session_id, sha256,
+               (id, intent_id, vault_id, node_id, user_id, device_session_id, sha256,
                 size, created_at, last_activity_at)
-               VALUES ('upload-2', 'vault-1', 'file-1', 'user-1', 'session-1',
+               VALUES ('upload-2', 'intent-1', 'vault-1', 'file-1', 'user-1', 'session-1',
                        ?, 123, ?, ?)""",
             ("b" * 64, NOW, NOW),
         )
@@ -329,9 +343,9 @@ def test_uploads_unique_resume_key(database: Database) -> None:
     with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
         connection.execute(
             """INSERT INTO uploads
-               (id, vault_id, node_id, user_id, device_session_id, sha256,
+               (id, intent_id, vault_id, node_id, user_id, device_session_id, sha256,
                 size, status, created_at, last_activity_at)
-               VALUES ('upload-3', 'vault-1', 'file-1', 'user-1', 'session-1',
+               VALUES ('upload-3', 'intent-3', 'vault-1', 'file-1', 'user-1', 'session-1',
                        ?, 123, 'finished', ?, ?)""",
             ("c" * 64, NOW, NOW),
         )

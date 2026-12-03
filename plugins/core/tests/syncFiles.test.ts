@@ -7,6 +7,7 @@ import { FileManager, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
 import * as hashing from '../src/sync/hash';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
+import { TreeSync } from '../src/sync/tree';
 import { FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
@@ -34,19 +35,31 @@ class FakeFilesApi implements FilesApi {
   readonly committed: Array<{ request: StartUploadRequest; data: Uint8Array; result: CommitResponse }> = [];
   replaced: CommitResponse['replaced'] = null;
   private sequence = 100;
+  contentSequence = 0;
+  readonly receipts = new Map<string, CommitResponse>();
 
   storage = vi.fn(async () => ({ ...this.info }));
   startUpload = vi.fn(async (_vault: string, request: StartUploadRequest): Promise<StartUploadResponse> => {
-    const committed = this.committed.find((entry) => entry.request.node_id === request.node_id &&
-      entry.request.sha256 === request.sha256);
+    const committed = this.committed.find((entry) => request.intent_id !== undefined &&
+      entry.request.intent_id === request.intent_id);
     if (committed) return { status: 'committed', upload_id: null, piece_bytes: this.info.piece_bytes, missing: [], result: committed.result };
     let entry = [...this.uploads].find(([, upload]) =>
-      upload.request.node_id === request.node_id && upload.request.sha256 === request.sha256);
+      request.intent_id !== undefined && upload.request.intent_id === request.intent_id);
     if (!entry) {
+      if (this.uploads.size >= 8) throw new SyncApiError('conflict', 'full');
       const id = (++this.sequence).toString(16).padStart(32, '0');
       const upload = { request: { ...request }, pieces: new Map<number, Uint8Array>() };
       this.uploads.set(id, upload);
       entry = [id, upload];
+      // Owner-held bytes create a NEW version for a new intent, just like the service.
+      const held = this.committed.find((item) => item.request.sha256 === request.sha256);
+      if (held) {
+        for (let offset = 0; offset < held.data.length; offset += this.info.piece_bytes) {
+          upload.pieces.set(offset / this.info.piece_bytes, held.data.slice(offset, offset + this.info.piece_bytes));
+        }
+        const result = await this.commitUpload(id);
+        return { status: 'committed', upload_id: null, piece_bytes: this.info.piece_bytes, missing: [], result };
+      }
     }
     const [id, upload] = entry;
     return {
@@ -63,6 +76,8 @@ class FakeFilesApi implements FilesApi {
     return { missing: [] };
   });
   commitUpload = vi.fn(async (uploadId: string) => {
+    const receipt = this.receipts.get(uploadId);
+    if (receipt) return receipt;
     const upload = this.uploads.get(uploadId);
     if (!upload) throw new SyncApiError('not_found', 'expired');
     const data = new Uint8Array(upload.request.size);
@@ -73,15 +88,17 @@ class FakeFilesApi implements FilesApi {
       node: {
         id: upload.request.node_id, parent_id: null, name: 'asset.bin', kind: 'file', revision: 1,
         text_sha256: null,
-        content: { version_id: version, sha256: upload.request.sha256, size: data.length },
+        content: { version_id: version, sha256: upload.request.sha256, size: data.length, seq: ++this.contentSequence },
       },
       version_id: version, replaced: this.replaced,
     };
     this.committed.push({ request: upload.request, data, result });
     this.contents.set(version, data);
     this.uploads.delete(uploadId);
+    this.receipts.set(uploadId, result);
     return result;
   });
+  cancelUpload = vi.fn(async (uploadId: string) => { this.uploads.delete(uploadId); });
   downloadRange = vi.fn(async (_node: string, version: string, start: number, end: number) => {
     const content = this.contents.get(version);
     if (!content) throw new SyncApiError('not_found', 'missing');
@@ -108,14 +125,15 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     return path;
   });
   const recordCommitted = vi.fn(async (id: string, content: FileContent) => {
+    if ((nodes.get(id)?.contentSeq ?? 0) >= content.seq) return;
     const node = { ...nodes.get(id)!, syncedSha256: content.sha256,
-      contentVersionId: content.version_id, contentSize: content.size };
+      contentVersionId: content.version_id, contentSize: content.size, contentSeq: content.seq };
     await store.mutate({ putTreeNodes: [node] });
     nodes.set(id, node);
   });
   const onStatus = vi.fn();
   const deps = {
-    api, store, adapter: vault, nodes: () => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
+    api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
     isMobile: options.mobile ?? false, downloadThreshold: () => options.threshold ?? 20_971_520,
     maxFileBytes: () => options.max ?? 268_435_456, pieceBytes: () => api.info.piece_bytes,
     onNotice: (notice: FileNotice) => notices.push(notice), onStatus, clock,
@@ -127,8 +145,10 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   };
   const remote = async (text: string, version = VERSION, id = FILE) => {
     const data = bytes(text);
+    const seq = api.committed.find((item) => item.result.version_id === version)?.result.node.content?.seq ?? ++api.contentSequence;
     api.contents.set(version, data);
-    nodes.set(id, { ...nodes.get(id)!, syncedSha256: await sha256Bytes(data), contentVersionId: version, contentSize: data.length });
+    nodes.set(id, { ...nodes.get(id)!, syncedSha256: await sha256Bytes(data), contentVersionId: version, contentSize: data.length,
+      contentSeq: seq });
   };
   if (options.remote !== undefined) await remote(options.remote);
   await store.mutate({ putTreeNodes: [...nodes.values()] });
@@ -155,6 +175,128 @@ const networkError = () => new SyncApiError('network', 'offline');
 const quotaError = () => new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
 
 describe('FileManager', () => {
+  it('a newer feed event before a delayed commit acknowledgement ends with the newer bytes on disk', async () => {
+    const f = await fixture({ local: 'A' });
+    const tree = new TreeSync({
+      api: { getTree: vi.fn(), applyOps: vi.fn() }, store: f.store, adapter: f.vault,
+      vaultId: VAULT, deviceName: 'A', files: f.manager, maxFileBytes: () => 100,
+      docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() },
+    });
+    await tree.start();
+    f.deps.nodes = () => tree.trackedNodes();
+    f.recordCommitted.mockImplementation((id, content) => tree.recordFileCommitted(id, content));
+    const commit = f.api.commitUpload.getMockImplementation()!;
+    f.api.commitUpload.mockImplementation(async (id) => {
+      const ack = await commit(id);
+      const content = { version_id: VERSION, sha256: await sha256Bytes(bytes('B')), size: 1, seq: 2 };
+      f.api.contents.set(VERSION, bytes('B'));
+      await tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE,
+        node: { ...ack.node, content } }], false, 2);
+      expect(tree.trackedNodes().get(FILE)?.contentVersionId).toBe(VERSION);
+      return ack;
+    });
+    try {
+      await f.manager.localChanged(FILE);
+      await idle(f.manager);
+      expect(f.vault.binary('asset.bin')).toEqual(bytes('B'));
+      expect(await f.store.fileStates()).toMatchObject([{ versionId: VERSION, seq: 2 }]);
+      expect(await f.store.transfers()).toEqual([]);
+    } finally { tree.dispose(); }
+  });
+
+  it('a lost acknowledgement resumes its original intent after an intervening winner', async () => {
+    const f = await fixture({ local: 'A' });
+    f.recordCommitted.mockRejectedValueOnce(networkError());
+    await f.manager.localChanged(FILE);
+    const original = f.api.committed[0]!;
+    f.manager.dispose();
+    const other = await f.api.startUpload(VAULT, { ...original.request, intent_id: 'b'.repeat(32),
+      sha256: await sha256Bytes(bytes('B')) });
+    await f.api.putPiece(other.upload_id!, 0, bytes('B'), await sha256Bytes(bytes('B')));
+    const winner = await f.api.commitUpload(other.upload_id!);
+    await f.remote('B', winner.version_id);
+    const resumed = f.makeManager();
+    await resumed.start();
+    await idle(resumed);
+    expect(f.api.committed).toHaveLength(2);
+    expect(f.api.startUpload.mock.calls[0]![1].intent_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('B'));
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('superseding an upload ten times cancels each old reservation', async () => {
+    const f = await fixture({ local: 'version-0' });
+    const piece = f.api.putPiece.getMockImplementation()!;
+    let replacements = 0;
+    f.api.putPiece.mockImplementation(async (...args) => {
+      const response = await piece(...args);
+      if (replacements < 10) await f.vault.writeBinary('asset.bin', bytes(`version-${++replacements}`));
+      return response;
+    });
+    await f.manager.localChanged(FILE);
+    expect(f.api.cancelUpload).toHaveBeenCalledTimes(10);
+    expect(f.api.uploads.size).toBe(0);
+    expect(f.api.committed.at(-1)?.data).toEqual(bytes('version-10'));
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('a lost immediately committed start replays its receipt after a later winner', async () => {
+    const f = await fixture({ local: 'A' });
+    const seed = await f.api.startUpload(VAULT, { node_id: OTHER, intent_id: 'c'.repeat(32),
+      sha256: await sha256Bytes(bytes('A')), size: 1, base_version_id: null });
+    await f.api.putPiece(seed.upload_id!, 0, bytes('A'), await sha256Bytes(bytes('A')));
+    await f.api.commitUpload(seed.upload_id!);
+    const start = f.api.startUpload.getMockImplementation()!;
+    f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); });
+    await f.manager.localChanged(FILE);
+    const saved = (await f.store.transfers())[0]!;
+    expect(saved.uploadId).toBeNull();
+    expect(saved.intentId).toMatch(/^[0-9a-f]{32}$/);
+    f.manager.dispose();
+    const later = await f.api.startUpload(VAULT, { node_id: FILE, intent_id: 'd'.repeat(32),
+      sha256: await sha256Bytes(bytes('B')), size: 1, base_version_id: null });
+    await f.api.putPiece(later.upload_id!, 0, bytes('B'), await sha256Bytes(bytes('B')));
+    const winner = await f.api.commitUpload(later.upload_id!);
+    await f.remote('B', winner.version_id);
+    await f.makeManager().start();
+    expect(f.api.committed).toHaveLength(3);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('B'));
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('supersession recovers a lost start id and retains cleanup intent until cancellation succeeds', async () => {
+    const f = await fixture({ local: 'A' });
+    const start = f.api.startUpload.getMockImplementation()!;
+    f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); });
+    await f.manager.localChanged(FILE);
+    const original = (await f.store.transfers())[0]!;
+    f.manager.dispose();
+    await f.vault.writeBinary('asset.bin', bytes('B'));
+    f.api.cancelUpload.mockRejectedValueOnce(networkError());
+    const second = f.makeManager();
+    await second.start();
+    expect(await f.store.transfers()).toEqual([original]);
+    expect(f.api.uploads.size).toBe(1);
+    second.dispose();
+    await f.makeManager().start();
+    expect(f.api.uploads.size).toBe(0);
+    expect(f.api.committed.map((entry) => entry.data)).toEqual([bytes('B')]);
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('abandoning a removed node cancels its persisted upload', async () => {
+    const f = await fixture({ local: 'pending' });
+    f.api.putPiece.mockRejectedValueOnce(networkError());
+    await f.manager.localChanged(FILE);
+    const upload = (await f.store.transfers())[0]!.uploadId;
+    f.nodes.delete(FILE);
+    await f.manager.fileRemoved(FILE);
+    await idle(f.manager);
+    expect(f.api.cancelUpload).toHaveBeenCalledWith(upload);
+    expect(f.api.uploads.size).toBe(0);
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
   it('a new local file uploads in pieces and records its version', async () => {
     const f = await fixture({ local: 'abcdefghij' });
     const start = f.api.startUpload.getMockImplementation()!;

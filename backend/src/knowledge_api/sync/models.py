@@ -32,6 +32,7 @@ class FileContent:
     version_id: str
     sha256: str
     size: int
+    seq: int
 
 
 @dataclass(frozen=True)

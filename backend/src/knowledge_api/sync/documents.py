@@ -16,6 +16,7 @@ from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
 from .blobs import BlobStore
+from . import quota
 from .feed_notify import FeedNotifier
 from .feed_store import write_event
 from .policy import NotVisible, Permission, require_node
@@ -318,6 +319,7 @@ class DocumentService:
         previous_text: str,
         restored_text: str,
         *,
+        before_version_id: str,
         author_user_id: str,
         session_id: str,
     ) -> tuple[str | None, str]:
@@ -326,7 +328,14 @@ class DocumentService:
         self._acquire_write_lock(conn, node_id)
         intervening_id = None
         if previous_text != flushed_text:
-            intervening_id = self._store_snapshot(
+            matching = conn.execute(
+                """SELECT id FROM versions WHERE node_id = ? AND kind = 'text'
+                   AND reason = 'before-restore' AND sha256 = ?
+                   AND rowid >= (SELECT rowid FROM versions WHERE id = ? AND node_id = ?)
+                   ORDER BY rowid DESC LIMIT 1""",
+                (node_id, hashlib.sha256(previous_text.encode("utf-8")).hexdigest(), before_version_id, node_id),
+            ).fetchone()
+            intervening_id = matching["id"] if matching is not None else self._store_snapshot(
                 conn,
                 node_id,
                 previous_text,
@@ -415,6 +424,11 @@ class DocumentService:
                WHERE node_id = ?""",
             (now, sha256, node_id),
         )
+        owner = conn.execute(
+            """SELECT v.owner_id FROM nodes AS n JOIN vaults AS v ON v.id = n.vault_id
+               WHERE n.id = ?""", (node_id,),
+        ).fetchone()["owner_id"]
+        quota.recompute(conn, owner)
         return version_id
 
     @staticmethod

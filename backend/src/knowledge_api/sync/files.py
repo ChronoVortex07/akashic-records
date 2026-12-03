@@ -29,6 +29,7 @@ from .staging import KeyedLocks, StagingStore
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _MAX_OPEN_UPLOADS = 8
 _UPLOAD_LIFETIME = timedelta(hours=24)
+_RECEIPT_LIFETIME = timedelta(days=30)
 
 
 class FileTooLarge(Exception):
@@ -127,10 +128,11 @@ class FileService:
         sha256: str,
         size: int,
         base_version_id: str | None,
+        intent_id: str,
     ) -> UploadStart:
         try:
             return self._start_upload(
-                user_id, session_id, vault_id, node_id, sha256, size, base_version_id
+                user_id, session_id, vault_id, node_id, sha256, size, base_version_id, intent_id
             )
         except quota.QuotaExceeded:
             # The refused reservation transaction has already rolled back.
@@ -153,8 +155,11 @@ class FileService:
         sha256: str,
         size: int,
         base_version_id: str | None,
+        intent_id: str,
     ) -> UploadStart:
-        key = (session_id, node_id, sha256)
+        if re.fullmatch(r"[0-9a-f]{32}", intent_id) is None:
+            raise ValueError("invalid upload intent")
+        key = (session_id, intent_id)
         while True:
             with self._db.connect() as conn:
                 observed = self._find_upload(conn, key)
@@ -177,16 +182,22 @@ class FileService:
                             raise NotVisible()
                         if size < 0 or _SHA256_RE.fullmatch(sha256) is None:
                             raise ValueError("invalid upload size or content address")
-                        if size > self._settings.max_file_bytes:
-                            raise FileTooLarge(self._settings.max_file_bytes)
                         existing = self._find_upload(conn, key)
                         if (None if existing is None else existing["id"]) != observed_id:
                             continue
                         if existing is not None:
                             if existing["user_id"] != user_id:
                                 raise NotVisible()
-                            if existing["size"] != size:
+                            if (existing["node_id"], existing["vault_id"], existing["sha256"],
+                                existing["size"], existing["base_version_id"]) != (
+                                    node_id, vault_id, sha256, size, base_version_id):
                                 raise UploadMismatch()
+                            if existing["status"] == "committed":
+                                return UploadStart("committed", None, [], self._result(
+                                    conn, node, existing["version_id"], existing["replaced_version_id"],
+                                ))
+                        if size > self._settings.max_file_bytes:
+                            raise FileTooLarge(self._settings.max_file_bytes)
                         owner = quota.vault_owner(conn, vault_id)
                         current = conn.execute(
                             "SELECT * FROM versions WHERE id = ? AND node_id = ? AND kind = 'file'",
@@ -205,8 +216,18 @@ class FileService:
                                     conn, node, user_id, session_id, sha256, size,
                                     "upload", base_version_id, now,
                                 )
-                            if existing is not None and existing["status"] != "committed":
-                                self._mark_committed(conn, existing["id"], result, now)
+                            receipt_id = new_id if existing is None else existing["id"]
+                            if existing is None:
+                                conn.execute(
+                                    """INSERT INTO uploads
+                                       (id, intent_id, vault_id, node_id, user_id, device_session_id,
+                                        sha256, size, base_version_id, created_at, last_activity_at)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    (receipt_id, intent_id, vault_id, node_id, user_id, session_id,
+                                     sha256, size, base_version_id, now, now),
+                                )
+                            self._mark_committed(conn, receipt_id, result, now)
+                            if existing is not None:
                                 cleanup_id = existing["id"]
                             quota.recompute(conn, owner)
                             response = UploadStart("committed", None, [], result)
@@ -217,6 +238,7 @@ class FileService:
                                 "UPDATE uploads SET status = 'open', last_activity_at = ? WHERE id = ?",
                                 (now, existing["id"]),
                             )
+                            existing = self._recover_staging(conn, existing)
                             response = UploadStart("open", existing["id"], self._missing(existing), None)
                         else:
                             count = conn.execute(
@@ -227,17 +249,14 @@ class FileService:
                                 raise TooManyUploads()
                             quota.recompute(conn, owner)
                             quota.require_room(conn, owner, size)
-                            if existing is not None:
-                                conn.execute("DELETE FROM uploads WHERE id = ?", (existing["id"],))
-                                cleanup_id = existing["id"]
                             self._staging.create(new_id, size)
                             created = True
                             conn.execute(
                                 """INSERT INTO uploads
-                                   (id, vault_id, node_id, user_id, device_session_id,
+                                   (id, intent_id, vault_id, node_id, user_id, device_session_id,
                                     sha256, size, base_version_id, created_at, last_activity_at)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                (new_id, vault_id, node_id, user_id, session_id,
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                (new_id, intent_id, vault_id, node_id, user_id, session_id,
                                  sha256, size, base_version_id, now, now),
                             )
                             quota.recompute(conn, owner)
@@ -269,6 +288,7 @@ class FileService:
                     or hashlib.sha256(data).hexdigest() != piece_sha256
                 ):
                     raise PieceMismatch()
+                upload = self._recover_staging(conn, upload)
                 received = set(json.loads(upload["received_json"]))
                 if index in received:
                     # Retried pieces are immutable. In particular, a failed DB
@@ -292,10 +312,6 @@ class FileService:
                 conn.execute("BEGIN IMMEDIATE")
                 upload, node = self._require_upload(conn, user_id, session_id, upload_id)
                 if upload["status"] == "committed":
-                    conn.execute(
-                        "UPDATE uploads SET last_activity_at = ? WHERE id = ?",
-                        (format_utc(self._clock.now()), upload_id),
-                    )
                     return self._result(conn, node, upload["version_id"], upload["replaced_version_id"])
                 conn.execute(
                     "UPDATE uploads SET status = 'committing', last_activity_at = ? WHERE id = ?",
@@ -417,9 +433,12 @@ class FileService:
 
     def expire_uploads(self) -> int:
         cutoff = format_utc(self._clock.now() - _UPLOAD_LIFETIME)
+        receipt_cutoff = format_utc(self._clock.now() - _RECEIPT_LIFETIME)
+        expired_where = """((status <> 'committed' AND last_activity_at <= ?)
+                            OR (status = 'committed' AND last_activity_at <= ?))"""
         with self._db.connect() as conn:
             ids = [row["id"] for row in conn.execute(
-                "SELECT id FROM uploads WHERE last_activity_at <= ?", (cutoff,),
+                f"SELECT id FROM uploads WHERE {expired_where}", (cutoff, receipt_cutoff),
             )]
         expired = 0
         for upload_id in ids:
@@ -427,8 +446,8 @@ class FileService:
                 with self._db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     row = conn.execute(
-                        "SELECT vault_id, sha256 FROM uploads WHERE id = ? AND last_activity_at <= ?",
-                        (upload_id, cutoff),
+                        f"SELECT vault_id, sha256 FROM uploads WHERE id = ? AND {expired_where}",
+                        (upload_id, cutoff, receipt_cutoff),
                     ).fetchone()
                     if row is None:
                         continue
@@ -438,6 +457,18 @@ class FileService:
                     quota.recompute(conn, quota.vault_owner(conn, row["vault_id"]))
                     expired += 1
         return expired
+
+    def cancel_upload(self, user_id: str, session_id: str, upload_id: str) -> None:
+        with self._locks.hold(upload_id):
+            with self._db.connect() as conn:
+                upload = conn.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+                if upload is None:
+                    return
+                if upload["user_id"] != user_id or upload["device_session_id"] != session_id:
+                    raise NotVisible()
+                if upload["status"] == "committed":
+                    return
+            self._discard_upload(upload_id)
 
     def delete_orphan_staging(self) -> int:
         """Delete staging files that are not owned by an upload row."""
@@ -473,6 +504,20 @@ class FileService:
             finally:
                 self._staging.delete(adoption_id)
 
+    def _recover_staging(self, conn: sqlite3.Connection, upload: sqlite3.Row) -> sqlite3.Row:
+        # Caller holds the upload lock and BEGIN IMMEDIATE. Backup excludes
+        # staging; a restored bitmap cannot be trusted without its sparse file.
+        try:
+            valid = self._staging.path(upload["id"]).stat().st_size == upload["size"]
+        except FileNotFoundError:
+            valid = False
+        if not valid:
+            self._staging.delete(upload["id"])
+            self._staging.create(upload["id"], upload["size"])
+            conn.execute("UPDATE uploads SET received_json = '[]' WHERE id = ?", (upload["id"],))
+            return conn.execute("SELECT * FROM uploads WHERE id = ?", (upload["id"],)).fetchone()
+        return upload
+
     def _delete_untracked_blob(self, conn: sqlite3.Connection, sha256: str) -> None:
         # Caller holds BEGIN IMMEDIATE through the reference check and unlink.
         # Leave recorded blobs to normal GC; rollback can leave an unrecorded
@@ -507,18 +552,19 @@ class FileService:
         base_version_id: str | None, now: str,
     ) -> tuple[CommitResult, int]:
         version_id = secrets.token_hex(16)
+        content_seq = node["content_seq"] + 1
         previous_id = node["current_version_id"]
         replaced_id = previous_id if previous_id != base_version_id else None
         conn.execute(
             """INSERT INTO versions
                (id, node_id, created_at, kind, reason, author_user_id,
-                device_session_id, sha256, size)
-               VALUES (?, ?, ?, 'file', ?, ?, ?, ?, ?)""",
-            (version_id, node["id"], now, reason, user_id, session_id, sha256, size),
+                device_session_id, sha256, size, content_seq)
+               VALUES (?, ?, ?, 'file', ?, ?, ?, ?, ?, ?)""",
+            (version_id, node["id"], now, reason, user_id, session_id, sha256, size, content_seq),
         )
         conn.execute(
-            "UPDATE nodes SET current_version_id = ?, updated_at = ? WHERE id = ?",
-            (version_id, now, node["id"]),
+            "UPDATE nodes SET current_version_id = ?, content_seq = ?, updated_at = ? WHERE id = ?",
+            (version_id, content_seq, now, node["id"]),
         )
         sequence = write_event(conn, node["vault_id"], node["id"], "node.upsert", now)
         if reason == "upload":
@@ -555,7 +601,7 @@ class FileService:
                 replaced = ReplacedVersion(previous["id"], previous["name"])
         return CommitResult(
             NodeView(node["id"], node["parent_id"], node["name"], "file", node["revision"], None,
-                     FileContent(version_id, version["sha256"], version["size"])),
+                     FileContent(version_id, version["sha256"], version["size"], version["content_seq"])),
             version_id, replaced,
         )
 
@@ -570,9 +616,9 @@ class FileService:
         return row
 
     @staticmethod
-    def _find_upload(conn: sqlite3.Connection, key: tuple[str, str, str]) -> sqlite3.Row | None:
+    def _find_upload(conn: sqlite3.Connection, key: tuple[str, str]) -> sqlite3.Row | None:
         return conn.execute(
-            "SELECT * FROM uploads WHERE device_session_id = ? AND node_id = ? AND sha256 = ?", key,
+            "SELECT * FROM uploads WHERE device_session_id = ? AND intent_id = ?", key,
         ).fetchone()
 
     @classmethod

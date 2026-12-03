@@ -129,7 +129,7 @@ def _restore_version(
 
     with database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        documents.record_before_restore(
+        before_version_id = documents.record_before_restore(
             connection,
             node_id,
             flushed_text,
@@ -156,6 +156,7 @@ def _restore_version(
             flushed_text,
             previous_text,
             version_text,
+            before_version_id=before_version_id,
             author_user_id=user_id,
             session_id=session.id,
         )

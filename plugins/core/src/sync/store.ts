@@ -28,6 +28,7 @@ export interface LocalNode {
   contentVersionId?: string | null;
   /** Current server file size; absent on legacy rows and files without content. */
   contentSize?: number;
+  contentSeq?: number;
   mtime: number;
   size: number;
   /** Exact Yjs state corresponding to the last disk ingest/write-back. Absent on legacy rows. */
@@ -80,6 +81,7 @@ export interface PendingHook {
 }
 
 export interface FileState {
+  seq?: number;
   nodeId: string;
   versionId: string | null;
   sha256: string | null;
@@ -90,6 +92,8 @@ export interface FileState {
 }
 
 export interface Transfer {
+  intentId?: string;
+  acknowledgedSeq?: number;
   nodeId: string;
   uploadId: string | null;
   sha256: string;
@@ -444,7 +448,7 @@ class IndexedDbLocalStore implements LocalStore {
         if (isObject(current) && current.diskBaseline instanceof Uint8Array) {
           next.diskBaseline = current.diskBaseline;
         }
-        nodes.put(next);
+        nodes.put(withNewestFileContent(next, isLocalNode(current) ? current : undefined));
       };
     }
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
@@ -669,6 +673,7 @@ function isLocalNode(value: unknown): value is LocalNode {
     (value.contentVersionId === undefined || value.contentVersionId === null ||
       typeof value.contentVersionId === 'string') &&
     (value.contentSize === undefined || isNonNegativeNumber(value.contentSize)) &&
+    (value.contentSeq === undefined || isContentSeq(value.contentSeq)) &&
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array);
@@ -706,6 +711,7 @@ function isPendingHook(value: unknown): value is PendingHookRecord {
 
 function isFileState(value: unknown): value is FileState {
   return isObject(value) &&
+    (value.seq === undefined || isContentSeq(value.seq)) &&
     typeof value.nodeId === 'string' &&
     (value.versionId === null || typeof value.versionId === 'string') &&
     (value.sha256 === null || typeof value.sha256 === 'string') &&
@@ -717,12 +723,25 @@ function isFileState(value: unknown): value is FileState {
 
 function isTransfer(value: unknown): value is Transfer {
   return isObject(value) &&
+    (value.intentId === undefined || typeof value.intentId === 'string' && /^[0-9a-f]{32}$/.test(value.intentId)) &&
+    (value.acknowledgedSeq === undefined || isContentSeq(value.acknowledgedSeq)) &&
     typeof value.nodeId === 'string' &&
     (value.uploadId === null || typeof value.uploadId === 'string') &&
     typeof value.sha256 === 'string' &&
     isNonNegativeNumber(value.size) &&
     (value.baseVersionId === null || typeof value.baseVersionId === 'string') &&
     isTimestamp(value.queuedAt);
+}
+
+function isContentSeq(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Tree mutations and HTTP acknowledgements can overlap; content only moves forward. */
+export function withNewestFileContent(next: LocalNode, current: LocalNode | undefined): LocalNode {
+  if (next.kind !== 'file' || current?.kind !== 'file' || (current.contentSeq ?? 0) <= (next.contentSeq ?? 0)) return next;
+  return { ...next, syncedSha256: current.syncedSha256, contentVersionId: current.contentVersionId,
+    contentSize: current.contentSize, contentSeq: current.contentSeq };
 }
 
 function isBindingConflictRetry(value: unknown): value is BindingConflictRetry {

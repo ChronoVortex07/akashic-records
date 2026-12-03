@@ -1,0 +1,14 @@
+{
+  "id": "abababababababababababababababab",
+  "parent_id": null,
+  "name": "asset.bin",
+  "kind": "file",
+  "revision": 1,
+  "text_sha256": null,
+  "content": {
+    "version_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "size": 1,
+    "seq": 0
+  }
+}

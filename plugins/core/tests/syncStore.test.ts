@@ -76,6 +76,40 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it('keeps optional intent and sequence fields across a v6 reopen while reading older rows', async () => {
+    const idb = new IDBFactory();
+    const name = 'file-contract-v6';
+    const store = await openLocalStore(name, idb);
+    await store.putFileState(fileState);
+    await store.putTransfer(transfer);
+    expect(await store.fileStates()).toEqual([fileState]);
+    expect(await store.transfers()).toEqual([transfer]);
+    const updated = { ...transfer, intentId: 'a'.repeat(32), acknowledgedSeq: 7 };
+    await store.putTransfer(updated);
+    await store.putFileState({ ...fileState, seq: 7 });
+    store.close();
+    const reopened = await openLocalStore(name, idb);
+    expect(await reopened.transfers()).toEqual([updated]);
+    expect(await reopened.fileStates()).toEqual([{ ...fileState, seq: 7 }]);
+    reopened.close();
+    const raw = await new Promise<IDBDatabase>((resolve) => {
+      const request = idb.open(name);
+      request.onsuccess = () => resolve(request.result);
+    });
+    expect(raw.version).toBe(6);
+    raw.close();
+  });
+
+  it('a stale tree write cannot overwrite a newer durable file descriptor', async () => {
+    const store = await openLocalStore('file-content-order', new IDBFactory());
+    const newer: LocalNode = { ...node, kind: 'file', contentSeq: 2, contentVersionId: 'b'.repeat(32),
+      contentSize: 2, syncedSha256: 'b'.repeat(64) };
+    await store.mutate({ putTreeNodes: [newer] });
+    await store.mutate({ putTreeNodes: [{ ...newer, contentSeq: 1,
+      contentVersionId: 'a'.repeat(32), syncedSha256: 'a'.repeat(64), contentSize: 1 }] });
+    expect(await store.nodes()).toEqual([newer]);
+    store.close();
+  });
   it('close releases the IndexedDB connection so deletion is not blocked', async () => {
     const idb = new IDBFactory();
     const name = 'akashic-records-sync:close-contract';

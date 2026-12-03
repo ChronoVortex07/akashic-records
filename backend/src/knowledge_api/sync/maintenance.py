@@ -70,6 +70,13 @@ def run_maintenance(
     cutoff_365_days = format_utc(now_value - timedelta(days=365))
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        retention_owners = conn.execute(
+            """SELECT DISTINCT vault.owner_id FROM versions AS version
+               JOIN nodes AS node ON node.id = version.node_id
+               JOIN vaults AS vault ON vault.id = node.vault_id
+               WHERE version.kind = 'text' AND version.created_at < ?""",
+            (cutoff_30_days,),
+        ).fetchall()
         versions_deleted = conn.execute(
             "DELETE FROM versions WHERE kind = 'text' AND created_at < ?",
             (cutoff_365_days,),
@@ -91,6 +98,8 @@ def run_maintenance(
                )""",
             (cutoff_30_days, cutoff_365_days),
         ).rowcount
+        for row in retention_owners:
+            quota.recompute(conn, row["owner_id"])
 
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -148,6 +157,28 @@ def run_maintenance(
                     ).rowcount
                 )
         if deleted:
+            blobs_deleted += 1
+
+    # Process death can leave adopted bytes without metadata; node deletion may
+    # then cascade away the upload that owned cleanup. Only scan blob addresses,
+    # never staging, and give recent writes a full hour before considering them.
+    orphan_cutoff = (now_value - timedelta(hours=1)).timestamp()
+    for sha256 in blobs.older_than(orphan_cutoff):
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            tracked = conn.execute(
+                """SELECT 1 FROM blobs WHERE sha256 = ?
+                   UNION ALL SELECT 1 FROM versions WHERE sha256 = ? LIMIT 1""",
+                (sha256, sha256),
+            ).fetchone()
+            if tracked is not None:
+                continue
+            try:
+                if blobs.mtime(sha256) >= orphan_cutoff:
+                    continue
+                blobs.delete(sha256)
+            except OSError:
+                continue
             blobs_deleted += 1
 
     with db.connect() as conn:

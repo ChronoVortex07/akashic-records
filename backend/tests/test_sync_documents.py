@@ -11,6 +11,7 @@ from pycrdt import Doc, Text
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
 from knowledge_api.sync.blobs import LocalBlobStore
+from knowledge_api.sync import quota
 from knowledge_api.sync.documents import (
     DocumentService,
     Editor,
@@ -201,6 +202,41 @@ def docs(
 @pytest.fixture
 def editor(owner: str) -> Editor:
     return Editor(OWNER_ID, SESSION_ID)
+
+
+def test_snapshot_recomputes_usage_in_its_transaction(database, docs, note, editor):
+    docs.store(note, client_doc(note, "snapshot bytes"), [editor])
+    with database.connect() as conn:
+        stored = conn.execute("SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)).fetchone()[0]
+        assert stored == quota.recompute(conn, OWNER_ID)
+        assert stored > len("snapshot bytes")
+
+
+def test_restore_recomputes_usage_in_its_transaction(database, docs, note, editor):
+    docs.store(note, client_doc(note, "before"), [editor])
+    with database.connect() as conn:
+        docs.record_restore(conn, note, "before", "restored bytes", author_user_id=OWNER_ID, session_id=SESSION_ID)
+        stored = conn.execute("SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)).fetchone()[0]
+        assert stored == quota.recompute(conn, OWNER_ID)
+
+
+def test_flagged_store_and_finalize_restore_keep_each_distinct_preimage_once(database, docs, note, editor):
+    state = client_doc(note, "flushed")
+    docs.store(note, state, [editor])
+    with database.connect() as conn:
+        before_id = docs.record_before_restore(conn, note, "flushed", author_user_id=OWNER_ID, session_id=SESSION_ID)
+    edited = extend(state, " edited")
+    docs.store(note, edited, [editor], snapshot="before-restore")
+    docs.store(note, extend(edited, " again"), [editor], snapshot="before-restore")
+    with database.connect() as conn:
+        docs.finalize_restore(conn, note, "flushed", "flushed edited again", "restored",
+                              before_version_id=before_id,
+                              author_user_id=OWNER_ID, session_id=SESSION_ID)
+        rows = conn.execute("SELECT reason, sha256 FROM versions WHERE reason <> 'interval' ORDER BY rowid").fetchall()
+    assert [(r[0], docs._blobs.get(r[1]).decode()) for r in rows] == [
+        ("before-restore", "flushed"), ("before-restore", "flushed edited"),
+        ("before-restore", "flushed edited again"), ("restored", "restored"),
+    ]
 
 
 def test_live_note_never_stored_loads_as_empty_state(

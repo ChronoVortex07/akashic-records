@@ -172,6 +172,7 @@ class FileContent(_Model):
     version_id: str = Field(pattern=_ID_PATTERN)
     sha256: str = Field(pattern=_SHA256_PATTERN)
     size: int = Field(ge=0)
+    seq: int = Field(ge=1)
 
 
 class NodeView(_Model):
@@ -193,6 +194,7 @@ class StorageInfo(_Model):
 
 
 class StartUploadRequest(_Model):
+    intent_id: str = Field(pattern=_ID_PATTERN)
     node_id: str = Field(pattern=_ID_PATTERN)
     sha256: str = Field(pattern=_SHA256_PATTERN)
     size: int = Field(ge=0)

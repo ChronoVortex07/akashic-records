@@ -1,3 +1,5 @@
+import { newId } from '@akashic-records/sync-shared';
+
 import type { Clock } from '../client/connection';
 import type { VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
@@ -14,6 +16,7 @@ export interface FilesApi {
   startUpload: SyncApi['startUpload'];
   putPiece: SyncApi['putPiece'];
   commitUpload: SyncApi['commitUpload'];
+  cancelUpload: SyncApi['cancelUpload'];
   downloadRange: SyncApi['downloadRange'];
 }
 
@@ -346,6 +349,7 @@ export class FileManager implements FileHooks {
   private async recordSynced(nodeId: string, content: FileContent, stat: { mtime: number; size: number }): Promise<void> {
     await this.saveState({
       nodeId, versionId: content.version_id, sha256: content.sha256, size: stat.size, mtime: stat.mtime,
+      seq: content.seq,
       status: 'synced', pinned: this.states.get(nodeId)?.pinned ?? false,
     });
   }
@@ -355,6 +359,7 @@ export class FileManager implements FileHooks {
     await this.saveState({
       nodeId: node.id, versionId: state?.versionId ?? null, sha256: state?.sha256 ?? null,
       mtime: stat.mtime, size: stat.size, status: 'too-large', pinned: state?.pinned ?? false,
+      ...(state?.seq === undefined ? {} : { seq: state.seq }),
     });
     await this.deleteUpload(node.id, true);
     if (state?.status !== 'too-large') this.deps.onNotice({ kind: 'too-large', path: node.path });
@@ -368,10 +373,14 @@ export class FileManager implements FileHooks {
     }
   }
 
-  private async queueUpload(nodeId: string, disk: DiskSnapshot): Promise<Transfer> {
+  private async queueUpload(nodeId: string, disk: DiskSnapshot): Promise<Transfer & { intentId: string }> {
     const existing = this.uploads.get(nodeId);
-    const transfer: Transfer = {
+    const same = existing?.sha256 === disk.sha256;
+    if (existing && !same) await this.cancelTransfer(existing);
+    const transfer: Transfer & { intentId: string } = {
       nodeId, uploadId: existing?.sha256 === disk.sha256 ? existing.uploadId : null,
+      intentId: same && existing.intentId ? existing.intentId : newId(),
+      ...(same && existing.acknowledgedSeq !== undefined ? { acknowledgedSeq: existing.acknowledgedSeq } : {}),
       sha256: disk.sha256, size: disk.size,
       baseVersionId: existing?.baseVersionId ?? this.states.get(nodeId)?.versionId ?? null,
       queuedAt: existing?.queuedAt ?? Math.max(this.deps.clock.now(), this.queuedAt + 1),
@@ -383,14 +392,35 @@ export class FileManager implements FileHooks {
     return transfer;
   }
 
-  private async deleteUpload(nodeId: string, reconcileRemote = false): Promise<void> {
+  private async deleteUpload(nodeId: string, reconcileRemote = false, acknowledged = false): Promise<void> {
     const hadUpload = this.uploads.has(nodeId);
+    const transfer = this.uploads.get(nodeId);
+    if (transfer && !acknowledged) await this.cancelTransfer(transfer);
     await this.deps.store.deleteTransfer(nodeId);
     this.uploads.delete(nodeId);
     this.removeJobs(nodeId, 'up');
     // Remote hooks may have run while this transfer owned the path. An abandoned upload
     // must reconsider the current nodes() content, even with no further hook or restart.
     if (hadUpload && reconcileRemote) void this.enqueueHook(nodeId, 'remote');
+  }
+
+  private async cancelTransfer(transfer: Transfer): Promise<void> {
+    let uploadId = transfer.uploadId;
+    if (uploadId === null && transfer.intentId && transfer.acknowledgedSeq === undefined) {
+      // The start response may have been lost. Recover that intent's id before
+      // dropping its only local cleanup record.
+      try {
+        const started = await this.deps.api.startUpload(this.deps.vaultId, {
+          intent_id: transfer.intentId, node_id: transfer.nodeId, sha256: transfer.sha256,
+          size: transfer.size, base_version_id: transfer.baseVersionId,
+        });
+        uploadId = started.upload_id;
+      } catch (error: unknown) {
+        if (error instanceof SyncApiError && ['not_found', 'quota_exceeded', 'file_too_large'].includes(error.kind)) return;
+        throw error;
+      }
+    }
+    if (uploadId !== null) await this.deps.api.cancelUpload(uploadId);
   }
 
   private async queueDownload(node: LocalNode, missing = false): Promise<void> {
@@ -504,7 +534,7 @@ export class FileManager implements FileHooks {
         await this.finishUpload(nodeId, latest, committed);
       } else await this.finishUpload(nodeId, disk, sent);
       if (this.disposed) return;
-      await this.reconcile(nodeId, false);
+      await this.reconcile(nodeId, true);
       if (!this.uploads.has(nodeId)) return;
     }
   }
@@ -517,6 +547,7 @@ export class FileManager implements FileHooks {
       if (this.disposed) return null;
       this.setProgress(disk.path, 'up', 0, disk.size);
       const started = await this.deps.api.startUpload(this.deps.vaultId, {
+        intent_id: transfer.intentId,
         node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
       });
       if (this.disposed) return null;
@@ -559,9 +590,15 @@ export class FileManager implements FileHooks {
     const content = result.node.content;
     if (content === null || result.node.id !== nodeId || content.version_id !== result.version_id ||
         content.sha256 !== disk.sha256 || content.size !== disk.size) throw invalidResponse();
+    const transfer = this.uploads.get(nodeId);
+    if (transfer) {
+      const checkpoint = { ...transfer, acknowledgedSeq: content.seq };
+      await this.deps.store.putTransfer(checkpoint);
+      this.uploads.set(nodeId, checkpoint);
+    }
     await this.deps.recordCommitted(nodeId, content);
     await this.recordSynced(nodeId, content, disk);
-    await this.deleteUpload(nodeId);
+    await this.deleteUpload(nodeId, false, true);
     this.unparkQuota();
     this.quotaNotified = false;
     if (result.replaced !== null) this.deps.onNotice({
@@ -704,7 +741,7 @@ export class FileManager implements FileHooks {
 
 function contentOf(node: LocalNode): FileContent | null {
   return node.contentVersionId && node.syncedSha256 !== null && node.contentSize !== undefined
-    ? { version_id: node.contentVersionId, sha256: node.syncedSha256, size: node.contentSize }
+    ? { version_id: node.contentVersionId, sha256: node.syncedSha256, size: node.contentSize, seq: node.contentSeq ?? 0 }
     : null;
 }
 
@@ -713,6 +750,7 @@ function remoteState(node: LocalNode, pinned: boolean): FileState {
   return {
     nodeId: node.id, versionId: content?.version_id ?? null, sha256: content?.sha256 ?? null,
     size: content?.size ?? 0, mtime: 0, status: 'not-downloaded', pinned,
+    ...(content === null ? {} : { seq: content.seq }),
   };
 }
 

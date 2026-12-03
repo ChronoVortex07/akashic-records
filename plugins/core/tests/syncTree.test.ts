@@ -1202,13 +1202,13 @@ describe('TreeSync remote reconciliation', () => {
 });
 
 const FILE_VERSION = '70707070707070707070707070707070';
-const fileContent = { version_id: FILE_VERSION, sha256: 'a'.repeat(64), size: 4 };
+const fileContent = { version_id: FILE_VERSION, sha256: 'a'.repeat(64), size: 4, seq: 1 };
 const fileView = (overrides: Partial<NodeView> = {}): NodeView => view({
   name: 'scan.pdf', kind: 'file', content: fileContent, ...overrides,
 });
 const fileNode = (overrides: Partial<LocalNode> = {}): LocalNode => localNode({
   name: 'scan.pdf', path: 'scan.pdf', kind: 'file', syncedSha256: fileContent.sha256,
-  contentVersionId: FILE_VERSION, contentSize: fileContent.size, ...overrides,
+  contentVersionId: FILE_VERSION, contentSize: fileContent.size, contentSeq: fileContent.seq, ...overrides,
 });
 const fileApi = (nodes: NodeView[] = []): TreeApi => ({
   getTree: vi.fn(async () => ({ seq: 1, nodes })),
@@ -1767,7 +1767,7 @@ describe('TreeSync file nodes', () => {
     await store.mutate({ putNodes: [fileNode()] });
     const { tree } = makeTree(fileApi(), store, new MemoryVault());
     await tree.start();
-    const content = { version_id: COLLISION_ID, sha256: 'c'.repeat(64), size: 20 };
+    const content = { version_id: COLLISION_ID, sha256: 'c'.repeat(64), size: 20, seq: 2 };
     const crash = vi.spyOn(store, 'mutate').mockRejectedValueOnce(new Error('storage unavailable'));
     await expect(tree.recordFileCommitted(NOTE_ID, content)).rejects.toThrow('storage unavailable');
     expect(tree.trackedNodes().get(NOTE_ID)?.contentVersionId).toBe(FILE_VERSION);
@@ -1779,6 +1779,20 @@ describe('TreeSync file nodes', () => {
       contentVersionId: COLLISION_ID, syncedSha256: content.sha256, contentSize: 20,
     });
     expect(await store.nodes()).toMatchObject([{ contentVersionId: COLLISION_ID }]);
+  });
+
+  it('a late or repeated acknowledgement preserves the newer tracked sequence across restart', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [fileNode()] });
+    const { tree } = makeTree(fileApi(), store, new MemoryVault());
+    await tree.start();
+    const newer = { ...fileContent, version_id: COLLISION_ID, seq: 2 };
+    await tree.applyRemotePage([upsertFile(fileView({ content: newer }), 2)], false, 2);
+    await tree.recordFileCommitted(NOTE_ID, fileContent);
+    await tree.recordFileCommitted(NOTE_ID, newer);
+    const restarted = makeTree(fileApi(), store, new MemoryVault()).tree;
+    await restarted.start();
+    expect(restarted.trackedNodes().get(NOTE_ID)).toMatchObject({ contentVersionId: COLLISION_ID, contentSeq: 2 });
   });
 });
 

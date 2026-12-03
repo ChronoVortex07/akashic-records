@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -61,9 +63,10 @@ class Harness:
     tree: TreeService
     settings: Settings
 
-    def start(self, data=b"hello", *, node=NODE, session=SESSION, base=None):
+    def start(self, data=b"hello", *, node=NODE, session=SESSION, base=None, intent=None):
         return self.files.start_upload(
-            OWNER, session, VAULT, node, digest(data), len(data), base
+            OWNER, session, VAULT, node, digest(data), len(data), base,
+            intent or digest(f"{node}:{digest(data)}:{base}".encode())[:32]
         )
 
     def stage(self, data=b"hello", *, node=NODE, session=SESSION, base=None):
@@ -139,7 +142,7 @@ def test_start_skips_transfer_when_owner_holds_blob(h):
 
 def test_start_never_skips_for_blob_held_by_another_owner(h):
     h.commit()
-    start = h.files.start_upload(OTHER, "42" * 16, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None)
+    start = h.files.start_upload(OTHER, "42" * 16, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None, "aa" * 16)
     assert start.status == "open" and start.missing == [0]
     assert start.result is None
     assert h.files.storage(OTHER).used_bytes == 5
@@ -286,7 +289,7 @@ def test_zero_byte_file_commits_without_pieces(h):
 
 def test_size_over_limit_is_refused(h):
     with pytest.raises(FileTooLarge) as error:
-        h.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"x"), h.settings.max_file_bytes + 1, None)
+        h.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"x"), h.settings.max_file_bytes + 1, None, "aa" * 16)
     assert error.value.max_file_bytes == 268_435_456
     assert h.scalar("SELECT count(*) FROM uploads") == 0
 
@@ -432,9 +435,9 @@ def test_policy_allow_trashed_is_opt_in_and_preserves_permissions(h):
 
 def test_start_requires_matching_vault_and_file_node(h):
     with pytest.raises(NotVisible):
-        h.files.start_upload(OWNER, SESSION, OTHER_VAULT, NODE, digest(b"hello"), 5, None)
+        h.files.start_upload(OWNER, SESSION, OTHER_VAULT, NODE, digest(b"hello"), 5, None, "aa" * 16)
     with pytest.raises(NotVisible):
-        h.files.start_upload(OTHER, SESSION, VAULT, NODE, digest(b"hello"), 5, None)
+        h.files.start_upload(OTHER, SESSION, VAULT, NODE, digest(b"hello"), 5, None, "aa" * 16)
     with h.db.connect() as conn:
         conn.execute("UPDATE nodes SET kind = 'folder' WHERE id = ?", (NODE,))
     with pytest.raises(NotVisible):
@@ -453,7 +456,7 @@ def test_permission_is_rechecked_at_commit_and_restore_requires_restore(h, monke
         h.files.restore_version(OWNER, SESSION, NODE, result.version_id)
 
 
-def test_expiry_releases_only_idle_uploads_of_every_status(h):
+def test_expiry_releases_only_idle_open_uploads_and_keeps_receipts(h):
     h.commit(b"committed")
     old = h.start(b"old")
     stuck = h.start(b"stuck")
@@ -463,7 +466,7 @@ def test_expiry_releases_only_idle_uploads_of_every_status(h):
     assert h.files.expire_uploads() == 0
     fresh = h.start(b"fresh")
     h.clock.advance(1)
-    assert h.files.expire_uploads() == 3
+    assert h.files.expire_uploads() == 2
     assert h.staging.ids() == {fresh.upload_id}
     assert h.files.storage(OWNER).used_bytes == len(b"committedfresh")
     with pytest.raises(NotVisible):
@@ -631,7 +634,7 @@ def test_failed_adoption_and_expiry_preserve_blob_referenced_by_another_upload(h
     assert h.staging.path(upload).read_bytes() == b"hello"
     assert h.blobs.get(digest(b"hello")) == b"hello"
     h.clock.advance(24 * 60 * 60)
-    assert h.files.expire_uploads() == 2
+    assert h.files.expire_uploads() == 1
     run_maintenance(h.db, h.blobs, h.clock)
     assert h.files.read_range(OWNER, SECOND, shared.version_id, 0, None) == (b"hello", 0, 5)
 
@@ -754,11 +757,11 @@ def test_expiry_waits_for_commit_and_rechecks_activity(h, monkeypatch):
 def test_declared_size_must_match_existing_content_and_resumed_upload(h):
     start = h.start()
     with pytest.raises(UploadMismatch):
-        h.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"hello"), 4, None)
+        h.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"hello"), 4, None, digest(f"{NODE}:{digest(b'hello')}:None".encode())[:32])
     h.files.put_piece(OWNER, SESSION, start.upload_id, 0, b"hello", digest(b"hello"))
     h.files.commit_upload(OWNER, SESSION, start.upload_id)
     with pytest.raises(UploadMismatch):
-        h.files.start_upload(OWNER, SESSION, VAULT, SECOND, digest(b"hello"), 0, None)
+        h.files.start_upload(OWNER, SESSION, VAULT, SECOND, digest(b"hello"), 0, None, "aa" * 16)
     assert h.scalar("SELECT count(*) FROM versions") == 1
 
 
@@ -785,7 +788,7 @@ def test_owner_scope_and_quota_follow_target_vault_not_uploading_user(h, monkeyp
     with h.db.connect() as conn:
         conn.execute("UPDATE users SET quota_bytes = 4 WHERE id = ?", (OTHER,))
     with pytest.raises(QuotaExceeded) as error:
-        h.files.start_upload(OWNER, SESSION, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None)
+        h.files.start_upload(OWNER, SESSION, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None, "aa" * 16)
     assert error.value.owner_user_id == OTHER
     assert error.value.owner_display_name == "Other"
 
@@ -799,18 +802,15 @@ def test_deleted_and_absent_author_metadata_are_nullable(h):
     assert version.author_display_name is None and version.device_name is None
 
 
-def test_start_replaces_committed_row_when_its_content_is_no_longer_held(h):
-    upload = h.stage()
-    committed = h.files.commit_upload(OWNER, SESSION, upload)
-    # Exercise R1's replacement path without relying on retention (file
-    # retention is a separate task; normal file versions are never thinned).
-    with h.db.connect() as conn:
-        conn.execute("UPDATE nodes SET current_version_id = NULL WHERE id = ?", (NODE,))
-        conn.execute("DELETE FROM versions WHERE id = ?", (committed.version_id,))
-    start = h.start()
-    assert start.status == "open" and start.upload_id != upload
-    assert h.scalar("SELECT count(*) FROM uploads") == 1
-    assert h.files.storage(OWNER).used_bytes == 5
+def test_new_intent_can_deliberately_revert_to_identical_old_bytes(h):
+    original = h.commit()
+    winner = h.commit(b"newer", session=PHONE)
+    reverted = h.start(intent="aa" * 16).result
+    assert reverted.version_id not in {original.version_id, winner.version_id}
+    assert reverted.node.content.seq == 3
+    assert reverted.node.content.sha256 == original.node.content.sha256
+    assert h.start(intent="aa" * 16).result == reverted
+    assert h.scalar("SELECT count(*) FROM versions") == 3
 
 
 def test_file_service_is_wired_once_when_sync_is_enabled(h, tmp_path, mailer):
@@ -821,9 +821,154 @@ def test_file_service_is_wired_once_when_sync_is_enabled(h, tmp_path, mailer):
     app = create_app(configured, clock=h.clock, mailer=mailer)
     assert isinstance(app.files, FileService)
     assert app.files is app.fastapi.state.files
-    start = app.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"hello"), 5, None)
+    start = app.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"hello"), 5, None, "aa" * 16)
     assert (configured.staging_dir / start.upload_id).is_file()
 
 
 def test_file_service_is_disabled_with_sync(app):
     assert app.files is None and app.fastapi.state.files is None
+
+
+def test_physical_orphan_after_adoption_crash_and_empty_trash_is_collected(h, monkeypatch):
+    upload = h.stage()
+    monkeypatch.setattr(h.files, "_new_version", lambda *args: os._exit(77))
+    process = multiprocessing.get_context("fork").Process(
+        target=h.files.commit_upload, args=(OWNER, SESSION, upload),
+    )
+    process.start()
+    process.join(5)
+    assert process.exitcode == 77
+    assert h.scalar("SELECT count(*) FROM blobs") == 0
+    path = h.blobs._path(digest(b"hello"))
+    assert path.read_bytes() == b"hello"
+    with h.db.connect() as conn:
+        conn.execute("UPDATE nodes SET deleted_at = ? WHERE id = ?", (format_utc(h.clock.now()), NODE))
+    assert h.tree.empty_trash(OWNER, SESSION, VAULT) == 1
+    assert h.scalar("SELECT count(*) FROM uploads") == 0
+    old = h.clock.now().timestamp() - 3601
+    os.utime(path, (old, old))
+    run_maintenance(h.db, h.blobs, h.clock, files=h.files)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "short"])
+@pytest.mark.parametrize("resume", ["start", "piece"])
+def test_missing_or_short_staging_restarts_partial_upload(h, damage, resume):
+    data = b"a" * PIECE_BYTES + b"tail"
+    upload = h.start(data).upload_id
+    h.files.put_piece(OWNER, SESSION, upload, 0, data[:PIECE_BYTES], digest(data[:PIECE_BYTES]))
+    if damage == "missing":
+        h.staging.delete(upload)
+    else:
+        h.staging.path(upload).write_bytes(b"short")
+    if resume == "start":
+        restarted = h.start(data)
+        assert restarted.upload_id == upload
+        assert restarted.missing == [0, 1]
+    else:
+        assert h.files.put_piece(OWNER, SESSION, upload, 1, b"tail", digest(b"tail")) == [0]
+    restarted = h.start(data)
+    for index in restarted.missing:
+        piece = data[index * PIECE_BYTES:(index + 1) * PIECE_BYTES]
+        h.files.put_piece(OWNER, SESSION, upload, index, piece, digest(piece))
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.blobs.get(result.node.content.sha256) == data
+
+
+def test_file_content_seq_orders_commits_restores_and_original_receipts(h):
+    upload = h.stage()
+    first = h.files.commit_upload(OWNER, SESSION, upload)
+    second = h.commit(b"newer", session=PHONE)
+    restored = h.files.restore_version(OWNER, SESSION, NODE, first.version_id)
+    assert [first.node.content.seq, second.node.content.seq, restored.content.seq] == [1, 2, 3]
+    assert h.files.commit_upload(OWNER, SESSION, upload).node.content.seq == 1
+    assert h.tree.get_tree(OWNER, VAULT).nodes[0].content == restored.content
+    assert h.tree.feed(OWNER, VAULT, 0).events[-1].node.content == restored.content
+    assert h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,)) == 3
+
+
+@pytest.mark.parametrize("immediate", [False, True])
+def test_replayed_intent_returns_original_receipt_after_another_session_commits(h, immediate):
+    if immediate:
+        h.commit(node=SECOND)
+        original = h.start().result
+    else:
+        original = h.commit()
+    winner = h.commit(b"newer", session=PHONE)
+    before = h.scalar("SELECT count(*) FROM versions")
+    replay = h.start()
+    assert replay.result == original
+    assert h.scalar("SELECT count(*) FROM versions") == before
+    assert h.scalar("SELECT current_version_id FROM nodes WHERE id = ?", (NODE,)) == winner.version_id
+
+
+def test_committed_receipts_survive_24_hours_and_expire_after_30_days(h):
+    upload = h.stage()
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    h.clock.advance(24 * 60 * 60)
+    assert h.files.expire_uploads() == 0
+    assert h.files.commit_upload(OWNER, SESSION, upload) == result
+    h.clock.advance(30 * 24 * 60 * 60)
+    assert h.files.expire_uploads() == 1
+
+
+def test_cancel_is_session_bound_idempotent_and_releases_upload_capacity(h):
+    committed_id = h.stage(b"history")
+    committed = h.files.commit_upload(OWNER, SESSION, committed_id)
+    for index in range(10):
+        upload = h.start(str(index).encode()).upload_id
+        with pytest.raises(NotVisible):
+            h.files.cancel_upload(OWNER, PHONE, upload)
+        assert h.staging.path(upload).exists()
+        h.files.cancel_upload(OWNER, SESSION, upload)
+        h.files.cancel_upload(OWNER, SESSION, upload)
+        assert not h.staging.path(upload).exists()
+        assert h.scalar("SELECT count(*) FROM uploads WHERE status <> 'committed'") == 0
+        assert h.scalar("SELECT used_bytes FROM users WHERE id = ?", (OWNER,)) == len(b"history")
+    h.files.cancel_upload(OWNER, SESSION, committed_id)
+    assert h.files.commit_upload(OWNER, SESSION, committed_id) == committed
+    assert h.start(b"unrelated", node=SECOND).status == "open"
+
+
+def test_physical_orphan_gc_respects_grace_and_rechecks_references_under_write_lock(h, monkeypatch):
+    sha = h.blobs.put(b"candidate")
+    path = h.blobs._path(sha)
+    now = h.clock.now().timestamp()
+    os.utime(path, (now - 3599, now - 3599))
+    assert run_maintenance(h.db, h.blobs, h.clock).blobs_deleted == 0
+    assert path.exists()
+    os.utime(path, (now - 3601, now - 3601))
+    original = h.blobs.older_than
+
+    def acquire_reference(cutoff):
+        candidates = original(cutoff)
+        with h.db.connect() as conn:
+            conn.execute("INSERT INTO blobs VALUES (?, ?, ?)", (sha, 9, format_utc(h.clock.now())))
+        return candidates
+
+    monkeypatch.setattr(h.blobs, "older_than", acquire_reference)
+    assert run_maintenance(h.db, h.blobs, h.clock).blobs_deleted == 0
+    assert path.exists()
+    monkeypatch.setattr(h.blobs, "older_than", original)
+    with h.db.connect() as conn:
+        conn.execute("DELETE FROM blobs WHERE sha256 = ?", (sha,))
+    delete = h.blobs.delete
+
+    def locked_delete(address):
+        with h.db.connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                conn.execute("BEGIN IMMEDIATE")
+        delete(address)
+
+    monkeypatch.setattr(h.blobs, "delete", locked_delete)
+    assert run_maintenance(h.db, h.blobs, h.clock).blobs_deleted == 1
+    assert not path.exists()
+
+
+def test_upload_intent_cannot_be_reused_for_different_content_or_node(h):
+    h.start(intent="ab" * 16)
+    for kwargs in ({"data": b"different"}, {"node": SECOND}, {"base": "cd" * 16}):
+        with pytest.raises(UploadMismatch):
+            h.start(intent="ab" * 16, **kwargs)
+    assert h.scalar("SELECT count(*) FROM uploads") == 1

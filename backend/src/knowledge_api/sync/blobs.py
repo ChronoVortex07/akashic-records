@@ -21,6 +21,12 @@ class BlobCorrupt(Exception):
 
 
 class BlobStore(Protocol):
+    def older_than(self, cutoff: float) -> list[str]:
+        """List physical content addresses with modification times before cutoff."""
+
+    def mtime(self, sha256: str) -> float:
+        """Return the physical blob's modification time."""
+
     def put(self, data: bytes) -> str:
         """Store bytes and return their lowercase SHA-256 content address."""
 
@@ -82,6 +88,21 @@ class LocalBlobStore:
 
     def delete(self, sha256: str) -> None:
         self._path(sha256).unlink(missing_ok=True)
+
+    def older_than(self, cutoff: float) -> list[str]:
+        candidates = []
+        for path in self.root.glob("*/*/*"):
+            if _SHA256_RE.fullmatch(path.name) is None or path != self._path(path.name):
+                continue
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    candidates.append(path.name)
+            except FileNotFoundError:
+                pass
+        return sorted(candidates)
+
+    def mtime(self, sha256: str) -> float:
+        return self._path(sha256).stat().st_mtime
 
     def adopt(self, source: Path, sha256: str) -> None:
         destination = self._path(sha256)
