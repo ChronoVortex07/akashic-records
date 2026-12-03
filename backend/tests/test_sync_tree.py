@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from typing import get_args
 
 import pytest
 
@@ -213,6 +214,11 @@ def test_file_content_changes_are_emitted_as_node_upsert(
 
     page = tree.feed(owner, vault, after=before)
 
+    assert set(get_args(models.FeedKind)) == {
+        "node.upsert",
+        "node.removed",
+        "note.content",
+    }
     assert {event.kind for event in page.events} <= {
         "node.upsert",
         "node.removed",
