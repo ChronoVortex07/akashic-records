@@ -1497,6 +1497,159 @@ describe('TreeSync file nodes', () => {
     expect(await adapter.readText(copyPath)).toBe('unsent');
   });
 
+  it.each([
+    'child-first feed', 'parent-first feed', 'child-first feed pages', 'parent-first feed pages', 'relist',
+  ])('creates the preserved file copy on the server after %s folder removal', async (route) => {
+    const idb = new IDBFactory();
+    const databaseName = `tree-file-removal-chain-${route}`;
+    let store = await openLocalStore(databaseName, idb);
+    const root = view({ id: SERVER_FOLDER_ID, kind: 'folder', name: 'Library' });
+    await store.mutate({ putNodes: [
+      localNode({ id: root.id, kind: 'folder', name: 'Library', path: 'Library' }),
+      localNode({ id: FOLDER_ID, parentId: root.id, kind: 'folder', name: 'Assets', path: 'Library/Assets' }),
+      localNode({ id: CHILD_ID, parentId: FOLDER_ID, kind: 'folder', name: 'Nested', path: 'Library/Assets/Nested' }),
+      fileNode({ parentId: CHILD_ID, path: 'Library/Assets/Nested/scan.pdf' }),
+    ] });
+    const adapter = new MemoryVault({ 'Library/Assets/Nested/scan.pdf': 'unsent' });
+    const deliverRenames = captureFileRenames(adapter);
+    const files = new RecordingFiles();
+    const api = fileApi([root]);
+    api.applyOps = vi.fn(async () => { throw new Error('offline'); });
+    const { tree } = makeTree(api, store, adapter, undefined, files);
+    files.beforeRemoteRemoval = vi.fn(async (id: string) => { await tree.splitOccupiedFile(id); });
+    if (route === 'relist') {
+      await tree.relist();
+    } else {
+      const ids = route.startsWith('child-first')
+        ? [NOTE_ID, CHILD_ID, FOLDER_ID] : [FOLDER_ID, CHILD_ID, NOTE_ID];
+      const events: FeedEvent[] = ids.map((id, index) => ({
+        seq: index + 2, kind: 'node.removed', node_id: id, node: null,
+      }));
+      if (route.endsWith('pages')) {
+        for (const event of events) await tree.applyRemotePage([event], false, event.seq);
+      } else await tree.applyRemotePage(events, false, 4);
+    }
+    tree.dispose();
+    const copyPath = 'Library/Assets/Nested/scan (from Phone).pdf';
+    const copy = (await store.nodes()).find((node) => node.path === copyPath)!;
+    expect(copy).toMatchObject({ kind: 'file' });
+    expect(files.beforeRemoteRemoval).toHaveBeenCalledTimes(1);
+    expect(files.removed).toEqual([NOTE_ID]);
+    expect.soft((await store.queued()).map((op) => op.name))
+      .toEqual(['Assets', 'Nested', 'scan (from Phone).pdf']);
+    store.close();
+    store = await openLocalStore(databaseName, idb);
+    const server = new Map([[root.id, root]]);
+    const results: OpResult[] = [];
+    api.getTree = vi.fn(async () => ({ seq: 4, nodes: [...server.values()] }));
+    api.applyOps = vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+      results: ops.map((op): OpResult => {
+        const result: OpResult = op.parent_id != null && !server.has(op.parent_id)
+          ? { op_id: op.op_id, status: 'invalid_parent', node: null }
+          : okFor(op);
+        if (result.node !== null) server.set(op.node_id, result.node);
+        results.push(result);
+        return result;
+      }),
+    }));
+    const restarted = makeTree(api, store, adapter).tree;
+    await restarted.start();
+    await deliverRenames(restarted);
+    restarted.dispose();
+    expect(await store.queued()).toEqual([]);
+    expect(server.get(copy.id)).toMatchObject({ kind: 'file', name: 'scan (from Phone).pdf', parent_id: copy.parentId });
+    const nested = server.get(copy.parentId!)!;
+    expect(nested).toMatchObject({ name: 'Nested' });
+    expect(server.get(nested.parent_id!)).toMatchObject({ name: 'Assets', parent_id: root.id });
+    expect(server.has(CHILD_ID)).toBe(false);
+    expect(server.has(FOLDER_ID)).toBe(false);
+    expect(results.every((result) => result.status === 'ok')).toBe(true);
+    expect(await store.deferred()).toEqual([]);
+    expect(restarted.trackedNodes().get(copy.id)?.parentId).toBe(copy.parentId);
+    expect(await adapter.readText(copyPath)).toBe('unsent');
+    store.close();
+  });
+
+  it('keeps transitive creates, renames, and moves ordered after ancestor recreation', async () => {
+    const store = await makeStore();
+    const root = view({ id: SERVER_FOLDER_ID, kind: 'folder', name: 'Library' });
+    await store.mutate({ putNodes: [
+      localNode({ id: root.id, kind: 'folder', name: 'Library', path: 'Library' }),
+      localNode({ id: FOLDER_ID, parentId: root.id, kind: 'folder', name: 'Assets', path: 'Library/Assets' }),
+      localNode({ id: CHILD_ID, parentId: FOLDER_ID, kind: 'folder', name: 'Nested', path: 'Library/Assets/Nested' }),
+      fileNode({ parentId: CHILD_ID, path: 'Library/Assets/Nested/scan.pdf' }),
+    ] });
+    const adapter = new MemoryVault({ 'Library/Assets/Nested/scan.pdf': 'unsent' });
+    const api = fileApi([root]);
+    api.applyOps = vi.fn(async () => { throw new Error('offline'); });
+    const { tree, files } = makeTree(api, store, adapter);
+    files.beforeRemoteRemoval = async (id) => { await tree.splitOccupiedFile(id); };
+    await tree.applyRemotePage([{ seq: 2, kind: 'node.removed', node_id: NOTE_ID, node: null }], false, 2);
+    const oldPath = 'Library/Assets/Nested/scan (from Phone).pdf';
+    const path = 'Library/Assets/Nested/Local/Deep/kept.pdf';
+    for (const folder of ['Library/Assets/Nested/Local', 'Library/Assets/Nested/Local/Deep']) {
+      await adapter.createFolder(folder);
+      await tree.onLocalChange({ type: 'create', path: folder, kind: 'folder' });
+    }
+    await adapter.rename(oldPath, path);
+    await tree.onLocalChange({ type: 'rename', oldPath, path, kind: 'file' });
+    // An unrelated create must remain intact while the entire dependent chain moves.
+    await adapter.writeText('Other.pdf', 'other');
+    await tree.onLocalChange({ type: 'create', path: 'Other.pdf', kind: 'file' });
+    const unrelated = (await store.queued()).find((op) => op.name === 'Other.pdf')!;
+    await tree.applyRemotePage([
+      { seq: 3, kind: 'node.removed', node_id: CHILD_ID, node: null },
+      { seq: 4, kind: 'node.removed', node_id: FOLDER_ID, node: null },
+    ], false, 4);
+    tree.dispose();
+    const nodes = await store.nodes();
+    const copy = nodes.find((node) => node.path === path)!;
+    const deep = nodes.find((node) => node.path === 'Library/Assets/Nested/Local/Deep')!;
+    const queued = await store.queued();
+    expect(queued.find((op) => op.op_id === unrelated.op_id)).toEqual(unrelated);
+    expect.soft(queued.filter((op) => op.op_id !== unrelated.op_id).map((op) => [op.type, op.name]))
+      .toEqual([
+        ['create', 'Assets'], ['create', 'Nested'], ['create', 'scan (from Phone).pdf'],
+        ['create', 'Local'], ['create', 'Deep'], ['rename', 'kept.pdf'], ['move', undefined],
+      ]);
+    const server = new Map([[root.id, root]]);
+    const results: OpResult[] = [];
+    api.getTree = vi.fn(async () => ({ seq: 4, nodes: [...server.values()] }));
+    api.applyOps = vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+      results: ops.map((op): OpResult => {
+        const current = server.get(op.node_id);
+        let result: OpResult;
+        if (op.parent_id != null && !server.has(op.parent_id)) {
+          result = { op_id: op.op_id, status: 'invalid_parent', node: null };
+        } else if (op.type === 'create') {
+          result = okFor(op);
+        } else if (current === undefined) {
+          result = { op_id: op.op_id, status: 'not_found', node: null };
+        } else if (op.expected_revision !== current.revision) {
+          result = { op_id: op.op_id, status: 'conflict', node: current };
+        } else {
+          result = { op_id: op.op_id, status: 'ok', node: {
+            ...current, revision: current.revision + 1,
+            ...(op.type === 'rename' ? { name: op.name! } : { parent_id: op.parent_id ?? null }),
+          } };
+        }
+        if (result.status === 'ok' && result.node !== null) server.set(op.node_id, result.node);
+        results.push(result);
+        return result;
+      }),
+    }));
+    const restarted = makeTree(api, store, adapter).tree;
+    await restarted.start();
+    restarted.dispose();
+    expect(results.map((result) => result.status)).not.toContain('invalid_parent');
+    expect(results.map((result) => result.status)).not.toContain('not_found');
+    expect(server.get(copy.id)).toMatchObject({ kind: 'file', name: 'kept.pdf', parent_id: deep.id });
+    expect(server.get(deep.id)).toMatchObject({ name: 'Deep', parent_id: deep.parentId });
+    expect(await store.queued()).toEqual([]);
+    expect(await store.deferred()).toEqual([]);
+    expect(await adapter.readText(path)).toBe('unsent');
+  });
+
   it.each(['planned', 'local-renamed', 'conflict-linked'] as const)('recovers an occupied file split after a crash at %s', async (stage) => {
     const idb = new IDBFactory();
     const databaseName = `tree-file-rename-receipt-${stage}`;

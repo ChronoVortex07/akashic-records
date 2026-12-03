@@ -1495,11 +1495,24 @@ export class TreeSync {
       .map((node) => ({ ...node, parentId: survivingParent(node.parentId) }));
     const queued = await this.store.queued();
     const obsolete = queued.filter((operation) => operation.op_id === opId || ids.has(operation.node_id));
-    const reparentedIds = new Set(retained.map((node) => node.id));
+    const dependentIds = new Set(retained.map((node) => node.id));
     for (const operation of queued) {
-      if (operation.parent_id != null && ids.has(operation.parent_id)) reparentedIds.add(operation.node_id);
+      if (operation.parent_id != null && ids.has(operation.parent_id)) dependentIds.add(operation.node_id);
     }
-    const dependent = queued.filter((operation) => !obsolete.includes(operation) && reparentedIds.has(operation.node_id));
+    const remaining = queued.filter((operation) => !obsolete.includes(operation));
+    // Re-enqueue the whole dependency chain: a later ancestor removal can replace a
+    // queued parent's create even when its child's parent ID has not changed.
+    // Include every operation on each dependent node, preserving their queue order.
+    let previousSize = 0;
+    while (previousSize !== dependentIds.size) {
+      previousSize = dependentIds.size;
+      for (const operation of remaining) {
+        if (operation.parent_id != null && dependentIds.has(operation.parent_id)) {
+          dependentIds.add(operation.node_id);
+        }
+      }
+    }
+    const dependent = remaining.filter((operation) => dependentIds.has(operation.node_id));
     const replacements = dependent.map((operation) => ({
       ...operation, op_id: newId(),
       ...(operation.parent_id == null ? {} : { parent_id: survivingParent(operation.parent_id) }),
