@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { App, Setting as ObsidianSetting, WorkspaceLeaf } from 'obsidian';
+import { Notice, type App, type Setting as ObsidianSetting, type WorkspaceLeaf } from 'obsidian';
 
 import type { SyncStatus } from '../src/sync/engine';
 import type { TreeOp } from '../src/sync/contract';
@@ -8,7 +8,7 @@ import { HistoryModal, type HistoryApi } from '../src/ui/HistoryModal';
 import { createSyncSettingRow, type SyncSectionHost, type SyncSectionState } from '../src/ui/SyncSection';
 import { SyncView, type SyncViewHost } from '../src/ui/SyncView';
 import { TrashModal, type TrashApi } from '../src/ui/TrashModal';
-import { flush } from './helpers';
+import { deferred, flush } from './helpers';
 import { FakeEl, Setting } from './stubs/obsidian';
 
 const VAULT_ID = '11111111111111111111111111111111';
@@ -102,7 +102,7 @@ describe('bind modal', () => {
         },
         localNotePaths: ['Same.md', 'Changed.md', 'Local.md'],
       })),
-      startBinding: vi.fn(async () => {}),
+      startBinding: vi.fn(async () => ({ connected: true })),
     };
     const modal = new BindModal({} as App, host);
 
@@ -121,6 +121,82 @@ describe('bind modal', () => {
     const backup = content.settings.find((setting) =>
       setting.nameEl.text === 'Save a zip backup of my notes first');
     expect(backup?.controls[0]).toMatchObject({ value: true });
+  });
+
+  it('keeps every control disabled and ignores a second interaction while binding is pending', async () => {
+    const applying = deferred<{ connected: boolean }>();
+    const host: BindModalHost = {
+      vaultName: 'My vault',
+      loadBindingChoices: vi.fn(async () => ({
+        warnings: [],
+        vaults: [{ id: VAULT_ID, name: 'Existing', role: 'owner' as const }],
+      })),
+      previewBinding: vi.fn(async (target) => ({
+        target,
+        plan: {
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+        },
+        localNotePaths: [],
+      })),
+      startBinding: vi.fn(() => applying.promise),
+    };
+    const modal = new BindModal({} as App, host);
+    modal.open();
+    await flush();
+
+    const content = modal.contentEl as unknown as FakeEl;
+    const dropdown = content.settings.find((setting) => setting.nameEl.text === 'Server vault')
+      ?.controls[0] as unknown as { disabled: boolean; handler: (value: string) => void };
+    const name = content.settings.find((setting) => setting.nameEl.text === 'Server vault name')
+      ?.controls[0] as unknown as { disabled: boolean; handler: (value: string) => void };
+    const backup = content.settings.find((setting) =>
+      setting.nameEl.text === 'Save a zip backup of my notes first')
+      ?.controls[0] as unknown as { disabled: boolean };
+    const start = content.settings.find((setting) => setting.nameEl.text === 'Start sync')
+      ?.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+
+    const first = start.handler();
+    dropdown.handler(VAULT_ID);
+    name.handler('A different name');
+    await start.handler();
+    await flush();
+
+    expect(host.startBinding).toHaveBeenCalledOnce();
+    expect(host.previewBinding).toHaveBeenCalledOnce();
+    expect([dropdown.disabled, name.disabled, backup.disabled, start.disabled]).toEqual([true, true, true, true]);
+
+    applying.resolve({ connected: true });
+    await first;
+    expect((modal as unknown as { opened: boolean }).opened).toBe(false);
+  });
+
+  it('closes with a notice when the committed binding must connect in the background', async () => {
+    (Notice as unknown as { messages: string[] }).messages.length = 0;
+    const host: BindModalHost = {
+      vaultName: 'My vault',
+      loadBindingChoices: vi.fn(async () => ({ warnings: [], vaults: [] })),
+      previewBinding: vi.fn(async (target) => ({
+        target,
+        plan: {
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+        },
+        localNotePaths: [],
+      })),
+      startBinding: vi.fn(async () => ({ connected: false })),
+    };
+    const modal = new BindModal({} as App, host);
+    modal.open();
+    await flush();
+    const start = (modal.contentEl as unknown as FakeEl).settings
+      .find((setting) => setting.nameEl.text === 'Start sync')
+      ?.controls[0] as unknown as { handler: () => Promise<void> };
+
+    await start.handler();
+
+    expect((modal as unknown as { opened: boolean }).opened).toBe(false);
+    expect((Notice as unknown as { messages: string[] }).messages).toContain(
+      'Sync is set up but could not connect yet. It will keep trying.',
+    );
   });
 });
 
@@ -172,6 +248,35 @@ describe('version history modal', () => {
     await restore.handler();
     expect(api.restoreVersion).toHaveBeenCalledExactlyOnceWith(NODE_ID, VERSION_ID);
   });
+
+  it('revalidates the captured sync context after restore confirmation', async () => {
+    const api: HistoryApi = {
+      listVersions: vi.fn(async () => ({ versions: [{
+        id: VERSION_ID,
+        created_at: '2026-12-03T03:00:00Z',
+        reason: 'idle' as const,
+        size: 5,
+        author_display_name: 'Alex',
+      }] })),
+      getVersion: vi.fn(async () => ({ text: 'older text' })),
+      restoreVersion: vi.fn(async () => ({ restored: true as const })),
+    };
+    const modal = new HistoryModal({} as App, api, NODE_ID, vi.fn(async () => true), () => false);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const view = content.settings[0]?.controls[0] as unknown as { handler: () => Promise<void> };
+    await view.handler();
+    const selected = content.settings.find((setting) => setting.nameEl.text === 'Selected version');
+    const restore = selected?.controls.find(
+      (control) => 'label' in control && control.label === 'Restore this version',
+    ) as unknown as { handler: () => Promise<void> };
+
+    await restore.handler();
+
+    expect(api.restoreVersion).not.toHaveBeenCalled();
+    expect(selected?.descEl.textContent).toBe('Sync changed. Open version history again.');
+  });
 });
 
 describe('trash modal', () => {
@@ -218,6 +323,28 @@ describe('trash modal', () => {
     expect(content.settings.some((setting) => setting.nameEl.text === 'Empty trash')).toBe(false);
   });
 
+  it.each([
+    ['a rejected request', async () => { throw new Error('offline'); },
+      'Could not restore this item. Check your connection and try again.'],
+    ['a non-success result', async (_vaultId: string, ops: TreeOp[]) => ({
+      results: ops.map((op) => ({ op_id: op.op_id, status: 'conflict' as const, node: null })),
+    }), 'Could not restore this item because it changed on the server. Reload trash and try again.'],
+  ])('shows an inline error for restore after %s', async (_case, applyOps, message) => {
+    const service = api('owner');
+    service.applyOps = vi.fn(applyOps);
+    const modal = new TrashModal({} as App, service, VAULT_ID, vi.fn(async () => true));
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const restore = content.settings.find((setting) => setting.nameEl.text === 'Deleted.md')
+      ?.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+
+    await restore.handler();
+
+    expect(content.textContent).toContain(message);
+    expect(restore.disabled).toBe(false);
+  });
+
   it('empties owner trash only after the exact confirmation', async () => {
     const service = api('owner');
     const confirm = vi.fn(async () => false);
@@ -235,6 +362,37 @@ describe('trash modal', () => {
     confirm.mockResolvedValueOnce(true);
     await empty.handler();
     expect(service.emptyTrash).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
+  });
+
+  it('shows an inline error when empty trash is rejected', async () => {
+    const service = api('owner');
+    service.emptyTrash = vi.fn(async () => { throw new Error('offline'); });
+    const modal = new TrashModal({} as App, service, VAULT_ID, vi.fn(async () => true));
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const empty = content.settings.find((setting) => setting.nameEl.text === 'Empty trash')
+      ?.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+
+    await empty.handler();
+
+    expect(content.textContent).toContain('Could not empty trash. Check your connection and try again.');
+    expect(empty.disabled).toBe(false);
+  });
+
+  it('revalidates the captured sync context after empty-trash confirmation', async () => {
+    const service = api('owner');
+    const modal = new TrashModal({} as App, service, VAULT_ID, vi.fn(async () => true), () => false);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const empty = content.settings.find((setting) => setting.nameEl.text === 'Empty trash')
+      ?.controls[0] as unknown as { handler: () => Promise<void> };
+
+    await empty.handler();
+
+    expect(service.emptyTrash).not.toHaveBeenCalled();
+    expect(content.textContent).toContain('Sync changed. Open trash again.');
   });
 });
 

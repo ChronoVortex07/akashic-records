@@ -20,6 +20,11 @@ export interface SyncStatus {
   lastError?: string;
 }
 
+export interface InitialBindResult {
+  committed: boolean;
+  connected: boolean;
+}
+
 export interface SyncEngineApi extends TreeApi, FeedApi, PassApi {
   capabilities(): Promise<CapabilitiesV2>;
 }
@@ -94,7 +99,7 @@ export class SyncEngine {
     const generation = ++this.generation;
     this.acceptingWork = false;
     this.quiesceComponents();
-    return this.enqueueLifecycle(() => this.startNow(binding, generation));
+    return this.enqueueLifecycle(() => this.startNow(binding, generation)).then(() => undefined);
   }
 
   /** Applies an initial non-destructive plan before making the binding durable and starting live sync. */
@@ -102,7 +107,7 @@ export class SyncEngine {
     binding: Binding,
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
-  ): Promise<void> {
+  ): Promise<InitialBindResult> {
     this.editorBindingToken = {};
     this.binding = { ...binding };
     const generation = ++this.generation;
@@ -200,17 +205,18 @@ export class SyncEngine {
     binding: Binding,
     generation: number,
     initial?: { plan: BindingPlan; onProgress: (progress: BindingProgress) => void },
-  ): Promise<void> {
+  ): Promise<InitialBindResult> {
+    let committed = initial === undefined;
     await this.stopComponents();
-    if (generation !== this.generation) return;
+    if (generation !== this.generation) return { committed, connected: false };
     this.setStatus({ state: 'starting', queued: 0, notSynced: [] });
     try {
       const capabilities = await this.api.capabilities();
       if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
-      if (generation !== this.generation) return;
+      if (generation !== this.generation) return { committed, connected: false };
       // Seed ownership before DocManager's startup microtask can ingest changed disk files.
       if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
-      if (generation !== this.generation) return;
+      if (generation !== this.generation) return { committed, connected: false };
 
       const docs = new DocManager({
         api: this.api,
@@ -233,7 +239,7 @@ export class SyncEngine {
       this.docs = docs;
       this.tree = tree;
       await tree.start();
-      if (generation !== this.generation) return;
+      if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined) {
         for await (const progress of applyBinding(initial.plan, {
           tree,
@@ -242,11 +248,9 @@ export class SyncEngine {
           store: this.store,
           deviceName: this.deviceName,
         })) {
-          if (generation !== this.generation) return;
+          if (generation !== this.generation) return { committed, connected: false };
           initial.onProgress(progress);
         }
-        await this.store.setBinding(binding);
-        if (generation !== this.generation) return;
       }
 
       this.offVault = this.adapter.onChange((change) => {
@@ -291,24 +295,45 @@ export class SyncEngine {
         now: this.now,
         ...(this.random === undefined ? {} : { random: this.random }),
         onStatus: (status) => this.feedStatus(status),
+        onCaughtUp: () => {
+          if (generation !== this.generation || this.feed !== feed) return;
+          this.acceptingWork = true;
+          void this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live').catch(() => undefined);
+        },
       });
       this.feed = feed;
+      if (generation !== this.generation) return { committed, connected: false };
+      if (initial !== undefined) {
+        // Persistence is the binding commit boundary. Everything that can still fail after
+        // this point is owned by FeedClient, which keeps its catch-up backoff alive.
+        await this.store.setBinding(binding);
+        committed = true;
+        if (generation !== this.generation) return { committed, connected: false };
+      }
       feed.start();
       await feed.catchUp();
-      if (generation !== this.generation || this.feed !== feed) return;
+      if (generation !== this.generation || this.feed !== feed) return { committed, connected: false };
       this.acceptingWork = true;
       // Status may already be live from the socket; editor hosts still need the readiness transition.
       for (const listener of this.listeners) listener();
       await this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live');
+      return { committed, connected: true };
     } catch (error) {
-      if (generation !== this.generation) return;
-      if (initial !== undefined) this.binding = null;
-      this.acceptingWork = false;
-      await this.stopComponents();
+      if (generation !== this.generation) return { committed, connected: false };
       const message = error instanceof Error ? error.message : 'Note synchronization failed';
       const state = error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
         ? 'offline'
         : error instanceof SyncApiError && error.kind === 'auth' ? 'signed-out' : 'error';
+      if (initial !== undefined && committed) {
+        // FeedClient has already scheduled its catch-up retry. Keep the durable binding and
+        // initialized tree/doc components available while startup recovers in the background.
+        this.acceptingWork = this.docs !== null && this.tree !== null;
+        await this.refreshStatus(state, message);
+        return { committed: true, connected: false };
+      }
+      if (initial !== undefined) this.binding = null;
+      this.acceptingWork = false;
+      await this.stopComponents();
       await this.refreshStatus(state, message);
       throw error;
     }
@@ -417,9 +442,9 @@ export class SyncEngine {
     for (const listener of this.listeners) listener();
   }
 
-  private enqueueLifecycle(task: () => Promise<void>): Promise<void> {
+  private enqueueLifecycle<T>(task: () => Promise<T>): Promise<T> {
     const run = this.lifecycleTail.then(task);
-    this.lifecycleTail = run.catch(() => undefined);
+    this.lifecycleTail = run.then(() => undefined, () => undefined);
     return run;
   }
 }

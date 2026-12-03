@@ -1,4 +1,13 @@
-import { Modal, Setting, type App, type ButtonComponent } from 'obsidian';
+import {
+  Modal,
+  Notice,
+  Setting,
+  type App,
+  type ButtonComponent,
+  type DropdownComponent,
+  type TextComponent,
+  type ToggleComponent,
+} from 'obsidian';
 
 import type { BindingPlan, BindingProgress } from '../sync/binding';
 import type { OtherSyncSignal } from '../sync/otherSync';
@@ -14,6 +23,10 @@ export interface BindingPreview {
   localNotePaths: string[];
 }
 
+export interface BindingStartResult {
+  connected: boolean;
+}
+
 export interface BindModalHost {
   readonly vaultName: string;
   loadBindingChoices(): Promise<{ warnings: OtherSyncSignal[]; vaults: VaultInfo[] }>;
@@ -22,11 +35,12 @@ export interface BindModalHost {
     preview: BindingPreview,
     backup: boolean,
     onProgress: (progress: BindingProgress) => void,
-  ): Promise<void>;
+  ): Promise<BindingStartResult>;
 }
 
 export class BindModal extends Modal {
   private generation = 0;
+  private applying = false;
 
   constructor(app: App, private readonly host: BindModalHost) {
     super(app);
@@ -74,55 +88,82 @@ export class BindModal extends Modal {
     let previewGeneration = 0;
 
     let nameSetting: Setting | null = null;
+    let vaultDropdown: DropdownComponent | null = null;
     new Setting(this.contentEl)
       .setName('Server vault')
       .setDesc('Create a server vault or connect this device to one you already use.')
       .addDropdown((dropdown) => {
+        vaultDropdown = dropdown;
         dropdown.addOption('new', 'New server vault');
         for (const vault of vaults) dropdown.addOption(vault.id, vault.name);
         return dropdown.setValue(selection).onChange((value) => {
+          if (this.applying) return;
           selection = value;
           nameSetting?.settingEl.toggleClass('akashic-hidden', selection !== 'new');
           void refreshPreview();
         });
       });
+    let nameInput: TextComponent | null = null;
     nameSetting = new Setting(this.contentEl)
       .setName('Server vault name')
       .setDesc('The name shown for this vault on the sync server.')
-      .addText((text) => text.setValue(newName).onChange((value) => {
-        newName = value;
-        void refreshPreview();
-      }));
+      .addText((text) => {
+        nameInput = text;
+        return text.setValue(newName).onChange((value) => {
+          if (this.applying) return;
+          newName = value;
+          void refreshPreview();
+        });
+      });
     const summaryEl = this.contentEl.createDiv({ cls: 'akashic-sync-summary' });
+    let backupToggle: ToggleComponent | null = null;
     new Setting(this.contentEl)
       .setName('Save a zip backup of my notes first')
       .setDesc('The backup is saved inside this Obsidian vault before any sync changes are applied.')
-      .addToggle((toggle) => toggle.setValue(true).onChange((value) => {
-        backup = value;
-      }));
+      .addToggle((toggle) => {
+        backupToggle = toggle;
+        return toggle.setValue(true).onChange((value) => {
+          if (this.applying) return;
+          backup = value;
+        });
+      });
     const progressEl = this.contentEl.createDiv({ cls: 'akashic-sync-progress' });
     const errorEl = this.contentEl.createDiv({ cls: 'akashic-error' });
     let startButton: ButtonComponent | null = null;
+    const setControlsDisabled = (disabled: boolean): void => {
+      vaultDropdown?.setDisabled(disabled);
+      nameInput?.setDisabled(disabled);
+      backupToggle?.setDisabled(disabled);
+      startButton?.setDisabled(disabled);
+    };
     new Setting(this.contentEl)
       .setName('Start sync')
       .setDesc('Apply this plan and keep notes synchronized on this device.')
       .addButton((button) => {
         startButton = button;
         return button.setButtonText('Start sync').setCta().setDisabled(true).onClick(async () => {
-          if (preview === null || generation !== this.generation) return;
-          button.setDisabled(true);
+          if (this.applying || preview === null || generation !== this.generation) return;
+          this.applying = true;
+          setControlsDisabled(true);
           errorEl.setText('');
           progressEl.setText('Starting sync…');
           try {
-            await this.host.startBinding(preview, backup, (progress) => {
+            const result = await this.host.startBinding(preview, backup, (progress) => {
               if (generation !== this.generation) return;
               progressEl.setText(progressText(progress));
             });
-            if (generation === this.generation) this.close();
+            if (generation === this.generation) {
+              if (!result.connected) {
+                new Notice('Sync is set up but could not connect yet. It will keep trying.');
+              }
+              this.close();
+            }
           } catch {
             if (generation !== this.generation) return;
+            this.applying = false;
             errorEl.setText('Could not start sync. Your notes are still on this device. Try again.');
-            button.setDisabled(false);
+            setControlsDisabled(false);
+            button.setDisabled(preview === null);
           }
         });
       });
@@ -136,6 +177,7 @@ export class BindModal extends Modal {
       return vault === undefined ? null : { kind: 'existing', vault };
     };
     const refreshPreview = async (): Promise<void> => {
+      if (this.applying) return;
       const requested = ++previewGeneration;
       const selected = target();
       preview = null;
@@ -144,12 +186,12 @@ export class BindModal extends Modal {
       if (selected === null) return;
       try {
         const next = await this.host.previewBinding(selected);
-        if (generation !== this.generation || requested !== previewGeneration) return;
+        if (generation !== this.generation || requested !== previewGeneration || this.applying) return;
         preview = next;
         summaryEl.setText(planSummary(next.plan));
         startButton?.setDisabled(false);
       } catch {
-        if (generation !== this.generation || requested !== previewGeneration) return;
+        if (generation !== this.generation || requested !== previewGeneration || this.applying) return;
         summaryEl.setText('Could not compare notes. Try another server vault.');
       }
     };

@@ -26,6 +26,7 @@ afterEach(async () => {
   for (const engine of runningEngines.splice(0)) await engine.stop();
   for (const server of runningServers.splice(0)) await server.stop();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('SyncEngine lifecycle', () => {
@@ -48,6 +49,49 @@ describe('SyncEngine lifecycle', () => {
     expect(await fixture.durableStore.getBinding()).toEqual(selected);
     expect(progress).toHaveBeenCalledExactlyOnceWith({ done: 1, total: 1, phase: 'notes' });
     expect(fixture.engine.getStatus().state).toBe('live');
+  });
+
+  it('keeps a committed binding and retries after initial catch-up fails', async () => {
+    let runRetry: (() => void) | undefined;
+    vi.stubGlobal('window', {
+      setTimeout: vi.fn((callback: () => void) => {
+        runRetry = callback;
+        return 1;
+      }),
+      clearTimeout: vi.fn(),
+      setInterval: vi.fn(() => 2),
+      clearInterval: vi.fn(),
+    });
+    const getFeed = vi.fn()
+      .mockRejectedValueOnce(new Error('initial catch-up failed'))
+      .mockResolvedValue({ events: [], last_seq: 0, reset: false });
+    const fixture = await makeFixture({ getFeed });
+    const selected = binding(fixture.server);
+    const plan: BindingPlan = {
+      identical: [{ path: 'Note.md', nodeId: NOTE_ID, kind: 'note', node: nodeView() }],
+      differ: [],
+      localOnly: [],
+      serverOnly: [],
+      notSynced: [],
+      reservedLocalPaths: ['Note.md'],
+    };
+
+    const result = await fixture.engine.bind(selected, plan, vi.fn());
+
+    expect(result).toEqual({ committed: true, connected: false });
+    expect(await fixture.durableStore.getBinding()).toEqual(selected);
+    expect(fixture.engine.getStatus()).toMatchObject({
+      state: 'error',
+      lastError: 'initial catch-up failed',
+    });
+    await expect(fixture.engine.nodeIdForPath('Note.md')).resolves.toBe(NOTE_ID);
+    expect(runRetry).toBeTypeOf('function');
+
+    runRetry?.();
+    await waitFor(() => getFeed.mock.calls.length === 2, 'feed catch-up was not retried');
+    await waitFor(() => fixture.engine.getStatus().state === 'live', 'engine did not recover after retry');
+
+    expect(fixture.engine.getStatus().lastError).toBeUndefined();
   });
 
   it('engine stops cleanly on sign-out and leaves files untouched', async () => {

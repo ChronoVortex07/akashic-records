@@ -23,6 +23,7 @@ export class HistoryModal extends Modal {
     private readonly api: HistoryApi,
     private readonly nodeId: string,
     confirm?: ConfirmAction,
+    private readonly isCurrent: () => boolean = () => true,
   ) {
     super(app);
     this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
@@ -99,6 +100,10 @@ export class HistoryModal extends Modal {
           if (version === null || generation !== this.generation) return;
           if (!await this.confirm('The current text is kept as a version first.')) return;
           if (generation !== this.generation) return;
+          if (!this.isCurrent()) {
+            previewSetting.setDesc('Sync changed. Open version history again.');
+            return;
+          }
           button.setDisabled(true);
           try {
             await this.api.restoreVersion(this.nodeId, version.id);

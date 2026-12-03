@@ -116,6 +116,70 @@ describe('plugin account wiring', () => {
     ]));
   });
 
+  it('allows only one host binding operation while the first is pending', async () => {
+    const { plugin } = setup();
+    const binding = deferred<{ committed: boolean; connected: boolean }>();
+    const signedIn = {
+      kind: 'signed_in' as const,
+      user: USER,
+      deviceSessionId: '11111111111111111111111111111111',
+      deviceName: 'Linux desktop',
+    };
+    const engine = {
+      bind: vi.fn(() => binding.promise),
+      getStatus: () => ({ state: 'error' as const, queued: 0, notSynced: [], lastError: 'offline' }),
+    };
+    const createVault = vi.fn(async () => ({
+      vault: { id: '33333333333333333333333333333333', name: 'New vault', role: 'owner' as const },
+    }));
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      sessions: { getState: () => signedIn },
+      syncEngine: engine,
+      syncStore: {
+        getBinding: vi.fn(async () => null),
+        clear: vi.fn(async () => undefined),
+        nodes: vi.fn(async () => []),
+      },
+      createSyncApi: vi.fn(() => ({ createVault })),
+    });
+    const preview = {
+      target: { kind: 'new' as const, name: 'New vault' },
+      plan: {
+        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+      },
+      localNotePaths: [],
+    };
+
+    const first = plugin.startBinding(preview, false, vi.fn());
+    const second = plugin.startBinding(preview, false, vi.fn());
+
+    await expect(second).rejects.toThrow('already in progress');
+    await flush();
+    expect(createVault).toHaveBeenCalledOnce();
+    expect(engine.bind).toHaveBeenCalledOnce();
+
+    binding.resolve({ committed: true, connected: false });
+    await expect(first).resolves.toEqual({ connected: false });
+    expect(plugin.getSyncSectionState()).toMatchObject({
+      kind: 'bound',
+      binding: { vaultId: '33333333333333333333333333333333' },
+      status: { state: 'error' },
+    });
+  });
+
+  it('closes tracked sync modals immediately on sign-out', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const modal = { close: vi.fn() };
+    const syncModals = (plugin as unknown as { syncModals: Set<{ close(): void }> }).syncModals;
+    syncModals.add(modal);
+
+    await plugin.signOut();
+
+    expect(modal.close).toHaveBeenCalledOnce();
+    expect(syncModals).toHaveLength(0);
+  });
+
   it('hides version history unless the editor file is a synced note', async () => {
     const { plugin } = setup();
     await plugin.onload();

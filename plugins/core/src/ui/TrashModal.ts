@@ -4,6 +4,7 @@ import { Modal, Setting, type App } from 'obsidian';
 import type {
   ApplyOpsResponse,
   EmptyTrashResponse,
+  OpStatus,
   TrashEntry,
   TrashResponse,
   TreeOp,
@@ -27,6 +28,7 @@ export class TrashModal extends Modal {
     private readonly api: TrashApi,
     private readonly vaultId: string,
     confirm?: ConfirmAction,
+    private readonly isCurrent: () => boolean = () => true,
   ) {
     super(app);
     this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
@@ -59,6 +61,7 @@ export class TrashModal extends Modal {
 
   private renderEntries(entries: TrashEntry[], owner: boolean, generation: number): void {
     this.contentEl.empty();
+    const errorEl = this.contentEl.createDiv({ cls: 'akashic-error' });
     if (entries.length === 0) this.contentEl.createEl('p', { text: 'Trash is empty.' });
     for (const entry of entries) {
       new Setting(this.contentEl)
@@ -66,6 +69,11 @@ export class TrashModal extends Modal {
         .setDesc(`Deleted ${formatTime(entry.deleted_at)} · ${daysLeft(entry.purge_after)} days left`)
         .addButton((button) => button.setButtonText('Restore').onClick(async () => {
           if (generation !== this.generation) return;
+          errorEl.setText('');
+          if (!this.isCurrent()) {
+            errorEl.setText('Sync changed. Open trash again.');
+            return;
+          }
           button.setDisabled(true);
           const operation: TreeOp = {
             op_id: newId(),
@@ -74,10 +82,21 @@ export class TrashModal extends Modal {
             parent_id: entry.original_parent_id,
           };
           try {
-            await this.api.applyOps(this.vaultId, [operation]);
+            const response = await this.api.applyOps(this.vaultId, [operation]);
+            const result = response.results.find(({ op_id }) => op_id === operation.op_id);
+            if (result?.status !== 'ok') {
+              if (generation === this.generation) {
+                errorEl.setText(restoreFailureMessage(result?.status));
+                button.setDisabled(false);
+              }
+              return;
+            }
             if (generation === this.generation) await this.refresh(generation);
           } catch {
-            if (generation === this.generation) button.setDisabled(false);
+            if (generation === this.generation) {
+              errorEl.setText('Could not restore this item. Check your connection and try again.');
+              button.setDisabled(false);
+            }
           }
         }));
     }
@@ -88,12 +107,20 @@ export class TrashModal extends Modal {
         .addButton((button) => button.setButtonText('Empty trash').setWarning().onClick(async () => {
           if (!await this.confirm(`Permanently delete ${entries.length} items? This cannot be undone.`)) return;
           if (generation !== this.generation) return;
+          errorEl.setText('');
+          if (!this.isCurrent()) {
+            errorEl.setText('Sync changed. Open trash again.');
+            return;
+          }
           button.setDisabled(true);
           try {
             await this.api.emptyTrash(this.vaultId);
             if (generation === this.generation) await this.refresh(generation);
           } catch {
-            if (generation === this.generation) button.setDisabled(false);
+            if (generation === this.generation) {
+              errorEl.setText('Could not empty trash. Check your connection and try again.');
+              button.setDisabled(false);
+            }
           }
         }));
     }
@@ -103,6 +130,16 @@ export class TrashModal extends Modal {
     this.contentEl.empty();
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
   }
+}
+
+function restoreFailureMessage(status: OpStatus | undefined): string {
+  if (status === 'conflict') {
+    return 'Could not restore this item because it changed on the server. Reload trash and try again.';
+  }
+  if (status === 'name_taken') {
+    return 'Could not restore this item because another item now uses its name. Rename that item and try again.';
+  }
+  return 'Could not restore this item because the server rejected the change. Reload trash and try again.';
 }
 
 function formatTime(value: string): string {

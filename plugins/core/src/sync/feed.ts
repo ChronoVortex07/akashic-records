@@ -48,6 +48,7 @@ interface FeedClientDeps {
   now: () => number;
   random?: () => number;
   onStatus?: (status: FeedClientStatus) => void;
+  onCaughtUp?: () => void;
 }
 
 /** Uses WebSocket notifications while HTTP pages remain the durable event source. */
@@ -61,6 +62,7 @@ export class FeedClient {
   private readonly onEvents: FeedClientDeps['onEvents'];
   private readonly random: () => number;
   private readonly onStatus?: (status: FeedClientStatus) => void;
+  private readonly onCaughtUp?: () => void;
   private running = false;
   private socket: WebSocketLike | null = null;
   private token: string | null = null;
@@ -82,6 +84,7 @@ export class FeedClient {
     this.onEvents = deps.onEvents;
     this.random = deps.random ?? Math.random;
     this.onStatus = deps.onStatus;
+    this.onCaughtUp = deps.onCaughtUp;
   }
 
   start(): void {
@@ -228,6 +231,7 @@ export class FeedClient {
   private catchUpCompleted(): void {
     this.clearCatchUpRetry();
     this.catchUpRetryMs = INITIAL_RETRY_MS;
+    this.onCaughtUp?.();
     if (!this.running || this.status !== 'connected' || this.socket?.readyState !== 1) return;
     this.retryMs = INITIAL_RETRY_MS;
     this.unauthorizedCloses = 0;

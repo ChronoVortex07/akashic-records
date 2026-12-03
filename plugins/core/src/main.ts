@@ -21,7 +21,12 @@ import { obsidianTransport } from './obsidianTransport';
 import { platformName, sanitizeSettings, type CoreSettings } from './settings';
 import { normalizeBaseUrl } from './client/url';
 import { BrowserContinuationModal } from './ui/BrowserContinuationModal';
-import { BindModal, type BindingPreview, type BindTarget } from './ui/BindModal';
+import {
+  BindModal,
+  type BindingPreview,
+  type BindingStartResult,
+  type BindTarget,
+} from './ui/BindModal';
 import { confirmAction } from './ui/ConfirmModal';
 import { ConnectionView, VIEW_TYPE_CONNECTION } from './ui/ConnectionView';
 import { DevicesModal } from './ui/DevicesModal';
@@ -51,7 +56,10 @@ export default class AkashicRecordsPlugin extends Plugin {
   private offSyncStatus: (() => void) | null = null;
   private readonly editorSync = new EditorEngineHost();
   private readonly accountModals = new Set<Modal>();
+  private readonly syncModals = new Set<Modal>();
   private readonly syncUiListeners = new Set<() => void>();
+  private activeBindModal: BindModal | null = null;
+  private bindingInFlight = false;
   private syncBinding: Binding | null = null;
   private syncNoteIdsByPath = new Map<string, string>();
   private bindingNotSynced: NotSyncedFile[] = [];
@@ -178,6 +186,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.closeBrowserContinuationModal();
     for (const modal of this.accountModals) modal.close();
     this.accountModals.clear();
+    this.closeSyncModals();
   }
 
   private applyConnectionConfig(): void {
@@ -245,6 +254,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   async signOut(): Promise<void> {
     if (this.disposed) return;
     this.signOutGeneration++;
+    this.closeSyncModals();
     try {
       this.signInFlow.cancel();
       this.closeBrowserContinuationModal();
@@ -311,9 +321,15 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   openBindModal(): void {
-    if (this.disposed || this.sessions.getState().kind !== 'signed_in' || this.syncBinding !== null) return;
+    if (
+      this.disposed || this.sessions.getState().kind !== 'signed_in' || this.syncBinding !== null
+      || this.bindingInFlight || this.activeBindModal !== null
+    ) return;
     const modal = new BindModal(this.app, this);
-    this.trackModal(modal);
+    this.activeBindModal = modal;
+    this.trackSyncModal(modal, () => {
+      if (this.activeBindModal === modal) this.activeBindModal = null;
+    });
   }
 
   async loadBindingChoices(): Promise<{
@@ -349,47 +365,63 @@ export default class AkashicRecordsPlugin extends Plugin {
     preview: BindingPreview,
     saveBackup: boolean,
     onProgress: (progress: BindingProgress) => void,
-  ): Promise<void> {
+  ): Promise<BindingStartResult> {
+    if (this.bindingInFlight) throw new Error('Sync binding is already in progress');
     const session = this.requireSignedIn();
     const engine = this.syncEngine;
     if (engine === null || this.syncBinding !== null) throw new Error('Sync is not ready to bind');
-    const persisted = await this.syncStore.getBinding();
-    if (
-      persisted !== null
-      && (persisted.userId !== session.user.id ||
-        serviceUrlIdentity(persisted.serviceUrl) !== serviceUrlIdentity(this.settings.serviceUrl))
-    ) {
-      await this.syncStore.clear();
+    this.bindingInFlight = true;
+    try {
+      const persisted = await this.syncStore.getBinding();
+      if (
+        persisted !== null
+        && (persisted.userId !== session.user.id ||
+          serviceUrlIdentity(persisted.serviceUrl) !== serviceUrlIdentity(this.settings.serviceUrl))
+      ) {
+        await this.syncStore.clear();
+      }
+      const adapter = new ObsidianVaultAdapter(this.app);
+      if (saveBackup) await backupNotes(adapter, preview.localNotePaths);
+      const target = preview.target.kind === 'existing'
+        ? preview.target.vault
+        : (await this.createSyncApi().createVault(newId(), preview.target.name)).vault;
+      const binding: Binding = {
+        serviceUrl: this.settings.serviceUrl,
+        vaultId: target.id,
+        vaultName: target.name,
+        userId: session.user.id,
+        boundAt: Date.now(),
+      };
+      const result = await engine.bind(binding, preview.plan, onProgress);
+      if (!result.committed) throw new Error('Sync binding was interrupted');
+      const currentSession = this.sessions.getState();
+      if (
+        this.disposed || engine !== this.syncEngine || currentSession.kind !== 'signed_in'
+        || currentSession.user.id !== session.user.id
+        || currentSession.deviceSessionId !== session.deviceSessionId
+      ) return { connected: result.connected };
+      this.syncBinding = binding;
+      this.bindingNotSynced = preview.plan.notSynced.map((entry) => ({
+        path: entry.path,
+        reason: reasonLabel(entry.reason ?? 'unsupported-file'),
+      }));
+      await this.refreshSyncNoteCache(engine).catch(() => undefined);
+      this.notifySyncUi();
+      return { connected: result.connected };
+    } finally {
+      this.bindingInFlight = false;
     }
-    const adapter = new ObsidianVaultAdapter(this.app);
-    if (saveBackup) await backupNotes(adapter, preview.localNotePaths);
-    const target = preview.target.kind === 'existing'
-      ? preview.target.vault
-      : (await this.createSyncApi().createVault(newId(), preview.target.name)).vault;
-    const binding: Binding = {
-      serviceUrl: this.settings.serviceUrl,
-      vaultId: target.id,
-      vaultName: target.name,
-      userId: session.user.id,
-      boundAt: Date.now(),
-    };
-    await engine.bind(binding, preview.plan, onProgress);
-    this.syncBinding = binding;
-    this.bindingNotSynced = preview.plan.notSynced.map((entry) => ({
-      path: entry.path,
-      reason: reasonLabel(entry.reason ?? 'unsupported-file'),
-    }));
-    await this.refreshSyncNoteCache(engine);
-    this.notifySyncUi();
   }
 
   async turnOffSync(): Promise<void> {
-    if (this.syncBinding === null) return;
+    const binding = this.syncBinding;
+    if (binding === null) return;
     const confirmed = await confirmAction(
       this.app,
       'Sync stops on this device. Your files stay here and on the server.',
     );
-    if (!confirmed || this.disposed) return;
+    if (!confirmed || this.disposed || this.syncBinding !== binding) return;
+    this.closeSyncModals();
     await this.syncEngine?.stop();
     await this.syncStore.clear();
     this.syncBinding = null;
@@ -494,6 +526,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private async applySyncState(state: SessionState, generation: number): Promise<void> {
+    this.closeSyncModals();
     const previous = this.syncEngine;
     this.offSyncStatus?.();
     this.offSyncStatus = null;
@@ -561,24 +594,59 @@ export default class AkashicRecordsPlugin extends Plugin {
     return state;
   }
 
-  private trackModal(modal: Modal): void {
-    this.accountModals.add(modal);
+  private trackSyncModal(modal: Modal, afterClose?: () => void): void {
+    this.syncModals.add(modal);
     const originalClose = modal.onClose.bind(modal);
     modal.onClose = () => {
       originalClose();
-      this.accountModals.delete(modal);
+      this.syncModals.delete(modal);
+      afterClose?.();
     };
     modal.open();
   }
 
+  private closeSyncModals(): void {
+    for (const modal of [...this.syncModals]) modal.close();
+    this.syncModals.clear();
+    this.activeBindModal = null;
+  }
+
   private openHistoryModal(nodeId: string): void {
-    if (this.disposed || this.syncBinding === null) return;
-    this.trackModal(new HistoryModal(this.app, this.createSyncApi(), nodeId));
+    const binding = this.syncBinding;
+    if (this.disposed || binding === null) return;
+    this.trackSyncModal(new HistoryModal(
+      this.app,
+      this.createSyncApi(),
+      nodeId,
+      undefined,
+      this.captureSyncContext(binding),
+    ));
   }
 
   private openTrashModal(vaultId: string): void {
-    if (this.disposed) return;
-    this.trackModal(new TrashModal(this.app, this.createSyncApi(), vaultId));
+    const binding = this.syncBinding;
+    if (this.disposed || binding === null || binding.vaultId !== vaultId) return;
+    this.trackSyncModal(new TrashModal(
+      this.app,
+      this.createSyncApi(),
+      vaultId,
+      undefined,
+      this.captureSyncContext(binding),
+    ));
+  }
+
+  private captureSyncContext(binding: Binding): () => boolean {
+    const engine = this.syncEngine;
+    const session = this.sessions.getState();
+    if (engine === null || session.kind !== 'signed_in') return () => false;
+    const userId = session.user.id;
+    const deviceSessionId = session.deviceSessionId;
+    return () => {
+      const current = this.sessions.getState();
+      return !this.disposed && this.syncEngine === engine && this.syncBinding === binding
+        && current.kind === 'signed_in' && current.user.id === userId
+        && current.deviceSessionId === deviceSessionId;
+    };
   }
 
   private async refreshSyncNoteCache(engine: SyncEngine): Promise<void> {

@@ -295,6 +295,7 @@ type Handler<T> = (value: T) => unknown;
 class FakeText {
   placeholder = '';
   value = '';
+  disabled = false;
   handler: Handler<string> | null = null;
   setPlaceholder(p: string) {
     this.placeholder = p;
@@ -302,6 +303,10 @@ class FakeText {
   }
   setValue(v: string) {
     this.value = v;
+    return this;
+  }
+  setDisabled(disabled: boolean) {
+    this.disabled = disabled;
     return this;
   }
   onChange(h: Handler<string>) {
@@ -317,6 +322,7 @@ class FakeTextArea extends FakeText {
 class FakeDropdown {
   options: Record<string, string> = {};
   value = '';
+  disabled = false;
   handler: Handler<string> | null = null;
   addOption(value: string, label: string) {
     this.options[value] = label;
@@ -324,6 +330,10 @@ class FakeDropdown {
   }
   setValue(value: string) {
     this.value = value;
+    return this;
+  }
+  setDisabled(disabled: boolean) {
+    this.disabled = disabled;
     return this;
   }
   onChange(handler: Handler<string>) {
@@ -334,9 +344,14 @@ class FakeDropdown {
 
 class FakeToggle {
   value = false;
+  disabled = false;
   handler: Handler<boolean> | null = null;
   setValue(value: boolean) {
     this.value = value;
+    return this;
+  }
+  setDisabled(disabled: boolean) {
+    this.disabled = disabled;
     return this;
   }
   onChange(handler: Handler<boolean>) {
