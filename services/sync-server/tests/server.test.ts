@@ -344,6 +344,59 @@ describe('sync server', () => {
     expect(server.liveText(DOC_A)).toBe('accepted edit B');
   });
 
+  it('repeats a stalled before-image store when a live edit arrives', async () => {
+    const keys = testKeys();
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const firstObserved = new Promise<void>((resolve) => { firstStarted = resolve; });
+    class InterleavedEditKapi extends MemoryKapi {
+      private stallBeforeRestore = true;
+
+      override async store(
+        nodeId: string,
+        state: Uint8Array,
+        editors: Parameters<MemoryKapi['store']>[2],
+        snapshot?: Parameters<MemoryKapi['store']>[3],
+      ) {
+        if (snapshot === undefined && textFromState(state) === 'replacement C') {
+          throw new Error('injected replacement store failure');
+        }
+        await super.store(nodeId, state, editors, snapshot);
+        if (snapshot === 'before-restore' && this.stallBeforeRestore) {
+          this.stallBeforeRestore = false;
+          firstStarted();
+          await firstGate;
+        }
+      }
+    }
+    const kapi = new InterleavedEditKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys, shutdownStoreWaitMs: 25 });
+    running.add(server);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    client.doc.getText('content').insert(0, 'accepted edit A');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'edit A was not relayed');
+    await expect(server.flush(DOC_A)).resolves.toEqual({ text: 'accepted edit A' });
+
+    const replacement = server.replaceText(DOC_A, 'replacement C');
+    await firstObserved;
+    client.doc.getText('content').insert('accepted edit A'.length, ' and B');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'edit B was not relayed');
+    expect(server.liveText(DOC_A)).toBe('accepted edit A and B');
+    releaseFirst();
+
+    await expect(replacement).rejects.toThrow('503');
+    const beforeRestoreStores = kapi.stores.filter(
+      (store) => store.snapshot === 'before-restore',
+    );
+    expect(beforeRestoreStores).toHaveLength(2);
+    expect(textFromState(beforeRestoreStores[0]!.state)).toBe('accepted edit A');
+    expect(textFromState(beforeRestoreStores[1]!.state)).toBe('accepted edit A and B');
+    expect(kapi.text(DOC_A)).toBe('accepted edit A and B');
+    client.provider.destroy();
+  });
+
   it('flush stores the serialized live document and returns its text', async () => {
     const { keys, kapi, server } = await setup([DOC_A]);
     const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));

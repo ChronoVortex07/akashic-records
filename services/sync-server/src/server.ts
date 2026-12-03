@@ -86,6 +86,7 @@ const KICKED = { code: 4403, reason: 'access-revoked' } as const;
 const MAX_TIMER_MS = 2_147_483_647;
 const STORE_RETRY_INITIAL_MS = 1_000;
 const STORE_RETRY_MAX_MS = 60_000;
+const BEFORE_RESTORE_STORE_ATTEMPTS = 5;
 const SHUTDOWN_STORE_WAIT_MS = 10_000;
 const KICK_DENY_SECONDS = 300;
 
@@ -326,14 +327,24 @@ export function createSyncServer(
     document: Document,
     snapshotReason?: StoreSnapshot,
   ): Promise<void> {
+    await persistDocumentWithStateVector(documentName, document, snapshotReason);
+  }
+
+  async function persistDocumentWithStateVector(
+    documentName: string,
+    document: Document,
+    snapshotReason?: StoreSnapshot,
+  ): Promise<Uint8Array> {
     if (shutdownDeadlineReached) throw new Error('store started after shutdown deadline');
     const currentEditors = editorVersions.get(documentName);
     const editorSnapshot = currentEditors === undefined
       ? []
       : Array.from(currentEditors.entries());
+    const stateVector = Y.encodeStateVector(document);
+    const state = Y.encodeStateAsUpdate(document);
     await deps.kapi.store(
       documentName,
-      Y.encodeStateAsUpdate(document),
+      state,
       editorSnapshot.map(([, entry]) => entry.editor),
       snapshotReason,
     );
@@ -346,6 +357,7 @@ export function createSyncServer(
     ) {
       editorVersions.delete(documentName);
     }
+    return stateVector;
   }
 
   function pendingStore(documentName: string, document: Document): PendingStore {
@@ -647,13 +659,26 @@ export function createSyncServer(
           nodeId,
           storedDocument,
           () => storedDocument.saveMutex.runExclusive(async () => {
-            await persistDocument(nodeId, storedDocument, 'before-restore');
-            await direct.transact((currentDocument) => {
-              const ytext = currentDocument.getText(TEXT_KEY);
-              previousText = ytext.toString();
-              applyTextDiff(ytext, text, 'replace-text');
-            });
-            await persistDocument(nodeId, storedDocument);
+            for (let attempt = 0; attempt < BEFORE_RESTORE_STORE_ATTEMPTS; attempt += 1) {
+              const storedStateVector = await persistDocumentWithStateVector(
+                nodeId,
+                storedDocument,
+                'before-restore',
+              );
+              let replaced = false;
+              await direct.transact((currentDocument) => {
+                const currentStateVector = Y.encodeStateVector(currentDocument);
+                if (!equalBytes(storedStateVector, currentStateVector)) return;
+                const ytext = currentDocument.getText(TEXT_KEY);
+                previousText = ytext.toString();
+                applyTextDiff(ytext, text, 'replace-text');
+                replaced = true;
+              });
+              if (!replaced) continue;
+              await persistDocument(nodeId, storedDocument);
+              return;
+            }
+            throw new Error('document changed during before-restore stores');
           }),
         );
       } catch {
@@ -830,6 +855,11 @@ function terminateConnection(
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : 'unknown';
+}
+
+function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((value, index) => value === right[index]);
 }
 
 function completesWithin(promise: Promise<void>, milliseconds: number): Promise<boolean> {
