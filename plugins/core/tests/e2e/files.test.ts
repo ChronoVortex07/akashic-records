@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { SignInFlow } from '../../src/account/signin';
 import { SessionManager, type SecretStore } from '../../src/account/session';
 import type { Clock } from '../../src/client/connection';
-import type { CapabilitiesV2 } from '../../src/client/contract';
+import { safeJson, type CapabilitiesV2 } from '../../src/client/contract';
 import { NetworkError, type HttpTransport } from '../../src/client/transport';
 import { inventoryLocalNotes, planBinding } from '../../src/sync/binding';
 import { SyncApi } from '../../src/sync/api';
@@ -113,6 +113,7 @@ interface SignedInDevice {
   sessions: SessionManager;
   api: SyncApi;
   capabilities: CapabilitiesV2;
+  uploadStartResponses: Array<{ status: number; text: string }>;
 }
 
 interface Runtime {
@@ -374,10 +375,28 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     ]);
     await setOwnerQuota('0');
     quotaReduced = true;
+    const storage = await fixture.a.auth.api.storage();
+    expect(storage.quota_bytes).toBe(0);
+    fixture.a.auth.uploadStartResponses.length = 0;
     noticeMessages().length = 0;
     const path = 'over-quota.bin';
     try {
       await fixture.a.vault.writeBinary(path, patternedBytes(1024, 53));
+      await waitFor(
+        () => fixture.a.auth.uploadStartResponses.some(({ status }) => status === 409),
+        'upload start did not return the quota refusal contract',
+      );
+      const refusal = fixture.a.auth.uploadStartResponses.find(({ status }) => status === 409);
+      expect(refusal?.status).toBe(409);
+      expect(safeJson(refusal?.text ?? '')).toMatchObject({
+        error: {
+          code: 'quota_exceeded',
+          used_bytes: storage.used_bytes,
+          quota_bytes: storage.quota_bytes,
+          owner: 'you',
+        },
+      });
+
       await waitFor(
         () => fixture.a.engine.getStatus().files.quotaBlocked?.path === path,
         'over-quota upload was not refused',
@@ -429,7 +448,18 @@ async function signIn(deviceName: string): Promise<SignedInDevice> {
   if (URL_ === undefined) throw new Error('KAPI_E2E_URL is required');
   const installId = (installSequence++).toString(16).padStart(16, '0');
   const secrets = new MemorySecrets();
-  const sessions = new SessionManager(fetchTransport, secrets, installId, nodeClock);
+  const uploadStartResponses: Array<{ status: number; text: string }> = [];
+  const transport: HttpTransport = async (request) => {
+    const response = await fetchTransport(request);
+    if (
+      request.method === 'POST' &&
+      /\/v2\/vaults\/[^/]+\/uploads$/.test(new URL(request.url).pathname)
+    ) {
+      uploadStartResponses.push({ status: response.status, text: response.text });
+    }
+    return response;
+  };
+  const sessions = new SessionManager(transport, secrets, installId, nodeClock);
   const flow = new SignInFlow(sessions, secrets, installId, nodeClock);
   const startUrl = await flow.begin(URL_, deviceName, 'linux');
   if (startUrl === null) throw new Error('SignInFlow did not return a browser URL');
@@ -449,8 +479,8 @@ async function signIn(deviceName: string): Promise<SignedInDevice> {
   const code = extract(await done.text(), /<p class="code">([0-9A-Z]{5}-[0-9A-Z]{5})<\/p>/, 'fallback code');
   await flow.completeFromTypedCode(code);
   flow.dispose();
-  const api = new SyncApi(fetchTransport, sessions, URL_, 5_000);
-  return { sessions, api, capabilities: await api.capabilities() };
+  const api = new SyncApi(transport, sessions, URL_, 5_000);
+  return { sessions, api, capabilities: await api.capabilities(), uploadStartResponses };
 }
 
 async function signInAdminBrowser(): Promise<BrowserSession> {
