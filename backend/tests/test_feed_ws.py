@@ -97,6 +97,17 @@ def _close_code(client: TestClient, vault_id: str, protocols: list[str]) -> int:
     return caught.value.code
 
 
+def _wait_for_no_admitted(sockets: feed_ws.FeedSockets) -> None:
+    deadline = time.monotonic() + 5
+    while sockets.admitted:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            pytest.fail(
+                "timed out after 5 seconds waiting for feed sockets to unregister"
+            )
+        time.sleep(min(0.01, remaining))
+
+
 def _create_folder(case: FeedCase, suffix: str) -> int:
     response = case.client.post(
         f"/v2/vaults/{VAULT_ID}/ops",
@@ -388,6 +399,9 @@ def test_global_socket_saturation_closes_1013_and_recovers(
     ) as admitted:
         admitted.receive_json()
         assert _close_code(case.client, VAULT_ID, _protocols(case.owner_token)) == 1013
+        admitted.close()
+
+    _wait_for_no_admitted(sockets)
 
     with case.client.websocket_connect(
         _url(), subprotocols=_protocols(case.owner_token)

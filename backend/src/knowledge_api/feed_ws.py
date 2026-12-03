@@ -114,6 +114,11 @@ class FeedSockets:
                 connection.admitted = False
                 self._admitted_count -= 1
 
+    @property
+    def admitted(self) -> int:
+        with self._lock:
+            return self._admitted_count
+
     def requested_close_code(self, connection: _FeedConnection) -> int | None:
         with self._lock:
             return connection.close_code
