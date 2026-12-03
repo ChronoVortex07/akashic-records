@@ -1,0 +1,367 @@
+import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import type { Awareness } from 'y-protocols/awareness';
+import type * as Y from 'yjs';
+
+import type { CapabilitiesV2 } from '../client/contract';
+import type { VaultAdapter } from './adapter';
+import { SyncApiError } from './api';
+import { DocManager } from './docs';
+import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
+import type { PassApi } from './passes';
+import { PathIndex } from './paths';
+import type { Binding, LocalStore } from './store';
+import { TreeSync, type TreeApi } from './tree';
+
+export interface SyncStatus {
+  state: 'off' | 'starting' | 'live' | 'offline' | 'signed-out' | 'error';
+  queued: number;
+  notSynced: string[];
+  lastError?: string;
+}
+
+export interface SyncEngineApi extends TreeApi, FeedApi, PassApi {
+  capabilities(): Promise<CapabilitiesV2>;
+}
+
+export interface OpenNotesSource {
+  /** Vault-relative paths currently shown by MarkdownView leaves. */
+  current(): string[];
+  onChange(cb: () => void): () => void;
+}
+
+export interface SyncEngineDeps {
+  api: SyncEngineApi;
+  store: LocalStore;
+  adapter: VaultAdapter;
+  deviceName: string;
+  deviceSessionId: string;
+  openNotes?: OpenNotesSource;
+  openFeedSocket?: (url: string, protocols: string[]) => WebSocketLike;
+  createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
+  now?: () => number;
+  random?: () => number;
+}
+
+/** Composes tree, feed, document and editor lifecycles around one durable local store. */
+export class SyncEngine {
+  readonly deviceName: string;
+  readonly deviceSessionId: string;
+  private readonly api: SyncEngineApi;
+  private readonly store: LocalStore;
+  private readonly adapter: VaultAdapter;
+  private readonly openNotes?: OpenNotesSource;
+  private readonly openFeedSocket: NonNullable<SyncEngineDeps['openFeedSocket']>;
+  private readonly createDocSocket: NonNullable<SyncEngineDeps['createDocSocket']>;
+  private readonly now: () => number;
+  private readonly random?: () => number;
+  private readonly listeners = new Set<() => void>();
+  private readonly explicitLive = new Map<string, number>();
+  private workspaceLive = new Set<string>();
+  private status: SyncStatus = { state: 'off', queued: 0, notSynced: [] };
+  private docs: DocManager | null = null;
+  private tree: TreeSync | null = null;
+  private feed: FeedClient | null = null;
+  private offVault: (() => void) | null = null;
+  private offOpenNotes: (() => void) | null = null;
+  private changeTail: Promise<void> = Promise.resolve();
+  private lifecycleTail: Promise<void> = Promise.resolve();
+  private generation = 0;
+  private binding: Binding | null = null;
+
+  constructor(deps: SyncEngineDeps) {
+    this.api = deps.api;
+    this.store = deps.store;
+    this.adapter = deps.adapter;
+    this.deviceName = deps.deviceName;
+    this.deviceSessionId = deps.deviceSessionId;
+    this.openNotes = deps.openNotes;
+    this.openFeedSocket = deps.openFeedSocket ?? ((url, protocols) => new WebSocket(url, protocols));
+    this.createDocSocket = deps.createDocSocket ?? ((url) => new HocuspocusProviderWebsocket({ url }));
+    this.now = deps.now ?? (() => Date.now() / 1_000);
+    this.random = deps.random;
+  }
+
+  start(binding: Binding): Promise<void> {
+    this.binding = { ...binding };
+    const generation = ++this.generation;
+    return this.enqueueLifecycle(() => this.startNow(binding, generation));
+  }
+
+  stop(): Promise<void> {
+    this.binding = null;
+    this.generation++;
+    return this.enqueueLifecycle(async () => {
+      await this.stopComponents();
+      await this.refreshStatus('signed-out');
+    });
+  }
+
+  onResume(): Promise<void> {
+    const requestedGeneration = this.generation;
+    return this.enqueueLifecycle(async () => {
+      if (requestedGeneration !== this.generation) return;
+      const feed = this.feed;
+      const docs = this.docs;
+      if (feed === null || docs === null) {
+        const binding = this.binding;
+        if (binding === null) return;
+        const generation = ++this.generation;
+        await this.startNow(binding, generation);
+        return;
+      }
+      const generation = this.generation;
+      await this.changeTail;
+      this.setState('starting');
+      feed.stop();
+      feed.start();
+      const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
+      await Promise.all([
+        feed.catchUp(),
+        ...[...live].map((nodeId) => docs.attach(nodeId, 'live').then(() => undefined)),
+      ]);
+      if (generation !== this.generation || this.feed !== feed) return;
+      await this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live');
+    });
+  }
+
+  getStatus(): SyncStatus {
+    return { ...this.status, notSynced: [...this.status.notSynced] };
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  async nodeIdForPath(path: string): Promise<string | null> {
+    if (this.docs === null) return null;
+    const nodes = await this.store.nodes();
+    return new PathIndex(nodes.map((node) => [node.id, node.path] as const)).byPath(path);
+  }
+
+  async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
+    const docs = this.docs;
+    if (docs === null) throw new Error('Sync engine is not running');
+    if (mode === 'live') this.explicitLive.set(nodeId, (this.explicitLive.get(nodeId) ?? 0) + 1);
+    try {
+      return await docs.attach(nodeId, mode);
+    } catch (error) {
+      if (mode === 'live') this.releaseExplicit(nodeId, false);
+      throw error;
+    }
+  }
+
+  detach(nodeId: string): void {
+    this.releaseExplicit(nodeId, true);
+  }
+
+  awareness(nodeId: string): Awareness | null {
+    return this.docs?.awareness(nodeId) ?? null;
+  }
+
+  ydoc(nodeId: string): Y.Doc | null {
+    return this.docs?.ydoc(nodeId) ?? null;
+  }
+
+  async ingestDisk(nodeId: string, text: string): Promise<void> {
+    const docs = this.docs;
+    if (docs === null) throw new Error('Sync engine is not running');
+    await docs.ingestDisk(nodeId, text);
+  }
+
+  private async startNow(binding: Binding, generation: number): Promise<void> {
+    await this.stopComponents();
+    if (generation !== this.generation) return;
+    this.setStatus({ state: 'starting', queued: 0, notSynced: [] });
+    try {
+      const capabilities = await this.api.capabilities();
+      if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
+      if (generation !== this.generation) return;
+
+      const docs = new DocManager({
+        api: this.api,
+        store: this.store,
+        adapter: this.adapter,
+        syncUrl: capabilities.sync.url,
+        createSocket: this.createDocSocket,
+        now: this.now,
+      });
+      // MarkdownView also covers preview mode; only an actual CM binding owns Obsidian's save path.
+      docs.isOpenInEditor = (nodeId) => this.explicitLive.has(nodeId);
+      const tree = new TreeSync({
+        api: this.api,
+        store: this.store,
+        adapter: this.adapter,
+        vaultId: binding.vaultId,
+        deviceName: this.deviceName,
+        docs,
+      });
+      this.docs = docs;
+      this.tree = tree;
+      await tree.start();
+      if (generation !== this.generation) return;
+
+      this.offVault = this.adapter.onChange((change) => {
+        this.queueChange(async () => {
+          const activeTree = this.tree;
+          const activeDocs = this.docs;
+          if (activeTree === null || activeDocs === null || generation !== this.generation) return;
+          if (change.type === 'modify') {
+            const nodeId = await this.noteIdAtPath(change.path);
+            if (nodeId !== null) await activeDocs.ingestDisk(nodeId, await this.adapter.readText(change.path));
+          } else {
+            await activeTree.onLocalChange(change);
+          }
+          await this.reconcileOpenNotes();
+          await this.refreshStatus();
+        });
+      });
+      if (this.openNotes !== undefined) {
+        this.offOpenNotes = this.openNotes.onChange(() => {
+          this.queueChange(async () => {
+            await this.reconcileOpenNotes();
+            await this.refreshStatus();
+          });
+        });
+        await this.reconcileOpenNotes();
+      }
+
+      const feed = new FeedClient({
+        api: this.api,
+        store: this.store,
+        vaultId: binding.vaultId,
+        wsUrl: feedUrl(binding.serviceUrl, binding.vaultId),
+        openSocket: this.openFeedSocket,
+        onEvents: async (events, reset, cursor) => {
+          if (generation !== this.generation || this.tree !== tree) return;
+          await tree.applyRemotePage(events, reset, cursor);
+          await this.reconcileOpenNotes();
+          await this.refreshStatus();
+        },
+        now: this.now,
+        ...(this.random === undefined ? {} : { random: this.random }),
+        onStatus: (status) => this.feedStatus(status),
+      });
+      this.feed = feed;
+      feed.start();
+      await feed.catchUp();
+      if (generation !== this.generation || this.feed !== feed) return;
+      await this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live');
+    } catch (error) {
+      if (generation !== this.generation) return;
+      await this.stopComponents();
+      const message = error instanceof Error ? error.message : 'Note synchronization failed';
+      const state = error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
+        ? 'offline'
+        : error instanceof SyncApiError && error.kind === 'auth' ? 'signed-out' : 'error';
+      await this.refreshStatus(state, message);
+      throw error;
+    }
+  }
+
+  private async stopComponents(): Promise<void> {
+    this.offVault?.();
+    this.offVault = null;
+    this.offOpenNotes?.();
+    this.offOpenNotes = null;
+    this.feed?.stop();
+    this.feed = null;
+    this.tree?.dispose();
+    this.tree = null;
+    await this.changeTail;
+    const docs = this.docs;
+    this.docs = null;
+    if (docs !== null) await docs.dispose();
+    this.workspaceLive.clear();
+    this.explicitLive.clear();
+  }
+
+  private queueChange(task: () => Promise<void>): void {
+    this.changeTail = this.changeTail.then(task).catch(async (error: unknown) => {
+      const message = error instanceof Error ? error.message : 'Note synchronization failed';
+      await this.refreshStatus('error', message);
+    });
+  }
+
+  private async reconcileOpenNotes(): Promise<void> {
+    const source = this.openNotes;
+    const docs = this.docs;
+    if (source === undefined || docs === null) return;
+    const nodes = await this.store.nodes();
+    const index = new PathIndex(nodes.map((node) => [node.id, node.path] as const));
+    const next = new Set(source.current().flatMap((path) => {
+      const nodeId = index.byPath(path);
+      return nodeId !== null && nodes.some((node) => node.id === nodeId && node.kind === 'note') ? [nodeId] : [];
+    }));
+    const previous = this.workspaceLive;
+    this.workspaceLive = next;
+    for (const nodeId of previous) {
+      if (!next.has(nodeId) && !this.explicitLive.has(nodeId)) docs.detach(nodeId);
+    }
+    await Promise.all([...next].filter((nodeId) => !previous.has(nodeId))
+      .map((nodeId) => docs.attach(nodeId, 'live').then(() => undefined)));
+  }
+
+  private async noteIdAtPath(path: string): Promise<string | null> {
+    const nodes = await this.store.nodes();
+    const index = new PathIndex(nodes.map((node) => [node.id, node.path] as const));
+    const nodeId = index.byPath(path);
+    return nodeId !== null && nodes.some((node) => node.id === nodeId && node.kind === 'note') ? nodeId : null;
+  }
+
+  private releaseExplicit(nodeId: string, detach: boolean): void {
+    const count = this.explicitLive.get(nodeId) ?? 0;
+    if (count <= 1) this.explicitLive.delete(nodeId);
+    else this.explicitLive.set(nodeId, count - 1);
+    if (detach && !this.explicitLive.has(nodeId) && !this.workspaceLive.has(nodeId)) this.docs?.detach(nodeId);
+  }
+
+  private feedStatus(status: FeedClientStatus): void {
+    if (status === 'connected') this.setState('live');
+    else if (status === 'offline') this.setState('offline');
+    else if (status === 'signed-out') this.setState('signed-out');
+  }
+
+  private setState(state: SyncStatus['state']): void {
+    this.setStatus({ ...this.status, state });
+  }
+
+  private async refreshStatus(state = this.status.state, lastError?: string): Promise<void> {
+    const [queued, unsyncable] = await Promise.all([this.store.queued(), this.store.unsyncable()]);
+    this.setStatus({
+      state,
+      queued: queued.length,
+      notSynced: unsyncable.map((record) => record.path).sort(),
+      ...(lastError === undefined ? {} : { lastError }),
+    });
+  }
+
+  private setStatus(status: SyncStatus): void {
+    const same = this.status.state === status.state
+      && this.status.queued === status.queued
+      && this.status.lastError === status.lastError
+      && this.status.notSynced.length === status.notSynced.length
+      && this.status.notSynced.every((path, index) => path === status.notSynced[index]);
+    if (same) return;
+    this.status = status;
+    for (const listener of this.listeners) listener();
+  }
+
+  private enqueueLifecycle(task: () => Promise<void>): Promise<void> {
+    const run = this.lifecycleTail.then(task);
+    this.lifecycleTail = run.catch(() => undefined);
+    return run;
+  }
+}
+
+function feedUrl(serviceUrl: string, vaultId: string): string {
+  const url = new URL(serviceUrl);
+  if (url.protocol === 'https:') url.protocol = 'wss:';
+  else if (url.protocol === 'http:') url.protocol = 'ws:';
+  else throw new Error('The sync service URL must use HTTP or HTTPS');
+  const root = url.pathname.replace(/\/+$/, '');
+  url.pathname = `${root}/v2/vaults/${encodeURIComponent(vaultId)}/feed/ws`;
+  url.search = '';
+  url.hash = '';
+  return url.toString();
+}

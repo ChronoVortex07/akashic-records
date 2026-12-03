@@ -72,6 +72,7 @@ export class TreeSync {
   private replayingHooks: Promise<void> | null = null;
   private retryTimer: number | null = null;
   private retryMs = INITIAL_RETRY_MS;
+  private disposed = false;
 
   constructor(deps: TreeSyncDeps) {
     this.api = deps.api;
@@ -84,8 +85,14 @@ export class TreeSync {
 
   /** Replays durable document work before starting queue and feed recovery. */
   async start(): Promise<void> {
+    if (this.disposed) return;
     await this.ensureReady();
     await this.flush();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clearRetry();
   }
 
   async onLocalChange(change: LocalChange): Promise<void> {
@@ -1030,7 +1037,7 @@ export class TreeSync {
   }
 
   private scheduleRetry(): void {
-    if (this.retryTimer !== null) return;
+    if (this.disposed || this.retryTimer !== null) return;
     const delay = this.retryMs;
     this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
     this.retryTimer = window.setTimeout(() => {

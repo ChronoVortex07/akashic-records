@@ -3,6 +3,17 @@
 // (elements, Setting, PluginSettingTab, SecretComponent) to drive the settings tab's
 // two rendering paths. Real rendering is still exercised on devices (test matrix).
 import { vi } from 'vitest';
+import { StateField } from '@codemirror/state';
+
+export const activeDocument = { visibilityState: 'visible' } as Document;
+(globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = activeDocument;
+
+export const editorInfoField = StateField.define<{
+  file: { path: string } | null;
+}>({
+  create: () => ({ file: null }),
+  update: (value) => value,
+});
 
 export const requestUrl = vi.fn();
 export class Notice {
@@ -422,6 +433,10 @@ export class ItemView {
   constructor(public leaf: unknown) {}
 }
 
+export class MarkdownView {
+  file: TFile | null = null;
+}
+
 export class Plugin {
   readonly commands: Array<{ id: string; name: string; callback?: () => unknown }> = [];
   readonly protocolHandlers = new Map<string, (params: Record<string, string>) => unknown>();
@@ -448,4 +463,6 @@ export class Plugin {
   registerObsidianProtocolHandler(action: string, handler: (params: Record<string, string>) => unknown): void {
     this.protocolHandlers.set(action, handler);
   }
+  registerEditorExtension(_extension: unknown): void {}
+  registerDomEvent(_target: EventTarget, _type: string, _callback: (event: Event) => unknown): void {}
 }

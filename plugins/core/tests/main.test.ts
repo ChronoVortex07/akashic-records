@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Notice, requestUrl } from 'obsidian';
+import { IDBFactory } from 'fake-indexeddb';
+import { Notice, requestUrl, Vault } from 'obsidian';
 import type { App, PluginManifest } from 'obsidian';
 import AkashicRecordsPlugin from '../src/main';
 import { base64url } from '../src/account/pkce';
@@ -38,6 +39,7 @@ function setup() {
   const layoutReadyCallbacks: Array<() => void> = [];
   const app = {
     pluginData: { serviceUrl: BASE, deviceName: 'Linux desktop', timeoutSeconds: 10 },
+    vault: new Vault(),
     secretStorage: {
       getSecret: (name: string) => secrets.get(name) ?? null,
       setSecret: (name: string, value: string) => secrets.set(name, value),
@@ -64,6 +66,7 @@ describe('plugin account wiring', () => {
   });
 
   beforeEach(() => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
     vi.stubGlobal('window', { open: vi.fn(), setTimeout, clearTimeout });
     (Notice as unknown as { messages: string[] }).messages.length = 0;
     (requestUrl as unknown as import('vitest').Mock).mockReset();
@@ -107,6 +110,45 @@ describe('plugin account wiring', () => {
       'sign-out',
       'enter-sign-in-code',
     ]));
+  });
+
+  it('opens the install-scoped sync store and wires editor, resume and unload lifecycles', async () => {
+    const { app, plugin, secrets } = setup();
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
+      v: 1,
+      base_url: BASE,
+      refresh_token: 'refresh-token',
+      device_session_id: '11111111111111111111111111111111',
+      user: USER,
+      device_name: 'Linux desktop',
+    }));
+    const registerEditor = vi.spyOn(plugin, 'registerEditorExtension');
+    const registerDomEvent = vi.spyOn(plugin, 'registerDomEvent');
+
+    await plugin.onload();
+
+    expect(registerEditor).toHaveBeenCalledOnce();
+    expect((await indexedDB.databases()).map(({ name }) => name)).toContain(
+      `akashic-records-sync:${INSTALL_ID}`,
+    );
+    expect(app.pluginData).toEqual({ serviceUrl: BASE, deviceName: 'Linux desktop', timeoutSeconds: 10 });
+    const engine = plugin.syncEngine;
+    expect(engine).not.toBeNull();
+    const resume = vi.spyOn(engine!, 'onResume');
+    const domCalls = registerDomEvent.mock.calls as unknown as Array<[
+      EventTarget,
+      string,
+      (event: Event) => unknown,
+    ]>;
+    for (const [, type, callback] of domCalls) {
+      if (type === 'visibilitychange' || type === 'online') callback(new Event(type));
+    }
+    expect(resume).toHaveBeenCalledTimes(2);
+    const stop = vi.spyOn(engine!, 'stop');
+
+    plugin.onunload();
+
+    expect(stop).toHaveBeenCalledOnce();
   });
 
   it.each(['command', 'settings'] as const)(

@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { Notice, requestUrl, type App, type PluginManifest, type RequestUrlParam } from 'obsidian';
+import { IDBFactory } from 'fake-indexeddb';
+import {
+  Notice,
+  requestUrl,
+  Vault,
+  type App,
+  type PluginManifest,
+  type RequestUrlParam,
+} from 'obsidian';
 import AkashicRecordsPlugin from '../src/main';
 import * as connection from '../src/client/connection';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
@@ -31,6 +39,7 @@ function setup(restarted = false) {
   }));
   const app = {
     pluginData: { serviceUrl: BASE, deviceName: 'Original device', timeoutSeconds: 2 },
+    vault: new Vault(),
     secretStorage: {
       getSecret: (name: string) => secrets.get(name) ?? null,
       setSecret: vi.fn((name: string, value: string) => { secrets.set(name, value); }),
@@ -49,6 +58,7 @@ function setup(restarted = false) {
 
 describe('final review plugin regressions', () => {
   beforeEach(() => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
     vi.stubGlobal('window', { open: vi.fn(), setTimeout, clearTimeout });
     notices().length = 0;
     request.mockReset();

@@ -221,6 +221,11 @@ text` failed because the second device persisted empty Yjs state instead of `hel
 mutation existed only in `/tmp/akashic-task13-mutation-CoxfJf/binding.ts`, mounted read-only over the container
 source; the scratch file was restored and byte-compared with the working-tree source, and the real implementation
 was never mutated.
+On 2026-12-03, Task 14's isolated mounted-source check added the remote test origin to the editor's local
+`Y.UndoManager` tracked origins. `local undo does not undo a remote edit` failed because undo removed both the
+local and remote insertions (`hello` instead of `remote hello`; 1 failed, 2 skipped). The mutation existed only in
+`/tmp/akashic-task14-mutation.VBTXKw/editor.ts`, mounted read-only over the container source; the scratch file was
+restored and byte-compared with the working-tree source, and the real implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

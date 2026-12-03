@@ -91,7 +91,9 @@ source was copied or modified.
   ISC ×9, BSD-2/3 ×8, BlueOak-1.0.0 ×3, Python-2.0 ×1 (argparse), and **MPL-2.0 ×3**: lightningcss (via vite) and
   eslint-plugin-no-unsanitized (via eslint-plugin-obsidianmd). MPL is file-level copyleft. It is acceptable here
   because these are build/lint tools, never bundled or distributed. Direct dev deps: esbuild 0.28.2, vitest 5.1.2,
-  typescript 6.0.3, obsidian typings 1.11.4, eslint 9.39.5, eslint-plugin-obsidianmd 0.6.0, typescript-eslint 8.74.0.
+  typescript 6.0.3, obsidian typings 1.11.4, **happy-dom 21.0.4 (MIT; editor tests only)**, eslint 9.39.5,
+  eslint-plugin-obsidianmd 0.6.0, typescript-eslint 8.74.0. happy-dom's npm metadata and MIT license were checked
+  on 2026-12-03; 21.0.4 was the latest exact 21.x release.
 - GitHub Actions (CI/release, pinned by commit SHA): actions/checkout v7.0.1, actions/setup-node v7.1.0,
   pnpm/action-setup v6.1.1, actions/attest-build-provenance v4.2.2.
 - Tooling images: `node:22-bookworm-slim@sha256:be979e55…` (+ pnpm 12.23.0), `ghcr.io/astral-sh/uv:python3.13-trixie-slim`

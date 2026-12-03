@@ -15,6 +15,10 @@ const context = await esbuild.context({
   sourcemap: production ? false : 'inline',
   minify: production,
   treeShaking: true,
+  // lib0 feature-detects Node before reading process.env. Obsidian's mobile
+  // runtime has no Node process, so erase that branch instead of shipping a
+  // guarded Node API reference in the browser bundle.
+  define: { 'process.env': '{}' },
   legalComments: 'eof',
   logLevel: 'info',
   banner: { js: '/* Akashic Records. MIT License. Source: https://github.com/ChronoVortex07/akashic-records */' },

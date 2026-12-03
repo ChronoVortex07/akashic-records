@@ -314,6 +314,7 @@ export class DocManager implements DocHooks {
     await this.enqueueLifecycle(state, async () => {
       const currentNode = await this.note(nodeId);
       if (currentNode === null || currentNode.syncedSha256 === hash) return;
+      if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash)) return;
       if (this.isRevoked(nodeId)) {
         this.applyDiskText(state, text);
         await this.awaitDurable(state);
@@ -347,6 +348,32 @@ export class DocManager implements DocHooks {
         this.setStatus(state, 'live');
       }
     });
+  }
+
+  /** Records an Obsidian save of the already-live editor value without creating a second Yjs edit. */
+  private async acknowledgeMatchingDisk(
+    state: ManagedDoc,
+    node: LocalNode,
+    text: string,
+    hash: string,
+  ): Promise<boolean> {
+    while (state.document.getText(TEXT_KEY).toJSON() === text) {
+      const sequence = state.nextUpdateSequence;
+      await this.awaitDurable(state, sequence);
+      if (sequence !== state.nextUpdateSequence) continue;
+      if (state.document.getText(TEXT_KEY).toJSON() !== text) return false;
+      const diskState = Y.encodeStateAsUpdate(state.document);
+      const stats = await this.adapter.stat(node.path);
+      const latest = await this.note(node.id);
+      if (stats === null || latest === null || !sameNode(node, latest)) return false;
+      await this.store.mutate({
+        putNodes: [{ ...latest, syncedSha256: hash, mtime: stats.mtime, size: stats.size }],
+      });
+      this.resetDiskDocument(state, diskState);
+      state.needsServerDiskBaseline = false;
+      return true;
+    }
+    return false;
   }
 
   private async finishOnce(state: ManagedDoc): Promise<void> {

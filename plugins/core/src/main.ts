@@ -1,8 +1,16 @@
-import { Notice, Plugin, type Modal } from 'obsidian';
+import { MarkdownView, Notice, Plugin, type App, type EventRef, type Modal } from 'obsidian';
+import type { Awareness } from 'y-protocols/awareness';
+import type * as Y from 'yjs';
 import { AuthRequestError, SessionManager, type SecretStore, type SessionState } from './account/session';
 import { SignInFlow } from './account/signin';
 import { ConnectionService, defaultClock, type ConnectionSnapshot } from './client/connection';
 import { NetworkError } from './client/transport';
+import { SyncApi } from './sync/api';
+import type { EditorSyncEngine } from './sync/editor';
+import { syncEditorExtension } from './sync/editor';
+import { SyncEngine, type OpenNotesSource } from './sync/engine';
+import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
+import { openLocalStore, type LocalStore } from './sync/store';
 import { obsidianTransport } from './obsidianTransport';
 import { platformName, sanitizeSettings, type CoreSettings } from './settings';
 import { normalizeBaseUrl } from './client/url';
@@ -20,9 +28,15 @@ export default class AkashicRecordsPlugin extends Plugin {
   settings: CoreSettings = sanitizeSettings(undefined);
   connection: ConnectionService = new ConnectionService(obsidianTransport);
   sessions!: SessionManager;
+  syncEngine: SyncEngine | null = null;
+  syncStore!: LocalStore;
   private signInFlow!: SignInFlow;
   private disposed = false;
   private signOutGeneration = 0;
+  private syncGeneration = 0;
+  private syncTransition: Promise<void> = Promise.resolve();
+  private offSession: (() => void) | null = null;
+  private readonly editorSync = new EditorEngineHost();
   private readonly accountModals = new Set<Modal>();
   private browserContinuationModal: BrowserContinuationModal | null = null;
 
@@ -31,6 +45,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed) return;
     this.settings = sanitizeSettings(settings);
     const installId = this.getOrCreateInstallId();
+    this.syncStore = await openLocalStore(`akashic-records-sync:${installId}`, indexedDB);
+    if (this.disposed) return;
     const secrets: SecretStore = {
       get: (name) => this.app.secretStorage.getSecret(name),
       set: (name, value) => this.app.secretStorage.setSecret(name, value),
@@ -39,7 +55,18 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.sessions = new SessionManager(obsidianTransport, secrets, installId, clock);
     this.signInFlow = new SignInFlow(this.sessions, secrets, installId, clock);
     this.applyConnectionConfig();
+    this.registerEditorExtension(syncEditorExtension(this.editorSync));
+    this.offSession = this.sessions.subscribe((state) => { void this.setSyncState(state); });
+    await this.setSyncState(this.sessions.getState());
+    if (this.disposed) return;
     this.app.workspace.onLayoutReady(() => void this.prepareSignIn());
+
+    this.registerDomEvent(activeDocument, 'visibilitychange', () => {
+      if (activeDocument.visibilityState === 'visible') void this.syncEngine?.onResume().catch(() => undefined);
+    });
+    if (typeof window !== 'undefined') {
+      this.registerDomEvent(window, 'online', () => void this.syncEngine?.onResume().catch(() => undefined));
+    }
 
     this.registerObsidianProtocolHandler('akashic-records-auth', (params) => this.completeSignInRedirect({
       code: params.code,
@@ -79,6 +106,13 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   override onunload(): void {
     this.disposed = true;
+    this.syncGeneration++;
+    this.offSession?.();
+    this.offSession = null;
+    this.editorSync.setEngine(null);
+    const engine = this.syncEngine;
+    this.syncEngine = null;
+    void engine?.stop();
     this.signInFlow?.dispose();
     this.sessions?.dispose();
     this.connection.dispose();
@@ -155,7 +189,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     try {
       this.signInFlow.cancel();
       this.closeBrowserContinuationModal();
-      const revoked = await this.sessions.signOut();
+      const stopping = this.stopSyncEngine();
+      // SessionManager clears local credentials synchronously before its first network wait.
+      const signingOut = this.sessions.signOut();
+      const [, revoked] = await Promise.all([stopping, signingOut]);
       if (!this.disposed) new Notice(revoked ? 'Signed out.'
         : 'Signed out on this device. The server could not be reached, so also sign this device out from your account page.');
     } catch {
@@ -250,6 +287,145 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.browserContinuationModal?.close();
     this.browserContinuationModal = null;
   }
+
+  private setSyncState(state: SessionState): Promise<void> {
+    const generation = ++this.syncGeneration;
+    const transition = this.syncTransition.then(() => this.applySyncState(state, generation));
+    this.syncTransition = transition.catch(() => undefined);
+    return transition;
+  }
+
+  private stopSyncEngine(): Promise<void> {
+    return this.setSyncState({ kind: 'signed_out' });
+  }
+
+  private async applySyncState(state: SessionState, generation: number): Promise<void> {
+    const previous = this.syncEngine;
+    this.editorSync.setEngine(null);
+    this.syncEngine = null;
+    if (previous !== null) await previous.stop();
+    if (this.disposed || generation !== this.syncGeneration || state.kind !== 'signed_in') return;
+
+    const engine = new SyncEngine({
+      api: new SyncApi(
+        obsidianTransport,
+        this.sessions,
+        this.settings.serviceUrl,
+        this.settings.timeoutSeconds * 1_000,
+      ),
+      store: this.syncStore,
+      adapter: new ObsidianVaultAdapter(this.app),
+      deviceName: state.deviceName,
+      deviceSessionId: state.deviceSessionId,
+      openNotes: workspaceOpenNotes(this.app),
+    });
+    this.syncEngine = engine;
+    this.editorSync.setEngine(engine);
+    const binding = await this.syncStore.getBinding();
+    if (this.disposed || generation !== this.syncGeneration) {
+      this.editorSync.setEngine(null);
+      this.syncEngine = null;
+      await engine.stop();
+      return;
+    }
+    if (
+      binding !== null
+      && binding.userId === state.user.id
+      && serviceUrlIdentity(binding.serviceUrl) === serviceUrlIdentity(this.settings.serviceUrl)
+    ) {
+      await engine.start(binding).catch(() => undefined);
+    }
+  }
+}
+
+/** Keeps the registered CodeMirror extension stable while signed-in engines are replaced. */
+class EditorEngineHost implements EditorSyncEngine {
+  private engine: SyncEngine | null = null;
+  private offEngine: (() => void) | null = null;
+  private readonly listeners = new Set<() => void>();
+  private readonly attachmentRoutes = new Map<string, SyncEngine[]>();
+
+  get deviceName(): string {
+    return this.engine?.deviceName ?? '';
+  }
+
+  get deviceSessionId(): string {
+    return this.engine?.deviceSessionId ?? '';
+  }
+
+  setEngine(engine: SyncEngine | null): void {
+    if (this.engine === engine) return;
+    this.offEngine?.();
+    this.offEngine = null;
+    this.engine = engine;
+    if (engine !== null) this.offEngine = engine.subscribe(() => this.notify());
+    this.notify();
+  }
+
+  nodeIdForPath(path: string): Promise<string | null> {
+    return this.engine?.nodeIdForPath(path) ?? Promise.resolve(null);
+  }
+
+  async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
+    const engine = this.engine;
+    if (engine === null) throw new Error('Sync engine is not running');
+    const document = await engine.attach(nodeId, mode);
+    if (mode === 'live') {
+      const routes = this.attachmentRoutes.get(nodeId) ?? [];
+      routes.push(engine);
+      this.attachmentRoutes.set(nodeId, routes);
+    }
+    return document;
+  }
+
+  detach(nodeId: string): void {
+    const routes = this.attachmentRoutes.get(nodeId);
+    const engine = routes?.pop();
+    if (routes?.length === 0) this.attachmentRoutes.delete(nodeId);
+    (engine ?? this.engine)?.detach(nodeId);
+  }
+
+  awareness(nodeId: string): Awareness | null {
+    return this.attachmentRoutes.get(nodeId)?.at(-1)?.awareness(nodeId)
+      ?? this.engine?.awareness(nodeId)
+      ?? null;
+  }
+
+  async ingestDisk(nodeId: string, text: string): Promise<void> {
+    const engine = this.engine;
+    if (engine === null) throw new Error('Sync engine is not running');
+    await engine.ingestDisk(nodeId, text);
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) listener();
+  }
+}
+
+function workspaceOpenNotes(app: App): OpenNotesSource {
+  return {
+    current: () => {
+      const paths = new Set<string>();
+      app.workspace.iterateAllLeaves((leaf) => {
+        if (leaf.view instanceof MarkdownView && leaf.view.file !== null) paths.add(leaf.view.file.path);
+      });
+      return [...paths];
+    },
+    onChange: (callback) => {
+      const refs: EventRef[] = [
+        app.workspace.on('layout-change', callback),
+        app.workspace.on('file-open', callback),
+      ];
+      return () => {
+        for (const ref of refs) app.workspace.offref(ref);
+      };
+    },
+  };
 }
 
 function serviceUrlIdentity(value: string): string {
