@@ -309,7 +309,7 @@ export class SyncEngine {
       const message = error instanceof Error ? error.message : 'Note synchronization failed';
       await this.refreshStatus('error', message);
     });
-    return this.changeTail;
+    return run;
   }
 
   private async reconcileOpenNotes(attachExisting = false): Promise<void> {

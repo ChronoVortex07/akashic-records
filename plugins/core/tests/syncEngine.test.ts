@@ -111,6 +111,22 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.engine.getStatus().state).toBe('signed-out');
   });
 
+  it('propagates remote page failures and does not report live', async () => {
+    const applyError = new Error('remote page failed');
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const fixture = await makeFixture({
+      getFeed: async (_vaultId, after) => ({ events: [], last_seq: after + 1, reset: false }),
+    });
+    const mutate = fixture.store.mutate.bind(fixture.store);
+    vi.spyOn(fixture.store, 'mutate').mockImplementation(async (mutation) => {
+      if (mutation.cursor !== undefined) throw applyError;
+      await mutate(mutation);
+    });
+
+    await expect(fixture.engine.start(binding(fixture.server))).rejects.toBe(applyError);
+    expect(fixture.engine.getStatus().state).not.toBe('live');
+  });
+
   it('onResume reconnects the feed and the shared socket', async () => {
     const fixture = await makeFixture();
     await fixture.engine.start(binding(fixture.server));
