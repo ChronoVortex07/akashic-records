@@ -686,6 +686,7 @@ def test_download_checks_read_permission(file_case: FileCase) -> None:
         ),
         ("POST", f"/v2/uploads/{UNKNOWN_ID}/commit", {"json": {}}),
         ("DELETE", f"/v2/uploads/{UNKNOWN_ID}", {}),
+        ("DELETE", f"/v2/upload-intents/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/versions", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
@@ -717,6 +718,7 @@ def test_every_file_route_requires_authentication(
         ),
         ("POST", f"/v2/uploads/{UNKNOWN_ID}/commit", {"json": {}}),
         ("DELETE", f"/v2/uploads/{UNKNOWN_ID}", {}),
+        ("DELETE", f"/v2/upload-intents/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
     ],
@@ -766,6 +768,7 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
         ),
         ("POST", f"/v2/uploads/{UNKNOWN_ID}/commit", {"json": {}}),
         ("DELETE", f"/v2/uploads/{UNKNOWN_ID}", {}),
+        ("DELETE", f"/v2/upload-intents/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
     ]
@@ -778,6 +781,7 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
         (f"sync-storage:{sid}", 60, 60),
         (f"sync-upload-start:{sid}", 120, 60),
         (f"sync-piece:{sid}", 600, 60),
+        (f"sync-commit:{sid}", 120, 60),
         (f"sync-commit:{sid}", 120, 60),
         (f"sync-commit:{sid}", 120, 60),
         (f"sync-content:{sid}", 600, 60),
@@ -799,3 +803,27 @@ def test_cancel_route_releases_reservation_and_conceals_foreign_upload(file_case
         cancelled = case.client.delete(path, headers=case.headers)
         assert cancelled.status_code == 204 and cancelled.content == b""
     assert case.app.files.storage(case.owner_id).used_bytes == 0
+
+
+def test_cancel_intent_route_tombstones_unknown_and_refuses_late_start(file_case):
+    case = file_case
+    intent = "ab" * 16
+    path = f"/v2/upload-intents/{intent}"
+    for _ in range(2):
+        response = case.client.delete(path, headers=case.headers)
+        assert response.status_code == 204 and response.content == b""
+    response = case.client.post(
+        f"/v2/vaults/{VAULT_ID}/uploads", headers=case.headers,
+        json={"node_id": FILE_ID, "sha256": hashlib.sha256(b"x").hexdigest(),
+              "size": 1, "intent_id": intent, "base_version_id": None},
+    )
+    _error(response, 409, "upload_mismatch")
+    with case.app.database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM uploads").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM versions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("intent", ["x", "A" * 32, "a" * 33])
+def test_cancel_intent_route_validates_intent_id(file_case, intent):
+    response = file_case.client.delete(f"/v2/upload-intents/{intent}", headers=file_case.headers)
+    _error(response, 422, "validation_failed")

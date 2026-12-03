@@ -46,6 +46,10 @@ class UploadMismatch(Exception):
     """The declared content does not match the complete uploaded bytes."""
 
 
+class UploadCancelled(Exception):
+    """This session's intent was cancelled and cannot be started again."""
+
+
 class TooManyUploads(Exception):
     """The uploading user already has eight active uploads."""
 
@@ -177,6 +181,11 @@ class FileService:
                 try:
                     with self._db.connect() as conn:
                         conn.execute("BEGIN IMMEDIATE")
+                        if conn.execute(
+                            "SELECT 1 FROM cancelled_upload_intents WHERE device_session_id = ? AND intent_id = ?",
+                            key,
+                        ).fetchone() is not None:
+                            raise UploadCancelled()
                         node = self._require_file(conn, user_id, node_id, Permission.WRITE, allow_trashed=True)
                         if node["vault_id"] != vault_id:
                             raise NotVisible()
@@ -440,7 +449,10 @@ class FileService:
             ids = [row["id"] for row in conn.execute(
                 f"SELECT id FROM uploads WHERE {expired_where}", (cutoff, receipt_cutoff),
             )]
-        expired = 0
+        with self._db.connect() as conn:
+            expired = conn.execute(
+                "DELETE FROM cancelled_upload_intents WHERE cancelled_at <= ?", (receipt_cutoff,),
+            ).rowcount
         for upload_id in ids:
             with self._locks.hold(upload_id):
                 with self._db.connect() as conn:
@@ -469,6 +481,37 @@ class FileService:
                 if upload["status"] == "committed":
                     return
             self._discard_upload(upload_id)
+
+    def cancel_upload_intent(self, user_id: str, session_id: str, intent_id: str) -> None:
+        if re.fullmatch(r"[0-9a-f]{32}", intent_id) is None:
+            raise ValueError("invalid upload intent")
+        key = (session_id, intent_id)
+        while True:
+            with self._db.connect() as conn:
+                observed = self._find_upload(conn, key)
+            observed_id = None if observed is None else observed["id"]
+            with ExitStack() as locks:
+                if observed_id is not None:
+                    locks.enter_context(self._locks.hold(observed_id))
+                with self._db.connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    upload = self._find_upload(conn, key)
+                    if (None if upload is None else upload["id"]) != observed_id:
+                        continue
+                    if upload is not None:
+                        if upload["user_id"] != user_id:
+                            raise NotVisible()
+                        if upload["status"] == "committed":
+                            return
+                        self._discard_upload_in_transaction(conn, upload["id"])
+                    # Removal and tombstone commit atomically. Start rechecks this
+                    # table under the same SQLite write lock before creating anything.
+                    conn.execute(
+                        """INSERT OR IGNORE INTO cancelled_upload_intents
+                           (device_session_id, intent_id, cancelled_at) VALUES (?, ?, ?)""",
+                        (*key, format_utc(self._clock.now())),
+                    )
+                return
 
     def delete_orphan_staging(self) -> int:
         """Delete staging files that are not owned by an upload row."""
@@ -536,15 +579,18 @@ class FileService:
         # for an upload whose mismatch has already been reported to the client.
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT vault_id, sha256 FROM uploads WHERE id = ?", (upload_id,)).fetchone()
-            if row is not None:
-                # Retry cleanup before losing its upload record if rollback
-                # cleanup failed or the process stopped after adoption.
-                self._delete_untracked_blob(conn, row["sha256"])
-            self._staging.delete(upload_id)
-            if row is not None:
-                conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
-                quota.recompute(conn, quota.vault_owner(conn, row["vault_id"]))
+            self._discard_upload_in_transaction(conn, upload_id)
+
+    def _discard_upload_in_transaction(self, conn: sqlite3.Connection, upload_id: str) -> None:
+        row = conn.execute("SELECT vault_id, sha256 FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+        if row is not None:
+            # Retry cleanup before losing its upload record if rollback
+            # cleanup failed or the process stopped after adoption.
+            self._delete_untracked_blob(conn, row["sha256"])
+        self._staging.delete(upload_id)
+        if row is not None:
+            conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
+            quota.recompute(conn, quota.vault_owner(conn, row["vault_id"]))
 
     def _new_version(
         self, conn: sqlite3.Connection, node: sqlite3.Row, user_id: str,

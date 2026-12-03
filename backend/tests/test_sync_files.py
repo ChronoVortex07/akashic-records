@@ -813,6 +813,120 @@ def test_new_intent_can_deliberately_revert_to_identical_old_bytes(h):
     assert h.scalar("SELECT count(*) FROM versions") == 3
 
 
+@pytest.mark.parametrize("state", ["open", "committed", "unknown"])
+def test_cancel_by_intent_never_creates_a_version_and_refuses_late_start(h, state):
+    from knowledge_api.sync.files import UploadCancelled
+
+    original = h.commit(b"A")
+    winner = h.commit(b"B", session=PHONE)
+    intent = "ab" * 16
+    data = b"pending" if state == "open" else b"A"
+    started = None if state == "unknown" else h.start(data, intent=intent)
+    versions = h.scalar("SELECT count(*) FROM versions")
+    current = h.scalar("SELECT current_version_id FROM nodes WHERE id = ?", (NODE,))
+    for _ in range(2):
+        h.files.cancel_upload_intent(OWNER, SESSION, intent)
+    assert h.scalar("SELECT count(*) FROM versions") == versions
+    assert h.scalar("SELECT current_version_id FROM nodes WHERE id = ?", (NODE,)) == current
+    assert h.staging.ids() == set()
+    assert h.scalar("SELECT count(*) FROM uploads WHERE status <> 'committed'") == 0
+    assert h.files.storage(OWNER).used_bytes == 2
+    if state == "committed":
+        assert h.start(data, intent=intent) == started
+    else:
+        with pytest.raises(UploadCancelled):
+            h.start(data, intent=intent)
+        assert current == winner.version_id != original.version_id
+    assert h.scalar("SELECT count(*) FROM versions") == versions
+
+
+def test_cancel_by_intent_is_session_scoped_and_tombstones_expire_after_30_days(h):
+    from knowledge_api.sync.files import UploadCancelled
+
+    intent = "ab" * 16
+    pending = h.start(intent=intent)
+    h.files.cancel_upload_intent(OWNER, PHONE, intent)
+    assert h.start(intent=intent).upload_id == pending.upload_id
+    with pytest.raises(UploadCancelled):
+        h.start(session=PHONE, intent=intent)
+    h.files.cancel_upload_intent(OWNER, SESSION, intent)
+    h.clock.advance(29 * 24 * 60 * 60)
+    assert h.files.expire_uploads() == 0
+    with pytest.raises(UploadCancelled):
+        h.start(intent=intent)
+    h.clock.advance(24 * 60 * 60)
+    assert h.files.expire_uploads() == 2
+    assert h.start(intent=intent).status == "open"
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+
+
+def test_cancel_unknown_intent_wins_against_an_already_arriving_start(h, monkeypatch):
+    from knowledge_api.sync.files import UploadCancelled
+
+    h.commit(b"A")
+    winner = h.commit(b"B", session=PHONE)
+    observed, release = Event(), Event()
+    original = h.files._find_upload
+    first = True
+
+    def pause_initial_lookup(conn, key):
+        nonlocal first
+        row = original(conn, key)
+        if first:
+            first = False
+            observed.set()
+            assert release.wait(5)
+        return row
+
+    monkeypatch.setattr(h.files, "_find_upload", pause_initial_lookup)
+    with ThreadPoolExecutor(1) as executor:
+        starting = executor.submit(h.start, b"A", intent="ab" * 16)
+        try:
+            assert observed.wait(5)
+            h.files.cancel_upload_intent(OWNER, SESSION, "ab" * 16)
+        finally:
+            release.set()
+        with pytest.raises(UploadCancelled):
+            starting.result(timeout=5)
+    assert h.scalar("SELECT count(*) FROM versions") == 2
+    assert h.scalar("SELECT current_version_id FROM nodes WHERE id = ?", (NODE,)) == winner.version_id
+    assert h.scalar("SELECT count(*) FROM uploads WHERE status <> 'committed'") == 0
+
+
+def test_cancel_intent_waits_for_piece_and_prevents_a_later_commit(h, monkeypatch):
+    intent = "ab" * 16
+    upload = h.start(intent=intent).upload_id
+    writing, release, cancelling = Event(), Event(), Event()
+    original = h.staging.write
+
+    def paused_write(*args):
+        writing.set()
+        assert release.wait(5)
+        return original(*args)
+
+    def cancel():
+        cancelling.set()
+        h.files.cancel_upload_intent(OWNER, SESSION, intent)
+
+    monkeypatch.setattr(h.staging, "write", paused_write)
+    with ThreadPoolExecutor(2) as executor:
+        piece = executor.submit(h.files.put_piece, OWNER, SESSION, upload, 0, b"hello", digest(b"hello"))
+        try:
+            assert writing.wait(5)
+            cancelled = executor.submit(cancel)
+            assert cancelling.wait(5)
+            assert not cancelled.done()
+        finally:
+            release.set()
+        piece.result(timeout=5)
+        cancelled.result(timeout=5)
+    with pytest.raises(NotVisible):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+    assert h.staging.ids() == set()
+    assert h.files.storage(OWNER).used_bytes == 0
+
+
 def test_file_service_is_wired_once_when_sync_is_enabled(h, tmp_path, mailer):
     from knowledge_api.app import create_app
     from tests.test_api_sync import _sync_settings

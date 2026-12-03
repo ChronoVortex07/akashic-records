@@ -228,6 +228,16 @@ describe('SyncApi', () => {
     }));
   });
 
+  it('cancels an upload intent with an authenticated DELETE and accepts 204', async () => {
+    const transport = vi.fn(async (): Promise<HttpResponse> => ({ status: 204, headers: {}, text: '' }));
+    const api = new SyncApi(transport, authSource(), 'https://service.test/base', 1000);
+    await expect(api.cancelUploadIntent('a'.repeat(32))).resolves.toBeUndefined();
+    expect(transport).toHaveBeenCalledWith(expect.objectContaining({
+      method: 'DELETE', url: `https://service.test/base/v2/upload-intents/${'a'.repeat(32)}`,
+      headers: expect.objectContaining({ Authorization: 'Bearer access-token-1' }),
+    }));
+  });
+
   it('refreshes after one 401 and retries exactly once', async () => {
     const replies = [response(401, { error: { code: 'auth_invalid', message: 'no', request_id: 'req_1' } }), response(200, { vaults: [] })];
     const transport = vi.fn(async (_request: Parameters<HttpTransport>[0]) => replies.shift()!);

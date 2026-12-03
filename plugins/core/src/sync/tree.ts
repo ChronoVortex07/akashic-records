@@ -196,15 +196,10 @@ export class TreeSync {
 
     const previousPath = change.type === 'rename' ? change.oldPath : change.path;
     const tooLarge = this.unsyncableByPath.get(previousPath);
-    if (tooLarge?.reason === 'preserved-local') {
-      if (change.type === 'delete' || change.type === 'rename') {
-        const moved = change.type === 'rename' ? { ...tooLarge, path: change.path } : null;
-        await this.store.mutate({ deleteUnsyncablePaths: [previousPath], putUnsyncable: moved ? [moved] : [] });
-        this.unsyncableByPath.delete(previousPath);
-        if (moved) this.unsyncableByPath.set(moved.path, moved);
-      }
-      return;
+    if (change.type === 'delete' || change.type === 'rename') {
+      await this.updatePreservedPaths(previousPath, change.type === 'rename' ? change.path : null);
     }
+    if (tooLarge?.reason === 'preserved-local') return;
     if (tooLarge?.reason === 'too-large' && this.index.byPath(previousPath) === null) {
       if (change.type === 'delete') {
         await this.store.mutate({ deleteUnsyncablePaths: [previousPath] });
@@ -262,6 +257,16 @@ export class TreeSync {
     if (change.type !== 'rename' || this.classifyLocal(change.oldPath, change.kind) === null) return;
     await this.renameLocal(change);
     await this.flush();
+  }
+
+  private async updatePreservedPaths(from: string, to: string | null): Promise<void> {
+    const preserved = [...this.unsyncableByPath.values()].filter((record) => record.reason === 'preserved-local' &&
+      (record.path === from || record.path.startsWith(`${from}/`)));
+    if (preserved.length === 0) return;
+    const moved = to === null ? [] : preserved.map((record) => ({ ...record, path: to + record.path.slice(from.length) }));
+    await this.store.mutate({ deleteUnsyncablePaths: preserved.map((record) => record.path), putUnsyncable: moved });
+    for (const record of preserved) this.unsyncableByPath.delete(record.path);
+    for (const record of moved) this.unsyncableByPath.set(record.path, record);
   }
 
   /** Creates one binding conflict copy with a stable id and ordinal server-name retries. */
@@ -922,6 +927,8 @@ export class TreeSync {
         throw new Error(`Conflict-copy path became occupied: ${local.path}`);
       }
 
+      await this.updatePreservedPaths(pending.fromPath, local.path);
+
       const recorded: QueuedOp = {
         ...active,
         op_id: newId(),
@@ -1025,6 +1032,7 @@ export class TreeSync {
       } else if (source !== null) {
         throw new Error(`Conflict-copy path became occupied: ${local.path}`);
       }
+      await this.updatePreservedPaths(pending.fromPath, local.path);
       const recorded: QueuedOp = {
         ...active,
         op_id: newId(),
@@ -1283,6 +1291,9 @@ export class TreeSync {
       } else if (sourceExists && targetExists) {
         return;
       }
+      // A remote folder move can be followed by adoption before Obsidian delivers
+      // the rename event. Persist exclusions before advancing the tracked placement.
+      await this.updatePreservedPaths(existing.path, desiredPath);
     } else if (existing !== undefined) {
       const exists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
       if (!exists) {
@@ -1642,10 +1653,14 @@ export class TreeSync {
     if (local !== undefined && local.path !== serverPath && await this.adapter.stat(local.path) !== null) {
       if (await this.adapter.stat(serverPath) === null || nameKey(local.path) === nameKey(serverPath)) {
         await this.adapter.rename(local.path, serverPath);
+        await this.updatePreservedPaths(local.path, serverPath);
         return;
       }
     }
     if (await this.adapter.stat(serverPath) === null) await this.createRemoteEntry(server.kind, serverPath);
+    else if (local !== undefined && local.path !== serverPath && await this.adapter.stat(local.path) === null) {
+      await this.updatePreservedPaths(local.path, serverPath);
+    }
   }
 
   private async createRemoteEntry(kind: NodeKind, path: string): Promise<void> {

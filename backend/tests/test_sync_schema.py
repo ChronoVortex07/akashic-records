@@ -71,6 +71,7 @@ SYNC_COLUMNS = {
         "created_at",
         "last_activity_at",
     ],
+    "cancelled_upload_intents": ["device_session_id", "intent_id", "cancelled_at"],
     "blobs": ["sha256", "size", "created_at"],
     "feed_events": ["vault_id", "seq", "node_id", "kind", "at"],
     "vault_feed_state": ["vault_id", "sequence", "prune_watermark"],

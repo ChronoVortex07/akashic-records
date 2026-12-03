@@ -123,6 +123,13 @@ export class SyncApi {
     if (response.status !== 204) throw responseError(response);
   }
 
+  async cancelUploadIntent(intentId: string): Promise<void> {
+    const response = await this.authenticatedResponse(
+      `/v2/upload-intents/${segment(intentId)}`, 'DELETE', { timeoutMs: this.timeoutMs },
+    );
+    if (response.status !== 204) throw responseError(response);
+  }
+
   putPiece(uploadId: string, index: number, data: Uint8Array, sha256: string): Promise<PieceResponse> {
     return this.requestWithOptions(
       `/v2/uploads/${segment(uploadId)}/pieces/${encodeURIComponent(String(index))}`,

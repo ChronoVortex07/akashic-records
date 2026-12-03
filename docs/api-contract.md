@@ -33,6 +33,7 @@ Machine-readable: [`contracts/openapi.json`](../contracts/openapi.json) (generat
 | GET | `/v2/storage` | device bearer | Read storage usage, quota, and file-transfer limits. |
 | POST | `/v2/vaults/{vault_id}/uploads` | device bearer | Start or resume an attachment upload. |
 | PUT | `/v2/uploads/{upload_id}/pieces/{index}` | device bearer | Upload one raw 4 MiB piece with its SHA-256. |
+| DELETE | `/v2/upload-intents/{intent_id}` | device bearer | Cancel an intent without starting an upload; retain a tombstone for unknown intents. |
 | POST | `/v2/uploads/{upload_id}/commit` | device bearer | Verify and commit an immutable file version. |
 | DELETE | `/v2/uploads/{upload_id}` | device bearer | Cancel an unfinished upload; idempotent 204 with no body. |
 | GET | `/v2/files/{node_id}/content?version_id={version_id}` | device bearer | Download a small file or one bounded range. |
@@ -157,6 +158,14 @@ inactivity. At most eight uploads may be open for one user.
 Cancellation is bound to the initiating session and serialized with piece writes and commits. It releases staging,
 reservation, and the open-upload slot. A missing upload or committed receipt returns 204 without changing file
 history; another session's upload returns 404. Cancellation shares the commit rate limit (120/minute).
+`DELETE /v2/upload-intents/{intent_id}` is the safe cleanup operation when a start response is missing. It uses
+only the caller's session and a 32 lowercase hex intent, returns 204 for repeated cancellation, and never creates
+a version. An open upload is discarded under its upload lock; a committed receipt is unchanged. An unknown or
+unfinished intent gets a tombstone in the same transaction as cleanup. Late starts return 409 `upload_mismatch`
+(the immutable-field/content mismatch remains 422), so clients must choose a new intent. Tombstones last 30 days
+from cancellation, independent of node deletion; repeated cancellation does not extend that lifetime. Another
+session's matching intent is unaffected. This bodyless route has one device-session guard, the shared commit
+limiter (120/minute), and the standard 16 KiB body limit and 10 s timeout.
 
 File nodes carry `content: {version_id, sha256, size, seq}` or null. Each new file version or restore receives the
 next per-node `seq`, independently of tree revision. Receipt content keeps its original sequence. Clients must
@@ -232,7 +241,8 @@ Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with
 | 422 | `validation_failed` | Body failed validation; `details: [{loc, msg}]` (no input values) |
 | 422 | `too_many_ids` | A sync batch exceeds its operation or node-id limit |
 | 422 | `piece_mismatch` | Piece bounds, size, hash, or upload state does not match |
-| 422 | `upload_mismatch` | Complete staged bytes do not match the declared file |
+| 422 | `upload_mismatch` | Complete staged bytes or immutable intent fields do not match the declaration |
+| 409 | `upload_mismatch` | The session's upload intent was cancelled; retry a deliberate edit with a new intent |
 | 409 | `quota_exceeded` | Owner storage is full (`used_bytes`, `quota_bytes`, and `owner` included) |
 | 409 | `too_many_uploads` | The user already has eight open uploads |
 | 416 | `range_not_satisfiable` | File range is missing, malformed, over one piece, or outside the version |

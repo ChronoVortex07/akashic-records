@@ -17,6 +17,7 @@ export interface FilesApi {
   putPiece: SyncApi['putPiece'];
   commitUpload: SyncApi['commitUpload'];
   cancelUpload: SyncApi['cancelUpload'];
+  cancelUploadIntent: SyncApi['cancelUploadIntent'];
   downloadRange: SyncApi['downloadRange'];
 }
 
@@ -171,10 +172,16 @@ export class FileManager implements FileHooks {
         try {
           await this.reconcile(nodeId, false);
           if (this.states.get(nodeId)?.status === 'too-large') break;
-          if (!this.uploads.has(nodeId)) return;
+          if (!this.uploads.has(nodeId)) {
+            if (await this.localBytesCommitted(nodeId)) return;
+            break;
+          }
           if (this.quotaBlocked !== null) break;
           await this.upload(nodeId);
-          if (!this.uploads.has(nodeId)) return;
+          if (!this.uploads.has(nodeId)) {
+            if (await this.localBytesCommitted(nodeId)) return;
+            break;
+          }
         } catch (error: unknown) {
           this.uploadFailures.set(nodeId, (this.uploadFailures.get(nodeId) ?? 0) + 1);
           if (error instanceof SyncApiError && error.kind === 'quota_exceeded') {
@@ -191,6 +198,17 @@ export class FileManager implements FileHooks {
       this.removeJobs(nodeId);
     });
     if (this.disposed) throw new Error('File synchronization was disposed');
+  }
+
+  private async localBytesCommitted(nodeId: string): Promise<boolean> {
+    const node = this.node(nodeId);
+    if (!node) return true;
+    const stat = await this.deps.adapter.stat(node.path);
+    if (stat === null) return true;
+    const state = this.states.get(nodeId);
+    if (stat.size > this.maxBytes() || state?.status !== 'synced' || state.versionId === null) return false;
+    const disk = await this.readDisk(nodeId);
+    return disk !== null && disk.sha256 === state.sha256;
   }
 
   download(nodeId: string): Promise<void> {
@@ -407,7 +425,7 @@ export class FileManager implements FileHooks {
       intentId: same && existing.intentId ? existing.intentId : newId(),
       ...(same && existing.acknowledgedSeq !== undefined ? { acknowledgedSeq: existing.acknowledgedSeq } : {}),
       sha256: disk.sha256, size: disk.size,
-      baseVersionId: existing?.baseVersionId ?? this.states.get(nodeId)?.versionId ?? null,
+      baseVersionId: same && existing.intentId ? existing.baseVersionId : this.states.get(nodeId)?.versionId ?? null,
       queuedAt: existing?.queuedAt ?? Math.max(this.deps.clock.now(), this.queuedAt + 1),
     };
     await this.deps.store.putTransfer(transfer);
@@ -431,22 +449,9 @@ export class FileManager implements FileHooks {
   }
 
   private async cancelTransfer(transfer: Transfer): Promise<void> {
-    let uploadId = transfer.uploadId;
-    if (uploadId === null && transfer.intentId && transfer.acknowledgedSeq === undefined) {
-      // The start response may have been lost. Recover that intent's id before
-      // dropping its only local cleanup record.
-      try {
-        const started = await this.deps.api.startUpload(this.deps.vaultId, {
-          intent_id: transfer.intentId, node_id: transfer.nodeId, sha256: transfer.sha256,
-          size: transfer.size, base_version_id: transfer.baseVersionId,
-        });
-        uploadId = started.upload_id;
-      } catch (error: unknown) {
-        if (error instanceof SyncApiError && ['not_found', 'quota_exceeded', 'file_too_large'].includes(error.kind)) return;
-        throw error;
-      }
-    }
-    if (uploadId !== null) await this.deps.api.cancelUpload(uploadId);
+    if (transfer.intentId) await this.deps.api.cancelUploadIntent(transfer.intentId);
+    // Pre-intent v6 rows can only cancel a known upload; never start work for cleanup.
+    else if (transfer.uploadId !== null) await this.deps.api.cancelUpload(transfer.uploadId);
   }
 
   private async queueDownload(node: LocalNode, missing = false): Promise<void> {
@@ -511,7 +516,7 @@ export class FileManager implements FileHooks {
           this.uploadFailures.delete(job.nodeId);
         } else {
           if (job.direction === 'up' && error instanceof SyncApiError &&
-              (error.kind === 'not_found' || error.kind === 'upload_mismatch')) {
+              error.kind === 'not_found') {
             const transfer = this.uploads.get(job.nodeId);
             if (transfer) {
               const fresh = { ...transfer, uploadId: null };
@@ -532,6 +537,29 @@ export class FileManager implements FileHooks {
   }
 
   private async upload(nodeId: string): Promise<void> {
+    try {
+      await this.uploadAttempt(nodeId);
+    } catch (error: unknown) {
+      if (error instanceof SyncApiError && error.kind === 'upload_mismatch') {
+        const transfer = this.uploads.get(nodeId);
+        if (transfer) {
+          // Keep the old cleanup record until cancellation succeeds. A crash after
+          // cancellation simply repeats this idempotent operation on the next retry.
+          await this.cancelTransfer(transfer);
+          const fresh: Transfer = {
+            nodeId, uploadId: null, intentId: newId(), sha256: transfer.sha256, size: transfer.size,
+            baseVersionId: this.states.get(nodeId)?.versionId ?? this.node(nodeId)?.contentVersionId ?? null,
+            queuedAt: transfer.queuedAt,
+          };
+          await this.deps.store.putTransfer(fresh);
+          this.uploads.set(nodeId, fresh);
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async uploadAttempt(nodeId: string): Promise<void> {
     while (!this.disposed) {
       const node = this.node(nodeId);
       if (!node) return;

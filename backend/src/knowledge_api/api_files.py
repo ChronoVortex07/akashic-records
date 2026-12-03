@@ -36,6 +36,7 @@ from .sync.files import (
     PieceMismatch,
     RangeNotSatisfiable,
     TooManyUploads,
+    UploadCancelled,
     UploadMismatch,
 )
 from .sync.policy import NotVisible
@@ -155,6 +156,8 @@ def _mapped_error(request: Request, exception: Exception) -> ApiError:
             ErrorCode.PIECE_MISMATCH,
             "Piece does not match the upload",
         )
+    if isinstance(exception, UploadCancelled):
+        return ApiError(409, ErrorCode.UPLOAD_MISMATCH, "Upload intent has been cancelled")
     if isinstance(exception, UploadMismatch):
         return ApiError(
             422,
@@ -183,6 +186,7 @@ async def _service_call(
         FileTooLarge,
         PieceMismatch,
         UploadMismatch,
+        UploadCancelled,
         TooManyUploads,
         RangeNotSatisfiable,
     ) as exception:
@@ -350,6 +354,21 @@ def build_file_router(
         await _service_call(
             request, request.app.state.files.cancel_upload,
             request.state.user.id, request.state.device_session.id, upload_id,
+        )
+        return Response(status_code=204)
+
+    @router.delete(
+        "/upload-intents/{intent_id}",
+        status_code=204,
+        tags=["v2-files"],
+        dependencies=[*authenticated, Depends(commit_rate_limit)],
+    )
+    async def cancel_upload_intent(intent_id: str, request: Request) -> Response:
+        if re.fullmatch(r"[0-9a-f]{32}", intent_id) is None:
+            raise ApiError(422, ErrorCode.VALIDATION_FAILED, "Invalid upload intent")
+        await _service_call(
+            request, request.app.state.files.cancel_upload_intent,
+            request.state.user.id, request.state.device_session.id, intent_id,
         )
         return Response(status_code=204)
 

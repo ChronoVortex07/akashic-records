@@ -62,3 +62,12 @@ CREATE TABLE uploads (
     last_activity_at TEXT NOT NULL,
     UNIQUE (device_session_id, intent_id)
 );
+
+-- Independent of nodes/uploads: cancellation may precede the first start request.
+CREATE TABLE cancelled_upload_intents (
+    device_session_id TEXT NOT NULL REFERENCES device_sessions(id) ON DELETE CASCADE,
+    intent_id TEXT NOT NULL,
+    cancelled_at TEXT NOT NULL,
+    PRIMARY KEY (device_session_id, intent_id)
+);
+CREATE INDEX cancelled_upload_intents_expiry ON cancelled_upload_intents(cancelled_at);

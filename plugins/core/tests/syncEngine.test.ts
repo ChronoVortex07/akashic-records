@@ -37,6 +37,85 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it.each(['resume', 'backoff', 'reconnect'] as const)('a failed first attachment relist recovers on %s and keeps its failure visible', async (recovery) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval });
+    const clock = new FakeClock();
+    let available = false;
+    const getTree = vi.fn(async () => {
+      if (!available) throw new Error('snapshot temporarily unavailable');
+      return { seq: 0, nodes: [nodeView(), fileNodeView()] };
+    });
+    const started = vi.spyOn(FileManager.prototype, 'start');
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('local attachment'), size: 16 };
+    const startUpload = vi.fn(async () => ({ status: 'committed' as const, upload_id: null,
+      piece_bytes: 4_194_304, missing: [], result: { node: { ...fileNodeView(), content }, version_id: content.version_id, replaced: null } }));
+    const fixture = await makeFixture({ getTree, clock, startUpload });
+    await putFile(fixture.store, fixture.vault);
+    const plan: BindingPlan = { identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [],
+      attachments: 0, reservedLocalPaths: [] };
+    await fixture.engine.bind(binding(fixture.server), plan, vi.fn());
+    await waitFor(() => fixture.engine.getStatus().lastError !== undefined, 'relist error missing');
+    expect(started).not.toHaveBeenCalled();
+    // A healthy feed must not conceal the failed attachment initialization.
+    fixture.feedSockets[0]!.readyState = 1;
+    fixture.feedSockets[0]!.onopen?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(fixture.engine.getStatus().state).toBe('error');
+    expect(fixture.engine.getStatus().lastError).toContain('snapshot temporarily unavailable');
+    available = true;
+    if (recovery === 'resume') await fixture.engine.onResume();
+    else if (recovery === 'reconnect') {
+      fixture.feedSockets[0]!.serverClose(1006);
+      await waitFor(() => fixture.feedSockets.length === 2, 'feed did not reconnect');
+      fixture.feedSockets[1]!.readyState = 1;
+      fixture.feedSockets[1]!.onopen?.();
+    }
+    else {
+      const attempts = getTree.mock.calls.length;
+      clock.advance(1_999);
+      expect(getTree).toHaveBeenCalledTimes(attempts);
+      clock.advance(1);
+    }
+    await waitFor(() => started.mock.calls.length === 1, 'FileManager did not recover');
+    await waitForAsync(async () => await fixture.store.filesReconciledAt() !== null, 'reconciliation marker missing');
+    await waitFor(() => startUpload.mock.calls.length === 1, 'local attachment did not upload');
+    await waitFor(() => fixture.engine.getStatus().lastError === undefined, 'relist error did not clear');
+    expect(fixture.engine.getStatus().state).toBe('live');
+  });
+
+  it('a failed attachment relist cannot mask sign-out or retry after the feed signs out', async () => {
+    const clock = new FakeClock();
+    const getTree = vi.fn(async () => { throw new Error('snapshot temporarily unavailable'); });
+    const fixture = await makeFixture({ getTree, clock, onUnauthorized: async () => null });
+    await fixture.engine.start(binding(fixture.server));
+    expect(getTree).toHaveBeenCalledOnce();
+    fixture.feedSockets[0]!.serverClose(4401);
+    await waitFor(() => fixture.engine.getStatus().state === 'signed-out', 'attachment failure hid sign-out');
+    clock.advance(60_000);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(getTree).toHaveBeenCalledOnce();
+    expect(await fixture.store.filesReconciledAt()).toBeNull();
+  });
+
+  it('an attachment relist interrupted by sign-out is retried when the session resumes', async () => {
+    const snapshot = deferred<Awaited<ReturnType<SyncEngineApi['getTree']>>>();
+    const getTree = vi.fn().mockReturnValueOnce(snapshot.promise).mockResolvedValue({ seq: 0, nodes: [nodeView()] });
+    const started = vi.spyOn(FileManager.prototype, 'start');
+    const fixture = await makeFixture({ getTree, clock: new FakeClock(), onUnauthorized: async () => null });
+    const starting = fixture.engine.start(binding(fixture.server));
+    await waitFor(() => getTree.mock.calls.length === 1, 'relist did not begin');
+    fixture.feedSockets[0]!.serverClose(4401);
+    await waitFor(() => fixture.engine.getStatus().state === 'signed-out', 'feed did not sign out');
+    snapshot.resolve({ seq: 0, nodes: [nodeView()] });
+    await starting;
+    expect(started).not.toHaveBeenCalled();
+    expect(await fixture.store.filesReconciledAt()).toBeNull();
+    await fixture.engine.onResume();
+    await waitFor(() => started.mock.calls.length === 1, 'interrupted initialization stayed cached');
+    expect(getTree).toHaveBeenCalledTimes(2);
+    expect(await fixture.store.filesReconciledAt()).not.toBeNull();
+  });
+
   it('a v5 device with an advanced cursor authoritatively relists attachments once', async () => {
     const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
     const getTree = vi.fn(async () => ({ seq: 100, nodes: [nodeView(), { ...fileNodeView(), content }] }));
@@ -1034,6 +1113,7 @@ function apiFor(server: TestServer): SyncEngineApi {
     putPiece: vi.fn(async () => ({ missing: [] })),
     commitUpload: vi.fn(async () => { throw new Error('unexpected commit'); }),
     cancelUpload: vi.fn(async () => undefined),
+    cancelUploadIntent: vi.fn(async () => undefined),
     downloadRange: vi.fn(async () => new Uint8Array()),
   };
 }

@@ -1447,6 +1447,50 @@ describe('TreeSync file nodes', () => {
     tree.dispose();
   });
 
+  it.each([
+    ['Moved', 'local'], ['Target/Moved', 'local'], ['Moved', 'feed'], ['Target/Moved', 'feed'],
+  ] as const)('local-only exclusions follow ancestor moves to %s through %s and disappear on deletion', async (destination, source) => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [
+      localNode({ id: FOLDER_ID, kind: 'folder', name: 'Assets', path: 'Assets' }),
+      fileNode({ parentId: FOLDER_ID, path: 'Assets/scan.pdf' }),
+    ] });
+    const adapter = new MemoryVault({ 'Assets/scan.pdf': 'unsent' });
+    const api = fileApi();
+    let tree = makeTree(api, store, adapter).tree;
+    await tree.start();
+    await tree.splitOccupiedFile(NOTE_ID, true);
+    await tree.applyRemotePage([{ seq: 1, kind: 'node.removed', node_id: NOTE_ID, node: null }], false, 1);
+    if (source === 'local') {
+      if (destination.includes('/')) await adapter.createFolder('Target');
+      await adapter.rename('Assets', destination);
+      await tree.onLocalChange({ type: 'rename', oldPath: 'Assets', path: destination, kind: 'folder' });
+    } else {
+      if (destination.includes('/')) await tree.applyRemotePage([{
+        seq: 2, kind: 'node.upsert', node_id: SERVER_FOLDER_ID,
+        node: view({ id: SERVER_FOLDER_ID, kind: 'folder', name: 'Target' }),
+      }], false, 2);
+      await tree.applyRemotePage([{
+        seq: 3, kind: 'node.upsert', node_id: FOLDER_ID,
+        node: view({ id: FOLDER_ID, kind: 'folder', name: 'Moved', revision: 2,
+          parent_id: destination.includes('/') ? SERVER_FOLDER_ID : null }),
+      }], false, 3);
+    }
+    tree.dispose();
+    tree = makeTree(api, store, adapter).tree;
+    try {
+      await tree.start();
+      await tree.adoptUntrackedFiles();
+      const copy = `${destination}/scan (from Phone).pdf`;
+      const operations = vi.mocked(api.applyOps).mock.calls.flatMap((call) => call[1]);
+      expect(operations.filter((op) => op.type === 'create' && op.kind === 'file')).toEqual([]);
+      expect(await store.unsyncable()).toMatchObject([{ path: copy, reason: 'preserved-local' }]);
+      await adapter.trash(destination);
+      await tree.onLocalChange({ type: 'delete', path: destination, kind: 'folder' });
+      expect(await store.unsyncable()).toEqual([]);
+    } finally { tree.dispose(); }
+  });
+
   it('splitting an occupied file never renames the server node and consumes its vault event exactly once', async () => {
     const store = await makeStore();
     await store.mutate({ putNodes: [fileNode()] });

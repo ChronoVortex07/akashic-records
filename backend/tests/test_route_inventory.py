@@ -26,6 +26,8 @@ FILE_ROUTES = {
     ("POST", "/v2/vaults/{vault_id}/uploads"),
     ("PUT", "/v2/uploads/{upload_id}/pieces/{index}"),
     ("POST", "/v2/uploads/{upload_id}/commit"),
+    ("DELETE", "/v2/uploads/{upload_id}"),
+    ("DELETE", "/v2/upload-intents/{intent_id}"),
     ("GET", "/v2/files/{node_id}/content"),
     ("GET", "/v2/files/{node_id}/versions"),
     ("POST", "/v2/files/{node_id}/versions/{version_id}/restore"),

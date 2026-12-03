@@ -116,6 +116,9 @@ export class SyncEngine {
   private filesSummary: string | null = null;
   private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
   private storageError: string | null = null;
+  private filesStartError: string | null = null;
+  private retryFilesStart: (() => Promise<void>) | null = null;
+  private stopFilesStart: (() => void) | null = null;
   private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
   private stopStorageRefresh: (() => void) | null = null;
   private readonly isMobile: boolean;
@@ -173,6 +176,7 @@ export class SyncEngine {
     return this.enqueueLifecycle(async () => {
       await this.stopComponents();
       this.storageError = null;
+      this.filesStartError = null;
       await this.refreshStatus('signed-out');
     });
   }
@@ -203,6 +207,7 @@ export class SyncEngine {
       ]);
       if (generation !== this.generation || this.feed !== feed) return;
       await this.refreshCurrentStorage?.(true);
+      await this.retryFilesStart?.();
       if (generation !== this.generation || this.feed !== feed) return;
       await this.refreshFeedStatus(generation, feed);
     });
@@ -287,6 +292,7 @@ export class SyncEngine {
     this.filesSummary = null;
     this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
     this.storageError = null;
+    this.filesStartError = null;
     this.setStatus({
       state: 'starting',
       queued: 0,
@@ -414,6 +420,7 @@ export class SyncEngine {
           return result;
         },
         cancelUpload: (uploadId) => this.api.cancelUpload(uploadId),
+        cancelUploadIntent: (intentId) => this.api.cancelUploadIntent(intentId),
         putPiece: (uploadId, index, data, sha256) => this.api.putPiece(uploadId, index, data, sha256),
         commitUpload: async (uploadId) => {
           const result = await this.api.commitUpload(uploadId);
@@ -516,25 +523,71 @@ export class SyncEngine {
       }
 
       let filesStart: Promise<void> | null = null;
-      const initializeFiles = (): Promise<void> => {
-        filesStart ??= (async () => {
-          const firstReconciliation = await this.store.filesReconciledAt() === null;
-          if (firstReconciliation) {
-            await tree.relist();
-            this.notifyNodes();
+      let filesStartStopped = false;
+      let filesStartReady = false;
+      let filesStartRetry: unknown = null;
+      let filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
+      const filesStartActive = (): boolean => !filesStartStopped && generation === this.generation &&
+        this.files === files && this.feed?.status !== 'signed-out';
+      const clearFilesStartRetry = (): void => {
+        if (filesStartRetry !== null) this.clock.clearTimeout(filesStartRetry);
+        filesStartRetry = null;
+      };
+      const initializeFiles = (force = false): Promise<void> => {
+        if (!filesStartActive()) return Promise.resolve();
+        if (filesStart !== null) return filesStart;
+        if (force) clearFilesStartRetry();
+        if (filesStartRetry !== null) return Promise.resolve();
+        filesStart = (async () => {
+          try {
+            const firstReconciliation = await this.store.filesReconciledAt() === null;
+            if (!filesStartActive()) return;
+            if (firstReconciliation) {
+              await tree.relist();
+              if (!filesStartActive()) return;
+              this.notifyNodes();
+            }
+            const adopted = await tree.adoptUntrackedFiles();
+            if (!filesStartActive()) return;
+            if (cachedStorage !== null) await files.refreshStorage();
+            if (!filesStartActive()) return;
+            if (firstReconciliation) {
+              await this.store.setFilesReconciledAt(this.now());
+              if (!filesStartActive()) return;
+              this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} queued, ${adopted.copies} kept beside`;
+            }
+            // Tree reconciliation completes before activation; transfers remain background work.
+            filesStarted = true;
+            void files.start().catch(() => undefined);
+            this.filesStartError = null;
+            filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
+            await this.refreshStatus(this.transportState());
+          } catch (error: unknown) {
+            if (!filesStartActive()) return;
+            filesStart = null;
+            const detail = error instanceof Error ? error.message : 'unknown error';
+            this.filesStartError = `Could not initialize attachments: ${detail}`;
+            const delay = filesStartRetryMs;
+            filesStartRetryMs = Math.min(MAX_STORAGE_RETRY_MS, filesStartRetryMs * 2);
+            filesStartRetry = this.clock.setTimeout(() => {
+              filesStartRetry = null;
+              void this.queueChange(() => initializeFiles()).catch(() => undefined);
+            }, delay);
+            await this.refreshStatus();
+          } finally {
+            // An interrupted relist (for example, sign-out during the snapshot)
+            // also needs a fresh attempt when this binding resumes.
+            if (!filesStarted) filesStart = null;
           }
-          const adopted = await tree.adoptUntrackedFiles();
-          // Disk and tree state retain the intent; attachment network work must not hold
-          // the shared note queue or editor startup.
-          if (cachedStorage !== null) await files.refreshStorage();
-          filesStarted = true;
-          void files.start().catch(() => undefined);
-          if (!firstReconciliation || generation !== this.generation) return;
-          await this.store.setFilesReconciledAt(this.now());
-          this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} queued, ${adopted.copies} kept beside`;
-          await this.refreshStatus();
         })();
         return filesStart;
+      };
+      this.retryFilesStart = () => this.queueChange(async () => {
+        if (filesStartReady) await initializeFiles(true);
+      });
+      this.stopFilesStart = () => {
+        filesStartStopped = true;
+        clearFilesStartRetry();
       };
       const feed = new FeedClient({
         api: this.api,
@@ -560,6 +613,7 @@ export class SyncEngine {
           if (this.feedRecoveryState(generation, feed) === null) return;
           void this.queueChange(async () => {
             if (this.feedRecoveryState(generation, feed) === null) return;
+            filesStartReady = true;
             await initializeFiles();
             if (this.feedRecoveryState(generation, feed) === null) return;
             this.acceptingWork = true;
@@ -579,6 +633,7 @@ export class SyncEngine {
       feed.start();
       await feed.catchUp();
       if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
+      filesStartReady = true;
       await initializeFiles();
       if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
       this.acceptingWork = true;
@@ -624,6 +679,9 @@ export class SyncEngine {
 
   /** Stops producers synchronously; their already-running work is drained by stopComponents. */
   private quiesceComponents(): void {
+    this.stopFilesStart?.();
+    this.stopFilesStart = null;
+    this.retryFilesStart = null;
     this.stopStorageRefresh?.();
     this.stopStorageRefresh = null;
     this.refreshCurrentStorage = null;
@@ -691,6 +749,7 @@ export class SyncEngine {
     if (status === 'connected') {
       this.setState('live');
       if (this.acceptingWork) void this.refreshCurrentStorage?.(true);
+      void this.retryFilesStart?.().catch(() => undefined);
     }
     else if (status === 'offline') this.setState('offline');
     else if (status === 'signed-out') {
@@ -735,14 +794,16 @@ export class SyncEngine {
     const documentError = documentFailures.length === 0
       ? undefined
       : `${documentFailures.length} note${documentFailures.length === 1 ? '' : 's'} need attention`;
-    const statusError = lastError ?? documentError ?? this.storageError ?? undefined;
+    const statusError = lastError ?? documentError ?? this.filesStartError ?? this.storageError ?? undefined;
+    const requestedState = state ?? this.status.state;
+    const initializationFailed = this.filesStartError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
     const managerFiles = this.files?.status() ?? emptyFilesStatus();
     const tooLarge = new Set(managerFiles.tooLarge);
     for (const record of unsyncable) {
       if (record.reason === 'too-large') tooLarge.add(record.path);
     }
     this.setStatus({
-      state: documentFailures.length > 0 ? 'error' : state ?? this.status.state,
+      state: documentFailures.length > 0 || initializationFailed ? 'error' : requestedState,
       queued: queued.length,
       notSynced: unsyncable.map((record) => record.path).sort(),
       pendingDocumentUpdates: documents.pendingUpdates,

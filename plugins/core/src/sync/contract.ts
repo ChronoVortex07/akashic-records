@@ -62,6 +62,7 @@ export interface StorageInfo {
 }
 
 export interface StartUploadRequest {
+  /** Immutable within a session, including a null base. Cancelled intents return 409 upload_mismatch. */
   intent_id: string;
   node_id: string;
   sha256: string;
