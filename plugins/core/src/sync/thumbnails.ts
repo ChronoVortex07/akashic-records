@@ -1,5 +1,6 @@
 import type { Clock } from '../client/connection';
 import type { SyncApi } from './api';
+import { sha256Bytes } from './hash';
 import { thumbnailType, type ThumbnailType } from './imageType';
 import type { ThumbnailRenderer, ThumbnailResult } from './thumbnailRenderer';
 import type { FileState, LocalNode, LocalStore, ThumbnailRecord } from './store';
@@ -14,6 +15,7 @@ export interface ThumbnailServiceDeps {
   clock: Clock;
   nodes: () => ReadonlyMap<string, LocalNode>;
   fileStates: () => Promise<FileState[]>;
+  readBinary: (path: string) => Promise<Uint8Array>;
 }
 
 export interface ThumbnailUrl {
@@ -26,7 +28,7 @@ interface AvailableThumbnail {
   type: ThumbnailType;
 }
 
-type IdleJob = () => Promise<void>;
+interface IdleJob { run(): Promise<void>; done(): void }
 
 /** Makes, fetches and caches the one small preview associated with a file version. */
 export class ThumbnailService {
@@ -34,6 +36,9 @@ export class ThumbnailService {
   private readonly loading = new Map<string, Promise<AvailableThumbnail | null>>();
   private readonly prefetchedVersions = new Set<string>();
   private readonly idleJobs: IdleJob[] = [];
+  private readonly retries = new Map<string, unknown>();
+  private readonly retained = new Map<string, string>();
+  private readonly listeners = new Map<string, Set<() => void>>();
   private idleTimer: unknown = null;
   private idleJobRunning = false;
   private backfillStarted = false;
@@ -41,16 +46,22 @@ export class ThumbnailService {
 
   constructor(private readonly deps: ThumbnailServiceDeps) {}
 
-  async afterCommit(nodeId: string, versionId: string, path: string): Promise<void> {
+  async afterCommit(nodeId: string, versionId: string, path: string, sha256: string): Promise<void> {
     if (this.disposed || this.attemptedVersions.has(versionId)) return;
     this.attemptedVersions.add(versionId);
-    try {
-      const rendered = await this.deps.renderer.render(renderInput(path));
-      if (this.disposed || !validRenderedThumbnail(rendered)) return;
-      await this.upload(nodeId, versionId, rendered);
-    } catch {
-      // A committed file must stay committed when optional thumbnail work fails.
-    }
+    await this.enqueue(() => this.renderVersion(nodeId, versionId, path, sha256));
+  }
+
+  subscribe(nodeId: string, versionId: string, listener: () => void): () => void {
+    if (this.disposed) return () => undefined;
+    const key = `${nodeId}:${versionId}`;
+    const listeners = this.listeners.get(key) ?? new Set<() => void>();
+    listeners.add(listener);
+    this.listeners.set(key, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) this.listeners.delete(key);
+    };
   }
 
   async thumbnailFor(nodeId: string, versionId: string): Promise<ThumbnailUrl | null> {
@@ -79,11 +90,13 @@ export class ThumbnailService {
   prefetch(nodeId: string, versionId: string): void {
     if (this.disposed || this.prefetchedVersions.has(versionId)) return;
     this.prefetchedVersions.add(versionId);
-    this.enqueue(async () => {
+    this.retained.set(versionId, nodeId);
+    void this.enqueue(async () => {
       try {
         await this.load(nodeId, versionId);
       } finally {
         this.prefetchedVersions.delete(versionId);
+        await this.retryMissing(nodeId, versionId);
       }
     });
   }
@@ -91,12 +104,16 @@ export class ThumbnailService {
   startBackfill(): void {
     if (this.disposed || this.backfillStarted) return;
     this.backfillStarted = true;
-    this.enqueue(async () => {
+    void this.enqueue(async () => {
       const states = await this.deps.fileStates();
       if (this.disposed) return;
       for (const state of states) {
+        if (state.status === 'placeholder' && state.versionId !== null &&
+            this.deps.nodes().get(state.nodeId)?.contentVersionId === state.versionId) {
+          this.prefetch(state.nodeId, state.versionId);
+        }
         if (!downloadedCurrentVersion(state, this.deps.nodes())) continue;
-        this.enqueue(() => this.backfill(state.nodeId, state.versionId!));
+        void this.enqueue(() => this.backfill(state.nodeId, state.versionId!));
       }
     });
   }
@@ -106,7 +123,11 @@ export class ThumbnailService {
     this.disposed = true;
     if (this.idleTimer !== null) this.deps.clock.clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    this.idleJobs.length = 0;
+    for (const job of this.idleJobs.splice(0)) job.done();
+    for (const timer of this.retries.values()) this.deps.clock.clearTimeout(timer);
+    this.retries.clear();
+    this.retained.clear();
+    this.listeners.clear();
     this.prefetchedVersions.clear();
   }
 
@@ -117,11 +138,46 @@ export class ThumbnailService {
 
     const existing = await this.load(nodeId, versionId);
     if (this.disposed || existing !== null || this.attemptedVersions.has(versionId)) return;
+    // GET may have waited through a new version or a rename. Resolve its source again.
+    const current = this.deps.nodes().get(nodeId);
+    if (current?.kind !== 'file' || current.contentVersionId !== versionId || current.syncedSha256 === null) return;
+    const states = await this.deps.fileStates();
+    if (this.disposed || !states.some((state) => state.nodeId === nodeId && state.versionId === versionId &&
+        downloadedCurrentVersion(state, this.deps.nodes()))) return;
     this.attemptedVersions.add(versionId);
+    await this.renderVersion(nodeId, versionId, current.path, current.syncedSha256);
+  }
 
-    const rendered = await this.deps.renderer.render(renderInput(node.path));
+  private async renderVersion(nodeId: string, versionId: string, path: string, sha256: string): Promise<void> {
+    if (this.disposed) return;
+    // Read only inside the serial job; queued commits retain descriptors, never source buffers.
+    const bytes = await this.deps.readBinary(path);
+    if (this.disposed || await sha256Bytes(bytes) !== sha256 || this.disposed) return;
+    const rendered = await this.deps.renderer.render(renderInput(path, bytes));
     if (this.disposed || !validRenderedThumbnail(rendered)) return;
     await this.upload(nodeId, versionId, rendered);
+  }
+
+  private async retryMissing(nodeId: string, versionId: string): Promise<void> {
+    if (this.disposed || this.retries.has(versionId) || this.retained.get(versionId) !== nodeId) return;
+    const cached = await this.deps.store.thumbnail(versionId);
+    if (this.disposed || availableThumbnail(cached) !== null) return;
+    const delay = cached?.data === null
+      ? Math.max(0, cached.fetchedAt + MISSING_THUMBNAIL_TTL_MS - this.deps.clock.now()) || MISSING_THUMBNAIL_TTL_MS
+      : MISSING_THUMBNAIL_TTL_MS;
+    this.retries.set(versionId, this.deps.clock.setTimeout(() => {
+      this.retries.delete(versionId);
+      void this.enqueue(async () => {
+        const states = await this.deps.fileStates();
+        if (this.disposed) return;
+        if (this.deps.nodes().get(nodeId)?.contentVersionId !== versionId || !states.some((state) =>
+          state.nodeId === nodeId && state.status === 'placeholder' && state.versionId === versionId)) {
+          this.retained.delete(versionId);
+          return;
+        }
+        this.prefetch(nodeId, versionId);
+      });
+    }, delay));
   }
 
   private async upload(nodeId: string, versionId: string, thumbnail: ThumbnailResult): Promise<void> {
@@ -174,13 +230,17 @@ export class ThumbnailService {
       fetchedAt: this.deps.clock.now(),
     };
     await this.deps.store.putThumbnail(record);
+    if (this.disposed) return null;
+    for (const listener of this.listeners.get(`${nodeId}:${versionId}`) ?? []) listener();
     return { data: record.data, type };
   }
 
-  private enqueue(job: IdleJob): void {
-    if (this.disposed) return;
-    this.idleJobs.push(job);
-    this.scheduleIdleJob();
+  private enqueue(run: () => Promise<void>): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    return new Promise((done) => {
+      this.idleJobs.push({ run, done });
+      this.scheduleIdleJob();
+    });
   }
 
   private scheduleIdleJob(): void {
@@ -197,22 +257,23 @@ export class ThumbnailService {
     if (job === undefined) return;
     this.idleJobRunning = true;
     try {
-      await job();
+      await job.run();
     } catch {
       // Prefetch and backfill are opportunistic and resume with the next queued version.
     } finally {
+      job.done();
       this.idleJobRunning = false;
       this.scheduleIdleJob();
     }
   }
 }
 
-function renderInput(path: string): Parameters<ThumbnailRenderer['render']>[0] {
+function renderInput(path: string, bytes: Uint8Array): Parameters<ThumbnailRenderer['render']>[0] {
   const name = path.split('/').at(-1) ?? path;
   const dot = name.lastIndexOf('.');
   return {
     path,
-    bytes: null,
+    bytes,
     extension: dot < 0 ? '' : name.slice(dot + 1).toLocaleLowerCase('en-US'),
   };
 }

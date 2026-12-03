@@ -57,7 +57,7 @@ export interface FileManagerDeps {
   splitOccupied: (nodeId: string, localOnly?: boolean) => Promise<string | null>;
   /** Durably updates TreeSync's content fields before FileState/Transfer acknowledge a commit. */
   recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
-  afterCommit(nodeId: string, versionId: string, path: string): void;
+  afterCommit(nodeId: string, versionId: string, path: string, sha256: string): void;
   prefetchThumbnail(nodeId: string, versionId: string): void;
   vaultId: string;
   isMobile: boolean;
@@ -291,6 +291,13 @@ export class FileManager implements FileHooks {
     this.progress = null;
     this.placeholderDeletes.clear();
     this.stopOwnershipTracking();
+  }
+
+  /** Unbinding waits for already-started work before resolving receipts and clearing them. */
+  async settled(): Promise<void> {
+    await this.tail;
+    await this.ownershipTail;
+    await this.tail;
   }
 
   fileCreatedLocally(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
@@ -716,6 +723,11 @@ export class FileManager implements FileHooks {
   }
 
   private async split(node: LocalNode, localOnly?: boolean): Promise<void> {
+    // Pending creation proves intent, not ownership. An empty occupant may be our
+    // interrupted create; preserve it locally through every occupied-path caller.
+    if (localOnly === undefined && this.stateFor(node)?.status === 'placeholder-pending') {
+      localOnly = (await this.deps.adapter.stat(node.path))?.size === 0;
+    }
     if (localOnly) await this.mutate(() => this.deps.splitOccupied(node.id, true));
     else await this.mutate(() => this.deps.splitOccupied(node.id));
     if (this.disposed) return;
@@ -1015,7 +1027,7 @@ export class FileManager implements FileHooks {
     }
     await this.mutate(() => this.deps.recordCommitted(nodeId, content));
     await this.recordSynced(nodeId, content, disk);
-    this.afterCommit(nodeId, content.version_id, disk.path);
+    this.afterCommit(nodeId, content.version_id, disk.path, content.sha256);
     await this.deleteUpload(nodeId, false, true);
     this.unparkQuota();
     this.quotaNotified = false;
@@ -1024,9 +1036,9 @@ export class FileManager implements FileHooks {
     });
   }
 
-  private afterCommit(nodeId: string, versionId: string, path: string): void {
+  private afterCommit(nodeId: string, versionId: string, path: string, sha256: string): void {
     if (this.disposed) return;
-    try { this.deps.afterCommit(nodeId, versionId, path); } catch {
+    try { this.deps.afterCommit(nodeId, versionId, path, sha256); } catch {
       // Thumbnail work is optional and must never roll back an acknowledged commit.
     }
   }
@@ -1222,6 +1234,38 @@ export class FileManager implements FileHooks {
     if (this.quotaTimer !== null) this.deps.clock.clearTimeout(this.quotaTimer);
     this.quotaTimer = null;
   }
+}
+
+/** Called only after sync stops, while its ownership receipts still exist. */
+export async function resolvePlaceholdersBeforeUnbind(
+  store: LocalStore, adapter: VaultAdapter, check: () => void,
+): Promise<void> {
+  const [states, nodes] = await Promise.all([store.fileStates(), store.nodes()]);
+  const paths = new Map(nodes.filter((node) => node.kind === 'file').map((node) => [node.id, node.path]));
+  for (const state of states as OwnedFileState[]) {
+    check();
+    if (state.status !== 'placeholder' && state.status !== 'placeholder-pending') continue;
+    const owned = state.status === 'placeholder' && typeof state.placeholderPath === 'string';
+    const path = owned ? state.placeholderPath! : paths.get(state.nodeId);
+    if (path === undefined) continue;
+    if (owned) {
+      const stat = await adapter.stat(path);
+      check();
+      // Nothing may await between this guard and deletion. Filled placeholders stay.
+      if (stat?.size === 0) await adapter.deleteFile(path);
+    } else {
+      // An interrupted create has no ownership receipt. Keep its empty artifact in
+      // the existing excluded backup area so clearing metadata cannot queue it later.
+      if ((await adapter.stat(path))?.size !== 0) continue;
+      const folder = `Akashic Records backups/placeholder-${newId()}`;
+      check();
+      await adapter.createFolder(folder);
+      const stat = await adapter.stat(path);
+      check();
+      if (stat?.size === 0) await adapter.rename(path, `${folder}/${path.split('/').at(-1)!}`);
+    }
+  }
+  check();
 }
 
 function contentOf(node: LocalNode): FileContent | null {

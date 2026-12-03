@@ -22,6 +22,7 @@ import type { VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
 import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
+import { resolvePlaceholdersBeforeUnbind } from './sync/files';
 import { SyncEngine, type OpenNotesSource, type SyncStatus } from './sync/engine';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { detectOtherSync } from './sync/otherSync';
@@ -108,7 +109,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       this,
       this.notDownloadedIndex,
       (nodeId) => this.downloadPreviewFile(nodeId),
-      (nodeId, versionId) => this.thumbnailFor(nodeId, versionId),
+      Object.assign((nodeId: string, versionId: string) => this.thumbnailFor(nodeId, versionId), {
+        subscribe: (nodeId: string, versionId: string, listener: () => void) =>
+          this.syncEngine?.subscribeThumbnail(nodeId, versionId, listener) ?? (() => undefined),
+      }),
     );
     this.explorerDecorations = new ExplorerDecorations(activeDocument);
     this.explorerDecorations.start();
@@ -641,8 +645,15 @@ export default class AkashicRecordsPlugin extends Plugin {
     );
     if (!confirmed || this.disposed || this.syncBinding !== binding) return;
     this.closeSyncModals();
-    await this.syncEngine?.stop();
-    await this.syncStore.clear();
+    if (this.syncEngine !== null) await this.syncEngine.clearBinding();
+    else {
+      const check = () => {
+        if (this.disposed || this.syncBinding !== binding) throw new Error('Sync binding changed during turn-off');
+      };
+      await resolvePlaceholdersBeforeUnbind(this.syncStore, new ObsidianVaultAdapter(this.app), check);
+      check();
+      await this.syncStore.clear();
+    }
     this.filesSummaryNoticeShown = false;
     this.syncCacheGeneration++;
     this.syncBinding = null;

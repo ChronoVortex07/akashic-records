@@ -12,7 +12,7 @@ import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
-import { FileManager, type FileNotice, type FilesApi, type FilesStatus } from './files';
+import { FileManager, resolvePlaceholdersBeforeUnbind, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
 import { PathIndex } from './paths';
 import type { Binding, LocalStore } from './store';
@@ -197,6 +197,23 @@ export class SyncEngine {
     });
   }
 
+  async clearBinding(): Promise<void> {
+    const files = this.files;
+    const stopping = this.stop();
+    const generation = this.generation;
+    await stopping;
+    await files?.settled();
+    await this.enqueueLifecycle(async () => {
+      const check = () => {
+        if (generation !== this.generation) throw new Error('Sync binding changed during turn-off');
+      };
+      check();
+      await resolvePlaceholdersBeforeUnbind(this.store, this.adapter, check);
+      check();
+      await this.store.clear();
+    });
+  }
+
   onResume(): Promise<void> {
     const requestedGeneration = this.generation;
     return this.enqueueLifecycle(async () => {
@@ -327,6 +344,10 @@ export class SyncEngine {
     await files.download(nodeId);
   }
 
+  subscribeThumbnail(nodeId: string, versionId: string, listener: () => void): () => void {
+    return this.thumbnails?.subscribe(nodeId, versionId, listener) ?? (() => undefined);
+  }
+
   async thumbnailFor(
     nodeId: string,
     versionId: string,
@@ -408,6 +429,7 @@ export class SyncEngine {
         clock: this.clock,
         nodes: () => tree.trackedNodes(),
         fileStates: () => this.store.fileStates(),
+        readBinary: (path) => this.adapter.readBinary(path),
       });
       this.thumbnails = thumbnails;
       type StorageInfo = Awaited<ReturnType<SyncEngineApi['storage']>>;
@@ -515,7 +537,7 @@ export class SyncEngine {
         nodes: () => tree.trackedNodes(),
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
-        afterCommit: (nodeId, versionId, path) => { void thumbnails.afterCommit(nodeId, versionId, path); },
+        afterCommit: (nodeId, versionId, path, sha256) => { void thumbnails.afterCommit(nodeId, versionId, path, sha256); },
         prefetchThumbnail: (nodeId, versionId) => thumbnails.prefetch(nodeId, versionId),
         vaultId: binding.vaultId,
         isMobile: this.isMobile,

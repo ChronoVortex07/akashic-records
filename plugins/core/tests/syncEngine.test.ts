@@ -92,6 +92,29 @@ describe('SyncEngine lifecycle', () => {
     expect(getThumbnail).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])('turn-off and rebind never upload a placeholder and preserve user content (filled=%s)', async (filled) => {
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      isMobile: true, mobileDownloadMb: () => 0, clock: new FakeClock(),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
+    await fixture.engine.stop();
+    if (filled) await fixture.vault.writeBinary('scan.pdf', new TextEncoder().encode('user content'));
+    await fixture.engine.clearBinding();
+    if (filled) expect(fixture.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('user content'));
+    else expect(await fixture.vault.stat('scan.pdf')).toBeNull();
+    await fixture.engine.start(binding(fixture.server));
+    await waitForAsync(async () => (await fixture.store.fileStates()).length > 0, 'rebind did not reconcile files');
+    const requests = vi.mocked(fixture.api.startUpload).mock.calls;
+    expect(requests.every(([, request]) => request.size > 0)).toBe(true);
+    if (!filled) {
+      expect(requests).toHaveLength(0);
+      expect((await fixture.vault.list()).some((entry) => entry.path.startsWith('scan (from'))).toBe(false);
+    }
+  });
+
   it('file-open of a placeholder routes to openPlaceholder and waits for real bytes', async () => {
     const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
     const fixture = await makeFixture({
@@ -1280,7 +1303,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
       docSockets.push(socket);
       return socket;
     }),
-    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    clock: options.clock ?? new FakeClock(),
     ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });

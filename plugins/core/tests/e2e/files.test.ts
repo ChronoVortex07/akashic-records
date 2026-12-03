@@ -22,7 +22,7 @@ import type { WebSocketLike } from '../../src/sync/feed';
 import { sha256Bytes } from '../../src/sync/hash';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../../src/sync/store';
 import type { ThumbnailRenderer } from '../../src/sync/thumbnailRenderer';
-import { deferred } from '../helpers';
+import { deferred, FakeClock } from '../helpers';
 import { seedLegacyStore } from '../legacyStore';
 import { TreeSync } from '../../src/sync/tree';
 import { MemoryVault } from '../memoryVault';
@@ -137,6 +137,7 @@ interface Fixture {
 }
 
 interface RuntimeOptions {
+  clock?: Clock;
   legacy?: { nodes: LocalNode[]; cursor: number };
   isMobile?: boolean;
   mobileDownloadMb?: () => number | null;
@@ -413,19 +414,26 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
   }, TEST_TIMEOUT);
 
   it("A's commit uploads a thumbnail that B can fetch while offline after prefetch", async () => {
-    const render = vi.fn(async () => ({ data: FAKE_THUMBNAIL_JPEG, type: 'image/jpeg' as const }));
+    const rendering = deferred<void>();
+    const clock = new FakeClock();
+    const render = vi.fn(async () => { await rendering.promise; return { data: FAKE_THUMBNAIL_JPEG, type: 'image/jpeg' as const }; });
     const fixture = await createFixture({
       a: { createThumbnailRenderer: () => ({ render }) },
-      b: { isMobile: true, mobileDownloadMb: () => 1 },
+      b: { isMobile: true, mobileDownloadMb: () => 1, clock },
     });
     const path = 'thumbnail-prefetch.png';
     const data = patternedBytes(2 * 1024 * 1024, 61);
-    await fixture.b.engine.stop();
 
     await fixture.a.vault.writeBinary(path, data);
     const node = await waitForCommittedFile(fixture.a, path);
     const versionId = node.content?.version_id;
     if (versionId === undefined) throw new Error('thumbnail fixture did not commit a version');
+    await waitForPlaceholder(fixture.b, node.id);
+    await waitFor(async () => {
+      clock.advance(0);
+      return (await fixture.b.store.thumbnail(versionId))?.data === null;
+    }, 'device B did not observe the early thumbnail 404');
+    rendering.resolve();
     await waitFor(
       async () => equalOptionalBytes(
         await fixture.a.auth.api.getThumbnail(node.id, versionId),
@@ -433,17 +441,16 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
       ),
       'device A did not upload its rendered thumbnail',
     );
-    expect(render).toHaveBeenCalledWith({ path, bytes: null, extension: 'png' });
+    expect(render).toHaveBeenCalledWith({ path, bytes: data, extension: 'png' });
 
     const getThumbnail = vi.spyOn(fixture.b.auth.api, 'getThumbnail');
     try {
-      await fixture.b.engine.start(fixture.b.binding);
-      await waitForPlaceholder(fixture.b, node.id);
+      clock.advance(600_001);
       await waitFor(
-        async () => equalOptionalBytes(
-          (await fixture.b.store.thumbnail(versionId))?.data ?? null,
-          FAKE_THUMBNAIL_JPEG,
-        ),
+        async () => {
+          clock.advance(0);
+          return equalOptionalBytes((await fixture.b.store.thumbnail(versionId))?.data ?? null, FAKE_THUMBNAIL_JPEG);
+        },
         'device B did not prefetch the thumbnail',
       );
       expect(getThumbnail).toHaveBeenCalledWith(node.id, versionId);
@@ -812,6 +819,7 @@ async function bindRuntime(
     deviceName: auth.capabilities.auth.device_name,
     deviceSessionId: auth.capabilities.auth.device_session_id,
     createThumbnailRenderer: options.createThumbnailRenderer ?? (() => ({ render: async () => null })),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
     openFeedSocket: (url, protocols) => new WebSocket(url, protocols) as unknown as WebSocketLike,
     createDocSocket: (url) => new HocuspocusProviderWebsocket({
       url,

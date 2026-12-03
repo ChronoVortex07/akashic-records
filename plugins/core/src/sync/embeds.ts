@@ -36,7 +36,10 @@ interface ResolvedDownload extends NotDownloadedEntry {
 type DownloadResult = 'downloaded' | 'offline' | 'failed';
 type Download = (nodeId: string) => Promise<DownloadResult>;
 type Thumbnail = { url: string; revoke(): void };
-type ThumbnailFor = (nodeId: string, versionId: string) => Promise<Thumbnail | null>;
+type ThumbnailFor = {
+  (nodeId: string, versionId: string): Promise<Thumbnail | null>;
+  subscribe?(nodeId: string, versionId: string, listener: () => void): () => void;
+};
 type DownloadTransfer = {
   path: string;
   doneBytes: number;
@@ -389,6 +392,9 @@ class PreviewCardChild extends MarkdownRenderChild {
 }
 
 class PreviewCardController {
+  private offThumbnail: (() => void) | null = null;
+  private loadingThumbnail = false;
+  private reloadThumbnail = false;
   private disposed = false;
   private thumbnail: Thumbnail | null = null;
   private state: PreviewCardInput['state'];
@@ -407,6 +413,9 @@ class PreviewCardController {
   }
 
   mount(): void {
+    this.offThumbnail = this.thumbnailFor.subscribe?.(this.match.nodeId, this.match.versionId, () => {
+      void this.loadThumbnail();
+    }) ?? null;
     this.render();
     void this.loadThumbnail();
   }
@@ -414,18 +423,27 @@ class PreviewCardController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.offThumbnail?.();
+    this.offThumbnail = null;
     this.thumbnail?.revoke();
     this.thumbnail = null;
   }
 
   private async loadThumbnail(): Promise<void> {
+    if (this.disposed || this.thumbnail !== null) return;
+    if (this.loadingThumbnail) { this.reloadThumbnail = true; return; }
+    this.loadingThumbnail = true;
+    this.reloadThumbnail = false;
     const thumbnail = await this.thumbnailFor(this.match.nodeId, this.match.versionId).catch(() => null);
-    if (thumbnail === null) return;
+    this.loadingThumbnail = false;
+    if (thumbnail === null) {
+      if (this.reloadThumbnail) void this.loadThumbnail();
+      return;
+    }
     if (this.disposed) {
       thumbnail.revoke();
       return;
     }
-    this.thumbnail?.revoke();
     this.thumbnail = thumbnail;
     this.render();
   }

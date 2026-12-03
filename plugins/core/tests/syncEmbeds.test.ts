@@ -403,6 +403,36 @@ describe('registerDownloadButtons', () => {
     expect(root.querySelector<HTMLButtonElement>('.akashic-download-button')?.textContent).toBe('Download (25 MB)');
   });
 
+  it.each(['reading', 'live preview'])('a mounted %s card refreshes when its late thumbnail arrives', async (mode) => {
+    const fixture = pluginFixture(videoIndex());
+    let available: (() => void) | undefined;
+    const unsubscribe = vi.fn();
+    Object.assign(fixture.thumbnailFor, {
+      subscribe: vi.fn((_nodeId: string, _versionId: string, listener: () => void) => {
+        available = listener;
+        return unsubscribe;
+      }),
+    });
+    const children: RenderChild[] = [];
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
+    const view = mode === 'live preview' ? editorView('Before\n![[Media/video.mp4]]', fixture.extension) : null;
+    if (view === null) fixture.processor(root, context('Notes/Page.md', children));
+    const container = view?.dom ?? root;
+    await vi.waitFor(() => expect(fixture.thumbnailFor).toHaveBeenCalledOnce());
+    expect(container.querySelector('.akashic-preview-card img')).toBeNull();
+    const revoke = vi.fn();
+    fixture.thumbnailFor.mockResolvedValue({ url: 'blob:late-preview', revoke });
+    available?.();
+    await vi.waitFor(() => expect(container.querySelector<HTMLImageElement>('.akashic-preview-card img')?.src).toBe('blob:late-preview'));
+    if (view === null) children[0]?.unload();
+    else view.destroy();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(revoke).toHaveBeenCalledOnce();
+    available?.();
+    expect(fixture.thumbnailFor).toHaveBeenCalledTimes(2);
+  });
+
   it('revokes a thumbnail object URL when a card is unrendered', async () => {
     const index = videoIndex();
     const fixture = pluginFixture(index);

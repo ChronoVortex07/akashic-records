@@ -220,6 +220,33 @@ describe('plugin account wiring', () => {
     expect(app.workspace.detachLeavesOfType).toHaveBeenCalledExactlyOnceWith('akashic-records-sync');
   });
 
+  it('turn-off resolves owned placeholders before clearing their metadata', async () => {
+    const { app, plugin } = setup();
+    await plugin.onload();
+    const store = (plugin as unknown as { syncStore: syncStore.LocalStore }).syncStore;
+    const binding: Binding = { serviceUrl: BASE, vaultId: 'a'.repeat(32), vaultName: 'Vault', userId: USER.id, boundAt: 1 };
+    Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: binding });
+    await app.vault.createBinary('owned.png', new ArrayBuffer(0));
+    await app.vault.createBinary('filled.png', new Uint8Array([1]).buffer);
+    await app.vault.createBinary('user-empty.png', new ArrayBuffer(0));
+    for (const [id, path] of [['1'.repeat(32), 'owned.png'], ['2'.repeat(32), 'filled.png']]) {
+      await store.putFileState({ nodeId: id!, versionId: '3'.repeat(32), sha256: 'a'.repeat(64), size: 100,
+        mtime: 0, pinned: false, status: 'placeholder', ...{ placeholderPath: path } });
+    }
+    const originalOpen = Modal.prototype.open;
+    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
+      originalOpen.call(this);
+      const confirm = (this.contentEl as unknown as FakeEl).settings[0]?.controls[1] as unknown as { handler: () => void };
+      confirm.handler();
+    });
+    await plugin.turnOffSync();
+    expect(app.vault.getAbstractFileByPath('owned.png')).toBeNull();
+    expect(app.vault.getAbstractFileByPath('filled.png')).not.toBeNull();
+    expect(app.vault.getAbstractFileByPath('user-empty.png')).not.toBeNull();
+    expect(await store.fileStates()).toEqual([]);
+    plugin.onunload();
+  });
+
   it('shows one attachment reconciliation Notice again after turn-off and rebind', async () => {
     const { plugin, secrets } = setup();
     secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({

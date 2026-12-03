@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SyncApiError } from '../src/sync/api';
 import type { CommitResponse, FileContent, StartUploadRequest, StartUploadResponse, StorageInfo } from '../src/sync/contract';
-import { FileManager, type FileNotice, type FilesApi } from '../src/sync/files';
+import { FileManager, resolvePlaceholdersBeforeUnbind, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
 import * as hashing from '../src/sync/hash';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
@@ -158,7 +158,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     await store.mutate({ putTreeNodes: [node] });
     nodes.set(id, node);
   });
-  const afterCommit = vi.fn((_nodeId: string, _versionId: string, _path: string) => undefined);
+  const afterCommit = vi.fn((_nodeId: string, _versionId: string, _path: string, _sha256: string) => undefined);
   const prefetchThumbnail = vi.fn((_nodeId: string, _versionId: string) => undefined);
   const onStatus = vi.fn();
   const deps = {
@@ -273,6 +273,31 @@ describe('FileManager', () => {
     expect(f.splitOccupied).not.toHaveBeenCalled();
   });
 
+  it('unbind preserves an ambiguous creation artifact in the excluded backup area', async () => {
+    const f = await fixture({ local: '', remote: 'large', mobile: true, threshold: 0 });
+    await f.baseline('large', { status: 'placeholder-pending' });
+    f.manager.dispose();
+    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
+    await f.store.clear();
+    expect(await f.vault.stat('asset.bin')).toBeNull();
+    const saved = (await f.vault.list()).filter((entry) => entry.kind === 'file');
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.path).toMatch(/^Akashic Records backups\/placeholder-[0-9a-f]{32}\/asset.bin$/);
+    expect(await f.vault.readBinary(saved[0]!.path)).toEqual(bytes(''));
+    expect(f.vault.calls.some((call) => call.method === 'deleteFile')).toBe(false);
+  });
+
+  it('failed unbind cleanup retains the ownership receipt for retry', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    f.manager.dispose();
+    vi.spyOn(f.vault, 'deleteFile').mockRejectedValueOnce(new Error('disk unavailable'));
+    await expect(resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined)).rejects.toThrow('disk unavailable');
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', placeholderPath: 'asset.bin' }]);
+    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
+    expect(await f.vault.stat('asset.bin')).toBeNull();
+  });
+
   it('placeholder-pending survives a crash and is materialised at start', async () => {
     const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
     vi.spyOn(f.vault, 'createEmptyFile').mockRejectedValueOnce(new Error('crash before create'));
@@ -299,7 +324,8 @@ describe('FileManager', () => {
     const f = await fixture({ local: '', remote: 'large', mobile: true, threshold: 0 });
     if (status) await f.baseline('large', { status });
     await f.manager.start();
-    expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE);
+    if (status === 'placeholder-pending') expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE, true);
+    else expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE);
     expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes(''));
     expect(f.vault.calls.filter((call) => call.method === 'createEmptyFile')).toHaveLength(1);
     expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
@@ -320,7 +346,8 @@ describe('FileManager', () => {
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
 
-  it('a pending placeholder with an occupied path after a crash follows the occupied-path rule', async () => {
+  it.each(['start', 'download before start'])('an interrupted placeholder creation stays local through real TreeSync recovery (%s)', async (recovery) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
     const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
     const put = f.store.putFileState.bind(f.store);
     vi.spyOn(f.store, 'putFileState').mockImplementation(async (state) => {
@@ -330,10 +357,26 @@ describe('FileManager', () => {
     await expect(f.manager.start()).rejects.toThrow('crash after create');
     f.manager.dispose();
     vi.mocked(f.store.putFileState).mockImplementation(put);
-    await f.makeManager().start();
-    expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE);
-    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
-    expect(f.api.startUpload).not.toHaveBeenCalled();
+    f.manager = f.makeManager();
+    const tree = new TreeSync({
+      api: { getTree: vi.fn(), applyOps: vi.fn().mockRejectedValue(networkError()) }, store: f.store, adapter: f.vault,
+      vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100,
+      docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() },
+    });
+    try {
+      await tree.start();
+      f.deps.nodes = () => tree.trackedNodes();
+      f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
+      if (recovery === 'start') await f.manager.start();
+      else await f.manager.download(FILE);
+      await idle(f.manager);
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(await f.store.queued()).toEqual([]);
+      expect(await f.store.unsyncable()).toMatchObject([{ path: 'asset (from iPad).bin', reason: 'preserved-local' }]);
+      expect(f.vault.binary('asset (from iPad).bin')).toEqual(bytes(''));
+      expect([...tree.trackedNodes().keys()]).toEqual([FILE]);
+      expect(await f.store.fileStates()).toMatchObject([{ status: recovery === 'start' ? 'placeholder' : 'synced' }]);
+    } finally { tree.dispose(); }
   });
 
   it.each(['download', 'remote removal', 'download before start', 'remote removal before start'] as const)(
@@ -1859,7 +1902,8 @@ describe('FileManager', () => {
     const f = await fixture({ local: '', remote: 'server', mobile: true, threshold: 0 });
     if (hasState) await f.baseline('server', { status: 'placeholder-pending', mtime: 0 });
     await changed(f.manager, FILE);
-    expect(f.splitOccupied).toHaveBeenCalledWith(FILE);
+    if (hasState) expect(f.splitOccupied).toHaveBeenCalledWith(FILE, true);
+    else expect(f.splitOccupied).toHaveBeenCalledWith(FILE);
     expect(await f.vault.stat('asset (from iPad).bin')).toMatchObject({ size: 0 });
     expect(await f.vault.stat('asset.bin')).toMatchObject({ size: 0 });
     expect(f.api.startUpload).not.toHaveBeenCalled();
@@ -2033,6 +2077,7 @@ describe('FileManager', () => {
       FILE,
       f.api.committed[0]!.result.version_id,
       'asset.bin',
+      f.api.committed[0]!.request.sha256,
     );
     expect(order).toEqual(['recordCommitted', 'putFileState', 'afterCommit']);
     expect(await f.store.transfers()).toEqual([]);

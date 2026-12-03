@@ -1,4 +1,4 @@
-import { TFile, type App } from 'obsidian';
+import type { App } from 'obsidian';
 
 import { thumbnailType, type ThumbnailType } from './imageType';
 
@@ -21,7 +21,7 @@ export interface ThumbnailResult {
 
 export interface ThumbnailRenderInput {
   path: string;
-  bytes: Uint8Array | null;
+  bytes: Uint8Array;
   extension: string;
 }
 
@@ -84,7 +84,7 @@ export function createBrowserThumbnailRenderer(app: App): ThumbnailRenderer {
       const controller = new AbortController();
       try {
         return await withTimeout(
-          renderInBrowser(app, document, input, controller.signal),
+          renderInBrowser(document, input, controller.signal),
           RENDER_TIMEOUT_MS,
           view,
           controller,
@@ -97,26 +97,23 @@ export function createBrowserThumbnailRenderer(app: App): ThumbnailRenderer {
 }
 
 async function renderInBrowser(
-  app: App,
   document: Document,
   input: ThumbnailRenderInput,
   signal: AbortSignal,
 ): Promise<ThumbnailResult | null> {
   const extension = input.extension.toLocaleLowerCase('en-US').replace(/^\./, '');
-  if (IMAGE_EXTENSIONS.has(extension)) return renderImage(app, document, input, signal);
-  if (VIDEO_EXTENSIONS.has(extension)) return renderVideo(app, document, input.path, signal);
-  if (extension === 'pdf') return renderPdf(app, document, input, signal);
+  if (IMAGE_EXTENSIONS.has(extension)) return renderImage(document, input, signal);
+  if (VIDEO_EXTENSIONS.has(extension)) return renderVideo(document, input, signal);
+  if (extension === 'pdf') return renderPdf(document, input, signal);
   return null;
 }
 
 async function renderImage(
-  app: App,
   document: Document,
   input: ThumbnailRenderInput,
   signal: AbortSignal,
 ): Promise<ThumbnailResult | null> {
-  const bytes = await inputBytes(app, input);
-  if (bytes === null) return null;
+  const bytes = input.bytes;
   throwIfAborted(signal);
   const view = requiredView(document);
   const copy = Uint8Array.from(bytes);
@@ -131,16 +128,17 @@ async function renderImage(
 }
 
 async function renderVideo(
-  app: App,
   document: Document,
-  path: string,
+  input: ThumbnailRenderInput,
   signal: AbortSignal,
 ): Promise<ThumbnailResult | null> {
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
-  video.src = app.vault.adapter.getResourcePath(path);
+  const urls = requiredView(document).URL;
+  const url = urls.createObjectURL(new Blob([Uint8Array.from(input.bytes).buffer]));
+  video.src = url;
   try {
     await mediaEvent(video, 'loadeddata', signal);
     const target = Number.isFinite(video.duration) && video.duration > 0
@@ -156,17 +154,16 @@ async function renderVideo(
   } finally {
     video.removeAttribute('src');
     video.load();
+    urls.revokeObjectURL(url);
   }
 }
 
 async function renderPdf(
-  app: App,
   document: Document,
   input: ThumbnailRenderInput,
   signal: AbortSignal,
 ): Promise<ThumbnailResult | null> {
-  const bytes = await inputBytes(app, input);
-  if (bytes === null) return null;
+  const bytes = input.bytes;
   throwIfAborted(signal);
   const { loadPdfJs } = await import('obsidian');
   const pdfJs = await loadPdfJs() as unknown as PdfJs;
@@ -209,13 +206,6 @@ async function renderPdf(
     signal.removeEventListener('abort', abortLoading);
     await destroyLoading();
   }
-}
-
-async function inputBytes(app: App, input: ThumbnailRenderInput): Promise<Uint8Array | null> {
-  if (input.bytes !== null) return Uint8Array.from(input.bytes);
-  const file = app.vault.getAbstractFileByPath(input.path);
-  if (!(file instanceof TFile)) return null;
-  return new Uint8Array(await app.vault.readBinary(file));
 }
 
 function drawSource(
@@ -273,7 +263,7 @@ function mediaEvent(video: HTMLVideoElement, name: 'loadeddata' | 'seeked', sign
   });
 }
 
-function requiredView(document: Document): Window {
+function requiredView(document: Document): Window & typeof globalThis {
   const view = document.defaultView;
   if (view === null) throw new Error('Thumbnail rendering document has no window');
   return view;
@@ -308,12 +298,14 @@ function withTimeout<T>(
   return new Promise((resolve, reject) => {
     const timer = view.setTimeout(() => {
       controller.abort();
-      reject(new Error('Thumbnail rendering timed out'));
+      // Some browser decoders cannot be cancelled. Keep the scheduler slot until
+      // their promise settles and cleanup runs; timeout must never permit overlap.
     }, milliseconds);
     void promise.then(
       (value) => {
         view.clearTimeout(timer);
-        resolve(value);
+        if (controller.signal.aborted) reject(new Error('Thumbnail rendering timed out'));
+        else resolve(value);
       },
       (error: unknown) => {
         view.clearTimeout(timer);
