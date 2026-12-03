@@ -40,6 +40,19 @@
 .akashic-hidden {
   display: none;
 }
+.akashic-file-sync-badge {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  color: var(--text-muted);
+}
+.akashic-file-sync-badge svg {
+  width: var(--icon-xs);
+  height: var(--icon-xs);
+}
+.akashic-file-sync-badge[data-badge='needs-attention'],
+.akashic-file-sync-badge[data-badge='too-large'] {
+  color: var(--text-warning);
+}
 .akashic-sync-status {
   margin-top: var(--size-4-1);
 }

@@ -30,6 +30,15 @@ export interface EngineFilesStatus extends FilesStatus {
   maxFileBytes: number;
 }
 
+export type FileSyncBadge = 'not-downloaded' | 'transferring' | 'waiting-for-storage' | 'too-large'
+  | 'not-synced' | 'needs-attention';
+
+export interface FileSyncBadgeState {
+  badge: FileSyncBadge;
+  detail: string;
+  progress?: number;
+}
+
 export interface SyncStatus {
   state: 'off' | 'starting' | 'live' | 'offline' | 'signed-out' | 'error';
   queued: number;
@@ -227,6 +236,37 @@ export class SyncEngine {
       documentFailures: this.status.documentFailures.map((failure) => ({ ...failure })),
       files: cloneFilesStatus(this.status.files),
     };
+  }
+
+  badgeFor(path: string): FileSyncBadgeState | null {
+    const failure = this.status.documentFailures.find((candidate) => candidate.path === path);
+    if (failure !== undefined) {
+      return { badge: 'needs-attention', detail: `Needs attention — ${failure.error}` };
+    }
+    const transfer = this.status.files.transfer;
+    if (transfer?.path === path) {
+      const direction = transfer.direction === 'up' ? 'Uploading' : 'Downloading';
+      if (transfer.totalBytes <= 0) return { badge: 'transferring', detail: direction };
+      const progress = Math.max(0, Math.min(1, transfer.doneBytes / transfer.totalBytes));
+      return {
+        badge: 'transferring',
+        detail: `${direction} — ${Math.round(progress * 100)}%`,
+        progress,
+      };
+    }
+    if (this.status.files.quotaBlocked?.path === path) {
+      return { badge: 'waiting-for-storage', detail: 'Waiting for storage' };
+    }
+    if (this.status.files.tooLarge.includes(path)) {
+      return { badge: 'too-large', detail: 'Too large to sync' };
+    }
+    if (this.status.notSynced.includes(path)) {
+      return { badge: 'not-synced', detail: 'Not synced' };
+    }
+    if (this.status.files.placeholders.some((file) => file.path === path)) {
+      return { badge: 'not-downloaded', detail: 'Not downloaded' };
+    }
+    return null;
   }
 
   subscribe(fn: () => void): () => void {

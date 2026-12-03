@@ -1,5 +1,14 @@
 import { newId } from '@akashic-records/sync-shared';
-import { MarkdownView, Notice, Plugin, type App, type EventRef, type Modal } from 'obsidian';
+import {
+  MarkdownView,
+  Notice,
+  Plugin,
+  type App,
+  type EventRef,
+  type Modal,
+  type TFile,
+  type WorkspaceLeaf,
+} from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 import { AuthRequestError, SessionManager, type SecretStore, type SessionState } from './account/session';
@@ -32,7 +41,9 @@ import {
 import { confirmAction } from './ui/ConfirmModal';
 import { ConnectionView, VIEW_TYPE_CONNECTION } from './ui/ConnectionView';
 import { DevicesModal } from './ui/DevicesModal';
+import { ExplorerDecorations } from './ui/explorerDecorations';
 import { HistoryModal } from './ui/HistoryModal';
+import { renderPreviewCard, type PreviewCardInput } from './ui/PreviewCard';
 import { AkashicSettingTab } from './ui/SettingsTab';
 import { SignInCodeModal } from './ui/SignInCodeModal';
 import type { SyncSectionState } from './ui/SyncSection';
@@ -71,6 +82,8 @@ export default class AkashicRecordsPlugin extends Plugin {
   private syncFilePaths = new Set<string>();
   private bindingNotSynced: NotSyncedFile[] = [];
   private browserContinuationModal: BrowserContinuationModal | null = null;
+  private explorerDecorations: ExplorerDecorations | null = null;
+  private readonly pendingPlaceholderOpens = new Map<WorkspaceLeaf, { engine: SyncEngine; file: TFile }>();
 
   override async onload(): Promise<void> {
     const settings: unknown = await this.loadData();
@@ -97,14 +110,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       (nodeId) => this.downloadPreviewFile(nodeId),
       (nodeId, versionId) => this.thumbnailFor(nodeId, versionId),
     );
+    this.explorerDecorations = new ExplorerDecorations(activeDocument);
+    this.explorerDecorations.start();
+    this.register(() => {
+      this.explorerDecorations?.stop();
+      this.explorerDecorations = null;
+    });
     this.registerEvent(this.app.workspace.on('file-open', (file) => {
       if (file === null) return;
-      const engine = this.syncEngine;
-      void engine?.openPlaceholder(file.path).then(async (result) => {
-        if (result === 'downloaded' && this.syncEngine === engine && this.app.workspace.getActiveFile() === file) {
-          await this.app.workspace.getLeaf(false).openFile(file);
-        }
-      }).catch(() => undefined);
+      this.routePlaceholderOpen(file);
     }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync));
     this.offSession = this.sessions.subscribe((state) => { void this.setSyncState(state); });
@@ -113,10 +127,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => void this.prepareSignIn());
 
     this.registerDomEvent(activeDocument, 'visibilitychange', () => {
-      if (activeDocument.visibilityState === 'visible') void this.syncEngine?.onResume().catch(() => undefined);
+      if (activeDocument.visibilityState === 'visible') void this.resumeSync();
     });
     if (typeof window !== 'undefined') {
-      this.registerDomEvent(window, 'online', () => void this.syncEngine?.onResume().catch(() => undefined));
+      this.registerDomEvent(window, 'online', () => void this.resumeSync());
     }
 
     this.registerObsidianProtocolHandler('akashic-records-auth', (params) => this.completeSignInRedirect({
@@ -173,13 +187,26 @@ export default class AkashicRecordsPlugin extends Plugin {
       },
     });
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
-      if (!this.syncFilePaths.has(file.path)) return;
+      const badge = this.syncEngine?.badgeFor(file.path) ?? null;
+      if (badge?.badge === 'not-downloaded') {
+        menu.addItem((item) => item
+          .setTitle('Download')
+          .setIcon('download')
+          .onClick(() => { void this.downloadPath(file.path); }));
+      }
       const nodeId = this.syncNoteIdsByPath.get(file.path);
-      if (nodeId === undefined) return;
-      menu.addItem((item) => item
-        .setTitle('Show version history')
-        .setIcon('history')
-        .onClick(() => this.openHistoryModal(nodeId, 'file')));
+      if (nodeId !== undefined && this.syncFilePaths.has(file.path)) {
+        menu.addItem((item) => item
+          .setTitle('Show version history')
+          .setIcon('history')
+          .onClick(() => this.openHistoryModal(nodeId, 'file')));
+      }
+      if (badge !== null) {
+        menu.addItem((item) => item
+          .setTitle(badge.detail)
+          .setIcon('info')
+          .setDisabled(true));
+      }
     }));
     this.addCommand({
       id: 'open-trash',
@@ -202,6 +229,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncStatus = null;
     this.offSyncNodes?.();
     this.offSyncNodes = null;
+    this.pendingPlaceholderOpens.clear();
+    this.explorerDecorations?.stop();
+    this.explorerDecorations = null;
     this.editorSync.setEngine(null);
     const engine = this.syncEngine;
     this.syncEngine = null;
@@ -374,6 +404,102 @@ export default class AkashicRecordsPlugin extends Plugin {
       return error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
         ? 'offline'
         : 'failed';
+    }
+  }
+
+  private async downloadPath(path: string): Promise<void> {
+    const engine = this.syncEngine;
+    if (engine === null) return;
+    const nodeId = this.syncNoteIdsByPath.get(path) ?? await engine.nodeIdForPath(path);
+    if (nodeId === null || this.syncEngine !== engine) return;
+    await this.downloadPreviewFile(nodeId);
+  }
+
+  private routePlaceholderOpen(file: TFile): void {
+    const engine = this.syncEngine;
+    if (engine === null) return;
+    const leaf = this.app.workspace.getLeaf(false);
+    this.pendingPlaceholderOpens.delete(leaf);
+    void this.openPlaceholderInLeaf(engine, file, leaf, false).catch(() => undefined);
+  }
+
+  private async openPlaceholderInLeaf(
+    engine: SyncEngine,
+    file: TFile,
+    leaf: WorkspaceLeaf,
+    reopenIfAlreadyDownloaded: boolean,
+  ): Promise<void> {
+    if (this.syncEngine !== engine) return;
+    this.pendingPlaceholderOpens.delete(leaf);
+    if (engine.badgeFor?.(file.path)?.badge === 'not-downloaded') {
+      this.renderPlaceholderOpenCard(file, leaf, 'downloading', () => {
+        void this.openPlaceholderInLeaf(engine, file, leaf, true).catch(() => undefined);
+      });
+    }
+    const result = await engine.openPlaceholder(file.path);
+    if (this.syncEngine !== engine || !this.leafStillShows(leaf, file)) return;
+    if (result === 'downloaded') {
+      this.pendingPlaceholderOpens.delete(leaf);
+      await leaf.openFile(file);
+      return;
+    }
+    if (result === null) {
+      this.pendingPlaceholderOpens.delete(leaf);
+      if (reopenIfAlreadyDownloaded && engine.badgeFor?.(file.path)?.badge !== 'not-downloaded') {
+        await leaf.openFile(file);
+      }
+      return;
+    }
+    const retry = () => {
+      void this.openPlaceholderInLeaf(engine, file, leaf, true).catch(() => undefined);
+    };
+    this.renderPlaceholderOpenCard(file, leaf, result, retry);
+    if (result === 'offline') this.pendingPlaceholderOpens.set(leaf, { engine, file });
+    else this.pendingPlaceholderOpens.delete(leaf);
+  }
+
+  private renderPlaceholderOpenCard(
+    file: TFile,
+    leaf: WorkspaceLeaf,
+    state: PreviewCardInput['state'],
+    retry: () => void,
+  ): void {
+    const view = leaf.view as (typeof leaf.view & { contentEl?: HTMLElement }) | undefined;
+    const container = view?.contentEl;
+    if (container === undefined || typeof container.replaceChildren !== 'function') return;
+    const match = this.notDownloadedIndex.resolve(file.path, '');
+    const name = match?.name ?? file.name;
+    const dot = name.lastIndexOf('.');
+    renderPreviewCard(container, {
+      name,
+      size: match?.size ?? file.stat.size,
+      extension: match?.extension ?? (dot < 0 ? '' : name.slice(dot + 1)),
+      thumbnail: null,
+      state,
+      ...(match?.progress === undefined ? {} : { progress: match.progress }),
+      onDownload: retry,
+    });
+  }
+
+  private leafStillShows(leaf: WorkspaceLeaf, file: TFile): boolean {
+    const view = leaf.view as (typeof leaf.view & { file?: TFile | null }) | undefined;
+    const leafFile = view?.file;
+    return leafFile === undefined ? this.app.workspace.getActiveFile() === file : leafFile === file;
+  }
+
+  private async resumeSync(): Promise<void> {
+    const engine = this.syncEngine;
+    if (engine === null) return;
+    await engine.onResume().catch(() => undefined);
+    if (this.syncEngine !== engine) return;
+    const pending = [...this.pendingPlaceholderOpens.entries()];
+    for (const [leaf, open] of pending) {
+      if (open.engine !== engine || !this.leafStillShows(leaf, open.file)) {
+        this.pendingPlaceholderOpens.delete(leaf);
+        continue;
+      }
+      this.pendingPlaceholderOpens.delete(leaf);
+      await this.openPlaceholderInLeaf(engine, open.file, leaf, true).catch(() => undefined);
     }
   }
 
@@ -637,6 +763,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncNodes = null;
     this.editorSync.setEngine(null);
     this.syncEngine = null;
+    this.pendingPlaceholderOpens.clear();
+    this.explorerDecorations?.setEngine(null);
     this.syncCacheGeneration++;
     this.syncBinding = null;
     this.pendingSyncBinding = null;
@@ -664,6 +792,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       mobileDownloadMb: () => this.settings.mobileDownloadMb,
     });
     this.syncEngine = engine;
+    this.explorerDecorations?.setEngine(engine);
     this.offSyncStatus = engine.subscribe(() => {
       const status = engine.getStatus().files;
       this.notDownloadedIndex.update(status.placeholders, status.transfer);
@@ -684,6 +813,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.offSyncNodes = null;
       this.editorSync.setEngine(null);
       this.syncEngine = null;
+      this.explorerDecorations?.setEngine(null);
       await engine.stop();
       return;
     }

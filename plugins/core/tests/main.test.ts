@@ -97,6 +97,53 @@ describe('plugin account wiring', () => {
     plugin.syncEngine = null;
   });
 
+  it('opening a placeholder offline shows the card and retries in the same leaf on reconnect', async () => {
+    const { Window } = await import('happy-dom');
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    let online = () => undefined;
+    vi.spyOn(plugin, 'registerDomEvent').mockImplementation((
+      _target: EventTarget,
+      type: string,
+      callback: (event: Event) => unknown,
+    ) => {
+      if (type === 'online') online = () => { callback(new Event('online')); };
+    });
+    await plugin.onload();
+    const file = { path: 'manual.pdf' };
+    const browser = new Window();
+    const contentEl = browser.document.createElement('div') as unknown as HTMLElement;
+    const openFile = vi.fn(async () => undefined);
+    const leaf = { view: { file, contentEl }, openFile };
+    Object.assign(app.workspace, { getLeaf: () => leaf, activeLeaf: leaf });
+    setActiveFile(file);
+    (plugin as unknown as {
+      notDownloadedIndex: { update(entries: unknown[]): void };
+    }).notDownloadedIndex.update([{
+      nodeId: '3'.repeat(32), path: file.path, size: 1_024, versionId: '4'.repeat(32),
+    }]);
+    const openPlaceholder = vi.fn()
+      .mockResolvedValueOnce('offline')
+      .mockResolvedValueOnce('downloaded');
+    const onResume = vi.fn(async () => undefined);
+    plugin.syncEngine = { openPlaceholder, onResume } as unknown as SyncEngine;
+
+    workspaceHandlers.get('file-open')?.(file);
+    await flush();
+
+    expect(contentEl.querySelector('[role="status"]')?.textContent)
+      .toBe('Not downloaded — no connection');
+    expect(openFile).not.toHaveBeenCalled();
+
+    online();
+    await flush();
+    await flush();
+
+    expect(onResume).toHaveBeenCalledOnce();
+    expect(openPlaceholder).toHaveBeenCalledTimes(2);
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(file);
+    plugin.syncEngine = null;
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -409,29 +456,96 @@ describe('plugin account wiring', () => {
     await plugin.onload();
     const callback = workspaceHandlers.get('file-menu');
     expect(callback).toBeTypeOf('function');
-    const titles: string[] = [];
+    const items: Array<{ title: string; disabled: boolean; click: () => unknown }> = [];
     const menu = {
       addItem: (build: (item: {
         setTitle(title: string): unknown;
         setIcon(icon: string): unknown;
         onClick(callback: () => unknown): unknown;
+        setDisabled(disabled: boolean): unknown;
       }) => unknown) => {
+        const record = { title: '', disabled: false, click: () => undefined as unknown };
         const item = {
-          setTitle: (title: string) => { titles.push(title); return item; },
+          setTitle: (title: string) => { record.title = title; return item; },
           setIcon: () => item,
-          onClick: () => item,
+          onClick: (click: () => unknown) => { record.click = click; return item; },
+          setDisabled: (disabled: boolean) => { record.disabled = disabled; return item; },
         };
         build(item);
+        items.push(record);
       },
     };
 
     callback?.(menu, { path: 'untracked.pdf' }, 'file-explorer');
-    expect(titles).toEqual([]);
+    expect(items).toEqual([]);
     (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
       .set('tracked.pdf', '33333333333333333333333333333333');
     (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add('tracked.pdf');
     callback?.(menu, { path: 'tracked.pdf' }, 'file-explorer');
-    expect(titles).toEqual(['Show version history']);
+    expect(items.map(({ title }) => title)).toEqual(['Show version history']);
+  });
+
+  it('the file menu offers Download, history, and a disabled state explanation', async () => {
+    const { plugin, workspaceHandlers } = setup();
+    await plugin.onload();
+    const path = 'manual.pdf';
+    const nodeId = '3'.repeat(32);
+    (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath.set(path, nodeId);
+    (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add(path);
+    const downloadFile = vi.fn(async () => undefined);
+    plugin.syncEngine = {
+      badgeFor: () => ({ badge: 'not-downloaded', detail: 'Not downloaded' }),
+      nodeIdForPath: async () => nodeId,
+      downloadFile,
+    } as unknown as SyncEngine;
+    const records: Array<{ title: string; disabled: boolean; click: () => unknown }> = [];
+    const menu = {
+      addItem: (build: (item: {
+        setTitle(title: string): unknown;
+        setIcon(icon: string): unknown;
+        onClick(callback: () => unknown): unknown;
+        setDisabled(disabled: boolean): unknown;
+      }) => unknown) => {
+        const record = { title: '', disabled: false, click: () => undefined as unknown };
+        const item = {
+          setTitle: (title: string) => { record.title = title; return item; },
+          setIcon: () => item,
+          onClick: (click: () => unknown) => { record.click = click; return item; },
+          setDisabled: (disabled: boolean) => { record.disabled = disabled; return item; },
+        };
+        build(item);
+        records.push(record);
+      },
+    };
+
+    workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
+    expect(records.map(({ title, disabled }) => ({ title, disabled }))).toEqual([
+      { title: 'Download', disabled: false },
+      { title: 'Show version history', disabled: false },
+      { title: 'Not downloaded', disabled: true },
+    ]);
+
+    records[0]?.click();
+    await flush();
+    expect(downloadFile).toHaveBeenCalledExactlyOnceWith(nodeId);
+
+    for (const [badge, detail] of [
+      ['transferring', 'Uploading — 25%'],
+      ['waiting-for-storage', 'Waiting for storage'],
+      ['too-large', 'Too large to sync'],
+      ['not-synced', 'Not synced'],
+      ['needs-attention', 'Needs attention — Document access was revoked'],
+    ] as const) {
+      records.length = 0;
+      plugin.syncEngine = {
+        badgeFor: () => ({ badge, detail }),
+      } as unknown as SyncEngine;
+      workspaceHandlers.get('file-menu')?.(menu, { path: 'other.pdf' }, 'file-explorer');
+      expect(records.map(({ title, disabled }) => ({ title, disabled }))).toEqual([
+        { title: detail, disabled: true },
+      ]);
+    }
+    plugin.syncEngine = null;
   });
 
   it('refreshes tracked file paths after remote rename and delete notifications', async () => {
