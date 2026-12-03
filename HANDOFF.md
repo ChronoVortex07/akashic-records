@@ -52,7 +52,15 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-013 
   Two pending/approved test accounts exist (`Zedong Lin` member, `John Skibidi` pending). Google client is in
   Testing mode: only its listed test users can sign in.
 
-## Milestone 2A (notes sync) — BUILT 2026-12-03, not yet deployed
+## Milestone 2A (notes sync) — BUILT 2026-12-03, merged into local `main` (not pushed), not yet deployed
+
+- Built subagent-driven from `docs/superpowers/plans/2026-12-03-m2a-notes-sync.md`; every task had a Codex task review
+  and fix rounds, then a four-pass final review whose findings were fixed in one wave plus owner-approved residual
+  fixes, each re-checked. The controller's rulings that refined the plan (R1–R52 and the final adjudications) are
+  archived in `/srv/dev/archives/akashic-records-m2a-sdd-ledger-20261203.md`. Known deferral: a revoked note stops
+  showing as an error in the Sync panel once it is closed (fix with milestone 3's sharing UI). Before the beta, verify
+  through the public path that a note larger than 64 KB syncs (test matrix B8): the gateway's `request_body` limit
+  must not apply to the WebSocket.
 
 - The complete notes-sync slice is built and container-tested: vault/tree operations and a filtered per-vault
   change feed; Yjs documents, versions and 30-day trash; 300-second Ed25519 per-note passes and revocation kicks;
