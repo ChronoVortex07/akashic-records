@@ -78,7 +78,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 
   binding/import with backup; version/trash UI; and two-device headless end-to-end coverage. Task 16 measured
   **21.6 ms p95** loopback propagation (21.2 ms after its fix round) across 50 edits.
 
-## Milestone 2B (attachment sync) — merged to local `main` 2026-12-03 (`32c2ad9`), not pushed, deployment pending
+## Milestone 2B (attachment sync) — DEPLOYED 2026-12-04 (`a1391fba50c0`, beta `0.4.0-beta.1`), device check pending
 
 - Non-Markdown vault files sync as immutable whole-file blob versions in resumable 4 MiB HTTPS pieces, with a
   256 MiB default limit, restart-safe transfer state, SHA-256 verification, ranged downloads, newest-arrival wins,
@@ -107,15 +107,17 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 
   incl. two-device attachment tests and log scans; compose safety).
 - Parked (benign): a delegated commit acknowledgement can still be written to the tree after a FileManager is disposed;
   it records a server-confirmed commit and is advance-only by `content_seq`, so it cannot regress newer content.
-- Deployment still needs the owner's approval: back up data, build and roll both services from the same commit,
-  edit/reload the live gateway in place, verify a real piece/range/storage request through Cloudflare, publish
-  `0.4.0-beta.1`, and ask the owner to run test matrix §6 on Android and iPad. Windows and iPhone are skipped by owner
-  ruling.
+- **Deployed 2026-12-04** with the owner's approval: `main` pushed (CI green at `a1391fb`), both images
+  `a1391fba50c0` rolled (schema 4; backup `/srv/dev/archives/akashic-records-pre-m2b-20261204`), the live gateway
+  edited in place (piece route first with 5 MB, 64 KB on every other handle; backup `Caddyfile.bak-20261204-000646`),
+  public-path checks recorded in test matrix §6, BRAT beta `0.4.0-beta.1` published. **Next: the owner's Android +
+  iPad device check (§6 C1–C8).** Windows and iPhone are skipped by owner ruling.
+- CI note: the 2A docs commit's CI run failed on two `test_feed_ws.py` WebSocket tests (CancelledError on the GitHub
+  runner); they passed locally and on the next run. Watch for that flake.
 
 ## Next steps
 
-1. With owner approval, push `main`, deploy the gateway and stack changes, publish beta `0.4.0-beta.1`, and complete
-   the Android + iPad attachment matrix (§6). Then
+1. Complete the Android + iPad attachment matrix (test matrix §6, beta `0.4.0-beta.1`). Then
    begin milestone 3 sharing; milestone 4 is hardening/go-live. Capture sessions and the handwriting evaluation
    are designed afterwards on top of the platform.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the

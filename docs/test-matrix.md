@@ -508,9 +508,22 @@ The full inline stub and assertion programs are preserved in the Task 14 report 
 | 71,680-byte `POST /akashic-records/v2/vaults/x/ops` | 413 | no upstream header | ✅ 64 KB route limit held |
 | 1,024-byte `POST` to the same operations path | 200 | `X-Received-Bytes: 1024` | ✅ ordinary small body passed |
 
-The two throwaway containers and internal network were removed after the run. After deployment, repeat the first
-case as a real authenticated upload through Cloudflare and the gateway, then verify a ranged content download and
-authenticated `GET /v2/storage` before publishing the beta.
+The two throwaway containers and internal network were removed after the run.
+
+**Deployed 2026-12-04** (owner-approved): `knowledge-api` + `akashic-sync` `a1391fba50c0` (schema 4; pre-roll backup
+`/srv/dev/archives/akashic-records-pre-m2b-20261204`, integrity `ok`), live gateway edited in place (inode kept,
+`caddy validate` + `reload`; backup `Caddyfile.bak-20261204-000646`), beta `0.4.0-beta.1` published by Actions
+(`main.js` byte-identical to the local build). Public-path checks through Cloudflare, unauthenticated (an
+authenticated upload, ranged download and `GET /v2/storage` need a signed-in device and are covered by C1–C3 and C7):
+
+| Request through `https://api.chronovortex.dev/akashic-records` | Result | Meaning |
+|---|---|---|
+| 4,194,304-byte `PUT /v2/uploads/<id>/pieces/0` | 401 JSON `auth_missing` | ✅ the full piece crossed Cloudflare and the gateway and reached the app's auth check |
+| 6,000,000-byte `PUT` to the same path | 413 JSON `payload_too_large` (4,259,840) | ✅ refused; the app's Content-Length check answered before Caddy had read 5 MB (both layers refuse) |
+| 71,680-byte `POST /v2/vaults/x/ops` | 413, empty body | ✅ refused by Caddy's 64 KB limit |
+| 1,024-byte `POST /v2/vaults/x/ops` | 401 JSON | ✅ small bodies pass |
+| `GET /v2/storage`, ranged `GET /v2/files/<id>/content`, `DELETE /v2/upload-intents/<id>`, `GET /v2/me` | 401 JSON | ✅ routes deployed and guarded |
+| `GET /healthz`; `/sync` WebSocket upgrade | 200; 101 | ✅ 2A paths unaffected |
 
 | Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
 |---|---|---|---|---|---|---|
