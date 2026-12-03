@@ -310,9 +310,9 @@ class DownloadWidget extends WidgetType {
   }
 }
 
-class PreviewCardWidget extends WidgetType {
-  private controller: PreviewCardController | null = null;
+const livePreviewControllers = new WeakMap<HTMLElement, PreviewCardController>();
 
+class PreviewCardWidget extends WidgetType {
   constructor(
     private readonly match: ResolvedDownload,
     private readonly index: NotDownloadedIndex,
@@ -329,7 +329,7 @@ class PreviewCardWidget extends WidgetType {
 
   override toDOM(view: EditorView): HTMLElement {
     const container = view.dom.ownerDocument.createElement('span');
-    this.controller = new PreviewCardController(
+    const controller = new PreviewCardController(
       container,
       this.match,
       this.index,
@@ -337,13 +337,16 @@ class PreviewCardWidget extends WidgetType {
       this.thumbnailFor,
       this.rerender,
     );
-    this.controller.mount();
+    livePreviewControllers.set(container, controller);
+    controller.mount();
     return container;
   }
 
-  override destroy(): void {
-    this.controller?.dispose();
-    this.controller = null;
+  override destroy(dom: HTMLElement): void {
+    const controller = livePreviewControllers.get(dom);
+    if (controller === undefined) return;
+    livePreviewControllers.delete(dom);
+    controller.dispose();
   }
 
   override ignoreEvent(event: Event): boolean {

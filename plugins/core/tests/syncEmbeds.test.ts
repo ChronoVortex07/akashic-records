@@ -430,6 +430,38 @@ describe('registerDownloadButtons', () => {
 
     expect(revoke).toHaveBeenCalledOnce();
   });
+
+  it('revokes a live-preview thumbnail after an equivalent widget refresh reuses its DOM', async () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    const revoke = vi.fn();
+    fixture.thumbnailFor.mockResolvedValue({ url: 'blob:video', revoke });
+    const view = editorView('Before\n![[Media/video.mp4]]', fixture.extension);
+    await flushPromises();
+    const card = view.dom.querySelector<HTMLElement>('.akashic-preview-card');
+    expect(card).not.toBeNull();
+    const widgetDOM = card!.parentElement as HTMLElement & { cmView?: { widget?: unknown } };
+    const originalWidget = widgetDOM.cmView?.widget;
+    expect(originalWidget).toBeDefined();
+
+    view.dispatch({
+      changes: {
+        from: view.state.doc.toString().indexOf('!'),
+        to: view.state.doc.length,
+        insert: '![](Media/video.mp4)',
+      },
+    });
+
+    expect(view.dom.querySelector('.akashic-preview-card')).toBe(card);
+    expect(widgetDOM.cmView?.widget).not.toBe(originalWidget);
+    index.update([]);
+    expect(view.dom.querySelector('.akashic-preview-card')).toBeNull();
+    await flushPromises();
+    expect(revoke).toHaveBeenCalledOnce();
+    view.destroy();
+    await flushPromises();
+    expect(revoke).toHaveBeenCalledOnce();
+  });
 });
 
 function videoIndex(): NotDownloadedIndex {
