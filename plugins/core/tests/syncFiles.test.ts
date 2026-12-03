@@ -23,6 +23,7 @@ afterEach(() => {
   for (const manager of managers.splice(0)) manager.dispose();
   for (const store of stores.splice(0)) store.close();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 class FakeFilesApi implements FilesApi {
@@ -296,6 +297,158 @@ describe('FileManager', () => {
     expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE);
     expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
     expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it.each(['download', 'remote removal', 'download before start', 'remote removal before start'] as const)(
+    'restart: a remote move with a missing placeholder source preserves an occupied destination through %s',
+    async (next) => {
+      vi.stubGlobal('window', { setTimeout, clearTimeout });
+      const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+      await f.manager.start();
+      f.manager.dispose();
+      await f.vault.trash('asset.bin'); // Removed while the app was closed: no vault event.
+      await f.vault.writeBinary('moved.bin', bytes(''));
+      f.manager = f.makeManager();
+      Object.assign(f.manager, { started: false });
+      const tree = new TreeSync({
+        api: { getTree: vi.fn(), applyOps: vi.fn().mockRejectedValue(networkError()) }, store: f.store, adapter: f.vault,
+        vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100,
+        docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() },
+      });
+      try {
+        await tree.start();
+        f.deps.nodes = () => tree.trackedNodes();
+        f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
+        f.recordCommitted.mockImplementation((id, content) => tree.recordFileCommitted(id, content));
+        await f.manager.refreshStorage(); // Load ownership before TreeSync advances placement.
+        const node = f.nodes.get(FILE)!;
+        await tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE, node: {
+          id: FILE, parent_id: null, name: 'moved.bin', kind: 'file', revision: 2, text_sha256: null,
+          content: { version_id: VERSION, sha256: node.syncedSha256!, size: node.contentSize!, seq: 1 },
+        } }], false, 2);
+        expect(f.vault.calls.some((call) => call.method === 'rename' && call.from === 'asset.bin')).toBe(false);
+        expect(f.manager.isPlaceholder('moved.bin')).toBe(false);
+        expect(f.manager.status().placeholders).toEqual([]);
+        if (!next.endsWith('before start')) {
+          await f.manager.start();
+          expect.soft(f.vault.binary('moved (from iPad).bin')).toEqual(bytes(''));
+          expect.soft(f.manager.isPlaceholder('moved (from iPad).bin')).toBe(false);
+        }
+        if (next.startsWith('download')) {
+          await f.manager.download(FILE);
+          expect(f.vault.binary('moved.bin')).toEqual(bytes('large'));
+        }
+        await tree.applyRemotePage([{ seq: 3, kind: 'node.removed', node_id: FILE, node: null }], false, 3);
+        await idle(f.manager);
+        expect(f.vault.binary('moved (from iPad).bin')).toEqual(bytes(''));
+        expect(f.vault.calls.some((call) => call.method === 'deleteFile' && call.path === 'moved (from iPad).bin')).toBe(false);
+      } finally { tree.dispose(); }
+    },
+  );
+
+  it.each(['new', 'recreation', 'upgrade'] as const)(
+    '%s: completing creation never assigns ownership to an unrelated new node path', async (origin) => {
+      const f = await fixture({ remote: 'large', mobile: true, threshold: 0, legacy: origin === 'upgrade' });
+      if (origin === 'recreation') {
+        await f.manager.start();
+        f.manager.dispose();
+        await f.vault.trash('asset.bin');
+        f.manager = f.makeManager();
+      }
+      await f.vault.writeBinary('moved.bin', bytes(''));
+      const create = f.vault.createEmptyFile.bind(f.vault);
+      vi.spyOn(f.vault, 'createEmptyFile').mockImplementationOnce(async (path) => {
+        const created = await create(path);
+        // Tree placement can advance while createEmptyFile is still settling.
+        f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path: 'moved.bin', name: 'moved.bin' });
+        return created;
+      });
+      await f.manager.start();
+      expect.soft(f.vault.binary('moved (from iPad).bin')).toEqual(bytes(''));
+      await f.manager.download(FILE);
+      await f.manager.beforeRemoteRemoval(FILE);
+      expect(f.vault.binary('moved (from iPad).bin')).toEqual(bytes(''));
+    },
+  );
+
+  it('startup recreation does not reclaim a user file appearing after the missing-path check', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    f.manager.dispose();
+    await f.vault.trash('asset.bin');
+    f.manager = f.makeManager();
+    const stat = f.vault.stat.bind(f.vault);
+    vi.spyOn(f.vault, 'stat').mockImplementationOnce(async (path) => {
+      const missing = await stat(path);
+      await f.vault.writeBinary(path, bytes(''));
+      return missing;
+    });
+    await f.manager.start();
+    expect.soft(f.vault.binary('asset (from iPad).bin')).toEqual(bytes(''));
+    await f.manager.download(FILE);
+    await f.manager.beforeRemoteRemoval(FILE);
+    expect(f.vault.binary('asset (from iPad).bin')).toEqual(bytes(''));
+  });
+
+  it.each([false, true])('a verified placeholder rename retains ownership across restart (folder=%s)', async (folder) => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    if (folder) f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path: 'Media/asset.bin' });
+    await f.manager.start();
+    const from = folder ? 'Media' : 'asset.bin';
+    const to = folder ? 'Moved' : 'moved.bin';
+    const path = folder ? 'Moved/asset.bin' : to;
+    await f.vault.rename(from, to);
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path });
+    await idle(f.manager);
+    expect(f.manager.isPlaceholder(path)).toBe(true);
+    f.manager.dispose();
+    f.manager = f.makeManager();
+    await f.manager.start();
+    expect(f.manager.isPlaceholder(path)).toBe(true);
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+    await f.manager.beforeRemoteRemoval(FILE);
+    expect(await f.vault.stat(path)).toBeNull();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('a delayed rename echo cannot move ownership of a new placeholder at the old path (restart=%s)', async (restart) => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.vault.rename('asset.bin', 'moved.bin');
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path: 'moved.bin', name: 'moved.bin' });
+    await f.manager.download(FILE);
+    await f.vault.writeBinary('moved.bin', bytes('')); // Now an ordinary downloaded file.
+    if (restart) {
+      f.manager.dispose();
+      f.manager = f.makeManager();
+      await f.manager.refreshStorage();
+    }
+    f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'asset.bin', name: 'asset.bin' });
+    await f.manager.fileContentChanged(OTHER);
+    await idle(f.manager);
+    expect(f.manager.isPlaceholder('asset.bin')).toBe(true);
+    f.vault.emit({ type: 'rename', oldPath: 'asset.bin', path: 'moved.bin', kind: 'file' });
+    await idle(f.manager);
+    expect(f.manager.isPlaceholder('asset.bin')).toBe(true);
+    expect(f.manager.isPlaceholder('moved.bin')).toBe(false);
+  });
+
+  it.each(['download', 'remote removal'] as const)('a stale rename echo after restart cannot claim an occupied destination for %s', async (next) => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    f.manager.dispose();
+    await f.vault.trash('asset.bin');
+    await f.vault.writeBinary('moved.bin', bytes(''));
+    f.manager = f.makeManager();
+    await f.manager.refreshStorage();
+    f.vault.emit({ type: 'rename', oldPath: 'asset.bin', path: 'moved.bin', kind: 'file' });
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path: 'moved.bin', name: 'moved.bin' });
+    await idle(f.manager);
+    expect.soft(f.manager.isPlaceholder('moved.bin')).toBe(false);
+    if (next === 'download') await f.manager.download(FILE);
+    else await f.manager.start();
+    await f.manager.beforeRemoteRemoval(FILE);
+    expect(f.vault.binary('moved (from iPad).bin')).toEqual(bytes(''));
   });
 
   it('an empty server version is downloaded, not placeheld', async () => {

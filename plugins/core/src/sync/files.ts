@@ -1,7 +1,7 @@
 import { newId } from '@akashic-records/sync-shared';
 
 import type { Clock } from '../client/connection';
-import type { VaultAdapter } from './adapter';
+import type { LocalChange, VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
 import type { CommitResponse, FileContent } from './contract';
 import { sha256Bytes } from './hash';
@@ -69,10 +69,17 @@ export interface FileManagerDeps {
 interface HookJob { nodeId: string; kind: 'local' | 'remote' | 'removed' }
 interface Job { nodeId: string; direction: 'up' | 'down' }
 interface DiskSnapshot { data: Uint8Array | null; sha256: string; size: number; mtime: number; path: string }
+// Stored with FileState (the store preserves extra fields). Older completed rows
+// without an exact creation path must use occupied-path recovery, just like pending rows.
+interface OwnedFileState extends FileState { placeholderPath?: string }
+interface PlaceholderOwner { path: string }
 
 /** Owns attachment bytes. TreeSync owns paths and forwards vault events to localChanged. */
 export class FileManager implements FileHooks {
-  private readonly states = new Map<string, FileState>();
+  private readonly states = new Map<string, OwnedFileState>();
+  private readonly placeholderOwners = new Map<string, PlaceholderOwner>();
+  private readonly initialDeletes: Array<Pick<LocalChange, 'path' | 'kind'>> = [];
+  private readonly stopOwnershipTracking: () => void;
   private readonly uploads = new Map<string, Transfer>();
   private readonly jobs: Job[] = [];
   private readonly uploadFailures = new Map<string, number>();
@@ -81,6 +88,7 @@ export class FileManager implements FileHooks {
   private activeJob: Job | null = null;
   private tail: Promise<void> = Promise.resolve();
   private loaded = false;
+  private loading: Promise<void> | null = null;
   private started = false;
   private needsReconciliation = false;
   private disposed = false;
@@ -94,7 +102,100 @@ export class FileManager implements FileHooks {
   private quotaNotified = false;
   private serverMaxBytes = Infinity;
 
-  constructor(private readonly deps: FileManagerDeps) {}
+  constructor(private readonly deps: FileManagerDeps) {
+    // TreeSync can advance a path without moving a file. Observe actual adapter
+    // renames instead; this also works before start() and without a vault echo.
+    const adapter = deps.adapter;
+    const rename = adapter.rename.bind(adapter);
+    const echoes: Array<{ from: string; to: string }> = [];
+    const trackedRename = async (from: string, to: string): Promise<void> => {
+      if (this.disposed) { await rename(from, to); return; }
+      await this.load();
+      const moved = new Map<PlaceholderOwner, string>();
+      for (const [nodeId, owner] of this.placeholderOwners) {
+        if (owner.path !== from && !owner.path.startsWith(`${from}/`)) continue;
+        if (await adapter.stat(owner.path) !== null) moved.set(owner, owner.path);
+        else this.placeholderOwners.delete(nodeId);
+      }
+      const echo = { from, to };
+      echoes.push(echo);
+      try { await this.mutate(() => rename(from, to)); }
+      catch (error: unknown) {
+        const index = echoes.indexOf(echo);
+        if (index >= 0) echoes.splice(index, 1);
+        throw error;
+      }
+      if (this.disposed) return;
+      for (const [owner, path] of moved) {
+        if (owner.path === path) owner.path = `${to}${path.slice(from.length)}`;
+      }
+      this.persistOwnership();
+    };
+    adapter.rename = trackedRename;
+    const off = adapter.onChange((change) => {
+      if (this.disposed) return;
+      if (change.type === 'rename') {
+        const index = echoes.findIndex((echo) => echo.from === change.oldPath && echo.to === change.path);
+        if (index >= 0) { echoes.splice(index, 1); return; }
+      }
+      // Actual local renames carry ownership too. Never infer one from nodes().
+      this.observePlaceholderChange(change);
+    });
+    this.stopOwnershipTracking = () => {
+      off();
+      if (adapter.rename === trackedRename) adapter.rename = rename;
+    };
+  }
+
+  private observePlaceholderChange(change: LocalChange): void {
+    if (change.type !== 'rename' && change.type !== 'delete') return;
+    if (change.type === 'rename') {
+      void this.run(async () => {
+        for (const [nodeId, owner] of this.placeholderOwners) {
+          const from = owner.path;
+          if (from !== change.oldPath && !(change.kind === 'folder' && from.startsWith(`${change.oldPath}/`))) continue;
+          const to = `${change.path}${from.slice(change.oldPath.length)}`;
+          // A delayed echo may refer to an earlier occupant of this path, even
+          // across restart. It cannot move a placeholder that is still at source.
+          if (await this.deps.adapter.stat(from) !== null || await this.deps.adapter.stat(to) === null) continue;
+          if (this.placeholderOwners.get(nodeId) === owner && owner.path === from) owner.path = to;
+        }
+        await this.saveOwnership();
+      }).catch(() => this.scheduleRetry());
+      return;
+    }
+    const from = change.path;
+    if (!this.loaded) this.initialDeletes.push(change);
+    for (const [nodeId, owner] of this.placeholderOwners) {
+      if (owner.path !== from && !(change.kind === 'folder' && owner.path.startsWith(`${from}/`))) continue;
+      this.placeholderOwners.delete(nodeId);
+    }
+    this.persistOwnership();
+  }
+
+  private persistOwnership(): void {
+    // Do not await our serial queue from a rename: splitOccupied already runs in it.
+    void this.run(() => this.saveOwnership()).catch(() => this.scheduleRetry());
+  }
+
+  private async saveOwnership(): Promise<void> {
+    for (const state of this.states.values()) {
+      if (state.status !== 'placeholder') continue;
+      const path = this.placeholderOwners.get(state.nodeId)?.path;
+      if (path !== state.placeholderPath) await this.saveState(state);
+    }
+  }
+
+  private ownsPlaceholder(node: LocalNode): boolean {
+    return this.states.get(node.id)?.status === 'placeholder' &&
+      this.placeholderOwners.get(node.id)?.path === node.path;
+  }
+
+  private stateFor(node: LocalNode): FileState | undefined {
+    const state = this.states.get(node.id);
+    return state?.status === 'placeholder' && !this.ownsPlaceholder(node)
+      ? { ...state, status: 'placeholder-pending' } : state;
+  }
 
   start(): Promise<void> {
     this.started = true;
@@ -122,6 +223,7 @@ export class FileManager implements FileHooks {
     this.clearQuotaTimer();
     this.progress = null;
     this.placeholderDeletes.clear();
+    this.stopOwnershipTracking();
   }
 
   fileCreatedLocally(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
@@ -144,6 +246,7 @@ export class FileManager implements FileHooks {
   }
 
   private async flushHooks(): Promise<void> {
+    await this.saveOwnership();
     while (this.hooks.length > 0 && !this.disposed) {
       const hook = this.hooks[0]!;
       if (hook.kind === 'removed') await this.forget(hook.nodeId);
@@ -160,6 +263,7 @@ export class FileManager implements FileHooks {
     await this.deleteUpload(nodeId);
     await this.mutate(() => this.deps.store.deleteFileState(nodeId));
     this.states.delete(nodeId);
+    this.placeholderOwners.delete(nodeId);
     this.removeJobs(nodeId);
     this.deps.onStatus();
   }
@@ -170,9 +274,9 @@ export class FileManager implements FileHooks {
     await this.run(async () => {
       const node = this.node(nodeId);
       if (!node) return;
-      if (this.states.get(nodeId)?.status === 'placeholder') {
+      if (this.ownsPlaceholder(node)) {
         const stat = await this.deps.adapter.stat(node.path);
-        if (stat?.size === 0 && this.node(nodeId)?.path === node.path) {
+        if (stat?.size === 0 && this.node(nodeId)?.path === node.path && this.ownsPlaceholder(node)) {
           // No awaited operation between the empty-file guard and permanent deletion.
           // Any abandoned transfer is cancelled by the durable removal hook afterward.
           this.placeholderDeletes.add(node.path);
@@ -254,7 +358,8 @@ export class FileManager implements FileHooks {
   isPlaceholder(path: string): boolean {
     if (this.disposed) return false;
     return [...this.states.values()].some((state) =>
-      state.status === 'placeholder' && this.node(state.nodeId)?.path === path);
+      state.status === 'placeholder' && this.placeholderOwners.get(state.nodeId)?.path === path &&
+      this.node(state.nodeId)?.path === path);
   }
 
   /** Consume at vault-event arrival, before TreeSync's removal bookkeeping can fail. */
@@ -291,7 +396,7 @@ export class FileManager implements FileHooks {
     for (const state of this.states.values()) {
       const node = this.node(state.nodeId);
       if (!node) continue;
-      if (state.status === 'placeholder' && state.versionId !== null) {
+      if (this.ownsPlaceholder(node) && state.versionId !== null) {
         placeholders.push({ nodeId: node.id, path: node.path, size: state.size, versionId: state.versionId });
       }
       if (state.status === 'too-large') tooLarge.add(node.path);
@@ -343,7 +448,24 @@ export class FileManager implements FileHooks {
 
   private async load(): Promise<void> {
     if (this.loaded) return;
-    for (const state of await this.deps.store.fileStates()) this.states.set(state.nodeId, state);
+    this.loading ??= this.loadState().catch((error: unknown) => { this.loading = null; throw error; });
+    await this.loading;
+  }
+
+  private async loadState(): Promise<void> {
+    for (const state of await this.deps.store.fileStates() as OwnedFileState[]) {
+      this.states.set(state.nodeId, state);
+      const path = state.placeholderPath;
+      if (state.status === 'placeholder' && typeof path === 'string' &&
+          !this.initialDeletes.some((change) => path === change.path ||
+            change.kind === 'folder' && path.startsWith(`${change.path}/`))) {
+        const owner = { path };
+        this.placeholderOwners.set(state.nodeId, owner);
+        // Do this before any later rename can carry the recovered ownership. A
+        // persisted row alone cannot prove that a missing source moved to a user file.
+        if (await this.deps.adapter.stat(owner.path) === null) this.placeholderOwners.delete(state.nodeId);
+      }
+    }
     const transfers = await this.deps.store.transfers();
     transfers.sort((a, b) => a.queuedAt - b.queuedAt || a.nodeId.localeCompare(b.nodeId));
     for (const transfer of transfers) {
@@ -352,6 +474,7 @@ export class FileManager implements FileHooks {
       this.addJob(transfer.nodeId, 'up');
     }
     this.loaded = true;
+    this.initialDeletes.length = 0;
   }
 
   private node(nodeId: string): LocalNode | null {
@@ -360,8 +483,15 @@ export class FileManager implements FileHooks {
   }
 
   private async saveState(state: FileState): Promise<void> {
-    await this.mutate(() => this.deps.store.putFileState(state));
-    this.states.set(state.nodeId, state);
+    const stored: OwnedFileState = { ...state };
+    delete stored.placeholderPath;
+    if (state.status === 'placeholder') {
+      const owner = this.placeholderOwners.get(state.nodeId);
+      if (owner) stored.placeholderPath = owner.path;
+      else stored.status = 'placeholder-pending';
+    } else this.placeholderOwners.delete(state.nodeId);
+    await this.mutate(() => this.deps.store.putFileState(stored));
+    this.states.set(state.nodeId, stored);
     this.deps.onStatus();
   }
 
@@ -377,11 +507,12 @@ export class FileManager implements FileHooks {
     if (!node || this.disposed) return;
     // The durable queue proves ownership of an unsent local file even before its first FileState.
     if (this.uploads.has(nodeId)) { this.addJob(nodeId, 'up'); return; }
-    const state = this.states.get(nodeId);
+    const state = this.stateFor(node);
     const content = contentOf(node);
     const stat = await this.deps.adapter.stat(node.path);
     if (this.disposed) return;
     if (stat === null) {
+      this.placeholderOwners.delete(nodeId);
       if (remote) await this.queueDownload(node, true);
       return;
     }
@@ -459,7 +590,7 @@ export class FileManager implements FileHooks {
   }
 
   private async markTooLarge(node: LocalNode, stat: { mtime: number; size: number }): Promise<void> {
-    const state = this.states.get(node.id);
+    const state = this.stateFor(node);
     await this.saveState({
       nodeId: node.id, versionId: state?.versionId ?? null, sha256: state?.sha256 ?? null,
       mtime: stat.mtime, size: stat.size, status: 'too-large', pinned: state?.pinned ?? false,
@@ -527,7 +658,7 @@ export class FileManager implements FileHooks {
   private async queueDownload(node: LocalNode, missing = false): Promise<void> {
     const content = contentOf(node);
     if (content === null || this.uploads.has(node.id) || this.disposed) return;
-    const state = this.states.get(node.id);
+    const state = this.stateFor(node);
     if (!missing && state?.versionId === content.version_id && state.sha256 === content.sha256 &&
         (state.status === 'synced' || state.status === 'too-large')) return;
     if (!this.shouldDownload(content, state)) {
@@ -543,13 +674,13 @@ export class FileManager implements FileHooks {
   }
 
   private async materializePlaceholder(node: LocalNode): Promise<void> {
-    const state = this.states.get(node.id);
+    const state = this.stateFor(node);
     const stat = await this.deps.adapter.stat(node.path);
     if (this.disposed) return;
     if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
     if (stat !== null) {
-      if (state?.status === 'placeholder' && stat.size === 0) {
-        await this.saveState({ ...remoteState(node, state.pinned), status: 'placeholder', mtime: stat.mtime });
+      if (this.ownsPlaceholder(node) && stat.size === 0) {
+        await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder', mtime: stat.mtime });
       } else {
         // A pending row (including a migrated v6 row) proves intent, not ownership.
         // Even an empty occupied path must be linked or preserved beside.
@@ -559,12 +690,17 @@ export class FileManager implements FileHooks {
     }
     await this.saveState(remoteState(node, state?.pinned ?? false));
     if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
-    const created = await this.mutate(() => this.deps.adapter.createEmptyFile(node.path));
+    const owner = { path: node.path };
+    this.placeholderOwners.set(node.id, owner);
+    let created: boolean;
+    try { created = await this.mutate(() => this.deps.adapter.createEmptyFile(node.path)); }
+    catch (error: unknown) { this.placeholderOwners.delete(node.id); throw error; }
     if (created) {
       await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder' });
       // A writer may have filled it during creation; handle those bytes as a same-node edit.
       await this.reconcile(node.id, false);
     } else {
+      this.placeholderOwners.delete(node.id);
       if (await this.deps.adapter.stat(node.path) === null) throw new Error('Occupied attachment path is unavailable');
       await this.reconcile(node.id, true);
     }
@@ -670,7 +806,7 @@ export class FileManager implements FileHooks {
       const disk = await this.readDisk(nodeId, this.maxBytes(), true);
       if (this.disposed) return;
       if (!disk) { await this.deleteUpload(nodeId, true); return; }
-      const previous = this.states.get(nodeId);
+      const previous = this.stateFor(node);
       if (previous?.status === 'placeholder' && disk.size === 0) {
         await this.deleteUpload(nodeId, true);
         return;
@@ -773,7 +909,7 @@ export class FileManager implements FileHooks {
       const content = node && contentOf(node);
       if (!node || !content || this.uploads.has(nodeId)) return;
       // The descriptor may have changed while an earlier version's ranges were in flight.
-      if (!this.shouldDownload(content, this.states.get(nodeId))) {
+      if (!this.shouldDownload(content, this.stateFor(node))) {
         await this.materializePlaceholder(node);
         return;
       }
@@ -824,8 +960,8 @@ export class FileManager implements FileHooks {
       if (this.node(node.id)?.path !== node.path) return false;
       const stat = await this.deps.adapter.stat(node.path);
       if (this.disposed) return false;
-      if (stat === null) return true;
-      const state = this.states.get(node.id);
+      if (stat === null) { this.placeholderOwners.delete(node.id); return true; }
+      const state = this.stateFor(node);
       if (state?.status === 'placeholder' && stat.size === 0) return true;
       if (state?.status === 'synced' && sameStat(stat, state)) return true;
       if (stat.size > this.maxBytes()) {
