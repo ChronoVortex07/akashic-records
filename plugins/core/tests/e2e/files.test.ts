@@ -21,6 +21,7 @@ import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
 import { sha256Bytes } from '../../src/sync/hash';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../../src/sync/store';
+import type { ThumbnailRenderer } from '../../src/sync/thumbnailRenderer';
 import { deferred } from '../helpers';
 import { seedLegacyStore } from '../legacyStore';
 import { TreeSync } from '../../src/sync/tree';
@@ -38,6 +39,9 @@ const LOG_CANARY_PATH = `${LOG_CANARY_FOLDER}/${LOG_CANARY_NAME}`;
 const LOG_CANARY_BYTES = new TextEncoder().encode(
   '\u0089PNG\r\n\u001a\nAR_LOG_CANARY_FILE_BYTES_2e6f',
 );
+const FAKE_THUMBNAIL_JPEG = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xe0, 0x41, 0x6b, 0x61, 0x73, 0x68, 0x69, 0x63,
+]);
 
 const fetchTransport: HttpTransport = async (request) => {
   try {
@@ -136,6 +140,7 @@ interface RuntimeOptions {
   legacy?: { nodes: LocalNode[]; cursor: number };
   isMobile?: boolean;
   mobileDownloadMb?: () => number | null;
+  createThumbnailRenderer?: () => ThumbnailRenderer;
 }
 
 const runtimes: Runtime[] = [];
@@ -290,27 +295,208 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     );
   }, TEST_TIMEOUT);
 
-  it('a mobile device keeps a large file as a placeholder until asked', async () => {
+  it('a large file becomes a 0-byte placeholder on B and is never uploaded', async () => {
     const fixture = await createFixture({
       b: { isMobile: true, mobileDownloadMb: () => 1 },
     });
-    const path = 'mobile-on-demand.mp4';
+    const path = 'mobile-placeholder.mp4';
     const data = patternedBytes(2 * 1024 * 1024, 41);
+    const startUpload = vi.spyOn(fixture.b.auth.api, 'startUpload');
+    try {
+      await fixture.a.vault.writeBinary(path, data);
+      const node = await waitForCommittedFile(fixture.a, path);
+      await waitForPlaceholder(fixture.b, node.id);
+      await (fixture.b.engine as unknown as { changeTail: Promise<void> }).changeTail;
+
+      expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
+      expect(fixture.b.vault.binary(path)).toEqual(new Uint8Array());
+      expect(await fixture.b.store.transfers()).toEqual([]);
+      expect(startUpload).not.toHaveBeenCalled();
+      expect((await fixture.a.auth.api.listFileVersions(node.id)).versions).toHaveLength(1);
+    } finally {
+      startUpload.mockRestore();
+    }
+  }, TEST_TIMEOUT);
+
+  it('B opening the placeholder downloads the real bytes', async () => {
+    const fixture = await createFixture({
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const path = 'mobile-open.mp4';
+    const data = patternedBytes(2 * 1024 * 1024, 43);
     await fixture.a.vault.writeBinary(path, data);
     const node = await waitForCommittedFile(fixture.a, path);
-    await waitFor(
-      () => fixture.b.engine.getStatus().files.placeholders.some((file) => file.nodeId === node.id),
-      'mobile device did not defer the large attachment',
-    );
+    await waitForPlaceholder(fixture.b, node.id);
 
-    expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
-    expect(fixture.b.vault.binary(path)).toEqual(new Uint8Array());
-    await fixture.b.engine.downloadFile(node.id);
+    await expect(fixture.b.engine.openPlaceholder(path)).resolves.toBe('downloaded');
     await waitForFile(fixture.b, path, data);
     await waitFor(
       () => fixture.b.engine.getStatus().files.placeholders.length === 0,
-      'downloaded mobile attachment remained listed as not downloaded',
+      'opened mobile attachment remained a placeholder',
     );
+    expect((await fixture.b.store.fileStates()).find((state) => state.nodeId === node.id))
+      .toMatchObject({ status: 'synced', pinned: true });
+  }, TEST_TIMEOUT);
+
+  it('renaming and deleting a placeholder on B syncs to A', async () => {
+    const fixture = await createFixture({
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const path = 'placeholder-tree.bin';
+    const renamedPath = 'placeholder-renamed.bin';
+    const data = patternedBytes(2 * 1024 * 1024, 47);
+    const applyOps = vi.spyOn(fixture.b.auth.api, 'applyOps');
+    try {
+      await fixture.a.vault.writeBinary(path, data);
+      const node = await waitForCommittedFile(fixture.a, path);
+      await waitForPlaceholder(fixture.b, node.id);
+
+      await fixture.b.vault.rename(path, renamedPath);
+      fixture.b.vault.emit({ type: 'rename', oldPath: path, path: renamedPath, kind: 'file' });
+      await waitForFile(fixture.a, renamedPath, data);
+      expect(await fixture.a.vault.stat(path)).toBeNull();
+      expect(await fixture.b.vault.stat(renamedPath)).toMatchObject({ size: 0 });
+      expect((await fileNode(fixture.a, renamedPath))?.id).toBe(node.id);
+
+      await fixture.b.vault.trash(renamedPath);
+      fixture.b.vault.emit({ type: 'delete', path: renamedPath, kind: 'file' });
+      await waitFor(
+        async () => await fixture.a.vault.stat(renamedPath) === null,
+        'placeholder delete on B did not reach device A',
+      );
+      await waitFor(
+        async () => (await fixture.a.auth.api.listTrash(fixture.a.binding.vaultId)).entries
+          .some((entry) => entry.node_id === node.id),
+        'placeholder delete on B did not reach server trash',
+      );
+
+      const operations = applyOps.mock.calls.flatMap(([, ops]) => ops);
+      expect(operations).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'rename', node_id: node.id, name: renamedPath }),
+        expect.objectContaining({ type: 'delete', node_id: node.id }),
+      ]));
+    } finally {
+      applyOps.mockRestore();
+    }
+  }, TEST_TIMEOUT);
+
+  it('writing content into a placeholder on B creates a second version of the same node', async () => {
+    const fixture = await createFixture({
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const path = 'filled-placeholder.bin';
+    const original = patternedBytes(2 * 1024 * 1024, 59);
+    const replacement = new TextEncoder().encode('content written into the mobile placeholder');
+    const originalHash = await sha256Bytes(original);
+    const replacementHash = await sha256Bytes(replacement);
+    await fixture.a.vault.writeBinary(path, original);
+    const node = await waitForCommittedFile(fixture.a, path);
+    await waitForPlaceholder(fixture.b, node.id);
+    expect((await fixture.a.auth.api.listFileVersions(node.id)).versions).toHaveLength(1);
+
+    await fixture.b.vault.writeBinary(path, replacement);
+    await waitFor(
+      async () => (await fileNode(fixture.a, path))?.content?.sha256 === replacementHash,
+      'content written into B placeholder did not commit on the same server node',
+    );
+    await waitForFile(fixture.a, path, replacement);
+
+    const current = await fileNode(fixture.a, path);
+    const versions = await fixture.a.auth.api.listFileVersions(node.id);
+    expect(current?.id).toBe(node.id);
+    expect(versions.versions).toHaveLength(2);
+    expect(versions.versions.map(({ sha256 }) => sha256)).toEqual(
+      expect.arrayContaining([originalHash, replacementHash]),
+    );
+    expect((await fixture.a.auth.api.getTree(fixture.a.binding.vaultId)).nodes
+      .filter((candidate) => candidate.kind === 'file' && candidate.name === path)).toHaveLength(1);
+  }, TEST_TIMEOUT);
+
+  it("A's commit uploads a thumbnail that B can fetch while offline after prefetch", async () => {
+    const render = vi.fn(async () => ({ data: FAKE_THUMBNAIL_JPEG, type: 'image/jpeg' as const }));
+    const fixture = await createFixture({
+      a: { createThumbnailRenderer: () => ({ render }) },
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const path = 'thumbnail-prefetch.png';
+    const data = patternedBytes(2 * 1024 * 1024, 61);
+    await fixture.b.engine.stop();
+
+    await fixture.a.vault.writeBinary(path, data);
+    const node = await waitForCommittedFile(fixture.a, path);
+    const versionId = node.content?.version_id;
+    if (versionId === undefined) throw new Error('thumbnail fixture did not commit a version');
+    await waitFor(
+      async () => equalOptionalBytes(
+        await fixture.a.auth.api.getThumbnail(node.id, versionId),
+        FAKE_THUMBNAIL_JPEG,
+      ),
+      'device A did not upload its rendered thumbnail',
+    );
+    expect(render).toHaveBeenCalledWith({ path, bytes: null, extension: 'png' });
+
+    const getThumbnail = vi.spyOn(fixture.b.auth.api, 'getThumbnail');
+    try {
+      await fixture.b.engine.start(fixture.b.binding);
+      await waitForPlaceholder(fixture.b, node.id);
+      await waitFor(
+        async () => equalOptionalBytes(
+          (await fixture.b.store.thumbnail(versionId))?.data ?? null,
+          FAKE_THUMBNAIL_JPEG,
+        ),
+        'device B did not prefetch the thumbnail',
+      );
+      expect(getThumbnail).toHaveBeenCalledWith(node.id, versionId);
+
+      getThumbnail.mockClear();
+      getThumbnail.mockRejectedValue(new NetworkError('injected offline thumbnail request'));
+      const thumbnail = await fixture.b.engine.thumbnailFor(node.id, versionId);
+      if (thumbnail === null) throw new Error('prefetched thumbnail was unavailable offline');
+      try {
+        const response = await fetch(thumbnail.url);
+        expect(response.headers.get('content-type')).toBe('image/jpeg');
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(FAKE_THUMBNAIL_JPEG);
+        expect(getThumbnail).not.toHaveBeenCalled();
+      } finally {
+        thumbnail.revoke();
+      }
+    } finally {
+      getThumbnail.mockRestore();
+    }
+  }, TEST_TIMEOUT);
+
+  it("a remote delete removes B's placeholder outright", async () => {
+    const fixture = await createFixture({
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const path = 'remote-placeholder-delete.bin';
+    const data = patternedBytes(2 * 1024 * 1024, 73);
+    await fixture.a.vault.writeBinary(path, data);
+    const node = await waitForCommittedFile(fixture.a, path);
+    await waitForPlaceholder(fixture.b, node.id);
+    const applyOps = vi.spyOn(fixture.b.auth.api, 'applyOps');
+    try {
+      await fixture.a.vault.trash(path);
+      fixture.a.vault.emit({ type: 'delete', path, kind: 'file' });
+      await waitFor(
+        async () => await fixture.b.vault.stat(path) === null,
+        'remote delete did not remove device B placeholder',
+      );
+      await waitFor(
+        async () => (await fixture.a.auth.api.listTrash(fixture.a.binding.vaultId)).entries
+          .some((entry) => entry.node_id === node.id),
+        'remote delete did not reach server trash',
+      );
+      await (fixture.b.engine as unknown as { changeTail: Promise<void> }).changeTail;
+
+      expect(fixture.b.vault.calls.filter((call) => call.method === 'deleteFile' && call.path === path))
+        .toEqual([{ method: 'deleteFile', path }]);
+      expect(fixture.b.vault.calls.some((call) => call.method === 'trash' && call.path === path)).toBe(false);
+      expect(applyOps.mock.calls.flatMap(([, ops]) => ops)
+        .some((operation) => operation.type === 'delete' && operation.node_id === node.id)).toBe(false);
+    } finally {
+      applyOps.mockRestore();
+    }
   }, TEST_TIMEOUT);
 
   it('deleting a file trashes it on the other device and restoring brings it back', async () => {
@@ -408,7 +594,7 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
         'over-quota upload was not refused',
       );
 
-      expect(fixture.a.engine.getStatus().files.quotaBlocked).toEqual({ path, owner: 'you' });
+      expect(fixture.a.engine.getStatus().files.quotaBlocked).toMatchObject({ path, owner: 'you' });
       expect(await fixture.b.vault.stat(path)).toBeNull();
       expect(noticeMessages().some((message) =>
         message.includes(`${path} was not uploaded: your storage is full`))).toBe(true);
@@ -625,7 +811,7 @@ async function bindRuntime(
     adapter: vault,
     deviceName: auth.capabilities.auth.device_name,
     deviceSessionId: auth.capabilities.auth.device_session_id,
-    createThumbnailRenderer: () => ({ render: async () => null }),
+    createThumbnailRenderer: options.createThumbnailRenderer ?? (() => ({ render: async () => null })),
     openFeedSocket: (url, protocols) => new WebSocket(url, protocols) as unknown as WebSocketLike,
     createDocSocket: (url) => new HocuspocusProviderWebsocket({
       url,
@@ -666,6 +852,13 @@ async function waitForCommittedFile(runtime: Runtime, path: string): Promise<Nod
   return node!;
 }
 
+async function waitForPlaceholder(runtime: Runtime, nodeId: string): Promise<void> {
+  await waitFor(
+    () => runtime.engine.getStatus().files.placeholders.some((file) => file.nodeId === nodeId),
+    `mobile device did not create a placeholder for ${nodeId}`,
+  );
+}
+
 async function fileNode(runtime: Runtime, path: string): Promise<NodeView | undefined> {
   const tree = await runtime.auth.api.getTree(runtime.binding.vaultId);
   return tree.nodes.find((node) => node.kind === 'file' && nodePath(tree.nodes, node) === path);
@@ -701,6 +894,10 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
     if (left[index] !== right[index]) return false;
   }
   return true;
+}
+
+function equalOptionalBytes(left: Uint8Array | null, right: Uint8Array): boolean {
+  return left !== null && equalBytes(left, right);
 }
 
 function patternedBytes(size: number, seed: number): Uint8Array {
