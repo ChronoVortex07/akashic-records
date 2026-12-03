@@ -65,6 +65,12 @@ SYNC_MODELS: dict[str, type[BaseModel]] = {
 }
 SYNC_VALID = sorted((CONTRACTS / "examples" / "sync").glob("*.json"))
 SYNC_INVALID = sorted((CONTRACTS / "examples" / "sync" / "invalid").glob("*.json"))
+OP_SPECIFIC_INVALID = {
+    "TreeOp--create-null-required-fields.json",
+    "TreeOp--rename-null-expected-revision.json",
+    "TreeOp--move-null-expected-revision.json",
+    "TreeOp--delete-null-expected-revision.json",
+}
 
 
 def _model_for(path: Path) -> type[BaseModel]:
@@ -79,6 +85,7 @@ def test_fixture_sets_cover_every_schema() -> None:
 def test_sync_fixture_sets_cover_every_sync_schema() -> None:
     assert {p.name.split("--")[0] for p in SYNC_VALID} == set(SYNC_MODELS)
     assert {p.name.split("--")[0] for p in SYNC_INVALID} == set(SYNC_MODELS)
+    assert OP_SPECIFIC_INVALID <= {path.name for path in SYNC_INVALID}
 
 
 @pytest.mark.parametrize("path", VALID, ids=lambda p: p.name)
@@ -116,6 +123,25 @@ def test_committed_openapi_matches_code() -> None:
         "contracts/openapi.json is stale: regenerate with "
         "`python -m knowledge_api.cli openapi > contracts/openapi.json` and review the API diff"
     )
+
+
+def test_tree_op_conditionals_make_operation_fields_non_null() -> None:
+    settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
+    tree_op = build_fastapi(
+        settings, TokenStore(settings.tokens_file)
+    ).openapi()["components"]["schemas"]["TreeOp"]
+
+    create_then, revision_then = [item["then"] for item in tree_op["allOf"]]
+    assert create_then["properties"] == {
+        "name": {"type": "string"},
+        "kind": {
+            "type": "string",
+            "enum": ["folder", "note", "file"],
+        },
+    }
+    assert revision_then["properties"] == {
+        "expected_revision": {"type": "integer", "minimum": 1}
+    }
 
 
 def _walk_openapi(value: Any):

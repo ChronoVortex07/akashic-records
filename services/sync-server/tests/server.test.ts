@@ -167,6 +167,14 @@ async function waitFor(check: () => boolean, message: string, timeout = 4_000): 
   }
 }
 
+function textFromState(state: Uint8Array): string {
+  const document = new Y.Doc();
+  if (state.length > 0) Y.applyUpdate(document, state);
+  const text = document.getText('content').toString();
+  document.destroy();
+  return text;
+}
+
 async function setup(documents: string[], clock?: ManualClock) {
   const keys = testKeys();
   const kapi = new MemoryKapi([keys.jwk]);
@@ -252,26 +260,88 @@ describe('sync server', () => {
     expect(kapi.text(DOC_A)).toBe('survives a failed store');
   });
 
-  it('answers 503 when replace-text cannot store its new full state', async () => {
+  it('snapshots the live text before a failed replacement store', async () => {
     const keys = testKeys();
     class RejectingKapi extends MemoryKapi {
-      private rejected = false;
-
-      override async store(nodeId: string, state: Uint8Array, editors: Parameters<MemoryKapi['store']>[2]) {
-        if (!this.rejected) {
-          this.rejected = true;
+      override async store(
+        nodeId: string,
+        state: Uint8Array,
+        editors: Parameters<MemoryKapi['store']>[2],
+        snapshot?: Parameters<MemoryKapi['store']>[3],
+      ) {
+        if (snapshot === undefined) {
           throw new Error('injected store failure');
         }
-        await super.store(nodeId, state, editors);
+        await super.store(nodeId, state, editors, snapshot);
       }
     }
     const kapi = new RejectingKapi([keys.jwk]);
-    kapi.documents.set(DOC_A, new Uint8Array());
+    const live = new Y.Doc();
+    live.getText('content').insert(0, 'accepted edit B');
+    kapi.documents.set(DOC_A, Y.encodeStateAsUpdate(live));
+    const server = await startTestServer({ kapi, keys, shutdownStoreWaitMs: 25 });
+    running.add(server);
+
+    await expect(server.replaceText(DOC_A, 'replacement C')).rejects.toThrow('503');
+    expect(kapi.stores).toHaveLength(1);
+    expect(kapi.stores[0]?.snapshot).toBe('before-restore');
+    expect(textFromState(kapi.stores[0]!.state)).toBe('accepted edit B');
+    expect(kapi.text(DOC_A)).toBe('accepted edit B');
+    expect(server.isDocumentLoaded(DOC_A)).toBe(true);
+  });
+
+  it('does not apply the diff when the flagged before-restore store fails', async () => {
+    const keys = testKeys();
+    class RejectingSnapshotKapi extends MemoryKapi {
+      override async store(
+        nodeId: string,
+        state: Uint8Array,
+        editors: Parameters<MemoryKapi['store']>[2],
+        snapshot?: Parameters<MemoryKapi['store']>[3],
+      ) {
+        if (snapshot === 'before-restore') throw new Error('injected snapshot failure');
+        await super.store(nodeId, state, editors, snapshot);
+      }
+    }
+    const kapi = new RejectingSnapshotKapi([keys.jwk]);
+    const live = new Y.Doc();
+    live.getText('content').insert(0, 'accepted edit B');
+    kapi.documents.set(DOC_A, Y.encodeStateAsUpdate(live));
     const server = await startTestServer({ kapi, keys });
     running.add(server);
 
-    await expect(server.replaceText(DOC_A, 'not durable yet')).rejects.toThrow('503');
-    expect(server.isDocumentLoaded(DOC_A)).toBe(true);
+    await expect(server.replaceText(DOC_A, 'replacement C')).rejects.toThrow('503');
+    expect(server.liveText(DOC_A)).toBe('accepted edit B');
+    expect(kapi.text(DOC_A)).toBe('accepted edit B');
+    expect(kapi.stores).toHaveLength(0);
+  });
+
+  it('keeps the flagged before-image when its successful response is lost', async () => {
+    const keys = testKeys();
+    class LostResponseKapi extends MemoryKapi {
+      override async store(
+        nodeId: string,
+        state: Uint8Array,
+        editors: Parameters<MemoryKapi['store']>[2],
+        snapshot?: Parameters<MemoryKapi['store']>[3],
+      ) {
+        await super.store(nodeId, state, editors, snapshot);
+        if (snapshot === 'before-restore') throw new Error('injected lost response');
+      }
+    }
+    const kapi = new LostResponseKapi([keys.jwk]);
+    const live = new Y.Doc();
+    live.getText('content').insert(0, 'accepted edit B');
+    kapi.documents.set(DOC_A, Y.encodeStateAsUpdate(live));
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+
+    await expect(server.replaceText(DOC_A, 'replacement C')).rejects.toThrow('503');
+    expect(kapi.stores).toHaveLength(1);
+    expect(kapi.stores[0]?.snapshot).toBe('before-restore');
+    expect(textFromState(kapi.stores[0]!.state)).toBe('accepted edit B');
+    expect(kapi.text(DOC_A)).toBe('accepted edit B');
+    expect(server.liveText(DOC_A)).toBe('accepted edit B');
   });
 
   it('flush stores the serialized live document and returns its text', async () => {
@@ -287,7 +357,7 @@ describe('sync server', () => {
     client.provider.destroy();
   });
 
-  it('serializes replacement stores without dropping an editor update between them', async () => {
+  it('serializes each before-image store, diff, and replacement store', async () => {
     const keys = testKeys();
     let attempts = 0;
     let releaseFirst!: () => void;
@@ -295,13 +365,18 @@ describe('sync server', () => {
     const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
     const firstObserved = new Promise<void>((resolve) => { firstStarted = resolve; });
     class OverlapKapi extends MemoryKapi {
-      override async store(nodeId: string, state: Uint8Array, editors: Parameters<MemoryKapi['store']>[2]) {
+      override async store(
+        nodeId: string,
+        state: Uint8Array,
+        editors: Parameters<MemoryKapi['store']>[2],
+        snapshot?: Parameters<MemoryKapi['store']>[3],
+      ) {
         attempts += 1;
         if (attempts === 1) {
           firstStarted();
           await firstGate;
         }
-        await super.store(nodeId, state, editors);
+        await super.store(nodeId, state, editors, snapshot);
       }
     }
     const kapi = new OverlapKapi([keys.jwk]);
@@ -315,21 +390,24 @@ describe('sync server', () => {
     const firstReplacement = server.replaceText(DOC_A, 'first replacement');
     await firstObserved;
     const secondReplacement = server.replaceText(DOC_A, 'second replacement');
-    await waitFor(
-      () => client.doc.getText('content').toString() === 'second replacement',
-      'second replacement did not queue behind the first store',
-    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(attempts).toBe(1);
+    expect(client.doc.getText('content').toString()).toBe('initial editor update');
 
-    client.doc.getText('content').insert(client.doc.getText('content').length, '!');
-    await waitFor(() => !client.provider.hasUnsyncedChanges, 'intervening edit was not acknowledged');
     releaseFirst();
-    await Promise.all([firstReplacement, secondReplacement]);
+    await expect(Promise.all([firstReplacement, secondReplacement])).resolves.toEqual([
+      { previous_text: 'initial editor update' },
+      { previous_text: 'first replacement' },
+    ]);
 
-    expect(attempts).toBe(2);
-    expect(kapi.stores[1]?.editors).toEqual([
+    expect(attempts).toBe(4);
+    expect(kapi.stores.map((store) => store.snapshot)).toEqual([
+      'before-restore', undefined, 'before-restore', undefined,
+    ]);
+    expect(kapi.stores[0]?.editors).toEqual([
       { user_id: 'user-1', session_id: 'session-1' },
     ]);
+    expect(client.doc.getText('content').toString()).toBe('second replacement');
     client.provider.destroy();
   });
 
@@ -988,6 +1066,34 @@ describe('sync server', () => {
     client.provider.destroy();
   });
 
+  it('persists an accepted edit while trashed across a relay restart', async () => {
+    const keys = testKeys();
+    const kapi = new MemoryKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const first = await startTestServer({ kapi, keys });
+    running.add(first);
+    const client = await openClient(first.url, DOC_A, pass(keys, DOC_A));
+    client.doc.getText('content').insert(0, 'accepted before trash');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'edit was not accepted');
+    expect(kapi.stores).toHaveLength(0);
+
+    kapi.trash(DOC_A);
+    await expect(kapi.load(DOC_A)).resolves.toBeNull();
+    await expect(first.kick('node', DOC_A)).resolves.toEqual({ closed: 1 });
+    await waitFor(() => client.closeEvents.includes(4403), 'trash kick did not close');
+    running.delete(first);
+    await first.stop();
+    expect(kapi.text(DOC_A)).toBe('accepted before trash');
+
+    kapi.restore(DOC_A);
+    const restarted = await startTestServer({ kapi, keys });
+    running.add(restarted);
+    const restored = await openClient(restarted.url, DOC_A, pass(keys, DOC_A));
+    expect(restored.doc.getText('content').toString()).toBe('accepted before trash');
+    restored.provider.destroy();
+    client.provider.destroy();
+  });
+
   it('a reconnecting device re-sends relay-only state after restart', async () => {
     const keys = testKeys();
     let persistenceAvailable = false;
@@ -1076,6 +1182,73 @@ describe('sync server', () => {
     provider.destroy();
   });
 
+  it('bounds a stalled load by the shutdown deadline and cancels it', async () => {
+    const keys = testKeys();
+    let rejectLoad!: (error: Error) => void;
+    let loadStarted!: () => void;
+    const loadObserved = new Promise<void>((resolve) => { loadStarted = resolve; });
+    class StalledLoadKapi extends MemoryKapi {
+      cancelled = false;
+      drained = false;
+
+      override async load(): Promise<Uint8Array | null> {
+        loadStarted();
+        try {
+          await new Promise<void>((_, reject) => { rejectLoad = reject; });
+          return null;
+        } finally {
+          this.drained = true;
+        }
+      }
+
+      override cancelPendingRequests(): void {
+        this.cancelled = true;
+        rejectLoad(new Error('load cancelled at shutdown deadline'));
+      }
+    }
+    const kapi = new StalledLoadKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({
+      kapi,
+      keys,
+      shutdownStoreWaitMs: 25,
+    });
+    running.add(server);
+    let synced = false;
+    const provider = new HocuspocusProvider({
+      url: server.url,
+      name: DOC_A,
+      token: pass(keys, DOC_A),
+      document: new Y.Doc(),
+      awareness: null,
+      WebSocketPolyfill: WebSocket,
+      maxAttempts: 1,
+      onSynced: () => { synced = true; },
+    } as HocuspocusProviderConfiguration);
+    await loadObserved;
+
+    running.delete(server);
+    const safetyRelease = setTimeout(
+      () => rejectLoad(new Error('test safety release after missed deadline')),
+      100,
+    );
+    const startedAt = Date.now();
+    await server.stop();
+    const elapsed = Date.now() - startedAt;
+    clearTimeout(safetyRelease);
+
+    expect(elapsed).toBeLessThan(250);
+    expect(kapi.cancelled).toBe(true);
+    expect(kapi.drained).toBe(true);
+    expect(synced).toBe(false);
+    expect(server.shutdownState()).toEqual({
+      pendingStores: 0,
+      trackedTimers: 0,
+      loadedDocuments: 0,
+    });
+    provider.destroy();
+  });
+
   it('logs and cleans up a first store that outlives the shutdown deadline', async () => {
     const keys = testKeys();
     let rejectStore!: (error: Error) => void;
@@ -1087,7 +1260,7 @@ describe('sync server', () => {
         await new Promise<void>((_, reject) => { rejectStore = reject; });
       }
 
-      cancelPendingRequests(): void {
+      override cancelPendingRequests(): void {
         rejectStore(new Error('cancelled after shutdown deadline'));
       }
     }
@@ -1150,7 +1323,7 @@ describe('sync server', () => {
         await super.store(nodeId, state, editors);
       }
 
-      cancelPendingRequests(): void {
+      override cancelPendingRequests(): void {
         this.cancelled = true;
         rejectStore(new Error('cancelled after shutdown deadline'));
       }
@@ -1168,14 +1341,17 @@ describe('sync server', () => {
       (error: unknown) => String(error),
     );
     await storeObserved;
+    let queuedSettled = false;
     const queuedOutcome = server.replaceText(DOC_A, 'queued replacement').then(
       () => 'resolved',
       (error: unknown) => String(error),
-    );
+    ).finally(() => { queuedSettled = true; });
     await waitFor(
-      () => server.liveText(DOC_A) === 'queued replacement',
-      'second replacement did not queue before shutdown',
+      () => server.directConnectionCount(DOC_A) === 2,
+      'second replacement did not enter the per-document queue',
     );
+    expect(queuedSettled).toBe(false);
+    expect(server.liveText(DOC_A)).toBe('');
 
     running.delete(server);
     await server.stop();

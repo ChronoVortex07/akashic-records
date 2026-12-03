@@ -291,6 +291,15 @@ binding retry failed the pending-identity test; and removing vault-id journal fi
 journal test. Every mutation exited 1 and lived only under `/tmp/akashic-fw2a-mutations`; none modified the working
 tree. The unchanged implementation passed 483 plugin tests, and the full plugin gate passed lint, typechecks,
 55 shared tests, 54 sync-server tests, build, packaging, and release checks.
+On 2026-12-03, milestone 2A final-review FW1 residuals used five isolated read-only mounted mutations. Removing
+the relay's flagged pre-replacement store failed all 3 store-failure/lost-response before-image tests; allowing
+`MemoryKapi` to load trashed documents failed the trash/debounce/restart regression; moving the pending-load wait
+back outside the shutdown deadline failed the stalled-load cancellation test; suppressing Python's forced snapshot
+failed the atomic snapshot-store test; and removing the non-null OpenAPI conditional properties from both the
+generated and committed contract failed the dedicated conditional test while the drift test still passed. The
+mutations reported respectively 3, 1, 1, 1, and 1 failed tests and lived only under
+`/tmp/akashic-fw1r-mutations`; none modified the working tree. The unchanged focused backend set passed 176 tests,
+the unchanged sync-server suite passed 58 tests, and its typecheck passed.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

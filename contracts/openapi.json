@@ -935,6 +935,19 @@
               }
             },
             "then": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "folder",
+                    "note",
+                    "file"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
               "required": [
                 "parent_id",
                 "name",
@@ -955,6 +968,12 @@
               }
             },
             "then": {
+              "properties": {
+                "expected_revision": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
               "required": [
                 "expected_revision"
               ]

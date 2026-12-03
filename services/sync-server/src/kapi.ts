@@ -9,6 +9,8 @@ export interface Editor {
   session_id: string;
 }
 
+export type StoreSnapshot = 'before-restore';
+
 export interface PassValidation {
   sid: string;
   sub: string;
@@ -20,8 +22,13 @@ export interface Kapi {
   passKeys(): Promise<Jwk[]>;
   validatePass(pass: PassValidation): Promise<'read' | 'edit'>;
   load(nodeId: string): Promise<Uint8Array | null>;
-  store(nodeId: string, state: Uint8Array, editors: Editor[]): Promise<void>;
-  cancelPendingRequests?(): void;
+  store(
+    nodeId: string,
+    state: Uint8Array,
+    editors: Editor[],
+    snapshot?: StoreSnapshot,
+  ): Promise<void>;
+  cancelPendingRequests(): void;
 }
 
 export class KapiError extends Error {
@@ -96,10 +103,16 @@ export class KapiClient implements Kapi {
     return new Uint8Array(response.body);
   }
 
-  async store(nodeId: string, state: Uint8Array, editors: Editor[]): Promise<void> {
+  async store(
+    nodeId: string,
+    state: Uint8Array,
+    editors: Editor[],
+    snapshot?: StoreSnapshot,
+  ): Promise<void> {
     const body = Buffer.from(JSON.stringify({
       state: Buffer.from(state).toString('base64'),
       editors,
+      ...(snapshot === undefined ? {} : { snapshot }),
     }), 'utf8');
     const response = await this.call(
       'POST',

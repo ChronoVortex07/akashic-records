@@ -86,20 +86,21 @@ class DocumentService:
         node_id: str,
         state: bytes,
         editors: list[Editor],
+        snapshot: Literal["before-restore"] | None = None,
     ) -> bool:
-        """Merge relay state into a retained note, including unpurged trash."""
+        """Merge relay state, optionally forcing a live-note snapshot atomically."""
 
         publish: tuple[str, int] | None = None
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                """SELECT d.*, n.vault_id
+                """SELECT d.*, n.vault_id, n.deleted_at
                    FROM documents AS d
                    JOIN nodes AS n ON n.id = d.node_id
                    WHERE d.node_id = ? AND n.kind = 'note'""",
                 (node_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (snapshot is not None and row["deleted_at"] is not None):
                 return False
 
             doc = self._merged_doc(bytes(row["state"]), state)
@@ -136,7 +137,9 @@ class DocumentService:
                 )
                 publish = (row["vault_id"], sequence)
 
-            if self._interval_due(row["last_snapshot_at"], now_value):
+            if snapshot is not None:
+                self.snapshot(conn, node_id, snapshot, force=True)
+            elif self._interval_due(row["last_snapshot_at"], now_value):
                 author = self._single_editor(pending)
                 self.snapshot(
                     conn,

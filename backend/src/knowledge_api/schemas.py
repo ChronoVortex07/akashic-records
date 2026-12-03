@@ -185,7 +185,16 @@ class TreeOp(_Model):
             "allOf": [
                 {
                     "if": {"properties": {"type": {"const": "create"}}},
-                    "then": {"required": ["parent_id", "name", "kind"]},
+                    "then": {
+                        "properties": {
+                            "name": {"type": "string"},
+                            "kind": {
+                                "type": "string",
+                                "enum": ["folder", "note", "file"],
+                            },
+                        },
+                        "required": ["parent_id", "name", "kind"],
+                    },
                 },
                 {
                     "if": {
@@ -195,7 +204,15 @@ class TreeOp(_Model):
                             }
                         }
                     },
-                    "then": {"required": ["expected_revision"]},
+                    "then": {
+                        "properties": {
+                            "expected_revision": {
+                                "type": "integer",
+                                "minimum": 1,
+                            }
+                        },
+                        "required": ["expected_revision"],
+                    },
                 },
             ]
         },

@@ -14,7 +14,12 @@ import {
   InternalUnavailableError,
   type KickKind,
 } from './internal.js';
-import { KapiError, type Editor, type Kapi } from './kapi.js';
+import {
+  KapiError,
+  type Editor,
+  type Kapi,
+  type StoreSnapshot,
+} from './kapi.js';
 import { log } from './logger.js';
 import type { PassClaims, PassVerifier } from './passes.js';
 
@@ -316,16 +321,23 @@ export function createSyncServer(
     },
   });
 
-  async function persistDocument(documentName: string, document: Document): Promise<void> {
+  async function persistDocument(
+    documentName: string,
+    document: Document,
+    snapshotReason?: StoreSnapshot,
+  ): Promise<void> {
     if (shutdownDeadlineReached) throw new Error('store started after shutdown deadline');
     const currentEditors = editorVersions.get(documentName);
-    const snapshot = currentEditors === undefined ? [] : Array.from(currentEditors.entries());
+    const editorSnapshot = currentEditors === undefined
+      ? []
+      : Array.from(currentEditors.entries());
     await deps.kapi.store(
       documentName,
       Y.encodeStateAsUpdate(document),
-      snapshot.map(([, entry]) => entry.editor),
+      editorSnapshot.map(([, entry]) => entry.editor),
+      snapshotReason,
     );
-    for (const [key, entry] of snapshot) {
+    for (const [key, entry] of editorSnapshot) {
       if (currentEditors?.get(key)?.version === entry.version) currentEditors.delete(key);
     }
     if (
@@ -627,9 +639,6 @@ export function createSyncServer(
     try {
       await direct.transact((currentDocument) => {
         document = currentDocument;
-        const ytext = currentDocument.getText(TEXT_KEY);
-        previousText = ytext.toString();
-        applyTextDiff(ytext, text, 'replace-text');
       });
       if (document === undefined) throw new Error('replace-text transaction did not run');
       const storedDocument = document;
@@ -637,9 +646,15 @@ export function createSyncServer(
         await runStoreAttempt(
           nodeId,
           storedDocument,
-          () => storedDocument.saveMutex.runExclusive(
-            () => persistDocument(nodeId, storedDocument),
-          ),
+          () => storedDocument.saveMutex.runExclusive(async () => {
+            await persistDocument(nodeId, storedDocument, 'before-restore');
+            await direct.transact((currentDocument) => {
+              const ytext = currentDocument.getText(TEXT_KEY);
+              previousText = ytext.toString();
+              applyTextDiff(ytext, text, 'replace-text');
+            });
+            await persistDocument(nodeId, storedDocument);
+          }),
         );
       } catch {
         throw new InternalUnavailableError();
@@ -702,6 +717,8 @@ export function createSyncServer(
       destroyPromise ??= (async () => {
         if (destroyed) return;
         destroyed = true;
+        const shutdownDeadline = Date.now()
+          + (deps.shutdownStoreWaitMs ?? SHUTDOWN_STORE_WAIT_MS);
         for (const connection of connectionTimers.keys()) clearTimers(connection);
         for (const admission of pendingAdmissions.values()) clearTimeout(admission.cleanup);
         pendingAdmissions.clear();
@@ -715,10 +732,14 @@ export function createSyncServer(
           runStoreRetry(documentName, pending);
         }
         const publicDestroy = publicServer.destroy();
-        await waitForPendingLoads();
         const completed = await completesWithin(
-          Promise.all([internalDestroy, publicDestroy, waitForPendingStores()]).then(() => undefined),
-          deps.shutdownStoreWaitMs ?? SHUTDOWN_STORE_WAIT_MS,
+          Promise.all([
+            internalDestroy,
+            publicDestroy,
+            waitForPendingLoads(),
+            waitForPendingStores(),
+          ]).then(() => undefined),
+          Math.max(0, shutdownDeadline - Date.now()),
         );
         if (completed) return;
 
@@ -727,7 +748,8 @@ export function createSyncServer(
           log('shutdown_pending_stores', { node_ids: nodeIds }, 'error');
         }
         shutdownDeadlineReached = true;
-        deps.kapi.cancelPendingRequests?.();
+        deps.kapi.cancelPendingRequests();
+        await waitForPendingLoads();
         for (const pending of pendingStores.values()) {
           if (pending.timer !== undefined) clearTimeout(pending.timer);
         }

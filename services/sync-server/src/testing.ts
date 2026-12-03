@@ -17,7 +17,7 @@ import {
   createSyncServer,
   type ConnectionTimerScheduler,
 } from './server.js';
-import type { Editor, Kapi, PassValidation } from './kapi.js';
+import type { Editor, Kapi, PassValidation, StoreSnapshot } from './kapi.js';
 import { PassVerifier, type Jwk } from './passes.js';
 import type { KickKind } from './internal.js';
 
@@ -72,6 +72,7 @@ export interface StoredDocument {
   nodeId: string;
   state: Uint8Array;
   editors: Editor[];
+  snapshot?: StoreSnapshot;
 }
 
 export class MemoryKapi implements Kapi {
@@ -79,6 +80,7 @@ export class MemoryKapi implements Kapi {
   readonly stores: StoredDocument[] = [];
   readonly loads: string[] = [];
   readonly validations: PassValidation[] = [];
+  readonly trashedDocuments = new Set<string>();
   validatePassImpl: (pass: PassValidation) => Promise<'read' | 'edit'> =
     async (pass) => pass.mode;
 
@@ -95,11 +97,17 @@ export class MemoryKapi implements Kapi {
 
   async load(nodeId: string): Promise<Uint8Array | null> {
     this.loads.push(nodeId);
+    if (this.trashedDocuments.has(nodeId)) return null;
     const state = this.documents.get(nodeId);
     return state === undefined ? null : new Uint8Array(state);
   }
 
-  async store(nodeId: string, state: Uint8Array, editors: Editor[]): Promise<void> {
+  async store(
+    nodeId: string,
+    state: Uint8Array,
+    editors: Editor[],
+    snapshot?: StoreSnapshot,
+  ): Promise<void> {
     if (!this.documents.has(nodeId)) throw new Error(`unknown test document ${nodeId}`);
     const incoming = new Uint8Array(state);
     const existing = this.documents.get(nodeId)!;
@@ -111,7 +119,21 @@ export class MemoryKapi implements Kapi {
       nodeId,
       state: incoming,
       editors: editors.map((editor) => ({ ...editor })),
+      ...(snapshot === undefined ? {} : { snapshot }),
     });
+  }
+
+  cancelPendingRequests(): void {
+    // The in-memory implementation has no transport requests to cancel.
+  }
+
+  trash(nodeId: string): void {
+    if (!this.documents.has(nodeId)) throw new Error(`unknown test document ${nodeId}`);
+    this.trashedDocuments.add(nodeId);
+  }
+
+  restore(nodeId: string): void {
+    this.trashedDocuments.delete(nodeId);
   }
 
   text(nodeId: string): string | null {
@@ -142,6 +164,7 @@ export interface TestServer {
   flush(nodeId: string): Promise<{ text: string }>;
   replaceText(nodeId: string, text: string): Promise<{ previous_text: string }>;
   isDocumentLoaded(nodeId: string): boolean;
+  directConnectionCount(nodeId: string): number;
   liveText(nodeId: string): string | null;
   shutdownState(): { pendingStores: number; trackedTimers: number; loadedDocuments: number };
   stop(): Promise<void>;
@@ -220,6 +243,9 @@ export async function startTestServer(
     flush: (nodeId) => post(`/documents/${nodeId}/flush`, {}),
     replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, { text }),
     isDocumentLoaded: (nodeId) => sync.hocuspocus.documents.has(nodeId),
+    directConnectionCount: (nodeId) => (
+      sync.hocuspocus.documents.get(nodeId)?.directConnectionsCount ?? 0
+    ),
     liveText: (nodeId) => sync.hocuspocus.documents.get(nodeId)?.getText('content').toString() ?? null,
     shutdownState: () => sync.shutdownState(),
     async stop() {

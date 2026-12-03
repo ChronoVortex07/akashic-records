@@ -32,6 +32,7 @@ class _StoreBody(BaseModel):
 
     state: str
     editors: list[_EditorBody]
+    snapshot: Literal["before-restore"] | None = None
 
 
 class _ValidatePassBody(BaseModel):
@@ -135,7 +136,12 @@ def build_internal_app(
             for item in body.editors
         ]
         try:
-            stored = documents.store(node_id, state, editors)
+            stored = documents.store(
+                node_id,
+                state,
+                editors,
+                snapshot=body.snapshot,
+            )
         except InvalidDocument:
             raise StarletteHTTPException(status_code=422) from None
         if not stored:

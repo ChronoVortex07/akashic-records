@@ -170,6 +170,14 @@ def _client_state(text: str) -> bytes:
     return bytes(doc.get_update())
 
 
+def _extend_state(state: bytes, suffix: str) -> bytes:
+    doc = Doc()
+    doc.apply_update(state)
+    content = doc.get("content", type=Text)
+    content += suffix
+    return bytes(doc.get_update())
+
+
 def test_internal_load_store_round_trip(internal_app) -> None:
     state = _client_state("hello from the sync server")
     body = {
@@ -190,6 +198,74 @@ def test_internal_load_store_round_trip(internal_app) -> None:
     loaded_doc = Doc()
     loaded_doc.apply_update(loaded.content)
     assert str(loaded_doc.get("content", type=Text)) == "hello from the sync server"
+
+
+def test_snapshot_store_merges_and_forces_before_restore_atomically(
+    internal_app,
+) -> None:
+    state_a = _client_state("text A")
+    state_b = _extend_state(state_a, " then B")
+    with TestClient(internal_app) as client:
+        first = client.post(
+            f"/internal/documents/{NOTE_ID}/store",
+            headers=_auth(),
+            json={
+                "state": base64.b64encode(state_a).decode("ascii"),
+                "editors": [],
+            },
+        )
+        snapshotted = client.post(
+            f"/internal/documents/{NOTE_ID}/store",
+            headers=_auth(),
+            json={
+                "state": base64.b64encode(state_b).decode("ascii"),
+                "editors": [
+                    {"user_id": OWNER_ID, "session_id": SESSION_ID}
+                ],
+                "snapshot": "before-restore",
+            },
+        )
+
+    assert first.status_code == snapshotted.status_code == 204
+    assert internal_app.state.documents.current_text(NOTE_ID) == "text A then B"
+    versions = [
+        version
+        for version in internal_app.state.documents.list_versions(
+            OWNER_ID, NOTE_ID
+        )
+        if version.reason == "before-restore"
+    ]
+    assert len(versions) == 1
+    assert internal_app.state.documents.version_text(
+        OWNER_ID, NOTE_ID, versions[0].id
+    ) == "text A then B"
+
+
+def test_snapshot_store_rejects_trashed_note_without_merging(
+    internal_app,
+) -> None:
+    with TestClient(internal_app) as client:
+        response = client.post(
+            f"/internal/documents/{TRASHED_NOTE_ID}/store",
+            headers=_auth(),
+            json={
+                "state": base64.b64encode(
+                    _client_state("must not be merged")
+                ).decode("ascii"),
+                "editors": [],
+                "snapshot": "before-restore",
+            },
+        )
+
+    assert response.status_code == 404
+    with internal_app.state.documents._db.connect() as connection:
+        connection.execute(
+            """UPDATE nodes
+               SET deleted_at = NULL, purge_after = NULL
+               WHERE id = ?""",
+            (TRASHED_NOTE_ID,),
+        )
+    assert internal_app.state.documents.current_text(TRASHED_NOTE_ID) == ""
 
 
 def test_store_merges_trashed_note_but_load_still_conceals_it(
