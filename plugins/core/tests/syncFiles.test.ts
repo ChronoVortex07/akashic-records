@@ -574,6 +574,8 @@ describe('FileManager', () => {
     { phase: 'write completion', rename: false }, { phase: 'write completion', rename: true },
     { phase: 'post-write verification', rename: false }, { phase: 'post-write verification', rename: true },
     { phase: 'post-write stat lookup', rename: true }, { phase: 'post-write read lookup', rename: true },
+    { phase: 'write completion', rename: 'remote' }, { phase: 'post-write verification', rename: 'remote' },
+    { phase: 'post-write stat lookup', rename: 'remote' }, { phase: 'post-write read lookup', rename: 'remote' },
   ])('a newer version during $phase downloads without uploading our older bytes (rename=$rename)', async ({ phase, rename }) => {
     const f = await placeholderTree();
     const newer = bytes('newer remote content');
@@ -622,9 +624,10 @@ describe('FileManager', () => {
       await waitFor(() => held);
       expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
       await f.tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE, node: {
-        id: FILE, parent_id: null, name: 'asset.bin', kind: 'file', revision: 1, text_sha256: null, content,
+        id: FILE, parent_id: null, name: rename === 'remote' ? 'moved.bin' : 'asset.bin', kind: 'file',
+        revision: rename === 'remote' ? 2 : 1, text_sha256: null, content,
       } }], false, 2);
-      if (rename) await f.rename('moved.bin');
+      if (rename === true) await f.rename('moved.bin');
       const path = rename ? 'moved.bin' : 'asset.bin';
       const writtenStat = await f.vault.stat(path);
       release();
@@ -646,6 +649,76 @@ describe('FileManager', () => {
       }]);
       expect(f.tree.trackedNodes().get(FILE)).toMatchObject({ path, contentVersionId: OTHER, syncedSha256: content.sha256 });
       expect(await f.store.nodes()).toMatchObject([{ path, contentVersionId: OTHER, syncedSha256: content.sha256 }]);
+      expect(await f.store.transfers()).toEqual([]);
+      expect(f.manager.status().queued).toBe(0);
+    } finally { release(); await pending; f.close(); }
+  });
+
+  it.each([
+    'remote move', 'remote move before read', 'remote move with matching stat', 'replacement at the written path',
+  ] as const)('post-write verification preserves identical user bytes after %s', async (placement) => {
+    const f = await placeholderTree();
+    const older = bytes('large');
+    const newer = bytes('newer remote content');
+    const content = { version_id: OTHER, sha256: await sha256Bytes(newer), size: newer.length, seq: 2 };
+    f.api.contents.set(OTHER, newer);
+    f.api.contentSequence = content.seq;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    const read = f.vault.readBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'readBinary').mockImplementationOnce(async (path) => {
+      if (placement === 'remote move before read') {
+        held = true;
+        await gate;
+        return read(path);
+      }
+      const data = await read(path);
+      held = true;
+      await gate;
+      return data;
+    });
+    const synced = vi.spyOn(f.store, 'putFileState');
+    const pending = f.manager.download(FILE).then(() => 'downloaded', (error: unknown) => error);
+    try {
+      await waitFor(() => held);
+      expect(f.vault.binary('asset.bin')).toEqual(older);
+      const writtenStat = await f.vault.stat('asset.bin');
+      const path = placement === 'replacement at the written path' ? 'asset.bin' : 'moved.bin';
+      // No rename event: TreeSync permits the placement change when the source
+      // vanished. Matching bytes at the destination do not make it our write.
+      await f.vault.trash('asset.bin');
+      await f.vault.writeBinary(path, older);
+      if (placement === 'remote move with matching stat') {
+        const stat = f.vault.stat.bind(f.vault);
+        vi.spyOn(f.vault, 'stat').mockImplementation(async (candidate) => {
+          const actual = await stat(candidate);
+          return candidate === path && actual?.size === older.length ? writtenStat : actual;
+        });
+      }
+      await f.tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE, node: {
+        id: FILE, parent_id: null, name: path, kind: 'file', revision: 2, text_sha256: null, content,
+      } }], false, 2);
+      expect(f.tree.trackedNodes().get(FILE)?.path).toBe(path);
+      expect(f.vault.calls.some((call) => call.method === 'rename' && call.from === 'asset.bin')).toBe(false);
+      release();
+      expect(await pending).toBe('downloaded');
+      await idle(f.manager);
+      expect(f.vault.binary(path.replace('.bin', ' (from iPad).bin'))).toEqual(older);
+      expect(f.vault.binary(path)).toEqual(newer);
+      if (path !== 'asset.bin') expect(await f.vault.stat('asset.bin')).toBeNull();
+      expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE, true);
+      expect(synced.mock.calls.some(([state]) => state.status === 'synced' && state.versionId === VERSION)).toBe(false);
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(f.api.commitUpload).not.toHaveBeenCalled();
+      expect(f.api.committed).toEqual([]);
+      expect(f.recordCommitted).not.toHaveBeenCalled();
+      expect(await f.store.fileStates()).toEqual([{
+        nodeId: FILE, status: 'synced', pinned: true, versionId: OTHER, sha256: content.sha256,
+        seq: content.seq, ...await f.vault.stat(path),
+      }]);
+      expect(f.tree.trackedNodes().get(FILE)).toMatchObject({ path, contentVersionId: OTHER });
+      expect((await f.store.nodes()).find((node) => node.id === FILE)).toMatchObject({ path, contentVersionId: OTHER });
       expect(await f.store.transfers()).toEqual([]);
       expect(f.manager.status().queued).toBe(0);
     } finally { release(); await pending; f.close(); }

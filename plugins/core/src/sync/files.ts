@@ -76,6 +76,8 @@ interface DiskSnapshot { data: Uint8Array | null; sha256: string; size: number; 
 // without an exact creation path must use occupied-path recovery, just like pending rows.
 interface OwnedFileState extends FileState { placeholderPath?: string }
 interface PlaceholderOwner { path: string }
+// Only observed renames may change this path/stat pair while a write is verified.
+interface WrittenFile { path: string; stat: { size: number; mtime: number } | null; valid: boolean }
 type DownloadStep = <T>(operation: () => Promise<T>) => Promise<T>;
 type WriteDecision =
   | { kind: 'write' }
@@ -103,6 +105,7 @@ export class FileManager implements FileHooks {
   private activeJob: Job | null = null;
   private tail: Promise<void> = Promise.resolve();
   private ownershipTail: Promise<void> = Promise.resolve();
+  private writtenFile: WrittenFile | null = null;
   private loaded = false;
   private loading: Promise<void> | null = null;
   private started = false;
@@ -124,7 +127,7 @@ export class FileManager implements FileHooks {
     const adapter = deps.adapter;
     const rename = adapter.rename.bind(adapter);
     const echoes: Array<{ from: string; to: string }> = [];
-    const trackedRename = async (from: string, to: string): Promise<void> => {
+    const renameTracked = async (from: string, to: string): Promise<void> => {
       if (this.disposed) { await rename(from, to); return; }
       await this.load();
       const moved = new Map<PlaceholderOwner, string>();
@@ -132,6 +135,15 @@ export class FileManager implements FileHooks {
         if (owner.path !== from && !owner.path.startsWith(`${from}/`)) continue;
         if (await adapter.stat(owner.path) !== null) moved.set(owner, owner.path);
         else this.placeholderOwners.delete(nodeId);
+      }
+      const written = this.writtenFile;
+      const writtenPath = written?.path;
+      const movesWrite = written?.valid && writtenPath !== undefined &&
+        (writtenPath === from || writtenPath.startsWith(`${from}/`));
+      if (movesWrite) {
+        const stat = await adapter.stat(writtenPath);
+        if (stat === null || written.stat !== null && !sameStat(stat, written.stat)) written.valid = false;
+        else written.stat = stat;
       }
       const echo = { from, to };
       echoes.push(echo);
@@ -145,7 +157,17 @@ export class FileManager implements FileHooks {
       for (const [owner, path] of moved) {
         if (owner.path === path) owner.path = `${to}${path.slice(from.length)}`;
       }
+      if (movesWrite && written.valid && this.writtenFile === written) {
+        written.path = `${to}${writtenPath.slice(from.length)}`;
+        written.stat = await adapter.stat(written.path);
+        if (written.stat === null) written.valid = false;
+      }
       this.persistOwnership();
+    };
+    const trackedRename = (from: string, to: string): Promise<void> => {
+      const pending = this.ownershipTail.then(() => renameTracked(from, to));
+      this.ownershipTail = pending.catch(() => undefined);
+      return pending;
     };
     adapter.rename = trackedRename;
     const off = adapter.onChange((change) => {
@@ -166,6 +188,7 @@ export class FileManager implements FileHooks {
   private observePlaceholderChange(change: LocalChange): void {
     if (change.type !== 'rename' && change.type !== 'delete') return;
     if (change.type === 'rename') {
+      const written = this.writtenFile;
       // Verify vault-originated moves independently of transfers: TreeSync can
       // advance the path while a download still holds the serial write queue.
       this.ownershipTail = this.ownershipTail.then(async () => {
@@ -182,11 +205,27 @@ export class FileManager implements FileHooks {
           if (this.disposed) return;
           if (this.placeholderOwners.get(nodeId) === owner && owner.path === from) owner.path = to;
         }
+        if (written?.valid && this.writtenFile === written) {
+          const from = written.path;
+          if (from !== change.oldPath && !(change.kind === 'folder' && from.startsWith(`${change.oldPath}/`))) return;
+          const to = `${change.path}${from.slice(change.oldPath.length)}`;
+          const source = await this.deps.adapter.stat(from);
+          const destination = await this.deps.adapter.stat(to);
+          if (this.disposed || !written.valid) return;
+          if (source === null && destination !== null) {
+            written.path = to;
+            written.stat = destination;
+          }
+        }
       }).catch(() => this.scheduleRetry());
       this.persistOwnership();
       return;
     }
     const from = change.path;
+    const written = this.writtenFile;
+    if (written && (written.path === from || change.kind === 'folder' && written.path.startsWith(`${from}/`))) {
+      written.valid = false;
+    }
     if (!this.loaded) this.initialDeletes.push(change);
     for (const [nodeId, owner] of this.placeholderOwners) {
       if (owner.path !== from && !(change.kind === 'folder' && owner.path.startsWith(`${from}/`))) continue;
@@ -617,9 +656,41 @@ export class FileManager implements FileHooks {
           return { data: retainData ? data : null, sha256, ...after, path: node.path };
         }
       } catch (error: unknown) {
-        // An unguarded post-write verification follows a rename even when the old
-        // path disappears before a read. Pre-write destination checks still abort.
+        // Reconciliation may follow a changed placement; guarded download reads abort.
         if (error instanceof DownloadChanged || this.node(nodeId)?.path === node.path) throw error;
+      }
+    }
+    return null;
+  }
+
+  private async readWrittenFile(written: WrittenFile, limit: number): Promise<DiskSnapshot | null> {
+    while (!this.disposed && written.valid) {
+      await this.flushOwnership();
+      const path = written.path;
+      let identity = written.stat;
+      try {
+        const before = await this.deps.adapter.stat(path);
+        await this.flushOwnership();
+        if (path !== written.path || identity !== written.stat) continue;
+        if (!written.valid || before === null || before.size > limit ||
+            identity !== null && !sameStat(before, identity)) return null;
+        // This is the post-write stat, not the placeholder's pre-write baseline.
+        written.stat ??= before;
+        identity = written.stat;
+        const data = await this.deps.adapter.readBinary(path);
+        const sha256 = await sha256Bytes(data);
+        const after = await this.deps.adapter.stat(path);
+        await this.flushOwnership();
+        if (path !== written.path || identity !== written.stat) continue;
+        if (!written.valid || after === null || !sameStat(identity, after) || data.length !== after.size) return null;
+        return { data: null, sha256, ...after, path };
+      } catch (error: unknown) {
+        await this.flushOwnership();
+        if (path === written.path && identity === written.stat) {
+          if (!written.valid || await this.deps.adapter.stat(path) === null) return null;
+          throw error;
+        }
+        // Retry only a rename of this write that FileManager actually observed.
       }
     }
     return null;
@@ -1051,24 +1122,42 @@ export class FileManager implements FileHooks {
     // R10: no awaited operation between the final disk guard and writeBinary.
     // A writer racing the write call itself is outside the adapter's guarantee.
     check();
-    await this.mutate(() => this.deps.adapter.writeBinary(node.path, data!));
-    data = null; // Release the destination before allocating the post-write verification read.
-    if (this.disposed) return;
-    // Once we write, finish verifying and durably record those bytes before any
-    // destination/version check can retry. Otherwise our own bytes in a placeholder
-    // would become a local edit and upload over a newer remote version. readDisk
-    // follows the node's current path and verifies a stable snapshot across renames.
-    // Permit verification of a downloaded version above a subsequently lowered upload limit,
-    // but do not allocate a newly grown local file beyond both limits.
-    const disk = await this.readDisk(nodeId, Math.max(content.size, this.maxBytes()));
-    if (!disk) throw new DownloadChanged();
-    if (disk.sha256 === content.sha256) {
-      await this.recordSynced(nodeId, content, disk);
-      check(false);
-    } else {
-      // Another writer finished after us: never persist a synced state for its bytes.
-      if (disk.size > this.maxBytes()) await finish(() => this.markTooLarge(node, disk));
-      else await step(() => this.queueUpload(nodeId, disk));
+    const written: WrittenFile = { path: node.path, stat: null, valid: true };
+    this.writtenFile = written;
+    const retryOccupied = async (): Promise<never> => {
+      written.valid = false;
+      const current = this.node(nodeId);
+      if (current) {
+        await this.saveState(remoteState(current, this.states.get(nodeId)?.pinned ?? false));
+        const stat = await this.deps.adapter.stat(current.path);
+        if (stat !== null && this.node(nodeId)?.path === current.path) {
+          // This occupant is not our write. Preserve it locally; do not adopt
+          // its matching hash as a baseline or create an upload for a user file.
+          await this.split(current, true);
+        }
+      }
+      throw new DownloadChanged();
+    };
+    try {
+      await this.mutate(() => this.deps.adapter.writeBinary(node.path, data!));
+      data = null; // Release the destination before allocating the verification read.
+      if (this.disposed) return;
+      // Record V1 before retrying V2, but only for this exact write. A placement
+      // change alone cannot carry its identity, even to a file with identical bytes.
+      const disk = await this.readWrittenFile(written, Math.max(content.size, this.maxBytes()));
+      if (!disk || this.node(nodeId)?.path !== disk.path) return await retryOccupied();
+      if (disk.sha256 === content.sha256) {
+        await this.recordSynced(nodeId, content, disk);
+        await this.flushOwnership();
+        if (!written.valid || this.node(nodeId)?.path !== written.path) return await retryOccupied();
+        check(false);
+      } else {
+        // Another writer finished after us: never persist a synced state for its bytes.
+        if (disk.size > this.maxBytes()) await finish(() => this.markTooLarge(node, disk));
+        else await step(() => this.queueUpload(nodeId, disk));
+      }
+    } finally {
+      this.writtenFile = null;
     }
   }
 
