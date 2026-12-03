@@ -19,7 +19,7 @@ import { DocManager } from '../src/sync/docs';
 import { detectOtherSync } from '../src/sync/otherSync';
 import { PathIndex, sanitizeDeviceLabel } from '../src/sync/paths';
 import { openLocalStore, type LocalStore } from '../src/sync/store';
-import { TreeSync, type TreeApi } from '../src/sync/tree';
+import { NOOP_FILE_HOOKS, TreeSync, type TreeApi } from '../src/sync/tree';
 import { MemoryVault } from './memoryVault';
 
 const FOLDER_ID = '10101010101010101010101010101010';
@@ -868,6 +868,8 @@ function makeTree(
     vaultId,
     deviceName,
     docs,
+    files: NOOP_FILE_HOOKS,
+    maxFileBytes: () => 268_435_456,
   });
 }
 

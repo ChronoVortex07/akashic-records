@@ -11,7 +11,7 @@ import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } f
 import type { PassApi } from './passes';
 import { PathIndex } from './paths';
 import type { Binding, LocalStore } from './store';
-import { TreeSync, type TreeApi } from './tree';
+import { NOOP_FILE_HOOKS, TreeSync, type TreeApi } from './tree';
 
 export interface SyncStatus {
   state: 'off' | 'starting' | 'live' | 'offline' | 'signed-out' | 'error';
@@ -264,6 +264,9 @@ export class SyncEngine {
         vaultId: binding.vaultId,
         deviceName: this.deviceName,
         docs,
+        // Task 11 wires FileManager
+        files: NOOP_FILE_HOOKS,
+        maxFileBytes: () => 268_435_456,
       });
       this.docs = docs;
       this.tree = tree;
