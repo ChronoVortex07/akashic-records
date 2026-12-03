@@ -150,6 +150,68 @@ describe('binding plan', () => {
 });
 
 describe('binding import', () => {
+  it('creates every local note in a new vault after cancelling partial setup', async () => {
+    const server = await makeServer();
+    const adapter = new MemoryVault({
+      'First.md': 'first local note',
+      'Second.md': 'second local note',
+    });
+    const abandonedApi = new MemoryTreeApi(server);
+    const engine = await makeEngine(server, adapter, abandonedApi, 'Phone');
+    const abandonedBinding = {
+      serviceUrl: 'https://service.test',
+      vaultId: '90909090909090909090909090909090',
+      vaultName: 'Abandoned vault',
+      userId: 'binding-user',
+      boundAt: 1,
+    };
+    await engine.store.setPendingBinding(abandonedBinding);
+    const firstPlan = planBinding(
+      await inventoryLocalNotes(adapter),
+      abandonedApi.snapshot(),
+      adapter.configDir,
+    );
+    await collect(applyBinding(firstPlan, {
+      tree: engine.tree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: 'Phone',
+    }));
+    expect(abandonedApi.operations.filter(({ type }) => type === 'create')).toHaveLength(2);
+    expect((await engine.store.nodes()).every(({ syncedSha256 }) => syncedSha256 !== null)).toBe(true);
+
+    const filesBeforeCancel = await vaultTexts(adapter);
+    await engine.store.cancelPendingBinding();
+    expect(await vaultTexts(adapter)).toEqual(filesBeforeCancel);
+
+    const newVaultId = '91919191919191919191919191919191';
+    const newApi = new MemoryTreeApi(server);
+    const newTree = makeTree(newApi, engine.store, adapter, engine.docs, 'Phone', newVaultId);
+    await engine.store.setPendingBinding({
+      ...abandonedBinding,
+      vaultId: newVaultId,
+      vaultName: 'New vault',
+    });
+    const secondPlan = planBinding(
+      await inventoryLocalNotes(adapter),
+      newApi.snapshot(),
+      adapter.configDir,
+    );
+    await collect(applyBinding(secondPlan, {
+      tree: newTree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: 'Phone',
+    }));
+
+    const creates = newApi.operations.filter(({ type }) => type === 'create');
+    expect(creates).toHaveLength(2);
+    expect(creates.map(({ name }) => name).sort()).toEqual(['First.md', 'Second.md']);
+    expect(newApi.snapshot().nodes.map(({ name }) => name).sort()).toEqual(['First.md', 'Second.md']);
+  }, 20_000);
+
   it('does not replay a binding journal that belongs to another vault', async () => {
     const server = await makeServer();
     const adapter = new MemoryVault();
@@ -793,12 +855,13 @@ function makeTree(
   adapter: MemoryVault,
   docs: DocManager,
   deviceName: string,
+  vaultId = '90909090909090909090909090909090',
 ): TreeSync {
   return new TreeSync({
     api,
     store,
     adapter,
-    vaultId: '90909090909090909090909090909090',
+    vaultId,
     deviceName,
     docs,
   });

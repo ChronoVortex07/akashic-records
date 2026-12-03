@@ -323,7 +323,7 @@ export class TreeSync {
     if (nodes.length === 0) return null;
     const created = nodes.at(-1)!;
     await this.store.mutate({
-      putNodes: nodes,
+      putTreeNodes: nodes,
       enqueueOps: operations,
       putPendingHooks: created.kind === 'note'
         ? [{ kind: 'noteCreatedLocally', nodeId: created.id }]
@@ -373,7 +373,7 @@ export class TreeSync {
     const moved = this.repathedNodes(node.path, change.path).map((candidate) => candidate.id === node.id
       ? { ...candidate, name: nextName, parentId: nextParentId }
       : candidate);
-    await this.store.mutate({ putNodes: moved, enqueueOps: operations });
+    await this.store.mutate({ putTreeNodes: moved, enqueueOps: operations });
     for (const candidate of moved) this.applyNode(candidate);
   }
 
@@ -400,7 +400,7 @@ export class TreeSync {
       originPath: change.path,
     };
     await this.store.mutate({
-      putNodes: moved,
+      putTreeNodes: moved,
       enqueueOps: [operation],
       deleteUnsyncablePaths: [status.path],
     });
@@ -484,7 +484,7 @@ export class TreeSync {
         };
         const updated = local === undefined ? undefined : { ...local, revision: result.node.revision };
         await this.store.mutate({
-          putNodes: updated === undefined ? [] : [updated],
+          putTreeNodes: updated === undefined ? [] : [updated],
           dequeueOpIds: [operation.op_id],
           enqueueOps: [retry],
         });
@@ -568,7 +568,7 @@ export class TreeSync {
       ? [{ kind: 'upload', nodeId: node.id }]
       : [];
     await this.store.mutate({
-      putNodes: [local],
+      putTreeNodes: [local],
       dequeueOpIds: [operation.op_id],
       deleteUnsyncablePaths: operation.originPath === undefined ? [] : [operation.originPath],
       putPendingHooks: hooks,
@@ -602,7 +602,7 @@ export class TreeSync {
       await this.ensureServerPlacement(local, server, serverPath);
       const restored = await this.localFromView(server, serverPath);
       await this.store.mutate({
-        putNodes: [restored],
+        putTreeNodes: [restored],
         dequeueOpIds: [operation.op_id],
         putPendingHooks: server.kind === 'note'
           ? [{ kind: 'noteChangedRemotely', nodeId: server.id }]
@@ -624,7 +624,7 @@ export class TreeSync {
       kind: server.kind,
     };
     await this.store.mutate({
-      putNodes: [adopted],
+      putTreeNodes: [adopted],
       dequeueOpIds: [operation.op_id],
       putUnsyncable: [status],
     });
@@ -660,7 +660,7 @@ export class TreeSync {
       parent_id: serverFolder.id,
     }));
     await this.store.mutate({
-      putNodes: [serverLocal, ...children],
+      putTreeNodes: [serverLocal, ...children],
       deleteNodeIds: [provisional.id],
       dequeueOpIds: [operation.op_id, ...replaced.map((candidate) => candidate.op_id)],
       enqueueOps: replacements,
@@ -705,7 +705,7 @@ export class TreeSync {
       retry.bindingConflict = { ...operation.bindingConflict, ordinal: allocation.ordinal };
     }
     await this.store.mutate({
-      putNodes: [conflictCopy],
+      putTreeNodes: [conflictCopy],
       dequeueOpIds: [operation.op_id],
       enqueueOps: [retry],
     });
@@ -775,7 +775,7 @@ export class TreeSync {
     const { pendingNameTaken: _pendingNameTaken, ...withoutPending } = active;
     const finalized: QueuedOp = { ...withoutPending, op_id: newId() };
     await this.store.mutate({
-      putNodes: [serverLocal],
+      putTreeNodes: [serverLocal],
       dequeueOpIds: [active.op_id],
       enqueueOps: [finalized],
       putPendingHooks: [{ kind: 'noteChangedRemotely', nodeId: pending.serverNode.id }],
@@ -816,7 +816,7 @@ export class TreeSync {
       },
     };
     await this.store.mutate({
-      putNodes: moved,
+      putTreeNodes: moved,
       dequeueOpIds: [operation.op_id],
       enqueueOps: [recovery],
     });
@@ -974,7 +974,7 @@ export class TreeSync {
         ]
       : [];
     await this.store.mutate({
-      putNodes: [replacement, ...children],
+      putTreeNodes: [replacement, ...children],
       deleteNodeIds: [missing.id],
       dequeueOpIds: obsolete.map((candidate) => candidate.op_id),
       enqueueOps: [create, ...reparented],
@@ -1130,7 +1130,7 @@ export class TreeSync {
       (contentMissing || node.text_sha256 !== previousHash)
       ? [{ kind: 'noteChangedRemotely', nodeId: node.id }]
       : [];
-    const mutation: TreeMutation = { putNodes: [local, ...repathed], putPendingHooks: hooks };
+    const mutation: TreeMutation = { putTreeNodes: [local, ...repathed], putPendingHooks: hooks };
     if (deferredKey !== undefined) mutation.deleteDeferredKeys = [deferredKey];
     await this.store.mutate(mutation);
     this.applyNode(local);
@@ -1211,7 +1211,7 @@ export class TreeSync {
       const local = await this.localFromView(journal.node, journal.path);
       const hook: PendingHook = { kind: 'noteChangedRemotely', nodeId: journal.node.id };
       await this.store.mutate({
-        putNodes: [local],
+        putTreeNodes: [local],
         deleteBindingJournalIds: [journal.id],
         deleteDeferredKeys: journal.deferredKey === undefined ? [] : [journal.deferredKey],
         putPendingHooks: [hook],

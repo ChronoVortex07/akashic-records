@@ -301,7 +301,7 @@ mutations reported respectively 3, 1, 1, 1, and 1 failed tests and lived only un
 `/tmp/akashic-fw1r-mutations`; none modified the working tree. The unchanged focused backend set passed 176 tests,
 the unchanged sync-server suite passed 58 tests, and its typecheck passed.
 On 2026-12-03, milestone 2A final-review FW1r2 removed the relay's before-image state-vector loop, making
-`edit during a stalled before-restore store is preserved after restore and relay restart` fail. The mutation was
+`repeats a stalled before-image store when a live edit arrives` fail. The mutation was
 isolated from the working tree.
 On 2026-12-03, milestone 2A final-review fix wave part 2b mounted isolated scratch mutations read-only over the
 plugin container. Removing the editor file-identity transaction boundary failed the single-transaction switch
@@ -315,6 +315,17 @@ rename-then-delete test; retaining the version-4 schema failed the legacy-journa
 pending binding's journals failed the cancellation test. The mutations reported respectively 1, 1, 1, 1, 2, 1,
 1, 1, 1, 1, 1, and 1 failed tests and lived only under `/tmp/akashic-fw2b-mutations`; none modified the working
 tree.
+
+On 2026-12-03, the milestone 2A residual fix used three isolated scratch mutations mounted read-only over the
+tooling containers. Replacing Yjs snapshot equality with state-vector-only equality failed `repeats a stalled
+before-image store when a live deletion arrives` because only one before-image was stored (1 failed, 59 passed).
+Letting TreeSync overwrite the stored disk baseline failed `preserves a durable remote edit across rename, stop,
+disk change and restart` with `local hello` instead of `local hello remote` (1 failed, 508 passed, 18 skipped).
+Reducing setup cancellation to pending-identity removal failed both `cancels setup by clearing every local sync
+record without touching files` and `creates every local note in a new vault after cancelling partial setup`; the
+new vault emitted zero creates (2 failed, 507 passed, 18 skipped). The mutations lived only under
+`/tmp/akashic-residual-mutations.SfK3WU`; none modified the working tree. The unchanged covering suites passed 60
+sync-server tests and 509 plugin tests (18 skipped).
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

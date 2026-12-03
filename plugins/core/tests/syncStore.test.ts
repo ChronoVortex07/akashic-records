@@ -161,17 +161,44 @@ describe('LocalStore', () => {
     expect(await store.updates(node.id)).toEqual([]);
   });
 
-  it('cancels only the pending binding identity and its journals', async () => {
+  it('cancels setup by clearing every local sync record without touching files', async () => {
     const store = await openLocalStore('akashic-records-sync:cancel-pending', new IDBFactory());
     const foreign = { ...bindingJournal, id: `foreign:${node.id}`, vaultId: 'f'.repeat(32) };
+    const deferred: DeferredRemote = {
+      key: 'feed:8',
+      event: { seq: 8, kind: 'note.content', node_id: node.id, node: null },
+    };
+    const status: UnsyncableRecord = {
+      path: node.path,
+      reason: 'invalid_name',
+      nodeId: node.id,
+      kind: node.kind,
+    };
+    await store.setBinding(binding);
     await store.setPendingBinding(binding);
-    await store.mutate({ putBindingJournal: [bindingJournal, foreign], putNodes: [node] });
+    await store.mutate({
+      putBindingJournal: [bindingJournal, foreign],
+      putNodes: [node],
+      enqueueOps: [op],
+      putDeferred: [deferred],
+      putUnsyncable: [status],
+      putPendingHooks: [hook],
+      cursor: 8,
+    });
+    await store.appendUpdate(node.id, new Uint8Array([1, 2, 3]));
 
     await store.cancelPendingBinding();
 
+    expect(await store.getBinding()).toBeNull();
     expect(await store.getPendingBinding()).toBeNull();
-    expect(await store.bindingJournal()).toEqual([foreign]);
-    expect(await store.nodes()).toEqual([node]);
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.queued()).toEqual([]);
+    expect(await store.deferred()).toEqual([]);
+    expect(await store.unsyncable()).toEqual([]);
+    expect(await store.pendingHooks()).toEqual([]);
+    expect(await store.bindingJournal()).toEqual([]);
+    expect(await store.cursor()).toBe(0);
+    expect(await store.updates(node.id)).toEqual([]);
   });
 
   it('upgrades a version-4 database by discarding journals without a vault id', async () => {

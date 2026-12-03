@@ -105,6 +105,8 @@ export interface BindingJournalEntry {
 
 export interface TreeMutation {
   putNodes?: readonly LocalNode[];
+  /** TreeSync-owned fields; the stored DocManager-owned disk baseline is preserved atomically. */
+  putTreeNodes?: readonly LocalNode[];
   deleteNodeIds?: readonly string[];
   enqueueOps?: readonly QueuedOp[];
   dequeueOpIds?: readonly string[];
@@ -230,15 +232,7 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   async cancelPendingBinding(): Promise<void> {
-    const transaction = this.database.transaction([META, BINDING_JOURNAL], 'readwrite');
-    const meta = transaction.objectStore(META);
-    const journal = transaction.objectStore(BINDING_JOURNAL);
-    const pending = await requestResult(meta.get('pendingBinding'));
-    meta.delete('pendingBinding');
-    if (isObject(pending) && 'value' in pending && isBinding(pending.value)) {
-      deleteJournalForVault(journal, pending.value.vaultId);
-    }
-    await transactionDone(transaction);
+    await this.clear();
   }
 
   async nodes(): Promise<LocalNode[]> {
@@ -350,6 +344,17 @@ class IndexedDbLocalStore implements LocalStore {
     const bindingJournal = transaction.objectStore(BINDING_JOURNAL);
 
     for (const node of mutation.putNodes ?? []) nodes.put(node);
+    for (const node of mutation.putTreeNodes ?? []) {
+      const currentRequest = nodes.get(node.id);
+      currentRequest.onsuccess = () => {
+        const current: unknown = currentRequest.result;
+        const next = treeOwnedNode(node);
+        if (isObject(current) && current.diskBaseline instanceof Uint8Array) {
+          next.diskBaseline = current.diskBaseline;
+        }
+        nodes.put(next);
+      };
+    }
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
     for (const opId of mutation.dequeueOpIds ?? []) deleteQueued(queue, opId);
     for (const operation of mutation.enqueueOps ?? []) {
@@ -511,17 +516,6 @@ function deletePendingHook(store: IDBObjectStore, hook: PendingHook): void {
   };
 }
 
-function deleteJournalForVault(store: IDBObjectStore, vaultId: string): void {
-  const request = store.openCursor();
-  request.onsuccess = () => {
-    const cursor = request.result;
-    if (cursor === null) return;
-    const value: unknown = cursor.value;
-    if (isObject(value) && value.vaultId === vaultId) cursor.delete();
-    cursor.continue();
-  };
-}
-
 function discardLegacyBindingJournals(store: IDBObjectStore): void {
   const request = store.openCursor();
   request.onsuccess = () => {
@@ -535,6 +529,12 @@ function discardLegacyBindingJournals(store: IDBObjectStore): void {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function treeOwnedNode(node: LocalNode): LocalNode {
+  const next = { ...node };
+  delete next.diskBaseline;
+  return next;
 }
 
 function isBinding(value: unknown): value is Binding {

@@ -197,6 +197,61 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.engine.ydoc(closedId!)).toBeNull();
   });
 
+  it('preserves a durable remote edit across rename, stop, disk change and restart', async () => {
+    let treeSequence = 0;
+    let remoteNode = { ...nodeView(), text_sha256: await sha256('hello') };
+    const events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: treeSequence, nodes: [{ ...remoteNode }] }),
+      getFeed: async (_vaultId, after) => {
+        const pending = events.filter((event) => event.seq > after);
+        return {
+          events: pending,
+          last_seq: pending.at(-1)?.seq ?? after,
+          reset: false,
+        };
+      },
+    });
+    await fixture.engine.start(binding(fixture.server));
+    const firstDocument = await fixture.engine.attach(NOTE_ID, 'live');
+
+    await fixture.server.replaceText(NOTE_ID, 'hello remote');
+    await waitFor(
+      () => firstDocument.getText('content').toString() === 'hello remote',
+      'remote suffix was not received by the live document',
+    );
+    expect(await fixture.vault.readText('Note.md')).toBe('hello');
+    await waitForAsync(
+      async () => (await fixture.durableStore.nodes())[0]?.diskBaseline !== undefined,
+      'pre-remote disk baseline was not persisted',
+    );
+
+    remoteNode = {
+      ...remoteNode,
+      name: 'Renamed.md',
+      revision: 2,
+      text_sha256: await sha256('hello remote'),
+    };
+    events.push({ seq: 1, kind: 'node.upsert', node_id: NOTE_ID, node: { ...remoteNode } });
+    treeSequence = 1;
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 1 }) });
+    await waitForAsync(
+      async () => await fixture.vault.stat('Renamed.md') !== null,
+      'remote rename was not applied',
+    );
+
+    await fixture.engine.stop();
+    await fixture.vault.writeText('Renamed.md', 'local hello');
+    await fixture.engine.start(binding(fixture.server));
+    const reconciled = await fixture.engine.attach(NOTE_ID, 'live');
+
+    expect(reconciled.getText('content').toString()).toBe('local hello remote');
+    await waitFor(
+      () => fixture.server.liveText(NOTE_ID) === 'local hello remote',
+      'restart reconciliation erased the remote suffix',
+    );
+  });
+
   it.each(['preview mode', 'a source editor whose explicit bind is delayed'])(
     'never writes through processText while a note is workspace-open in %s',
     async (mode) => {
@@ -428,6 +483,7 @@ interface Fixture {
 
 interface FixtureOptions {
   openPaths?: string[];
+  getTree?: SyncEngineApi['getTree'];
   getFeed?: SyncEngineApi['getFeed'];
   onUnauthorized?: SyncEngineApi['onUnauthorized'];
   wrapStore?: (store: LocalStore) => LocalStore;
@@ -450,6 +506,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const feedSockets: FeedSocket[] = [];
   const docSockets: HocuspocusProviderWebsocket[] = [];
   const api = apiFor(server);
+  if (options.getTree !== undefined) api.getTree = options.getTree;
   if (options.getFeed !== undefined) api.getFeed = options.getFeed;
   if (options.onUnauthorized !== undefined) api.onUnauthorized = options.onUnauthorized;
   if (options.applyOps !== undefined) {

@@ -327,20 +327,20 @@ export function createSyncServer(
     document: Document,
     snapshotReason?: StoreSnapshot,
   ): Promise<void> {
-    await persistDocumentWithStateVector(documentName, document, snapshotReason);
+    await persistDocumentWithSnapshot(documentName, document, snapshotReason);
   }
 
-  async function persistDocumentWithStateVector(
+  async function persistDocumentWithSnapshot(
     documentName: string,
     document: Document,
     snapshotReason?: StoreSnapshot,
-  ): Promise<Uint8Array> {
+  ): Promise<Y.Snapshot> {
     if (shutdownDeadlineReached) throw new Error('store started after shutdown deadline');
     const currentEditors = editorVersions.get(documentName);
     const editorSnapshot = currentEditors === undefined
       ? []
       : Array.from(currentEditors.entries());
-    const stateVector = Y.encodeStateVector(document);
+    const snapshot = Y.snapshot(document);
     const state = Y.encodeStateAsUpdate(document);
     await deps.kapi.store(
       documentName,
@@ -357,7 +357,7 @@ export function createSyncServer(
     ) {
       editorVersions.delete(documentName);
     }
-    return stateVector;
+    return snapshot;
   }
 
   function pendingStore(documentName: string, document: Document): PendingStore {
@@ -660,15 +660,15 @@ export function createSyncServer(
           storedDocument,
           () => storedDocument.saveMutex.runExclusive(async () => {
             for (let attempt = 0; attempt < BEFORE_RESTORE_STORE_ATTEMPTS; attempt += 1) {
-              const storedStateVector = await persistDocumentWithStateVector(
+              const storedSnapshot = await persistDocumentWithSnapshot(
                 nodeId,
                 storedDocument,
                 'before-restore',
               );
               let replaced = false;
               await direct.transact((currentDocument) => {
-                const currentStateVector = Y.encodeStateVector(currentDocument);
-                if (!equalBytes(storedStateVector, currentStateVector)) return;
+                const currentSnapshot = Y.snapshot(currentDocument);
+                if (!Y.equalSnapshots(storedSnapshot, currentSnapshot)) return;
                 const ytext = currentDocument.getText(TEXT_KEY);
                 previousText = ytext.toString();
                 applyTextDiff(ytext, text, 'replace-text');
@@ -855,11 +855,6 @@ function terminateConnection(
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : 'unknown';
-}
-
-function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.length !== right.length) return false;
-  return left.every((value, index) => value === right[index]);
 }
 
 function completesWithin(promise: Promise<void>, milliseconds: number): Promise<boolean> {
