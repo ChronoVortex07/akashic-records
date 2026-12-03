@@ -1,12 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
-import { Notice, type App, type Setting as ObsidianSetting, type WorkspaceLeaf } from 'obsidian';
+import { Notice, type App, type Setting as ObsidianSetting } from 'obsidian';
 
 import type { EngineFilesStatus, SyncStatus } from '../src/sync/engine';
 import type { TreeOp } from '../src/sync/contract';
 import { BindModal, type BindModalHost } from '../src/ui/BindModal';
 import { HistoryModal, type HistoryApi } from '../src/ui/HistoryModal';
-import { createSyncSettingRow, type SyncSectionHost, type SyncSectionState } from '../src/ui/SyncSection';
-import { SyncView, type SyncViewHost } from '../src/ui/SyncView';
+import {
+  createSyncSettingRow,
+  createSyncSettingRows,
+  type SyncSectionHost,
+  type SyncSectionState,
+} from '../src/ui/SyncSection';
 import { TrashModal, type TrashApi } from '../src/ui/TrashModal';
 import { deferred, flush } from './helpers';
 import { FakeEl, Setting } from './stubs/obsidian';
@@ -22,6 +26,14 @@ function renderSyncRow(host: SyncSectionHost): Setting {
   return setting;
 }
 
+function renderSyncRows(host: SyncSectionHost): Setting[] {
+  return createSyncSettingRows(host).map((definition) => {
+    const setting = new Setting().setName(definition.name).setDesc(definition.desc);
+    definition.render(setting as unknown as ObsidianSetting);
+    return setting;
+  });
+}
+
 function syncHost(initial: SyncSectionState) {
   let state = initial;
   const listeners = new Set<() => void>();
@@ -34,6 +46,8 @@ function syncHost(initial: SyncSectionState) {
     openBindModal: vi.fn(),
     turnOffSync: vi.fn(async () => {}),
     cancelSyncSetup: vi.fn(async () => {}),
+    getNotSyncedFiles: vi.fn(async () => []),
+    downloadAllFiles: vi.fn(async () => {}),
   };
   return {
     host,
@@ -496,8 +510,8 @@ describe('trash modal', () => {
   });
 });
 
-describe('sync panel', () => {
-  it('shows status, queue, last error and not-synced reasons', async () => {
+describe('sync settings details', () => {
+  it('shows storage, attachment counts, not-synced reasons, note failures and the first-run summary', async () => {
     const status: SyncStatus = {
       state: 'offline',
       queued: 3,
@@ -510,129 +524,101 @@ describe('sync panel', () => {
         kind: 'persistence',
         error: 'IndexedDB unavailable',
       }],
-      files: emptyFilesStatus(),
-      filesSummary: null,
+      files: {
+        ...emptyFilesStatus(),
+        transfer: { path: 'active.bin', doneBytes: 1, totalBytes: 2, direction: 'down' },
+        queued: 2,
+        placeholders: Array.from({ length: 5 }, (_, index) => ({
+          nodeId: String(index).repeat(32),
+          path: `Media/file-${index}.bin`,
+          size: 25,
+          versionId: 'b'.repeat(32),
+        })),
+        tooLarge: ['huge.bin'],
+        storage: { usedBytes: 2.1 * 1024 ** 3, quotaBytes: 10 * 1024 ** 3 },
+        quotaBlocked: { path: 'waiting.bin', owner: 'you' },
+      },
+      filesSummary: '2 attachments matched, 1 queued, 0 kept beside',
     };
-    const host: SyncViewHost = {
-      getSyncSectionState: () => ({
+    const fixture = syncHost({
         kind: 'bound',
         binding: {
           serviceUrl: 'https://knowledge.example.test', vaultId: VAULT_ID,
           vaultName: 'Personal notes', userId: 'user', boundAt: 1,
         },
         status,
-      }),
-      subscribeSyncUi: () => () => undefined,
-      getNotSyncedFiles: vi.fn(async () => [{ path: 'image.png', reason: 'Unsupported file type' }]),
-      downloadFile: vi.fn(async () => undefined),
-      downloadAllFiles: vi.fn(async () => undefined),
-    };
-    const view = new SyncView({} as WorkspaceLeaf, host);
-
-    await view.onOpen();
+      });
+    vi.mocked(fixture.host.getNotSyncedFiles).mockResolvedValue([
+      { path: 'bad?.md', reason: 'The server rejected this file name' },
+      { path: 'huge.bin', reason: 'Too large to sync' },
+    ]);
+    const rows = renderSyncRows(fixture.host);
     await flush();
 
-    const text = (view.contentEl as unknown as FakeEl).textContent;
-    expect(text).toContain('State Offline');
-    expect(text).toContain('Queued operations 3');
-    expect(text).toContain('Pending document updates 2');
-    expect(text).toContain('Document failures 1');
-    expect(text).toContain('Broken.md persistence: IndexedDB unavailable');
-    expect(text).toContain('Last error Network unavailable');
-    expect(text).toContain('image.png Unsupported file type');
+    const byName = (name: string) => rows.find((row) => row.nameEl.text === name)!;
+    expect(byName('Storage').descEl.textContent).toContain('2.1 GB of 10 GB used');
+    expect(byName('Storage').descEl.textContent).toContain('waiting.bin');
+    expect(byName('Attachments').descEl.textContent).toContain('3 transferring · 5 not downloaded');
+    expect(byName('Attachments').descEl.textContent)
+      .toContain('2 attachments matched, 1 queued, 0 kept beside');
+    expect(byName('Not synced').descEl.textContent)
+      .toContain('bad?.md The server rejected this file name');
+    expect(byName('Not synced').descEl.textContent).toContain('huge.bin Too large to sync');
+    expect(byName('Notes needing attention').descEl.textContent)
+      .toContain('Broken.md Persistence: IndexedDB unavailable');
   });
 
   it('shows an unavailable message when the not-synced inventory rejects', async () => {
-    const host: SyncViewHost = {
-      getSyncSectionState: () => ({ kind: 'unbound' }),
-      subscribeSyncUi: () => () => undefined,
-      getNotSyncedFiles: vi.fn(async () => { throw new Error('inventory failed'); }),
-      downloadFile: vi.fn(async () => undefined),
-      downloadAllFiles: vi.fn(async () => undefined),
-    };
-    const view = new SyncView({} as WorkspaceLeaf, host);
+    const fixture = syncHost(boundState(syncStatus({})));
+    vi.mocked(fixture.host.getNotSyncedFiles).mockRejectedValue(new Error('inventory failed'));
+    const rows = renderSyncRows(fixture.host);
+    await flush();
 
-    await view.onOpen();
-
-    expect((view.contentEl as unknown as FakeEl).textContent)
+    expect(rows.find((row) => row.nameEl.text === 'Not synced')?.descEl.textContent)
       .toContain('The not-synced file list is unavailable.');
   });
 
-  it('shows queued attachment work and quota refusal without claiming sync success', async () => {
-    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(syncStatus({
-      queued: 1, quotaBlocked: { path: 'asset.bin', owner: 'you' },
-    })));
-    await view.onOpen();
-    const text = (view.contentEl as unknown as FakeEl).textContent;
-    expect(text).toContain('1 attachment transfer queued');
-    expect(text).toContain('Your storage is full');
-    expect(text).not.toContain('All supported files are synced');
-    expect(text).not.toContain('No attachment transfers');
-  });
-
-  it('both panel download controls report failure and re-enable themselves', async () => {
+  it('the settings Download all control reports failure and re-enables itself', async () => {
+    (Notice as unknown as { messages: string[] }).messages.length = 0;
     const failure = async () => { throw new Error('private path'); };
-    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(syncStatus({
+    const fixture = syncHost(boundState(syncStatus({
       placeholders: [{ nodeId: NODE_ID, path: 'private.bin', size: 25, versionId: 'b'.repeat(32) }],
-    }), { downloadFile: failure, downloadAllFiles: failure }));
-    await view.onOpen();
-    const section = (view.contentEl as unknown as FakeEl).find('akashic-sync-not-downloaded')!;
-    for (const row of section.settings) {
-      const button = row.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
-      await expect(button.handler()).resolves.toBeUndefined();
-      expect(button.disabled).toBe(false);
-    }
-    expect((Notice as unknown as { messages: string[] }).messages.slice(-2)).toEqual([
-      'The file could not be downloaded. Try again from the Sync panel.',
-      'The file could not be downloaded. Try again from the Sync panel.',
-    ]);
+    })));
+    fixture.host.downloadAllFiles = vi.fn(failure);
+    const row = renderSyncRows(fixture.host).find((setting) => setting.nameEl.text === 'Attachments')!;
+    const button = row.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+
+    await expect(button.handler()).resolves.toBeUndefined();
+
+    expect(button.disabled).toBe(false);
+    expect((Notice as unknown as { messages: string[] }).messages.at(-1))
+      .toBe('The attachments could not be downloaded. Try again from settings.');
   });
 
-  it('lists not-downloaded files with Download and Download all', async () => {
-    const downloadFile = vi.fn(async () => undefined);
+  it('downloads all not-downloaded attachments from settings', async () => {
     const downloadAllFiles = vi.fn(async () => undefined);
-    const status = syncStatus({
+    const fixture = syncHost(boundState(syncStatus({
       placeholders: [{ nodeId: NODE_ID, path: 'Media/photo.png', size: 25 * 1024 * 1024, versionId: 'b'.repeat(32) }],
-    });
-    const host = boundViewHost(status, { downloadFile, downloadAllFiles });
-    const view = new SyncView({} as WorkspaceLeaf, host);
+    })));
+    fixture.host.downloadAllFiles = downloadAllFiles;
+    const row = renderSyncRows(fixture.host).find((setting) => setting.nameEl.text === 'Attachments')!;
+    const button = row.controls[0] as unknown as { label: string; handler: () => Promise<void> };
 
-    await view.onOpen();
+    expect(button.label).toBe('Download all');
+    await button.handler();
 
-    const content = view.contentEl as unknown as FakeEl;
-    const section = content.find('akashic-sync-not-downloaded')!;
-    expect(section.settings[0]?.nameEl.text).toBe('Not downloaded');
-    expect(section.settings[1]?.nameEl.text).toBe('photo.png');
-    expect(section.settings[1]?.descEl.textContent).toBe('25 MB');
-    const headerButton = section.settings[0]?.controls[0] as unknown as { label: string; handler: () => Promise<void> };
-    const rowButton = section.settings[1]?.controls[0] as unknown as { label: string; handler: () => Promise<void> };
-    expect([headerButton.label, rowButton.label]).toEqual(['Download all', 'Download']);
-    await headerButton.handler();
-    await rowButton.handler();
     expect(downloadAllFiles).toHaveBeenCalledOnce();
-    expect(downloadFile).toHaveBeenCalledExactlyOnceWith(NODE_ID);
   });
 
-  it('lists too-large files with the live limit', async () => {
-    const status = syncStatus({ tooLarge: ['Media/movie.mp4'], maxFileBytes: 268_435_456 });
-    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(status));
+  it('keeps detail rows hidden until sync is bound and reads state again when rendering updates', () => {
+    const fixture = syncHost({ kind: 'unbound' });
+    const rows = renderSyncRows(fixture.host);
+    for (const row of rows.slice(1)) expect(row.settingEl.cls).toContain('akashic-hidden');
 
-    await view.onOpen();
+    fixture.setState(boundState(syncStatus({ storage: { usedBytes: 1, quotaBytes: 2 } })));
 
-    const section = (view.contentEl as unknown as FakeEl).find('akashic-sync-too-large')!;
-    expect(section.textContent).toContain('Too large to sync');
-    expect(section.settings[0]?.nameEl.text).toBe('movie.mp4');
-    expect(section.settings[0]?.descEl.textContent).toBe('over 256 MB');
-  });
-
-  it('shows storage used of quota', async () => {
-    const status = syncStatus({ storage: { usedBytes: 2.1 * 1024 ** 3, quotaBytes: 10 * 1024 ** 3 } });
-    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(status));
-
-    await view.onOpen();
-
-    expect((view.contentEl as unknown as FakeEl).find('akashic-sync-storage')?.textContent)
-      .toContain('2.1 GB of 10 GB used');
+    for (const row of rows.slice(1)) expect(row.settingEl.cls).not.toContain('akashic-hidden');
+    expect(rows.find((row) => row.nameEl.text === 'Storage')?.descEl.textContent).toContain('1 B of 2 B used');
   });
 });
 
@@ -660,22 +646,13 @@ function syncStatus(files: Partial<ReturnType<typeof emptyFilesStatus>>): SyncSt
   };
 }
 
-function boundViewHost(
-  status: SyncStatus,
-  actions: Partial<Pick<SyncViewHost, 'downloadFile' | 'downloadAllFiles'>> = {},
-): SyncViewHost {
+function boundState(status: SyncStatus): SyncSectionState {
   return {
-    getSyncSectionState: () => ({
-      kind: 'bound',
-      binding: {
-        serviceUrl: 'https://knowledge.example.test', vaultId: VAULT_ID,
-        vaultName: 'Personal notes', userId: 'user', boundAt: 1,
-      },
-      status,
-    }),
-    subscribeSyncUi: () => () => undefined,
-    getNotSyncedFiles: vi.fn(async () => []),
-    downloadFile: actions.downloadFile ?? vi.fn(async () => undefined),
-    downloadAllFiles: actions.downloadAllFiles ?? vi.fn(async () => undefined),
+    kind: 'bound',
+    binding: {
+      serviceUrl: 'https://knowledge.example.test', vaultId: VAULT_ID,
+      vaultName: 'Personal notes', userId: 'user', boundAt: 1,
+    },
+    status,
   };
 }

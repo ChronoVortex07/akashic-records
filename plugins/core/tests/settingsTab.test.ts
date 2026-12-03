@@ -9,7 +9,7 @@ import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
 const ROW_NAMES = [
   'Service URL', 'Account', 'Enter sign-in code', 'Signed-in devices', 'Device name', 'Timeout', 'Test connection',
-  'Sync', 'Mobile download threshold',
+  'Sync', 'Storage', 'Attachments', 'Not synced', 'Notes needing attention', 'Mobile download threshold',
 ];
 
 function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionState = { kind: 'signed_out' }) {
@@ -38,6 +38,9 @@ function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionStat
     },
     openBindModal: vi.fn(),
     turnOffSync: vi.fn(async () => {}),
+    cancelSyncSetup: vi.fn(async () => {}),
+    getNotSyncedFiles: vi.fn(async () => []),
+    downloadAllFiles: vi.fn(async () => {}),
     sessions: {
       subscribe: (fn: () => void) => {
         listeners.add(fn);
@@ -130,7 +133,11 @@ describe('settings tab', () => {
       ['FakeButton', 'Cancel'],
     ]);
     expect(imperative[7]?.controls).toEqual([['FakeButton', 'Turn on sync…']]);
-    expect(imperative[8]?.controls).toEqual([['FakeText', '']]);
+    expect(imperative[8]?.controls).toEqual([]);
+    expect(imperative[9]?.controls).toEqual([['FakeButton', 'Download all']]);
+    expect(imperative[10]?.controls).toEqual([]);
+    expect(imperative[11]?.controls).toEqual([]);
+    expect(imperative[12]?.controls).toEqual([['FakeText', '']]);
     expect(imperative.some((row) => row.name === 'Access token')).toBe(false);
     expect(imperative.flatMap((row) => row.controls).some(([control]) => control === 'SecretComponent')).toBe(false);
   });
@@ -159,7 +166,7 @@ describe('settings tab', () => {
   it('releases the account subscription when Obsidian 1.13+ tears the rows down', () => {
     const { tab, listeners } = setup();
     const { cleanups } = renderDeclaratively(tab.getSettingDefinitions());
-    expect(listeners.size).toBe(4);
+    expect(listeners.size).toBe(8);
     for (const cleanup of cleanups) cleanup();
     expect(listeners.size).toBe(0);
   });
@@ -168,7 +175,7 @@ describe('settings tab', () => {
     const { tab, listeners } = setup();
     tab.display();
     tab.display();
-    expect(listeners.size).toBe(4);
+    expect(listeners.size).toBe(8);
     tab.hide();
     expect(listeners.size).toBe(0);
   });

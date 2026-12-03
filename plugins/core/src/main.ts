@@ -46,8 +46,7 @@ import { HistoryModal } from './ui/HistoryModal';
 import { renderPreviewCard, type PreviewCardInput } from './ui/PreviewCard';
 import { AkashicSettingTab } from './ui/SettingsTab';
 import { SignInCodeModal } from './ui/SignInCodeModal';
-import type { SyncSectionState } from './ui/SyncSection';
-import { SyncView, VIEW_TYPE_SYNC, type NotSyncedFile } from './ui/SyncView';
+import type { NotSyncedFile, SyncSectionState } from './ui/SyncSection';
 import { TrashModal } from './ui/TrashModal';
 import { noticeText } from './ui/format';
 
@@ -83,6 +82,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private bindingNotSynced: NotSyncedFile[] = [];
   private browserContinuationModal: BrowserContinuationModal | null = null;
   private explorerDecorations: ExplorerDecorations | null = null;
+  private filesSummaryNoticeShown = false;
   private readonly pendingPlaceholderOpens = new Map<WorkspaceLeaf, { engine: SyncEngine; file: TFile }>();
 
   override async onload(): Promise<void> {
@@ -124,7 +124,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSession = this.sessions.subscribe((state) => { void this.setSyncState(state); });
     await this.setSyncState(this.sessions.getState());
     if (this.disposed) return;
-    this.app.workspace.onLayoutReady(() => void this.prepareSignIn());
+    this.app.workspace.onLayoutReady(() => {
+      this.app.workspace.detachLeavesOfType('akashic-records-sync');
+      void this.prepareSignIn();
+    });
 
     this.registerDomEvent(activeDocument, 'visibilitychange', () => {
       if (activeDocument.visibilityState === 'visible') void this.resumeSync();
@@ -138,10 +141,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       state: params.state,
     }));
     this.registerView(VIEW_TYPE_CONNECTION, (leaf) => new ConnectionView(leaf, this));
-    this.registerView(VIEW_TYPE_SYNC, (leaf) => new SyncView(leaf, this));
     this.addSettingTab(new AkashicSettingTab(this.app, this));
     this.addRibbonIcon('plug-zap', 'Open knowledge service status', () => void this.activateView());
-    this.addRibbonIcon('refresh-cw', 'Open sync panel', () => void this.activateSyncView());
 
     this.addCommand({
       id: 'open-connection-status',
@@ -170,9 +171,13 @@ export default class AkashicRecordsPlugin extends Plugin {
       callback: () => this.openSignInCodeModal(),
     });
     this.addCommand({
-      id: 'open-sync-panel',
-      name: 'Open sync panel',
-      callback: () => void this.activateSyncView(),
+      id: 'download-all-attachments',
+      name: 'Download all attachments',
+      callback: () => {
+        void this.downloadAllFiles().catch(() => {
+          if (!this.disposed) new Notice('The attachments could not be downloaded. Try again from settings.');
+        });
+      },
     });
     this.addCommand({
       id: 'show-version-history',
@@ -689,17 +694,6 @@ export default class AkashicRecordsPlugin extends Plugin {
     await workspace.revealLeaf(leaf);
   }
 
-  async activateSyncView(): Promise<void> {
-    if (this.disposed) return;
-    const { workspace } = this.app;
-    let leaf = workspace.getLeavesOfType(VIEW_TYPE_SYNC)[0];
-    if (!leaf) {
-      leaf = workspace.getRightLeaf(false) ?? workspace.getLeaf(true);
-      await leaf.setViewState({ type: VIEW_TYPE_SYNC, active: true });
-    }
-    if (!this.disposed) await workspace.revealLeaf(leaf);
-  }
-
   private async completeSignInRedirect(params: { code?: string; state?: string }): Promise<void> {
     if (this.disposed) return;
     const generation = this.signOutGeneration;
@@ -794,8 +788,12 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncEngine = engine;
     this.explorerDecorations?.setEngine(engine);
     this.offSyncStatus = engine.subscribe(() => {
-      const status = engine.getStatus().files;
-      this.notDownloadedIndex.update(status.placeholders, status.transfer);
+      const status = engine.getStatus();
+      this.notDownloadedIndex.update(status.files.placeholders, status.files.transfer);
+      if (status.filesSummary !== null && !this.filesSummaryNoticeShown) {
+        this.filesSummaryNoticeShown = true;
+        new Notice(status.filesSummary);
+      }
       this.notifySyncUi();
     });
     this.offSyncNodes = engine.subscribeNodes(() => {

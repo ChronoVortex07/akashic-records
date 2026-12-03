@@ -53,6 +53,7 @@ function setup() {
     saveLocalStorage: vi.fn(),
     workspace: {
       onLayoutReady: vi.fn((callback: () => void) => layoutReadyCallbacks.push(callback)),
+      detachLeavesOfType: vi.fn(),
       on: vi.fn((name: string, callback: (...args: unknown[]) => unknown) => {
         workspaceHandlers.set(name, callback);
         return { id: 1, name, callback };
@@ -185,18 +186,80 @@ describe('plugin account wiring', () => {
     expect(existing.app.saveLocalStorage).not.toHaveBeenCalled();
   });
 
-  it('registers the account and sync commands', async () => {
+  it('registers the attachment command and removes the sync-panel command', async () => {
     const { plugin } = setup();
     await plugin.onload();
-    const commands = (plugin as unknown as { commands: Array<{ id: string }> }).commands;
+    const commands = (plugin as unknown as { commands: Array<{ id: string; name: string; callback?: () => unknown }> }).commands;
     expect(commands.map((command) => command.id)).toEqual(expect.arrayContaining([
       'sign-in',
       'sign-out',
       'enter-sign-in-code',
-      'open-sync-panel',
+      'download-all-attachments',
       'show-version-history',
       'open-trash',
     ]));
+    expect(commands.map((command) => command.id)).not.toContain('open-sync-panel');
+    expect(commands.find(({ id }) => id === 'download-all-attachments')?.name)
+      .toBe('Download all attachments');
+
+    const downloadAllFiles = vi.fn(async () => undefined);
+    plugin.syncEngine = { downloadAllFiles } as unknown as SyncEngine;
+    commands.find(({ id }) => id === 'download-all-attachments')?.callback?.();
+    await flush();
+    expect(downloadAllFiles).toHaveBeenCalledOnce();
+    plugin.syncEngine = null;
+  });
+
+  it('detaches stale saved sync-panel leaves once when the layout is ready', async () => {
+    const { app, plugin, layoutReadyCallbacks } = setup();
+    await plugin.onload();
+
+    expect(layoutReadyCallbacks).toHaveLength(1);
+    layoutReadyCallbacks[0]?.();
+
+    expect(app.workspace.detachLeavesOfType).toHaveBeenCalledExactlyOnceWith('akashic-records-sync');
+  });
+
+  it('shows the first attachment reconciliation summary as a Notice only once', async () => {
+    const { plugin, secrets } = setup();
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
+      v: 1,
+      base_url: BASE,
+      refresh_token: 'refresh-token',
+      device_session_id: '11111111111111111111111111111111',
+      user: USER,
+      device_name: 'Linux desktop',
+    }));
+    const statusListeners: Array<() => void> = [];
+    vi.spyOn(SyncEngine.prototype, 'subscribe').mockImplementation((listener) => {
+      statusListeners.push(listener);
+      return () => undefined;
+    });
+    await plugin.onload();
+    const summary = '2 attachments matched, 1 queued, 0 kept beside';
+    vi.spyOn(plugin.syncEngine!, 'getStatus').mockReturnValue({
+      state: 'live',
+      queued: 0,
+      notSynced: [],
+      pendingDocumentUpdates: 0,
+      documentFailures: [],
+      files: {
+        transfer: null,
+        queued: 0,
+        placeholders: [],
+        tooLarge: [],
+        storage: null,
+        quotaBlocked: null,
+        maxFileBytes: 268_435_456,
+      },
+      filesSummary: summary,
+    });
+
+    for (const listener of statusListeners) listener();
+    for (const listener of statusListeners) listener();
+
+    expect((Notice as unknown as { messages: string[] }).messages.filter((message) => message === summary))
+      .toHaveLength(1);
   });
 
   it('getNotSyncedFiles retains binding duplicates and actionable inventory exclusions', async () => {

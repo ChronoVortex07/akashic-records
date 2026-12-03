@@ -71,20 +71,19 @@
   min-height: 12em;
   font-family: var(--font-monospace);
 }
-.akashic-sync-files {
-  margin-top: var(--size-4-4);
+.akashic-sync-setting-line,
+.akashic-sync-setting-item {
+  margin-top: var(--size-4-1);
 }
-.akashic-sync-file {
+.akashic-sync-setting-item {
   display: grid;
-  gap: var(--size-4-1);
-  padding: var(--size-4-2) 0;
-  border-bottom: var(--border-width) solid var(--background-modifier-border);
+  gap: var(--size-2-1);
 }
-.akashic-sync-file-path {
+.akashic-sync-setting-path {
   overflow-wrap: anywhere;
   font-weight: var(--font-semibold);
 }
-.akashic-sync-file-reason {
+.akashic-sync-setting-reason {
   color: var(--text-muted);
   font-size: var(--font-ui-small);
 }
