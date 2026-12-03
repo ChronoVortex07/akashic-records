@@ -78,7 +78,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 
   binding/import with backup; version/trash UI; and two-device headless end-to-end coverage. Task 16 measured
   **21.6 ms p95** loopback propagation (21.2 ms after its fix round) across 50 edits.
 
-## Milestone 2B (attachment sync) — integration in progress, deployment pending
+## Milestone 2B (attachment sync) — merged to local `main` 2026-12-03 (`32c2ad9`), not pushed, deployment pending
 
 - Non-Markdown vault files sync as immutable whole-file blob versions in resumable 4 MiB HTTPS pieces, with a
   256 MiB default limit, restart-safe transfer state, SHA-256 verification, ranged downloads, newest-arrival wins,
@@ -96,16 +96,26 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 
 - The gateway rule passed an isolated `caddy:2.11.1` replica: 4 MiB piece `200`, 6,000,000-byte piece `413`,
   70 KiB operations body `413`, and small operations body `200` (test matrix §6). Nothing was copied to `/srv/prod`,
   and the live `/srv/infra/gateway/Caddyfile` was not edited. No manifest or version was bumped.
-- The controller still needs to run the integrated `scripts/check.sh` after all concurrent plugin tasks land and
-  reviews finish. With the owner's approval, it then backs up data, builds and rolls both services from the same
-  commit, edits/reloads the live gateway in place, verifies a real piece/range/storage request through Cloudflare,
-  publishes `0.4.0-beta.1`, and asks the owner to run test matrix §6 on Android and iPad. Windows and iPhone are
-  skipped by owner ruling.
+- Built subagent-driven from `docs/superpowers/plans/2026-12-03-m2b-attachments.md` (14 tasks; Sol implementers,
+  Astra on tasks 4, 9, 10 and every review of them). A four-pass Astra final review found ~20 issues (one critical:
+  a late commit acknowledgement could hide a newer remote version), fixed in one two-part wave, then an owner-approved
+  residual round (N1–N5) and one structural follow-up. Additions beyond the plan, all in ADR-014's spirit and the
+  ledger's rulings R20–R29: per-node `content_seq` ordering for file content, idempotent upload `intent_id`s with
+  30-day receipts, cancel-by-intent with tombstones, physical orphan-blob GC, staging-loss recovery, and a disposed
+  FileManager that never mutates durable state. Ledger (rulings R1–R29): `/srv/dev/archives/akashic-records-m2b-sdd-ledger-20261203.md`.
+- `scripts/check.sh` passed on the merged tree (backend 1,328; plugin 747; sync-shared 55; sync-server 60; live e2e
+  incl. two-device attachment tests and log scans; compose safety).
+- Parked (benign): a delegated commit acknowledgement can still be written to the tree after a FileManager is disposed;
+  it records a server-confirmed commit and is advance-only by `content_seq`, so it cannot regress newer content.
+- Deployment still needs the owner's approval: back up data, build and roll both services from the same commit,
+  edit/reload the live gateway in place, verify a real piece/range/storage request through Cloudflare, publish
+  `0.4.0-beta.1`, and ask the owner to run test matrix §6 on Android and iPad. Windows and iPhone are skipped by owner
+  ruling.
 
 ## Next steps
 
-1. Finish milestone 2B integration/review and the controller's full gate. With owner approval, deploy the gateway
-   and stack changes, publish beta `0.4.0-beta.1`, and complete the Android + iPad attachment matrix (§6). Then
+1. With owner approval, push `main`, deploy the gateway and stack changes, publish beta `0.4.0-beta.1`, and complete
+   the Android + iPad attachment matrix (§6). Then
    begin milestone 3 sharing; milestone 4 is hardening/go-live. Capture sessions and the handwriting evaluation
    are designed afterwards on top of the platform.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
