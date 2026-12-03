@@ -52,7 +52,16 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-013 
   Two pending/approved test accounts exist (`Zedong Lin` member, `John Skibidi` pending). Google client is in
   Testing mode: only its listed test users can sign in.
 
-## Milestone 2A (notes sync) — BUILT 2026-12-03, merged into local `main` (not pushed), not yet deployed
+## Milestone 2A (notes sync) — DEPLOYED 2026-12-03, beta `0.3.0-beta.1` published; device check pending
+
+- **Deployed** on cvms02 as `knowledge-api:1d4d6e5d0b85` + `akashic-sync:1d4d6e5d0b85` (schema 3; pre-roll backup
+  `/srv/dev/archives/akashic-records-pre-m2a-20261203`). The gateway routes
+  `https://api.chronovortex.dev/akashic-records/sync` to `akashic-sync:8090` (owner-approved; Caddyfile backup
+  `Caddyfile.bak-20261203-*`). Public checks: WebSocket upgrade 101 through Cloudflare, forged pass refused; a 300 KB
+  WebSocket frame passes the gateway's Caddy 2.11.1 with its 64 KB `request_body` limit (isolated replica). The
+  Cloudflare leg for large notes is device check B8. `main` is pushed (CI green at `9165842`); BRAT beta
+  `0.3.0-beta.1` is a GitHub pre-release built from that tag (main.js byte-identical to the local build).
+- **Next:** the owner runs `docs/test-matrix.md` §5 (B1–B9) on Android and iPad with a TEST vault; then stage 2B.
 
 - Built subagent-driven from `docs/superpowers/plans/2026-12-03-m2a-notes-sync.md`; every task had a Codex task review
   and fix rounds, then a four-pass final review whose findings were fixed in one wave plus owner-approved residual
