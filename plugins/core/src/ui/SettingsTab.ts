@@ -4,6 +4,7 @@ import type { SessionState } from '../account/session';
 import { CANDIDATE_SERVICE_URL, normalizeBaseUrl } from '../client/url';
 import { TIMEOUT_LIMITS } from '../settings';
 import { renderSnapshot } from './render';
+import { createSyncSettingRow } from './SyncSection';
 
 type Cleanup = () => void;
 
@@ -75,6 +76,7 @@ export class AkashicSettingTab extends PluginSettingTab {
       this.deviceNameRow(),
       this.timeoutRow(),
       this.testConnectionRow(),
+      createSyncSettingRow(this.plugin),
     ];
   }
 

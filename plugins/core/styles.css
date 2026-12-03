@@ -37,3 +37,41 @@
 .akashic-error {
   color: var(--text-error);
 }
+.akashic-hidden {
+  display: none;
+}
+.akashic-sync-status {
+  margin-top: var(--size-4-1);
+}
+.akashic-sync-warning {
+  margin-bottom: var(--size-4-2);
+  padding: var(--size-4-2);
+  border-inline-start: var(--size-2-1) solid var(--text-warning);
+  color: var(--text-warning);
+}
+.akashic-sync-summary,
+.akashic-sync-progress {
+  margin: var(--size-4-2) 0;
+}
+.akashic-history-preview {
+  width: 100%;
+  min-height: 12em;
+  font-family: var(--font-monospace);
+}
+.akashic-sync-files {
+  margin-top: var(--size-4-4);
+}
+.akashic-sync-file {
+  display: grid;
+  gap: var(--size-4-1);
+  padding: var(--size-4-2) 0;
+  border-bottom: var(--border-width) solid var(--background-modifier-border);
+}
+.akashic-sync-file-path {
+  overflow-wrap: anywhere;
+  font-weight: var(--font-semibold);
+}
+.akashic-sync-file-reason {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}

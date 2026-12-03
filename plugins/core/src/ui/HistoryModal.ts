@@ -1,0 +1,147 @@
+import { Modal, Setting, type App } from 'obsidian';
+
+import type {
+  RestoreVersionResponse,
+  VersionInfo,
+  VersionsResponse,
+  VersionTextResponse,
+} from '../sync/contract';
+import { confirmAction, type ConfirmAction } from './ConfirmModal';
+
+export interface HistoryApi {
+  listVersions(nodeId: string): Promise<VersionsResponse>;
+  getVersion(nodeId: string, versionId: string): Promise<VersionTextResponse>;
+  restoreVersion(nodeId: string, versionId: string): Promise<RestoreVersionResponse>;
+}
+
+export class HistoryModal extends Modal {
+  private generation = 0;
+  private readonly confirm: ConfirmAction;
+
+  constructor(
+    app: App,
+    private readonly api: HistoryApi,
+    private readonly nodeId: string,
+    confirm?: ConfirmAction,
+  ) {
+    super(app);
+    this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
+  }
+
+  override onOpen(): void {
+    const generation = ++this.generation;
+    this.setTitle('Version history');
+    this.contentEl.setText('Loading versions…');
+    void this.load(generation);
+  }
+
+  override onClose(): void {
+    this.generation++;
+    this.contentEl.empty();
+  }
+
+  private async load(generation: number): Promise<void> {
+    try {
+      const response = await this.api.listVersions(this.nodeId);
+      if (generation !== this.generation) return;
+      this.renderVersions([...response.versions].sort(newestFirst), generation);
+    } catch {
+      if (generation === this.generation) this.showError('Could not load version history. Try again.');
+    }
+  }
+
+  private renderVersions(versions: VersionInfo[], generation: number): void {
+    this.contentEl.empty();
+    if (versions.length === 0) {
+      this.contentEl.createEl('p', { text: 'No earlier versions are available.' });
+      return;
+    }
+
+    let selected: VersionInfo | null = null;
+    let setPreview = (_text: string): void => undefined;
+    let setRestoreDisabled = (_disabled: boolean): void => undefined;
+    let previewSetting: Setting;
+    for (const version of versions) {
+      new Setting(this.contentEl)
+        .setName(formatTime(version.created_at))
+        .setDesc(versionDescription(version))
+        .addButton((button) => button.setButtonText('View').onClick(async () => {
+          selected = version;
+          setRestoreDisabled(true);
+          previewSetting.setDesc('Loading version text…');
+          try {
+            const response = await this.api.getVersion(this.nodeId, version.id);
+            if (generation !== this.generation || selected !== version) return;
+            setPreview(response.text);
+            previewSetting.setDesc(`${reasonLabel(version.reason)} · ${authorLabel(version)}`);
+            setRestoreDisabled(false);
+          } catch {
+            if (generation === this.generation && selected === version) {
+              previewSetting.setDesc('Could not load this version. Try again.');
+            }
+          }
+        }));
+    }
+    previewSetting = new Setting(this.contentEl)
+      .setName('Selected version')
+      .setDesc('Select a version above to preview its text.');
+    previewSetting
+      .addTextArea((text) => {
+        text.inputEl.readOnly = true;
+        text.inputEl.addClass('akashic-history-preview');
+        setPreview = (value) => text.setValue(value);
+        return text;
+      })
+      .addButton((button) => {
+        setRestoreDisabled = (disabled) => button.setDisabled(disabled);
+        return button.setButtonText('Restore this version').setDisabled(true).onClick(async () => {
+          const version = selected;
+          if (version === null || generation !== this.generation) return;
+          if (!await this.confirm('The current text is kept as a version first.')) return;
+          if (generation !== this.generation) return;
+          button.setDisabled(true);
+          try {
+            await this.api.restoreVersion(this.nodeId, version.id);
+            if (generation === this.generation) this.close();
+          } catch {
+            if (generation === this.generation) {
+              previewSetting.setDesc('Could not restore this version. Try again.');
+              button.setDisabled(false);
+            }
+          }
+        });
+      });
+  }
+
+  private showError(message: string): void {
+    this.contentEl.empty();
+    this.contentEl.createDiv({ cls: 'akashic-error', text: message });
+  }
+}
+
+function newestFirst(left: VersionInfo, right: VersionInfo): number {
+  return Date.parse(right.created_at) - Date.parse(left.created_at);
+}
+
+function formatTime(value: string): string {
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
+}
+
+function versionDescription(version: VersionInfo): string {
+  return `${reasonLabel(version.reason)} · ${authorLabel(version)}`;
+}
+
+function authorLabel(version: VersionInfo): string {
+  return version.author_display_name ?? 'Unknown author';
+}
+
+function reasonLabel(reason: VersionInfo['reason']): string {
+  const labels: Record<VersionInfo['reason'], string> = {
+    idle: 'Idle',
+    interval: 'Interval',
+    'before-restore': 'Before restore',
+    restored: 'Restored',
+  };
+  return labels[reason];
+}

@@ -1,0 +1,117 @@
+import { newId } from '@akashic-records/sync-shared';
+import { Modal, Setting, type App } from 'obsidian';
+
+import type {
+  ApplyOpsResponse,
+  EmptyTrashResponse,
+  TrashEntry,
+  TrashResponse,
+  TreeOp,
+  VaultsResponse,
+} from '../sync/contract';
+import { confirmAction, type ConfirmAction } from './ConfirmModal';
+
+export interface TrashApi {
+  listVaults(): Promise<VaultsResponse>;
+  listTrash(vaultId: string): Promise<TrashResponse>;
+  applyOps(vaultId: string, ops: TreeOp[]): Promise<ApplyOpsResponse>;
+  emptyTrash(vaultId: string): Promise<EmptyTrashResponse>;
+}
+
+export class TrashModal extends Modal {
+  private generation = 0;
+  private readonly confirm: ConfirmAction;
+
+  constructor(
+    app: App,
+    private readonly api: TrashApi,
+    private readonly vaultId: string,
+    confirm?: ConfirmAction,
+  ) {
+    super(app);
+    this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
+  }
+
+  override onOpen(): void {
+    this.setTitle('Trash');
+    void this.refresh(++this.generation);
+  }
+
+  override onClose(): void {
+    this.generation++;
+    this.contentEl.empty();
+  }
+
+  private async refresh(generation: number): Promise<void> {
+    this.contentEl.setText('Loading trash…');
+    try {
+      const [vaults, trash] = await Promise.all([
+        this.api.listVaults(),
+        this.api.listTrash(this.vaultId),
+      ]);
+      if (generation !== this.generation) return;
+      const role = vaults.vaults.find(({ id }) => id === this.vaultId)?.role;
+      this.renderEntries(trash.entries, role === 'owner', generation);
+    } catch {
+      if (generation === this.generation) this.showError('Could not load trash. Try again.');
+    }
+  }
+
+  private renderEntries(entries: TrashEntry[], owner: boolean, generation: number): void {
+    this.contentEl.empty();
+    if (entries.length === 0) this.contentEl.createEl('p', { text: 'Trash is empty.' });
+    for (const entry of entries) {
+      new Setting(this.contentEl)
+        .setName(entry.name)
+        .setDesc(`Deleted ${formatTime(entry.deleted_at)} · ${daysLeft(entry.purge_after)} days left`)
+        .addButton((button) => button.setButtonText('Restore').onClick(async () => {
+          if (generation !== this.generation) return;
+          button.setDisabled(true);
+          const operation: TreeOp = {
+            op_id: newId(),
+            type: 'restore',
+            node_id: entry.node_id,
+            parent_id: entry.original_parent_id,
+          };
+          try {
+            await this.api.applyOps(this.vaultId, [operation]);
+            if (generation === this.generation) await this.refresh(generation);
+          } catch {
+            if (generation === this.generation) button.setDisabled(false);
+          }
+        }));
+    }
+    if (owner && entries.length > 0) {
+      new Setting(this.contentEl)
+        .setName('Empty trash')
+        .setDesc('Permanently delete every item in trash.')
+        .addButton((button) => button.setButtonText('Empty trash').setWarning().onClick(async () => {
+          if (!await this.confirm(`Permanently delete ${entries.length} items? This cannot be undone.`)) return;
+          if (generation !== this.generation) return;
+          button.setDisabled(true);
+          try {
+            await this.api.emptyTrash(this.vaultId);
+            if (generation === this.generation) await this.refresh(generation);
+          } catch {
+            if (generation === this.generation) button.setDisabled(false);
+          }
+        }));
+    }
+  }
+
+  private showError(message: string): void {
+    this.contentEl.empty();
+    this.contentEl.createDiv({ cls: 'akashic-error', text: message });
+  }
+}
+
+function formatTime(value: string): string {
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
+}
+
+function daysLeft(value: string): number {
+  const purgeAt = Date.parse(value);
+  if (Number.isNaN(purgeAt)) return 0;
+  return Math.max(0, Math.ceil((purgeAt - Date.now()) / 86_400_000));
+}

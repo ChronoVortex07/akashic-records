@@ -1,3 +1,4 @@
+import { newId } from '@akashic-records/sync-shared';
 import { MarkdownView, Notice, Plugin, type App, type EventRef, type Modal } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
@@ -6,19 +7,30 @@ import { SignInFlow } from './account/signin';
 import { ConnectionService, defaultClock, type ConnectionSnapshot } from './client/connection';
 import { NetworkError } from './client/transport';
 import { SyncApi } from './sync/api';
+import { backupNotes } from './sync/backup';
+import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
+import type { VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
-import { SyncEngine, type OpenNotesSource } from './sync/engine';
+import { SyncEngine, type OpenNotesSource, type SyncStatus } from './sync/engine';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
-import { openLocalStore, type LocalStore } from './sync/store';
+import { detectOtherSync } from './sync/otherSync';
+import { classify } from './sync/paths';
+import { openLocalStore, type Binding, type LocalStore } from './sync/store';
 import { obsidianTransport } from './obsidianTransport';
 import { platformName, sanitizeSettings, type CoreSettings } from './settings';
 import { normalizeBaseUrl } from './client/url';
 import { BrowserContinuationModal } from './ui/BrowserContinuationModal';
+import { BindModal, type BindingPreview, type BindTarget } from './ui/BindModal';
+import { confirmAction } from './ui/ConfirmModal';
 import { ConnectionView, VIEW_TYPE_CONNECTION } from './ui/ConnectionView';
 import { DevicesModal } from './ui/DevicesModal';
+import { HistoryModal } from './ui/HistoryModal';
 import { AkashicSettingTab } from './ui/SettingsTab';
 import { SignInCodeModal } from './ui/SignInCodeModal';
+import type { SyncSectionState } from './ui/SyncSection';
+import { SyncView, VIEW_TYPE_SYNC, type NotSyncedFile } from './ui/SyncView';
+import { TrashModal } from './ui/TrashModal';
 import { noticeText } from './ui/format';
 
 const INSTALL_ID_KEY = 'akashic-records-install-id';
@@ -36,8 +48,13 @@ export default class AkashicRecordsPlugin extends Plugin {
   private syncGeneration = 0;
   private syncTransition: Promise<void> = Promise.resolve();
   private offSession: (() => void) | null = null;
+  private offSyncStatus: (() => void) | null = null;
   private readonly editorSync = new EditorEngineHost();
   private readonly accountModals = new Set<Modal>();
+  private readonly syncUiListeners = new Set<() => void>();
+  private syncBinding: Binding | null = null;
+  private syncNoteIdsByPath = new Map<string, string>();
+  private bindingNotSynced: NotSyncedFile[] = [];
   private browserContinuationModal: BrowserContinuationModal | null = null;
 
   override async onload(): Promise<void> {
@@ -77,8 +94,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       state: params.state,
     }));
     this.registerView(VIEW_TYPE_CONNECTION, (leaf) => new ConnectionView(leaf, this));
+    this.registerView(VIEW_TYPE_SYNC, (leaf) => new SyncView(leaf, this));
     this.addSettingTab(new AkashicSettingTab(this.app, this));
     this.addRibbonIcon('plug-zap', 'Open knowledge service status', () => void this.activateView());
+    this.addRibbonIcon('refresh-cw', 'Open sync panel', () => void this.activateSyncView());
 
     this.addCommand({
       id: 'open-connection-status',
@@ -106,6 +125,31 @@ export default class AkashicRecordsPlugin extends Plugin {
       name: 'Enter sign-in code',
       callback: () => this.openSignInCodeModal(),
     });
+    this.addCommand({
+      id: 'open-sync-panel',
+      name: 'Open sync panel',
+      callback: () => void this.activateSyncView(),
+    });
+    this.addCommand({
+      id: 'show-version-history',
+      name: 'Show version history',
+      editorCheckCallback: (checking, _editor, context) => {
+        const nodeId = context.file === null ? undefined : this.syncNoteIdsByPath.get(context.file.path);
+        if (nodeId === undefined) return false;
+        if (!checking) this.openHistoryModal(nodeId);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: 'open-trash',
+      name: 'Open trash',
+      checkCallback: (checking) => {
+        const binding = this.syncBinding;
+        if (binding === null || this.sessions.getState().kind !== 'signed_in') return false;
+        if (!checking) this.openTrashModal(binding.vaultId);
+        return true;
+      },
+    });
   }
 
   override onunload(): void {
@@ -113,6 +157,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncGeneration++;
     this.offSession?.();
     this.offSession = null;
+    this.offSyncStatus?.();
+    this.offSyncStatus = null;
     this.editorSync.setEngine(null);
     const engine = this.syncEngine;
     this.syncEngine = null;
@@ -228,6 +274,130 @@ export default class AkashicRecordsPlugin extends Plugin {
     modal.open();
   }
 
+  get vaultName(): string {
+    return this.app.vault.getName();
+  }
+
+  getSyncSectionState(): SyncSectionState {
+    if (this.sessions.getState().kind !== 'signed_in') return { kind: 'signed-out' };
+    const binding = this.syncBinding;
+    if (binding === null) return { kind: 'unbound' };
+    return {
+      kind: 'bound',
+      binding,
+      status: this.syncEngine?.getStatus() ?? emptySyncStatus(),
+    };
+  }
+
+  subscribeSyncUi(listener: () => void): () => void {
+    this.syncUiListeners.add(listener);
+    return () => this.syncUiListeners.delete(listener);
+  }
+
+  async getNotSyncedFiles(): Promise<NotSyncedFile[]> {
+    const records = await this.syncStore.unsyncable();
+    const files = new Map<string, NotSyncedFile>();
+    for (const record of records) {
+      files.set(record.path, { path: record.path, reason: reasonLabel(record.reason) });
+    }
+    for (const file of this.bindingNotSynced) files.set(file.path, file);
+    const adapter = new ObsidianVaultAdapter(this.app);
+    for (const entry of await adapter.list()) {
+      if (classify(entry.path, entry.kind, adapter.configDir) === 'not-synced' && !files.has(entry.path)) {
+        files.set(entry.path, { path: entry.path, reason: 'Unsupported file type' });
+      }
+    }
+    return [...files.values()].sort((left, right) => left.path.localeCompare(right.path));
+  }
+
+  openBindModal(): void {
+    if (this.disposed || this.sessions.getState().kind !== 'signed_in' || this.syncBinding !== null) return;
+    const modal = new BindModal(this.app, this);
+    this.trackModal(modal);
+  }
+
+  async loadBindingChoices(): Promise<{
+    warnings: Awaited<ReturnType<typeof detectOtherSync>>;
+    vaults: VaultInfo[];
+  }> {
+    this.requireSignedIn();
+    const adapter = new ObsidianVaultAdapter(this.app);
+    const [warnings, response] = await Promise.all([
+      detectOtherSync(adapter),
+      this.createSyncApi().listVaults(),
+    ]);
+    return { warnings, vaults: response.vaults };
+  }
+
+  async previewBinding(target: BindTarget): Promise<BindingPreview> {
+    this.requireSignedIn();
+    const adapter = new ObsidianVaultAdapter(this.app);
+    const [local, server] = await Promise.all([
+      inventoryLocalNotes(adapter),
+      target.kind === 'existing'
+        ? this.createSyncApi().getTree(target.vault.id)
+        : Promise.resolve({ seq: 0, nodes: [] }),
+    ]);
+    return {
+      target,
+      plan: planBinding(local, server, adapter.configDir),
+      localNotePaths: local.flatMap((entry) => entry.sha256 === undefined ? [] : [entry.path]),
+    };
+  }
+
+  async startBinding(
+    preview: BindingPreview,
+    saveBackup: boolean,
+    onProgress: (progress: BindingProgress) => void,
+  ): Promise<void> {
+    const session = this.requireSignedIn();
+    const engine = this.syncEngine;
+    if (engine === null || this.syncBinding !== null) throw new Error('Sync is not ready to bind');
+    const persisted = await this.syncStore.getBinding();
+    if (
+      persisted !== null
+      && (persisted.userId !== session.user.id ||
+        serviceUrlIdentity(persisted.serviceUrl) !== serviceUrlIdentity(this.settings.serviceUrl))
+    ) {
+      await this.syncStore.clear();
+    }
+    const adapter = new ObsidianVaultAdapter(this.app);
+    if (saveBackup) await backupNotes(adapter, preview.localNotePaths);
+    const target = preview.target.kind === 'existing'
+      ? preview.target.vault
+      : (await this.createSyncApi().createVault(newId(), preview.target.name)).vault;
+    const binding: Binding = {
+      serviceUrl: this.settings.serviceUrl,
+      vaultId: target.id,
+      vaultName: target.name,
+      userId: session.user.id,
+      boundAt: Date.now(),
+    };
+    await engine.bind(binding, preview.plan, onProgress);
+    this.syncBinding = binding;
+    this.bindingNotSynced = preview.plan.notSynced.map((entry) => ({
+      path: entry.path,
+      reason: reasonLabel(entry.reason ?? 'unsupported-file'),
+    }));
+    await this.refreshSyncNoteCache(engine);
+    this.notifySyncUi();
+  }
+
+  async turnOffSync(): Promise<void> {
+    if (this.syncBinding === null) return;
+    const confirmed = await confirmAction(
+      this.app,
+      'Sync stops on this device. Your files stay here and on the server.',
+    );
+    if (!confirmed || this.disposed) return;
+    await this.syncEngine?.stop();
+    await this.syncStore.clear();
+    this.syncBinding = null;
+    this.bindingNotSynced = [];
+    this.syncNoteIdsByPath.clear();
+    this.notifySyncUi();
+  }
+
   async completeSignInCode(code: string): Promise<string | null> {
     if (this.disposed) return null;
     const generation = this.signOutGeneration;
@@ -256,6 +426,17 @@ export default class AkashicRecordsPlugin extends Plugin {
     }
     if (this.disposed) return;
     await workspace.revealLeaf(leaf);
+  }
+
+  async activateSyncView(): Promise<void> {
+    if (this.disposed) return;
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_SYNC)[0];
+    if (!leaf) {
+      leaf = workspace.getRightLeaf(false) ?? workspace.getLeaf(true);
+      await leaf.setViewState({ type: VIEW_TYPE_SYNC, active: true });
+    }
+    if (!this.disposed) await workspace.revealLeaf(leaf);
   }
 
   private async completeSignInRedirect(params: { code?: string; state?: string }): Promise<void> {
@@ -314,8 +495,14 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   private async applySyncState(state: SessionState, generation: number): Promise<void> {
     const previous = this.syncEngine;
+    this.offSyncStatus?.();
+    this.offSyncStatus = null;
     this.editorSync.setEngine(null);
     this.syncEngine = null;
+    this.syncBinding = null;
+    this.syncNoteIdsByPath.clear();
+    this.bindingNotSynced = [];
+    this.notifySyncUi();
     if (previous !== null) await previous.stop();
     if (this.disposed || generation !== this.syncGeneration || state.kind !== 'signed_in') return;
 
@@ -333,9 +520,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       openNotes: workspaceOpenNotes(this.app),
     });
     this.syncEngine = engine;
+    this.offSyncStatus = engine.subscribe(() => {
+      this.notifySyncUi();
+      void this.refreshSyncNoteCache(engine);
+    });
     this.editorSync.setEngine(engine);
     const binding = await this.syncStore.getBinding();
     if (this.disposed || generation !== this.syncGeneration) {
+      this.offSyncStatus?.();
+      this.offSyncStatus = null;
       this.editorSync.setEngine(null);
       this.syncEngine = null;
       await engine.stop();
@@ -346,8 +539,58 @@ export default class AkashicRecordsPlugin extends Plugin {
       && binding.userId === state.user.id
       && serviceUrlIdentity(binding.serviceUrl) === serviceUrlIdentity(this.settings.serviceUrl)
     ) {
+      this.syncBinding = binding;
       await engine.start(binding).catch(() => undefined);
+      await this.refreshSyncNoteCache(engine);
     }
+    this.notifySyncUi();
+  }
+
+  private createSyncApi(): SyncApi {
+    return new SyncApi(
+      obsidianTransport,
+      this.sessions,
+      this.settings.serviceUrl,
+      this.settings.timeoutSeconds * 1_000,
+    );
+  }
+
+  private requireSignedIn(): Extract<SessionState, { kind: 'signed_in' }> {
+    const state = this.sessions.getState();
+    if (state.kind !== 'signed_in') throw new Error('Sign in to use sync');
+    return state;
+  }
+
+  private trackModal(modal: Modal): void {
+    this.accountModals.add(modal);
+    const originalClose = modal.onClose.bind(modal);
+    modal.onClose = () => {
+      originalClose();
+      this.accountModals.delete(modal);
+    };
+    modal.open();
+  }
+
+  private openHistoryModal(nodeId: string): void {
+    if (this.disposed || this.syncBinding === null) return;
+    this.trackModal(new HistoryModal(this.app, this.createSyncApi(), nodeId));
+  }
+
+  private openTrashModal(vaultId: string): void {
+    if (this.disposed) return;
+    this.trackModal(new TrashModal(this.app, this.createSyncApi(), vaultId));
+  }
+
+  private async refreshSyncNoteCache(engine: SyncEngine): Promise<void> {
+    const nodes = await this.syncStore.nodes();
+    if (engine !== this.syncEngine || this.disposed) return;
+    this.syncNoteIdsByPath = new Map(nodes
+      .filter((node) => node.kind === 'note')
+      .map((node) => [node.path, node.id] as const));
+  }
+
+  private notifySyncUi(): void {
+    for (const listener of this.syncUiListeners) listener();
   }
 }
 
@@ -450,6 +693,17 @@ function workspaceOpenNotes(app: App): OpenNotesSource {
 function serviceUrlIdentity(value: string): string {
   const normalized = normalizeBaseUrl(value);
   return normalized.ok ? normalized.url : value.trim();
+}
+
+function emptySyncStatus(): SyncStatus {
+  return { state: 'off', queued: 0, notSynced: [] };
+}
+
+function reasonLabel(reason: string): string {
+  if (reason === 'invalid_name') return 'The server rejected this file name';
+  if (reason === 'duplicate-name') return 'Duplicate file name';
+  if (reason === 'unsupported-file') return 'Unsupported file type';
+  return reason.charAt(0).toUpperCase() + reason.slice(1);
 }
 
 function signInFailureMessage(error: unknown): string {

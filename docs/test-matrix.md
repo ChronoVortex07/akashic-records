@@ -238,6 +238,11 @@ socket feed page before sign-out completes` fail because stop settled while the 
 not blocked` fail on the blocked deletion (1 failed, 8 skipped). Every mutation existed only under
 `/tmp/akashic-task14-fix1-mutations`, mounted read-only over the container source; each scratch file was restored
 and byte-compared with the working-tree source, and the real implementation was never mutated.
+On 2026-12-03, Task 15's isolated mounted-source check changed the bind modal's pre-sync backup checkbox default
+from on to off. `shows competing-sync warnings before the plan and defaults backup on` failed because the toggle
+value was false (1 failed, 6 passed). The mutation existed only in
+`/tmp/akashic-task15-mutation/BindModal.ts`, mounted read-only over the container source; the scratch file was
+restored and byte-compared with the working-tree source, and the real implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

@@ -9,6 +9,7 @@ import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
 const ROW_NAMES = [
   'Service URL', 'Account', 'Enter sign-in code', 'Signed-in devices', 'Device name', 'Timeout', 'Test connection',
+  'Sync',
 ];
 
 function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionState = { kind: 'signed_out' }) {
@@ -26,6 +27,17 @@ function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionStat
     openDevicesModal: vi.fn(),
     testConnection: vi.fn(async () => {}),
     prepareSignIn: vi.fn(async () => {}),
+    getSyncSectionState: () => sessionState.kind === 'signed_in'
+      ? { kind: 'unbound' as const }
+      : { kind: 'signed-out' as const },
+    subscribeSyncUi: (fn: () => void) => {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    openBindModal: vi.fn(),
+    turnOffSync: vi.fn(async () => {}),
     sessions: {
       subscribe: (fn: () => void) => {
         listeners.add(fn);
@@ -112,6 +124,7 @@ describe('settings tab', () => {
       ['FakeButton', 'Test connection'],
       ['FakeButton', 'Cancel'],
     ]);
+    expect(imperative[7]?.controls).toEqual([['FakeButton', 'Turn on sync…']]);
     expect(imperative.some((row) => row.name === 'Access token')).toBe(false);
     expect(imperative.flatMap((row) => row.controls).some(([control]) => control === 'SecretComponent')).toBe(false);
   });
@@ -140,7 +153,7 @@ describe('settings tab', () => {
   it('releases the account subscription when Obsidian 1.13+ tears the rows down', () => {
     const { tab, listeners } = setup();
     const { cleanups } = renderDeclaratively(tab.getSettingDefinitions());
-    expect(listeners.size).toBe(2);
+    expect(listeners.size).toBe(3);
     for (const cleanup of cleanups) cleanup();
     expect(listeners.size).toBe(0);
   });
@@ -149,7 +162,7 @@ describe('settings tab', () => {
     const { tab, listeners } = setup();
     tab.display();
     tab.display();
-    expect(listeners.size).toBe(2);
+    expect(listeners.size).toBe(3);
     tab.hide();
     expect(listeners.size).toBe(0);
   });

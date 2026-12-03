@@ -102,7 +102,7 @@ describe('plugin account wiring', () => {
     expect(existing.app.saveLocalStorage).not.toHaveBeenCalled();
   });
 
-  it('registers the account commands', async () => {
+  it('registers the account and sync commands', async () => {
     const { plugin } = setup();
     await plugin.onload();
     const commands = (plugin as unknown as { commands: Array<{ id: string }> }).commands;
@@ -110,7 +110,28 @@ describe('plugin account wiring', () => {
       'sign-in',
       'sign-out',
       'enter-sign-in-code',
+      'open-sync-panel',
+      'show-version-history',
+      'open-trash',
     ]));
+  });
+
+  it('hides version history unless the editor file is a synced note', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const command = (plugin as unknown as {
+      commands: Array<{
+        id: string;
+        editorCheckCallback?: (checking: boolean, editor: unknown, context: { file: { path: string } | null }) => boolean;
+      }>;
+    }).commands.find(({ id }) => id === 'show-version-history')!;
+    const context = { file: { path: 'Note.md' } };
+
+    expect(command.editorCheckCallback?.(true, {}, context)).toBe(false);
+    (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
+      .set('Note.md', '33333333333333333333333333333333');
+    expect(command.editorCheckCallback?.(true, {}, context)).toBe(true);
+    expect(command.editorCheckCallback?.(true, {}, { file: null })).toBe(false);
   });
 
   it('opens the install-scoped sync store and wires editor, resume and unload lifecycles', async () => {

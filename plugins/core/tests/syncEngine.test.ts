@@ -5,6 +5,7 @@ import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CapabilitiesV2 } from '../src/client/contract';
+import type { BindingPlan } from '../src/sync/binding';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
@@ -28,6 +29,27 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('applies an initial plan and makes the binding durable before reporting live', async () => {
+    const fixture = await makeFixture();
+    const serverNode = nodeView();
+    const plan: BindingPlan = {
+      identical: [{ path: 'Note.md', nodeId: NOTE_ID, kind: 'note', node: serverNode }],
+      differ: [],
+      localOnly: [],
+      serverOnly: [],
+      notSynced: [],
+      reservedLocalPaths: ['Note.md'],
+    };
+    const progress = vi.fn();
+    const selected = binding(fixture.server);
+
+    await fixture.engine.bind(selected, plan, progress);
+
+    expect(await fixture.durableStore.getBinding()).toEqual(selected);
+    expect(progress).toHaveBeenCalledExactlyOnceWith({ done: 1, total: 1, phase: 'notes' });
+    expect(fixture.engine.getStatus().state).toBe('live');
+  });
+
   it('engine stops cleanly on sign-out and leaves files untouched', async () => {
     const fixture = await makeFixture();
     const before = await vaultTexts(fixture.vault);

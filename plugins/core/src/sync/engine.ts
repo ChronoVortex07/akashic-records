@@ -5,6 +5,7 @@ import type * as Y from 'yjs';
 import type { CapabilitiesV2 } from '../client/contract';
 import type { VaultAdapter } from './adapter';
 import { SyncApiError } from './api';
+import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
 import type { PassApi } from './passes';
@@ -96,6 +97,20 @@ export class SyncEngine {
     return this.enqueueLifecycle(() => this.startNow(binding, generation));
   }
 
+  /** Applies an initial non-destructive plan before making the binding durable and starting live sync. */
+  bind(
+    binding: Binding,
+    plan: BindingPlan,
+    onProgress: (progress: BindingProgress) => void,
+  ): Promise<void> {
+    this.editorBindingToken = {};
+    this.binding = { ...binding };
+    const generation = ++this.generation;
+    this.acceptingWork = false;
+    this.quiesceComponents();
+    return this.enqueueLifecycle(() => this.startNow(binding, generation, { plan, onProgress }));
+  }
+
   stop(): Promise<void> {
     this.editorBindingToken = {};
     this.binding = null;
@@ -181,7 +196,11 @@ export class SyncEngine {
     await docs.ingestDisk(nodeId, text);
   }
 
-  private async startNow(binding: Binding, generation: number): Promise<void> {
+  private async startNow(
+    binding: Binding,
+    generation: number,
+    initial?: { plan: BindingPlan; onProgress: (progress: BindingProgress) => void },
+  ): Promise<void> {
     await this.stopComponents();
     if (generation !== this.generation) return;
     this.setStatus({ state: 'starting', queued: 0, notSynced: [] });
@@ -215,6 +234,20 @@ export class SyncEngine {
       this.tree = tree;
       await tree.start();
       if (generation !== this.generation) return;
+      if (initial !== undefined) {
+        for await (const progress of applyBinding(initial.plan, {
+          tree,
+          docs,
+          adapter: this.adapter,
+          store: this.store,
+          deviceName: this.deviceName,
+        })) {
+          if (generation !== this.generation) return;
+          initial.onProgress(progress);
+        }
+        await this.store.setBinding(binding);
+        if (generation !== this.generation) return;
+      }
 
       this.offVault = this.adapter.onChange((change) => {
         void this.queueChange(async () => {
@@ -269,6 +302,7 @@ export class SyncEngine {
       await this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live');
     } catch (error) {
       if (generation !== this.generation) return;
+      if (initial !== undefined) this.binding = null;
       this.acceptingWork = false;
       await this.stopComponents();
       const message = error instanceof Error ? error.message : 'Note synchronization failed';

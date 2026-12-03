@@ -255,8 +255,18 @@ export class FakeEl {
     return el;
   }
   addClass(cls: string): void {
-    this.cls = this.cls ? `${this.cls} ${cls}` : cls;
+    const classes = new Set(this.cls.split(' ').filter(Boolean));
+    classes.add(cls);
+    this.cls = [...classes].join(' ');
     this.attributes.class = this.cls;
+  }
+  removeClass(cls: string): void {
+    this.cls = this.cls.split(' ').filter((value) => value !== cls).join(' ');
+    this.attributes.class = this.cls;
+  }
+  toggleClass(cls: string, enabled: boolean): void {
+    if (enabled) this.addClass(cls);
+    else this.removeClass(cls);
   }
   addEventListener(_event: string, _handler: () => unknown): void {}
   empty(): void {
@@ -300,6 +310,41 @@ class FakeText {
   }
 }
 
+class FakeTextArea extends FakeText {
+  inputEl = Object.assign(new FakeEl({}, 'textarea'), { readOnly: false });
+}
+
+class FakeDropdown {
+  options: Record<string, string> = {};
+  value = '';
+  handler: Handler<string> | null = null;
+  addOption(value: string, label: string) {
+    this.options[value] = label;
+    return this;
+  }
+  setValue(value: string) {
+    this.value = value;
+    return this;
+  }
+  onChange(handler: Handler<string>) {
+    this.handler = handler;
+    return this;
+  }
+}
+
+class FakeToggle {
+  value = false;
+  handler: Handler<boolean> | null = null;
+  setValue(value: boolean) {
+    this.value = value;
+    return this;
+  }
+  onChange(handler: Handler<boolean>) {
+    this.handler = handler;
+    return this;
+  }
+}
+
 class FakeSlider {
   limits: [number, number, number] = [0, 0, 0];
   value = 0;
@@ -322,8 +367,10 @@ class FakeSlider {
 }
 
 class FakeButton {
+  buttonEl = new FakeEl({}, 'button');
   label = '';
   cta = false;
+  warning = false;
   disabled = false;
   handler: (() => unknown) | null = null;
   setButtonText(t: string) {
@@ -332,6 +379,10 @@ class FakeButton {
   }
   setCta() {
     this.cta = true;
+    return this;
+  }
+  setWarning() {
+    this.warning = true;
     return this;
   }
   setDisabled(disabled: boolean) {
@@ -361,7 +412,14 @@ export class SecretComponent {
   }
 }
 
-export type FakeControl = FakeText | FakeSlider | FakeButton | SecretComponent;
+export type FakeControl =
+  | FakeText
+  | FakeTextArea
+  | FakeDropdown
+  | FakeToggle
+  | FakeSlider
+  | FakeButton
+  | SecretComponent;
 
 export class Setting {
   settingEl = new FakeEl({ cls: 'setting-item' });
@@ -385,6 +443,24 @@ export class Setting {
   }
   addText(cb: (c: FakeText) => unknown) {
     const c = new FakeText();
+    cb(c);
+    this.controls.push(c);
+    return this;
+  }
+  addTextArea(cb: (c: FakeTextArea) => unknown) {
+    const c = new FakeTextArea();
+    cb(c);
+    this.controls.push(c);
+    return this;
+  }
+  addDropdown(cb: (c: FakeDropdown) => unknown) {
+    const c = new FakeDropdown();
+    cb(c);
+    this.controls.push(c);
+    return this;
+  }
+  addToggle(cb: (c: FakeToggle) => unknown) {
+    const c = new FakeToggle();
     cb(c);
     this.controls.push(c);
     return this;
