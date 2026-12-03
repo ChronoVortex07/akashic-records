@@ -69,8 +69,8 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 
   fixes, each re-checked. The controller's rulings that refined the plan (R1–R52 and the final adjudications) are
   archived in `/srv/dev/archives/akashic-records-m2a-sdd-ledger-20261203.md`. Known deferral: a revoked note stops
   showing as an error in the Sync panel once it is closed (fix with milestone 3's sharing UI). Historical B8 evidence:
-  before beta `0.3.0-beta.1`, a 300,018-byte note synced through the public path, confirming that the gateway's
-  `request_body` limit does not apply to the WebSocket.
+  during the 2A device check on beta `0.3.0-beta.1`, a 300,018-byte note synced through the public path, confirming that
+  the gateway's `request_body` limit does not apply to the WebSocket.
 
 - The complete notes-sync slice is built and container-tested: vault/tree operations and a filtered per-vault
   change feed; Yjs documents, versions and 30-day trash; 300-second Ed25519 per-note passes and revocation kicks;
