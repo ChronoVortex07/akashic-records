@@ -31,6 +31,8 @@ FILE_ROUTES = {
     ("GET", "/v2/files/{node_id}/content"),
     ("GET", "/v2/files/{node_id}/versions"),
     ("POST", "/v2/files/{node_id}/versions/{version_id}/restore"),
+    ("PUT", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
+    ("GET", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
 }
 
 

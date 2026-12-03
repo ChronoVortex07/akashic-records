@@ -37,6 +37,18 @@ Each used `-o addopts= --strict-markers -q`:
 | `Content-Disposition: attachment` removed | `test_download_headers_never_render` | 2 failed; header absent for uploaded HTML and SVG |
 | Content read-permission check removed | `test_download_checks_read_permission` | 1 failed; another user received private bytes with 200 instead of concealed 404 |
 
+Milestone 2B.1 Task 1 (2026-12-04): the focused thumbnail/schema/quota/GC/route/contract command from the task
+brief passed with exit code 0. The first full run exposed three stale schema-version-4 assertions outside the
+focused files; after updating those migration/startup expectations, their 42-test focused run and the final
+complete `scripts/test-backend.sh -q` run both passed with exit code 0. Isolated mutation checks used copies
+containing only `backend/`, `scripts/`, and `contracts/`; the working implementation was never mutated:
+
+| Control disabled in scratch copy | Test(s) | Observed failure |
+|---|---|---|
+| JPEG/WebP magic-byte checks (`/tmp/akashic-task1-magic.kmBe4m`) | `test_thumbnail_with_html_bytes_is_refused` | 3 failed: HTML, PNG, and the truncated JPEG header were accepted (`DID NOT RAISE InvalidThumbnail`) |
+| 49,152-byte service limit (`/tmp/akashic-task1-size.6gXIvQ`) | `test_thumbnail_with_html_bytes_is_refused` | 1 failed: the 49,153-byte JPEG was accepted (`DID NOT RAISE InvalidThumbnail`) |
+| READ permission on thumbnail GET (`/tmp/akashic-task1-read.U5Ylu5`) | `test_thumbnail_requires_write_and_read_permission` | 1 failed: another owner read the thumbnail (`DID NOT RAISE NotVisible`) |
+
 | Suite | Command | Covers | Last result |
 |---|---|---|---|
 | Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 885 passed (2026-12-02) |

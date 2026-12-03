@@ -35,16 +35,27 @@ def vault_owner(conn: sqlite3.Connection, vault_id: str) -> str:
 
 
 def holds_blob(conn: sqlite3.Connection, owner_id: str, sha256: str) -> bool:
-    """Return whether any version in the owner's vaults references a blob."""
+    """Return whether the owner's vaults reference a blob as content or a thumbnail."""
 
     row = conn.execute(
         """SELECT 1
-           FROM versions AS version
-           JOIN nodes AS node ON node.id = version.node_id
-           JOIN vaults AS vault ON vault.id = node.vault_id
-           WHERE vault.owner_id = ? AND version.sha256 = ?
+           FROM (
+               SELECT version.sha256
+               FROM versions AS version
+               JOIN nodes AS node ON node.id = version.node_id
+               JOIN vaults AS vault ON vault.id = node.vault_id
+               WHERE vault.owner_id = ?
+               UNION ALL
+               SELECT thumbnail.sha256
+               FROM thumbnails AS thumbnail
+               JOIN versions AS version ON version.id = thumbnail.version_id
+               JOIN nodes AS node ON node.id = version.node_id
+               JOIN vaults AS vault ON vault.id = node.vault_id
+               WHERE vault.owner_id = ?
+           ) AS reference
+           WHERE reference.sha256 = ?
            LIMIT 1""",
-        (owner_id, sha256),
+        (owner_id, owner_id, sha256),
     ).fetchone()
     return row is not None
 
@@ -61,8 +72,15 @@ def recompute(conn: sqlite3.Connection, owner_id: str) -> int:
                JOIN nodes AS node ON node.id = version.node_id
                JOIN vaults AS vault ON vault.id = node.vault_id
                WHERE vault.owner_id = ?
+               UNION
+               SELECT thumbnail.sha256
+               FROM thumbnails AS thumbnail
+               JOIN versions AS version ON version.id = thumbnail.version_id
+               JOIN nodes AS node ON node.id = version.node_id
+               JOIN vaults AS vault ON vault.id = node.vault_id
+               WHERE vault.owner_id = ?
            )""",
-        (owner_id,),
+        (owner_id, owner_id),
     ).fetchone()
     document_row = conn.execute(
         """SELECT COALESCE(SUM(LENGTH(document.state)), 0) AS bytes

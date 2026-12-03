@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect, Request
 
 from knowledge_api.app import create_app
 from knowledge_api.config import PIECE_BYTES, Settings
@@ -29,6 +31,8 @@ LARGE_ID = "23" * 16
 OTHER_FILE_ID = "24" * 16
 UNKNOWN_ID = "ff" * 16
 PIECE_BODY_LIMIT = 4_259_840
+THUMBNAIL_BODY_LIMIT = 49_152
+JPEG = b"\xff\xd8\xffthumbnail-jpeg"
 
 
 def _write_pass_key(path: Path) -> None:
@@ -343,7 +347,156 @@ def test_piece_route_gets_60_second_timeout(file_case: FileCase) -> None:
     assert middleware._timeout_for(f"/v2/uploads/{UNKNOWN_ID}/pieces/0") == 60.0
     assert middleware._timeout_for(f"/v2/uploads/{UNKNOWN_ID}/commit") == 60.0
     assert middleware._timeout_for(f"/v2/files/{FILE_ID}/content") == 60.0
+    assert middleware._timeout_for(
+        f"/v2/files/{FILE_ID}/versions/{UNKNOWN_ID}/thumbnail"
+    ) == 5.0
     assert middleware._timeout_for("/v2/storage") == 5.0
+
+
+def test_thumbnail_put_body_limit_is_exact(file_case: FileCase) -> None:
+    version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
+    path = f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    accepted_body = b"\xff\xd8\xff" + b"x" * (THUMBNAIL_BODY_LIMIT - 3)
+
+    accepted = file_case.client.put(
+        path,
+        headers={**file_case.headers, "Content-Type": "image/jpeg"},
+        content=accepted_body,
+    )
+    rejected = file_case.client.put(
+        path,
+        headers={**file_case.headers, "Content-Type": "image/jpeg"},
+        content=accepted_body + b"x",
+    )
+
+    assert accepted.status_code == 200 and accepted.content == b""
+    error = _error(rejected, 413, "payload_too_large")
+    assert str(THUMBNAIL_BODY_LIMIT) in error["message"]
+
+
+def test_thumbnail_get_has_download_headers(file_case: FileCase) -> None:
+    version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
+    path = f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+
+    uploaded = file_case.client.put(
+        path,
+        headers={**file_case.headers, "Content-Type": "image/jpeg"},
+        content=JPEG,
+    )
+    downloaded = file_case.client.get(path, headers=file_case.headers)
+
+    assert uploaded.status_code == 200 and uploaded.content == b""
+    assert downloaded.status_code == 200 and downloaded.content == JPEG
+    assert {
+        name: downloaded.headers[name]
+        for name in (
+            "content-type",
+            "content-disposition",
+            "x-content-type-options",
+            "cache-control",
+        )
+    } == {
+        "content-type": "application/octet-stream",
+        "content-disposition": "attachment",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+    }
+
+
+@pytest.mark.parametrize(
+    ("content_type", "data"),
+    [
+        ("text/html", JPEG),
+        ("image/jpeg", b"<html>active content</html>"),
+    ],
+)
+def test_thumbnail_invalid_type_and_bytes_map_to_validation_failed(
+    file_case: FileCase,
+    content_type: str,
+    data: bytes,
+) -> None:
+    version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
+    response = file_case.client.put(
+        f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail",
+        headers={**file_case.headers, "Content-Type": content_type},
+        content=data,
+    )
+
+    _error(response, 422, "validation_failed")
+
+
+def test_thumbnail_routes_rate_limited_and_guarded(file_case: FileCase) -> None:
+    version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
+    path = f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    owner_headers = {**file_case.headers, "Content-Type": "image/jpeg"}
+    other_headers = {
+        **_auth(file_case.other_token),
+        "Content-Type": "image/jpeg",
+    }
+
+    _error(
+        file_case.client.put(path, headers={"Content-Type": "image/jpeg"}, content=JPEG),
+        401,
+        "auth_missing",
+    )
+    _error(file_case.client.get(path), 401, "auth_missing")
+    _error(file_case.client.put(path, headers=other_headers, content=JPEG), 404, "not_found")
+    _error(file_case.client.get(path, headers=_auth(file_case.other_token)), 404, "not_found")
+
+    calls: list[tuple[str, int, float]] = []
+
+    class RecordingLimiter:
+        def allow(self, key: str, limit: int, window_s: float) -> bool:
+            calls.append((key, limit, window_s))
+            return False
+
+    file_case.app.fastapi.state.rate_limiter = RecordingLimiter()
+    put = file_case.client.put(path, headers=owner_headers, content=JPEG)
+    get = file_case.client.get(path, headers=file_case.headers)
+
+    _error(put, 429, "rate_limited")
+    _error(get, 429, "rate_limited")
+    sid = file_case.session_id
+    assert calls == [
+        (f"sync-thumbnail-put:{sid}", 120, 60),
+        (f"sync-thumbnail-get:{sid}", 600, 60),
+    ]
+
+
+def test_piece_client_disconnect_is_not_an_error(
+    file_case: FileCase,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def disconnected(_request: Request) -> bytes:
+        raise ClientDisconnect()
+
+    monkeypatch.setattr(Request, "body", disconnected)
+    caplog.set_level(logging.INFO)
+    response = file_case.client.put(
+        f"/v2/uploads/{UNKNOWN_ID}/pieces/0",
+        headers={
+            **file_case.headers,
+            "Content-Type": "application/octet-stream",
+            "X-Piece-Sha256": "a" * 64,
+        },
+        content=b"partial piece",
+    )
+
+    assert response.status_code != 500
+    quiet = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "piece upload client disconnected"
+    ]
+    assert len(quiet) == 1
+    assert quiet[0].levelno == logging.INFO
+    assert quiet[0].exc_info is None
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    access = [
+        record for record in caplog.records if record.name == "knowledge_api.access"
+    ]
+    assert access and access[-1].status != 500
 
 
 @pytest.mark.parametrize(
@@ -690,6 +843,12 @@ def test_download_checks_read_permission(file_case: FileCase) -> None:
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/versions", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
+        (
+            "PUT",
+            f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail",
+            {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
+        ),
+        ("GET", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail", {}),
     ],
 )
 def test_every_file_route_requires_authentication(
@@ -721,6 +880,12 @@ def test_every_file_route_requires_authentication(
         ("DELETE", f"/v2/upload-intents/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
+        (
+            "PUT",
+            f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail",
+            {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
+        ),
+        ("GET", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail", {}),
     ],
 )
 def test_file_route_rate_limits_return_429(
@@ -771,6 +936,12 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
         ("DELETE", f"/v2/upload-intents/{UNKNOWN_ID}", {}),
         ("GET", f"/v2/files/{UNKNOWN_ID}/content?version_id={UNKNOWN_ID}", {}),
         ("POST", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/restore", {"json": {}}),
+        (
+            "PUT",
+            f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail",
+            {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
+        ),
+        ("GET", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail", {}),
     ]
     for method, path, kwargs in requests:
         headers = {**file_case.headers, **kwargs.pop("headers", {})}
@@ -786,6 +957,8 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
         (f"sync-commit:{sid}", 120, 60),
         (f"sync-content:{sid}", 600, 60),
         (f"sync-file-restore:{sid}", 30, 60),
+        (f"sync-thumbnail-put:{sid}", 120, 60),
+        (f"sync-thumbnail-get:{sid}", 600, 60),
     ]
 
 

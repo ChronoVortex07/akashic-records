@@ -13,6 +13,7 @@ from threading import Barrier, Event
 
 import pytest
 
+import knowledge_api.sync.files as file_module
 from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
 from knowledge_api.config import PIECE_BYTES, Settings
@@ -46,6 +47,8 @@ SECOND = "31" * 16
 FOREIGN = "32" * 16
 SESSION = "40" * 16
 PHONE = "41" * 16
+JPEG = b"\xff\xd8\xffthumbnail-jpeg"
+WEBP = b"RIFF\x0f\x00\x00\x00WEBPthumbnail-webp"
 
 
 def digest(data: bytes) -> str:
@@ -403,6 +406,104 @@ def test_read_range_checks_permission_and_version(h):
             h.files.restore_version(user, SESSION, node, version)
     with pytest.raises(NotVisible):
         h.files.list_versions(OTHER, NODE)
+
+
+def test_thumbnail_round_trip_jpeg_and_webp(h):
+    jpeg_version = h.commit(b"jpeg source", node=NODE)
+    webp_version = h.commit(b"webp source", node=SECOND)
+    published_before = list(h.notifier.published)
+    content_sequences = (
+        h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,)),
+        h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (SECOND,)),
+    )
+
+    assert h.files.put_thumbnail(
+        OWNER, SESSION, NODE, jpeg_version.version_id, JPEG, "image/jpeg"
+    ) is True
+    assert h.files.put_thumbnail(
+        OWNER, SESSION, SECOND, webp_version.version_id, WEBP, "image/webp"
+    ) is True
+
+    assert h.files.get_thumbnail(OWNER, NODE, jpeg_version.version_id) == JPEG
+    assert h.files.get_thumbnail(OWNER, SECOND, webp_version.version_id) == WEBP
+    assert h.notifier.published == published_before
+    assert (
+        h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,)),
+        h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (SECOND,)),
+    ) == content_sequences
+
+
+@pytest.mark.parametrize(
+    ("data", "content_type"),
+    [
+        (b"<html>active content</html>", "image/jpeg"),
+        (b"\x89PNG\r\n\x1a\nimage", "image/jpeg"),
+        (b"\xff\xd8", "image/jpeg"),
+        (b"\xff\xd8\xff" + b"x" * (49_153 - 3), "image/jpeg"),
+        (JPEG, "text/html"),
+    ],
+)
+def test_thumbnail_with_html_bytes_is_refused(h, data, content_type):
+    version = h.commit()
+
+    with pytest.raises(file_module.InvalidThumbnail):
+        h.files.put_thumbnail(
+            OWNER, SESSION, NODE, version.version_id, data, content_type
+        )
+
+    assert h.scalar("SELECT count(*) FROM thumbnails") == 0
+
+
+def test_first_thumbnail_wins(h):
+    version = h.commit()
+
+    assert h.files.put_thumbnail(
+        OWNER, SESSION, NODE, version.version_id, JPEG, "image/jpeg"
+    ) is True
+    assert h.files.put_thumbnail(
+        OWNER, SESSION, NODE, version.version_id, WEBP, "image/webp"
+    ) is False
+
+    assert h.files.get_thumbnail(OWNER, NODE, version.version_id) == JPEG
+    assert h.scalar("SELECT count(*) FROM thumbnails") == 1
+
+
+def test_thumbnail_requires_write_and_read_permission(h, monkeypatch):
+    version = h.commit(node=NODE)
+    other_version = h.commit(b"other", node=SECOND)
+    original_vault_role = policy.vault_role
+    assert h.files.put_thumbnail(
+        OWNER, SESSION, NODE, version.version_id, JPEG, "image/jpeg"
+    ) is True
+
+    monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.VIEWER)
+    assert h.files.get_thumbnail(OWNER, NODE, version.version_id) == JPEG
+    with pytest.raises(NotVisible):
+        h.files.put_thumbnail(
+            OWNER, SESSION, NODE, version.version_id, WEBP, "image/webp"
+        )
+    with pytest.raises(NotVisible):
+        h.files.put_thumbnail(
+            OWNER, SESSION, SECOND, other_version.version_id, WEBP, "image/webp"
+        )
+
+    monkeypatch.setattr(policy, "vault_role", original_vault_role)
+    for operation in (
+        lambda: h.files.put_thumbnail(
+            OTHER, SESSION, NODE, version.version_id, WEBP, "image/webp"
+        ),
+        lambda: h.files.get_thumbnail(OTHER, NODE, version.version_id),
+    ):
+        with pytest.raises(NotVisible):
+            operation()
+
+    with h.db.connect() as conn:
+        conn.execute(
+            "UPDATE nodes SET deleted_at = ? WHERE id = ?",
+            (format_utc(h.clock.now()), NODE),
+        )
+    with pytest.raises(NotVisible):
+        h.files.get_thumbnail(OWNER, NODE, version.version_id)
 
 
 @pytest.mark.parametrize("start,end", [(-1, None), (5, None), (2, 1)])

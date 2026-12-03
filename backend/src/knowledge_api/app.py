@@ -481,6 +481,7 @@ def create_app(
         (re.compile(r"/v2/vaults/[^/]+/ops"), 64 * 1024),
         (re.compile(r"/v2/passes"), 64 * 1024),
         (re.compile(r"/v2/uploads/[^/]+/pieces/[0-9]+"), 4_259_840),
+        (re.compile(r"/v2/files/[^/]+/versions/[^/]+/thumbnail"), 49_152),
     ]
     timeout_overrides = [
         (

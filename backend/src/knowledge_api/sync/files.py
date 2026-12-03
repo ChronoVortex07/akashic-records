@@ -30,6 +30,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _MAX_OPEN_UPLOADS = 8
 _UPLOAD_LIFETIME = timedelta(hours=24)
 _RECEIPT_LIFETIME = timedelta(days=30)
+_MAX_THUMBNAIL_BYTES = 49_152
 
 
 class FileTooLarge(Exception):
@@ -58,6 +59,10 @@ class RangeNotSatisfiable(Exception):
     def __init__(self, size: int):
         super().__init__("range is not satisfiable")
         self.size = size
+
+
+class InvalidThumbnail(Exception):
+    """Thumbnail bytes or declared media type are not accepted."""
 
 
 @dataclass(frozen=True)
@@ -392,6 +397,77 @@ class FileService:
             data = self._blobs.read_range(version["sha256"], start, end - start + 1)
         return data, start, size
 
+    def put_thumbnail(
+        self,
+        user_id: str,
+        session_id: str,
+        node_id: str,
+        version_id: str,
+        data: bytes,
+        content_type: str,
+    ) -> bool:
+        del session_id  # Thumbnails are intentionally not audited or announced.
+        stored_sha256: str | None = None
+        try:
+            with self._db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                node = self._require_file(conn, user_id, node_id, Permission.WRITE)
+                self._version(conn, node_id, version_id)
+                if conn.execute(
+                    "SELECT 1 FROM thumbnails WHERE version_id = ?",
+                    (version_id,),
+                ).fetchone() is not None:
+                    return False
+                if not self._valid_thumbnail(data, content_type):
+                    raise InvalidThumbnail()
+
+                owner = quota.vault_owner(conn, node["vault_id"])
+                sha256 = hashlib.sha256(data).hexdigest()
+                already_held = quota.holds_blob(conn, owner, sha256)
+                quota.recompute(conn, owner)
+                if not already_held:
+                    quota.require_room(conn, owner, len(data))
+
+                stored_sha256 = self._blobs.put(data)
+                if stored_sha256 != sha256:
+                    raise RuntimeError("blob store returned the wrong content address")
+                now = format_utc(self._clock.now())
+                conn.execute(
+                    "INSERT OR IGNORE INTO blobs(sha256, size, created_at) VALUES (?, ?, ?)",
+                    (sha256, len(data), now),
+                )
+                conn.execute(
+                    """INSERT INTO thumbnails(version_id, sha256, size, created_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (version_id, sha256, len(data), now),
+                )
+                quota.recompute(conn, owner)
+            return True
+        except BaseException:
+            if stored_sha256 is not None:
+                with self._db.connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._delete_untracked_blob(conn, stored_sha256)
+            raise
+
+    def get_thumbnail(
+        self,
+        user_id: str,
+        node_id: str,
+        version_id: str,
+    ) -> bytes:
+        with self._db.connect() as conn:
+            conn.execute("BEGIN")
+            self._require_file(conn, user_id, node_id, Permission.READ)
+            self._version(conn, node_id, version_id)
+            thumbnail = conn.execute(
+                "SELECT sha256 FROM thumbnails WHERE version_id = ?",
+                (version_id,),
+            ).fetchone()
+            if thumbnail is None:
+                raise NotVisible()
+            return self._blobs.get(thumbnail["sha256"])
+
     def list_versions(self, user_id: str, node_id: str) -> list[FileVersionView]:
         with self._db.connect() as conn:
             conn.execute("BEGIN")
@@ -568,8 +644,9 @@ class FileService:
         # that pathname preserves the original staging hard link for retry.
         tracked = conn.execute(
             """SELECT 1 FROM blobs WHERE sha256 = ?
-               UNION ALL SELECT 1 FROM versions WHERE sha256 = ? LIMIT 1""",
-            (sha256, sha256),
+               UNION ALL SELECT 1 FROM versions WHERE sha256 = ?
+               UNION ALL SELECT 1 FROM thumbnails WHERE sha256 = ? LIMIT 1""",
+            (sha256, sha256, sha256),
         ).fetchone()
         if tracked is None:
             self._blobs.delete(sha256)
@@ -692,6 +769,16 @@ class FileService:
     @staticmethod
     def _piece_count(size: int) -> int:
         return (size + PIECE_BYTES - 1) // PIECE_BYTES
+
+    @staticmethod
+    def _valid_thumbnail(data: bytes, content_type: str) -> bool:
+        if len(data) > _MAX_THUMBNAIL_BYTES:
+            return False
+        if content_type == "image/jpeg":
+            return data.startswith(b"\xff\xd8\xff")
+        if content_type == "image/webp":
+            return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+        return False
 
     @classmethod
     def _missing(cls, upload: sqlite3.Row) -> list[int]:

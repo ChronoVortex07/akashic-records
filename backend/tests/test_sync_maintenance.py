@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -278,6 +279,21 @@ def _insert_version(
         )
 
 
+def _insert_thumbnail(
+    database: Database,
+    version_id: str,
+    sha256: str,
+    size: int,
+    created_at: str,
+) -> None:
+    with database.connect() as conn:
+        conn.execute(
+            """INSERT INTO thumbnails(version_id, sha256, size, created_at)
+               VALUES (?, ?, ?, ?)""",
+            (version_id, sha256, size, created_at),
+        )
+
+
 def _file_service(
     database: Database,
     blobs: LocalBlobStore,
@@ -531,6 +547,138 @@ def test_purged_file_drops_versions_and_unreferenced_blobs_and_recomputes_quota(
     assert report.nodes_purged == 1
     assert report.blobs_deleted == 1
     assert report.owners_recomputed == 1
+
+
+def test_blob_referenced_only_by_a_thumbnail_survives_gc(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(database, clock, FILE_ID)
+    store = OrderingBlobStore(database, LocalBlobStore(tmp_path / "blobs"))
+    file_sha256 = _insert_blob(database, store, clock, b"file content")
+    thumbnail = b"\xff\xd8\xffthumbnail"
+    thumbnail_sha256 = _insert_blob(database, store, clock, thumbnail)
+    created_at = format_utc(clock.now())
+    _insert_version(
+        database,
+        "thumbnail-version",
+        FILE_ID,
+        created_at,
+        file_sha256,
+        len(b"file content"),
+        kind="file",
+    )
+    _insert_thumbnail(
+        database,
+        "thumbnail-version",
+        thumbnail_sha256,
+        len(thumbnail),
+        created_at,
+    )
+
+    report = run_maintenance(database, store, clock)
+
+    assert report.blobs_deleted == 0
+    assert store.deleted == []
+    assert store.get(thumbnail_sha256) == thumbnail
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM blobs WHERE sha256 = ?", (thumbnail_sha256,)
+        ).fetchone() is not None
+
+
+def test_thumbnail_deleted_with_its_version(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(
+        database,
+        clock,
+        FILE_ID,
+        deleted_at=format_utc(clock.now() - timedelta(days=30)),
+        purge_after=format_utc(clock.now()),
+    )
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    file_sha256 = _insert_blob(database, blobs, clock, b"purged file")
+    thumbnail = b"\xff\xd8\xffpurged thumbnail"
+    thumbnail_sha256 = _insert_blob(database, blobs, clock, thumbnail)
+    created_at = format_utc(clock.now())
+    _insert_version(
+        database,
+        "purged-thumbnail-version",
+        FILE_ID,
+        created_at,
+        file_sha256,
+        len(b"purged file"),
+        kind="file",
+    )
+    _insert_thumbnail(
+        database,
+        "purged-thumbnail-version",
+        thumbnail_sha256,
+        len(thumbnail),
+        created_at,
+    )
+
+    report = run_maintenance(database, blobs, clock)
+
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM thumbnails").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT 1 FROM blobs WHERE sha256 IN (?, ?)",
+            (file_sha256, thumbnail_sha256),
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)
+        ).fetchone()[0] == 0
+    assert report.nodes_purged == 1
+    assert report.blobs_deleted == 2
+
+
+def test_physical_orphan_discovery_treats_thumbnail_reference_as_live(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(database, clock, FILE_ID)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    file_sha256 = _insert_blob(database, blobs, clock, b"file content")
+    thumbnail = b"\xff\xd8\xffphysical orphan"
+    thumbnail_sha256 = _insert_blob(database, blobs, clock, thumbnail)
+    created_at = format_utc(clock.now())
+    _insert_version(
+        database,
+        "physical-thumbnail-version",
+        FILE_ID,
+        created_at,
+        file_sha256,
+        len(b"file content"),
+        kind="file",
+    )
+    _insert_thumbnail(
+        database,
+        "physical-thumbnail-version",
+        thumbnail_sha256,
+        len(thumbnail),
+        created_at,
+    )
+    # Simulate a process crash between storing a thumbnail reference and its
+    # blob metadata. Physical orphan discovery must still honor the reference.
+    with database.connect() as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("DELETE FROM blobs WHERE sha256 = ?", (thumbnail_sha256,))
+    old = (clock.now() - timedelta(hours=2)).timestamp()
+    os.utime(blobs._path(thumbnail_sha256), (old, old))
+
+    report = run_maintenance(database, blobs, clock)
+
+    assert report.blobs_deleted == 0
+    assert blobs.get(thumbnail_sha256) == thumbnail
 
 
 def test_expired_upload_deletes_staging_and_releases_reservation(

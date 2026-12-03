@@ -72,6 +72,7 @@ SYNC_COLUMNS = {
         "last_activity_at",
     ],
     "cancelled_upload_intents": ["device_session_id", "intent_id", "cancelled_at"],
+    "thumbnails": ["version_id", "sha256", "size", "created_at"],
     "blobs": ["sha256", "size", "created_at"],
     "feed_events": ["vault_id", "seq", "node_id", "kind", "at"],
     "vault_feed_state": ["vault_id", "sequence", "prune_watermark"],
@@ -97,7 +98,7 @@ SYNC_COLUMNS = {
 def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "sync.db")
 
-    assert database.migrate() == 4
+    assert database.migrate() == 5
     with database.connect() as connection:
         tables = {
             row[0]
@@ -115,7 +116,7 @@ def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
 
     assert SYNC_COLUMNS.keys() <= tables
     assert columns == SYNC_COLUMNS
-    assert [row[0] for row in versions] == [1, 2, 3, 4]
+    assert [row[0] for row in versions] == [1, 2, 3, 4, 5]
 
 
 def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) -> None:
@@ -144,7 +145,7 @@ def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) ->
         _insert_user(connection)
         _insert_session(connection)
 
-    assert database.migrate() == 4
+    assert database.migrate() == 5
     with database.connect() as connection:
         user = connection.execute(
             "select id, display_name from users where id = 'user-1'"
@@ -192,7 +193,7 @@ def test_migrate_from_schema_two_preserves_feed_and_adds_durable_state(
             (NOW,),
         )
 
-    assert database.migrate() == 4
+    assert database.migrate() == 5
     with database.connect() as connection:
         event = connection.execute(
             """SELECT vault_id, seq, node_id, kind
@@ -254,7 +255,7 @@ def test_migration_0004_from_schema_3_keeps_versions(tmp_path: Path) -> None:
             ),
         )
 
-    assert database.migrate() == 4
+    assert database.migrate() == 5
     with database.connect() as connection:
         rows = connection.execute(
             """SELECT id, kind, reason, sha256, size, content_seq
@@ -272,6 +273,73 @@ def test_migration_0004_from_schema_3_keeps_versions(tmp_path: Path) -> None:
     assert "versions_sha256" in indexes
     with database.connect() as connection:
         assert connection.execute("SELECT content_seq FROM nodes").fetchone()[0] == 0
+
+
+def test_migration_0005_from_schema_4(tmp_path: Path) -> None:
+    database = Database(tmp_path / "sync.db")
+    migrations = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "knowledge_api"
+        / "db"
+        / "migrations"
+    )
+    with database.connect() as connection:
+        connection.execute(
+            """CREATE TABLE schema_version (
+                   version INTEGER PRIMARY KEY,
+                   applied_at TEXT NOT NULL
+               )"""
+        )
+        for version, name in (
+            (1, "0001_accounts.sql"),
+            (2, "0002_sync.sql"),
+            (3, "0003_feed_state.sql"),
+            (4, "0004_attachments.sql"),
+        ):
+            connection.executescript(
+                f"BEGIN IMMEDIATE;\n{(migrations / name).read_text(encoding='utf-8')}"
+            )
+            connection.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+                (version, NOW),
+            )
+        _insert_user(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "file-1", name="file.bin", kind="file")
+        connection.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 7, ?)",
+            ("a" * 64, NOW),
+        )
+        connection.execute(
+            """INSERT INTO versions
+               (id, node_id, created_at, kind, reason, sha256, size)
+               VALUES ('version-1', 'file-1', ?, 'file', 'upload', ?, 7)""",
+            (NOW, "a" * 64),
+        )
+
+    assert database.migrate() == 5
+    with database.connect() as connection:
+        columns = [
+            row[1] for row in connection.execute("PRAGMA table_info(thumbnails)")
+        ]
+        foreign_keys = {
+            (row[3], row[2], row[4], row[6])
+            for row in connection.execute("PRAGMA foreign_key_list(thumbnails)")
+        }
+        applied = [
+            row[0]
+            for row in connection.execute(
+                "SELECT version FROM schema_version ORDER BY version"
+            )
+        ]
+
+    assert columns == ["version_id", "sha256", "size", "created_at"]
+    assert foreign_keys == {
+        ("version_id", "versions", "id", "CASCADE"),
+        ("sha256", "blobs", "sha256", "NO ACTION"),
+    }
+    assert applied == [1, 2, 3, 4, 5]
 
 
 def test_versions_reject_unknown_kind_and_reason(database: Database) -> None:

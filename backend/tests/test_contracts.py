@@ -174,7 +174,7 @@ def test_committed_openapi_matches_code() -> None:
     )
 
 
-def test_attachment_openapi_exposes_all_public_routes_and_raw_piece_body() -> None:
+def test_attachment_openapi_exposes_all_public_routes_and_raw_binary_bodies() -> None:
     settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
     document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()
     expected = {
@@ -186,6 +186,8 @@ def test_attachment_openapi_exposes_all_public_routes_and_raw_piece_body() -> No
         ("get", "/v2/files/{node_id}/content"),
         ("get", "/v2/files/{node_id}/versions"),
         ("post", "/v2/files/{node_id}/versions/{version_id}/restore"),
+        ("put", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
+        ("get", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
     }
     assert {
         (method, path)
@@ -209,6 +211,17 @@ def test_attachment_openapi_exposes_all_public_routes_and_raw_piece_body() -> No
         if parameter["in"] == "header" and parameter["name"] == "X-Piece-Sha256"
     )
     assert piece_hash["required"] is True
+
+    thumbnail = document["paths"][
+        "/v2/files/{node_id}/versions/{version_id}/thumbnail"
+    ]["put"]
+    assert thumbnail["requestBody"] == {
+        "required": True,
+        "content": {
+            "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+            "image/webp": {"schema": {"type": "string", "format": "binary"}},
+        },
+    }
 
 
 def test_tree_op_conditionals_make_operation_fields_non_null() -> None:

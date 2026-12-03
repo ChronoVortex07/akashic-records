@@ -125,6 +125,9 @@ def run_maintenance(
                WHERE NOT EXISTS (
                    SELECT 1 FROM versions AS v WHERE v.sha256 = b.sha256
                )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM thumbnails AS t WHERE t.sha256 = b.sha256
+               )
                ORDER BY b.sha256"""
         ).fetchall()
 
@@ -139,6 +142,8 @@ def run_maintenance(
                 """SELECT 1 FROM blobs AS b
                    WHERE b.sha256 = ? AND NOT EXISTS (
                        SELECT 1 FROM versions AS v WHERE v.sha256 = b.sha256
+                   ) AND NOT EXISTS (
+                       SELECT 1 FROM thumbnails AS t WHERE t.sha256 = b.sha256
                    )""",
                 (sha256,),
             ).fetchone()
@@ -168,8 +173,9 @@ def run_maintenance(
             conn.execute("BEGIN IMMEDIATE")
             tracked = conn.execute(
                 """SELECT 1 FROM blobs WHERE sha256 = ?
-                   UNION ALL SELECT 1 FROM versions WHERE sha256 = ? LIMIT 1""",
-                (sha256, sha256),
+                   UNION ALL SELECT 1 FROM versions WHERE sha256 = ?
+                   UNION ALL SELECT 1 FROM thumbnails WHERE sha256 = ? LIMIT 1""",
+                (sha256, sha256, sha256),
             ).fetchone()
             if tracked is not None:
                 continue

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import asdict
@@ -10,6 +11,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, Request, Response
 from pydantic import BeforeValidator, TypeAdapter
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from .api_v2 import _ERROR_RESPONSES, _json_body
 from .config import PIECE_BYTES, Settings
@@ -33,6 +35,7 @@ from .sync import quota
 from .sync.files import (
     CommitResult,
     FileTooLarge,
+    InvalidThumbnail,
     PieceMismatch,
     RangeNotSatisfiable,
     TooManyUploads,
@@ -47,6 +50,7 @@ _RESTORE_FILE = TypeAdapter(RestoreFileRequest)
 _REQUEST_MODELS = (StartUploadRequest, CommitUploadRequest, RestoreFileRequest)
 _RANGE = re.compile(r"bytes=([0-9]+)-([0-9]+)")
 _PIECE_INDEX = re.compile(r"[0-9]+")
+_log = logging.getLogger("knowledge_api.files")
 
 _DOWNLOAD_HEADERS = {
     "Content-Type": "application/octet-stream",
@@ -93,6 +97,19 @@ def _piece_request_body() -> dict[str, Any]:
                 "application/octet-stream": {
                     "schema": {"type": "string", "format": "binary"}
                 }
+            },
+        }
+    }
+
+
+def _thumbnail_request_body() -> dict[str, Any]:
+    binary = {"schema": {"type": "string", "format": "binary"}}
+    return {
+        "requestBody": {
+            "required": True,
+            "content": {
+                "image/jpeg": binary,
+                "image/webp": binary,
             },
         }
     }
@@ -172,6 +189,12 @@ def _mapped_error(request: Request, exception: Exception) -> ApiError:
         )
     if isinstance(exception, RangeNotSatisfiable):
         return _range_error(exception.size)
+    if isinstance(exception, InvalidThumbnail):
+        return ApiError(
+            422,
+            ErrorCode.VALIDATION_FAILED,
+            "Thumbnail bytes or Content-Type are invalid",
+        )
     raise exception
 
 
@@ -189,6 +212,7 @@ async def _service_call(
         UploadCancelled,
         TooManyUploads,
         RangeNotSatisfiable,
+        InvalidThumbnail,
     ) as exception:
         raise _mapped_error(request, exception) from None
 
@@ -295,6 +319,12 @@ def build_file_router(
     def restore_rate_limit(request: Request) -> None:
         rate_limit(request, "file-restore", 30)
 
+    def thumbnail_put_rate_limit(request: Request) -> None:
+        rate_limit(request, "thumbnail-put", 120)
+
+    def thumbnail_get_rate_limit(request: Request) -> None:
+        rate_limit(request, "thumbnail-get", 600)
+
     authenticated = [
         Depends(device_session),
         Depends(require_api_version),
@@ -398,7 +428,18 @@ def build_file_router(
                 ErrorCode.UNSUPPORTED_MEDIA_TYPE,
                 "Content-Type must be application/octet-stream",
             )
-        data = await request.body()
+        try:
+            data = await request.body()
+        except ClientDisconnect:
+            _log.info(
+                "piece upload client disconnected",
+                extra={
+                    "request_id": request.state.request_id,
+                    "session_id": request.state.device_session.id,
+                    "upload_id": upload_id,
+                },
+            )
+            return Response(status_code=499)
         missing = await _service_call(
             request,
             request.app.state.files.put_piece,
@@ -515,6 +556,63 @@ def build_file_router(
         return FileVersionsResponse(
             versions=[FileVersionInfo(**asdict(value)) for value in values]
         )
+
+    @router.put(
+        "/files/{node_id}/versions/{version_id}/thumbnail",
+        response_class=Response,
+        tags=["v2-files"],
+        dependencies=[*authenticated, Depends(thumbnail_put_rate_limit)],
+        openapi_extra=_thumbnail_request_body(),
+    )
+    async def put_thumbnail(
+        node_id: str,
+        version_id: str,
+        request: Request,
+    ) -> Response:
+        content_type = request.headers.get("content-type", "")
+        content_type = content_type.split(";", 1)[0].strip().lower()
+        data = await request.body()
+        await _service_call(
+            request,
+            request.app.state.files.put_thumbnail,
+            request.state.user.id,
+            request.state.device_session.id,
+            node_id,
+            version_id,
+            data,
+            content_type,
+        )
+        return Response(status_code=200)
+
+    @router.get(
+        "/files/{node_id}/versions/{version_id}/thumbnail",
+        response_class=Response,
+        responses={
+            200: {
+                "description": "Opaque thumbnail bytes",
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                },
+            }
+        },
+        tags=["v2-files"],
+        dependencies=[*authenticated, Depends(thumbnail_get_rate_limit)],
+    )
+    async def get_thumbnail(
+        node_id: str,
+        version_id: str,
+        request: Request,
+    ) -> Response:
+        data = await _service_call(
+            request,
+            request.app.state.files.get_thumbnail,
+            request.state.user.id,
+            node_id,
+            version_id,
+        )
+        return Response(content=data, status_code=200, headers=_DOWNLOAD_HEADERS)
 
     @router.post(
         "/files/{node_id}/versions/{version_id}/restore",

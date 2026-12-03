@@ -174,10 +174,14 @@ the newer version. `seq` is required in every non-null file descriptor; 2A nodes
 
 Usage is recomputed within text snapshot, restore, and retention transactions. Ordinary per-write Yjs state
 stores do not recompute usage; displayed usage can lag note-state growth by up to one maintenance interval.
-Upload admission always recomputes usage before checking quota, and the storage endpoint also refreshes it.
+Upload and thumbnail admission always recompute usage before checking quota, and the storage endpoint also
+refreshes it. Thumbnail blobs are de-duplicated with file-version blobs and with other thumbnails for quota
+accounting.
 
 Pieces use `Content-Type: application/octet-stream` and a required `X-Piece-Sha256` lowercase-hex header. The
-piece body is raw bytes; every other attachment request body is JSON, and commit and restore require `{}`.
+piece body is raw bytes. A client that disconnects while sending a piece is logged quietly and is not reported as
+a server error. Thumbnail PUT bodies are also raw bytes; other attachment request bodies are JSON, and commit and
+restore require `{}`.
 Commit responses contain the updated file node, `version_id`, and an optional replaced version/device. Version
 history entries contain `id`, `created_at`, `reason`, `size`, `sha256`, and nullable device and author names.
 
@@ -187,10 +191,18 @@ Larger files require a single explicit `Range: bytes=a-b` of at most 4,194,304 b
 response uses `Content-Type: application/octet-stream`, `Content-Disposition: attachment`,
 `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` (plus `Content-Range` for 206).
 
+`PUT /v2/files/{node_id}/versions/{version_id}/thumbnail` accepts at most 49,152 raw bytes with
+`Content-Type: image/jpeg` or `image/webp`. JPEG bytes must start `FF D8 FF`; WebP bytes must start `RIFF` and
+contain `WEBP` at bytes 8–11. Other types or magic bytes return 422 `validation_failed`. The first thumbnail for a
+version wins; later PUTs are 200 no-ops. `GET` on the same path returns the opaque bytes with the four safe
+download headers above, or 404 when absent. Thumbnail writes require WRITE, reads require READ, and neither changes
+the node, advances `content.seq`, emits a feed event, nor creates an audit event. Deleting the version deletes its
+thumbnail reference; blob garbage collection retains thumbnail-only blobs until then.
+
 Per device session per minute, upload starts and commits are limited to 120, pieces and content ranges to 600,
-restores to 30, and storage reads to 60. File versions have no additional route-specific limit. A quota refusal
-returns `quota_exceeded` with `used_bytes`, `quota_bytes`, and `owner` (`"you"` for the requester; otherwise the
-vault owner's display name).
+thumbnail PUTs to 120, thumbnail GETs to 600, restores to 30, and storage reads to 60. File versions have no
+additional route-specific limit. A quota refusal returns `quota_exceeded` with `used_bytes`, `quota_bytes`, and
+`owner` (`"you"` for the requester; otherwise the vault owner's display name).
 
 ## HTTP authentication
 

@@ -156,6 +156,38 @@ def test_recompute_counts_distinct_blobs_once(quota_database: Database) -> None:
     assert stored["used_bytes"] == 41
 
 
+def test_thumbnail_counts_in_quota_once(quota_database: Database) -> None:
+    file_sha256 = "ab" * 32
+    thumbnail_sha256 = "cd" * 32
+    with quota_database.connect() as conn:
+        _insert_node(conn, _id(4), VAULT_ID)
+        _insert_node(conn, _id(5), VAULT_ID)
+        _insert_version(conn, _id(104), _id(4), file_sha256, 41)
+        _insert_version(conn, _id(105), _id(5), file_sha256, 41)
+        _insert_version(conn, _id(106), _id(5), file_sha256, 41)
+        conn.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 7, ?)",
+            (thumbnail_sha256, NOW),
+        )
+        conn.executemany(
+            """INSERT INTO thumbnails(version_id, sha256, size, created_at)
+               VALUES (?, ?, ?, ?)""",
+            (
+                (_id(104), file_sha256, 41, NOW),
+                (_id(105), thumbnail_sha256, 7, NOW),
+                (_id(106), thumbnail_sha256, 7, NOW),
+            ),
+        )
+
+        assert recompute(conn, OWNER_ID) == 48
+        stored = conn.execute(
+            "SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)
+        ).fetchone()
+
+    assert stored is not None
+    assert stored["used_bytes"] == 48
+
+
 def test_recompute_includes_trashed_nodes_and_doc_state_and_open_uploads(
     quota_database: Database,
 ) -> None:
