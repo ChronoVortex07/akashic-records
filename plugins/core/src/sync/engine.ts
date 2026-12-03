@@ -70,6 +70,7 @@ export interface SyncEngineDeps {
   createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
   now?: () => number;
   random?: () => number;
+  isMobile?: boolean;
   mobileDownloadMb?: () => number | null;
   clock?: Clock;
 }
@@ -117,6 +118,7 @@ export class SyncEngine {
   private storageError: string | null = null;
   private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
   private stopStorageRefresh: (() => void) | null = null;
+  private readonly isMobile: boolean;
   private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: SyncEngineDeps) {
@@ -131,6 +133,7 @@ export class SyncEngine {
     this.clock = deps.clock ?? defaultClock();
     this.now = deps.now ?? (() => this.clock.now() / 1_000);
     this.random = deps.random;
+    this.isMobile = deps.isMobile ?? Platform.isMobile;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
   }
 
@@ -417,7 +420,7 @@ export class SyncEngine {
         splitOccupied: (nodeId) => tree.splitOccupiedFile(nodeId),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
         vaultId: binding.vaultId,
-        isMobile: Platform.isMobile,
+        isMobile: this.isMobile,
         downloadThreshold: () => effectiveMobileDownloadBytes(
           this.mobileDownloadMb(),
           limits.mobileDownloadBytes,

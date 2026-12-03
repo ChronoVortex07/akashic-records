@@ -107,6 +107,12 @@ wait_healthy "$NAME" "API after limiter reset"
 docker restart "$SYNC_NAME" >/dev/null
 wait_healthy "$SYNC_NAME" "sync server after network reset"
 run_live_test tests/e2e/sync.test.ts
+# Reset the email limiter again before the attachment suite signs in its two devices.
+docker restart "$NAME" >/dev/null
+wait_healthy "$NAME" "API before file sync"
+docker restart "$SYNC_NAME" >/dev/null
+wait_healthy "$SYNC_NAME" "sync server before file sync"
+run_live_test tests/e2e/files.test.ts
 
 docker logs "$NAME" > "$WORK/api.log" 2>&1
 docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
@@ -116,6 +122,10 @@ LOG_CANARIES=(
   'ARLogCanaryFolder-8b4c'
   'ARLogCanaryFolder-8b4c/ARLogCanaryNote-7f3a.md'
   'AR_LOG_CANARY_TEXT_91d5_live_note'
+  'ARLogCanaryAttachment-5c2d.png'
+  'ARLogCanaryMedia-4a1e'
+  'ARLogCanaryMedia-4a1e/ARLogCanaryAttachment-5c2d.png'
+  'AR_LOG_CANARY_FILE_BYTES_2e6f'
 )
 scan_log() {
   if grep -qiE "$LOG_PATTERN" "$1" || grep -qF "$INTERNAL_BEARER_HEX" "$1"; then

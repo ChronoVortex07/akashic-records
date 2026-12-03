@@ -1,0 +1,668 @@
+// Two headless plugin devices exercising attachment sync through the real API and sync server.
+// Run only through scripts/e2e.sh; the ordinary unit suite has no KAPI_E2E_URL.
+import { readdirSync, readFileSync } from 'node:fs';
+
+import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { newId, TEXT_KEY } from '@akashic-records/sync-shared';
+import { IDBFactory } from 'fake-indexeddb';
+import { Notice } from 'obsidian';
+import type * as Y from 'yjs';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import { SignInFlow } from '../../src/account/signin';
+import { SessionManager, type SecretStore } from '../../src/account/session';
+import type { Clock } from '../../src/client/connection';
+import type { CapabilitiesV2 } from '../../src/client/contract';
+import { NetworkError, type HttpTransport } from '../../src/client/transport';
+import { inventoryLocalNotes, planBinding } from '../../src/sync/binding';
+import { SyncApi } from '../../src/sync/api';
+import type { NodeView, StartUploadResponse } from '../../src/sync/contract';
+import { SyncEngine } from '../../src/sync/engine';
+import type { WebSocketLike } from '../../src/sync/feed';
+import { sha256Bytes } from '../../src/sync/hash';
+import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
+import { MemoryVault } from '../memoryVault';
+
+const URL_ = process.env.KAPI_E2E_URL;
+const MAIL = process.env.KAPI_E2E_MAIL_DIR;
+const OWNER_EMAIL = 'e2e-owner@example.com';
+const TEST_TIMEOUT = 60_000;
+const PIECE_BYTES = 4_194_304;
+const OWNER_QUOTA_GIB = '10';
+const LOG_CANARY_FOLDER = 'ARLogCanaryMedia-4a1e';
+const LOG_CANARY_NAME = 'ARLogCanaryAttachment-5c2d.png';
+const LOG_CANARY_PATH = `${LOG_CANARY_FOLDER}/${LOG_CANARY_NAME}`;
+const LOG_CANARY_BYTES = new TextEncoder().encode(
+  '\u0089PNG\r\n\u001a\nAR_LOG_CANARY_FILE_BYTES_2e6f',
+);
+
+const fetchTransport: HttpTransport = async (request) => {
+  try {
+    const response = await fetch(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: request.body,
+    });
+    const headers: Record<string, string> = {};
+    response.headers.forEach((value, key) => (headers[key] = value));
+    if (request.responseType === 'bytes') {
+      return { status: response.status, headers, text: '', bytes: await response.arrayBuffer() };
+    }
+    return { status: response.status, headers, text: await response.text() };
+  } catch (error) {
+    throw new NetworkError(error instanceof Error ? error.message : 'fetch failed');
+  }
+};
+
+const nodeClock: Clock = {
+  now: () => Date.now(),
+  monotonic: () => performance.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+class MemorySecrets implements SecretStore {
+  private readonly values = new Map<string, string>();
+
+  get(name: string): string | null {
+    return this.values.get(name) ?? null;
+  }
+
+  set(name: string, value: string): void {
+    this.values.set(name, value);
+  }
+}
+
+class BrowserSession {
+  private readonly cookies = new Map<string, string>();
+
+  get(path: string): Promise<Response> {
+    return this.request(path, { method: 'GET' });
+  }
+
+  postForm(path: string, fields: Record<string, string>): Promise<Response> {
+    return this.request(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(fields).toString(),
+    });
+  }
+
+  private async request(path: string, init: RequestInit): Promise<Response> {
+    const headers = new Headers(init.headers);
+    if (this.cookies.size > 0) {
+      headers.set('Cookie', [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '));
+    }
+    const response = await fetch(new URL(path, URL_).toString(), { ...init, headers, redirect: 'manual' });
+    const extended = response.headers as Headers & { getSetCookie?: () => string[] };
+    const combined = response.headers.get('set-cookie');
+    for (const header of extended.getSetCookie?.() ?? (combined === null ? [] : [combined])) {
+      for (const match of header.matchAll(/(?:^|,\s*)(__Host-[A-Za-z0-9_-]+)=([^;,\s]*)/g)) {
+        const name = match[1];
+        const value = match[2]?.replace(/^"|"$/g, '');
+        if (name === undefined || value === undefined) continue;
+        if (value === '') this.cookies.delete(name);
+        else this.cookies.set(name, value);
+      }
+    }
+    return response;
+  }
+}
+
+interface SignedInDevice {
+  sessions: SessionManager;
+  api: SyncApi;
+  capabilities: CapabilitiesV2;
+}
+
+interface Runtime {
+  auth: SignedInDevice;
+  vault: MemoryVault;
+  store: LocalStore;
+  engine: SyncEngine;
+  binding: Binding;
+}
+
+interface Fixture {
+  a: Runtime;
+  b: Runtime;
+}
+
+interface RuntimeOptions {
+  isMobile?: boolean;
+  mobileDownloadMb?: () => number | null;
+}
+
+const runtimes: Runtime[] = [];
+let deviceA: SignedInDevice;
+let deviceB: SignedInDevice;
+let adminBrowser: BrowserSession;
+let installSequence = 101;
+let quotaReduced = false;
+
+beforeAll(async () => {
+  if (URL_ === undefined) return;
+  Object.assign(globalThis, { window: globalThis });
+  deviceA = await signIn('E2E File Device A');
+  deviceB = await signIn('E2E File Device B');
+  adminBrowser = await signInAdminBrowser();
+}, TEST_TIMEOUT);
+
+afterEach(async () => {
+  if (quotaReduced) {
+    await setOwnerQuota(OWNER_QUOTA_GIB);
+    quotaReduced = false;
+  }
+  for (const runtime of runtimes.splice(0).reverse()) {
+    await runtime.engine.stop();
+    runtime.store.close();
+  }
+  noticeMessages().length = 0;
+});
+
+afterAll(() => {
+  deviceA?.sessions.dispose();
+  deviceB?.sessions.dispose();
+});
+
+describe.skipIf(!URL_)('live two-device file sync', () => {
+  it('an image added on A appears on B with identical bytes', async () => {
+    const fixture = await createFixture();
+    await fixture.a.vault.createFolder(LOG_CANARY_FOLDER);
+    fixture.a.vault.emit({ type: 'create', path: LOG_CANARY_FOLDER, kind: 'folder' });
+    await waitFor(
+      async () => await fixture.b.vault.stat(LOG_CANARY_FOLDER) !== null,
+      'attachment canary folder did not reach device B',
+    );
+
+    await fixture.a.vault.writeBinary(LOG_CANARY_PATH, LOG_CANARY_BYTES);
+    await waitForCommittedFile(fixture.a, LOG_CANARY_PATH);
+    await waitForFile(fixture.b, LOG_CANARY_PATH, LOG_CANARY_BYTES);
+
+    expect(fixture.b.vault.binary(LOG_CANARY_PATH)).toEqual(LOG_CANARY_BYTES);
+  }, TEST_TIMEOUT);
+
+  it('a 9 MiB file uploads in three pieces and downloads identically', async () => {
+    const fixture = await createFixture();
+    const data = patternedBytes(9 * 1024 * 1024, 17);
+    const originalPutPiece = fixture.a.auth.api.putPiece.bind(fixture.a.auth.api);
+    const pieces: Array<{ index: number; size: number }> = [];
+    fixture.a.auth.api.putPiece = async (uploadId, index, piece, sha256) => {
+      pieces.push({ index, size: piece.byteLength });
+      return originalPutPiece(uploadId, index, piece, sha256);
+    };
+    try {
+      await fixture.a.vault.writeBinary('nine-mebibytes.bin', data);
+      await waitForFile(fixture.b, 'nine-mebibytes.bin', data, 30_000);
+    } finally {
+      fixture.a.auth.api.putPiece = originalPutPiece;
+    }
+
+    expect(pieces).toEqual([
+      { index: 0, size: PIECE_BYTES },
+      { index: 1, size: PIECE_BYTES },
+      { index: 2, size: 1024 * 1024 },
+    ]);
+    expect(fixture.b.vault.binary('nine-mebibytes.bin')).toEqual(data);
+  }, TEST_TIMEOUT);
+
+  it('an upload interrupted after one piece resumes without resending it', async () => {
+    const fixture = await createFixture();
+    const data = patternedBytes(9 * 1024 * 1024, 29);
+    const originalStartUpload = fixture.a.auth.api.startUpload.bind(fixture.a.auth.api);
+    const originalPutPiece = fixture.a.auth.api.putPiece.bind(fixture.a.auth.api);
+    const starts: StartUploadResponse[] = [];
+    const attempts: number[] = [];
+    let interrupted = false;
+    fixture.a.auth.api.startUpload = async (vaultId, request) => {
+      const result = await originalStartUpload(vaultId, request);
+      starts.push(result);
+      return result;
+    };
+    fixture.a.auth.api.putPiece = async (uploadId, index, piece, sha256) => {
+      attempts.push(index);
+      if (index === 1 && !interrupted) {
+        interrupted = true;
+        throw new NetworkError('injected interruption after one stored piece');
+      }
+      return originalPutPiece(uploadId, index, piece, sha256);
+    };
+    try {
+      await fixture.a.vault.writeBinary('resumable-video.mp4', data);
+      await waitForFile(fixture.b, 'resumable-video.mp4', data, 30_000);
+    } finally {
+      fixture.a.auth.api.startUpload = originalStartUpload;
+      fixture.a.auth.api.putPiece = originalPutPiece;
+    }
+
+    const openStarts = starts.filter((start) => start.status === 'open');
+    expect(openStarts[0]?.missing).toEqual([0, 1, 2]);
+    expect(openStarts[1]?.missing).toEqual([1, 2]);
+    expect(attempts).toEqual([0, 1, 1, 2]);
+    expect(attempts.filter((index) => index === 0)).toHaveLength(1);
+  }, TEST_TIMEOUT);
+
+  it('replacing the same file on both offline keeps both versions and notices the later committer', async () => {
+    const fixture = await createFixture();
+    const path = 'offline-photo.png';
+    const baseline = new TextEncoder().encode('offline baseline');
+    await fixture.a.vault.writeBinary(path, baseline);
+    const node = await waitForCommittedFile(fixture.a, path);
+    await waitForFile(fixture.b, path, baseline);
+    await Promise.all([fixture.a.engine.stop(), fixture.b.engine.stop()]);
+
+    const fromA = new TextEncoder().encode('replacement from device A');
+    const fromB = new TextEncoder().encode('replacement from device B');
+    const hashA = await sha256Bytes(fromA);
+    const hashB = await sha256Bytes(fromB);
+    await Promise.all([
+      fixture.a.vault.writeBinary(path, fromA),
+      fixture.b.vault.writeBinary(path, fromB),
+    ]);
+    noticeMessages().length = 0;
+
+    await fixture.a.engine.start(fixture.a.binding);
+    await waitFor(
+      async () => (await fileNode(fixture.a, path))?.content?.sha256 === hashA,
+      'device A offline replacement did not commit first',
+    );
+    await fixture.b.engine.start(fixture.b.binding);
+    await waitFor(
+      async () => (await fileNode(fixture.b, path))?.content?.sha256 === hashB,
+      'device B offline replacement did not become the later commit',
+    );
+    await Promise.all([
+      waitForFile(fixture.a, path, fromB),
+      waitForFile(fixture.b, path, fromB),
+    ]);
+
+    const versions = await fixture.a.auth.api.listFileVersions(node.id);
+    expect(versions.versions.map(({ sha256 }) => sha256)).toEqual(
+      expect.arrayContaining([hashA, hashB]),
+    );
+    expect(noticeMessages()).toContain(
+      `${path}: your version replaced a newer one from E2E File Device A. Theirs is in the file's history.`,
+    );
+  }, TEST_TIMEOUT);
+
+  it('a mobile device leaves a large file not downloaded until asked', async () => {
+    const fixture = await createFixture({
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const path = 'mobile-on-demand.mp4';
+    const data = patternedBytes(2 * 1024 * 1024, 41);
+    await fixture.a.vault.writeBinary(path, data);
+    const node = await waitForCommittedFile(fixture.a, path);
+    await waitFor(
+      () => fixture.b.engine.getStatus().files.notDownloaded.some((file) => file.nodeId === node.id),
+      'mobile device did not defer the large attachment',
+    );
+
+    expect(await fixture.b.vault.stat(path)).toBeNull();
+    await fixture.b.engine.downloadFile(node.id);
+    await waitForFile(fixture.b, path, data);
+    await waitFor(
+      () => fixture.b.engine.getStatus().files.notDownloaded.length === 0,
+      'downloaded mobile attachment remained listed as not downloaded',
+    );
+  }, TEST_TIMEOUT);
+
+  it('deleting a file trashes it on the other device and restoring brings it back', async () => {
+    const fixture = await createFixture();
+    const path = 'trash-and-restore.pdf';
+    const data = new TextEncoder().encode('bytes retained through trash and restore');
+    await fixture.a.vault.writeBinary(path, data);
+    const node = await waitForCommittedFile(fixture.a, path);
+    await waitForFile(fixture.b, path, data);
+
+    await fixture.a.vault.trash(path);
+    fixture.a.vault.emit({ type: 'delete', path, kind: 'file' });
+    await waitFor(
+      async () => await fixture.b.vault.stat(path) === null,
+      'remote file deletion did not reach device B',
+    );
+    await waitFor(
+      async () => (await fixture.a.auth.api.listTrash(fixture.a.binding.vaultId)).entries
+        .some((entry) => entry.node_id === node.id),
+      'deleted file did not reach server trash',
+    );
+
+    const restored = await fixture.a.auth.api.applyOps(fixture.a.binding.vaultId, [{
+      op_id: newId(),
+      type: 'restore',
+      node_id: node.id,
+    }]);
+    expect(restored.results[0]?.status).toBe('ok');
+    await Promise.all([
+      waitForFile(fixture.a, path, data),
+      waitForFile(fixture.b, path, data),
+    ]);
+  }, TEST_TIMEOUT);
+
+  it('restoring an older file version reaches the other device', async () => {
+    const fixture = await createFixture();
+    const path = 'versioned-audio.ogg';
+    const original = new TextEncoder().encode('original audio bytes');
+    const replacement = new TextEncoder().encode('replacement audio bytes');
+    const originalHash = await sha256Bytes(original);
+    await fixture.a.vault.writeBinary(path, original);
+    const node = await waitForCommittedFile(fixture.a, path);
+    await waitForFile(fixture.b, path, original);
+
+    await fixture.a.vault.writeBinary(path, replacement);
+    await waitForFile(fixture.b, path, replacement);
+    const versions = await fixture.a.auth.api.listFileVersions(node.id);
+    const older = versions.versions.find(({ sha256 }) => sha256 === originalHash);
+    if (older === undefined) throw new Error('original file version was not retained');
+    await fixture.a.auth.api.restoreFileVersion(node.id, older.id);
+
+    await Promise.all([
+      waitForFile(fixture.a, path, original),
+      waitForFile(fixture.b, path, original),
+    ]);
+    expect((await fileNode(fixture.b, path))?.content?.sha256).toBe(originalHash);
+  }, TEST_TIMEOUT);
+
+  it('an upload over quota is refused with the owner named and notes keep syncing', async () => {
+    const fixture = await createFixture({ note: 'notes remain live' });
+    const note = (await fixture.a.auth.api.getTree(fixture.a.binding.vaultId)).nodes
+      .find((node) => node.kind === 'note' && node.name === 'Shared.md');
+    if (note === undefined) throw new Error('quota fixture note was not created');
+    const [aDoc, bDoc] = await Promise.all([
+      fixture.a.engine.attach(note.id, 'live'),
+      fixture.b.engine.attach(note.id, 'live'),
+    ]);
+    await setOwnerQuota('0');
+    quotaReduced = true;
+    noticeMessages().length = 0;
+    const path = 'over-quota.bin';
+    try {
+      await fixture.a.vault.writeBinary(path, patternedBytes(1024, 53));
+      await waitFor(
+        () => fixture.a.engine.getStatus().files.quotaBlocked?.path === path,
+        'over-quota upload was not refused',
+      );
+
+      expect(fixture.a.engine.getStatus().files.quotaBlocked).toEqual({ path, owner: 'you' });
+      expect(await fixture.b.vault.stat(path)).toBeNull();
+      expect(noticeMessages().some((message) =>
+        message.includes(`${path} was not uploaded: your storage is full`))).toBe(true);
+
+      aDoc.getText(TEXT_KEY).insert(aDoc.getText(TEXT_KEY).length, ' after refusal');
+      await waitFor(
+        () => docText(bDoc) === 'notes remain live after refusal',
+        'note edits stopped while the attachment upload was over quota',
+      );
+      expect(docText(bDoc)).toBe('notes remain live after refusal');
+    } finally {
+      await setOwnerQuota(OWNER_QUOTA_GIB);
+      quotaReduced = false;
+    }
+  }, TEST_TIMEOUT);
+
+  it('two upgraded devices with identical attachments create no copies', async () => {
+    const path = 'already-present.epub';
+    const data = patternedBytes(32 * 1024, 67);
+    const fixture = await createFixture({
+      aFiles: { [path]: data },
+      bFiles: { [path]: data },
+    });
+    await waitForFile(fixture.a, path, data);
+    await waitForFile(fixture.b, path, data);
+
+    const tree = await fixture.a.auth.api.getTree(fixture.a.binding.vaultId);
+    const files = tree.nodes.filter((node) => node.kind === 'file');
+    const versions = await fixture.a.auth.api.listFileVersions(files[0]!.id);
+    expect(files).toHaveLength(1);
+    expect(versions.versions).toHaveLength(1);
+    expect(fixture.b.engine.getStatus().filesSummary)
+      .toBe('1 attachments matched, 0 uploaded, 0 kept beside');
+    for (const runtime of [fixture.a, fixture.b]) {
+      const paths = (await runtime.vault.list()).map(({ path: entryPath }) => entryPath);
+      expect(paths.filter((entryPath) => /\(from /i.test(entryPath))).toEqual([]);
+      expect(paths.filter((entryPath) => entryPath === path)).toHaveLength(1);
+    }
+  }, TEST_TIMEOUT);
+});
+
+async function signIn(deviceName: string): Promise<SignedInDevice> {
+  if (URL_ === undefined) throw new Error('KAPI_E2E_URL is required');
+  const installId = (installSequence++).toString(16).padStart(16, '0');
+  const secrets = new MemorySecrets();
+  const sessions = new SessionManager(fetchTransport, secrets, installId, nodeClock);
+  const flow = new SignInFlow(sessions, secrets, installId, nodeClock);
+  const startUrl = await flow.begin(URL_, deviceName, 'linux');
+  if (startUrl === null) throw new Error('SignInFlow did not return a browser URL');
+  const browser = new BrowserSession();
+  const start = await browser.get(startUrl);
+  const before = mailFiles();
+  const requested = await browser.postForm('/auth/email', {
+    csrf: csrfFrom(await start.text()),
+    email: OWNER_EMAIL,
+  });
+  const form = await browser.get(locationOf(requested));
+  const verified = await browser.postForm('/auth/email/verify', {
+    csrf: csrfFrom(await form.text()),
+    code: await emailCode(before),
+  });
+  const done = await browser.get(locationOf(verified));
+  const code = extract(await done.text(), /<p class="code">([0-9A-Z]{5}-[0-9A-Z]{5})<\/p>/, 'fallback code');
+  await flow.completeFromTypedCode(code);
+  flow.dispose();
+  const api = new SyncApi(fetchTransport, sessions, URL_, 5_000);
+  return { sessions, api, capabilities: await api.capabilities() };
+}
+
+async function signInAdminBrowser(): Promise<BrowserSession> {
+  const browser = new BrowserSession();
+  const start = await browser.get('/auth/start?client=web');
+  const before = mailFiles();
+  const requested = await browser.postForm('/auth/email', {
+    csrf: csrfFrom(await start.text()),
+    email: OWNER_EMAIL,
+  });
+  const form = await browser.get(locationOf(requested));
+  const verified = await browser.postForm('/auth/email/verify', {
+    csrf: csrfFrom(await form.text()),
+    code: await emailCode(before),
+  });
+  if (verified.status !== 303 || locationOf(verified) !== '/account') {
+    throw new Error(`Web admin sign-in returned ${verified.status}`);
+  }
+  const account = await browser.get('/account');
+  if (account.status !== 200) throw new Error(`Admin account page returned ${account.status}`);
+  return browser;
+}
+
+async function createFixture(options: {
+  note?: string;
+  aFiles?: Readonly<Record<string, Uint8Array>>;
+  bFiles?: Readonly<Record<string, Uint8Array>>;
+  a?: RuntimeOptions;
+  b?: RuntimeOptions;
+} = {}): Promise<Fixture> {
+  const vaultId = newId();
+  const created = await deviceA.api.createVault(vaultId, `E2E files ${vaultId.slice(0, 8)}`);
+  const binding: Binding = {
+    serviceUrl: URL_!,
+    vaultId,
+    vaultName: created.vault.name,
+    userId: deviceA.capabilities.auth.user.id,
+    boundAt: Date.now(),
+  };
+  const aVault = new MemoryVault(options.note === undefined ? {} : { 'Shared.md': options.note });
+  const bVault = new MemoryVault();
+  await seedFiles(aVault, options.aFiles);
+  await seedFiles(bVault, options.bFiles);
+  const a = await bindRuntime(deviceA, aVault, binding, new IDBFactory(), options.a);
+  const b = await bindRuntime(deviceB, bVault, binding, new IDBFactory(), options.b);
+  return { a, b };
+}
+
+async function seedFiles(
+  vault: MemoryVault,
+  files: Readonly<Record<string, Uint8Array>> | undefined,
+): Promise<void> {
+  for (const [path, data] of Object.entries(files ?? {})) await vault.writeBinary(path, data);
+}
+
+async function bindRuntime(
+  auth: SignedInDevice,
+  vault: MemoryVault,
+  binding: Binding,
+  idb: IDBFactory,
+  options: RuntimeOptions = {},
+): Promise<Runtime> {
+  const store = await openLocalStore('akashic-files-e2e', idb);
+  const engine = new SyncEngine({
+    api: auth.api,
+    store,
+    adapter: vault,
+    deviceName: auth.capabilities.auth.device_name,
+    deviceSessionId: auth.capabilities.auth.device_session_id,
+    openFeedSocket: (url, protocols) => new WebSocket(url, protocols) as unknown as WebSocketLike,
+    createDocSocket: (url) => new HocuspocusProviderWebsocket({
+      url,
+      WebSocketPolyfill: WebSocket,
+      delay: 10,
+      minDelay: 10,
+      maxDelay: 100,
+      jitter: false,
+    }),
+    ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
+    ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
+  });
+  const runtime = { auth, vault, store, engine, binding };
+  runtimes.push(runtime);
+  const plan = planBinding(
+    await inventoryLocalNotes(vault),
+    await auth.api.getTree(binding.vaultId),
+    vault.configDir,
+  );
+  const result = await engine.bind(binding, plan, () => undefined);
+  if (!result.committed) throw new Error('E2E file binding was not committed');
+  return runtime;
+}
+
+async function waitForCommittedFile(runtime: Runtime, path: string): Promise<NodeView> {
+  let node: NodeView | undefined;
+  await waitFor(async () => {
+    node = await fileNode(runtime, path);
+    return node?.content !== null && node?.content !== undefined;
+  }, `file ${path} did not commit`);
+  return node!;
+}
+
+async function fileNode(runtime: Runtime, path: string): Promise<NodeView | undefined> {
+  const tree = await runtime.auth.api.getTree(runtime.binding.vaultId);
+  return tree.nodes.find((node) => node.kind === 'file' && nodePath(tree.nodes, node) === path);
+}
+
+function nodePath(nodes: NodeView[], node: NodeView): string {
+  const parts = [node.name];
+  let parentId = node.parent_id;
+  while (parentId !== null) {
+    const parent = nodes.find(({ id }) => id === parentId);
+    if (parent === undefined) throw new Error(`Tree parent ${parentId} is missing`);
+    parts.unshift(parent.name);
+    parentId = parent.parent_id;
+  }
+  return parts.join('/');
+}
+
+async function waitForFile(
+  runtime: Runtime,
+  path: string,
+  expected: Uint8Array,
+  timeout = 10_000,
+): Promise<void> {
+  await waitFor(async () => {
+    const stat = await runtime.vault.stat(path);
+    return stat?.size === expected.byteLength && equalBytes(await runtime.vault.readBinary(path), expected);
+  }, `file ${path} did not arrive with identical bytes`, timeout);
+}
+
+function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let index = 0; index < left.byteLength; index++) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function patternedBytes(size: number, seed: number): Uint8Array {
+  const data = new Uint8Array(size);
+  for (let index = 0; index < size; index++) data[index] = (index * 31 + seed) & 0xff;
+  return data;
+}
+
+function docText(doc: Y.Doc): string {
+  return doc.getText(TEXT_KEY).toString();
+}
+
+function noticeMessages(): string[] {
+  return (Notice as unknown as { messages: string[] }).messages;
+}
+
+async function setOwnerQuota(quotaGib: string): Promise<void> {
+  const page = await adminBrowser.get('/admin/users');
+  if (page.status !== 200) throw new Error(`Admin users page returned ${page.status}`);
+  const response = await adminBrowser.postForm(
+    `/admin/users/${deviceA.capabilities.auth.user.id}/quota`,
+    { csrf: csrfFrom(await page.text()), quota_gib: quotaGib },
+  );
+  if (response.status !== 303) throw new Error(`Quota update returned ${response.status}`);
+}
+
+async function waitFor(
+  check: () => boolean | Promise<boolean>,
+  message: string,
+  timeout = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!await check()) {
+    if (Date.now() >= deadline) throw new Error(message);
+    await delay(20);
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function mailFiles(): Set<string> {
+  if (MAIL === undefined) throw new Error('KAPI_E2E_MAIL_DIR is required');
+  return new Set(readdirSync(MAIL));
+}
+
+async function emailCode(before: Set<string>): Promise<string> {
+  if (MAIL === undefined) throw new Error('KAPI_E2E_MAIL_DIR is required');
+  let code: string | undefined;
+  await waitFor(() => {
+    for (const name of readdirSync(MAIL)) {
+      if (before.has(name)) continue;
+      const message = readFileSync(`${MAIL}/${name}`, 'utf8');
+      if (!message.startsWith(`To: ${OWNER_EMAIL}\n`)) continue;
+      code = /sign-in code is ([0-9]{6})/.exec(message)?.[1];
+      if (code !== undefined) return true;
+    }
+    return false;
+  }, 'No owner sign-in email arrived', 2_000);
+  return code!;
+}
+
+function extract(input: string, pattern: RegExp, description: string): string {
+  const value = pattern.exec(input)?.[1];
+  if (value === undefined) throw new Error(`Could not find ${description}`);
+  return value;
+}
+
+function csrfFrom(html: string): string {
+  return extract(html, /<input type="hidden" name="csrf" value="([^"]+)">/, 'CSRF token');
+}
+
+function locationOf(response: Response): string {
+  const location = response.headers.get('location');
+  if (location === null) throw new Error('Expected a redirect Location header');
+  return location;
+}

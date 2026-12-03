@@ -227,6 +227,24 @@ describe('SyncEngine lifecycle', () => {
     }
   });
 
+  it('an injected isMobile overrides Platform.isMobile', async () => {
+    Platform.isMobile = true;
+    let isMobile: boolean | null = null;
+    vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager) {
+      isMobile = (this as unknown as { deps: { isMobile: boolean } }).deps.isMobile;
+      return Promise.resolve();
+    });
+    try {
+      const fixture = await makeFixture({ isMobile: false });
+
+      await fixture.engine.start(binding(fixture.server));
+
+      expect(isMobile).toBe(false);
+    } finally {
+      Platform.isMobile = false;
+    }
+  });
+
   it('signals node path changes after remote rename and delete', async () => {
     const events: FeedPage['events'] = [];
     const fixture = await makeFixture({
@@ -779,6 +797,7 @@ interface FixtureOptions {
   startUpload?: SyncEngineApi['startUpload'];
   clock?: Clock;
   mobileDownloadMb?: () => number | null;
+  isMobile?: boolean;
 }
 
 async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
@@ -835,6 +854,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
+    ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });
   runningEngines.push(engine);
   return { server, store, durableStore, vault, engine, api, feedSockets, docSockets };
