@@ -1,0 +1,708 @@
+import type { Clock } from '../client/connection';
+import type { VaultAdapter } from './adapter';
+import { SyncApiError, type SyncApi } from './api';
+import type { CommitResponse, FileContent } from './contract';
+import { sha256Bytes } from './hash';
+import type { FileState, LocalNode, LocalStore, Transfer } from './store';
+
+const INITIAL_RETRY_MS = 1_000;
+const MAX_RETRY_MS = 60_000;
+const QUOTA_RETRY_MS = 15 * 60_000;
+
+export interface FilesApi {
+  storage: SyncApi['storage'];
+  startUpload: SyncApi['startUpload'];
+  putPiece: SyncApi['putPiece'];
+  commitUpload: SyncApi['commitUpload'];
+  downloadRange: SyncApi['downloadRange'];
+}
+
+/**
+ * Hooks acknowledge queued work, not transfers; TreeSync may await them inside splitOccupied.
+ * Only beforeRemoteRemoval waits for preservation. TreeSync persists node changes before hooks;
+ * nodes, FileState, Transfer and disk reconstruct the queue after a crash in start().
+ */
+export interface FileHooks {
+  fileCreatedLocally(nodeId: string): Promise<void>;
+  fileContentChanged(nodeId: string): Promise<void>;
+  fileRemoved(nodeId: string): Promise<void>;
+  beforeRemoteRemoval(nodeId: string): Promise<void>;
+}
+
+export type FileNotice =
+  | { kind: 'replaced'; path: string; deviceName: string | null }
+  | { kind: 'quota'; path: string; owner: string; usedBytes: number; quotaBytes: number }
+  | { kind: 'too-large'; path: string };
+
+export interface FilesStatus {
+  transfer: { path: string; doneBytes: number; totalBytes: number; direction: 'up' | 'down' } | null;
+  queued: number;
+  notDownloaded: Array<{ nodeId: string; path: string; size: number }>;
+  tooLarge: string[];
+  storage: { usedBytes: number; quotaBytes: number } | null;
+  quotaBlocked: { path: string; owner: string } | null;
+}
+
+export interface FileManagerDeps {
+  api: FilesApi;
+  store: LocalStore;
+  adapter: VaultAdapter;
+  nodes: () => ReadonlyMap<string, LocalNode>;
+  /** May await FileHooks, but must never call beforeRemoteRemoval from inside a split. */
+  splitOccupied: (nodeId: string) => Promise<string | null>;
+  /** Durably updates TreeSync's content fields before FileState/Transfer acknowledge a commit. */
+  recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
+  vaultId: string;
+  isMobile: boolean;
+  downloadThreshold: () => number;
+  maxFileBytes: () => number;
+  pieceBytes: () => number;
+  onNotice: (notice: FileNotice) => void;
+  onStatus: () => void;
+  clock: Clock;
+}
+
+interface HookJob { nodeId: string; kind: 'local' | 'remote' | 'removed' }
+interface Job { nodeId: string; direction: 'up' | 'down' }
+interface DiskSnapshot { data: Uint8Array; sha256: string; size: number; mtime: number; path: string }
+interface RemovalWaiter { resolve(): void; reject(error: Error): void }
+
+/** Owns attachment bytes. TreeSync owns paths and forwards vault events to localChanged. */
+export class FileManager implements FileHooks {
+  private readonly states = new Map<string, FileState>();
+  private readonly uploads = new Map<string, Transfer>();
+  private readonly jobs: Job[] = [];
+  private readonly removalWaiters = new Map<string, Set<RemovalWaiter>>();
+  private readonly hooks: HookJob[] = [];
+  private activeJob: Job | null = null;
+  private tail: Promise<void> = Promise.resolve();
+  private loaded = false;
+  private disposed = false;
+  private retryTimer: unknown = null;
+  private quotaTimer: unknown = null;
+  private retryMs = INITIAL_RETRY_MS;
+  private queuedAt = 0;
+  private progress: FilesStatus['transfer'] = null;
+  private storageInfo: FilesStatus['storage'] = null;
+  private quotaBlocked: FilesStatus['quotaBlocked'] = null;
+  private quotaNotified = false;
+  private serverMaxBytes = Infinity;
+
+  constructor(private readonly deps: FileManagerDeps) {}
+
+  start(): Promise<void> {
+    return this.run(async () => {
+      // A removed node is durable removal intent even if its hook was interrupted.
+      for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
+        if (!this.node(nodeId)) await this.forget(nodeId);
+      }
+      for (const node of this.deps.nodes().values()) {
+        if (this.disposed) return;
+        if (node.kind === 'file') await this.reconcile(node.id, true);
+      }
+      await this.drain();
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clearRetry();
+    this.clearQuotaTimer();
+    this.progress = null;
+    for (const waiters of this.removalWaiters.values()) {
+      for (const waiter of waiters) waiter.reject(new Error('File synchronization was disposed'));
+    }
+    this.removalWaiters.clear();
+  }
+
+  fileCreatedLocally(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
+
+  localChanged(nodeId: string): Promise<void> {
+    return this.run(async () => {
+      this.unparkQuota();
+      await this.reconcile(nodeId, false);
+      await this.drain();
+    });
+  }
+
+  fileContentChanged(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'remote'); }
+
+  fileRemoved(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'removed'); }
+
+  private enqueueHook(nodeId: string, kind: HookJob['kind']): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    // Durable intent already lives in TreeSync's nodes and the on-disk file, with FileState
+    // retaining the old baseline. Do not wait on the serial section: splitOccupied awaits hooks.
+    this.hooks.push({ nodeId, kind });
+    void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
+    return Promise.resolve();
+  }
+
+  private async flushHooks(): Promise<void> {
+    while (this.hooks.length > 0 && !this.disposed) {
+      const hook = this.hooks[0]!;
+      if (hook.kind === 'removed') await this.forget(hook.nodeId);
+      else {
+        if (hook.kind === 'local') this.unparkQuota();
+        await this.reconcile(hook.nodeId, hook.kind === 'remote');
+      }
+      this.hooks.shift();
+    }
+    await this.drain();
+  }
+
+  private async forget(nodeId: string): Promise<void> {
+    await this.deleteUpload(nodeId);
+    await this.deps.store.deleteFileState(nodeId);
+    this.states.delete(nodeId);
+    this.removeJobs(nodeId);
+    this.settleRemoval(nodeId);
+    this.deps.onStatus();
+  }
+
+  async beforeRemoteRemoval(nodeId: string): Promise<void> {
+    await this.localChanged(nodeId);
+    if (this.disposed) throw new Error('File synchronization was disposed');
+    if (this.uploads.has(nodeId)) {
+      // Do not hold the serial queue while waiting: retries must be able to make progress.
+      await new Promise<void>((resolve, reject) => {
+        const waiters = this.removalWaiters.get(nodeId) ?? new Set<RemovalWaiter>();
+        waiters.add({ resolve, reject });
+        this.removalWaiters.set(nodeId, waiters);
+      });
+    }
+    await this.run(async () => {
+      const node = this.node(nodeId);
+      if (node && this.states.get(nodeId)?.status === 'too-large' &&
+          await this.deps.adapter.stat(node.path) !== null) await this.split(node);
+    });
+    if (this.disposed) throw new Error('File synchronization was disposed');
+  }
+
+  download(nodeId: string): Promise<void> {
+    return this.run(async () => {
+      await this.pin(nodeId);
+      await this.reconcile(nodeId, true);
+      await this.drain();
+    });
+  }
+
+  downloadAll(): Promise<void> {
+    return this.run(async () => {
+      for (const node of this.deps.nodes().values()) {
+        if (this.disposed) return;
+        if (node.kind !== 'file' || contentOf(node) === null) continue;
+        await this.pin(node.id);
+        await this.reconcile(node.id, true);
+      }
+      await this.drain();
+    });
+  }
+
+  status(): FilesStatus {
+    const notDownloaded: FilesStatus['notDownloaded'] = [];
+    // Local-only conflict copies are reported by TreeSync's durable UnsyncableRecord.
+    const tooLarge = new Set<string>();
+    for (const state of this.states.values()) {
+      const node = this.node(state.nodeId);
+      if (!node) continue;
+      if (state.status === 'not-downloaded') notDownloaded.push({ nodeId: node.id, path: node.path, size: state.size });
+      if (state.status === 'too-large') tooLarge.add(node.path);
+    }
+    return {
+      transfer: this.progress === null ? null : { ...this.progress },
+      queued: this.jobs.filter((job) => job !== this.activeJob).length,
+      notDownloaded, tooLarge: [...tooLarge],
+      storage: this.storageInfo === null ? null : { ...this.storageInfo },
+      quotaBlocked: this.quotaBlocked === null ? null : { ...this.quotaBlocked },
+    };
+  }
+
+  refreshStorage(): Promise<void> {
+    return this.run(async () => {
+      const info = await this.deps.api.storage();
+      if (this.disposed) return;
+      this.storageInfo = { usedBytes: info.used_bytes, quotaBytes: info.quota_bytes };
+      this.serverMaxBytes = info.max_file_bytes;
+      if (info.used_bytes < info.quota_bytes) this.unparkQuota();
+      this.deps.onStatus();
+      await this.drain();
+    });
+  }
+
+  /** Serializes state changes with disk writes, including synchronous and delayed write echoes. */
+  private run(task: () => Promise<void>): Promise<void> {
+    const operation = this.tail.then(async () => {
+      if (this.disposed) return;
+      await this.load();
+      if (!this.disposed) await task();
+    });
+    this.tail = operation.catch(() => undefined);
+    return operation;
+  }
+
+  private async load(): Promise<void> {
+    if (this.loaded) return;
+    for (const state of await this.deps.store.fileStates()) this.states.set(state.nodeId, state);
+    const transfers = await this.deps.store.transfers();
+    transfers.sort((a, b) => a.queuedAt - b.queuedAt || a.nodeId.localeCompare(b.nodeId));
+    for (const transfer of transfers) {
+      this.uploads.set(transfer.nodeId, transfer);
+      this.queuedAt = Math.max(this.queuedAt, transfer.queuedAt);
+      this.addJob(transfer.nodeId, 'up');
+    }
+    this.loaded = true;
+  }
+
+  private node(nodeId: string): LocalNode | null {
+    const node = this.deps.nodes().get(nodeId);
+    return node?.kind === 'file' ? node : null;
+  }
+
+  private async saveState(state: FileState): Promise<void> {
+    await this.deps.store.putFileState(state);
+    this.states.set(state.nodeId, state);
+    this.deps.onStatus();
+  }
+
+  private async pin(nodeId: string): Promise<void> {
+    const node = this.node(nodeId);
+    if (!node) return;
+    const state = this.states.get(nodeId) ?? remoteState(node, false);
+    await this.saveState({ ...state, pinned: true });
+  }
+
+  private async reconcile(nodeId: string, remote: boolean): Promise<void> {
+    const node = this.node(nodeId);
+    if (!node || this.disposed) return;
+    // The durable queue proves ownership of an unsent local file even before its first FileState.
+    if (this.uploads.has(nodeId)) { this.addJob(nodeId, 'up'); return; }
+    const state = this.states.get(nodeId);
+    const content = contentOf(node);
+    const stat = await this.deps.adapter.stat(node.path);
+    if (this.disposed) return;
+    if (stat === null) {
+      if (remote) await this.queueDownload(node, true);
+      return;
+    }
+    if (!state || state.status === 'not-downloaded') {
+      if (content !== null) {
+        // Do not allocate an oversized, untracked local file just to resolve an occupied path.
+        if (stat.size <= this.maxBytes()) {
+          const disk = await this.readDisk(nodeId);
+          if (!disk) return;
+          if (disk.sha256 === content.sha256) {
+            await this.recordSynced(nodeId, content, disk);
+            return;
+          }
+        }
+        await this.split(node);
+        await this.queueDownload(node);
+        return;
+      }
+    } else if (sameStat(stat, state)) {
+      if (remote) await this.queueDownload(node);
+      return;
+    }
+    if (stat.size > this.maxBytes()) {
+      await this.markTooLarge(node, stat);
+      if (remote) await this.queueDownload(node);
+      return;
+    }
+    const disk = await this.readDisk(nodeId);
+    if (!disk || this.disposed) return;
+    if (content !== null && disk.sha256 === content.sha256) {
+      await this.recordSynced(nodeId, content, disk);
+    } else if (state?.sha256 === disk.sha256) {
+      await this.saveState({ ...state, mtime: disk.mtime, size: disk.size, status: 'synced' });
+      if (remote) await this.queueDownload(node);
+    } else {
+      await this.queueUpload(nodeId, disk);
+    }
+  }
+
+  private maxBytes(): number { return Math.min(this.deps.maxFileBytes(), this.serverMaxBytes); }
+
+  private async readDisk(nodeId: string, limit = this.maxBytes()): Promise<DiskSnapshot | null> {
+    while (!this.disposed) {
+      const node = this.node(nodeId);
+      if (!node) return null;
+      const before = await this.deps.adapter.stat(node.path);
+      if (before === null || this.disposed) return null;
+      if (before.size > limit) { await this.markTooLarge(node, before); return null; }
+      const data = await this.deps.adapter.readBinary(node.path);
+      const sha256 = await sha256Bytes(data);
+      const after = await this.deps.adapter.stat(node.path);
+      if (this.disposed) return null;
+      if (this.node(nodeId)?.path === node.path && after !== null &&
+          sameStat(before, after) && data.length === after.size) {
+        return { data, sha256, ...after, path: node.path };
+      }
+    }
+    return null;
+  }
+
+  private async recordSynced(nodeId: string, content: FileContent, stat: { mtime: number; size: number }): Promise<void> {
+    await this.saveState({
+      nodeId, versionId: content.version_id, sha256: content.sha256, size: stat.size, mtime: stat.mtime,
+      status: 'synced', pinned: this.states.get(nodeId)?.pinned ?? false,
+    });
+  }
+
+  private async markTooLarge(node: LocalNode, stat: { mtime: number; size: number }): Promise<void> {
+    const state = this.states.get(node.id);
+    await this.saveState({
+      nodeId: node.id, versionId: state?.versionId ?? null, sha256: state?.sha256 ?? null,
+      ...stat, status: 'too-large', pinned: state?.pinned ?? false,
+    });
+    await this.deleteUpload(node.id);
+    if (state?.status !== 'too-large') this.deps.onNotice({ kind: 'too-large', path: node.path });
+  }
+
+  private async split(node: LocalNode): Promise<void> {
+    await this.deps.splitOccupied(node.id);
+    if (this.disposed) return;
+    if (await this.deps.adapter.stat(node.path) !== null) {
+      throw new Error('Occupied attachment path was not preserved');
+    }
+  }
+
+  private async queueUpload(nodeId: string, disk: DiskSnapshot): Promise<Transfer> {
+    const existing = this.uploads.get(nodeId);
+    const transfer: Transfer = {
+      nodeId, uploadId: existing?.sha256 === disk.sha256 ? existing.uploadId : null,
+      sha256: disk.sha256, size: disk.size,
+      baseVersionId: existing?.baseVersionId ?? this.states.get(nodeId)?.versionId ?? null,
+      queuedAt: existing?.queuedAt ?? Math.max(this.deps.clock.now(), this.queuedAt + 1),
+    };
+    await this.deps.store.putTransfer(transfer);
+    this.uploads.set(nodeId, transfer);
+    this.queuedAt = Math.max(this.queuedAt, transfer.queuedAt);
+    this.addJob(nodeId, 'up');
+    return transfer;
+  }
+
+  private async deleteUpload(nodeId: string): Promise<void> {
+    await this.deps.store.deleteTransfer(nodeId);
+    this.uploads.delete(nodeId);
+    this.removeJobs(nodeId, 'up');
+  }
+
+  private async queueDownload(node: LocalNode, missing = false): Promise<void> {
+    const content = contentOf(node);
+    if (content === null || this.uploads.has(node.id) || this.disposed) return;
+    const state = this.states.get(node.id);
+    if (!missing && state?.versionId === content.version_id && state.sha256 === content.sha256 &&
+        (state.status === 'synced' || state.status === 'too-large')) return;
+    const allowed = !this.deps.isMobile || state?.pinned === true || state?.status === 'synced' ||
+      state?.status === 'too-large' || content.size <= this.deps.downloadThreshold();
+    if (!allowed) {
+      await this.saveState(remoteState(node, state?.pinned ?? false));
+      return;
+    }
+    this.addJob(node.id, 'down');
+  }
+
+  private addJob(nodeId: string, direction: Job['direction']): void {
+    if (!this.jobs.some((job) => job.nodeId === nodeId && job.direction === direction)) {
+      this.jobs.push({ nodeId, direction });
+      this.deps.onStatus();
+    }
+  }
+
+  private removeJobs(nodeId: string, direction?: Job['direction']): void {
+    for (let i = this.jobs.length - 1; i >= 0; i--) {
+      const job = this.jobs[i]!;
+      if (job.nodeId === nodeId && (direction === undefined || job.direction === direction)) this.jobs.splice(i, 1);
+    }
+  }
+
+  private async drain(): Promise<void> {
+    if (this.retryTimer !== null) return;
+    while (!this.disposed) {
+      const job = this.jobs.find((candidate) => candidate.direction === 'down' || this.quotaBlocked === null);
+      if (!job) break;
+      const node = this.node(job.nodeId);
+      if (!node) { this.removeJobs(job.nodeId); await this.deleteUpload(job.nodeId); continue; }
+      this.activeJob = job;
+      try {
+        if (job.direction === 'up') await this.upload(job.nodeId);
+        else await this.fetchFile(job.nodeId);
+        if (this.disposed) break;
+        this.removeJobs(job.nodeId, job.direction);
+        this.retryMs = INITIAL_RETRY_MS;
+        this.settleRemoval(job.nodeId);
+      } catch (error: unknown) {
+        if (this.disposed) break;
+        if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'quota_exceeded') {
+          this.parkQuota(node, error);
+        } else if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'file_too_large') {
+          if (error.details && 'maxFileBytes' in error.details) this.serverMaxBytes = error.details.maxFileBytes;
+          const stat = await this.deps.adapter.stat(node.path);
+          const refused = this.uploads.get(node.id);
+          if (stat === null) await this.deleteUpload(node.id);
+          else if (stat.size <= this.maxBytes()) {
+            const disk = await this.readDisk(node.id);
+            if (disk && disk.sha256 !== refused?.sha256) await this.queueUpload(node.id, disk);
+            else if (disk) await this.markTooLarge(node, disk);
+          } else await this.markTooLarge(node, stat);
+          this.settleRemoval(job.nodeId);
+        } else {
+          if (job.direction === 'up' && error instanceof SyncApiError &&
+              (error.kind === 'not_found' || error.kind === 'upload_mismatch')) {
+            const transfer = this.uploads.get(job.nodeId);
+            if (transfer) {
+              const fresh = { ...transfer, uploadId: null };
+              await this.deps.store.putTransfer(fresh);
+              this.uploads.set(job.nodeId, fresh);
+            }
+          }
+          this.scheduleRetry();
+          break;
+        }
+      } finally {
+        this.activeJob = null;
+        this.progress = null;
+        this.deps.onStatus();
+      }
+    }
+  }
+
+  private async upload(nodeId: string): Promise<void> {
+    while (!this.disposed) {
+      const node = this.node(nodeId);
+      if (!node) return;
+      const stat = await this.deps.adapter.stat(node.path);
+      if (stat === null) { await this.deleteUpload(nodeId); return; }
+      if (stat.size > this.maxBytes()) { await this.markTooLarge(node, stat); return; }
+      const disk = await this.readDisk(nodeId);
+      if (!disk || this.disposed) return;
+      const previous = this.states.get(nodeId);
+      if (previous?.status === 'synced' && previous.sha256 === disk.sha256) {
+        await this.saveState({ ...previous, mtime: disk.mtime, size: disk.size });
+        await this.deleteUpload(nodeId);
+        return;
+      }
+      const transfer = await this.queueUpload(nodeId, disk);
+      if (this.disposed) return;
+      this.setProgress(node.path, 'up', 0, disk.size);
+      const started = await this.deps.api.startUpload(this.deps.vaultId, {
+        node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
+      });
+      if (this.disposed) return;
+      if (started.status === 'committed') {
+        if (started.result === null) throw invalidResponse();
+        await this.finishUpload(nodeId, disk, started.result);
+      } else {
+        const uploadId = started.upload_id;
+        const pieceBytes = started.piece_bytes;
+        if (uploadId === null || !Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
+        const checkpoint = { ...transfer, uploadId };
+        await this.deps.store.putTransfer(checkpoint);
+        this.uploads.set(nodeId, checkpoint);
+        const missing = [...new Set(started.missing)].sort((a, b) => a - b);
+        if (missing.some((index) => !Number.isSafeInteger(index) || index < 0 || index >= Math.ceil(disk.size / pieceBytes))) {
+          throw invalidResponse();
+        }
+        let done = disk.size - missing.reduce((total, index) => total + Math.min(pieceBytes, disk.size - index * pieceBytes), 0);
+        this.setProgress(node.path, 'up', done, disk.size);
+        let changed = false;
+        for (const index of missing) {
+          if (this.disposed) return;
+          const current = this.node(nodeId);
+          const currentStat = current ? await this.deps.adapter.stat(current.path) : null;
+          if (currentStat === null || current?.path !== disk.path || !sameStat(currentStat, disk)) { changed = true; break; }
+          const piece = disk.data.subarray(index * pieceBytes, Math.min((index + 1) * pieceBytes, disk.size));
+          const hash = await sha256Bytes(piece);
+          if (this.disposed) return;
+          await this.deps.api.putPiece(uploadId, index, piece, hash);
+          if (this.disposed) return;
+          done += piece.length;
+          this.setProgress(node.path, 'up', done, disk.size);
+        }
+        if (changed) continue;
+        // A suspended app may resume with edited bytes even if its original buffer is intact.
+        const latest = await this.readDisk(nodeId);
+        if (!latest || this.disposed) return;
+        if (latest.sha256 !== disk.sha256) continue;
+        const committed = await this.deps.api.commitUpload(uploadId);
+        if (this.disposed) return;
+        await this.finishUpload(nodeId, latest, committed);
+      }
+      if (this.disposed) return;
+      await this.reconcile(nodeId, false);
+      if (!this.uploads.has(nodeId)) return;
+    }
+  }
+
+  private async finishUpload(nodeId: string, disk: DiskSnapshot, result: CommitResponse): Promise<void> {
+    const content = result.node.content;
+    if (content === null || result.node.id !== nodeId || content.version_id !== result.version_id ||
+        content.sha256 !== disk.sha256 || content.size !== disk.size) throw invalidResponse();
+    await this.deps.recordCommitted(nodeId, content);
+    await this.recordSynced(nodeId, content, disk);
+    await this.deleteUpload(nodeId);
+    this.unparkQuota();
+    this.quotaNotified = false;
+    if (result.replaced !== null) this.deps.onNotice({
+      kind: 'replaced', path: this.node(nodeId)?.path ?? disk.path, deviceName: result.replaced.device_name,
+    });
+  }
+
+  private async fetchFile(nodeId: string): Promise<void> {
+    while (!this.disposed) {
+      const node = this.node(nodeId);
+      const content = node && contentOf(node);
+      if (!node || !content || this.uploads.has(nodeId)) return;
+      const pieceBytes = this.deps.pieceBytes();
+      if (!Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
+      // Exactly one destination buffer: ranges are copied at their offsets, never concatenated.
+      const data = new Uint8Array(content.size);
+      this.setProgress(node.path, 'down', 0, content.size);
+      for (let offset = 0; offset < content.size; offset += pieceBytes) {
+        const end = Math.min(offset + pieceBytes, content.size);
+        const piece = await this.deps.api.downloadRange(nodeId, content.version_id, offset, end - 1);
+        if (this.disposed) return;
+        if (piece.length !== end - offset) throw invalidResponse();
+        data.set(piece, offset);
+        this.setProgress(node.path, 'down', end, content.size);
+      }
+      if (await sha256Bytes(data) !== content.sha256) throw invalidResponse();
+      if (this.disposed) return;
+      const current = this.node(nodeId);
+      if (!current) return;
+      if (!sameContent(contentOf(current), content) || current.path !== node.path) continue;
+      if (!await this.mayWrite(current, content) || this.disposed) return;
+      // Recheck identity after the asynchronous local-file guard / conflict split.
+      const latest = this.node(nodeId);
+      if (!latest) return;
+      if (latest.path !== node.path || !sameContent(contentOf(latest), content)) continue;
+      // R10: no awaited operation between the final disk guard and writeBinary.
+      // A writer racing the write call itself is outside the adapter's guarantee.
+      await this.deps.adapter.writeBinary(node.path, data);
+      if (this.disposed) return;
+      // Permit verification of a downloaded version above a subsequently lowered upload limit,
+      // but do not allocate a newly grown local file beyond both limits.
+      const disk = await this.readDisk(nodeId, Math.max(content.size, this.maxBytes()));
+      if (!disk || this.disposed) return;
+      if (disk.sha256 === content.sha256) await this.recordSynced(nodeId, content, disk);
+      else {
+        // Another writer finished after us: never persist a synced state for its bytes.
+        if (disk.size > this.maxBytes()) await this.markTooLarge(node, disk);
+        else await this.queueUpload(nodeId, disk);
+      }
+      return;
+    }
+  }
+
+  private async mayWrite(node: LocalNode, content: FileContent): Promise<boolean> {
+    while (!this.disposed) {
+      if (this.node(node.id)?.path !== node.path) return false;
+      const stat = await this.deps.adapter.stat(node.path);
+      if (this.disposed) return false;
+      if (stat === null) return true;
+      const state = this.states.get(node.id);
+      if (state?.status === 'synced' && sameStat(stat, state)) return true;
+      if (stat.size > this.maxBytes()) {
+        await this.markTooLarge(node, stat);
+        await this.split(node);
+        continue; // Re-stat after the awaited split before authorizing the write.
+      }
+      const disk = await this.readDisk(node.id);
+      if (this.disposed) return false;
+      if (!disk) continue; // Missing or grown since the first stat; check again without allocating.
+      if (disk.sha256 === content.sha256) {
+        await this.recordSynced(node.id, content, disk);
+        return false;
+      }
+      if (!state || state.status === 'not-downloaded' || state.status === 'too-large') {
+        await this.split(node);
+        continue;
+      }
+      if (disk.sha256 === state.sha256) return true;
+      await this.queueUpload(node.id, disk);
+      return false;
+    }
+    return false;
+  }
+
+  private setProgress(path: string, direction: 'up' | 'down', doneBytes: number, totalBytes: number): void {
+    this.progress = { path, direction, doneBytes, totalBytes };
+    this.deps.onStatus();
+  }
+
+  private scheduleRetry(): void {
+    if (this.disposed || this.retryTimer !== null) return;
+    this.retryTimer = this.deps.clock.setTimeout(() => {
+      this.retryTimer = null;
+      void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
+    }, this.retryMs);
+    this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer !== null) this.deps.clock.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  private parkQuota(node: LocalNode, error: SyncApiError): void {
+    const details = error.details;
+    if (!details || !('owner' in details)) throw invalidResponse();
+    this.quotaBlocked = { path: node.path, owner: details.owner };
+    this.storageInfo = { usedBytes: details.usedBytes, quotaBytes: details.quotaBytes };
+    if (!this.quotaNotified) {
+      this.quotaNotified = true;
+      this.deps.onNotice({ kind: 'quota', path: node.path, ...details });
+    }
+    if (this.quotaTimer === null) this.quotaTimer = this.deps.clock.setTimeout(() => {
+      this.quotaTimer = null;
+      void this.run(async () => { this.unparkQuota(); await this.drain(); }).catch(() => this.scheduleRetry());
+    }, QUOTA_RETRY_MS);
+  }
+
+  private unparkQuota(): void {
+    this.quotaBlocked = null;
+    this.clearQuotaTimer();
+  }
+
+  private clearQuotaTimer(): void {
+    if (this.quotaTimer !== null) this.deps.clock.clearTimeout(this.quotaTimer);
+    this.quotaTimer = null;
+  }
+
+  private settleRemoval(nodeId: string): void {
+    if (this.uploads.has(nodeId)) return;
+    const waiters = this.removalWaiters.get(nodeId);
+    if (!waiters) return;
+    for (const waiter of waiters) {
+      waiter.resolve();
+    }
+    this.removalWaiters.delete(nodeId);
+  }
+}
+
+function contentOf(node: LocalNode): FileContent | null {
+  return node.contentVersionId && node.syncedSha256 !== null && node.contentSize !== undefined
+    ? { version_id: node.contentVersionId, sha256: node.syncedSha256, size: node.contentSize }
+    : null;
+}
+
+function remoteState(node: LocalNode, pinned: boolean): FileState {
+  const content = contentOf(node);
+  return {
+    nodeId: node.id, versionId: content?.version_id ?? null, sha256: content?.sha256 ?? null,
+    size: content?.size ?? 0, mtime: 0, status: 'not-downloaded', pinned,
+  };
+}
+
+function sameStat(left: { mtime: number; size: number }, right: { mtime: number; size: number }): boolean {
+  return left.mtime === right.mtime && left.size === right.size;
+}
+
+function sameContent(left: FileContent | null, right: FileContent): boolean {
+  return left?.version_id === right.version_id && left.sha256 === right.sha256 && left.size === right.size;
+}
+
+function invalidResponse(): SyncApiError {
+  return new SyncApiError('invalid_response', 'Attachment transfer verification failed');
+}
