@@ -7,6 +7,7 @@ import {
   type Binding,
   type DeferredRemote,
   type LocalNode,
+  type PendingHook,
   type QueuedOp,
   type UnsyncableRecord,
 } from '../src/sync/store';
@@ -37,8 +38,13 @@ const op: QueuedOp = {
   node_id: node.id,
 };
 
+const hook: PendingHook = {
+  kind: 'noteRemoved',
+  nodeId: node.id,
+};
+
 describe('LocalStore', () => {
-  it('atomically commits tree state, queue, deferred events, status and cursor', async () => {
+  it('atomically commits tree state, queue, deferred events, status, hooks and cursor', async () => {
     const store = await openLocalStore('akashic-records-sync:atomic-mutation', new IDBFactory());
     const deferred: DeferredRemote = {
       key: 'feed:8',
@@ -56,6 +62,7 @@ describe('LocalStore', () => {
       enqueueOps: [{ ...op, retryCount: 1, originPath: node.path }],
       putDeferred: [deferred],
       putUnsyncable: [status],
+      putPendingHooks: [hook],
       cursor: 8,
     });
 
@@ -63,6 +70,7 @@ describe('LocalStore', () => {
     expect(await store.queued()).toEqual([{ ...op, retryCount: 1, originPath: node.path }]);
     expect(await store.deferred()).toEqual([deferred]);
     expect(await store.unsyncable()).toEqual([status]);
+    expect(await store.pendingHooks()).toEqual([hook]);
     expect(await store.cursor()).toBe(8);
   });
 
@@ -72,11 +80,13 @@ describe('LocalStore', () => {
     await expect(store.mutate({
       putNodes: [node],
       enqueueOps: [op, op],
+      putPendingHooks: [hook],
       cursor: 9,
     })).rejects.toBeDefined();
 
     expect(await store.nodes()).toEqual([]);
     expect(await store.queued()).toEqual([]);
+    expect(await store.pendingHooks()).toEqual([]);
     expect(await store.cursor()).toBe(0);
   });
 
@@ -127,7 +137,7 @@ describe('LocalStore', () => {
   it('clear empties every store and resets the cursor', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000004', new IDBFactory());
     await store.setBinding(binding);
-    await store.mutate({ putNodes: [node], enqueueOps: [op], cursor: 42 });
+    await store.mutate({ putNodes: [node], enqueueOps: [op], putPendingHooks: [hook], cursor: 42 });
     await store.appendUpdate(node.id, new Uint8Array([1]));
 
     await store.clear();
@@ -135,6 +145,7 @@ describe('LocalStore', () => {
     expect(await store.getBinding()).toBeNull();
     expect(await store.nodes()).toEqual([]);
     expect(await store.queued()).toEqual([]);
+    expect(await store.pendingHooks()).toEqual([]);
     expect(await store.cursor()).toBe(0);
     expect(await store.updates(node.id)).toEqual([]);
   });

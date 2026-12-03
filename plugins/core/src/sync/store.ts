@@ -37,6 +37,11 @@ export interface UnsyncableRecord {
   kind: NodeKind;
 }
 
+export interface PendingHook {
+  kind: 'noteCreatedLocally' | 'noteChangedRemotely' | 'noteRemoved';
+  nodeId: string;
+}
+
 export interface TreeMutation {
   putNodes?: readonly LocalNode[];
   deleteNodeIds?: readonly string[];
@@ -46,6 +51,8 @@ export interface TreeMutation {
   deleteDeferredKeys?: readonly string[];
   putUnsyncable?: readonly UnsyncableRecord[];
   deleteUnsyncablePaths?: readonly string[];
+  putPendingHooks?: readonly PendingHook[];
+  deletePendingHooks?: readonly PendingHook[];
   cursor?: number;
 }
 
@@ -65,6 +72,7 @@ export interface LocalStore {
   queued(): Promise<QueuedOp[]>;
   deferred(): Promise<DeferredRemote[]>;
   unsyncable(): Promise<UnsyncableRecord[]>;
+  pendingHooks(): Promise<PendingHook[]>;
   cursor(): Promise<number>;
   mutate(mutation: TreeMutation): Promise<void>;
   appendUpdate(nodeId: string, update: Uint8Array): Promise<void>;
@@ -74,15 +82,17 @@ export interface LocalStore {
   clear(): Promise<void>;
 }
 
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 const META = 'meta';
 const NODES = 'nodes';
 const QUEUE = 'queue';
 const DEFERRED = 'deferred';
 const UNSYNCABLE = 'unsyncable';
+const PENDING_HOOKS = 'pendingHooks';
 const UPDATES = 'updates';
 const OP_ID = 'op_id';
 const NODE_ID = 'node_id';
+const HOOK_ID = 'hook_id';
 
 interface MetaRecord {
   key: string;
@@ -104,6 +114,8 @@ interface UpdateRecord {
   node_id: string;
   update: Uint8Array;
 }
+
+type PendingHookRecord = PendingHook & { sequence?: number };
 
 export async function openLocalStore(name: string, idb: IDBFactory): Promise<LocalStore> {
   const database = await openDatabase(name, idb);
@@ -181,6 +193,16 @@ class IndexedDbLocalStore implements LocalStore {
     return stored;
   }
 
+  async pendingHooks(): Promise<PendingHook[]> {
+    const transaction = this.database.transaction(PENDING_HOOKS, 'readonly');
+    const stored = await requestResult(transaction.objectStore(PENDING_HOOKS).getAll());
+    await transactionDone(transaction);
+    if (!Array.isArray(stored) || !stored.every(isPendingHook)) {
+      throw invalidStoredValue('pending document hooks');
+    }
+    return stored.map(({ kind, nodeId }) => ({ kind, nodeId }));
+  }
+
   async cursor(): Promise<number> {
     const record = await this.readMeta('cursor');
     if (record === undefined) return 0;
@@ -193,13 +215,14 @@ class IndexedDbLocalStore implements LocalStore {
       throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
     }
     const transaction = this.database.transaction(
-      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE],
+      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS],
       'readwrite',
     );
     const nodes = transaction.objectStore(NODES);
     const queue = transaction.objectStore(QUEUE);
     const deferred = transaction.objectStore(DEFERRED);
     const unsyncable = transaction.objectStore(UNSYNCABLE);
+    const pendingHooks = transaction.objectStore(PENDING_HOOKS);
 
     for (const node of mutation.putNodes ?? []) nodes.put(node);
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
@@ -215,6 +238,8 @@ class IndexedDbLocalStore implements LocalStore {
     for (const key of mutation.deleteDeferredKeys ?? []) deferred.delete(key);
     for (const record of mutation.putUnsyncable ?? []) unsyncable.put(record);
     for (const path of mutation.deleteUnsyncablePaths ?? []) unsyncable.delete(path);
+    for (const hook of mutation.putPendingHooks ?? []) pendingHooks.add(hook satisfies PendingHookRecord);
+    for (const hook of mutation.deletePendingHooks ?? []) deletePendingHook(pendingHooks, hook);
     if (mutation.cursor !== undefined) {
       transaction.objectStore(META).put({
         key: 'cursor',
@@ -254,7 +279,7 @@ class IndexedDbLocalStore implements LocalStore {
 
   async clear(): Promise<void> {
     const transaction = this.database.transaction(
-      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, UPDATES],
+      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, UPDATES],
       'readwrite',
     );
     transaction.objectStore(META).clear();
@@ -262,6 +287,7 @@ class IndexedDbLocalStore implements LocalStore {
     transaction.objectStore(QUEUE).clear();
     transaction.objectStore(DEFERRED).clear();
     transaction.objectStore(UNSYNCABLE).clear();
+    transaction.objectStore(PENDING_HOOKS).clear();
     transaction.objectStore(UPDATES).clear();
     await transactionDone(transaction);
   }
@@ -292,6 +318,10 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
       }
       if (!database.objectStoreNames.contains(UNSYNCABLE)) {
         database.createObjectStore(UNSYNCABLE, { keyPath: 'path' });
+      }
+      if (!database.objectStoreNames.contains(PENDING_HOOKS)) {
+        const hooks = database.createObjectStore(PENDING_HOOKS, { keyPath: 'sequence', autoIncrement: true });
+        hooks.createIndex(HOOK_ID, ['kind', 'nodeId']);
       }
       if (!database.objectStoreNames.contains(UPDATES)) {
         const updates = database.createObjectStore(UPDATES, { keyPath: 'sequence', autoIncrement: true });
@@ -332,6 +362,13 @@ function replaceUpdates(store: IDBObjectStore, nodeId: string, state: Uint8Array
 
 function deleteQueued(store: IDBObjectStore, opId: string): void {
   const keyRequest = store.index(OP_ID).getKey(opId);
+  keyRequest.onsuccess = () => {
+    if (keyRequest.result !== undefined) store.delete(keyRequest.result);
+  };
+}
+
+function deletePendingHook(store: IDBObjectStore, hook: PendingHook): void {
+  const keyRequest = store.index(HOOK_ID).getKey([hook.kind, hook.nodeId]);
   keyRequest.onsuccess = () => {
     if (keyRequest.result !== undefined) store.delete(keyRequest.result);
   };
@@ -379,6 +416,14 @@ function isUnsyncableRecord(value: unknown): value is UnsyncableRecord {
     typeof value.reason === 'string' &&
     typeof value.nodeId === 'string' &&
     (value.kind === 'folder' || value.kind === 'note' || value.kind === 'file');
+}
+
+function isPendingHook(value: unknown): value is PendingHookRecord {
+  return isObject(value) &&
+    (value.kind === 'noteCreatedLocally' ||
+      value.kind === 'noteChangedRemotely' ||
+      value.kind === 'noteRemoved') &&
+    typeof value.nodeId === 'string';
 }
 
 function isRetryCount(value: unknown): value is number {

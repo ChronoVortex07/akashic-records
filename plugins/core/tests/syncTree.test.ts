@@ -428,6 +428,84 @@ describe('TreeSync local operation queue', () => {
 });
 
 describe('TreeSync remote reconciliation', () => {
+  it('keeps a rejected removal hook durable and completes it on retry', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [localNode()] });
+    const adapter = new MemoryVault({ 'Note.md': 'text' });
+    let reject = true;
+    const docs = new RecordingDocs();
+    docs.noteRemoved = vi.fn(async (nodeId: string) => {
+      docs.removed.push(nodeId);
+      if (reject) throw new Error('document hook unavailable');
+    });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async () => ({ results: [] })),
+    };
+    const { tree } = makeTree(api, store, adapter, docs);
+
+    await expect(tree.applyRemotePage([
+      { seq: 1, kind: 'node.removed', node_id: NOTE_ID, node: null },
+    ], false, 1)).rejects.toThrow('document hook unavailable');
+
+    expect(await store.cursor()).toBe(1);
+    expect(await store.deferred()).toEqual([]);
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.pendingHooks()).toEqual([{ kind: 'noteRemoved', nodeId: NOTE_ID }]);
+
+    reject = false;
+    await tree.flush();
+
+    expect(docs.removed).toEqual([NOTE_ID, NOTE_ID]);
+    expect(await store.pendingHooks()).toEqual([]);
+  });
+
+  it('replays a removal hook after reopening between its commit and invocation', async () => {
+    const idb = new IDBFactory();
+    const databaseName = 'tree-sync-hook-commit-restart';
+    const durable = await openLocalStore(databaseName, idb);
+    await durable.mutate({ putNodes: [localNode()] });
+    let crashAfterCommit = true;
+    const crashingStore = new Proxy(durable, {
+      get(target, property, receiver) {
+        if (property === 'mutate') {
+          return async (mutation: Parameters<LocalStore['mutate']>[0]) => {
+            await durable.mutate(mutation);
+            if (crashAfterCommit && (mutation.putPendingHooks?.length ?? 0) > 0) {
+              crashAfterCommit = false;
+              throw new Error('simulated crash after hook commit');
+            }
+          };
+        }
+        const value: unknown = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const adapter = new MemoryVault({ 'Note.md': 'text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async () => ({ results: [] })),
+    };
+    const firstDocs = new RecordingDocs();
+    const first = makeTree(api, crashingStore, adapter, firstDocs).tree;
+
+    await expect(first.applyRemotePage([
+      { seq: 1, kind: 'node.removed', node_id: NOTE_ID, node: null },
+    ], false, 1)).rejects.toThrow('simulated crash after hook commit');
+
+    expect(firstDocs.removed).toEqual([]);
+    expect(await durable.cursor()).toBe(1);
+    expect(await durable.deferred()).toEqual([]);
+    expect(await durable.pendingHooks()).toEqual([{ kind: 'noteRemoved', nodeId: NOTE_ID }]);
+
+    const reopened = await openLocalStore(databaseName, idb);
+    const secondDocs = new RecordingDocs();
+    await makeTree(api, reopened, adapter, secondDocs).tree.start();
+
+    expect(secondDocs.removed).toEqual([NOTE_ID]);
+    expect(await reopened.pendingHooks()).toEqual([]);
+  });
+
   it('reopens and replays a deferred page after an offline acknowledgement', async () => {
     const idb = new IDBFactory();
     const databaseName = 'tree-sync-deferred-restart';
@@ -653,10 +731,13 @@ describe('TreeSync remote reconciliation', () => {
       })),
     };
 
-    await makeTree(api, store, adapter).tree.flush();
+    const { tree, docs } = makeTree(api, store, adapter);
+    await tree.flush();
 
     expect(await store.queued()).toEqual([]);
     expect(await adapter.stat('Note.md')).not.toBeNull();
+    expect(docs.changed).toEqual([[NOTE_ID]]);
+    expect(await store.pendingHooks()).toEqual([]);
   });
 
   it('preserves lifecycle sequence and clears removal dedup after restoration', async () => {

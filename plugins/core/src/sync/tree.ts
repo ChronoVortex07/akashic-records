@@ -15,6 +15,7 @@ import type {
   DeferredRemote,
   LocalNode,
   LocalStore,
+  PendingHook,
   QueuedOp,
   TreeMutation,
   UnsyncableRecord,
@@ -24,6 +25,7 @@ const MAX_BATCH = 100;
 const INITIAL_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 60_000;
 
+/** Implementations must be idempotent because durable hook replay provides at-least-once delivery. */
 export interface DocHooks {
   noteCreatedLocally(nodeId: string): Promise<void>;
   noteChangedRemotely(nodeIds: string[]): Promise<void>;
@@ -58,6 +60,7 @@ export class TreeSync {
   private readonly removedHooks = new Set<string>();
   private loading: Promise<void> | null = null;
   private flushing: Promise<void> | null = null;
+  private replayingHooks: Promise<void> | null = null;
   private retryTimer: number | null = null;
   private retryMs = INITIAL_RETRY_MS;
 
@@ -70,9 +73,15 @@ export class TreeSync {
     this.docs = deps.docs;
   }
 
+  /** Replays durable document work before starting queue and feed recovery. */
+  async start(): Promise<void> {
+    await this.ensureReady();
+    await this.flush();
+  }
+
   async onLocalChange(change: LocalChange): Promise<void> {
     if (change.type === 'modify' || this.classifyLocal(change.path, change.kind) === null) return;
-    await this.ensureLoaded();
+    await this.ensureReady();
 
     const blocked = this.unsyncableAt(change.type === 'rename' ? change.oldPath : change.path);
     if (blocked !== null) {
@@ -112,7 +121,7 @@ export class TreeSync {
 
   /** Durably represents a feed page and its cursor before returning to FeedClient. */
   async applyRemotePage(events: FeedEvent[], reset: boolean, cursor: number): Promise<void> {
-    await this.ensureLoaded();
+    await this.ensureReady();
     if (reset) await this.relist();
     await this.store.mutate({
       putDeferred: events.map((event) => deferredEvent(`feed:${event.seq}`, event)),
@@ -123,7 +132,7 @@ export class TreeSync {
   }
 
   async applyRemote(events: FeedEvent[]): Promise<void> {
-    await this.ensureLoaded();
+    await this.ensureReady();
     await this.store.mutate({
       putDeferred: events.map((event) => deferredEvent(`direct:${event.seq}:${event.kind}:${event.node_id}`, event)),
     });
@@ -140,7 +149,7 @@ export class TreeSync {
   }
 
   async relist(): Promise<void> {
-    await this.ensureLoaded();
+    await this.ensureReady();
     await this.flush();
     const snapshot = await this.api.getTree(this.vaultId);
     const entries = await this.adapter.list();
@@ -179,6 +188,11 @@ export class TreeSync {
   private ensureLoaded(): Promise<void> {
     this.loading ??= this.loadState();
     return this.loading;
+  }
+
+  private async ensureReady(): Promise<void> {
+    await this.ensureLoaded();
+    await this.replayPendingHooks();
   }
 
   private async loadState(): Promise<void> {
@@ -236,10 +250,16 @@ export class TreeSync {
       });
     }
     if (nodes.length === 0) return;
-    await this.store.mutate({ putNodes: nodes, enqueueOps: operations });
-    for (const node of nodes) this.applyNode(node);
     const created = nodes.at(-1)!;
-    if (created.kind === 'note') await this.docs.noteCreatedLocally(created.id);
+    await this.store.mutate({
+      putNodes: nodes,
+      enqueueOps: operations,
+      putPendingHooks: created.kind === 'note'
+        ? [{ kind: 'noteCreatedLocally', nodeId: created.id }]
+        : [],
+    });
+    for (const node of nodes) this.applyNode(node);
+    await this.replayPendingHooks();
   }
 
   private async renameLocal(change: Extract<LocalChange, { type: 'rename' }>): Promise<void> {
@@ -318,7 +338,7 @@ export class TreeSync {
   }
 
   private async runFlush(): Promise<void> {
-    await this.ensureLoaded();
+    await this.ensureReady();
     while (true) {
       const queued = await this.store.queued();
       if (queued.length === 0) {
@@ -472,10 +492,16 @@ export class TreeSync {
     if (operation.type === 'delete') {
       await this.ensureServerPlacement(local, server, serverPath);
       const restored = await this.localFromView(server, serverPath);
-      await this.store.mutate({ putNodes: [restored], dequeueOpIds: [operation.op_id] });
+      await this.store.mutate({
+        putNodes: [restored],
+        dequeueOpIds: [operation.op_id],
+        putPendingHooks: server.kind === 'note'
+          ? [{ kind: 'noteChangedRemotely', nodeId: server.id }]
+          : [],
+      });
       this.applyNode(restored);
       this.removedHooks.delete(server.id);
-      if (server.kind === 'note') await this.docs.noteChangedRemotely([server.id]);
+      await this.replayPendingHooks();
       return;
     }
 
@@ -557,10 +583,11 @@ export class TreeSync {
       putNodes: [conflictCopy, serverLocal],
       dequeueOpIds: [operation.op_id],
       enqueueOps: [retry],
+      putPendingHooks: [{ kind: 'noteChangedRemotely', nodeId: serverNote.id }],
     });
     this.applyNode(conflictCopy);
     this.applyNode(serverLocal);
-    await this.docs.noteChangedRemotely([serverNote.id]);
+    await this.replayPendingHooks();
   }
 
   private async availableConflictPath(path: string): Promise<string> {
@@ -619,8 +646,11 @@ export class TreeSync {
       await this.commitRemoval(event.node_id, undefined, true, record.key);
       return;
     }
-    await this.docs.noteChangedRemotely([event.node_id]);
-    await this.store.mutate({ deleteDeferredKeys: [record.key] });
+    await this.store.mutate({
+      deleteDeferredKeys: [record.key],
+      putPendingHooks: [{ kind: 'noteChangedRemotely', nodeId: event.node_id }],
+    });
+    await this.replayPendingHooks();
   }
 
   private async applyUpsert(
@@ -668,22 +698,57 @@ export class TreeSync {
     deferredKey?: string,
   ): Promise<void> {
     const ids = this.subtreeIds(nodeId);
+    const hooks: PendingHook[] = [];
+    for (const id of ids) {
+      const local = this.localNodes.get(id);
+      if (local?.kind === 'note' && notify && !this.removedHooks.has(id)) {
+        hooks.push({ kind: 'noteRemoved', nodeId: id });
+      }
+    }
+    if (notify && !this.removedHooks.has(nodeId) && !hooks.some((hook) => hook.nodeId === nodeId)) {
+      hooks.push({ kind: 'noteRemoved', nodeId });
+    }
     await this.store.mutate({
       deleteNodeIds: [...ids],
       dequeueOpIds: opId === undefined ? [] : [opId],
       deleteDeferredKeys: deferredKey === undefined ? [] : [deferredKey],
+      putPendingHooks: hooks,
     });
     for (const id of ids) {
-      const local = this.localNodes.get(id);
       this.deleteNode(id);
-      if (local?.kind === 'note' && notify && !this.removedHooks.has(id)) {
-        this.removedHooks.add(id);
-        await this.docs.noteRemoved(id);
-      }
     }
-    if (notify && !this.removedHooks.has(nodeId)) {
-      this.removedHooks.add(nodeId);
-      await this.docs.noteRemoved(nodeId);
+    for (const hook of hooks) this.removedHooks.add(hook.nodeId);
+    await this.replayPendingHooks();
+  }
+
+  private replayPendingHooks(): Promise<void> {
+    if (this.replayingHooks !== null) return this.replayingHooks;
+    this.replayingHooks = this.runPendingHooks().finally(() => {
+      this.replayingHooks = null;
+    });
+    return this.replayingHooks;
+  }
+
+  private async runPendingHooks(): Promise<void> {
+    try {
+      while (true) {
+        const hooks = await this.store.pendingHooks();
+        if (hooks.length === 0) return;
+        for (const hook of hooks) {
+          if (hook.kind === 'noteCreatedLocally') {
+            await this.docs.noteCreatedLocally(hook.nodeId);
+          } else if (hook.kind === 'noteChangedRemotely') {
+            await this.docs.noteChangedRemotely([hook.nodeId]);
+          } else {
+            this.removedHooks.add(hook.nodeId);
+            await this.docs.noteRemoved(hook.nodeId);
+          }
+          await this.store.mutate({ deletePendingHooks: [hook] });
+        }
+      }
+    } catch (error) {
+      this.scheduleRetry();
+      throw error;
     }
   }
 
@@ -815,7 +880,7 @@ export class TreeSync {
     this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
-      void this.flush();
+      void this.flush().catch(() => undefined);
     }, delay);
   }
 
