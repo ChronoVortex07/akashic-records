@@ -140,6 +140,45 @@ describe('DocManager', () => {
     expect(document.getText('content').toString()).toBe('local abc remote');
   });
 
+  it('keeps a remote update after the write callback out of the disk baseline', async () => {
+    const server = await serverWith([[NOTE_ID, 'abc']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'abc' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+    const document = await manager.attach(NOTE_ID, 'live');
+
+    let releaseProcess!: () => void;
+    let callbackReturned!: () => void;
+    const processGate = new Promise<void>((resolve) => { releaseProcess = resolve; });
+    const returned = new Promise<void>((resolve) => { callbackReturned = resolve; });
+    const processText = vault.processText.bind(vault);
+    vi.spyOn(vault, 'processText').mockImplementationOnce(async (path, fn) => {
+      await processText(path, (current) => {
+        const output = fn(current);
+        callbackReturned();
+        return output;
+      });
+      await processGate;
+    });
+
+    const writeBack = manager.writeBack(NOTE_ID);
+    await returned;
+    await server.replaceText(NOTE_ID, 'abc remote');
+    await waitFor(
+      () => document.getText('content').toString() === 'abc remote',
+      'remote update did not arrive while write-back was committing',
+    );
+    releaseProcess();
+    await writeBack;
+
+    await vault.writeText('Note.md', 'local abc');
+    await manager.ingestDisk(NOTE_ID, 'local abc');
+
+    expect(await vault.readText('Note.md')).toBe('local abc remote');
+    expect(document.getText('content').toString()).toBe('local abc remote');
+  });
+
   it('keeps a live promotion attached while one-shot cleanup is finishing', async () => {
     const server = await serverWith([[NOTE_ID, 'remote']]);
     const store = await makeStore();
@@ -325,6 +364,40 @@ describe('DocManager', () => {
     );
   }, 10_000);
 
+  it('renews a 4408 while a one-shot waits for unsynced changes', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    let expired = false;
+    const { manager, api } = makeManager(
+      server,
+      store,
+      vault,
+      [NOTE_ID],
+      300,
+      (provider) => {
+        provider.on('synced', () => {
+          if (expired) return;
+          expired = true;
+          provider.incrementUnsyncedChanges();
+          provider.receiveStateless(JSON.stringify({
+            type: 'akashic-close',
+            code: 4408,
+            reason: 'pass-expired',
+          }));
+          provider.onClose();
+        });
+      },
+    );
+
+    await manager.attach(NOTE_ID, 'once');
+
+    expect(expired).toBe(true);
+    expect(api.issuePasses).toHaveBeenCalledTimes(2);
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+  }, 10_000);
+
   it('surfaces a failed renewal and retries until a replacement pass recovers it', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();
@@ -401,7 +474,7 @@ describe('DocManager', () => {
     expect(server.kapi.text(NOTE_ID)).toBe('hello');
   });
 
-  it('never re-attaches a document after a 4403 revocation', async () => {
+  it('never re-attaches a detached document after a 4403 revocation', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();
     const vault = new MemoryVault({ 'Note.md': 'hello' });
@@ -415,11 +488,37 @@ describe('DocManager', () => {
     );
     const callsAfterKick = vi.mocked(api.issuePasses).mock.calls.length;
 
-    await manager.attach(NOTE_ID, 'live');
+    manager.detach(NOTE_ID);
+    await waitFor(() => manager.ydoc(NOTE_ID) === null, 'revoked document did not detach');
+    const document = await manager.attach(NOTE_ID, 'live');
     await delay(75);
 
     expect(vi.mocked(api.issuePasses)).toHaveBeenCalledTimes(callsAfterKick);
+    expect(document.getText('content').toString()).toBe('hello');
     expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
+    expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
+  });
+
+  it('treats a node omitted from issuePasses after restart as revoked', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    await store.appendUpdate(NOTE_ID, encodedText('hello'));
+    const { manager, api, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+    vi.mocked(api.issuePasses).mockResolvedValue({ passes: [] });
+
+    const document = await manager.attach(NOTE_ID, 'live');
+    expect(document.getText('content').toString()).toBe('hello');
+    expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
+    expect(sockets).toHaveLength(0);
+    expect(api.issuePasses).toHaveBeenCalledOnce();
+
+    manager.detach(NOTE_ID);
+    await waitFor(() => manager.ydoc(NOTE_ID) === null, 'omitted document did not detach');
+    await manager.attach(NOTE_ID, 'live');
+
+    expect(api.issuePasses).toHaveBeenCalledOnce();
     expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
   });
 
@@ -455,6 +554,58 @@ describe('DocManager', () => {
 
     expect(manager.ydoc(NOTE_ID)).toBeNull();
     expect(manager.ydoc(OTHER_ID)).toBeNull();
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+
+  it('dispose waits for an in-flight load and tears down the loaded state', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const durable = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(durable, vault, NOTE_ID, 'Note.md');
+    let releaseLoad!: () => void;
+    let loadStarted!: () => void;
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    const started = new Promise<void>((resolve) => { loadStarted = resolve; });
+    const store = storeWithOverrides(durable, {
+      updates: async (nodeId) => {
+        loadStarted();
+        await loadGate;
+        return durable.updates(nodeId);
+      },
+    });
+    const { manager, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+    const attaching = manager.attach(NOTE_ID, 'live');
+    await started;
+
+    const firstDispose = manager.dispose();
+    const secondDispose = manager.dispose();
+    const rejectedAttach = expect(attaching).rejects.toThrow('Document manager is disposed');
+    expect(secondDispose).toBe(firstDispose);
+    releaseLoad();
+    await Promise.all([firstDispose, rejectedAttach]);
+
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(sockets).toHaveLength(0);
+  });
+
+  it('dispose destroys the socket and unloads state when release persistence fails', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const durable = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(durable, vault, NOTE_ID, 'Note.md');
+    const store = storeWithOverrides(durable, {
+      compact: async () => { throw new Error('IndexedDB compact failed'); },
+    });
+    const { manager, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+    await manager.attach(NOTE_ID, 'live');
+    const destroy = vi.spyOn(sockets[0]!, 'destroy');
+
+    const firstDispose = manager.dispose();
+    const secondDispose = manager.dispose();
+    expect(secondDispose).toBe(firstDispose);
+    await expect(firstDispose).resolves.toBeUndefined();
+
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
     expect(destroy).toHaveBeenCalledOnce();
   });
 });
@@ -525,6 +676,7 @@ function makeManager(
   adapter: MemoryVault,
   nodeIds: string[],
   lifetimeSeconds = 300,
+  onProviderAttached?: (provider: HocuspocusProvider) => void,
 ): ManagerFixture {
   const sockets: HocuspocusProviderWebsocket[] = [];
   const api: PassApi = {
@@ -562,6 +714,13 @@ function makeManager(
         jitter: false,
         maxAttempts: 3,
       });
+      if (onProviderAttached !== undefined) {
+        const attachProvider = socket.attach.bind(socket);
+        socket.attach = (provider) => {
+          onProviderAttached(provider);
+          attachProvider(provider);
+        };
+      }
       sockets.push(socket);
       runningSockets.push(socket);
       return socket;
@@ -617,6 +776,13 @@ function storeWithAppend(
   store: LocalStore,
   appendUpdate: LocalStore['appendUpdate'],
 ): LocalStore {
+  return storeWithOverrides(store, { appendUpdate });
+}
+
+function storeWithOverrides(
+  store: LocalStore,
+  overrides: Partial<Pick<LocalStore, 'appendUpdate' | 'updates' | 'compact'>>,
+): LocalStore {
   return {
     getBinding: () => store.getBinding(),
     setBinding: (binding) => store.setBinding(binding),
@@ -627,9 +793,9 @@ function storeWithAppend(
     pendingHooks: () => store.pendingHooks(),
     cursor: () => store.cursor(),
     mutate: (mutation) => store.mutate(mutation),
-    appendUpdate,
-    updates: (nodeId) => store.updates(nodeId),
-    compact: (nodeId, state) => store.compact(nodeId, state),
+    appendUpdate: overrides.appendUpdate ?? ((nodeId, update) => store.appendUpdate(nodeId, update)),
+    updates: overrides.updates ?? ((nodeId) => store.updates(nodeId)),
+    compact: overrides.compact ?? ((nodeId, state) => store.compact(nodeId, state)),
     deleteDoc: (nodeId) => store.deleteDoc(nodeId),
     clear: () => store.clear(),
   };
