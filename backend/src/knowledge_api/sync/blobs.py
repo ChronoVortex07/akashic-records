@@ -28,6 +28,15 @@ class BlobStore(Protocol):
     def delete(self, sha256: str) -> None:
         """Delete bytes by content address if they exist."""
 
+    def adopt(self, source: Path, sha256: str) -> None:
+        """Move an already-verified file into its content address."""
+
+    def size(self, sha256: str) -> int:
+        """Return the stored byte length for a content address."""
+
+    def read_range(self, sha256: str, start: int, length: int) -> bytes:
+        """Read at most ``length`` bytes starting at ``start``."""
+
 
 class LocalBlobStore:
     """Store blobs below a two-level, hash-derived directory hierarchy."""
@@ -70,6 +79,23 @@ class LocalBlobStore:
 
     def delete(self, sha256: str) -> None:
         self._path(sha256).unlink(missing_ok=True)
+
+    def adopt(self, source: Path, sha256: str) -> None:
+        destination = self._path(sha256)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists():
+            source.unlink()
+            return
+        os.replace(source, destination)
+        self._fsync_directory(destination.parent)
+
+    def size(self, sha256: str) -> int:
+        return self._path(sha256).stat().st_size
+
+    def read_range(self, sha256: str, start: int, length: int) -> bytes:
+        with self._path(sha256).open("rb") as file:
+            file.seek(start)
+            return file.read(length)
 
     def _path(self, sha256: str) -> Path:
         if _SHA256_RE.fullmatch(sha256) is None:
