@@ -138,7 +138,20 @@ class DocumentService:
                 publish = (row["vault_id"], sequence)
 
             if snapshot is not None:
-                self.snapshot(conn, node_id, snapshot, force=True)
+                newest = conn.execute(
+                    """SELECT reason, sha256 FROM versions
+                       WHERE node_id = ? AND kind = 'text'
+                       ORDER BY created_at DESC, rowid DESC
+                       LIMIT 1""",
+                    (node_id,),
+                ).fetchone()
+                duplicate_before_restore = (
+                    newest is not None
+                    and newest["reason"] == "before-restore"
+                    and newest["sha256"] == text_sha256
+                )
+                if not duplicate_before_restore:
+                    self.snapshot(conn, node_id, snapshot, force=True)
             elif self._interval_due(row["last_snapshot_at"], now_value):
                 author = self._single_editor(pending)
                 self.snapshot(

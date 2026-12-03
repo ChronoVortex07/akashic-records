@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -448,6 +449,28 @@ def test_forced_snapshot_records_duplicate_version_and_reuses_blob(
         path for path in (tmp_path / "blobs").rglob("*") if path.is_file()
     ]
     assert len(files) == 1
+
+
+def test_before_restore_store_skips_duplicate_newest_before_restore(
+    docs: DocumentService,
+    database: Database,
+    note: str,
+    editor: Editor,
+) -> None:
+    state = client_doc(note, "same pre-restore text")
+
+    assert docs.store(note, state, [editor], snapshot="before-restore") is True
+    assert docs.store(note, state, [editor], snapshot="before-restore") is True
+
+    with database.connect() as conn:
+        rows = conn.execute(
+            """SELECT reason, sha256 FROM versions
+               WHERE node_id = ? ORDER BY rowid""",
+            (note,),
+        ).fetchall()
+    assert [(row["reason"], row["sha256"]) for row in rows] == [
+        ("before-restore", hashlib.sha256(b"same pre-restore text").hexdigest())
+    ]
 
 
 @pytest.mark.parametrize(

@@ -782,6 +782,42 @@ def test_restore_snapshots_sync_servers_previous_text_not_python_state(
     ]
 
 
+def test_one_restore_records_one_before_restore_version(
+    sync_case: SyncCase,
+) -> None:
+    case = sync_case
+    session_id = case.app.session_service.authenticate_access_token(
+        case.owner_token
+    ).id
+
+    def relay_replace(node_id: str, target_text: str) -> None:
+        _set_stored_text(case, case.sync.previous_text)
+        pre_replace_state = case.app.documents.load(node_id)
+        assert pre_replace_state is not None
+        assert case.app.documents.store(
+            node_id,
+            pre_replace_state,
+            [Editor(case.owner_id, session_id)],
+            snapshot="before-restore",
+        )
+        _set_stored_text(case, target_text)
+
+    case.sync.on_replace = relay_replace
+
+    response = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
+        headers=case.headers,
+        json={},
+    )
+
+    assert response.status_code == 200
+    assert _version_reasons_and_texts(case) == [
+        ("interval", "old text"),
+        ("before-restore", "current text"),
+        ("restored", "old text"),
+    ]
+
+
 def test_sync_capability_and_url_are_advertised_only_when_enabled(
     sync_case: SyncCase,
     client: TestClient,

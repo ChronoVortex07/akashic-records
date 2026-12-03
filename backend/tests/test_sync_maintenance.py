@@ -3,18 +3,25 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
 from pycrdt import Doc, Text
 
+from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
+from knowledge_api.config import Settings
 from knowledge_api.db import Database
+from knowledge_api.sync import quota
 from knowledge_api.sync.blobs import BlobStore, LocalBlobStore
 from knowledge_api.sync.documents import DocumentService, Editor
 from knowledge_api.sync.feed_store import write_event
+from knowledge_api.sync.files import FileService
 from knowledge_api.sync.maintenance import run_maintenance
+from knowledge_api.sync.staging import StagingStore
+from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock
 
 
@@ -22,6 +29,7 @@ OWNER_ID = "01" * 16
 VAULT_ID = "10" * 16
 NOTE_ID = "30" * 16
 SECOND_NOTE_ID = "31" * 16
+FILE_ID = "32" * 16
 SESSION_ID = "40" * 16
 
 
@@ -181,6 +189,34 @@ def _insert_note(
         )
 
 
+def _insert_file(
+    database: Database,
+    clock: FakeClock,
+    node_id: str,
+    *,
+    deleted_at: str | None = None,
+    purge_after: str | None = None,
+) -> None:
+    now = format_utc(clock.now())
+    with database.connect() as conn:
+        conn.execute(
+            """INSERT INTO nodes
+               (id, vault_id, name, name_key, kind, created_at, updated_at,
+                deleted_at, purge_after)
+               VALUES (?, ?, ?, ?, 'file', ?, ?, ?, ?)""",
+            (
+                node_id,
+                VAULT_ID,
+                f"{node_id}.bin",
+                f"{node_id}.bin",
+                now,
+                now,
+                deleted_at,
+                purge_after,
+            ),
+        )
+
+
 def _insert_blob(
     database: Database,
     blobs: BlobStore,
@@ -204,14 +240,42 @@ def _insert_version(
     created_at: str,
     sha256: str,
     size: int,
+    *,
+    kind: str = "text",
 ) -> None:
     with database.connect() as conn:
         conn.execute(
             """INSERT INTO versions
-               (id, node_id, created_at, reason, sha256, size)
-               VALUES (?, ?, ?, 'idle', ?, ?)""",
-            (version_id, node_id, created_at, sha256, size),
+               (id, node_id, created_at, kind, reason, sha256, size)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                version_id,
+                node_id,
+                created_at,
+                kind,
+                "upload" if kind == "file" else "idle",
+                sha256,
+                size,
+            ),
         )
+
+
+def _file_service(
+    database: Database,
+    blobs: LocalBlobStore,
+    staging: StagingStore,
+    clock: FakeClock,
+    settings: Settings,
+) -> FileService:
+    return FileService(
+        database,
+        blobs,
+        staging,
+        clock,
+        NullNotifier(),
+        AuditLog(database, clock),
+        settings,
+    )
 
 
 def test_idle_snapshot_runs_at_120_seconds_but_not_119(
@@ -295,6 +359,326 @@ def test_thinning_keeps_all_30_days_one_per_utc_day_then_none_after_365(
         "daily-other",
         "exactly-365",
     }
+
+
+def test_file_versions_survive_thinning_and_365_day_cutoff(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(database, clock, FILE_ID)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    sha256 = _insert_blob(database, blobs, clock, b"attachment")
+    now = clock.now()
+    versions = [
+        ("file-daily-old", now - timedelta(days=31, hours=2)),
+        ("file-daily-new", now - timedelta(days=31, hours=1)),
+        ("file-ancient", now - timedelta(days=365, seconds=1)),
+    ]
+    for version_id, created_at in versions:
+        _insert_version(
+            database,
+            version_id,
+            FILE_ID,
+            format_utc(created_at),
+            sha256,
+            len(b"attachment"),
+            kind="file",
+        )
+
+    report = run_maintenance(database, blobs, clock)
+
+    with database.connect() as conn:
+        kept = {
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM versions WHERE node_id = ?", (FILE_ID,)
+            )
+        }
+    assert report.versions_deleted == 0
+    assert kept == {version_id for version_id, _ in versions}
+
+
+def test_emptying_the_trash_recomputes_usage(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(
+        database,
+        clock,
+        FILE_ID,
+        deleted_at=format_utc(clock.now()),
+        purge_after=format_utc(clock.now() + timedelta(days=30)),
+    )
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    sha256 = _insert_blob(database, blobs, clock, b"trashed")
+    _insert_version(
+        database,
+        "trashed-file-version",
+        FILE_ID,
+        format_utc(clock.now()),
+        sha256,
+        len(b"trashed"),
+        kind="file",
+    )
+    with database.connect() as conn:
+        quota.recompute(conn, OWNER_ID)
+        assert conn.execute(
+            "SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)
+        ).fetchone()[0] == len(b"trashed")
+
+    tree = TreeService(
+        database,
+        AuditLog(database, clock),
+        clock,
+        NullNotifier(),
+    )
+    assert tree.empty_trash(OWNER_ID, SESSION_ID, VAULT_ID) == 1
+
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)
+        ).fetchone()[0] == 0
+
+
+def test_purged_file_drops_versions_and_unreferenced_blobs_and_recomputes_quota(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(
+        database,
+        clock,
+        FILE_ID,
+        deleted_at=format_utc(clock.now() - timedelta(days=30)),
+        purge_after=format_utc(clock.now()),
+    )
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    sha256 = _insert_blob(database, blobs, clock, b"purged file")
+    _insert_version(
+        database,
+        "purged-file-version",
+        FILE_ID,
+        format_utc(clock.now() - timedelta(days=400)),
+        sha256,
+        len(b"purged file"),
+        kind="file",
+    )
+    with database.connect() as conn:
+        quota.recompute(conn, OWNER_ID)
+
+    report = run_maintenance(database, blobs, clock)
+
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM nodes WHERE id = ?", (FILE_ID,)
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM versions WHERE node_id = ?", (FILE_ID,)
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM blobs WHERE sha256 = ?", (sha256,)
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)
+        ).fetchone()[0] == 0
+    assert report.versions_deleted == 0
+    assert report.nodes_purged == 1
+    assert report.blobs_deleted == 1
+    assert report.owners_recomputed == 1
+
+
+def test_expired_upload_deletes_staging_and_releases_reservation(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+    settings: Settings,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(database, clock, FILE_ID)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    staging = StagingStore(tmp_path / "staging")
+    files = _file_service(database, blobs, staging, clock, settings)
+    data = b"abandoned"
+    upload = files.start_upload(
+        OWNER_ID,
+        SESSION_ID,
+        VAULT_ID,
+        FILE_ID,
+        hashlib.sha256(data).hexdigest(),
+        len(data),
+        None,
+    )
+    assert upload.upload_id is not None
+    clock.advance(24 * 60 * 60 + 1)
+
+    report = run_maintenance(database, blobs, clock, files=files)
+
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM uploads").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)
+        ).fetchone()[0] == 0
+    assert staging.ids() == set()
+    assert report.uploads_expired == 1
+
+
+def test_orphan_staging_files_are_deleted(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+    settings: Settings,
+) -> None:
+    _setup_account(database, clock)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    staging = StagingStore(tmp_path / "staging")
+    files = _file_service(database, blobs, staging, clock, settings)
+    orphan_id = "ab" * 16
+    staging.create(orphan_id, 3)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE users SET used_bytes = 123 WHERE id = ?", (OWNER_ID,)
+        )
+
+    report = run_maintenance(database, blobs, clock, files=files)
+
+    with database.connect() as conn:
+        used_bytes = conn.execute(
+            "SELECT used_bytes FROM users WHERE id = ?", (OWNER_ID,)
+        ).fetchone()[0]
+    assert staging.ids() == set()
+    assert report.staging_orphans_deleted == 1
+    assert report.owners_recomputed == 1
+    assert used_bytes == 0
+
+
+def test_orphan_cleanup_locks_candidate_before_rechecking_upload_row(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+    settings: Settings,
+    monkeypatch,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(database, clock, FILE_ID)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    staging = StagingStore(tmp_path / "staging")
+    files = _file_service(database, blobs, staging, clock, settings)
+    staging_id = "cd" * 16
+    staging.create(staging_id, 3)
+    candidates_taken = threading.Event()
+    original_ids = staging.ids
+
+    def signaling_ids() -> set[str]:
+        ids = original_ids()
+        candidates_taken.set()
+        return ids
+
+    monkeypatch.setattr(staging, "ids", signaling_ids)
+    results: list[int] = []
+    cleanup = threading.Thread(
+        target=lambda: results.append(files.delete_orphan_staging())
+    )
+
+    with files._locks.hold(staging_id):
+        cleanup.start()
+        assert candidates_taken.wait(timeout=1)
+        cleanup.join(timeout=0.25)
+        assert cleanup.is_alive()
+        now = format_utc(clock.now())
+        with database.connect() as conn:
+            conn.execute(
+                """INSERT INTO uploads
+                   (id, vault_id, node_id, user_id, device_session_id,
+                    sha256, size, created_at, last_activity_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    staging_id,
+                    VAULT_ID,
+                    FILE_ID,
+                    OWNER_ID,
+                    SESSION_ID,
+                    "00" * 32,
+                    3,
+                    now,
+                    now,
+                ),
+            )
+
+    cleanup.join(timeout=5)
+    assert not cleanup.is_alive()
+    assert results == [0]
+    assert staging.path(staging_id).is_file()
+
+
+def test_blob_gc_never_removes_a_blob_adopted_by_a_concurrent_commit(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+    settings: Settings,
+    monkeypatch,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(database, clock, FILE_ID)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    staging = StagingStore(tmp_path / "staging")
+    files = _file_service(database, blobs, staging, clock, settings)
+    data = b"adopt me"
+    sha256 = _insert_blob(database, blobs, clock, data)
+    upload = files.start_upload(
+        OWNER_ID,
+        SESSION_ID,
+        VAULT_ID,
+        FILE_ID,
+        sha256,
+        len(data),
+        None,
+    )
+    assert upload.upload_id is not None
+    files.put_piece(
+        OWNER_ID,
+        SESSION_ID,
+        upload.upload_id,
+        0,
+        data,
+        sha256,
+    )
+
+    original_connect = database.connect
+    connection_count = 0
+    committed_versions: list[str] = []
+
+    @contextmanager
+    def interleaving_connect():
+        nonlocal connection_count
+        connection_count += 1
+        this_connection = connection_count
+        with original_connect() as conn:
+            yield conn
+        if this_connection == 4:
+            result = files.commit_upload(
+                OWNER_ID, SESSION_ID, upload.upload_id
+            )
+            committed_versions.append(result.version_id)
+
+    monkeypatch.setattr(database, "connect", interleaving_connect)
+
+    report = run_maintenance(database, blobs, clock)
+
+    assert len(committed_versions) == 1
+    assert report.blobs_deleted == 0
+    assert blobs.get(sha256) == data
+    with original_connect() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM blobs WHERE sha256 = ?", (sha256,)
+        ).fetchone() is not None
+        assert conn.execute(
+            "SELECT id FROM versions WHERE sha256 = ?", (sha256,)
+        ).fetchone()[0] == committed_versions[0]
 
 
 def test_trash_purge_cascades_and_gc_deletes_only_unreferenced_blobs(

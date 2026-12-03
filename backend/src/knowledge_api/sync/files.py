@@ -439,6 +439,26 @@ class FileService:
                     expired += 1
         return expired
 
+    def delete_orphan_staging(self) -> int:
+        """Delete staging files that are not owned by an upload row."""
+
+        deleted = 0
+        for staging_id in sorted(self._staging.ids()):
+            # Upload creation and temporary adoption both create their staging
+            # paths while holding this same lock. Check ownership only after
+            # waiting for that work, then recheck the path before counting it.
+            with self._locks.hold(staging_id):
+                with self._db.connect() as conn:
+                    owned = conn.execute(
+                        "SELECT 1 FROM uploads WHERE id = ?",
+                        (staging_id,),
+                    ).fetchone()
+                if owned is not None or not self._staging.path(staging_id).is_file():
+                    continue
+                self._staging.delete(staging_id)
+                deleted += 1
+        return deleted
+
     def _adopt_verified(self, upload_id: str, sha256: str) -> None:
         # Keep the original staging inode until SQLite commits. If adoption or
         # any later SQL fails, retry still has the verified bytes. A temporary

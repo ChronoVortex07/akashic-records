@@ -15,7 +15,7 @@ from knowledge_api.audit import AuditLog
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
-from . import policy
+from . import policy, quota
 from .feed_notify import FeedNotifier
 from .feed_store import current_sequence, write_event
 from .models import (
@@ -206,10 +206,12 @@ class TreeService:
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             policy.require(conn, user_id, vault_id, Permission.EMPTY_TRASH)
+            owner_id = quota.vault_owner(conn, vault_id)
             purged = conn.execute(
                 "DELETE FROM nodes WHERE vault_id = ? AND deleted_at IS NOT NULL",
                 (vault_id,),
             ).rowcount
+            quota.recompute(conn, owner_id)
             self._audit.record(
                 conn,
                 action="trash.emptied",

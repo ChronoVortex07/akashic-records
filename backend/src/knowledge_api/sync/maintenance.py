@@ -8,8 +8,10 @@ from datetime import timedelta
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
+from . import quota
 from .blobs import BlobStore
 from .documents import DocumentService
+from .files import FileService
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,9 @@ class MaintenanceReport:
     blobs_deleted: int
     tree_ops_deleted: int
     feed_events_deleted: int
+    uploads_expired: int
+    staging_orphans_deleted: int
+    owners_recomputed: int
 
 
 @dataclass(frozen=True)
@@ -32,12 +37,19 @@ def run_maintenance(
     db: Database,
     blobs: BlobStore,
     clock: Clock,
+    files: FileService | None = None,
 ) -> MaintenanceReport:
     """Run every maintenance stage in order, one transaction per stage."""
 
     now_value = clock.now()
     now = format_utc(now_value)
     documents = DocumentService(db, blobs, clock, _NullNotifier())
+
+    uploads_expired = 0
+    staging_orphans_deleted = 0
+    if files is not None:
+        uploads_expired = files.expire_uploads()
+        staging_orphans_deleted = files.delete_orphan_staging()
 
     idle_snapshots = 0
     idle_cutoff = format_utc(now_value - timedelta(seconds=120))
@@ -59,7 +71,7 @@ def run_maintenance(
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         versions_deleted = conn.execute(
-            "DELETE FROM versions WHERE created_at < ?",
+            "DELETE FROM versions WHERE kind = 'text' AND created_at < ?",
             (cutoff_365_days,),
         ).rowcount
         versions_deleted += conn.execute(
@@ -72,7 +84,8 @@ def run_maintenance(
                                   ORDER BY created_at DESC, id DESC
                               ) AS daily_rank
                        FROM versions
-                       WHERE created_at < ? AND created_at >= ?
+                       WHERE kind = 'text'
+                         AND created_at < ? AND created_at >= ?
                    ) AS daily_versions
                    WHERE daily_rank > 1
                )""",
@@ -81,11 +94,21 @@ def run_maintenance(
 
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        affected_owners = conn.execute(
+            """SELECT DISTINCT v.owner_id
+               FROM nodes AS n
+               JOIN vaults AS v ON v.id = n.vault_id
+               WHERE n.deleted_at IS NOT NULL AND n.purge_after <= ?
+               ORDER BY v.owner_id""",
+            (now,),
+        ).fetchall()
         nodes_purged = conn.execute(
             """DELETE FROM nodes
                WHERE deleted_at IS NOT NULL AND purge_after <= ?""",
             (now,),
         ).rowcount
+        for row in affected_owners:
+            quota.recompute(conn, row["owner_id"])
 
     with db.connect() as conn:
         rows = conn.execute(
@@ -127,6 +150,15 @@ def run_maintenance(
         if deleted:
             blobs_deleted += 1
 
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        owner_rows = conn.execute(
+            "SELECT id FROM users ORDER BY id"
+        ).fetchall()
+        for row in owner_rows:
+            quota.recompute(conn, row["id"])
+        owners_recomputed = len(owner_rows)
+
     tree_ops_cutoff = format_utc(now_value - timedelta(days=7))
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -164,4 +196,7 @@ def run_maintenance(
         blobs_deleted=blobs_deleted,
         tree_ops_deleted=tree_ops_deleted,
         feed_events_deleted=feed_events_deleted,
+        uploads_expired=uploads_expired,
+        staging_orphans_deleted=staging_orphans_deleted,
+        owners_recomputed=owners_recomputed,
     )

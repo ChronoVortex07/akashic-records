@@ -425,6 +425,7 @@ def create_app(
                         database,
                         blob_store,
                         app_clock,
+                        files,
                     )
                 ),
                 asyncio.create_task(
