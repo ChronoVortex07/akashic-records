@@ -176,6 +176,7 @@ describe('SyncEngine lifecycle', () => {
               kind: operation.kind ?? 'note',
               revision: 1,
               text_sha256: null,
+              content: null,
             },
           };
         }),
@@ -606,6 +607,7 @@ function nodeView(): NodeView {
     kind: 'note',
     revision: 1,
     text_sha256: null,
+    content: null,
   };
 }
 

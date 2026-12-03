@@ -21,6 +21,7 @@ const view = (overrides: Partial<NodeView> = {}): NodeView => ({
   revision: 1,
   text_sha256: null,
   ...overrides,
+  content: overrides.content ?? null,
 });
 
 const localNode = (overrides: Partial<LocalNode> = {}): LocalNode => ({

@@ -762,6 +762,7 @@ class MemoryTreeApi implements TreeApi {
         kind: operation.kind ?? 'note',
         revision: 1,
         text_sha256: null,
+        content: null,
       };
       this.nodes.set(created.id, created);
       this.sequence++;
@@ -881,6 +882,7 @@ function node(
     kind,
     revision: 1,
     text_sha256: textSha256,
+    content: null,
   };
 }
 

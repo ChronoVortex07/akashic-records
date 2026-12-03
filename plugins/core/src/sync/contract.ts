@@ -11,6 +11,7 @@ export type OpStatus = 'ok' | 'conflict' | 'name_taken' | 'invalid_name' | 'not_
 export type FeedEventKind = 'node.upsert' | 'node.removed' | 'note.content';
 export type PassMode = 'read' | 'edit';
 export type VersionReason = 'idle' | 'interval' | 'before-restore' | 'restored';
+export type FileVersionReason = 'upload' | 'restored';
 
 export interface SyncInfo {
   url: string;
@@ -35,6 +36,12 @@ export interface CreateVaultResponse {
   vault: VaultInfo;
 }
 
+export interface FileContent {
+  version_id: string;
+  sha256: string;
+  size: number;
+}
+
 export interface NodeView {
   id: string;
   parent_id: string | null;
@@ -42,6 +49,63 @@ export interface NodeView {
   kind: NodeKind;
   revision: number;
   text_sha256: string | null;
+  content: FileContent | null;
+}
+
+export interface StorageInfo {
+  used_bytes: number;
+  quota_bytes: number;
+  max_file_bytes: number;
+  piece_bytes: number;
+  mobile_download_bytes: number;
+}
+
+export interface StartUploadRequest {
+  node_id: string;
+  sha256: string;
+  size: number;
+  base_version_id: string | null;
+}
+
+export interface ReplacedVersion {
+  version_id: string;
+  device_name: string | null;
+}
+
+export interface CommitResponse {
+  node: NodeView;
+  version_id: string;
+  replaced: ReplacedVersion | null;
+}
+
+export interface StartUploadResponse {
+  status: 'open' | 'committed';
+  upload_id: string | null;
+  piece_bytes: number;
+  missing: number[];
+  result: CommitResponse | null;
+}
+
+export interface PieceResponse {
+  missing: number[];
+}
+
+export interface FileVersionInfo {
+  id: string;
+  created_at: string;
+  reason: FileVersionReason;
+  size: number;
+  sha256: string;
+  device_name: string | null;
+  author_display_name: string | null;
+}
+
+export interface FileVersionsResponse {
+  versions: FileVersionInfo[];
+}
+
+export interface RestoreFileResponse {
+  node: NodeView;
 }
 
 export interface TreeSnapshot {
@@ -213,6 +277,19 @@ export function parseCreateVaultResponse(value: unknown): Parsed<CreateVaultResp
   return vault.ok ? { ok: true, value: { vault: vault.value } } : fail(`create vault response: ${vault.reason}`);
 }
 
+function parseFileContent(value: unknown): Parsed<FileContent> {
+  if (
+    !isObj(value) || !isId(value.version_id) || !isSha256(value.sha256) ||
+    !isIntAtLeast(value.size, 0)
+  ) {
+    return fail('file content: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: { version_id: value.version_id, sha256: value.sha256, size: value.size },
+  };
+}
+
 export function parseNodeView(value: unknown): Parsed<NodeView> {
   if (
     !isObj(value) || !isId(value.id) ||
@@ -222,6 +299,10 @@ export function parseNodeView(value: unknown): Parsed<NodeView> {
   ) {
     return fail('node: missing or malformed fields');
   }
+  const content = value.content === undefined || value.content === null
+    ? { ok: true, value: null } as const
+    : parseFileContent(value.content);
+  if (!content.ok) return fail(`node: ${content.reason}`);
   return {
     ok: true,
     value: {
@@ -231,8 +312,157 @@ export function parseNodeView(value: unknown): Parsed<NodeView> {
       kind: value.kind,
       revision: value.revision,
       text_sha256: value.text_sha256,
+      content: content.value,
     },
   };
+}
+
+export function parseStorageInfo(value: unknown): Parsed<StorageInfo> {
+  if (
+    !isObj(value) || !isIntAtLeast(value.used_bytes, 0) || !isIntAtLeast(value.quota_bytes, 0) ||
+    !isIntAtLeast(value.max_file_bytes, 0) || !isIntAtLeast(value.piece_bytes, 0) ||
+    !isIntAtLeast(value.mobile_download_bytes, 0)
+  ) {
+    return fail('storage info: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: {
+      used_bytes: value.used_bytes,
+      quota_bytes: value.quota_bytes,
+      max_file_bytes: value.max_file_bytes,
+      piece_bytes: value.piece_bytes,
+      mobile_download_bytes: value.mobile_download_bytes,
+    },
+  };
+}
+
+export function parseStartUploadRequest(value: unknown): Parsed<StartUploadRequest> {
+  if (
+    !isObj(value) || !hasOnlyKeys(value, ['node_id', 'sha256', 'size', 'base_version_id']) ||
+    !isId(value.node_id) || !isSha256(value.sha256) || !isIntAtLeast(value.size, 0) ||
+    (value.base_version_id !== null && !isId(value.base_version_id))
+  ) {
+    return fail('start upload request: missing, extra or malformed fields');
+  }
+  return {
+    ok: true,
+    value: {
+      node_id: value.node_id,
+      sha256: value.sha256,
+      size: value.size,
+      base_version_id: value.base_version_id,
+    },
+  };
+}
+
+function parseReplacedVersion(value: unknown): Parsed<ReplacedVersion> {
+  if (
+    !isObj(value) || !isId(value.version_id) ||
+    (value.device_name !== null && !isString(value.device_name))
+  ) {
+    return fail('replaced version: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: { version_id: value.version_id, device_name: value.device_name },
+  };
+}
+
+export function parseCommitResponse(value: unknown): Parsed<CommitResponse> {
+  if (!isObj(value) || !isId(value.version_id)) {
+    return fail('commit response: missing or malformed fields');
+  }
+  const node = parseNodeView(value.node);
+  if (!node.ok) return fail(`commit response: ${node.reason}`);
+  if (value.replaced === null) {
+    return { ok: true, value: { node: node.value, version_id: value.version_id, replaced: null } };
+  }
+  const replaced = parseReplacedVersion(value.replaced);
+  return replaced.ok
+    ? { ok: true, value: { node: node.value, version_id: value.version_id, replaced: replaced.value } }
+    : fail(`commit response: ${replaced.reason}`);
+}
+
+export function parseStartUploadResponse(value: unknown): Parsed<StartUploadResponse> {
+  if (
+    !isObj(value) || (value.status !== 'open' && value.status !== 'committed') ||
+    (value.upload_id !== null && !isId(value.upload_id)) || !isIntAtLeast(value.piece_bytes, 0)
+  ) {
+    return fail('start upload response: missing or malformed fields');
+  }
+  const missing = parseArray(value.missing, 'start upload response missing', (item) =>
+    isIntAtLeast(item, 0) ? { ok: true, value: item } : fail('expected a non-negative integer'));
+  if (!missing.ok) return missing;
+  if (value.result === null) {
+    return {
+      ok: true,
+      value: {
+        status: value.status,
+        upload_id: value.upload_id,
+        piece_bytes: value.piece_bytes,
+        missing: missing.value,
+        result: null,
+      },
+    };
+  }
+  const result = parseCommitResponse(value.result);
+  return result.ok
+    ? {
+        ok: true,
+        value: {
+          status: value.status,
+          upload_id: value.upload_id,
+          piece_bytes: value.piece_bytes,
+          missing: missing.value,
+          result: result.value,
+        },
+      }
+    : fail(`start upload response: ${result.reason}`);
+}
+
+export function parsePieceResponse(value: unknown): Parsed<PieceResponse> {
+  if (!isObj(value)) return fail('piece response: not an object');
+  const missing = parseArray(value.missing, 'piece response missing', (item) =>
+    isIntAtLeast(item, 0) ? { ok: true, value: item } : fail('expected a non-negative integer'));
+  return missing.ok ? { ok: true, value: { missing: missing.value } } : missing;
+}
+
+export function parseFileVersionInfo(value: unknown): Parsed<FileVersionInfo> {
+  if (
+    !isObj(value) || !isId(value.id) || !isString(value.created_at) ||
+    (value.reason !== 'upload' && value.reason !== 'restored') || !isIntAtLeast(value.size, 0) ||
+    !isSha256(value.sha256) || (value.device_name !== null && !isString(value.device_name)) ||
+    (value.author_display_name !== null && !isString(value.author_display_name))
+  ) {
+    return fail('file version: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: {
+      id: value.id,
+      created_at: value.created_at,
+      reason: value.reason,
+      size: value.size,
+      sha256: value.sha256,
+      device_name: value.device_name,
+      author_display_name: value.author_display_name,
+    },
+  };
+}
+
+export function parseFileVersionsResponse(value: unknown): Parsed<FileVersionsResponse> {
+  if (!isObj(value)) return fail('file versions response: not an object');
+  const versions = parseArray(value.versions, 'file versions response', parseFileVersionInfo);
+  return versions.ok ? { ok: true, value: { versions: versions.value } } : versions;
+}
+
+export function parseRestoreFileResponse(value: unknown): Parsed<RestoreFileResponse> {
+  if (!isObj(value)) return fail('restore file response: not an object');
+  const node = parseNodeView(value.node);
+  return node.ok
+    ? { ok: true, value: { node: node.value } }
+    : fail(`restore file response: ${node.reason}`);
 }
 
 export function parseTreeSnapshot(value: unknown): Parsed<TreeSnapshot> {

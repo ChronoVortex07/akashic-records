@@ -11,22 +11,35 @@ import { NetworkError, type HttpRequest, type HttpResponse, type HttpTransport }
 import { endpoint } from '../client/url';
 import {
   parseApplyOpsResponse,
+  parseCommitResponse,
   parseCreateVaultResponse,
   parseEmptyTrashResponse,
   parseFeedPage,
+  parseFileVersionsResponse,
   parsePassesResponse,
+  parsePieceResponse,
+  parseRestoreFileResponse,
   parseRestoreVersionResponse,
+  parseStartUploadResponse,
+  parseStorageInfo,
   parseTrashResponse,
   parseTreeSnapshot,
   parseVaultsResponse,
   parseVersionsResponse,
   parseVersionTextResponse,
   type ApplyOpsResponse,
+  type CommitResponse,
   type CreateVaultResponse,
   type EmptyTrashResponse,
   type FeedPage,
+  type FileVersionsResponse,
   type PassesResponse,
+  type PieceResponse,
+  type RestoreFileResponse,
   type RestoreVersionResponse,
+  type StartUploadRequest,
+  type StartUploadResponse,
+  type StorageInfo,
   type TrashResponse,
   type TreeOp,
   type TreeSnapshot,
@@ -46,10 +59,22 @@ export type SyncApiErrorKind =
   | 'not_found'
   | 'rate_limited'
   | 'unavailable'
-  | 'invalid_response';
+  | 'invalid_response'
+  | 'quota_exceeded'
+  | 'file_too_large'
+  | 'upload_mismatch'
+  | 'conflict';
+
+export type SyncApiErrorDetails =
+  | { usedBytes: number; quotaBytes: number; owner: string }
+  | { maxFileBytes: number };
 
 export class SyncApiError extends Error {
-  constructor(readonly kind: SyncApiErrorKind, message: string) {
+  constructor(
+    readonly kind: SyncApiErrorKind,
+    message: string,
+    readonly details?: SyncApiErrorDetails,
+  ) {
     super(message);
     this.name = 'SyncApiError';
   }
@@ -63,6 +88,7 @@ export class SyncApi {
     private readonly auth: AuthSource,
     private readonly baseUrl: string,
     private readonly timeoutMs: number,
+    private readonly transferTimeoutMs = 60_000,
   ) {}
 
   capabilities(): Promise<CapabilitiesV2> {
@@ -75,6 +101,84 @@ export class SyncApi {
 
   createVault(id: string, name: string): Promise<CreateVaultResponse> {
     return this.request('/v2/vaults', 'POST', { id, name }, parseCreateVaultResponse);
+  }
+
+  storage(): Promise<StorageInfo> {
+    return this.request('/v2/storage', 'GET', undefined, parseStorageInfo);
+  }
+
+  startUpload(vaultId: string, request: StartUploadRequest): Promise<StartUploadResponse> {
+    return this.request(
+      `/v2/vaults/${segment(vaultId)}/uploads`,
+      'POST',
+      request,
+      parseStartUploadResponse,
+    );
+  }
+
+  putPiece(uploadId: string, index: number, data: Uint8Array, sha256: string): Promise<PieceResponse> {
+    return this.requestWithOptions(
+      `/v2/uploads/${segment(uploadId)}/pieces/${encodeURIComponent(String(index))}`,
+      'PUT',
+      {
+        body: Uint8Array.from(data).buffer,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Piece-Sha256': sha256,
+        },
+        timeoutMs: this.transferTimeoutMs,
+      },
+      parsePieceResponse,
+    );
+  }
+
+  commitUpload(uploadId: string): Promise<CommitResponse> {
+    return this.request(
+      `/v2/uploads/${segment(uploadId)}/commit`,
+      'POST',
+      {},
+      parseCommitResponse,
+      this.transferTimeoutMs,
+    );
+  }
+
+  async downloadRange(
+    nodeId: string,
+    versionId: string,
+    start: number,
+    endInclusive: number,
+  ): Promise<Uint8Array> {
+    const response = await this.authenticatedResponse(
+      `/v2/files/${segment(nodeId)}/content?version_id=${encodeURIComponent(versionId)}`,
+      'GET',
+      {
+        headers: { Range: `bytes=${start}-${endInclusive}` },
+        accept: 'application/octet-stream',
+        responseType: 'bytes',
+        timeoutMs: this.transferTimeoutMs,
+      },
+    );
+    if (response.status < 200 || response.status >= 300) throw responseError(response);
+    if (response.bytes === undefined) throw apiError('invalid_response');
+    return new Uint8Array(response.bytes);
+  }
+
+  listFileVersions(nodeId: string): Promise<FileVersionsResponse> {
+    return this.request(
+      `/v2/files/${segment(nodeId)}/versions`,
+      'GET',
+      undefined,
+      parseFileVersionsResponse,
+    );
+  }
+
+  restoreFileVersion(nodeId: string, versionId: string): Promise<RestoreFileResponse> {
+    return this.request(
+      `/v2/files/${segment(nodeId)}/versions/${segment(versionId)}/restore`,
+      'POST',
+      {},
+      parseRestoreFileResponse,
+    );
   }
 
   getTree(vaultId: string): Promise<TreeSnapshot> {
@@ -136,9 +240,42 @@ export class SyncApi {
   private async request<T>(
     path: string,
     method: HttpRequest['method'],
-    body: Record<string, unknown> | undefined,
+    body: object | undefined,
+    parser: (value: unknown) => Parsed<T>,
+    timeoutMs = this.timeoutMs,
+  ): Promise<T> {
+    return this.requestWithOptions(
+      path,
+      method,
+      {
+        ...(body === undefined ? {} : {
+          body: JSON.stringify(body),
+          headers: { 'Content-Type': 'application/json' },
+        }),
+        timeoutMs,
+      },
+      parser,
+    );
+  }
+
+  private async requestWithOptions<T>(
+    path: string,
+    method: HttpRequest['method'],
+    options: RequestOptions,
     parser: (value: unknown) => Parsed<T>,
   ): Promise<T> {
+    const response = await this.authenticatedResponse(path, method, options);
+    if (response.status < 200 || response.status >= 300) throw responseError(response);
+    const parsed = parser(safeJson(response.text));
+    if (!parsed.ok) throw apiError('invalid_response');
+    return parsed.value;
+  }
+
+  private async authenticatedResponse(
+    path: string,
+    method: HttpRequest['method'],
+    options: RequestOptions,
+  ): Promise<HttpResponse> {
     let token: string | null;
     try {
       token = await this.auth.getAccessToken(this.baseUrl);
@@ -147,7 +284,7 @@ export class SyncApi {
     }
     if (token === null) throw apiError('auth');
 
-    let response = await this.send(path, method, body, token);
+    let response = await this.send(path, method, options, token);
     if (response.status === 401) {
       try {
         token = await this.auth.onUnauthorized(this.baseUrl, token);
@@ -155,41 +292,46 @@ export class SyncApi {
         throw apiError('auth');
       }
       if (token === null) throw apiError('auth');
-      response = await this.send(path, method, body, token);
+      response = await this.send(path, method, options, token);
     }
-
-    if (response.status < 200 || response.status >= 300) throw responseError(response);
-    const parsed = parser(safeJson(response.text));
-    if (!parsed.ok) throw apiError('invalid_response');
-    return parsed.value;
+    return response;
   }
 
   private async send(
     path: string,
     method: HttpRequest['method'],
-    body: Record<string, unknown> | undefined,
+    options: RequestOptions,
     token: string,
   ): Promise<HttpResponse> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
+      Accept: options.accept ?? 'application/json',
       [API_VERSION_HEADER]: String(CLIENT_API_VERSION),
+      ...options.headers,
     };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
     const request: HttpRequest = {
       url: endpoint(this.baseUrl, path),
       method,
       headers,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(options.body === undefined ? {} : { body: options.body }),
+      ...(options.responseType === undefined ? {} : { responseType: options.responseType }),
     };
     try {
-      return await withDeadline(this.transport(request), this.timeoutMs);
+      return await withDeadline(this.transport(request), options.timeoutMs);
     } catch (error) {
       if (error instanceof SyncApiError) throw error;
       if (error instanceof NetworkError || error instanceof DeadlineExceeded) throw apiError('network');
       throw apiError('network');
     }
   }
+}
+
+interface RequestOptions {
+  body?: string | ArrayBuffer;
+  headers?: Record<string, string>;
+  accept?: string;
+  responseType?: HttpRequest['responseType'];
+  timeoutMs: number;
 }
 
 function withDeadline<T>(pending: Promise<T>, timeoutMs: number): Promise<T> {
@@ -215,15 +357,41 @@ function withDeadline<T>(pending: Promise<T>, timeoutMs: number): Promise<T> {
 
 function responseError(response: HttpResponse): SyncApiError {
   // Parse the standard envelope so malformed error pages are never trusted or surfaced.
-  parseErrorEnvelope(safeJson(response.text));
+  const body = safeJson(response.text);
+  const parsed = parseErrorEnvelope(body);
+  if (parsed.ok) {
+    if (parsed.value.error.code === 'quota_exceeded') {
+      const fields = errorFields(body);
+      if (
+        fields !== null && isNonNegativeInteger(fields.used_bytes) &&
+        isNonNegativeInteger(fields.quota_bytes) && typeof fields.owner === 'string'
+      ) {
+        return apiError('quota_exceeded', {
+          usedBytes: fields.used_bytes,
+          quotaBytes: fields.quota_bytes,
+          owner: fields.owner,
+        });
+      }
+      return apiError('invalid_response');
+    }
+    if (parsed.value.error.code === 'file_too_large') {
+      const fields = errorFields(body);
+      if (fields !== null && isNonNegativeInteger(fields.max_file_bytes)) {
+        return apiError('file_too_large', { maxFileBytes: fields.max_file_bytes });
+      }
+      return apiError('invalid_response');
+    }
+    if (parsed.value.error.code === 'upload_mismatch') return apiError('upload_mismatch');
+  }
   if (response.status === 401) return apiError('auth');
   if (response.status === 404) return apiError('not_found');
+  if (response.status === 409) return apiError('conflict');
   if (response.status === 429) return apiError('rate_limited');
   if (response.status >= 500) return apiError('unavailable');
   return apiError('invalid_response');
 }
 
-function apiError(kind: SyncApiErrorKind): SyncApiError {
+function apiError(kind: SyncApiErrorKind, details?: SyncApiErrorDetails): SyncApiError {
   const messages: Record<SyncApiErrorKind, string> = {
     network: 'Could not reach the sync service',
     auth: 'Sign in is required to sync notes',
@@ -231,8 +399,24 @@ function apiError(kind: SyncApiErrorKind): SyncApiError {
     rate_limited: 'The sync service is rate limited; try again later',
     unavailable: 'The sync service is temporarily unavailable',
     invalid_response: 'The sync service returned an invalid response',
+    quota_exceeded: 'The vault owner does not have enough storage for this file',
+    file_too_large: 'The file is too large to sync',
+    upload_mismatch: 'The uploaded file did not match its expected content',
+    conflict: 'The sync request conflicts with the current server state',
   };
-  return new SyncApiError(kind, messages[kind]);
+  return new SyncApiError(kind, messages[kind], details);
+}
+
+function errorFields(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const error = (value as Record<string, unknown>).error;
+  return typeof error === 'object' && error !== null && !Array.isArray(error)
+    ? error as Record<string, unknown>
+    : null;
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
 function segment(value: string): string {

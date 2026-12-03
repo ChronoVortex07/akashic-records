@@ -20,6 +20,11 @@ const REFRESH_2 = `krt_3333333333333333_${'D'.repeat(43)}`;
 const CODE = 'ABCDE12345';
 const VERIFIER = 'v'.repeat(43);
 
+const requestJson = (request: HttpRequest | undefined): unknown => {
+  if (typeof request?.body !== 'string') throw new Error('Expected a JSON request body');
+  return JSON.parse(request.body) as unknown;
+};
+
 const USER: UserInfo = {
   id: '22222222222222222222222222222222',
   email: 'alex@example.com',
@@ -234,7 +239,7 @@ describe('SignInFlow', () => {
         sessions.subscribe(listener);
         expect(requests.calls).toHaveLength(2);
         expect(requests.calls[1]?.url).toBe(`${baseUrl}/v2/auth/token`);
-        expect(JSON.parse(requests.calls[1]?.body ?? '')).toMatchObject({
+        expect(requestJson(requests.calls[1])).toMatchObject({
           code_verifier: (JSON.parse(pending ?? '') as { verifier: string }).verifier,
           device_name: 'Phone',
           platform: 'android',
@@ -350,7 +355,7 @@ describe('SignInFlow', () => {
     await expect(flow.completeFromTypedCode(CODE)).resolves.toMatchObject({ kind: 'signed_in' });
     expect(requests.calls).toHaveLength(2);
     expect(requests.calls[1]?.url).toBe(`${OTHER_BASE}/v2/auth/token`);
-    expect(JSON.parse(requests.calls[1]?.body ?? '')).toMatchObject({
+    expect(requestJson(requests.calls[1])).toMatchObject({
       code_verifier: (JSON.parse(replacement ?? '') as { verifier: string }).verifier,
       device_name: 'Phone',
       platform: 'android',
@@ -374,7 +379,7 @@ describe('SignInFlow', () => {
         'Content-Type': 'application/json',
         [API_VERSION_HEADER]: String(CLIENT_API_VERSION),
       });
-      const body = JSON.parse(request.body ?? '') as Record<string, unknown>;
+      const body = requestJson(request) as Record<string, unknown>;
       expect(body).toEqual({
         grant_type: 'authorization_code',
         code: CODE,
@@ -504,7 +509,7 @@ describe('SignInFlow', () => {
     const secrets = new MemorySecrets();
     const opened: string[] = [];
     const exchange = responseTransport((request) => {
-      const body = JSON.parse(request.body ?? '') as { code: string };
+      const body = requestJson(request) as { code: string };
       expect(body.code).toBe('0011100111');
       return json(200, tokenResponse());
     });
@@ -677,7 +682,7 @@ describe('SessionManager', () => {
 
     clock.advance(31_000);
     await expect(manager.getAccessToken(BASE)).resolves.toBe(outcome === 'success' ? ACCESS_2 : null);
-    expect(requests.calls.slice(1).map((request) => JSON.parse(request.body ?? ''))).toEqual(
+    expect(requests.calls.slice(1).map((request) => requestJson(request))).toEqual(
       Array.from({ length: 4 }, () => ({ grant_type: 'refresh_token', refresh_token: REFRESH_1 })),
     );
     expect(secrets.get(sessionSecretName(ID))).toBe(outcome === 'success' ? persistedSession(REFRESH_2) : '');
@@ -737,7 +742,7 @@ describe('SessionManager', () => {
     manager.configure(BASE);
     await expect(manager.getAccessToken(BASE)).resolves.toBe(ACCESS_1);
     expect(requests.calls.map((request) => request.url)).toEqual([`${BASE}/v2/auth/token`, `${BASE}/v2/auth/token`]);
-    expect(JSON.parse(requests.calls[1]?.body ?? '')).toEqual({ grant_type: 'refresh_token', refresh_token: REFRESH_2 });
+    expect(requestJson(requests.calls[1])).toEqual({ grant_type: 'refresh_token', refresh_token: REFRESH_2 });
   });
 
   it('joins the original refresh after switching away and back before it completes', async () => {
@@ -868,7 +873,7 @@ describe('SessionManager', () => {
     const secrets = new MemorySecrets();
     secrets.set(pendingSecretName(ID), persistedPending(clock));
     const requests = responseTransport((request) => {
-      const body = JSON.parse(request.body ?? '') as { grant_type: string };
+      const body = requestJson(request) as { grant_type: string };
       if (body.grant_type === 'authorization_code') return json(200, tokenResponse(ACCESS_1, REFRESH_1));
       expect(body).toEqual({ grant_type: 'refresh_token', refresh_token: REFRESH_1 });
       return json(200, tokenResponse(ACCESS_2, REFRESH_2));
@@ -887,7 +892,7 @@ describe('SessionManager', () => {
     secrets.set(pendingSecretName(ID), persistedPending(clock));
     const refreshAnswer = deferred<HttpResponse>();
     const requests = responseTransport((request) => {
-      const body = JSON.parse(request.body ?? '') as { grant_type: string };
+      const body = requestJson(request) as { grant_type: string };
       return body.grant_type === 'authorization_code'
         ? json(200, tokenResponse(ACCESS_1, REFRESH_1))
         : refreshAnswer.promise;
@@ -966,7 +971,7 @@ describe('SessionManager', () => {
     let count = 0;
     const requests = responseTransport((request) => {
       callTimes.push(clock.monotonic());
-      bodies.push(request.body ?? '');
+      bodies.push(typeof request.body === 'string' ? request.body : '');
       count++;
       if (count === 1) throw new NetworkError('tunnel dropped the response');
       if (count === 2) return json(520, 'proxy failure');
@@ -1152,7 +1157,8 @@ describe('SessionManager', () => {
     clock.advance(10_000); await failed;
     expect(clock.timers.size).toBe(0);
     expect(requests.calls).toHaveLength(3);
-    expect(requests.calls.every((request) => JSON.parse(request.body!).refresh_token === REFRESH_1)).toBe(true);
+    expect(requests.calls.every((request) =>
+      (requestJson(request) as { refresh_token?: string }).refresh_token === REFRESH_1)).toBe(true);
     expect(secrets.get(sessionSecretName(ID))).toBe(persistedSession());
     manager.dispose();
   });

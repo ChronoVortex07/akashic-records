@@ -79,7 +79,7 @@ export function scripted(routes: Record<string, Handler>, clock?: FakeClock, lat
 export const happyRoutes = (): Record<string, Handler> => ({
   'GET /v2/capabilities': () => json(200, capabilities(), { 'x-request-id': 'req_caps' }),
   'POST /v2/connection-test': (req) => {
-    const { nonce } = JSON.parse(req.body ?? '{}') as { nonce: string };
+    const { nonce } = JSON.parse(typeof req.body === 'string' ? req.body : '{}') as { nonce: string };
     return json(200, { nonce, server_time: '2026-11-30T08:15:02.481Z', request_id: 'req_rt' });
   },
 });

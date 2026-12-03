@@ -120,7 +120,24 @@ export class Vault {
     const file = new TFile(this, path, this.nextMtime++, copy.byteLength);
     this.addEntry(file);
     this.binaries.set(file, copy);
+    this.trigger('create', file);
     return file;
+  }
+  async readBinary(file: TFile): Promise<ArrayBuffer> {
+    const binary = this.binaries.get(file);
+    if (binary !== undefined) return Uint8Array.from(binary).buffer;
+    const text = this.contents.get(file);
+    if (text !== undefined) return new TextEncoder().encode(text).buffer;
+    throw new Error(`Vault file does not exist: ${file.path}`);
+  }
+  async modifyBinary(file: TFile, data: ArrayBuffer): Promise<void> {
+    if (!this.entries.has(file.path)) throw new Error(`Vault file does not exist: ${file.path}`);
+    const copy = new Uint8Array(data.slice(0));
+    this.contents.delete(file);
+    this.binaries.set(file, copy);
+    file.stat.mtime = this.nextMtime++;
+    file.stat.size = copy.byteLength;
+    this.trigger('modify', file);
   }
   async read(file: TFile): Promise<string> {
     const text = this.contents.get(file);

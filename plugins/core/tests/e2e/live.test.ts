@@ -38,6 +38,9 @@ const fetchTransport: HttpTransport = async (req) => {
     const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body });
     const headers: Record<string, string> = {};
     res.headers.forEach((v, k) => (headers[k] = v));
+    if (req.responseType === 'bytes') {
+      return { status: res.status, headers, text: '', bytes: await res.arrayBuffer() };
+    }
     return { status: res.status, headers, text: await res.text() };
   } catch (err) {
     throw new NetworkError(err instanceof Error ? (err.cause instanceof Error ? err.cause.message : err.message) : 'fetch failed');

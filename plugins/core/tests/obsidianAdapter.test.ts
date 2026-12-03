@@ -3,6 +3,7 @@ import { TFile, TFolder, Vault } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
+import { MemoryVault } from './memoryVault';
 
 const makeAdapter = (configDir = '.obsidian') => {
   const vault = new Vault();
@@ -67,6 +68,22 @@ describe('ObsidianVaultAdapter', () => {
     expect(createBinary).toHaveBeenCalledOnce();
     expect(createBinary.mock.calls[0]?.[0]).toBe('Backups/notes.zip');
     expect(new Uint8Array(createBinary.mock.calls[0]![1])).toEqual(bytes);
+  });
+
+  it('reads binary files and replaces an existing file through modifyBinary', async () => {
+    const { adapter, vault } = makeAdapter();
+    const existing = await vault.createBinary('photo.png', Uint8Array.from([1, 2]).buffer);
+    const createBinary = vi.spyOn(vault, 'createBinary');
+    const modifyBinary = vi.spyOn(vault, 'modifyBinary');
+    const replacement = Uint8Array.from([3, 4, 255]);
+
+    await adapter.writeBinary('photo.png', replacement);
+
+    expect(modifyBinary).toHaveBeenCalledOnce();
+    expect(modifyBinary.mock.calls[0]?.[0]).toBe(existing);
+    expect(new Uint8Array(modifyBinary.mock.calls[0]![1])).toEqual(replacement);
+    expect(createBinary).not.toHaveBeenCalled();
+    await expect(adapter.readBinary('photo.png')).resolves.toEqual(replacement);
   });
 
   it('lists files and folders, reads files, reports stats and exposes the real config dir', async () => {
@@ -150,5 +167,23 @@ describe('ObsidianVaultAdapter', () => {
     await expect(adapter.rename('missing.md', 'Other.md')).rejects.toThrow('missing.md');
     await expect(adapter.trash('missing.md')).rejects.toThrow('missing.md');
     expect(vault.getAbstractFileByPath('Folder')).not.toBeInstanceOf(TFile);
+  });
+});
+
+describe('MemoryVault binary access', () => {
+  it('creates and replaces binary files while firing Obsidian-shaped events', async () => {
+    const vault = new MemoryVault();
+    const changes: unknown[] = [];
+    vault.onChange((change) => changes.push(change));
+
+    await vault.writeBinary('photo.png', Uint8Array.from([1, 2]));
+    await expect(vault.readBinary('photo.png')).resolves.toEqual(Uint8Array.from([1, 2]));
+    await vault.writeBinary('photo.png', Uint8Array.from([3, 4]));
+
+    await expect(vault.readBinary('photo.png')).resolves.toEqual(Uint8Array.from([3, 4]));
+    expect(changes).toEqual([
+      { type: 'create', path: 'photo.png', kind: 'file' },
+      { type: 'modify', path: 'photo.png', kind: 'file' },
+    ]);
   });
 });

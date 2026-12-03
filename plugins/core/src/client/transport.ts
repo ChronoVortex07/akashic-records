@@ -3,9 +3,10 @@
 
 export interface HttpRequest {
   url: string;
-  method: 'GET' | 'POST' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   headers: Record<string, string>;
-  body?: string;
+  body?: string | ArrayBuffer;
+  responseType?: 'text' | 'bytes';
 }
 
 export interface HttpResponse {
@@ -13,6 +14,8 @@ export interface HttpResponse {
   /** Header names lower-cased. */
   headers: Record<string, string>;
   text: string;
+  /** Present when the request asked for a byte response. */
+  bytes?: ArrayBuffer;
 }
 
 /** The request never produced an HTTP response (DNS, refused, TLS, offline, ...). */

@@ -55,6 +55,14 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     return this.app.vault.adapter.read(path);
   }
 
+  async readBinary(path: string): Promise<Uint8Array> {
+    checkedSegments(path);
+    const loaded = this.app.vault.getAbstractFileByPath(path);
+    if (loaded instanceof TFile) return new Uint8Array(await this.app.vault.readBinary(loaded));
+    if (loaded !== null) throw new Error(`Expected a file at vault path: ${path}`);
+    return new Uint8Array(await this.app.vault.adapter.readBinary(path));
+  }
+
   async writeText(path: string, text: string): Promise<void> {
     checkedSegments(path);
     const existing = this.app.vault.getAbstractFileByPath(path);
@@ -69,11 +77,15 @@ export class ObsidianVaultAdapter implements VaultAdapter {
 
   async writeBinary(path: string, data: Uint8Array): Promise<void> {
     checkedSegments(path);
-    if (this.app.vault.getAbstractFileByPath(path) !== null) {
-      throw new Error(`Vault path already exists: ${path}`);
+    const existing = this.app.vault.getAbstractFileByPath(path);
+    const copy = Uint8Array.from(data).buffer;
+    if (existing instanceof TFile) {
+      await this.app.vault.modifyBinary(existing, copy);
+      return;
     }
+    if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
     await this.ensureParentFolders(path);
-    await this.app.vault.createBinary(path, Uint8Array.from(data).buffer);
+    await this.app.vault.createBinary(path, copy);
   }
 
   async processText(path: string, fn: (current: string) => string): Promise<void> {

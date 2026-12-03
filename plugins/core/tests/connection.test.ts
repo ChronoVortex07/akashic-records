@@ -98,7 +98,7 @@ describe('successful round trip', () => {
     expect(caps.headers).toMatchObject({ Authorization: `Bearer ${TOKEN}`, 'X-Knowledge-Api-Version': '2' });
     expect(rt).toMatchObject({ method: 'POST', url: `${BASE}/v2/connection-test` });
     expect(rt.headers['Content-Type']).toBe('application/json');
-    expect(JSON.parse(rt.body ?? '')).toEqual({ nonce: NONCE });
+    expect(JSON.parse(rt.body as string)).toEqual({ nonce: NONCE });
   });
 
   it('honours a path prefix in the base URL', async () => {

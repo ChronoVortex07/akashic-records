@@ -22,6 +22,14 @@ export const obsidianTransport: HttpTransport = async (request) => {
     // No HTTP response at all. Never include request details (they carry the token).
     throw new NetworkError(describeError(err));
   }
+  if (request.responseType === 'bytes') {
+    return {
+      status: response.status,
+      headers: lowerCaseKeys(response.headers),
+      text: '',
+      bytes: response.arrayBuffer,
+    };
+  }
   let text = '';
   try {
     text = response.text;

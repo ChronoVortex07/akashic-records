@@ -7,19 +7,26 @@ import { SyncApi, SyncApiError, type AuthSource } from '../src/sync/api';
 import {
   parseApplyOpsRequest,
   parseApplyOpsResponse,
+  parseCommitResponse,
   parseCreateVaultRequest,
   parseCreateVaultResponse,
   parseEmptyTrashRequest,
   parseEmptyTrashResponse,
   parseFeedEvent,
   parseFeedPage,
+  parseFileVersionsResponse,
   parseNodeView,
   parseOpResult,
   parsePassesRequest,
   parsePassesResponse,
   parsePassGrant,
+  parsePieceResponse,
+  parseRestoreFileResponse,
   parseRestoreVersionRequest,
   parseRestoreVersionResponse,
+  parseStartUploadRequest,
+  parseStartUploadResponse,
+  parseStorageInfo,
   parseSyncInfo,
   parseTrashEntry,
   parseTrashResponse,
@@ -31,25 +38,33 @@ import {
   parseVersionsResponse,
   parseVersionTextResponse,
 } from '../src/sync/contract';
+import { sha256Bytes } from '../src/sync/hash';
 import type { Parsed } from '../src/client/contract';
 
 const EXAMPLES = join(__dirname, '../../../contracts/examples/sync');
 const VALIDATORS: Record<string, (value: unknown) => Parsed<unknown>> = {
   ApplyOpsRequest: parseApplyOpsRequest,
   ApplyOpsResponse: parseApplyOpsResponse,
+  CommitResponse: parseCommitResponse,
   CreateVaultRequest: parseCreateVaultRequest,
   CreateVaultResponse: parseCreateVaultResponse,
   EmptyTrashRequest: parseEmptyTrashRequest,
   EmptyTrashResponse: parseEmptyTrashResponse,
   FeedEvent: parseFeedEvent,
   FeedPage: parseFeedPage,
+  FileVersionsResponse: parseFileVersionsResponse,
   NodeView: parseNodeView,
   OpResult: parseOpResult,
   PassesRequest: parsePassesRequest,
   PassesResponse: parsePassesResponse,
   PassGrant: parsePassGrant,
+  PieceResponse: parsePieceResponse,
+  RestoreFileResponse: parseRestoreFileResponse,
   RestoreVersionRequest: parseRestoreVersionRequest,
   RestoreVersionResponse: parseRestoreVersionResponse,
+  StartUploadRequest: parseStartUploadRequest,
+  StartUploadResponse: parseStartUploadResponse,
+  StorageInfo: parseStorageInfo,
   SyncInfo: parseSyncInfo,
   TrashEntry: parseTrashEntry,
   TrashResponse: parseTrashResponse,
@@ -71,10 +86,19 @@ describe('shared sync contract fixtures (also validated by the backend)', () => 
   const valid = fixtures(EXAMPLES);
   const invalid = fixtures(join(EXAMPLES, 'invalid'));
 
-  it('covers every sync schema', () => {
-    const schemas = (list: typeof valid) => new Set(list.map(([file]) => file.split('--')[0]));
+  it('covers every valid sync schema and has a validator for every invalid fixture', () => {
+    const schemas = (list: typeof valid) => new Set(list.map(([file]) => file.split('--')[0]!));
     expect(schemas(valid)).toEqual(new Set(Object.keys(VALIDATORS)));
-    expect(schemas(invalid)).toEqual(new Set(Object.keys(VALIDATORS)));
+    expect(new Set([
+      ...schemas(invalid),
+      'CommitResponse',
+      'FileVersionsResponse',
+      'PieceResponse',
+      'RestoreFileResponse',
+      'StartUploadRequest',
+      'StartUploadResponse',
+      'StorageInfo',
+    ])).toEqual(new Set(Object.keys(VALIDATORS)));
   });
 
   it.each(valid)('accepts %s', (file, body) => {
@@ -98,6 +122,28 @@ describe('shared sync contract fixtures (also validated by the backend)', () => 
         kind: 'note.content',
         node_id: '20202020202020202020202020202020',
         node: null,
+      },
+    });
+  });
+
+  it('normalizes omitted content on a 2A-shaped node to null', () => {
+    expect(parseNodeView({
+      id: '20202020202020202020202020202020',
+      parent_id: null,
+      name: 'note.md',
+      kind: 'note',
+      revision: 1,
+      text_sha256: null,
+    })).toEqual({
+      ok: true,
+      value: {
+        id: '20202020202020202020202020202020',
+        parent_id: null,
+        name: 'note.md',
+        kind: 'note',
+        revision: 1,
+        text_sha256: null,
+        content: null,
       },
     });
   });
@@ -127,6 +173,23 @@ const authSource = (initial = 'access-token-1', refreshed: string | null = 'acce
   getAccessToken: vi.fn(async () => initial),
   onUnauthorized: vi.fn(async () => refreshed),
 }) satisfies AuthSource;
+
+const vaultId = '10101010101010101010101010101010';
+const nodeId = '20202020202020202020202020202020';
+const uploadId = '30303030303030303030303030303030';
+const versionId = '40404040404040404040404040404040';
+const fileSha256 = 'a'.repeat(64);
+const pieceSha256 = 'b'.repeat(64);
+const fileNode = {
+  id: nodeId,
+  parent_id: null,
+  name: 'photo.png',
+  kind: 'file',
+  revision: 2,
+  text_sha256: null,
+  content: { version_id: versionId, sha256: fileSha256, size: 3 },
+};
+const commitResponse = { node: fileNode, version_id: versionId, replaced: null };
 
 describe('SyncApi', () => {
   beforeAll(() => {
@@ -239,9 +302,6 @@ describe('SyncApi', () => {
       return replies.shift()!;
     };
     const api = new SyncApi(transport, authSource(), 'https://service.test/base', 1_000);
-    const vaultId = '10101010101010101010101010101010';
-    const nodeId = '20202020202020202020202020202020';
-    const versionId = '40404040404040404040404040404040';
     const op = { op_id: '30303030303030303030303030303030', type: 'delete', node_id: nodeId } as const;
 
     await api.capabilities();
@@ -275,5 +335,195 @@ describe('SyncApi', () => {
       expect(request.headers.Accept).toBe('application/json');
       if (request.body !== undefined) expect(request.headers['Content-Type']).toBe('application/json');
     }
+  });
+
+  it('sends upload and download calls with their exact wire method, path, headers and body', async () => {
+    const requests: Parameters<HttpTransport>[0][] = [];
+    const downloadBytes = Uint8Array.from([9, 8, 7]);
+    const replies: HttpResponse[] = [
+      response(200, { status: 'open', upload_id: uploadId, piece_bytes: 4_194_304, missing: [0], result: null }),
+      response(200, { missing: [] }),
+      response(200, commitResponse),
+      {
+        status: 206,
+        headers: { 'content-type': 'application/octet-stream' },
+        text: '',
+        bytes: downloadBytes.buffer,
+      },
+    ];
+    const transport: HttpTransport = async (request) => {
+      requests.push(request);
+      return replies.shift()!;
+    };
+    const api = new SyncApi(transport, authSource(), 'https://service.test/base', 1_000, 60_000);
+    const uploadRequest = { node_id: nodeId, sha256: fileSha256, size: 3, base_version_id: null };
+    const pieceSource = Uint8Array.from([99, 1, 2, 3, 88]);
+    const piece = pieceSource.subarray(1, 4);
+
+    await expect(api.startUpload(vaultId, uploadRequest)).resolves.toMatchObject({ upload_id: uploadId });
+    await expect(api.putPiece(uploadId, 0, piece, pieceSha256)).resolves.toEqual({ missing: [] });
+    await expect(api.commitUpload(uploadId)).resolves.toEqual(commitResponse);
+    await expect(api.downloadRange(nodeId, versionId, 4, 6)).resolves.toEqual(downloadBytes);
+
+    expect(requests[0]).toEqual({
+      url: `https://service.test/base/v2/vaults/${vaultId}/uploads`,
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer access-token-1',
+        Accept: 'application/json',
+        'X-Knowledge-Api-Version': '2',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(uploadRequest),
+    });
+    expect(requests[1]).toEqual({
+      url: `https://service.test/base/v2/uploads/${uploadId}/pieces/0`,
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer access-token-1',
+        Accept: 'application/json',
+        'X-Knowledge-Api-Version': '2',
+        'Content-Type': 'application/octet-stream',
+        'X-Piece-Sha256': pieceSha256,
+      },
+      body: expect.any(ArrayBuffer),
+    });
+    expect(new Uint8Array(requests[1]!.body as ArrayBuffer)).toEqual(Uint8Array.from([1, 2, 3]));
+    expect(requests[2]).toEqual({
+      url: `https://service.test/base/v2/uploads/${uploadId}/commit`,
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer access-token-1',
+        Accept: 'application/json',
+        'X-Knowledge-Api-Version': '2',
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+    expect(requests[3]).toEqual({
+      url: `https://service.test/base/v2/files/${nodeId}/content?version_id=${versionId}`,
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer access-token-1',
+        Accept: 'application/octet-stream',
+        'X-Knowledge-Api-Version': '2',
+        Range: 'bytes=4-6',
+      },
+      responseType: 'bytes',
+    });
+  });
+
+  it('uses the transfer deadline for piece, commit and range calls', async () => {
+    const replies: HttpResponse[] = [
+      response(200, { missing: [] }),
+      response(200, commitResponse),
+      { status: 206, headers: {}, text: '', bytes: new ArrayBuffer(0) },
+    ];
+    const api = new SyncApi(async () => replies.shift()!, authSource(), 'https://service.test', 111, 22_222);
+    const timeout = vi.spyOn(window, 'setTimeout');
+
+    await api.putPiece(uploadId, 0, Uint8Array.from([1]), pieceSha256);
+    await api.commitUpload(uploadId);
+    await api.downloadRange(nodeId, versionId, 0, 0);
+
+    expect(timeout.mock.calls.map((call) => call[1])).toEqual([22_222, 22_222, 22_222]);
+    timeout.mockRestore();
+  });
+
+  it('sends storage and file-version metadata calls on their exact routes', async () => {
+    const requests: Parameters<HttpTransport>[0][] = [];
+    const replies = [
+      response(200, {
+        used_bytes: 3,
+        quota_bytes: 100,
+        max_file_bytes: 268_435_456,
+        piece_bytes: 4_194_304,
+        mobile_download_bytes: 20_971_520,
+      }),
+      response(200, { versions: [] }),
+      response(200, { node: fileNode }),
+    ];
+    const api = new SyncApi(async (request) => {
+      requests.push(request);
+      return replies.shift()!;
+    }, authSource(), 'https://service.test/base', 1_000);
+
+    await api.storage();
+    await api.listFileVersions(nodeId);
+    await api.restoreFileVersion(nodeId, versionId);
+
+    expect(requests.map(({ method, url, body }) => [method, url, body])).toEqual([
+      ['GET', 'https://service.test/base/v2/storage', undefined],
+      ['GET', `https://service.test/base/v2/files/${nodeId}/versions`, undefined],
+      ['POST', `https://service.test/base/v2/files/${nodeId}/versions/${versionId}/restore`, '{}'],
+    ]);
+    for (const request of requests) {
+      expect(request.headers).toMatchObject({
+        Authorization: 'Bearer access-token-1',
+        Accept: 'application/json',
+        'X-Knowledge-Api-Version': '2',
+      });
+    }
+    expect(requests[2]?.headers['Content-Type']).toBe('application/json');
+  });
+
+  it('maps quota and size error codes to typed details before generic status handling', async () => {
+    const quotaApi = new SyncApi(async () => response(409, {
+      error: {
+        code: 'quota_exceeded',
+        message: 'secret server wording',
+        request_id: 'req_1',
+        used_bytes: 90,
+        quota_bytes: 100,
+        owner: 'you',
+      },
+    }), authSource(), 'https://service.test', 1_000);
+    const sizeApi = new SyncApi(async () => response(413, {
+      error: {
+        code: 'file_too_large',
+        message: 'secret server wording',
+        request_id: 'req_2',
+        max_file_bytes: 268_435_456,
+      },
+    }), authSource(), 'https://service.test', 1_000);
+
+    await expect(quotaApi.startUpload(vaultId, {
+      node_id: nodeId,
+      sha256: fileSha256,
+      size: 3,
+      base_version_id: null,
+    })).rejects.toMatchObject({
+      kind: 'quota_exceeded',
+      details: { usedBytes: 90, quotaBytes: 100, owner: 'you' },
+    });
+    await expect(sizeApi.startUpload(vaultId, {
+      node_id: nodeId,
+      sha256: fileSha256,
+      size: 3,
+      base_version_id: null,
+    })).rejects.toMatchObject({
+      kind: 'file_too_large',
+      details: { maxFileBytes: 268_435_456 },
+    });
+  });
+
+  it('maps upload mismatch by code and other HTTP 409 responses to conflict', async () => {
+    const mismatch = new SyncApi(async () => response(422, {
+      error: { code: 'upload_mismatch', message: 'mismatch', request_id: 'req_1' },
+    }), authSource(), 'https://service.test', 1_000);
+    const conflict = new SyncApi(async () => response(409, {
+      error: { code: 'too_many_uploads', message: 'busy', request_id: 'req_2' },
+    }), authSource(), 'https://service.test', 1_000);
+
+    await expect(mismatch.commitUpload(uploadId)).rejects.toMatchObject({ kind: 'upload_mismatch' });
+    await expect(conflict.commitUpload(uploadId)).rejects.toMatchObject({ kind: 'conflict' });
+  });
+});
+
+describe('sha256Bytes', () => {
+  it('matches the SHA-256 known vector for abc', async () => {
+    await expect(sha256Bytes(new TextEncoder().encode('abc'))).resolves.toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
   });
 });

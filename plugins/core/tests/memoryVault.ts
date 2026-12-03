@@ -10,6 +10,7 @@ export type MemoryVaultCall =
   | { method: 'pathExists'; path: string }
   | { method: 'listPath'; path: string }
   | { method: 'readText'; path: string }
+  | { method: 'readBinary'; path: string }
   | { method: 'writeText'; path: string; text: string }
   | { method: 'writeBinary'; path: string; data: Uint8Array }
   | { method: 'processText'; path: string }
@@ -99,6 +100,14 @@ export class MemoryVault implements VaultAdapter {
     return entry.text ?? '';
   }
 
+  async readBinary(path: string): Promise<Uint8Array> {
+    this.calls.push({ method: 'readBinary', path });
+    const entry = this.entries.get(path) ?? this.hiddenEntries.get(path);
+    if (entry?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
+    if (entry.binary !== undefined) return entry.binary.slice();
+    return new TextEncoder().encode(entry.text ?? '');
+  }
+
   async writeText(path: string, text: string): Promise<void> {
     this.calls.push({ method: 'writeText', path, text });
     const existing = this.entries.get(path);
@@ -117,7 +126,7 @@ export class MemoryVault implements VaultAdapter {
     const copy = data.slice();
     this.calls.push({ method: 'writeBinary', path, data: copy });
     const existing = this.entries.get(path);
-    if (existing !== undefined) throw new Error(`Vault path already exists: ${path}`);
+    if (existing?.kind === 'folder') throw new Error(`Expected a file at vault path: ${path}`);
     this.addParents(path);
     this.entries.set(path, {
       path,
@@ -126,6 +135,7 @@ export class MemoryVault implements VaultAdapter {
       size: copy.byteLength,
       binary: copy,
     });
+    this.emit({ type: existing === undefined ? 'create' : 'modify', path, kind: 'file' });
   }
 
   binary(path: string): Uint8Array | null {

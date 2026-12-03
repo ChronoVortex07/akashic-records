@@ -23,6 +23,7 @@ export interface VaultAdapter {
   /** Read-only direct-child listing for one exact directory path. */
   listPath(path: string): Promise<LocalDirectoryListing>;
   readText(path: string): Promise<string>;
+  readBinary(path: string): Promise<Uint8Array>;
   writeText(path: string, text: string): Promise<void>;
   writeBinary(path: string, data: Uint8Array): Promise<void>;
   /** Atomically replaces an existing file from its current text. */

@@ -170,6 +170,30 @@ describe('obsidianTransport', () => {
     expect(err).toBeInstanceOf(NetworkError);
     expect((err as Error).message).toBe('net::ERR_NAME_NOT_RESOLVED');
   });
+
+  it('sends ArrayBuffer bodies and returns ArrayBuffer responses when bytes are requested', async () => {
+    const body = Uint8Array.from([1, 2, 3]).buffer;
+    const bytes = Uint8Array.from([4, 5, 6]).buffer;
+    mock.mockResolvedValue({ status: 206, headers: {}, arrayBuffer: bytes });
+
+    const response = await obsidianTransport({
+      url: 'https://a.test/v2/uploads/id/pieces/0',
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body,
+      responseType: 'bytes',
+    });
+
+    expect(mock).toHaveBeenCalledWith({
+      url: 'https://a.test/v2/uploads/id/pieces/0',
+      method: 'PUT',
+      headers: {},
+      body,
+      contentType: 'application/octet-stream',
+      throw: false,
+    });
+    expect(response).toEqual({ status: 206, headers: {}, text: '', bytes });
+  });
 });
 
 describe('status formatting', () => {

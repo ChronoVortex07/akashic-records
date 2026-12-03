@@ -42,6 +42,9 @@ const fetchTransport: HttpTransport = async (request) => {
     });
     const headers: Record<string, string> = {};
     response.headers.forEach((value, key) => (headers[key] = value));
+    if (request.responseType === 'bytes') {
+      return { status: response.status, headers, text: '', bytes: await response.arrayBuffer() };
+    }
     return { status: response.status, headers, text: await response.text() };
   } catch (error) {
     throw new NetworkError(error instanceof Error ? error.message : 'fetch failed');
