@@ -1686,7 +1686,7 @@ describe('FileManager', () => {
     f.api.startUpload.mockRejectedValue(quotaError());
     f.api.info.used_bytes = f.api.info.quota_bytes;
     await changed(f.manager, FILE);
-    expect(f.manager.status().quotaBlocked).toEqual({ path: 'asset.bin', owner: 'you' });
+    expect(f.manager.status().quotaBlocked).toEqual({ nodeId: FILE, path: 'asset.bin', owner: 'you' });
     expect(f.manager.status().queued).toBe(1);
     await f.manager.refreshStorage();
     expect(f.api.startUpload).toHaveBeenCalledTimes(1);

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CapabilitiesV2 } from '../src/client/contract';
 import type { Clock } from '../src/client/connection';
+import { SyncApiError } from '../src/sync/api';
 import type { BindingPlan } from '../src/sync/binding';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engine';
@@ -588,6 +589,47 @@ describe('SyncEngine lifecycle', () => {
       'remote file delete was not applied',
     );
     expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it('moves a waiting-for-storage badge with a real attachment rename', async () => {
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+      applyOps: async () => {
+        throw new SyncApiError('network', 'offline');
+      },
+      startUpload: vi.fn(async () => {
+        throw new SyncApiError('quota_exceeded', 'full', {
+          usedBytes: 100,
+          quotaBytes: 100,
+          owner: 'you',
+        });
+      }),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(
+      () => fixture.engine.badgeFor('scan.pdf')?.badge === 'waiting-for-storage',
+      'attachment was not quota blocked',
+    );
+    expect(fixture.engine.getStatus().files.quotaBlocked).toEqual({
+      nodeId: FILE_ID,
+      path: 'scan.pdf',
+      owner: 'you',
+    });
+
+    await fixture.vault.rename('scan.pdf', 'renamed.pdf');
+    fixture.vault.emit({ type: 'rename', oldPath: 'scan.pdf', path: 'renamed.pdf', kind: 'file' });
+
+    await waitForAsync(
+      async () => (await fixture.durableStore.nodes()).some((node) =>
+        node.id === FILE_ID && node.path === 'renamed.pdf'),
+      'local attachment rename was not applied',
+    );
+    await waitFor(
+      () => fixture.engine.badgeFor('renamed.pdf')?.badge === 'waiting-for-storage',
+      'quota badge did not follow the attachment rename',
+    );
+    expect(fixture.engine.badgeFor('scan.pdf')).toBeNull();
   });
 
   it('refreshes storage after an attachment commit', async () => {

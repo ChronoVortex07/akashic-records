@@ -45,7 +45,7 @@ export interface FilesStatus {
   placeholders: Array<{ nodeId: string; path: string; size: number; versionId: string }>;
   tooLarge: string[];
   storage: { usedBytes: number; quotaBytes: number } | null;
-  quotaBlocked: { path: string; owner: string } | null;
+  quotaBlocked: { nodeId?: string; path: string; owner: string } | null;
 }
 
 export interface FileManagerDeps {
@@ -1112,7 +1112,7 @@ export class FileManager implements FileHooks {
   private parkQuota(node: LocalNode, error: SyncApiError): void {
     const details = error.details;
     if (!details || !('owner' in details)) throw invalidResponse();
-    this.quotaBlocked = { path: node.path, owner: details.owner };
+    this.quotaBlocked = { nodeId: node.id, path: node.path, owner: details.owner };
     this.storageInfo = { usedBytes: details.usedBytes, quotaBytes: details.quotaBytes };
     if (!this.quotaNotified) {
       this.quotaNotified = true;

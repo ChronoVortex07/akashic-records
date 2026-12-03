@@ -254,7 +254,12 @@ export class SyncEngine {
         progress,
       };
     }
-    if (this.status.files.quotaBlocked?.path === path) {
+    const quotaBlocked = this.status.files.quotaBlocked;
+    const activeTree = this.tree;
+    const quotaBlockedPath = quotaBlocked?.nodeId !== undefined && activeTree !== null && activeTree !== undefined
+      ? activeTree.trackedNodes().get(quotaBlocked.nodeId)?.path
+      : quotaBlocked?.path;
+    if (quotaBlockedPath === path) {
       return { badge: 'waiting-for-storage', detail: 'Waiting for storage' };
     }
     if (this.status.files.tooLarge.includes(path)) {

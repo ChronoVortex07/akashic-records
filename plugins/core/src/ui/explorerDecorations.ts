@@ -20,7 +20,7 @@ const BADGE_ICONS: Record<FileSyncBadge, string> = {
 };
 
 const EXPLORER_SELECTOR = '.nav-files-container';
-const FILE_ROW_SELECTOR = '.nav-file-title[data-path]';
+const FILE_ROW_SELECTOR = '.nav-file-title';
 const BADGE_CLASS = 'akashic-file-sync-badge';
 
 interface QueryRoot {
@@ -48,7 +48,12 @@ export class ExplorerDecorations {
     const target = this.document.body ?? this.document.documentElement;
     if (Observer !== undefined && target !== null) {
       this.observer = new Observer(() => this.refresh());
-      this.observer.observe(target, { childList: true, subtree: true });
+      this.observer.observe(target, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-path'],
+      });
     }
     this.refresh();
   }
@@ -97,13 +102,14 @@ export class ExplorerDecorations {
       existing?.remove();
       return;
     }
-    const signature = JSON.stringify(state);
+    const signature = JSON.stringify({ path, state });
     if (existing?.dataset.state === signature) return;
     existing?.remove();
 
     const badge = this.document.createElement('span');
     badge.className = BADGE_CLASS;
     badge.dataset.badge = state.badge;
+    badge.dataset.path = path;
     badge.dataset.state = signature;
     badge.setAttribute('aria-label', state.detail);
     setIcon(badge, BADGE_ICONS[state.badge]);

@@ -95,6 +95,32 @@ describe('ExplorerDecorations', () => {
     decorations.stop();
   });
 
+  it('rebinds a reused row to its current path when the badge state is unchanged', async () => {
+    const fileRow = row('before.pdf');
+    explorer(fileRow);
+    const notDownloaded = { badge: 'not-downloaded' as const, detail: 'Not downloaded' };
+    const engine = source(new Map([
+      ['before.pdf', notDownloaded],
+      ['after.pdf', notDownloaded],
+    ]));
+    const decorations = new ExplorerDecorations(document);
+    decorations.start();
+    decorations.setEngine(engine);
+    const previous = fileRow.querySelector<HTMLElement>('.akashic-file-sync-badge');
+
+    fileRow.dataset.path = 'after.pdf';
+
+    await vi.waitFor(() => {
+      const current = fileRow.querySelector<HTMLElement>('.akashic-file-sync-badge');
+      expect(current).not.toBe(previous);
+      expect(current?.dataset.path).toBe('after.pdf');
+    });
+    fileRow.querySelector<HTMLElement>('.akashic-file-sync-badge')?.click();
+    await vi.waitFor(() => expect(engine.downloadFile).toHaveBeenCalledOnce());
+    expect(engine.downloadFile).toHaveBeenCalledExactlyOnceWith('node:after.pdf');
+    decorations.stop();
+  });
+
   it('follows a rename, clears a finished state, and reacts to both engine signals', () => {
     const fileRow = row('before.pdf');
     explorer(fileRow);
@@ -164,7 +190,7 @@ describe('SyncEngine.badgeFor', () => {
         placeholders: [{ nodeId: '2'.repeat(32), path: 'manual.pdf', size: 10, versionId: '3'.repeat(32) }],
         tooLarge: ['huge.pdf'],
         storage: null,
-        quotaBlocked: { path: 'waiting.pdf', owner: 'you' },
+        quotaBlocked: { nodeId: '4'.repeat(32), path: 'waiting.pdf', owner: 'you' },
         maxFileBytes: 100,
       },
       filesSummary: null,
