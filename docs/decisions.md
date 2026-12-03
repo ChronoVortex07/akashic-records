@@ -183,9 +183,16 @@ lifetime.
 **Note content enters and leaves only through the sync server.** Python's public HTTP API carries tree operations,
 passes, feed events, and version previews, but never current note bodies. The Hocuspocus load/store hooks use
 Python's internal API; Python CRDT-merges every stored update so a stale store cannot discard content. Failed stores
-keep the document loaded and retry with bounded backoff, and restore uses the sync server's internal `replace-text`
-path before Python atomically records the before/after versions and audit event. Logical per-document revocation and
-expiry notices use the built `akashic-close` messages before closing, because one WebSocket can carry many notes.
+keep the document loaded and retry with bounded backoff. Restore first flushes and commits a forced recovery
+snapshot, then uses the sync server's internal `replace-text` path before Python atomically records the final
+versions and audit event. Logical per-document revocation and expiry notices use the built `akashic-close` messages
+before closing, because one WebSocket can carry many notes.
+
+A relay acknowledgement means the update has been relayed to the connected Yjs replicas, not that Python has
+already committed it. Hocuspocus stores after a 1-second debounce and no later than 3 seconds while edits continue.
+Every device durably retains its own Yjs state and state-vector synchronization re-sends missing updates after a
+relay restart, so no relay-side journal is added. This is the explicit milestone-2A durability boundary; Python's
+merged document state remains the durable server copy once the store hook completes.
 
 Change-feed rows are stored **once per vault and filtered against current access when read**, rather than fanned out
 per user at write time. This avoids stale per-user rows after later sharing changes and preserves concealment of

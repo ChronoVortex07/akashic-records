@@ -73,10 +73,14 @@ def _sync_settings(settings: Settings, tmp_path: Path) -> Settings:
 
 @dataclass
 class FakeSyncClient:
+    flushed_text: str = "current text"
     previous_text: str = "current text"
     failure: Exception | None = None
+    flush_failure: Exception | None = None
+    flush_calls: list[str] = field(default_factory=list)
     calls: list[tuple[str, str]] = field(default_factory=list)
     on_replace: Callable[[str, str], None] | None = None
+    failure_after_replace: Exception | None = None
 
     def kick(
         self,
@@ -93,7 +97,15 @@ class FakeSyncClient:
             raise self.failure
         if self.on_replace is not None:
             self.on_replace(node_id, text)
+        if self.failure_after_replace is not None:
+            raise self.failure_after_replace
         return self.previous_text
+
+    def flush(self, node_id: str) -> str:
+        self.flush_calls.append(node_id)
+        if self.flush_failure is not None:
+            raise self.flush_failure
+        return self.flushed_text
 
 
 @dataclass
@@ -312,7 +324,7 @@ def test_vault_tree_ops_feed_passes_versions_and_trash_happy_paths(sync_case: Sy
     assert feed.status_code == 200
     assert feed.json()["events"]
     assert feed.json()["last_seq"] == feed.json()["events"][-1]["seq"]
-    assert feed.json()["reset"] is True
+    assert feed.json()["reset"] is False
 
     trash = case.client.get(f"/v2/vaults/{VAULT_ID}/trash", headers=case.headers)
     assert trash.status_code == 200
@@ -345,6 +357,7 @@ def test_vault_tree_ops_feed_passes_versions_and_trash_happy_paths(sync_case: Sy
         json={},
     )
     assert restored.status_code == 200 and restored.json() == {"restored": True}
+    assert case.sync.flush_calls == [NOTE_ID]
     assert case.sync.calls == [(NOTE_ID, "old text")]
     with case.app.database.connect() as connection:
         reasons = [
@@ -488,7 +501,8 @@ def test_ops_has_64_kib_override_and_me_keeps_default_limit(sync_case: SyncCase)
             "op_id": f"{number:032x}",
             "type": "create",
             "node_id": f"{number + 1000:032x}",
-            "name": "x" * 480,
+            "parent_id": None,
+            "name": "x" * 450,
             "kind": "folder",
         }
         for number in range(100)
@@ -523,6 +537,7 @@ def test_batch_limits_use_too_many_ids(sync_case: SyncCase) -> None:
         "op_id": "51" * 16,
         "type": "delete",
         "node_id": UNKNOWN_ID,
+        "expected_revision": 1,
     }
     ops = sync_case.client.post(
         f"/v2/vaults/{VAULT_ID}/ops",
@@ -539,7 +554,56 @@ def test_batch_limits_use_too_many_ids(sync_case: SyncCase) -> None:
     _error(passes, 422, "too_many_ids")
 
 
-def test_restore_generic_failure_records_nothing_and_leaves_no_blob_file(
+@pytest.mark.parametrize(
+    "operation",
+    [
+        {
+            "op_id": "52" * 16,
+            "type": "create",
+            "node_id": "62" * 16,
+            "parent_id": None,
+            "name": "missing-kind.md",
+        },
+        {
+            "op_id": "53" * 16,
+            "type": "create",
+            "node_id": "63" * 16,
+            "name": "missing-parent.md",
+            "kind": "note",
+        },
+        {
+            "op_id": "54" * 16,
+            "type": "rename",
+            "node_id": NOTE_ID,
+            "name": "renamed.md",
+        },
+        {
+            "op_id": "55" * 16,
+            "type": "move",
+            "node_id": NOTE_ID,
+            "parent_id": None,
+        },
+        {
+            "op_id": "56" * 16,
+            "type": "delete",
+            "node_id": NOTE_ID,
+        },
+    ],
+)
+def test_operation_specific_required_fields_fail_validation_up_front(
+    sync_case: SyncCase,
+    operation: dict[str, Any],
+) -> None:
+    response = sync_case.client.post(
+        f"/v2/vaults/{VAULT_ID}/ops",
+        headers=sync_case.headers,
+        json={"ops": [operation]},
+    )
+
+    _error(response, 422, "validation_failed")
+
+
+def test_restore_replace_failure_keeps_durable_flushed_before_image(
     sync_case: SyncCase,
 ) -> None:
     case = sync_case
@@ -555,14 +619,13 @@ def test_restore_generic_failure_records_nothing_and_leaves_no_blob_file(
             "blobs": [tuple(row) for row in connection.execute("SELECT * FROM blobs ORDER BY sha256")],
             "audit": [tuple(row) for row in connection.execute("SELECT * FROM audit_events ORDER BY seq")],
         }
-    blob_files_before = _blob_files(case)
-
     response = case.client.post(
         f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
         headers=case.headers,
         json={},
     )
     _error(response, 503, "sync_unavailable")
+    assert case.sync.flush_calls == [NOTE_ID]
     assert case.sync.calls == [(NOTE_ID, "old text")]
 
     with case.app.database.connect() as connection:
@@ -576,8 +639,51 @@ def test_restore_generic_failure_records_nothing_and_leaves_no_blob_file(
             "blobs": [tuple(row) for row in connection.execute("SELECT * FROM blobs ORDER BY sha256")],
             "audit": [tuple(row) for row in connection.execute("SELECT * FROM audit_events ORDER BY seq")],
         }
-    assert after == before
-    assert _blob_files(case) == blob_files_before
+    assert after["document"] != before["document"]
+    assert after["audit"] == before["audit"]
+    assert len(after["versions"]) == len(before["versions"]) + 1
+    assert _version_reasons_and_texts(case)[-1] == (
+        "before-restore",
+        "current text",
+    )
+    assert _blob_files(case)
+
+
+def test_restore_lost_replace_response_keeps_before_image_recoverable(
+    sync_case: SyncCase,
+) -> None:
+    case = sync_case
+    case.sync.on_replace = lambda _node_id, text: _set_stored_text(case, text)
+    case.sync.failure_after_replace = TimeoutError("response lost")
+
+    response = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
+        headers=case.headers,
+        json={},
+    )
+
+    _error(response, 503, "sync_unavailable")
+    assert case.app.documents.current_text(NOTE_ID) == "old text"
+    assert _version_reasons_and_texts(case)[-1] == (
+        "before-restore",
+        "current text",
+    )
+
+
+def test_restore_flush_failure_changes_nothing(sync_case: SyncCase) -> None:
+    case = sync_case
+    before = _version_reasons_and_texts(case)
+    case.sync.flush_failure = RuntimeError("flush failed")
+
+    response = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
+        headers=case.headers,
+        json={},
+    )
+
+    _error(response, 503, "sync_unavailable")
+    assert case.sync.calls == []
+    assert _version_reasons_and_texts(case) == before
 
 
 def test_restore_forces_before_snapshot_when_current_matches_last_snapshot(
@@ -609,6 +715,7 @@ def test_restore_forces_before_snapshot_when_current_matches_last_snapshot(
             session_id=session_id,
         ) is not None
     case.sync.previous_text = "old text"
+    case.sync.flushed_text = "old text"
 
     response = case.client.post(
         f"/v2/notes/{NOTE_ID}/versions/{current_version_id}/restore",
@@ -641,6 +748,7 @@ def test_restore_forces_restored_snapshot_when_target_matches_current(
         ) is not None
     _set_stored_text(case, "old text")
     case.sync.previous_text = "old text"
+    case.sync.flushed_text = "old text"
 
     response = case.client.post(
         f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
@@ -667,7 +775,8 @@ def test_restore_snapshots_sync_servers_previous_text_not_python_state(
     )
 
     assert response.status_code == 200
-    assert _version_reasons_and_texts(sync_case)[-2:] == [
+    assert _version_reasons_and_texts(sync_case)[-3:] == [
+        ("before-restore", "current text"),
         ("before-restore", "newer live-server text"),
         ("restored", "old text"),
     ]

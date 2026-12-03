@@ -17,7 +17,7 @@ import {
   createSyncServer,
   type ConnectionTimerScheduler,
 } from './server.js';
-import type { Editor, Kapi } from './kapi.js';
+import type { Editor, Kapi, PassValidation } from './kapi.js';
 import { PassVerifier, type Jwk } from './passes.js';
 import type { KickKind } from './internal.js';
 
@@ -78,11 +78,19 @@ export class MemoryKapi implements Kapi {
   readonly documents = new Map<string, Uint8Array>();
   readonly stores: StoredDocument[] = [];
   readonly loads: string[] = [];
+  readonly validations: PassValidation[] = [];
+  validatePassImpl: (pass: PassValidation) => Promise<'read' | 'edit'> =
+    async (pass) => pass.mode;
 
   constructor(public keys: Jwk[] = []) {}
 
   async passKeys(): Promise<Jwk[]> {
     return this.keys.map((key) => ({ ...key }));
+  }
+
+  async validatePass(pass: PassValidation): Promise<'read' | 'edit'> {
+    this.validations.push({ ...pass });
+    return this.validatePassImpl(pass);
   }
 
   async load(nodeId: string): Promise<Uint8Array | null> {
@@ -131,6 +139,7 @@ export interface TestServer {
   keys: TestKeys;
   internalSocketPath: string;
   kick(kind: KickKind, id: string): Promise<{ closed: number }>;
+  flush(nodeId: string): Promise<{ text: string }>;
   replaceText(nodeId: string, text: string): Promise<{ previous_text: string }>;
   isDocumentLoaded(nodeId: string): boolean;
   liveText(nodeId: string): string | null;
@@ -208,6 +217,7 @@ export async function startTestServer(
     keys,
     internalSocketPath,
     kick: (kind, id) => post('/kick', { kind, id }),
+    flush: (nodeId) => post(`/documents/${nodeId}/flush`, {}),
     replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, { text }),
     isDocumentLoaded: (nodeId) => sync.hocuspocus.documents.has(nodeId),
     liveText: (nodeId) => sync.hocuspocus.documents.get(nodeId)?.getText('content').toString() ?? null,

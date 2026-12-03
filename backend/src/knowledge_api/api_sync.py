@@ -119,6 +119,25 @@ def _restore_version(
     version_text = documents.version_text(user_id, node_id, version_id)
 
     try:
+        flushed_text = request.app.state.sync_client.flush(node_id)
+    except Exception:
+        raise ApiError(
+            503,
+            ErrorCode.SYNC_UNAVAILABLE,
+            "Sync service is temporarily unavailable",
+        ) from None
+
+    with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        documents.record_before_restore(
+            connection,
+            node_id,
+            flushed_text,
+            author_user_id=user_id,
+            session_id=session.id,
+        )
+
+    try:
         previous_text = request.app.state.sync_client.replace_text(
             node_id, version_text
         )
@@ -131,9 +150,10 @@ def _restore_version(
 
     with database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        documents.record_restore(
+        documents.finalize_restore(
             connection,
             node_id,
+            flushed_text,
             previous_text,
             version_text,
             author_user_id=user_id,

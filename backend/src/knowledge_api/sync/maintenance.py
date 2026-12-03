@@ -138,6 +138,20 @@ def run_maintenance(
     feed_cutoff = format_utc(now_value - timedelta(days=30))
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """INSERT INTO vault_feed_state
+               (vault_id, sequence, prune_watermark)
+               SELECT vault_id, max(seq), max(seq)
+               FROM feed_events
+               WHERE at < ?
+               GROUP BY vault_id
+               ON CONFLICT(vault_id) DO UPDATE SET
+                   sequence = max(sequence, excluded.sequence),
+                   prune_watermark = max(
+                       prune_watermark, excluded.prune_watermark
+                   )""",
+            (feed_cutoff,),
+        )
         feed_events_deleted = conn.execute(
             "DELETE FROM feed_events WHERE at < ?",
             (feed_cutoff,),

@@ -925,6 +925,42 @@
       },
       "TreeOp": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "create"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "parent_id",
+                "name",
+                "kind"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "rename",
+                    "move",
+                    "delete"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "expected_revision"
+              ]
+            }
+          }
+        ],
         "properties": {
           "expected_revision": {
             "anyOf": [

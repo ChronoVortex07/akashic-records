@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class _Model(BaseModel):
@@ -179,6 +179,28 @@ class TreeSnapshot(_Model):
 
 
 class TreeOp(_Model):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "allOf": [
+                {
+                    "if": {"properties": {"type": {"const": "create"}}},
+                    "then": {"required": ["parent_id", "name", "kind"]},
+                },
+                {
+                    "if": {
+                        "properties": {
+                            "type": {
+                                "enum": ["rename", "move", "delete"]
+                            }
+                        }
+                    },
+                    "then": {"required": ["expected_revision"]},
+                },
+            ]
+        },
+    )
+
     op_id: str = Field(pattern=_ID_PATTERN)
     type: Literal["create", "rename", "move", "delete", "restore"]
     node_id: str = Field(pattern=_ID_PATTERN)
@@ -186,6 +208,28 @@ class TreeOp(_Model):
     name: str | None = None
     kind: Literal["folder", "note", "file"] | None = None
     expected_revision: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def require_operation_fields(self) -> Self:
+        if self.type == "create":
+            required = {"parent_id", "name", "kind"}
+            if (
+                not required.issubset(self.model_fields_set)
+                or self.name is None
+                or self.kind is None
+            ):
+                raise ValueError(
+                    "create requires parent_id, name, and kind"
+                )
+        if self.type in {"rename", "move", "delete"}:
+            if (
+                "expected_revision" not in self.model_fields_set
+                or self.expected_revision is None
+            ):
+                raise ValueError(
+                    f"{self.type} requires expected_revision"
+                )
+        return self
 
 
 class ApplyOpsRequest(_Model):

@@ -21,6 +21,8 @@ class SyncClient(Protocol):
         timeout: float | None = None,
     ) -> None: ...
 
+    def flush(self, node_id: str) -> str: ...
+
     def replace_text(self, node_id: str, text: str) -> str: ...
 
 
@@ -63,15 +65,31 @@ class UnixSyncClient:
         except Exception as exc:
             raise SyncUnavailable("sync service unavailable") from exc
 
+    def flush(self, node_id: str) -> str:
+        try:
+            response = self._post(f"/documents/{node_id}/flush", None)
+            payload = response.json()
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"text"}
+                or not isinstance(payload["text"], str)
+            ):
+                raise ValueError("invalid flush response")
+            return payload["text"]
+        except Exception as exc:
+            raise SyncUnavailable("sync service unavailable") from exc
+
     def _post(
         self,
         path: str,
-        body: dict[str, str],
+        body: dict[str, str] | None,
         *,
         timeout: float | None = None,
     ) -> httpx2.Response:
         try:
-            kwargs: dict[str, object] = {"json": body}
+            kwargs: dict[str, object] = {}
+            if body is not None:
+                kwargs["json"] = body
             if timeout is not None:
                 kwargs["timeout"] = timeout
             response = self._client.post(path, **kwargs)

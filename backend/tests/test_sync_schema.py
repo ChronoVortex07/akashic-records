@@ -51,7 +51,8 @@ SYNC_COLUMNS = {
         "size",
     ],
     "blobs": ["sha256", "size", "created_at"],
-    "feed_events": ["seq", "vault_id", "node_id", "kind", "at"],
+    "feed_events": ["vault_id", "seq", "node_id", "kind", "at"],
+    "vault_feed_state": ["vault_id", "sequence", "prune_watermark"],
     "tree_ops": [
         "device_session_id",
         "op_id",
@@ -74,7 +75,7 @@ SYNC_COLUMNS = {
 def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "sync.db")
 
-    assert database.migrate() == 2
+    assert database.migrate() == 3
     with database.connect() as connection:
         tables = {
             row[0]
@@ -92,7 +93,7 @@ def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
 
     assert SYNC_COLUMNS.keys() <= tables
     assert columns == SYNC_COLUMNS
-    assert [row[0] for row in versions] == [1, 2]
+    assert [row[0] for row in versions] == [1, 2, 3]
 
 
 def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) -> None:
@@ -121,7 +122,7 @@ def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) ->
         _insert_user(connection)
         _insert_session(connection)
 
-    assert database.migrate() == 2
+    assert database.migrate() == 3
     with database.connect() as connection:
         user = connection.execute(
             "select id, display_name from users where id = 'user-1'"
@@ -132,6 +133,56 @@ def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) ->
 
     assert tuple(user) == ("user-1", "User One")
     assert tuple(session) == ("session-1", "user-1")
+
+
+def test_migrate_from_schema_two_preserves_feed_and_adds_durable_state(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "sync.db")
+    migrations = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "knowledge_api"
+        / "db"
+        / "migrations"
+    )
+    with database.connect() as connection:
+        connection.execute(
+            """CREATE TABLE schema_version (
+                   version INTEGER PRIMARY KEY,
+                   applied_at TEXT NOT NULL
+               )"""
+        )
+        for version, name in ((1, "0001_accounts.sql"), (2, "0002_sync.sql")):
+            connection.executescript(
+                f"BEGIN IMMEDIATE;\n{(migrations / name).read_text(encoding='utf-8')}"
+            )
+            connection.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+                (version, NOW),
+            )
+        _insert_user(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "note-1")
+        connection.execute(
+            """INSERT INTO feed_events(vault_id, node_id, kind, at)
+               VALUES ('vault-1', 'note-1', 'node.upsert', ?)""",
+            (NOW,),
+        )
+
+    assert database.migrate() == 3
+    with database.connect() as connection:
+        event = connection.execute(
+            """SELECT vault_id, seq, node_id, kind
+               FROM feed_events"""
+        ).fetchone()
+        state = connection.execute(
+            """SELECT sequence, prune_watermark
+               FROM vault_feed_state WHERE vault_id = 'vault-1'"""
+        ).fetchone()
+
+    assert tuple(event) == ("vault-1", 1, "note-1", "node.upsert")
+    assert tuple(state) == (1, 0)
 
 
 def test_live_name_key_is_unique_but_trashed_duplicate_is_allowed(

@@ -375,6 +375,7 @@ def create_app(
         internal_app = build_internal_app(
             documents,
             pass_issuer,
+            pass_service,
             internal_secret,
         )
     background_mailer: BackgroundMailer | None

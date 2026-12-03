@@ -17,6 +17,7 @@ from knowledge_api.db import Database
 
 from . import policy
 from .feed_notify import FeedNotifier
+from .feed_store import current_sequence, write_event
 from .models import (
     FeedEvent,
     FeedKind,
@@ -102,10 +103,7 @@ class TreeService:
         with self._db.connect() as conn:
             conn.execute("BEGIN")
             policy.require(conn, user_id, vault_id, Permission.READ)
-            seq = conn.execute(
-                "SELECT COALESCE(max(seq), 0) FROM feed_events WHERE vault_id = ?",
-                (vault_id,),
-            ).fetchone()[0]
+            seq = current_sequence(conn, vault_id)
             rows = conn.execute(
                 """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
                           d.text_sha256
@@ -234,10 +232,13 @@ class TreeService:
         with self._db.connect() as conn:
             conn.execute("BEGIN")
             policy.require(conn, user_id, vault_id, Permission.READ)
-            oldest = conn.execute(
-                "SELECT min(seq) FROM feed_events WHERE vault_id = ?",
+            state = conn.execute(
+                """SELECT sequence, prune_watermark
+                   FROM vault_feed_state WHERE vault_id = ?""",
                 (vault_id,),
-            ).fetchone()[0]
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("vault feed state is missing")
             rows = conn.execute(
                 """SELECT seq, kind, node_id FROM feed_events
                    WHERE vault_id = ? AND seq > ?
@@ -260,7 +261,7 @@ class TreeService:
                 )
 
         last_seq = events[-1].seq if events else after
-        reset = oldest is not None and after < oldest
+        reset = after < int(state["prune_watermark"])
         return FeedPage(events, last_seq, reset)
 
     def _apply_one(
@@ -613,6 +614,8 @@ class TreeService:
         parent_id: str | None,
         original: str,
     ) -> str:
+        if validate_name(original) is not None:
+            raise ValueError("stored node has an invalid name")
         if self._find_live_name(conn, vault_id, parent_id, original) is None:
             return original
         dot = original.rfind(".")
@@ -623,10 +626,39 @@ class TreeService:
         number = 1
         while True:
             suffix = " (restored)" if number == 1 else f" (restored {number})"
-            candidate = f"{stem}{suffix}{extension}"
+            candidate_extension = extension
+            stem_budget = 255 - len(
+                (suffix + candidate_extension).encode("utf-8")
+            )
+            if stem_budget < 0:
+                # A pathologically long last-dot suffix cannot be preserved
+                # alongside the collision marker. Treat it as part of the stem
+                # so the restored node remains representable.
+                candidate_extension = ""
+                stem_budget = 255 - len(suffix.encode("utf-8"))
+                candidate_stem = self._truncate_utf8(original, stem_budget)
+            else:
+                candidate_stem = self._truncate_utf8(stem, stem_budget)
+            candidate = f"{candidate_stem}{suffix}{candidate_extension}"
+            if validate_name(candidate) is not None:
+                raise ValueError("could not construct a valid restore name")
             if self._find_live_name(conn, vault_id, parent_id, candidate) is None:
                 return candidate
             number += 1
+
+    @staticmethod
+    def _truncate_utf8(value: str, budget: int) -> str:
+        if budget <= 0:
+            return ""
+        used = 0
+        result: list[str] = []
+        for character in value:
+            size = len(character.encode("utf-8"))
+            if used + size > budget:
+                break
+            result.append(character)
+            used += size
+        return "".join(result)
 
     @staticmethod
     def _permission_for(op: TreeOp) -> Permission:
@@ -746,13 +778,7 @@ class TreeService:
         kind: FeedKind,
         at: str,
     ) -> int:
-        cursor = conn.execute(
-            """INSERT INTO feed_events(vault_id, node_id, kind, at)
-               VALUES (?, ?, ?, ?)""",
-            (vault_id, node_id, kind, at),
-        )
-        assert cursor.lastrowid is not None
-        return cursor.lastrowid
+        return write_event(conn, vault_id, node_id, kind, at)
 
     @staticmethod
     def _new_node_id(conn: sqlite3.Connection) -> str:

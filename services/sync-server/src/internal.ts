@@ -9,6 +9,7 @@ export type KickKind = 'session' | 'user' | 'node';
 
 export interface InternalHandlers {
   kick(kind: KickKind, id: string): number;
+  flush(nodeId: string): Promise<string>;
   replaceText(nodeId: string, text: string): Promise<string>;
 }
 
@@ -61,6 +62,13 @@ export function createInternalServer(
         }
         const previousText = await handlers.replaceText(match[1]!, body.text);
         json(response, 200, { previous_text: previousText });
+        return;
+      }
+
+      const flushMatch = /^\/documents\/([0-9a-f]{32})\/flush$/.exec(url.pathname);
+      if (request.method === 'POST' && flushMatch !== null) {
+        const text = await handlers.flush(flushMatch[1]!);
+        json(response, 200, { text });
         return;
       }
 

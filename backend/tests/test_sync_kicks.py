@@ -56,6 +56,9 @@ class FakeSyncClient:
     def replace_text(self, node_id: str, text: str) -> str:
         raise AssertionError("replace_text was not expected")
 
+    def flush(self, node_id: str) -> str:
+        raise AssertionError("flush was not expected")
+
 
 @dataclass
 class FakeLocalTarget:
@@ -474,9 +477,12 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
                 raise RuntimeError("request body must never escape")
 
         def json(self):
-            payload = observed.get(
-                "response_json", {"previous_text": "previous value"}
+            default = (
+                {"text": "previous value"}
+                if str(observed.get("last_path", "")).endswith("/flush")
+                else {"previous_text": "previous value"}
             )
+            payload = observed.get("response_json", default)
             if isinstance(payload, Exception):
                 raise payload
             return payload
@@ -486,6 +492,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
             observed["client_kwargs"] = kwargs
 
         def post(self, path: str, **kwargs):
+            observed["last_path"] = path
             observed.setdefault("posts", []).append((path, kwargs))
             return Response()
 
@@ -501,6 +508,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
 
     client.kick("session", SESSION_ID)
     client.kick("user", USER_ID, timeout=1.25)
+    assert client.flush(NODE_ID) == "previous value"
     assert client.replace_text(NODE_ID, "replacement") == "previous value"
 
     kwargs = observed["client_kwargs"]
@@ -512,6 +520,10 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
         (
             "/kick",
             {"json": {"kind": "user", "id": USER_ID}, "timeout": 1.25},
+        ),
+        (
+            f"/documents/{NODE_ID}/flush",
+            {},
         ),
         (
             f"/documents/{NODE_ID}/replace-text",

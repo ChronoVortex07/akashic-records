@@ -17,6 +17,7 @@ from knowledge_api.db import Database
 
 from .blobs import BlobStore
 from .feed_notify import FeedNotifier
+from .feed_store import write_event
 from .policy import NotVisible, Permission, require_node
 
 SnapshotReason: TypeAlias = Literal[
@@ -86,7 +87,7 @@ class DocumentService:
         state: bytes,
         editors: list[Editor],
     ) -> bool:
-        """Merge a complete client state into a live note."""
+        """Merge relay state into a retained note, including unpurged trash."""
 
         publish: tuple[str, int] | None = None
         with self._db.connect() as conn:
@@ -95,8 +96,7 @@ class DocumentService:
                 """SELECT d.*, n.vault_id
                    FROM documents AS d
                    JOIN nodes AS n ON n.id = d.node_id
-                   WHERE d.node_id = ? AND n.kind = 'note'
-                     AND n.deleted_at IS NULL""",
+                   WHERE d.node_id = ? AND n.kind = 'note'""",
                 (node_id,),
             ).fetchone()
             if row is None:
@@ -131,13 +131,10 @@ class DocumentService:
                         node_id,
                     ),
                 )
-                cursor = conn.execute(
-                    """INSERT INTO feed_events(vault_id, node_id, kind, at)
-                       VALUES (?, ?, 'note.content', ?)""",
-                    (row["vault_id"], node_id, now),
+                sequence = write_event(
+                    conn, row["vault_id"], node_id, "note.content", now
                 )
-                assert cursor.lastrowid is not None
-                publish = (row["vault_id"], cursor.lastrowid)
+                publish = (row["vault_id"], sequence)
 
             if self._interval_due(row["last_snapshot_at"], now_value):
                 author = self._single_editor(pending)
@@ -271,6 +268,71 @@ class DocumentService:
         if restored_id is None:
             raise NotVisible()
         return before_id, restored_id
+
+    def record_before_restore(
+        self,
+        conn: sqlite3.Connection,
+        node_id: str,
+        text: str,
+        *,
+        author_user_id: str,
+        session_id: str,
+    ) -> str:
+        """Durably force the relay's flushed text before replacement starts."""
+
+        self._acquire_write_lock(conn, node_id)
+        version_id = self._store_snapshot(
+            conn,
+            node_id,
+            text,
+            "before-restore",
+            author_user_id=author_user_id,
+            session_id=session_id,
+            force=True,
+        )
+        if version_id is None:
+            raise NotVisible()
+        return version_id
+
+    def finalize_restore(
+        self,
+        conn: sqlite3.Connection,
+        node_id: str,
+        flushed_text: str,
+        previous_text: str,
+        restored_text: str,
+        *,
+        author_user_id: str,
+        session_id: str,
+    ) -> tuple[str | None, str]:
+        """Record an intervening preimage, if any, and the restore result."""
+
+        self._acquire_write_lock(conn, node_id)
+        intervening_id = None
+        if previous_text != flushed_text:
+            intervening_id = self._store_snapshot(
+                conn,
+                node_id,
+                previous_text,
+                "before-restore",
+                author_user_id=author_user_id,
+                session_id=session_id,
+                force=True,
+            )
+            if intervening_id is None:
+                raise NotVisible()
+        restored_id = self._store_snapshot(
+            conn,
+            node_id,
+            restored_text,
+            "restored",
+            author_user_id=author_user_id,
+            session_id=session_id,
+            force=True,
+        )
+        if restored_id is None:
+            raise NotVisible()
+        return intervening_id, restored_id
 
     def _store_snapshot(
         self,

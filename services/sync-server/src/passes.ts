@@ -90,7 +90,9 @@ export class PassVerifier {
     if (!valid) throw new PassError('invalid_signature');
 
     const claims = parseClaims(claimsValue);
-    if (claims.exp <= this.now()) throw new PassError('expired');
+    const now = this.now();
+    if (claims.iat > now) throw new PassError('invalid_claims');
+    if (claims.exp <= now) throw new PassError('expired');
     if (claims.doc !== documentName) throw new PassError('wrong_document');
     return claims;
   }
@@ -152,8 +154,19 @@ function parseHeader(encoded: Buffer): Header {
 }
 
 function parseClaims(value: unknown): PassClaims {
+  const claimKeys = isRecord(value) ? Object.keys(value).sort() : [];
   if (
     !isRecord(value)
+    || claimKeys.length !== 9
+    || claimKeys[0] !== 'aud'
+    || claimKeys[1] !== 'doc'
+    || claimKeys[2] !== 'exp'
+    || claimKeys[3] !== 'iat'
+    || claimKeys[4] !== 'iss'
+    || claimKeys[5] !== 'jti'
+    || claimKeys[6] !== 'mode'
+    || claimKeys[7] !== 'sid'
+    || claimKeys[8] !== 'sub'
     || value.iss !== 'knowledge-api'
     || value.aud !== 'akashic-sync'
     || typeof value.sub !== 'string'
@@ -174,6 +187,7 @@ function parseClaims(value: unknown): PassClaims {
 
 function isJwk(value: unknown): value is Jwk {
   return isRecord(value)
+    && Object.keys(value).sort().join(',') === 'alg,crv,kid,kty,use,x'
     && value.kty === 'OKP'
     && value.crv === 'Ed25519'
     && typeof value.x === 'string'

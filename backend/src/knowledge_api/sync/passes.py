@@ -6,6 +6,7 @@ import hashlib
 import secrets
 import warnings
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -17,7 +18,7 @@ from joserfc import jwt
 from joserfc.errors import SecurityWarning
 from joserfc.jwk import OKPKey
 
-from knowledge_api.clock import Clock
+from knowledge_api.clock import Clock, format_utc
 from knowledge_api.config import ConfigError
 from knowledge_api.db import Database
 
@@ -129,11 +130,58 @@ class PassIssuer:
             keys.append(dict(self.keys.previous.public_jwk))
         return keys
 
+    def now(self) -> datetime:
+        """Return the issuer clock's current time for admission revalidation."""
+
+        return self._clock.now()
+
 
 class PassService:
     def __init__(self, db: Database, issuer: PassIssuer) -> None:
         self._db = db
         self._issuer = issuer
+
+    def validate(
+        self,
+        session_id: str,
+        user_id: str,
+        node_id: str,
+        mode: PassMode,
+    ) -> PassMode | None:
+        """Recompute whether a signed pass is still admissible.
+
+        ``None`` deliberately collapses revoked/expired sessions, inactive users,
+        and absent, trashed, foreign, or non-note nodes into one denial.
+        """
+
+        now = format_utc(self._issuer.now())
+        with self._db.connect() as conn:
+            session = conn.execute(
+                """SELECT 1
+                   FROM device_sessions AS s
+                   JOIN users AS u ON u.id = s.user_id
+                   WHERE s.id = ? AND s.user_id = ?
+                     AND s.revoked_at IS NULL
+                     AND julianday(s.expires_at) > julianday(?)
+                     AND u.status = 'active'""",
+                (session_id, user_id, now),
+            ).fetchone()
+            if session is None:
+                return None
+            try:
+                node = require_node(conn, user_id, node_id, Permission.READ)
+            except NotVisible:
+                return None
+            if node["kind"] != "note":
+                return None
+
+            if mode == "read":
+                return "read"
+            try:
+                require_node(conn, user_id, node_id, Permission.WRITE)
+            except NotVisible:
+                return "read"
+            return "edit"
 
     def issue_batch(
         self,

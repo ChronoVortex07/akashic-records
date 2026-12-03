@@ -202,6 +202,46 @@ def test_revoked_token_closes_4401(feed_case: FeedCase) -> None:
     assert _close_code(case.client, VAULT_ID, _protocols(case.owner_token)) == 4401
 
 
+@pytest.mark.parametrize("revocation", ["session", "user"])
+def test_wakeup_closes_revoked_feed_without_a_delivered_kick(
+    feed_case: FeedCase,
+    monkeypatch: pytest.MonkeyPatch,
+    revocation: str,
+) -> None:
+    case = feed_case
+    monkeypatch.setattr(feed_ws, "HEARTBEAT_SECONDS", 0.01)
+    with case.client.websocket_connect(
+        _url(), subprotocols=_protocols(case.owner_token)
+    ) as websocket:
+        assert websocket.receive_json()["type"] == "seq"
+        with case.app.database.connect() as connection:
+            if revocation == "session":
+                connection.execute(
+                    "UPDATE device_sessions SET revoked_at = ? WHERE id = ?",
+                    (format_utc(case.app.clock.now()), case.owner_session_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE users SET status = 'suspended' WHERE id = ?",
+                    (case.owner_id,),
+                )
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websocket.receive_json()
+
+    assert caught.value.code == 4401
+    with case.app.database.connect() as connection:
+        outbox = connection.execute(
+            """SELECT done_at FROM kick_outbox
+               WHERE kind = ? AND target_id = ?
+               ORDER BY id DESC LIMIT 1""",
+            (
+                revocation,
+                case.owner_session_id if revocation == "session" else case.owner_id,
+            ),
+        ).fetchone()
+    assert outbox is not None and outbox["done_at"] is None
+
+
 def test_foreign_and_unknown_vaults_both_close_4401(feed_case: FeedCase) -> None:
     case = feed_case
     protocols = _protocols(case.owner_token)

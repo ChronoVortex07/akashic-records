@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -15,7 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .guards import _internal_authorized, internal_service
 from .middleware import BodyLimitMiddleware
 from .sync.documents import DocumentService, Editor, InvalidDocument
-from .sync.passes import PassIssuer
+from .sync.passes import PassIssuer, PassService
 
 _MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -32,6 +32,15 @@ class _StoreBody(BaseModel):
 
     state: str
     editors: list[_EditorBody]
+
+
+class _ValidatePassBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sid: str
+    sub: str
+    doc: str
+    mode: Literal["read", "edit"]
 
 
 class _InternalConcealmentMiddleware:
@@ -62,6 +71,7 @@ class _ScopeRequest:
 def build_internal_app(
     documents: DocumentService,
     issuer: PassIssuer,
+    passes: PassService,
     secret: bytes,
 ) -> FastAPI:
     app = FastAPI(
@@ -73,6 +83,7 @@ def build_internal_app(
     app.state.internal_secret = secret
     app.state.documents = documents
     app.state.pass_issuer = issuer
+    app.state.pass_service = passes
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(_request: Any, _exc: Exception) -> Response:
@@ -88,6 +99,16 @@ def build_internal_app(
     )
     def pass_keys() -> dict[str, list[dict[str, str]]]:
         return {"keys": issuer.public_jwks()}
+
+    @app.post(
+        "/internal/passes/validate",
+        dependencies=[Depends(internal_service)],
+    )
+    def validate_pass(body: _ValidatePassBody) -> dict[str, str]:
+        mode = passes.validate(body.sid, body.sub, body.doc, body.mode)
+        if mode is None:
+            raise StarletteHTTPException(status_code=403)
+        return {"mode": mode}
 
     @app.post(
         "/internal/documents/{node_id}/load",

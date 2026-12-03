@@ -264,6 +264,22 @@ breaking the production image-only control. `validate-compose.sh <scratch-compos
 `prod must not build from source (build: present)` (exit 1). The stanza was reverted, the scratch file was
 byte-compared with `deploy/cvms02/compose.yaml`, and the scratch file was removed; the working compose was never
 mutated.
+On 2026-12-03, milestone 2A final-review fix wave part 1 used read-only mounted scratch sources to disable each
+new pass/revocation control. Removing exact header validation made all four alg/typ/kid/extra-header cases fail;
+removing canonical base64url validation made the re-signed non-canonical case fail; weakening exact claim/type
+validation and future-`iat` rejection made all four missing/extra/ill-typed/future cases fail; accepting a wrong
+JWK type/material made the key-type case fail; and removing unknown-key refresh made the successful-rotation case
+fail. Removing renewal identity and sticky/read-downgrade controls made the Python read-only downgrade, changed
+`sub`, changed `sid`, and read-to-edit renewal cases fail; independently removing the verifier's document binding
+made the changed-`doc` renewal case fail. Skipping Python validation on authentication made the relay-restart case
+fail, skipping it on renewal made the revoked-renewal case fail, and removing the post-validation deny-list check
+made both exact-pass replay and in-flight-kick cases fail. Finally, bypassing feed wake-up authentication checks
+made both direct session-revocation and user-suspension cases fail. The mutations reported respectively 4, 1, 4,
+1, 1, 4, 1, 1, 1, 2, and 2 failed tests; none modified the working tree. The unchanged verifier suite passed all
+13 tests. The first full live gate also exposed that retaining an older node kick after Python had authorized a
+restored node broke the delete/restore scenario (1 of 8 live sync tests failed); generation-tracked node denials now
+retire only when they predate a successful validation, while a kick arriving during validation still wins. The
+unchanged final live gate passed all 8 sync tests.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

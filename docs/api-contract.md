@@ -1,8 +1,8 @@
 # knowledge-api contract — v1 and v2
 
 Machine-readable: [`contracts/openapi.json`](../contracts/openapi.json) (generated, drift-tested) and
-[`contracts/examples/`](../contracts/examples) (shared fixtures; sync fixtures live in `examples/sync/` until
-the plugin sync parsers land).
+[`contracts/examples/`](../contracts/examples) (shared fixtures, including the sync schemas under
+`examples/sync/`, consumed by both the backend and plugin parsers).
 
 ## Endpoints
 
@@ -96,6 +96,9 @@ and returns `201 {"vault":...}` on creation or 200 with the original vault on an
 contain `seq` and live nodes (`id`, `parent_id`, `name`, `kind`, `revision`, `text_sha256`). Operations accept
 `{"ops":[...]}` and return one stored `OpResult` per operation. The catch-up feed accepts non-negative `after`
 (default 0) and `limit` from 1 through 500 (default 500), returning `events`, `last_seq`, and `reset`.
+Create operations require explicit `parent_id` (use `null` for the root), `name`, and `kind`; rename, move, and
+delete operations require `expected_revision`. Missing operation-specific fields fail the whole request with
+422 `validation_failed` before any operation runs.
 
 The change-feed WebSocket client offers subprotocols `akashic.feed.v1` and
 `akashic.bearer.<access token>`; the server selects only `akashic.feed.v1`. If the public protocol was not offered,
@@ -112,19 +115,21 @@ closes `1011`.
 Trash listing returns roots with their original parent, deletion time, and purge time. Emptying trash requires an
 empty JSON object and returns `{"purged":n}`. Pass issuance accepts `{"node_ids":[...]}` and silently omits ids
 that are absent, foreign, deleted, or not notes; each returned pass includes `node_id`, `pass`, `mode`, and
-`expires_in`.
+`expires_in`. The relay accepts only the exact signed claim set (`iss`, `aud`, `sub`, `sid`, `doc`, `mode`, `iat`,
+`exp`, `jti`), rejects extra or ill-typed claims and future `iat` values (no future-clock allowance), and asks
+Python to recompute the live session, user, note, and mode policy on every authentication and renewal.
 
 Version listing returns `id`, `created_at`, `reason`, UTF-8 `size`, and nullable `author_display_name`; version
-text is returned as `{"text":"..."}`. Restore requires `{}`. It asks the live sync service to replace the text;
-the service returns the live text immediately before the diff. After that succeeds, one database transaction
-records forced `before-restore` and `restored` snapshots of the returned previous text and requested version text,
-then records `version.restored`. Any sync-service exception returns 503 `sync_unavailable` without recording a
-snapshot or audit event.
+text is returned as `{"text":"..."}`. Restore requires `{}`. Python first asks the relay to flush and durably
+stores a forced `before-restore` snapshot of the returned live text. It then replaces the live text. On success,
+one database transaction records an additional forced `before-restore` snapshot if edits arrived after the flush,
+the forced `restored` snapshot, and `version.restored`. A flush failure returns 503 `sync_unavailable` before any
+snapshot; a replacement failure returns 503 while retaining the already committed recovery snapshot.
 
 Per device session, passes are limited to 600/minute, tree-operation batches to 120/minute, and restores to
 30/minute. A rejected request returns 429 `rate_limited` with `Retry-After: 60`.
 
-## Authentication
+## HTTP authentication
 
 `Authorization: Bearer kapi_<12-hex id>_<43-char secret>` — one **device token** per device, created and revoked
 with the operator CLI. The server stores only SHA-256 hashes, and re-reads the token file on change, so
@@ -151,7 +156,7 @@ token returns `auth_invalid`; a token belonging to a revoked session or non-acti
 - **Capabilities**: the client checks `api.supported_versions` and that the capabilities it needs are listed;
   either failing is reported as *incompatible version*.
 
-## Errors
+## HTTP errors
 
 Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with `X-Request-ID` matching
 `request_id`. Messages are safe to display; input values and credentials are never echoed.
@@ -181,7 +186,8 @@ Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with
 
 - Body ≤ 16 KiB (`KAPI_MAX_BODY_BYTES`), except `/v2/passes` and `/v2/vaults/{vault_id}/ops` at 64 KiB;
   request handling ≤ 10 s (`KAPI_REQUEST_TIMEOUT_S`), keep-alive 5 s,
-  ≤ 64 concurrent connections per process, 16 KiB max incomplete HTTP event.
+  ≤ 256 concurrent connections per process by default (`KAPI_MAX_CONNECTIONS`, configurable from 64 to 4096),
+  16 KiB max incomplete HTTP event.
 - All responses: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `X-Request-ID`; no `Server` header. No CORS headers: Obsidian's `requestUrl` is not subject to CORS.
 - Logs: one JSON line per request with `request_id, method, path (no query), status, duration_ms, token_id,

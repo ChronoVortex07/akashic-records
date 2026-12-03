@@ -21,7 +21,7 @@ from knowledge_api.internal_api import build_internal_app
 from knowledge_api.sync.blobs import LocalBlobStore
 from knowledge_api.sync.documents import DocumentService
 from knowledge_api.sync.feed_notify import FeedNotifier
-from knowledge_api.sync.passes import PassIssuer, load_pass_keys
+from knowledge_api.sync.passes import PassIssuer, PassService, load_pass_keys
 from tests.conftest import FakeClock
 from tests.test_route_inventory import assert_route_inventory
 
@@ -33,6 +33,7 @@ VAULT_ID = "10" * 16
 NOTE_ID = "20" * 16
 TRASHED_NOTE_ID = "21" * 16
 UNKNOWN_ID = "ff" * 16
+SESSION_ID = "30" * 16
 
 
 def _write_key(path: Path) -> None:
@@ -56,6 +57,12 @@ def internal_app(database, tmp_path: Path, clock: FakeClock):
                VALUES (?, 'owner@example.com', 'Owner', 'owner', 'active',
                        'default', 4096, 0, ?, ?)""",
             (OWNER_ID, now, now),
+        )
+        conn.execute(
+            """INSERT INTO device_sessions
+               (id, user_id, name, platform, created_at, last_seen_at, expires_at)
+               VALUES (?, ?, 'Phone', 'android', ?, ?, ?)""",
+            (SESSION_ID, OWNER_ID, now, now, "2027-12-03T00:00:00Z"),
         )
         conn.execute(
             """INSERT INTO vaults(id, owner_id, name, created_at, updated_at)
@@ -93,7 +100,8 @@ def internal_app(database, tmp_path: Path, clock: FakeClock):
     key_path = tmp_path / "pass-key.pem"
     _write_key(key_path)
     issuer = PassIssuer(load_pass_keys(key_path, None), clock)
-    app = build_internal_app(documents, issuer, SECRET)
+    passes = PassService(database, issuer)
+    app = build_internal_app(documents, issuer, passes, SECRET)
     app.state.documents = documents
     return app
 
@@ -184,10 +192,8 @@ def test_internal_load_store_round_trip(internal_app) -> None:
     assert str(loaded_doc.get("content", type=Text)) == "hello from the sync server"
 
 
-@pytest.mark.parametrize("node_id", [TRASHED_NOTE_ID, UNKNOWN_ID])
-def test_store_and_load_conceal_nodes_that_are_not_live_notes(
+def test_store_merges_trashed_note_but_load_still_conceals_it(
     internal_app,
-    node_id: str,
 ) -> None:
     body = {
         "state": base64.b64encode(_client_state("secret")).decode("ascii"),
@@ -195,13 +201,80 @@ def test_store_and_load_conceal_nodes_that_are_not_live_notes(
     }
     with TestClient(internal_app) as client:
         stored = client.post(
-            f"/internal/documents/{node_id}/store", headers=_auth(), json=body
+            f"/internal/documents/{TRASHED_NOTE_ID}/store", headers=_auth(), json=body
         )
         loaded = client.post(
-            f"/internal/documents/{node_id}/load", headers=_auth()
+            f"/internal/documents/{TRASHED_NOTE_ID}/load", headers=_auth()
+        )
+
+    assert stored.status_code == 204
+    assert loaded.status_code == 404
+
+
+def test_store_and_load_conceal_unknown_node(internal_app) -> None:
+    body = {
+        "state": base64.b64encode(_client_state("secret")).decode("ascii"),
+        "editors": [],
+    }
+    with TestClient(internal_app) as client:
+        stored = client.post(
+            f"/internal/documents/{UNKNOWN_ID}/store", headers=_auth(), json=body
+        )
+        loaded = client.post(
+            f"/internal/documents/{UNKNOWN_ID}/load", headers=_auth()
         )
 
     assert stored.status_code == loaded.status_code == 404
+
+
+def test_pass_validation_recomputes_live_session_and_note_policy(
+    internal_app,
+) -> None:
+    body = {
+        "sid": SESSION_ID,
+        "sub": OWNER_ID,
+        "doc": NOTE_ID,
+        "mode": "edit",
+    }
+    with TestClient(internal_app) as client:
+        accepted = client.post(
+            "/internal/passes/validate", headers=_auth(), json=body
+        )
+        read_only = client.post(
+            "/internal/passes/validate",
+            headers=_auth(),
+            json={**body, "mode": "read"},
+        )
+        trashed = client.post(
+            "/internal/passes/validate",
+            headers=_auth(),
+            json={**body, "doc": TRASHED_NOTE_ID},
+        )
+
+    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit"}
+    assert read_only.status_code == 200 and read_only.json() == {"mode": "read"}
+    assert trashed.status_code == 403 and trashed.content == b""
+
+
+def test_pass_validation_rejects_revoked_session(internal_app) -> None:
+    with internal_app.state.documents._db.connect() as connection:
+        connection.execute(
+            "UPDATE device_sessions SET revoked_at = ? WHERE id = ?",
+            ("2026-12-03T00:00:00Z", SESSION_ID),
+        )
+    with TestClient(internal_app) as client:
+        response = client.post(
+            "/internal/passes/validate",
+            headers=_auth(),
+            json={
+                "sid": SESSION_ID,
+                "sub": OWNER_ID,
+                "doc": NOTE_ID,
+                "mode": "edit",
+            },
+        )
+
+    assert response.status_code == 403 and response.content == b""
 
 
 def test_store_rejects_malformed_document_state(internal_app) -> None:

@@ -18,6 +18,7 @@ from starlette.websockets import (
 from .accounts.models import UserStatus
 from .accounts.sessions import SessionError
 from .guards import FEED_SUBPROTOCOL, device_session_ws
+from .sync.feed_store import current_sequence
 
 HEARTBEAT_SECONDS = 25.0
 PER_SESSION_SOCKET_LIMIT = 4
@@ -205,11 +206,7 @@ def _access_expiry_delay(websocket: WebSocket) -> float:
 
 def _current_seq(websocket: WebSocket, vault_id: str) -> int:
     with websocket.app.state.database.connect() as connection:
-        row = connection.execute(
-            "SELECT COALESCE(max(seq), 0) FROM feed_events WHERE vault_id = ?",
-            (vault_id,),
-        ).fetchone()
-    return int(row[0])
+        return current_sequence(connection, vault_id)
 
 
 async def _cancel(*tasks: asyncio.Task[object] | None) -> None:

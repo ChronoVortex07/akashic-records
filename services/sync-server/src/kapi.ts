@@ -9,8 +9,16 @@ export interface Editor {
   session_id: string;
 }
 
+export interface PassValidation {
+  sid: string;
+  sub: string;
+  doc: string;
+  mode: 'read' | 'edit';
+}
+
 export interface Kapi {
   passKeys(): Promise<Jwk[]>;
+  validatePass(pass: PassValidation): Promise<'read' | 'edit'>;
   load(nodeId: string): Promise<Uint8Array | null>;
   store(nodeId: string, state: Uint8Array, editors: Editor[]): Promise<void>;
   cancelPendingRequests?(): void;
@@ -52,6 +60,33 @@ export class KapiClient implements Kapi {
       throw new KapiError('pass key response had the wrong shape');
     }
     return body.keys as Jwk[];
+  }
+
+  async validatePass(pass: PassValidation): Promise<'read' | 'edit'> {
+    const body = Buffer.from(JSON.stringify(pass), 'utf8');
+    const response = await this.call(
+      'POST',
+      '/internal/passes/validate',
+      body,
+      'application/json',
+    );
+    if (response.status !== 200) {
+      throw new KapiError('pass validation failed', response.status);
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(response.body.toString('utf8')) as unknown;
+    } catch {
+      throw new KapiError('pass validation response was not JSON');
+    }
+    if (
+      !isRecord(value)
+      || Object.keys(value).length !== 1
+      || (value.mode !== 'read' && value.mode !== 'edit')
+    ) {
+      throw new KapiError('pass validation response had the wrong shape');
+    }
+    return value.mode;
   }
 
   async load(nodeId: string): Promise<Uint8Array | null> {

@@ -15,6 +15,7 @@ import {
   type TestServer,
 } from '../src/testing.js';
 import type { ConnectionTimerScheduler } from '../src/server.js';
+import { KapiError } from '../src/kapi.js';
 
 const DOC_A = 'a'.repeat(32);
 const DOC_B = 'b'.repeat(32);
@@ -273,6 +274,19 @@ describe('sync server', () => {
     expect(server.isDocumentLoaded(DOC_A)).toBe(true);
   });
 
+  it('flush stores the serialized live document and returns its text', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    client.doc.getText('content').insert(0, 'durable before restore');
+    await waitFor(() => !client.provider.hasUnsyncedChanges, 'edit was not relayed');
+
+    await expect(server.flush(DOC_A)).resolves.toEqual({
+      text: 'durable before restore',
+    });
+    expect(kapi.text(DOC_A)).toBe('durable before restore');
+    client.provider.destroy();
+  });
+
   it('serializes replacement stores without dropping an editor update between them', async () => {
     const keys = testKeys();
     let attempts = 0;
@@ -321,11 +335,14 @@ describe('sync server', () => {
 
   it('never applies or stores an update from a read-only pass, and still relays its awareness', async () => {
     const { keys, kapi, server } = await setup([DOC_A]);
+    kapi.validatePassImpl = async (validation) => (
+      validation.sub === 'reader' ? 'read' : validation.mode
+    );
     const editor = await openClient(server.url, DOC_A, pass(keys, DOC_A, {
       sub: 'editor', sid: 'editor-session',
     }));
     const reader = await openClient(server.url, DOC_A, pass(keys, DOC_A, {
-      sub: 'reader', sid: 'reader-session', mode: 'read',
+      sub: 'reader', sid: 'reader-session', mode: 'edit',
     }));
 
     reader.provider.awareness?.setLocalStateField('cursor', { anchor: 3 });
@@ -506,6 +523,82 @@ describe('sync server', () => {
     expect(server.kapi.text(DOC_A)).toBe('allowed');
   });
 
+  it.each([
+    ['sub', { sub: 'other-user' }],
+    ['sid', { sid: 'other-session' }],
+    ['doc', { doc: DOC_B }],
+  ])('rejects renewal that changes %s', async (_field, changed) => {
+    const clock = new ManualClock(35_000);
+    const { keys, server } = await setup([DOC_A, DOC_B], clock);
+    const now = clock.now();
+    let renewed = pass(keys, DOC_A, { iat: now, exp: now + 60 });
+    const client = await openClient(server.url, DOC_A, () => renewed);
+    renewed = pass(keys, DOC_A, {
+      iat: now,
+      exp: now + 90,
+      ...changed,
+    });
+
+    await client.provider.sendToken();
+    await waitFor(
+      () => client.closeEvents.includes(4408),
+      `identity-changing ${_field} renewal was not closed`,
+    );
+    client.provider.destroy();
+  });
+
+  it('never upgrades a read-only connection through renewal', async () => {
+    const clock = new ManualClock(36_000);
+    const { keys, kapi, server } = await setup([DOC_A], clock);
+    const now = clock.now();
+    let renewed = pass(keys, DOC_A, {
+      sub: 'reader', sid: 'reader-session', mode: 'read', iat: now, exp: now + 60,
+    });
+    const reader = await openClient(server.url, DOC_A, () => renewed);
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, {
+      sub: 'observer', sid: 'observer-session', iat: now, exp: now + 90,
+    }));
+    renewed = pass(keys, DOC_A, {
+      sub: 'reader', sid: 'reader-session', mode: 'edit', iat: now, exp: now + 90,
+    });
+
+    await reader.provider.sendToken();
+    reader.doc.getText('content').insert(0, 'forbidden upgrade');
+    reader.provider.awareness?.setLocalStateField('syncBarrier', 'upgrade-processed');
+    await waitFor(
+      () => Array.from(observer.provider.awareness?.getStates().values() ?? [])
+        .some((state) => state.syncBarrier === 'upgrade-processed'),
+      'read-only renewal barrier was not relayed',
+    );
+
+    expect(observer.doc.getText('content').toString()).toBe('');
+    expect(kapi.stores).toHaveLength(0);
+    reader.provider.destroy();
+    observer.provider.destroy();
+  });
+
+  it('closes renewal after Python reports the pass session revoked', async () => {
+    const clock = new ManualClock(37_000);
+    const { keys, kapi, server } = await setup([DOC_A], clock);
+    const now = clock.now();
+    let revoked = false;
+    kapi.validatePassImpl = async (validation) => {
+      if (revoked) throw new KapiError('revoked', 403);
+      return validation.mode;
+    };
+    let renewed = pass(keys, DOC_A, { iat: now, exp: now + 60 });
+    const client = await openClient(server.url, DOC_A, () => renewed);
+    revoked = true;
+    renewed = pass(keys, DOC_A, { iat: now, exp: now + 90 });
+
+    await client.provider.sendToken();
+    await waitFor(
+      () => client.closeEvents.includes(4403),
+      'revoked renewal was not closed',
+    );
+    client.provider.destroy();
+  });
+
   it('kick by session, user and node closes exactly the matching connections with 4403', async () => {
     const { keys, server } = await setup([DOC_A, DOC_B, DOC_C]);
     const clients = await Promise.all([
@@ -528,6 +621,140 @@ describe('sync server', () => {
     await waitFor(() => clients[2]!.closeEvents.includes(4403), 'node kick did not close');
     expect(clients[3]!.closeEvents).toHaveLength(0);
     for (const client of clients) client.provider.destroy();
+  });
+
+  it('refuses the exact same unexpired pass after a successful kick', async () => {
+    const { keys, server } = await setup([DOC_A]);
+    const signed = pass(keys, DOC_A, { sid: 'replayed-session' });
+    const client = await openClient(server.url, DOC_A, signed);
+    await expect(server.kick('session', 'replayed-session')).resolves.toEqual({ closed: 1 });
+    await waitFor(() => client.closeEvents.includes(4403), 'kick did not close original client');
+
+    await expectRejected(server.url, DOC_A, signed);
+    client.provider.destroy();
+  });
+
+  it('admits a restored node after fresh Python validation retires its older kick', async () => {
+    const keys = testKeys();
+    const kapi = new MemoryKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    let live = true;
+    kapi.validatePassImpl = async (validation) => {
+      if (!live) throw new KapiError('trashed', 403);
+      return validation.mode;
+    };
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    const first = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+
+    live = false;
+    await expect(server.kick('node', DOC_A)).resolves.toEqual({ closed: 1 });
+    await waitFor(() => first.closeEvents.includes(4403), 'node kick did not close');
+    await expectRejected(server.url, DOC_A, pass(keys, DOC_A));
+
+    live = true;
+    const restored = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    expect(restored.provider.isAuthenticated).toBe(true);
+    first.provider.destroy();
+    restored.provider.destroy();
+  });
+
+  it('keeps a newer node kick that lands during restored-node validation', async () => {
+    const keys = testKeys();
+    let releaseValidation!: () => void;
+    let validationStarted!: () => void;
+    const validationGate = new Promise<void>((resolve) => { releaseValidation = resolve; });
+    const validationObserved = new Promise<void>((resolve) => { validationStarted = resolve; });
+    class WaitingValidationKapi extends MemoryKapi {
+      override async validatePass(validation: Parameters<MemoryKapi['validatePass']>[0]) {
+        validationStarted();
+        await validationGate;
+        return super.validatePass(validation);
+      }
+    }
+    const kapi = new WaitingValidationKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    await expect(server.kick('node', DOC_A)).resolves.toEqual({ closed: 0 });
+
+    const rejected = expectRejected(server.url, DOC_A, pass(keys, DOC_A));
+    await validationObserved;
+    await expect(server.kick('node', DOC_A)).resolves.toEqual({ closed: 0 });
+    releaseValidation();
+
+    await rejected;
+  });
+
+  it('refuses authentication when a kick lands during Python validation', async () => {
+    const keys = testKeys();
+    let releaseValidation!: () => void;
+    let validationStarted!: () => void;
+    const validationGate = new Promise<void>((resolve) => { releaseValidation = resolve; });
+    const validationObserved = new Promise<void>((resolve) => { validationStarted = resolve; });
+    class WaitingValidationKapi extends MemoryKapi {
+      override async validatePass(validation: Parameters<MemoryKapi['validatePass']>[0]) {
+        validationStarted();
+        await validationGate;
+        return super.validatePass(validation);
+      }
+    }
+    const kapi = new WaitingValidationKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    const signed = pass(keys, DOC_A, { sid: 'validation-race' });
+    let synced = false;
+    let rejected!: () => void;
+    const rejectedOutcome = new Promise<void>((resolve) => { rejected = resolve; });
+    const provider = new HocuspocusProvider({
+      url: server.url,
+      name: DOC_A,
+      token: signed,
+      document: new Y.Doc(),
+      awareness: null,
+      WebSocketPolyfill: WebSocket,
+      maxAttempts: 1,
+      onSynced: () => { synced = true; },
+      onAuthenticationFailed: () => rejected(),
+    } as HocuspocusProviderConfiguration);
+    await validationObserved;
+    await expect(server.kick('session', 'validation-race')).resolves.toEqual({ closed: 0 });
+    releaseValidation();
+
+    await Promise.race([
+      rejectedOutcome,
+      new Promise<never>((_, reject) => setTimeout(
+        () => reject(new Error('validation-race authentication was not rejected')),
+        3_000,
+      )),
+    ]);
+    expect(synced).toBe(false);
+    provider.destroy();
+  });
+
+  it('still refuses the pre-revocation pass after a relay restart', async () => {
+    const keys = testKeys();
+    const kapi = new MemoryKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    let revoked = false;
+    kapi.validatePassImpl = async (validation) => {
+      if (revoked) throw new KapiError('revoked', 403);
+      return validation.mode;
+    };
+    const signed = pass(keys, DOC_A, { sid: 'restart-revoked' });
+    const first = await startTestServer({ kapi, keys });
+    running.add(first);
+    const client = await openClient(first.url, DOC_A, signed);
+    revoked = true;
+    await first.kick('session', 'restart-revoked');
+    client.provider.destroy();
+    running.delete(first);
+    await first.stop();
+
+    const restarted = await startTestServer({ kapi, keys });
+    running.add(restarted);
+    await expectRejected(restarted.url, DOC_A, signed);
   });
 
   it('serves many documents over one socket', async () => {
@@ -759,6 +986,94 @@ describe('sync server', () => {
     expect(kapi.text(DOC_A)).toBe('flush me');
     expect(kapi.stores).toHaveLength(1);
     client.provider.destroy();
+  });
+
+  it('a reconnecting device re-sends relay-only state after restart', async () => {
+    const keys = testKeys();
+    let persistenceAvailable = false;
+    class OutageKapi extends MemoryKapi {
+      override async store(
+        nodeId: string,
+        state: Uint8Array,
+        editors: Parameters<MemoryKapi['store']>[2],
+      ): Promise<void> {
+        if (!persistenceAvailable) throw new Error('injected persistence outage');
+        await super.store(nodeId, state, editors);
+      }
+    }
+    const kapi = new OutageKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const first = await startTestServer({
+      kapi,
+      keys,
+      shutdownStoreWaitMs: 25,
+    });
+    running.add(first);
+    const device = await openClient(first.url, DOC_A, pass(keys, DOC_A));
+    device.doc.getText('content').insert(0, 'kept by the device');
+    await waitFor(() => !device.provider.hasUnsyncedChanges, 'relay did not acknowledge edit');
+    device.provider.destroy();
+    running.delete(first);
+    await first.stop();
+    expect(kapi.text(DOC_A)).toBe('');
+
+    persistenceAvailable = true;
+    const restarted = await startTestServer({ kapi, keys });
+    running.add(restarted);
+    const reconnected = await openClient(
+      restarted.url,
+      DOC_A,
+      pass(keys, DOC_A),
+      { doc: device.doc },
+    );
+    await kapi.waitForStores(1);
+
+    expect(kapi.text(DOC_A)).toBe('kept by the device');
+    reconnected.provider.destroy();
+  });
+
+  it('shutdown drains an in-flight load and never admits it afterwards', async () => {
+    const keys = testKeys();
+    let releaseLoad!: () => void;
+    let loadStarted!: () => void;
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    const loadObserved = new Promise<void>((resolve) => { loadStarted = resolve; });
+    class WaitingLoadKapi extends MemoryKapi {
+      override async load(nodeId: string): Promise<Uint8Array | null> {
+        loadStarted();
+        await loadGate;
+        return super.load(nodeId);
+      }
+    }
+    const kapi = new WaitingLoadKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    let synced = false;
+    const provider = new HocuspocusProvider({
+      url: server.url,
+      name: DOC_A,
+      token: pass(keys, DOC_A),
+      document: new Y.Doc(),
+      awareness: null,
+      WebSocketPolyfill: WebSocket,
+      maxAttempts: 1,
+      onSynced: () => { synced = true; },
+    } as HocuspocusProviderConfiguration);
+    await loadObserved;
+    running.delete(server);
+    let stopped = false;
+    const stopping = server.stop().then(() => { stopped = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(false);
+
+    releaseLoad();
+    await stopping;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(synced).toBe(false);
+    expect(kapi.stores).toHaveLength(0);
+    provider.destroy();
   });
 
   it('logs and cleans up a first store that outlives the shutdown deadline', async () => {

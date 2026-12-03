@@ -14,7 +14,7 @@ import {
   InternalUnavailableError,
   type KickKind,
 } from './internal.js';
-import type { Editor, Kapi } from './kapi.js';
+import { KapiError, type Editor, type Kapi } from './kapi.js';
 import { log } from './logger.js';
 import type { PassClaims, PassVerifier } from './passes.js';
 
@@ -71,12 +71,18 @@ interface PendingStore {
   unloadAfterRecovery: boolean;
 }
 
+interface Denial {
+  expiresAt: number;
+  generation: number;
+}
+
 const EXPIRED = { code: 4408, reason: 'pass-expired' } as const;
 const KICKED = { code: 4403, reason: 'access-revoked' } as const;
 const MAX_TIMER_MS = 2_147_483_647;
 const STORE_RETRY_INITIAL_MS = 1_000;
 const STORE_RETRY_MAX_MS = 60_000;
 const SHUTDOWN_STORE_WAIT_MS = 10_000;
+const KICK_DENY_SECONDS = 300;
 
 export function createSyncServer(
   config: SyncConfig,
@@ -92,25 +98,47 @@ export function createSyncServer(
   const pendingAdmissions = new Map<string, PendingAdmission>();
   const revokedAdmissions = new Set<string>();
   const pendingStores = new Map<string, PendingStore>();
+  const denied = {
+    session: new Map<string, Denial>(),
+    user: new Map<string, Denial>(),
+    node: new Map<string, Denial>(),
+  };
   let editorVersion = 0;
   let admissionVersion = 0;
+  let denialVersion = 0;
   let destroyed = false;
   let shutdownDeadlineReached = false;
   let destroyPromise: Promise<void> | undefined;
+  let pendingLoads = 0;
   const pendingStoreWaiters = new Set<() => void>();
+  const pendingLoadWaiters = new Set<() => void>();
 
   const publicServer = new Server<SyncContext>({
     port: config.port,
     address: config.host,
     quiet: true,
     stopOnSignals: false,
-    debounce: 2_000,
-    maxDebounce: 10_000,
+    debounce: 1_000,
+    maxDebounce: 3_000,
     onAuthenticate: async ({ documentName, token, connectionConfig }) => {
-      if (!ID_PATTERN.test(documentName)) throw null;
+      if (destroyed || !ID_PATTERN.test(documentName)) throw null;
       let claims: PassClaims;
       try {
         claims = await deps.verifier.verify(token, documentName);
+        if (destroyed) throw null;
+        const priorNodeDenial = nodeDenialGeneration(claims.doc);
+        const validatedMode = await deps.kapi.validatePass({
+          sid: claims.sid,
+          sub: claims.sub,
+          doc: claims.doc,
+          mode: claims.mode,
+        });
+        retirePriorNodeDenial(claims.doc, priorNodeDenial);
+        if (destroyed || isDenied(claims)) throw null;
+        claims = {
+          ...claims,
+          mode: claims.mode === 'read' || validatedMode === 'read' ? 'read' : 'edit',
+        };
       } catch {
         throw null;
       }
@@ -139,6 +167,7 @@ export function createSyncServer(
       const revoked = admission?.revoked === true || isRevoked(context);
       if (
         !completeContext(context)
+        || destroyed
         || revoked
         || closedConnections.has(connection)
       ) {
@@ -149,38 +178,85 @@ export function createSyncServer(
       schedule(connection, context.exp);
     },
     onTokenSync: async ({ token, documentName, context, connection, connectionConfig }) => {
+      let claims: PassClaims;
       try {
-        const claims = await deps.verifier.verify(token, documentName);
-        if (!connectionIsActive(connection, context)) return;
-        if (claims.sub !== context.userId || claims.sid !== context.sessionId) {
-          terminate(connection, EXPIRED);
-          return;
-        }
-
-        const readOnly = connection.readOnly || claims.mode === 'read';
-        connection.readOnly = readOnly;
-        connectionConfig.readOnly = readOnly;
-        connection.context = {
-          ...connection.context,
-          mode: readOnly ? 'read' : 'edit',
-          exp: claims.exp,
-        };
-        schedule(connection, claims.exp);
-        return { mode: connection.context.mode, exp: claims.exp };
+        claims = await deps.verifier.verify(token, documentName);
       } catch {
         if (!connectionIsActive(connection, context)) return;
         terminate(connection, EXPIRED);
         return;
       }
+      if (destroyed) {
+        if (connectionIsActive(connection, context)) terminate(connection, EXPIRED);
+        return;
+      }
+      let validatedMode: 'read' | 'edit';
+      const priorNodeDenial = nodeDenialGeneration(claims.doc);
+      try {
+        validatedMode = await deps.kapi.validatePass({
+          sid: claims.sid,
+          sub: claims.sub,
+          doc: claims.doc,
+          mode: claims.mode,
+        });
+        retirePriorNodeDenial(claims.doc, priorNodeDenial);
+      } catch (error) {
+        if (!connectionIsActive(connection, context)) return;
+        terminate(
+          connection,
+          error instanceof KapiError && error.status === 403 ? KICKED : EXPIRED,
+        );
+        return;
+      }
+      if (destroyed) {
+        if (connectionIsActive(connection, context)) terminate(connection, EXPIRED);
+        return;
+      }
+      if (!connectionIsActive(connection, context)) return;
+      if (isDenied(claims)) {
+        terminate(connection, KICKED);
+        return;
+      }
+      if (claims.sub !== context.userId || claims.sid !== context.sessionId) {
+        terminate(connection, EXPIRED);
+        return;
+      }
+
+      const readOnly = connection.readOnly
+        || claims.mode === 'read'
+        || validatedMode === 'read';
+      connection.readOnly = readOnly;
+      connectionConfig.readOnly = readOnly;
+      connection.context = {
+        ...connection.context,
+        mode: readOnly ? 'read' : 'edit',
+        exp: claims.exp,
+      };
+      schedule(connection, claims.exp);
+      return { mode: connection.context.mode, exp: claims.exp };
     },
     onLoadDocument: async ({ documentName, context }) => {
-      if (!context.internal && (context.exp === undefined || context.exp <= deps.now())) throw null;
+      if (
+        destroyed
+        || (!context.internal && (context.exp === undefined || context.exp <= deps.now()))
+      ) throw null;
       let state: Uint8Array | null;
+      pendingLoads += 1;
       try {
         state = await deps.kapi.load(documentName);
       } catch (error) {
         forgetAdmission(context.admissionId);
         log('document_load_failed', { node_id: documentName, error: errorName(error) });
+        throw null;
+      } finally {
+        pendingLoads -= 1;
+        if (pendingLoads === 0) {
+          for (const resolve of pendingLoadWaiters) resolve();
+          pendingLoadWaiters.clear();
+        }
+      }
+      if (destroyed) {
+        forgetAdmission(context.admissionId);
         throw null;
       }
       if (state === null) {
@@ -194,6 +270,7 @@ export function createSyncServer(
       return state.length === 0 ? undefined : state;
     },
     beforeHandleMessage: async ({ connection, context }) => {
+      if (destroyed) throw EXPIRED;
       if (!connectionIsActive(connection, context)) {
         if (isRevoked(context)) terminate(connection, KICKED);
         throw KICKED;
@@ -369,6 +446,11 @@ export function createSyncServer(
     return new Promise((resolve) => pendingStoreWaiters.add(resolve));
   }
 
+  function waitForPendingLoads(): Promise<void> {
+    if (pendingLoads === 0) return Promise.resolve();
+    return new Promise((resolve) => pendingLoadWaiters.add(resolve));
+  }
+
   function notifyPendingStoreWaiters(): void {
     if (pendingStores.size > 0) return;
     for (const resolve of pendingStoreWaiters) resolve();
@@ -402,7 +484,8 @@ export function createSyncServer(
     connection: Connection<SyncContext>,
     context: SyncContext,
   ): boolean {
-    return !closedConnections.has(connection)
+    return !destroyed
+      && !closedConnections.has(connection)
       && connection.document.hasConnection(connection)
       && !isRevoked(context);
   }
@@ -446,6 +529,7 @@ export function createSyncServer(
   }
 
   function kick(kind: KickKind, id: string): number {
+    rememberDenied(kind, id);
     const matches: Connection<SyncContext>[] = [];
     const matchedAdmissions = new Set<string>();
     for (const document of publicServer.hocuspocus.documents.values()) {
@@ -481,6 +565,43 @@ export function createSyncServer(
     return closed;
   }
 
+  function rememberDenied(kind: KickKind, id: string): void {
+    pruneDenied();
+    denied[kind].set(id, {
+      expiresAt: deps.now() + KICK_DENY_SECONDS,
+      generation: ++denialVersion,
+    });
+  }
+
+  function nodeDenialGeneration(nodeId: string): number | undefined {
+    pruneDenied();
+    return denied.node.get(nodeId)?.generation;
+  }
+
+  function retirePriorNodeDenial(nodeId: string, generation: number | undefined): void {
+    if (generation === undefined) return;
+    if (denied.node.get(nodeId)?.generation === generation) denied.node.delete(nodeId);
+  }
+
+  function isDenied(value: PassClaims | SyncContext): boolean {
+    pruneDenied();
+    const sessionId = 'sid' in value ? value.sid : value.sessionId;
+    const userId = 'sub' in value ? value.sub : value.userId;
+    const nodeId = 'doc' in value ? value.doc : undefined;
+    return (sessionId !== undefined && denied.session.has(sessionId))
+      || (userId !== undefined && denied.user.has(userId))
+      || (nodeId !== undefined && denied.node.has(nodeId));
+  }
+
+  function pruneDenied(): void {
+    const now = deps.now();
+    for (const values of Object.values(denied)) {
+      for (const [id, denial] of values) {
+        if (denial.expiresAt <= now) values.delete(id);
+      }
+    }
+  }
+
   function terminate(
     connection: Connection<SyncContext>,
     event: { code: number; reason: string },
@@ -497,6 +618,7 @@ export function createSyncServer(
   }
 
   async function replaceText(nodeId: string, text: string): Promise<string> {
+    if (destroyed) throw new InternalUnavailableError();
     const direct = await publicServer.hocuspocus
       .openDirectConnection(nodeId, { internal: true })
       .catch(() => { throw new InternalNotFoundError(); });
@@ -528,8 +650,40 @@ export function createSyncServer(
     return previousText;
   }
 
+  async function flush(nodeId: string): Promise<string> {
+    if (destroyed) throw new InternalUnavailableError();
+    const direct = await publicServer.hocuspocus
+      .openDirectConnection(nodeId, { internal: true })
+      .catch(() => { throw new InternalNotFoundError(); });
+    let document: Document | undefined;
+    try {
+      await direct.transact((currentDocument) => {
+        document = currentDocument;
+      });
+      if (document === undefined) throw new Error('flush transaction did not run');
+      const storedDocument = document;
+      let liveText = '';
+      try {
+        await runStoreAttempt(
+          nodeId,
+          storedDocument,
+          () => storedDocument.saveMutex.runExclusive(async () => {
+            liveText = storedDocument.getText(TEXT_KEY).toString();
+            await persistDocument(nodeId, storedDocument);
+          }),
+        );
+      } catch {
+        throw new InternalUnavailableError();
+      }
+      return liveText;
+    } finally {
+      await direct.disconnect({ unloadImmediately: false });
+    }
+  }
+
   const internalServer = createInternalServer(config.internalSocket, config.secret, {
     kick,
+    flush,
     replaceText,
   });
 
@@ -561,6 +715,7 @@ export function createSyncServer(
           runStoreRetry(documentName, pending);
         }
         const publicDestroy = publicServer.destroy();
+        await waitForPendingLoads();
         const completed = await completesWithin(
           Promise.all([internalDestroy, publicDestroy, waitForPendingStores()]).then(() => undefined),
           deps.shutdownStoreWaitMs ?? SHUTDOWN_STORE_WAIT_MS,

@@ -10,6 +10,7 @@ from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
 from knowledge_api.sync.feed_notify import FeedNotifier
+from knowledge_api.sync.feed_store import write_event
 from knowledge_api.sync.models import OpResult, TreeOp
 from knowledge_api.sync.policy import NotVisible, VaultRole
 from knowledge_api.sync.tree import TreeService
@@ -518,6 +519,68 @@ def test_restore_into_missing_parent_goes_to_restored_folder_with_suffix(
     assert restored.node.name == "report (restored 2).md"
 
 
+@pytest.mark.parametrize(
+    ("original", "expected_stem"),
+    [
+        ("a" * 252 + ".md", "a" * 241),
+        ("é" * 126 + ".md", "é" * 120),
+    ],
+)
+def test_restore_collision_truncates_stem_within_utf8_budget(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    original: str,
+    expected_stem: str,
+) -> None:
+    trashed = create(
+        tree,
+        owner,
+        vault,
+        op_number=160,
+        node_number=160,
+        name=original,
+        kind="note",
+    )
+    assert trashed.node is not None
+    apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(161),
+            type="delete",
+            node_id=trashed.node.id,
+            expected_revision=1,
+        ),
+    )
+    collision = create(
+        tree,
+        owner,
+        vault,
+        op_number=162,
+        node_number=162,
+        name=original,
+        kind="note",
+    )
+    assert collision.node is not None
+
+    restored = apply(
+        tree,
+        owner,
+        vault,
+        TreeOp(
+            op_id=hex_id(163),
+            type="restore",
+            node_id=trashed.node.id,
+        ),
+    )
+
+    assert restored.node is not None
+    assert restored.node.name == expected_stem + " (restored).md"
+    assert len(restored.node.name.encode("utf-8")) <= 255
+
+
 def test_feed_returns_events_after_seq_and_reset_when_too_old(
     tree: TreeService,
     owner: str,
@@ -565,7 +628,12 @@ def test_feed_returns_events_after_seq_and_reset_when_too_old(
 
     with database.connect() as conn:
         conn.execute("DELETE FROM feed_events WHERE seq <= ?", (seqs[0],))
-    reset_page = tree.feed(owner, vault, after=seqs[0], limit=500)
+        conn.execute(
+            """UPDATE vault_feed_state
+               SET prune_watermark = ? WHERE vault_id = ?""",
+            (seqs[0], vault),
+        )
+    reset_page = tree.feed(owner, vault, after=0, limit=500)
     assert reset_page.reset is True
 
 
@@ -587,9 +655,12 @@ def test_removed_and_content_feed_events_never_carry_nodes(
     )
     assert note.node is not None
     with database.connect() as conn:
-        conn.execute(
-            "INSERT INTO feed_events(vault_id, node_id, kind, at) VALUES (?, ?, 'note.content', ?)",
-            (vault, note.node.id, format_utc(clock.now())),
+        write_event(
+            conn,
+            vault,
+            note.node.id,
+            "note.content",
+            format_utc(clock.now()),
         )
     apply(
         tree,
@@ -611,6 +682,42 @@ def test_removed_and_content_feed_events_never_carry_nodes(
         "node.removed",
     ]
     assert all(event.node is None for event in page.events)
+
+
+def test_empty_retained_feed_still_resets_stale_cursor_and_tree_keeps_seq(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+) -> None:
+    created = create(
+        tree,
+        owner,
+        vault,
+        op_number=164,
+        node_number=164,
+        name="Pruned.md",
+        kind="note",
+    )
+    assert created.node is not None
+    sequence = tree.get_tree(owner, vault).seq
+    with database.connect() as connection:
+        connection.execute(
+            "DELETE FROM feed_events WHERE vault_id = ?",
+            (vault,),
+        )
+        connection.execute(
+            """UPDATE vault_feed_state
+               SET prune_watermark = sequence
+               WHERE vault_id = ?""",
+            (vault,),
+        )
+
+    page = tree.feed(owner, vault, after=0)
+
+    assert page.events == []
+    assert page.reset is True
+    assert tree.get_tree(owner, vault).seq == sequence
 
 
 def test_publish_is_called_after_commit_not_before(

@@ -238,21 +238,48 @@ def test_concurrent_states_from_two_clients_merge(
     assert docs.current_text(note) in {"root left right", "root right left"}
 
 
-def test_store_for_trashed_folder_or_unknown_node_is_refused(
+def test_delayed_store_after_trash_is_present_when_note_is_restored(
     docs: DocumentService,
     database: Database,
     clock: FakeClock,
     owner: str,
-    trashed_note: str,
+    note: str,
+    editor: Editor,
+) -> None:
+    # The relay accepted this state while the note was live, but its debounced
+    # Python store does not arrive until after the tree operation trashes it.
+    accepted_state = client_doc(note, "accepted before trash")
+    now = format_utc(clock.now())
+    with database.connect() as connection:
+        connection.execute(
+            """UPDATE nodes SET deleted_at = ?, purge_after = ? WHERE id = ?""",
+            (now, now, note),
+        )
+
+    assert docs.store(note, accepted_state, [editor]) is True
+    assert docs.load(note) is None
+    with database.connect() as connection:
+        connection.execute(
+            """UPDATE nodes
+               SET deleted_at = NULL, purge_after = NULL
+               WHERE id = ?""",
+            (note,),
+        )
+    assert docs.current_text(note) == "accepted before trash"
+
+
+def test_store_refuses_folder_or_unknown_node(
+    docs: DocumentService,
+    database: Database,
+    clock: FakeClock,
+    owner: str,
     editor: Editor,
 ) -> None:
     _insert_node(database, clock, FOLDER_ID, VAULT_ID, kind="folder")
     state = client_doc(NOTE_ID, "secret")
 
-    assert docs.store(trashed_note, state, [editor]) is False
     assert docs.store(FOLDER_ID, state, [editor]) is False
     assert docs.store("ff" * 16, state, [editor]) is False
-    assert docs.load(trashed_note) is None
     assert docs.load(FOLDER_ID) is None
     assert docs.load("ff" * 16) is None
 

@@ -34,6 +34,7 @@ describe('internal Unix socket', () => {
     const secret = randomBytes(32);
     const internal = createInternalServer(socketPath, secret, {
       kick: () => 0,
+      flush: async () => '',
       replaceText: async () => '',
     });
     try {
@@ -57,6 +58,7 @@ describe('internal Unix socket', () => {
     });
     const attempted = createInternalServer(socketPath, randomBytes(32), {
       kick: () => 0,
+      flush: async () => '',
       replaceText: async () => '',
     });
     try {

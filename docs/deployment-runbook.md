@@ -427,6 +427,11 @@ all take their files from there. If a release is bad, publish a fixed higher ver
   warning `kick delivery pending` with counts only and retries in the background. In that degraded mode, if Python
   cannot reach the sync server, a revoked device can keep an already-live connection for at most one pass lifetime
   (**300 seconds**); delivery duplicates are harmless.
+- **Live-edit durability boundary**: a relay acknowledgement means the update reached the relay and connected Yjs
+  replicas. The relay calls Python after a 1-second debounce and at least every 3 seconds during continuous edits.
+  Each device keeps its own durable Yjs state; after a relay restart, state-vector synchronization re-sends any
+  update that the relay acknowledged but had not yet stored through Python. The relay intentionally has no local
+  journal, so investigate repeated Python-store failures promptly even though connected devices retain the state.
 - **Backup**: back up the entire `/srv/prod/data/akashic-records` directory, including `akashic.db`, `blobs/`, and
   legacy `tokens.json`, with a SQLite-consistent backup while the services are stopped or through SQLite's backup
   API. `akashic.db` contains accounts, audit data, document CRDT state, and version metadata; `blobs/` contains the

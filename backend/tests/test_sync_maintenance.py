@@ -13,6 +13,7 @@ from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
 from knowledge_api.sync.blobs import BlobStore, LocalBlobStore
 from knowledge_api.sync.documents import DocumentService, Editor
+from knowledge_api.sync.feed_store import write_event
 from knowledge_api.sync.maintenance import run_maintenance
 from tests.conftest import FakeClock
 
@@ -464,10 +465,12 @@ def test_tree_ops_and_feed_events_expire_only_when_older_than_cutoff(
             ("boundary", timedelta(days=30)),
             ("recent", timedelta(days=1)),
         ]:
-            conn.execute(
-                """INSERT INTO feed_events(vault_id, node_id, kind, at)
-                   VALUES (?, ?, 'note.content', ?)""",
-                (VAULT_ID, node_id, format_utc(now - age)),
+            write_event(
+                conn,
+                VAULT_ID,
+                node_id,
+                "note.content",
+                format_utc(now - age),
             )
 
     report = run_maintenance(database, blobs, clock)
