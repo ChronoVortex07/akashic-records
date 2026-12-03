@@ -1,6 +1,6 @@
 import { newId } from '@akashic-records/sync-shared';
 
-import type { VaultAdapter } from './adapter';
+import type { LocalEntry, VaultAdapter } from './adapter';
 import type { NodeKind, NodeView, TreeSnapshot } from './contract';
 import type { DocManager } from './docs';
 import {
@@ -23,6 +23,13 @@ import type { TreeSync } from './tree';
 export interface LocalNoteInfo {
   path: string;
   sha256: string;
+  kind?: LocalEntry['kind'];
+}
+
+export interface LocalPathInfo {
+  path: string;
+  sha256?: string;
+  kind?: LocalEntry['kind'];
 }
 
 export interface BindingPath {
@@ -43,6 +50,8 @@ export interface BindingPlan {
   localOnly: BindingPath[];
   serverOnly: BindingPath[];
   notSynced: BindingPath[];
+  /** Every non-excluded local path, including reservation-only folders and non-note files. */
+  reservedLocalPaths: string[];
 }
 
 export interface BindingProgress {
@@ -72,20 +81,29 @@ interface BindingWork {
   entry: BindingPath;
 }
 
-/** Lists and hashes only syncable notes, excluding the configured Obsidian directory before reads. */
-export async function inventoryLocalNotes(adapter: VaultAdapter): Promise<LocalNoteInfo[]> {
+/** Lists every reservable path but hashes only syncable notes. */
+export async function inventoryLocalNotes(adapter: VaultAdapter): Promise<LocalPathInfo[]> {
   const entries = await adapter.list();
-  return Promise.all(entries
-    .filter((entry) => classify(entry.path, entry.kind, adapter.configDir) === 'note')
-    .map(async (entry) => ({
+  const inventory: Array<Promise<LocalPathInfo>> = [];
+  for (const entry of entries) {
+    const classification = classify(entry.path, entry.kind, adapter.configDir);
+    if (classification === 'excluded') continue;
+    if (classification !== 'note') {
+      inventory.push(Promise.resolve({ path: entry.path, kind: entry.kind }));
+      continue;
+    }
+    inventory.push(adapter.readText(entry.path).then(async (text) => ({
       path: entry.path,
-      sha256: await sha256(await adapter.readText(entry.path)),
+      kind: entry.kind,
+      sha256: await sha256(text),
     })));
+  }
+  return Promise.all(inventory);
 }
 
 /** Compares local note hashes with the server tree using server-compatible path equality. */
 export function planBinding(
-  local: LocalNoteInfo[],
+  local: LocalPathInfo[],
   server: TreeSnapshot,
   configDir: string,
 ): BindingPlan {
@@ -95,21 +113,25 @@ export function planBinding(
     localOnly: [],
     serverOnly: [],
     notSynced: [],
+    reservedLocalPaths: [],
   };
   const localIndex = new PathIndex();
   const localById = new Map<string, LocalNoteInfo>();
   const matchedLocalIds = new Set<string>();
-  const candidates = new Map<string, Array<{ id: string; note: LocalNoteInfo }>>();
+  const candidates = new Map<string, Array<{ id: string; entry: LocalPathInfo }>>();
 
-  local.forEach((note, index) => {
-    if (classify(note.path, 'file', configDir) !== 'note') {
-      plan.notSynced.push(localPath(note));
+  local.forEach((entry, index) => {
+    const kind = entry.kind ?? 'file';
+    const classification = classify(entry.path, kind, configDir);
+    if (classification === 'excluded') {
+      plan.notSynced.push(localPath(entry));
       return;
     }
+    plan.reservedLocalPaths.push(entry.path);
     const id = `local:${index}`;
-    const key = pathKey(note.path);
+    const key = pathKey(entry.path);
     const group = candidates.get(key) ?? [];
-    group.push({ id, note });
+    group.push({ id, entry });
     candidates.set(key, group);
   });
 
@@ -117,14 +139,20 @@ export function planBinding(
   for (const [key, group] of candidates) {
     if (group.length > 1) {
       duplicateKeys.add(key);
-      for (const { note } of group) {
-        plan.notSynced.push({ ...localPath(note), reason: 'duplicate-name' });
+      for (const { entry } of group) {
+        plan.notSynced.push({ ...localPath(entry), reason: 'duplicate-name' });
       }
       continue;
     }
     const candidate = group[0]!;
-    localIndex.set(candidate.id, candidate.note.path);
-    localById.set(candidate.id, candidate.note);
+    const kind = candidate.entry.kind ?? 'file';
+    if (classify(candidate.entry.path, kind, configDir) !== 'note' || candidate.entry.sha256 === undefined) {
+      if (kind === 'file') plan.notSynced.push(localPath(candidate.entry));
+      continue;
+    }
+    const note: LocalNoteInfo = { path: candidate.entry.path, sha256: candidate.entry.sha256, kind };
+    localIndex.set(candidate.id, note.path);
+    localById.set(candidate.id, note);
   }
 
   for (const resolved of resolveServerPaths(server.nodes)) {
@@ -300,6 +328,7 @@ async function importDifferingNote(
         reservedPaths: journal.reservedPaths,
         ordinal: journal.ordinal,
       },
+      deps.afterAwait,
     ), deps, 'conflict-linked');
     if (linked === null) throw new Error(`Could not link conflict copy: ${journal.conflictPath}`);
     journal = { ...journal, conflictPath: linked.path };
@@ -416,7 +445,7 @@ function planWork(plan: BindingPlan): BindingWork[] {
 }
 
 function bindingPaths(plan: BindingPlan, journals: readonly BindingJournalEntry[]): string[] {
-  const paths = new Set<string>();
+  const paths = new Set<string>(plan.reservedLocalPaths);
   const categories: BindingPath[][] = [
     plan.identical,
     plan.differ,
@@ -503,8 +532,13 @@ function rawChildPath(parent: string, name: string): string {
   return parent === '' ? name : `${parent}/${name}`;
 }
 
-function localPath(note: LocalNoteInfo): BindingPath {
-  return { path: note.path, kind: 'note', sha256: note.sha256 };
+function localPath(entry: LocalPathInfo): BindingPath {
+  const kind = entry.kind === 'folder'
+    ? 'folder'
+    : entry.sha256 === undefined ? 'file' : 'note';
+  const path: BindingPath = { path: entry.path, kind };
+  if (entry.sha256 !== undefined) path.sha256 = entry.sha256;
+  return path;
 }
 
 function serverPath(resolved: ResolvedServerNode): BindingPath {

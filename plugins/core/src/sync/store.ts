@@ -35,10 +35,17 @@ export interface BindingConflictRetry {
   ordinal: number;
 }
 
+export interface PendingNameTakenRecovery {
+  fromPath: string;
+  serverNode: NodeView;
+  stage: 'rename-planned' | 'local-renamed';
+}
+
 export type QueuedOp = TreeOp & {
   retryCount?: number;
   originPath?: string;
   bindingConflict?: BindingConflictRetry;
+  pendingNameTaken?: PendingNameTakenRecovery;
 };
 
 export interface DeferredRemote {
@@ -153,6 +160,7 @@ interface QueueRecord {
   retry_count?: number;
   origin_path?: string;
   binding_conflict?: BindingConflictRetry;
+  pending_name_taken?: PendingNameTakenRecovery;
 }
 
 type DeferredRecord = DeferredRemote;
@@ -214,10 +222,14 @@ class IndexedDbLocalStore implements LocalStore {
       if (record.binding_conflict !== undefined && !isBindingConflictRetry(record.binding_conflict)) {
         throw invalidStoredValue('operation queue');
       }
+      if (record.pending_name_taken !== undefined && !isPendingNameTakenRecovery(record.pending_name_taken)) {
+        throw invalidStoredValue('operation queue');
+      }
       const queued: QueuedOp = operation.value;
       if (record.retry_count !== undefined) queued.retryCount = record.retry_count;
       if (record.origin_path !== undefined) queued.originPath = record.origin_path;
       if (record.binding_conflict !== undefined) queued.bindingConflict = record.binding_conflict;
+      if (record.pending_name_taken !== undefined) queued.pendingNameTaken = record.pending_name_taken;
       operations.push(queued);
     }
     return operations;
@@ -291,11 +303,12 @@ class IndexedDbLocalStore implements LocalStore {
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
     for (const opId of mutation.dequeueOpIds ?? []) deleteQueued(queue, opId);
     for (const operation of mutation.enqueueOps ?? []) {
-      const { retryCount, originPath, bindingConflict, ...op } = operation;
+      const { retryCount, originPath, bindingConflict, pendingNameTaken, ...op } = operation;
       const record: QueueRecord = { op_id: op.op_id, op };
       if (retryCount !== undefined) record.retry_count = retryCount;
       if (originPath !== undefined) record.origin_path = originPath;
       if (bindingConflict !== undefined) record.binding_conflict = bindingConflict;
+      if (pendingNameTaken !== undefined) record.pending_name_taken = pendingNameTaken;
       queue.add(record);
     }
     for (const record of mutation.putDeferred ?? []) deferred.put(record);
@@ -502,6 +515,13 @@ function isBindingConflictRetry(value: unknown): value is BindingConflictRetry {
     typeof value.deviceLabel === 'string' &&
     Array.isArray(value.reservedPaths) && value.reservedPaths.every((path) => typeof path === 'string') &&
     typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1;
+}
+
+function isPendingNameTakenRecovery(value: unknown): value is PendingNameTakenRecovery {
+  if (!isObject(value)) return false;
+  const serverNode = parseNodeView(value.serverNode);
+  return typeof value.fromPath === 'string' && serverNode.ok &&
+    (value.stage === 'rename-planned' || value.stage === 'local-renamed');
 }
 
 function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {

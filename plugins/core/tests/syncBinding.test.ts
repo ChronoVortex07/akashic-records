@@ -120,6 +120,7 @@ describe('binding plan', () => {
   it('excludes the configured Obsidian directory before inventory reads or hashes files', async () => {
     const adapter = new MemoryVault({
       '.config/plugins/example/README.md': 'plugin documentation',
+      'Folder/asset.pdf': 'binary stand-in',
       'Visible.md': 'visible',
     }, '.config');
 
@@ -132,9 +133,18 @@ describe('binding plan', () => {
 
     expect(paths(plan.localOnly)).toEqual(['Visible.md']);
     expect(paths(directPlan.notSynced)).toEqual(['.config/plugins/example/README.md']);
+    expect(plan.reservedLocalPaths).toEqual(expect.arrayContaining([
+      'Folder',
+      'Folder/asset.pdf',
+      'Visible.md',
+    ]));
     expect(adapter.calls).not.toContainEqual({
       method: 'readText',
       path: '.config/plugins/example/README.md',
+    });
+    expect(adapter.calls).not.toContainEqual({
+      method: 'readText',
+      path: 'Folder/asset.pdf',
     });
   });
 });
@@ -278,11 +288,88 @@ describe('binding import', () => {
     expect(await storedText(second.store, created.id)).toBe('hello');
   }, 15_000);
 
+  it('binds two devices with the same differing file and a fresh second run creates no duplicate copy', async () => {
+    const server = await makeServer();
+    const serverText = 'server version';
+    const localText = 'same local version';
+    const api = new MemoryTreeApi(server, [
+      node(DIFFER_ID, 'Shared.md', 'note', await sha256(serverText)),
+    ]);
+    putServerText(server, DIFFER_ID, serverText);
+
+    const laptopVault = new MemoryVault({ 'Shared.md': localText });
+    const laptop = await makeEngine(server, laptopVault, api, 'Laptop');
+    const laptopPlan = planBinding(
+      await inventoryLocalNotes(laptopVault),
+      api.snapshot(),
+      laptopVault.configDir,
+    );
+    await collect(applyBinding(laptopPlan, {
+      tree: laptop.tree,
+      docs: laptop.docs,
+      adapter: laptopVault,
+      store: laptop.store,
+      deviceName: 'Laptop',
+    }));
+    const laptopCopy = api.snapshot().nodes.find(({ name }) => name === 'Shared (from Laptop).md');
+    if (laptopCopy === undefined) throw new Error('laptop conflict copy was not created');
+    api.setHash(laptopCopy.id, await sha256(localText));
+
+    const phoneVault = new MemoryVault({ 'Shared.md': localText });
+    const phone = await makeEngine(server, phoneVault, api, 'Phone');
+    const phonePlan = planBinding(
+      await inventoryLocalNotes(phoneVault),
+      api.snapshot(),
+      phoneVault.configDir,
+    );
+    await collect(applyBinding(phonePlan, {
+      tree: phone.tree,
+      docs: phone.docs,
+      adapter: phoneVault,
+      store: phone.store,
+      deviceName: 'Phone',
+    }));
+
+    await expect(phoneVault.readText('Shared.md')).resolves.toBe(serverText);
+    await expect(phoneVault.readText('Shared (from Laptop).md')).resolves.toBe(localText);
+    await expect(phoneVault.readText('Shared (from Phone).md')).resolves.toBe(localText);
+    const phoneCopy = api.snapshot().nodes.find(({ name }) => name === 'Shared (from Phone).md');
+    if (phoneCopy === undefined) throw new Error('phone conflict copy was not created');
+    api.setHash(phoneCopy.id, await sha256(localText));
+
+    const operationsBeforeFreshRun = api.operations.length;
+    phoneVault.calls.splice(0);
+    const freshPlan = planBinding(
+      await inventoryLocalNotes(phoneVault),
+      api.snapshot(),
+      phoneVault.configDir,
+    );
+    expect(freshPlan.differ).toEqual([]);
+    expect(paths(freshPlan.identical).sort()).toEqual([
+      'Shared (from Laptop).md',
+      'Shared (from Phone).md',
+      'Shared.md',
+    ]);
+
+    await collect(applyBinding(freshPlan, {
+      tree: phone.tree,
+      docs: phone.docs,
+      adapter: phoneVault,
+      store: phone.store,
+      deviceName: 'Phone',
+    }));
+
+    expect(api.operations).toHaveLength(operationsBeforeFreshRun);
+    expect(phoneVault.calls.filter(({ method }) => method === 'rename')).toEqual([]);
+    expect(api.snapshot().nodes.filter(({ name }) => name === 'Shared (from Laptop).md')).toHaveLength(1);
+    expect(api.snapshot().nodes.filter(({ name }) => name === 'Shared (from Phone).md')).toHaveLength(1);
+  }, 30_000);
+
   it('sanitizes and bounds device labels and reserves normalized local and server names', async () => {
     expect(sanitizeDeviceLabel('   ')).toBe('this device');
     const server = await makeServer();
     const serverHash = await sha256('server');
-    const existing = 'Cafe\u0301 (FROM phone-work---).MD';
+    const existingFolder = 'Cafe\u0301 (FROM phone-work---).MD';
     const initialNodes = [
       node(DIFFER_ID, 'Caf\u00e9.md', 'note', serverHash),
       node(RACE_ID, 'Long.md', 'note', serverHash),
@@ -291,12 +378,12 @@ describe('binding import', () => {
     putServerText(server, RACE_ID, 'server');
     const adapter = new MemoryVault({
       'Caf\u00e9.md': 'local',
-      [existing]: 'existing collision',
+      [`${existingFolder}/asset.pdf`]: 'reservation only',
       'Long.md': 'local',
     });
     const api = new MemoryTreeApi(server, initialNodes);
     const engine = await makeEngine(server, adapter, api, ' Phone/Work:*? ');
-    const plan = planBinding(await localInfo(adapter, ['Caf\u00e9.md', existing, 'Long.md']), api.snapshot(), adapter.configDir);
+    const plan = planBinding(await inventoryLocalNotes(adapter), api.snapshot(), adapter.configDir);
 
     await collect(applyBinding(plan, {
       tree: engine.tree,
@@ -362,6 +449,23 @@ describe('binding import', () => {
       'conflict-checked',
       'local-renamed',
       'rename-recorded',
+      'conflict-tree-ready',
+      'conflict-tree-created',
+      'conflict-tree-name-candidate-checked',
+      'conflict-tree-name-allocated',
+      'conflict-tree-name-intent-recorded',
+      'conflict-tree-name-source-checked',
+      'conflict-tree-name-target-checked',
+      'conflict-tree-name-local-renamed',
+      'conflict-tree-name-rename-recorded',
+      'conflict-tree-name-placeholder-checked',
+      'conflict-tree-name-placeholder-created',
+      'conflict-tree-name-server-stat',
+      'conflict-tree-name-commit-recorded',
+      'conflict-tree-name-hook-replayed',
+      'conflict-tree-name-recovery-complete',
+      'conflict-tree-flushed',
+      'conflict-tree-queue-read',
       'conflict-linked',
       'conflict-attached',
       'conflict-recorded',
@@ -383,6 +487,8 @@ describe('binding import', () => {
         api.snapshot(),
         adapter.configDir,
       );
+      api.addNode(node(RACE_ID, 'Different (from Phone).md', 'note', await sha256('other device')));
+      putServerText(server, RACE_ID, 'other device');
       let injected = false;
 
       await expect(collect(applyBinding(plan, {
@@ -400,6 +506,7 @@ describe('binding import', () => {
       }))).rejects.toThrow(`interrupted after ${checkpoint}`);
       expect(injected).toBe(true);
 
+      engine.tree = makeTree(engine.api, engine.store, engine.adapter, engine.docs, 'Phone');
       await collect(applyBinding(plan, {
         tree: engine.tree,
         docs: engine.docs,
@@ -409,20 +516,21 @@ describe('binding import', () => {
       }));
 
       await expect(adapter.readText('Different.md')).resolves.toBe('server version');
-      await expect(adapter.readText('Different (from Phone).md')).resolves.toBe('phone version');
+      await expect(adapter.readText('Different (from Phone).md')).resolves.toBe('other device');
+      await expect(adapter.readText('Different (from Phone 2).md')).resolves.toBe('phone version');
       const journal = await engine.store.bindingJournal();
       expect(journal).toContainEqual(expect.objectContaining({
         action: 'differ',
         stage: 'done',
         path: 'Different.md',
-        conflictPath: 'Different (from Phone).md',
+        conflictPath: 'Different (from Phone 2).md',
       }));
       const nodes = await engine.store.nodes();
       expect(nodes.filter(({ path }) => path === 'Different.md')).toHaveLength(1);
-      expect(nodes.filter(({ path }) => path === 'Different (from Phone).md')).toHaveLength(1);
-      expect(api.snapshot().nodes.filter(({ name }) => name === 'Different (from Phone).md')).toHaveLength(1);
+      expect(nodes.filter(({ path }) => path === 'Different (from Phone 2).md')).toHaveLength(1);
+      expect(api.snapshot().nodes.filter(({ name }) => name === 'Different (from Phone 2).md')).toHaveLength(1);
     }
-  }, 60_000);
+  }, 120_000);
 });
 
 describe('other sync detection', () => {
@@ -619,7 +727,20 @@ async function makeEngine(
       clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
     },
   });
-  const tree = new TreeSync({
+  const tree = makeTree(api, store, adapter, docs, deviceName);
+  const fixture = { adapter, api, docs, store, tree };
+  engines.push(fixture);
+  return fixture;
+}
+
+function makeTree(
+  api: MemoryTreeApi,
+  store: LocalStore,
+  adapter: MemoryVault,
+  docs: DocManager,
+  deviceName: string,
+): TreeSync {
+  return new TreeSync({
     api,
     store,
     adapter,
@@ -627,9 +748,6 @@ async function makeEngine(
     deviceName,
     docs,
   });
-  const fixture = { adapter, api, docs, store, tree };
-  engines.push(fixture);
-  return fixture;
 }
 
 function node(

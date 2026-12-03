@@ -16,6 +16,7 @@ import type {
   DeferredRemote,
   LocalNode,
   LocalStore,
+  PendingNameTakenRecovery,
   PendingHook,
   QueuedOp,
   TreeMutation,
@@ -51,6 +52,8 @@ interface LocalCreateOptions {
   nodeId: string;
   bindingConflict: BindingConflictRetry;
 }
+
+type AwaitCheckpoint = (completed: string) => void;
 
 /** Reconciles vault paths with one durable tree-state mutation boundary. */
 export class TreeSync {
@@ -130,14 +133,24 @@ export class TreeSync {
     path: string,
     nodeId: string,
     bindingConflict: BindingConflictRetry,
+    afterAwait?: AwaitCheckpoint,
   ): Promise<LocalNode | null> {
-    await this.ensureReady();
+    await treeCheckpoint(this.ensureReady(), afterAwait, 'conflict-tree-ready');
     if (!this.localNodes.has(nodeId)) {
       if (this.index.byPath(path) !== null) return null;
-      await this.createLocal(path, 'note', { nodeId, bindingConflict });
+      await treeCheckpoint(
+        this.createLocal(path, 'note', { nodeId, bindingConflict }),
+        afterAwait,
+        'conflict-tree-created',
+      );
     }
-    await this.flush();
-    const stillQueued = (await this.store.queued()).some((operation) => operation.node_id === nodeId);
+    await treeCheckpoint(this.flush(afterAwait), afterAwait, 'conflict-tree-flushed');
+    const queued = await treeCheckpoint(
+      this.store.queued(),
+      afterAwait,
+      'conflict-tree-queue-read',
+    );
+    const stillQueued = queued.some((operation) => operation.node_id === nodeId);
     return stillQueued ? null : this.localNodes.get(nodeId) ?? null;
   }
 
@@ -162,9 +175,9 @@ export class TreeSync {
     if ((await this.store.deferred()).length > 0) await this.flush();
   }
 
-  flush(): Promise<void> {
+  flush(afterAwait?: AwaitCheckpoint): Promise<void> {
     if (this.flushing !== null) return this.flushing;
-    this.flushing = this.runFlush().finally(() => {
+    this.flushing = this.runFlush(afterAwait).finally(() => {
       this.flushing = null;
     });
     return this.flushing;
@@ -368,7 +381,7 @@ export class TreeSync {
     await this.flush();
   }
 
-  private async runFlush(): Promise<void> {
+  private async runFlush(afterAwait?: AwaitCheckpoint): Promise<void> {
     await this.ensureReady();
     while (true) {
       const queued = await this.store.queued();
@@ -376,6 +389,11 @@ export class TreeSync {
         this.clearRetry();
         await this.drainDeferred();
         return;
+      }
+      const pendingRecovery = queued.find((operation) => operation.pendingNameTaken !== undefined);
+      if (pendingRecovery !== undefined) {
+        await this.resumeNameTakenRecovery(pendingRecovery, afterAwait);
+        continue;
       }
       const batch = queued.slice(0, MAX_BATCH);
       let response: ApplyOpsResponse;
@@ -396,13 +414,17 @@ export class TreeSync {
         if (result.op_id !== operation.op_id) continue;
         const stillQueued = (await this.store.queued()).some((candidate) => candidate.op_id === operation.op_id);
         if (!stillQueued) continue;
-        madeProgress = await this.handleResult(operation, result) || madeProgress;
+        madeProgress = await this.handleResult(operation, result, afterAwait) || madeProgress;
       }
       if (!madeProgress) return;
     }
   }
 
-  private async handleResult(operation: QueuedOp, result: OpResult): Promise<boolean> {
+  private async handleResult(
+    operation: QueuedOp,
+    result: OpResult,
+    afterAwait?: AwaitCheckpoint,
+  ): Promise<boolean> {
     if (result.status === 'ok') {
       await this.acceptSuccess(operation, result.node);
       return true;
@@ -445,7 +467,7 @@ export class TreeSync {
         return true;
       }
       if (operation.kind === 'note' && result.node.kind === 'note') {
-        await this.keepBothNotes(operation, result.node);
+        await this.keepBothNotes(operation, result.node, afterAwait);
         return true;
       }
     }
@@ -592,58 +614,147 @@ export class TreeSync {
     for (const child of children) this.applyNode(child);
   }
 
-  private async keepBothNotes(operation: QueuedOp, serverNote: NodeView): Promise<void> {
+  private async keepBothNotes(
+    operation: QueuedOp,
+    serverNote: NodeView,
+    afterAwait?: AwaitCheckpoint,
+  ): Promise<void> {
     const local = this.localNodes.get(operation.node_id);
     if (local === undefined) {
       await this.store.mutate({ dequeueOpIds: [operation.op_id] });
       return;
     }
     const allocation = operation.bindingConflict === undefined
-      ? { path: await this.availableConflictPath(local.path), ordinal: undefined }
-      : await this.availableBindingConflictPath(operation.bindingConflict);
+      ? {
+          path: await this.availableConflictPath(local.path, afterAwait),
+          ordinal: undefined,
+        }
+      : await this.availableBindingConflictPath(operation.bindingConflict, afterAwait);
+    afterAwait?.('conflict-tree-name-allocated');
     const renamed = allocation.path;
-    await this.adapter.rename(local.path, renamed);
-    if (await this.adapter.stat(local.path) === null) await this.adapter.writeText(local.path, '');
     const conflictCopy = { ...local, path: renamed, name: baseName(renamed) };
-    const serverLocal = await this.localFromView(serverNote, local.path);
     const retry: QueuedOp = {
       ...operation,
       op_id: newId(),
       name: baseName(renamed),
       retryCount: 0,
       originPath: renamed,
+      pendingNameTaken: {
+        fromPath: local.path,
+        serverNode: { ...serverNote },
+        stage: 'rename-planned',
+      },
     };
     if (operation.bindingConflict !== undefined && allocation.ordinal !== undefined) {
       retry.bindingConflict = { ...operation.bindingConflict, ordinal: allocation.ordinal };
     }
     await this.store.mutate({
-      putNodes: [conflictCopy, serverLocal],
+      putNodes: [conflictCopy],
       dequeueOpIds: [operation.op_id],
       enqueueOps: [retry],
-      putPendingHooks: [{ kind: 'noteChangedRemotely', nodeId: serverNote.id }],
     });
     this.applyNode(conflictCopy);
-    this.applyNode(serverLocal);
-    await this.replayPendingHooks();
+    afterAwait?.('conflict-tree-name-intent-recorded');
+    await this.resumeNameTakenRecovery(retry, afterAwait);
+    afterAwait?.('conflict-tree-name-recovery-complete');
   }
 
-  private async availableConflictPath(path: string): Promise<string> {
+  private async resumeNameTakenRecovery(
+    operation: QueuedOp,
+    afterAwait?: AwaitCheckpoint,
+  ): Promise<void> {
+    let active = operation;
+    let pending = requirePendingNameTaken(active);
+    const local = this.localNodes.get(active.node_id);
+    if (local === undefined) throw new Error(`Missing local note for name collision: ${active.node_id}`);
+
+    if (pending.stage === 'rename-planned') {
+      const source = await this.adapter.stat(pending.fromPath);
+      afterAwait?.('conflict-tree-name-source-checked');
+      const target = await this.adapter.stat(local.path);
+      afterAwait?.('conflict-tree-name-target-checked');
+      if (target === null) {
+        if (source === null) throw new Error(`Could not recover conflict note: ${pending.fromPath}`);
+        await this.adapter.rename(pending.fromPath, local.path);
+        afterAwait?.('conflict-tree-name-local-renamed');
+      } else if (source !== null) {
+        throw new Error(`Conflict-copy path became occupied: ${local.path}`);
+      }
+
+      const recorded: QueuedOp = {
+        ...active,
+        op_id: newId(),
+        pendingNameTaken: { ...pending, stage: 'local-renamed' },
+      };
+      await this.store.mutate({
+        dequeueOpIds: [active.op_id],
+        enqueueOps: [recorded],
+      });
+      afterAwait?.('conflict-tree-name-rename-recorded');
+      active = recorded;
+      pending = requirePendingNameTaken(active);
+    }
+
+    const placeholder = await this.adapter.stat(pending.fromPath);
+    afterAwait?.('conflict-tree-name-placeholder-checked');
+    if (placeholder === null) {
+      await this.adapter.writeText(pending.fromPath, '');
+      afterAwait?.('conflict-tree-name-placeholder-created');
+    }
+    const stats = await this.adapter.stat(pending.fromPath);
+    afterAwait?.('conflict-tree-name-server-stat');
+    if (stats === null) throw new Error(`Could not restore server note: ${pending.fromPath}`);
+
+    const serverLocal: LocalNode = {
+      id: pending.serverNode.id,
+      parentId: pending.serverNode.parent_id,
+      name: pending.serverNode.name,
+      kind: pending.serverNode.kind,
+      revision: pending.serverNode.revision,
+      path: pending.fromPath,
+      syncedSha256: pending.serverNode.text_sha256,
+      mtime: stats.mtime,
+      size: stats.size,
+    };
+    const { pendingNameTaken: _pendingNameTaken, ...withoutPending } = active;
+    const finalized: QueuedOp = { ...withoutPending, op_id: newId() };
+    await this.store.mutate({
+      putNodes: [serverLocal],
+      dequeueOpIds: [active.op_id],
+      enqueueOps: [finalized],
+      putPendingHooks: [{ kind: 'noteChangedRemotely', nodeId: pending.serverNode.id }],
+    });
+    this.applyNode(serverLocal);
+    afterAwait?.('conflict-tree-name-commit-recorded');
+    await this.replayPendingHooks();
+    afterAwait?.('conflict-tree-name-hook-replayed');
+  }
+
+  private async availableConflictPath(
+    path: string,
+    afterAwait?: AwaitCheckpoint,
+  ): Promise<string> {
     let counter = 1;
     while (true) {
       const candidate = conflictCopyPath(path, this.deviceName, counter);
-      if (await this.adapter.stat(candidate) === null) return candidate;
+      const available = await this.adapter.stat(candidate) === null;
+      afterAwait?.('conflict-tree-name-candidate-checked');
+      if (available) return candidate;
       counter++;
     }
   }
 
   private async availableBindingConflictPath(
     conflict: BindingConflictRetry,
+    afterAwait?: AwaitCheckpoint,
   ): Promise<{ path: string; ordinal: number }> {
     const reserved = new Set(conflict.reservedPaths.map(pathKey));
     let ordinal = conflict.ordinal + 1;
     while (true) {
       const candidate = conflictCopyPath(conflict.sourcePath, conflict.deviceLabel, ordinal);
-      if (!reserved.has(pathKey(candidate)) && await this.adapter.stat(candidate) === null) {
+      const available = !reserved.has(pathKey(candidate)) && await this.adapter.stat(candidate) === null;
+      afterAwait?.('conflict-tree-name-candidate-checked');
+      if (available) {
         return { path: candidate, ordinal };
       }
       ordinal++;
@@ -940,9 +1051,27 @@ function wireOperation(operation: QueuedOp): TreeOp {
     retryCount: _retryCount,
     originPath: _originPath,
     bindingConflict: _bindingConflict,
+    pendingNameTaken: _pendingNameTaken,
     ...wire
   } = operation;
   return wire;
+}
+
+function requirePendingNameTaken(operation: QueuedOp): PendingNameTakenRecovery {
+  if (operation.pendingNameTaken === undefined) {
+    throw new Error(`Queued operation has no name-collision recovery: ${operation.op_id}`);
+  }
+  return operation.pendingNameTaken;
+}
+
+async function treeCheckpoint<T>(
+  pending: Promise<T>,
+  afterAwait: AwaitCheckpoint | undefined,
+  completed: string,
+): Promise<T> {
+  const value = await pending;
+  afterAwait?.(completed);
+  return value;
 }
 
 function deferredEvent(key: string, event: FeedEvent): DeferredRemote {
