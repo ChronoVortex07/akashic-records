@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Notice, type App, type Setting as ObsidianSetting, type WorkspaceLeaf } from 'obsidian';
 
-import type { SyncStatus } from '../src/sync/engine';
+import type { EngineFilesStatus, SyncStatus } from '../src/sync/engine';
 import type { TreeOp } from '../src/sync/contract';
 import { BindModal, type BindModalHost } from '../src/ui/BindModal';
 import { HistoryModal, type HistoryApi } from '../src/ui/HistoryModal';
@@ -79,6 +79,8 @@ describe('sync settings section', () => {
         notSynced: ['archive.pdf'],
         pendingDocumentUpdates: 0,
         documentFailures: [],
+        files: emptyFilesStatus(),
+        filesSummary: null,
       },
     });
     expect(row.descEl.textContent).toContain('Synced with Personal notes');
@@ -144,7 +146,9 @@ describe('bind modal', () => {
       'Another sync seems to be active in this vault (Obsidian Sync). Turn it off before using Akashic sync, or files may be duplicated.',
     );
     expect(content.children.indexOf(warning)).toBeLessThan(content.children.indexOf(summary));
-    expect(summary.textContent).toBe('1 identical, 1 differ, 1 only on this device, 1 only on the server, 1 not synced');
+    expect(summary.textContent).toBe(
+      '1 identical, 1 differ, 1 only on this device, 1 only on the server, 1 not synced, 0 attachments (matched after binding)',
+    );
 
     const backup = content.settings.find((setting) =>
       setting.nameEl.text === 'Save a zip backup of my notes first');
@@ -231,6 +235,52 @@ describe('bind modal', () => {
 });
 
 describe('version history modal', () => {
+  it('shows file versions with restore actions and no preview', async () => {
+    const api: HistoryApi = {
+      listVersions: vi.fn(async () => ({ versions: [] })),
+      getVersion: vi.fn(async () => ({ text: '' })),
+      restoreVersion: vi.fn(async () => ({ restored: true as const })),
+      listFileVersions: vi.fn(async () => ({ versions: [{
+        id: VERSION_ID,
+        created_at: '2026-12-03T03:00:00Z',
+        reason: 'upload' as const,
+        size: 2_097_152,
+        sha256: 'a'.repeat(64),
+        device_name: 'iPad',
+        author_display_name: 'Alex',
+      }] })),
+      restoreFileVersion: vi.fn(async () => ({ node: {
+        id: NODE_ID,
+        parent_id: null,
+        name: 'scan.pdf',
+        kind: 'file' as const,
+        revision: 1,
+        text_sha256: null,
+        content: null,
+      } })),
+    };
+    const modal = new HistoryModal(
+      {} as App,
+      api,
+      NODE_ID,
+      vi.fn(async () => true),
+      () => true,
+      'file',
+    );
+
+    modal.open();
+    await flush();
+
+    const content = modal.contentEl as unknown as FakeEl;
+    expect(content.settings[0]?.nameEl.text).toContain('iPad · 2 MB · Upload');
+    expect(content.settings.some((setting) => setting.nameEl.text === 'Selected version')).toBe(false);
+    expect(content.find('akashic-history-preview')).toBeUndefined();
+    const restore = content.settings[0]?.controls[0] as unknown as { label: string; handler: () => Promise<void> };
+    expect(restore.label).toBe('Restore');
+    await restore.handler();
+    expect(api.restoreFileVersion).toHaveBeenCalledExactlyOnceWith(NODE_ID, VERSION_ID);
+  });
+
   it('sorts newest first and restores only after confirmation', async () => {
     const api: HistoryApi = {
       listVersions: vi.fn(async () => ({ versions: [
@@ -345,6 +395,26 @@ describe('trash modal', () => {
     })]);
   });
 
+  it('lists trashed files like notes', async () => {
+    const service = api('owner');
+    vi.mocked(service.listTrash).mockResolvedValue({ entries: [{
+      node_id: NODE_ID,
+      name: 'scan.pdf',
+      kind: 'file',
+      original_parent_id: null,
+      deleted_at: '2026-12-01T00:00:00Z',
+      purge_after: '2026-12-31T00:00:00Z',
+    }] });
+    const modal = new TrashModal({} as App, service, VAULT_ID, vi.fn(async () => true));
+
+    modal.open();
+    await flush();
+
+    const row = (modal.contentEl as unknown as FakeEl).settings
+      .find((setting) => setting.nameEl.text === 'scan.pdf');
+    expect(row?.controls[0]).toMatchObject({ label: 'Restore' });
+  });
+
   it('does not offer empty trash to non-owners', async () => {
     const modal = new TrashModal({} as App, api('editor'), VAULT_ID, vi.fn(async () => true));
     modal.open();
@@ -440,6 +510,8 @@ describe('sync panel', () => {
         kind: 'persistence',
         error: 'IndexedDB unavailable',
       }],
+      files: emptyFilesStatus(),
+      filesSummary: null,
     };
     const host: SyncViewHost = {
       getSyncSectionState: () => ({
@@ -452,6 +524,8 @@ describe('sync panel', () => {
       }),
       subscribeSyncUi: () => () => undefined,
       getNotSyncedFiles: vi.fn(async () => [{ path: 'image.png', reason: 'Unsupported file type' }]),
+      downloadFile: vi.fn(async () => undefined),
+      downloadAllFiles: vi.fn(async () => undefined),
     };
     const view = new SyncView({} as WorkspaceLeaf, host);
 
@@ -473,6 +547,8 @@ describe('sync panel', () => {
       getSyncSectionState: () => ({ kind: 'unbound' }),
       subscribeSyncUi: () => () => undefined,
       getNotSyncedFiles: vi.fn(async () => { throw new Error('inventory failed'); }),
+      downloadFile: vi.fn(async () => undefined),
+      downloadAllFiles: vi.fn(async () => undefined),
     };
     const view = new SyncView({} as WorkspaceLeaf, host);
 
@@ -481,4 +557,95 @@ describe('sync panel', () => {
     expect((view.contentEl as unknown as FakeEl).textContent)
       .toContain('The not-synced file list is unavailable.');
   });
+
+  it('lists not-downloaded files with Download and Download all', async () => {
+    const downloadFile = vi.fn(async () => undefined);
+    const downloadAllFiles = vi.fn(async () => undefined);
+    const status = syncStatus({
+      notDownloaded: [{ nodeId: NODE_ID, path: 'Media/photo.png', size: 25 * 1024 * 1024 }],
+    });
+    const host = boundViewHost(status, { downloadFile, downloadAllFiles });
+    const view = new SyncView({} as WorkspaceLeaf, host);
+
+    await view.onOpen();
+
+    const content = view.contentEl as unknown as FakeEl;
+    const section = content.find('akashic-sync-not-downloaded')!;
+    expect(section.settings[0]?.nameEl.text).toBe('Not downloaded');
+    expect(section.settings[1]?.nameEl.text).toBe('photo.png');
+    expect(section.settings[1]?.descEl.textContent).toBe('25 MB');
+    const headerButton = section.settings[0]?.controls[0] as unknown as { label: string; handler: () => Promise<void> };
+    const rowButton = section.settings[1]?.controls[0] as unknown as { label: string; handler: () => Promise<void> };
+    expect([headerButton.label, rowButton.label]).toEqual(['Download all', 'Download']);
+    await headerButton.handler();
+    await rowButton.handler();
+    expect(downloadAllFiles).toHaveBeenCalledOnce();
+    expect(downloadFile).toHaveBeenCalledExactlyOnceWith(NODE_ID);
+  });
+
+  it('lists too-large files with the live limit', async () => {
+    const status = syncStatus({ tooLarge: ['Media/movie.mp4'], maxFileBytes: 268_435_456 });
+    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(status));
+
+    await view.onOpen();
+
+    const section = (view.contentEl as unknown as FakeEl).find('akashic-sync-too-large')!;
+    expect(section.textContent).toContain('Too large to sync');
+    expect(section.settings[0]?.nameEl.text).toBe('movie.mp4');
+    expect(section.settings[0]?.descEl.textContent).toBe('over 256 MB');
+  });
+
+  it('shows storage used of quota', async () => {
+    const status = syncStatus({ storage: { usedBytes: 2.1 * 1024 ** 3, quotaBytes: 10 * 1024 ** 3 } });
+    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(status));
+
+    await view.onOpen();
+
+    expect((view.contentEl as unknown as FakeEl).find('akashic-sync-storage')?.textContent)
+      .toContain('2.1 GB of 10 GB used');
+  });
 });
+
+function emptyFilesStatus(): EngineFilesStatus {
+  return {
+    transfer: null,
+    queued: 0,
+    notDownloaded: [],
+    tooLarge: [],
+    storage: null,
+    quotaBlocked: null,
+    maxFileBytes: 268_435_456,
+  };
+}
+
+function syncStatus(files: Partial<ReturnType<typeof emptyFilesStatus>>): SyncStatus {
+  return {
+    state: 'live',
+    queued: 0,
+    notSynced: [],
+    pendingDocumentUpdates: 0,
+    documentFailures: [],
+    files: { ...emptyFilesStatus(), ...files },
+    filesSummary: null,
+  };
+}
+
+function boundViewHost(
+  status: SyncStatus,
+  actions: Partial<Pick<SyncViewHost, 'downloadFile' | 'downloadAllFiles'>> = {},
+): SyncViewHost {
+  return {
+    getSyncSectionState: () => ({
+      kind: 'bound',
+      binding: {
+        serviceUrl: 'https://knowledge.example.test', vaultId: VAULT_ID,
+        vaultName: 'Personal notes', userId: 'user', boundAt: 1,
+      },
+      status,
+    }),
+    subscribeSyncUi: () => () => undefined,
+    getNotSyncedFiles: vi.fn(async () => []),
+    downloadFile: actions.downloadFile ?? vi.fn(async () => undefined),
+    downloadAllFiles: actions.downloadAllFiles ?? vi.fn(async () => undefined),
+  };
+}

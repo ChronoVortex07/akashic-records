@@ -1,6 +1,8 @@
-import { ItemView, type WorkspaceLeaf } from 'obsidian';
+import { ItemView, Setting, type WorkspaceLeaf } from 'obsidian';
 
+import type { SyncStatus } from '../sync/engine';
 import type { SyncSectionHost, SyncSectionState } from './SyncSection';
+import { formatBytes } from './format';
 
 export const VIEW_TYPE_SYNC = 'akashic-records-sync';
 
@@ -11,6 +13,8 @@ export interface NotSyncedFile {
 
 export interface SyncViewHost extends Pick<SyncSectionHost, 'getSyncSectionState' | 'subscribeSyncUi'> {
   getNotSyncedFiles(): Promise<NotSyncedFile[]>;
+  downloadFile(nodeId: string): Promise<void>;
+  downloadAllFiles(): Promise<void>;
 }
 
 export class SyncView extends ItemView {
@@ -64,6 +68,13 @@ export class SyncView extends ItemView {
         addRow(issues, failure.path, `${failure.kind}: ${failure.error}`);
       }
     }
+    if (status?.filesSummary !== null && status?.filesSummary !== undefined) {
+      root.createEl('p', { cls: 'akashic-sync-files-summary', text: status.filesSummary });
+    }
+    this.renderTransfers(root, status);
+    this.renderNotDownloaded(root, status, generation);
+    this.renderTooLarge(root, status);
+    this.renderStorage(root, status);
     const filesEl = root.createDiv({ cls: 'akashic-sync-files' });
     filesEl.createEl('h5', { text: 'Not synced' });
     let files: NotSyncedFile[];
@@ -75,8 +86,10 @@ export class SyncView extends ItemView {
       return;
     }
     if (generation !== this.generation) return;
+    const tooLarge = new Set(status?.files.tooLarge ?? []);
+    files = files.filter((file) => !tooLarge.has(file.path));
     if (files.length === 0) {
-      filesEl.createEl('p', { text: 'All supported notes are synced.' });
+      filesEl.createEl('p', { text: 'All supported files are synced.' });
       return;
     }
     for (const file of files) {
@@ -84,6 +97,72 @@ export class SyncView extends ItemView {
       row.createSpan({ cls: 'akashic-sync-file-path', text: file.path });
       row.createSpan({ cls: 'akashic-sync-file-reason', text: file.reason });
     }
+  }
+
+  private renderTransfers(root: HTMLElement, status: SyncStatus | null): void {
+    const section = root.createDiv({ cls: 'akashic-sync-transfers' });
+    section.createEl('h5', { text: 'Transfers' });
+    const transfer = status?.files.transfer;
+    if (transfer === null || transfer === undefined) {
+      section.createEl('p', { text: 'No attachment transfers.' });
+      return;
+    }
+    const direction = transfer.direction === 'up' ? 'Uploading' : 'Downloading';
+    new Setting(section)
+      .setName(fileName(transfer.path))
+      .setDesc(`${direction} ${formatBytes(transfer.doneBytes)} of ${formatBytes(transfer.totalBytes)}`);
+  }
+
+  private renderNotDownloaded(root: HTMLElement, status: SyncStatus | null, generation: number): void {
+    const section = root.createDiv({ cls: 'akashic-sync-not-downloaded' });
+    const files = status?.files.notDownloaded ?? [];
+    new Setting(section)
+      .setName('Not downloaded')
+      .addButton((button) => button.setButtonText('Download all').setDisabled(files.length === 0).onClick(async () => {
+        button.setDisabled(true);
+        try {
+          await this.host.downloadAllFiles();
+        } finally {
+          if (generation === this.generation) button.setDisabled(false);
+        }
+      }));
+    if (files.length === 0) section.createEl('p', { text: 'All attachments are downloaded.' });
+    for (const file of files) {
+      new Setting(section)
+        .setName(fileName(file.path))
+        .setDesc(formatBytes(file.size))
+        .addButton((button) => button.setButtonText('Download').onClick(async () => {
+          button.setDisabled(true);
+          try {
+            await this.host.downloadFile(file.nodeId);
+          } finally {
+            if (generation === this.generation) button.setDisabled(false);
+          }
+        }));
+    }
+  }
+
+  private renderTooLarge(root: HTMLElement, status: SyncStatus | null): void {
+    const section = root.createDiv({ cls: 'akashic-sync-too-large' });
+    section.createEl('h5', { text: 'Too large to sync' });
+    const files = status?.files.tooLarge ?? [];
+    if (files.length === 0) section.createEl('p', { text: 'No files exceed the sync limit.' });
+    for (const path of files) {
+      new Setting(section)
+        .setName(fileName(path))
+        .setDesc(`over ${formatBytes(status?.files.maxFileBytes ?? 268_435_456)}`);
+    }
+  }
+
+  private renderStorage(root: HTMLElement, status: SyncStatus | null): void {
+    const section = root.createDiv({ cls: 'akashic-sync-storage' });
+    section.createEl('h5', { text: 'Storage' });
+    const storage = status?.files.storage;
+    section.createEl('p', {
+      text: storage === null || storage === undefined
+        ? 'Storage use is unavailable.'
+        : `${formatBytes(storage.usedBytes)} of ${formatBytes(storage.quotaBytes)} used`,
+    });
   }
 }
 
@@ -98,4 +177,8 @@ function stateLabel(state: SyncSectionState): string {
   if (state.kind === 'unbound') return 'Off';
   if (state.kind === 'pending') return 'Setup incomplete';
   return state.status.state.charAt(0).toUpperCase() + state.status.state.slice(1).replace('-', ' ');
+}
+
+function fileName(path: string): string {
+  return path.split('/').at(-1) ?? path;
 }

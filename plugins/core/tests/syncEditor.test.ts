@@ -364,6 +364,17 @@ function apiFor(server: TestServer): SyncEngineApi {
         })),
       };
     },
+    storage: async () => ({
+      used_bytes: 0,
+      quota_bytes: 10_737_418_240,
+      max_file_bytes: 268_435_456,
+      piece_bytes: 4_194_304,
+      mobile_download_bytes: 20_971_520,
+    }),
+    startUpload: async () => { throw new Error('unexpected upload'); },
+    putPiece: async () => ({ missing: [] }),
+    commitUpload: async () => { throw new Error('unexpected commit'); },
+    downloadRange: async () => new Uint8Array(),
   };
 }
 

@@ -211,6 +211,7 @@ function planSummary(plan: BindingPlan): string {
     `${plan.localOnly.length} only on this device`,
     `${plan.serverOnly.length} only on the server`,
     `${plan.notSynced.length} not synced`,
+    `${plan.attachments} attachments (matched after binding)`,
   ].join(', ');
 }
 

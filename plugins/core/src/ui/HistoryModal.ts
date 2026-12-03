@@ -1,17 +1,23 @@
 import { Modal, Setting, type App } from 'obsidian';
 
 import type {
+  FileVersionInfo,
+  FileVersionsResponse,
+  RestoreFileResponse,
   RestoreVersionResponse,
   VersionInfo,
   VersionsResponse,
   VersionTextResponse,
 } from '../sync/contract';
 import { confirmAction, type ConfirmAction } from './ConfirmModal';
+import { formatBytes } from './format';
 
 export interface HistoryApi {
   listVersions(nodeId: string): Promise<VersionsResponse>;
   getVersion(nodeId: string, versionId: string): Promise<VersionTextResponse>;
   restoreVersion(nodeId: string, versionId: string): Promise<RestoreVersionResponse>;
+  listFileVersions?(nodeId: string): Promise<FileVersionsResponse>;
+  restoreFileVersion?(nodeId: string, versionId: string): Promise<RestoreFileResponse>;
 }
 
 export class HistoryModal extends Modal {
@@ -24,6 +30,7 @@ export class HistoryModal extends Modal {
     private readonly nodeId: string,
     confirm?: ConfirmAction,
     private readonly isCurrent: () => boolean = () => true,
+    private readonly mode: 'note' | 'file' = 'note',
   ) {
     super(app);
     this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
@@ -43,11 +50,58 @@ export class HistoryModal extends Modal {
 
   private async load(generation: number): Promise<void> {
     try {
+      if (this.mode === 'file') {
+        if (this.api.listFileVersions === undefined) throw new Error('File history is unavailable');
+        const response = await this.api.listFileVersions(this.nodeId);
+        if (generation !== this.generation) return;
+        this.renderFileVersions([...response.versions].sort(newestFileFirst), generation);
+        return;
+      }
       const response = await this.api.listVersions(this.nodeId);
       if (generation !== this.generation) return;
       this.renderVersions([...response.versions].sort(newestFirst), generation);
     } catch {
       if (generation === this.generation) this.showError('Could not load version history. Try again.');
+    }
+  }
+
+  private renderFileVersions(versions: FileVersionInfo[], generation: number): void {
+    this.contentEl.empty();
+    if (versions.length === 0) {
+      this.contentEl.createEl('p', { text: 'No earlier versions are available.' });
+      return;
+    }
+    for (const version of versions) {
+      const setting = new Setting(this.contentEl)
+        .setName([
+          formatTime(version.created_at),
+          version.device_name ?? 'Unknown device',
+          formatBytes(version.size),
+          fileReasonLabel(version.reason),
+        ].join(' · '));
+      setting.addButton((button) => button.setButtonText('Restore').onClick(async () => {
+        if (generation !== this.generation) return;
+        if (!await this.confirm("The current file is kept in the file's history first.")) return;
+        if (generation !== this.generation) return;
+        if (!this.isCurrent()) {
+          setting.setDesc('Sync changed. Open version history again.');
+          return;
+        }
+        if (this.api.restoreFileVersion === undefined) {
+          setting.setDesc('Could not restore this version. Try again.');
+          return;
+        }
+        button.setDisabled(true);
+        try {
+          await this.api.restoreFileVersion(this.nodeId, version.id);
+          if (generation === this.generation) this.close();
+        } catch {
+          if (generation === this.generation) {
+            setting.setDesc('Could not restore this version. Try again.');
+            button.setDisabled(false);
+          }
+        }
+      }));
     }
   }
 
@@ -128,6 +182,10 @@ function newestFirst(left: VersionInfo, right: VersionInfo): number {
   return Date.parse(right.created_at) - Date.parse(left.created_at);
 }
 
+function newestFileFirst(left: FileVersionInfo, right: FileVersionInfo): number {
+  return Date.parse(right.created_at) - Date.parse(left.created_at);
+}
+
 function formatTime(value: string): string {
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
@@ -149,4 +207,8 @@ function reasonLabel(reason: VersionInfo['reason']): string {
     restored: 'Restored',
   };
   return labels[reason];
+}
+
+function fileReasonLabel(reason: FileVersionInfo['reason']): string {
+  return reason === 'upload' ? 'Upload' : 'Restored';
 }

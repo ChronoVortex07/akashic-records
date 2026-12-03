@@ -77,6 +77,7 @@ export class AkashicSettingTab extends PluginSettingTab {
       this.timeoutRow(),
       this.testConnectionRow(),
       createSyncSettingRow(this.plugin),
+      this.mobileDownloadRow(),
     ];
   }
 
@@ -205,6 +206,41 @@ export class AkashicSettingTab extends PluginSettingTab {
         );
         render();
         return this.plugin.connection.subscribe(render);
+      },
+    };
+  }
+
+  private mobileDownloadRow(): SettingRow {
+    return {
+      name: 'Mobile download threshold',
+      desc: 'Attachment size in MB above which downloads happen only when requested on mobile. Leave blank for the server default.',
+      aliases: ['attachments', 'files', 'download size', 'phone', 'tablet'],
+      render: (setting) => {
+        const updateVisibility = (): void => {
+          setting.settingEl.toggleClass(
+            'akashic-hidden',
+            this.plugin.getSyncSectionState().kind !== 'bound',
+          );
+        };
+        setting.addText((text) => {
+          const current = this.plugin.settings.mobileDownloadMb;
+          return text
+            .setPlaceholder('Server default')
+            .setValue(current === null ? '' : String(current))
+            .onChange(async (value) => {
+              const trimmed = value.trim();
+              if (trimmed === '') {
+                await this.plugin.updateSettings({ mobileDownloadMb: null });
+                return;
+              }
+              const parsed = Number(trimmed);
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                await this.plugin.updateSettings({ mobileDownloadMb: parsed });
+              }
+            });
+        });
+        updateVisibility();
+        return this.plugin.subscribeSyncUi(updateVisibility);
       },
     };
   }

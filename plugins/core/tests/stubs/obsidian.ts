@@ -40,6 +40,7 @@ export const Platform = {
   isIosApp: false,
   isTablet: false,
   isPhone: false,
+  isMobile: false,
 };
 
 export class TAbstractFile {
@@ -555,7 +556,13 @@ export class MarkdownView {
 }
 
 export class Plugin {
-  readonly commands: Array<{ id: string; name: string; callback?: () => unknown }> = [];
+  readonly commands: Array<{
+    id: string;
+    name: string;
+    callback?: () => unknown;
+    checkCallback?: (checking: boolean) => boolean | void;
+    editorCheckCallback?: (...args: unknown[]) => boolean | void;
+  }> = [];
   readonly protocolHandlers = new Map<string, (params: Record<string, string>) => unknown>();
   constructor(
     public app: Record<string, unknown>,
@@ -573,10 +580,11 @@ export class Plugin {
   addRibbonIcon(_icon: string, _title: string, _callback: () => unknown): FakeEl {
     return new FakeEl();
   }
-  addCommand(command: { id: string; name: string; callback?: () => unknown }): typeof command {
+  addCommand<T extends (typeof this.commands)[number]>(command: T): T {
     this.commands.push(command);
     return command;
   }
+  registerEvent(_eventRef: unknown): void {}
   registerObsidianProtocolHandler(action: string, handler: (params: Record<string, string>) => unknown): void {
     this.protocolHandlers.set(action, handler);
   }

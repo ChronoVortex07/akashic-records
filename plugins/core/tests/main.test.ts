@@ -11,7 +11,7 @@ import type { Binding } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
-import { FakeEl } from './stubs/obsidian';
+import { FakeEl, Setting } from './stubs/obsidian';
 import { BASE, FakeClock, deferred, flush } from './helpers';
 
 const INSTALL_ID = '0123456789abcdef';
@@ -39,6 +39,8 @@ function setup() {
   const secrets = new Map<string, string>();
   const protocolHandlers = new Map<string, (params: Record<string, string>) => unknown>();
   const layoutReadyCallbacks: Array<() => void> = [];
+  const workspaceHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  let activeFile: { path: string } | null = null;
   const app = {
     pluginData: { serviceUrl: BASE, deviceName: 'Linux desktop', timeoutSeconds: 10 },
     vault: new Vault(),
@@ -50,6 +52,11 @@ function setup() {
     saveLocalStorage: vi.fn(),
     workspace: {
       onLayoutReady: vi.fn((callback: () => void) => layoutReadyCallbacks.push(callback)),
+      on: vi.fn((name: string, callback: (...args: unknown[]) => unknown) => {
+        workspaceHandlers.set(name, callback);
+        return { id: 1, name, callback };
+      }),
+      getActiveFile: vi.fn(() => activeFile),
     },
   };
   const plugin = new AkashicRecordsPlugin(app as unknown as App, { id: 'akashic-records' } as PluginManifest);
@@ -58,7 +65,15 @@ function setup() {
     protocolHandlers.set(action, handler as (params: Record<string, string>) => unknown);
     originalRegister(action, handler);
   });
-  return { app, plugin, protocolHandlers, secrets, layoutReadyCallbacks };
+  return {
+    app,
+    plugin,
+    protocolHandlers,
+    secrets,
+    layoutReadyCallbacks,
+    workspaceHandlers,
+    setActiveFile: (file: { path: string } | null) => { activeFile = file; },
+  };
 }
 
 describe('plugin account wiring', () => {
@@ -307,22 +322,95 @@ describe('plugin account wiring', () => {
     expect(syncModals).toHaveLength(0);
   });
 
-  it('hides version history unless the editor file is a synced note', async () => {
-    const { plugin } = setup();
+  it('opens version history for the active tracked note or file', async () => {
+    const { plugin, setActiveFile } = setup();
     await plugin.onload();
     const command = (plugin as unknown as {
       commands: Array<{
         id: string;
-        editorCheckCallback?: (checking: boolean, editor: unknown, context: { file: { path: string } | null }) => boolean;
+        checkCallback?: (checking: boolean) => boolean;
       }>;
     }).commands.find(({ id }) => id === 'show-version-history')!;
-    const context = { file: { path: 'Note.md' } };
+    const openHistory = vi.fn();
+    (plugin as unknown as { openHistoryModal: typeof openHistory }).openHistoryModal = openHistory;
 
-    expect(command.editorCheckCallback?.(true, {}, context)).toBe(false);
+    setActiveFile({ path: 'scan.pdf' });
+    expect(command.checkCallback?.(true)).toBe(false);
     (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
-      .set('Note.md', '33333333333333333333333333333333');
-    expect(command.editorCheckCallback?.(true, {}, context)).toBe(true);
-    expect(command.editorCheckCallback?.(true, {}, { file: null })).toBe(false);
+      .set('scan.pdf', '33333333333333333333333333333333');
+    (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add('scan.pdf');
+    expect(command.checkCallback?.(true)).toBe(true);
+    expect(command.checkCallback?.(false)).toBe(true);
+    expect(openHistory).toHaveBeenCalledExactlyOnceWith('33333333333333333333333333333333', 'file');
+
+    setActiveFile({ path: 'Note.md' });
+    (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
+      .set('Note.md', '44444444444444444444444444444444');
+    expect(command.checkCallback?.(true)).toBe(true);
+    setActiveFile(null);
+    expect(command.checkCallback?.(true)).toBe(false);
+  });
+
+  it('the file menu offers version history only for tracked files', async () => {
+    const { plugin, workspaceHandlers } = setup();
+    await plugin.onload();
+    const callback = workspaceHandlers.get('file-menu');
+    expect(callback).toBeTypeOf('function');
+    const titles: string[] = [];
+    const menu = {
+      addItem: (build: (item: {
+        setTitle(title: string): unknown;
+        setIcon(icon: string): unknown;
+        onClick(callback: () => unknown): unknown;
+      }) => unknown) => {
+        const item = {
+          setTitle: (title: string) => { titles.push(title); return item; },
+          setIcon: () => item,
+          onClick: () => item,
+        };
+        build(item);
+      },
+    };
+
+    callback?.(menu, { path: 'untracked.pdf' }, 'file-explorer');
+    expect(titles).toEqual([]);
+    (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
+      .set('tracked.pdf', '33333333333333333333333333333333');
+    (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add('tracked.pdf');
+    callback?.(menu, { path: 'tracked.pdf' }, 'file-explorer');
+    expect(titles).toEqual(['Show version history']);
+  });
+
+  it('the mobile threshold setting reads the current value in render', async () => {
+    const { app, plugin } = setup();
+    await plugin.onload();
+    vi.spyOn(plugin, 'getSyncSectionState').mockReturnValue({
+      kind: 'bound',
+      binding: {
+        serviceUrl: BASE,
+        vaultId: 'a'.repeat(32),
+        vaultName: 'Notes',
+        userId: USER.id,
+        boundAt: 1,
+      },
+      status: {
+        state: 'live', queued: 0, notSynced: [], pendingDocumentUpdates: 0, documentFailures: [],
+        files: {
+          transfer: null, queued: 0, notDownloaded: [], tooLarge: [], storage: null,
+          quotaBlocked: null, maxFileBytes: 268_435_456,
+        },
+        filesSummary: null,
+      },
+    });
+    const definitions = new AkashicSettingTab(app as unknown as App, plugin).getSettingDefinitions();
+    plugin.settings.mobileDownloadMb = 37;
+    const definition = definitions.find(({ name }) => name === 'Mobile download threshold')!;
+    const setting = new Setting().setName(definition.name).setDesc(definition.desc);
+
+    definition.render(setting as never);
+
+    expect(setting.settingEl.cls).not.toContain('akashic-hidden');
+    expect(setting.controls[0]).toMatchObject({ value: '37' });
   });
 
   it('opens the install-scoped sync store and wires editor, resume and unload lifecycles', async () => {

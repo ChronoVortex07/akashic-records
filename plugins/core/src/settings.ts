@@ -8,6 +8,8 @@ export interface CoreSettings {
   serviceUrl: string;
   deviceName: string;
   timeoutSeconds: number;
+  /** Per-device mobile auto-download threshold in MiB; null follows the server default. */
+  mobileDownloadMb: number | null;
 }
 
 export interface PlatformFlags {
@@ -40,6 +42,7 @@ export const DEFAULT_SETTINGS: Readonly<CoreSettings> = Object.freeze({
   serviceUrl: '',
   deviceName: defaultDeviceName(),
   timeoutSeconds: 10,
+  mobileDownloadMb: null,
 });
 
 export const TIMEOUT_LIMITS = { min: 2, max: 60 } as const;
@@ -52,5 +55,9 @@ export function sanitizeSettings(raw: unknown): CoreSettings {
   const deviceName = suppliedDeviceName || DEFAULT_SETTINGS.deviceName;
   const t = typeof src.timeoutSeconds === 'number' && Number.isFinite(src.timeoutSeconds) ? Math.round(src.timeoutSeconds) : DEFAULT_SETTINGS.timeoutSeconds;
   const timeoutSeconds = Math.min(TIMEOUT_LIMITS.max, Math.max(TIMEOUT_LIMITS.min, t));
-  return { serviceUrl, deviceName, timeoutSeconds };
+  const suppliedMobileDownloadMb = src.mobileDownloadMb;
+  const mobileDownloadMb = typeof suppliedMobileDownloadMb === 'number' && Number.isFinite(suppliedMobileDownloadMb)
+    ? Math.min(2_048, Math.max(0, suppliedMobileDownloadMb))
+    : DEFAULT_SETTINGS.mobileDownloadMb;
+  return { serviceUrl, deviceName, timeoutSeconds, mobileDownloadMb };
 }

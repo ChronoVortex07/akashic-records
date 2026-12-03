@@ -45,7 +45,12 @@ function setup(restarted = false) {
       setSecret: vi.fn((name: string, value: string) => { secrets.set(name, value); }),
     },
     loadLocalStorage: vi.fn<() => string | null>(() => ID),
-    saveLocalStorage: vi.fn(), workspace: { onLayoutReady: vi.fn() },
+    saveLocalStorage: vi.fn(),
+    workspace: {
+      onLayoutReady: vi.fn(),
+      on: vi.fn(() => ({ id: 1 })),
+      getActiveFile: vi.fn(() => null),
+    },
   };
   const plugin = new AkashicRecordsPlugin(app as unknown as App, { id: 'akashic-records' } as PluginManifest);
   const saveData = vi.spyOn(plugin, 'saveData');

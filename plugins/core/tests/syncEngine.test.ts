@@ -7,13 +7,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CapabilitiesV2 } from '../src/client/contract';
 import type { BindingPlan } from '../src/sync/binding';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
-import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
+import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
+import { FileManager } from '../src/sync/files';
+import { TreeSync } from '../src/sync/tree';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { deferred } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const NOTE_ID = '11111111111111111111111111111111';
+const FILE_ID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const VAULT_ID = '22222222222222222222222222222222';
 const USER_ID = '33333333333333333333333333333333';
 const SESSION_ID = '44444444444444444444444444444444';
@@ -30,6 +33,123 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('modify on a tracked file reaches the file manager', async () => {
+    const localChanged = vi.spyOn(FileManager.prototype, 'localChanged').mockResolvedValue();
+    vi.spyOn(FileManager.prototype, 'start').mockResolvedValue();
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+    await fixture.engine.start(binding(fixture.server));
+
+    fixture.vault.emit({ type: 'modify', path: 'scan.pdf', kind: 'file' });
+    await waitFor(() => localChanged.mock.calls.length === 1, 'tracked file change was not checked');
+
+    expect(localChanged).toHaveBeenCalledExactlyOnceWith(FILE_ID);
+  });
+
+  it("a create on a not-downloaded file's path is checked, not uploaded blindly", async () => {
+    const localChanged = vi.spyOn(FileManager.prototype, 'localChanged').mockResolvedValue();
+    const created = vi.spyOn(FileManager.prototype, 'fileCreatedLocally').mockResolvedValue();
+    vi.spyOn(FileManager.prototype, 'start').mockResolvedValue();
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+    await fixture.engine.start(binding(fixture.server));
+
+    fixture.vault.emit({ type: 'create', path: 'scan.pdf', kind: 'file' });
+    await waitFor(() => localChanged.mock.calls.length === 1, 'occupied file create was not checked');
+
+    expect(localChanged).toHaveBeenCalledExactlyOnceWith(FILE_ID);
+    expect(created).not.toHaveBeenCalled();
+  });
+
+  it('first start after 2B records the reconciliation summary once', async () => {
+    const adopt = vi.spyOn(TreeSync.prototype, 'adoptUntrackedFiles')
+      .mockResolvedValue({ created: 3, linked: 120, copies: 1 });
+    vi.spyOn(FileManager.prototype, 'start').mockResolvedValue();
+    const fixture = await makeFixture();
+
+    await fixture.engine.start(binding(fixture.server));
+
+    expect(fixture.engine.getStatus().filesSummary)
+      .toBe('120 attachments matched, 3 uploaded, 1 kept beside');
+    expect(await fixture.durableStore.filesReconciledAt()).not.toBeNull();
+
+    await fixture.engine.start(binding(fixture.server));
+
+    expect(adopt).toHaveBeenCalledTimes(2);
+    expect(fixture.engine.getStatus().filesSummary).toBeNull();
+  });
+
+  it('storage limits come from the server', async () => {
+    const fixture = await makeFixture({
+      storage: vi.fn(async () => ({
+        used_bytes: 2_255_000_000,
+        quota_bytes: 10_737_418_240,
+        max_file_bytes: 67_108_864,
+        piece_bytes: 2_097_152,
+        mobile_download_bytes: 8_388_608,
+      })),
+    });
+
+    await fixture.engine.start(binding(fixture.server));
+
+    expect(fixture.api.storage).toHaveBeenCalled();
+    expect(fixture.engine.getStatus().files).toMatchObject({
+      maxFileBytes: 67_108_864,
+      storage: { usedBytes: 2_255_000_000, quotaBytes: 10_737_418_240 },
+    });
+  });
+
+  it('refreshes storage after an attachment commit', async () => {
+    const storage = vi.fn(async () => ({
+      used_bytes: 0,
+      quota_bytes: 10_737_418_240,
+      max_file_bytes: 268_435_456,
+      piece_bytes: 4_194_304,
+      mobile_download_bytes: 20_971_520,
+    }));
+    const content = {
+      version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      sha256: await sha256('local attachment'),
+      size: new TextEncoder().encode('local attachment').length,
+    };
+    const fixture = await makeFixture({
+      storage,
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+      startUpload: vi.fn(async () => ({
+        status: 'committed' as const,
+        upload_id: null,
+        piece_bytes: 4_194_304,
+        missing: [],
+        result: {
+          node: { ...fileNodeView(), content },
+          version_id: content.version_id,
+          replaced: null,
+        },
+      })),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => storage.mock.calls.length >= 2, 'storage was not refreshed after commit');
+
+    expect(storage).toHaveBeenCalledTimes(2);
+  });
+
+  it('formats attachment notices with the required copy', () => {
+    expect(fileNoticeText({ kind: 'replaced', path: 'Media/photo.png', deviceName: 'iPad' }, 268_435_456))
+      .toBe("photo.png: your version replaced a newer one from iPad. Theirs is in the file's history.");
+    expect(fileNoticeText({
+      kind: 'quota', path: 'Media/photo.png', owner: 'you',
+      usedBytes: 9 * 1024 ** 3, quotaBytes: 10 * 1024 ** 3,
+    }, 268_435_456)).toBe('photo.png was not uploaded: your storage is full (9 GB of 10 GB).');
+    expect(fileNoticeText({ kind: 'too-large', path: 'Media/movie.mp4' }, 268_435_456))
+      .toBe('movie.mp4 is over 256 MB and will not sync.');
+  });
+
   it('applies an initial plan and makes the binding durable before reporting live', async () => {
     const fixture = await makeFixture();
     const serverNode = nodeView();
@@ -481,6 +601,7 @@ interface Fixture {
   durableStore: LocalStore;
   vault: MemoryVault;
   engine: SyncEngine;
+  api: SyncEngineApi;
   feedSockets: FeedSocket[];
   docSockets: HocuspocusProviderWebsocket[];
 }
@@ -494,6 +615,8 @@ interface FixtureOptions {
   applyOps?: (server: TestServer, vaultId: string, operations: TreeOp[]) =>
     ReturnType<SyncEngineApi['applyOps']>;
   createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
+  storage?: SyncEngineApi['storage'];
+  startUpload?: SyncEngineApi['startUpload'];
 }
 
 async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
@@ -513,6 +636,8 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   if (options.getTree !== undefined) api.getTree = options.getTree;
   if (options.getFeed !== undefined) api.getFeed = options.getFeed;
   if (options.onUnauthorized !== undefined) api.onUnauthorized = options.onUnauthorized;
+  if (options.storage !== undefined) api.storage = options.storage;
+  if (options.startUpload !== undefined) api.startUpload = options.startUpload;
   if (options.applyOps !== undefined) {
     api.applyOps = (vaultId, operations) => options.applyOps!(server, vaultId, operations);
   }
@@ -548,7 +673,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     }),
   });
   runningEngines.push(engine);
-  return { server, store, durableStore, vault, engine, feedSockets, docSockets };
+  return { server, store, durableStore, vault, engine, api, feedSockets, docSockets };
 }
 
 function apiFor(server: TestServer): SyncEngineApi {
@@ -582,6 +707,17 @@ function apiFor(server: TestServer): SyncEngineApi {
         })),
       };
     },
+    storage: vi.fn(async () => ({
+      used_bytes: 0,
+      quota_bytes: 10_737_418_240,
+      max_file_bytes: 268_435_456,
+      piece_bytes: 4_194_304,
+      mobile_download_bytes: 20_971_520,
+    })),
+    startUpload: vi.fn(async () => { throw new Error('unexpected upload'); }),
+    putPiece: vi.fn(async () => ({ missing: [] })),
+    commitUpload: vi.fn(async () => { throw new Error('unexpected commit'); }),
+    downloadRange: vi.fn(async () => new Uint8Array()),
   };
 }
 
@@ -602,12 +738,42 @@ async function putNote(store: LocalStore, vault: MemoryVault): Promise<void> {
   await store.mutate({ putNodes: [note] });
 }
 
+async function putFile(store: LocalStore, vault: MemoryVault): Promise<void> {
+  await vault.writeBinary('scan.pdf', new TextEncoder().encode('local attachment'));
+  const stats = await vault.stat('scan.pdf');
+  if (stats === null) throw new Error('missing test file');
+  await store.mutate({ putNodes: [{
+    id: FILE_ID,
+    parentId: null,
+    name: 'scan.pdf',
+    kind: 'file',
+    revision: 1,
+    path: 'scan.pdf',
+    syncedSha256: null,
+    contentVersionId: null,
+    mtime: stats.mtime,
+    size: stats.size,
+  }] });
+}
+
 function nodeView(): NodeView {
   return {
     id: NOTE_ID,
     parent_id: null,
     name: 'Note.md',
     kind: 'note',
+    revision: 1,
+    text_sha256: null,
+    content: null,
+  };
+}
+
+function fileNodeView(): NodeView {
+  return {
+    id: FILE_ID,
+    parent_id: null,
+    name: 'scan.pdf',
+    kind: 'file',
     revision: 1,
     text_sha256: null,
     content: null,

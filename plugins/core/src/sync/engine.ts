@@ -1,17 +1,29 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { Notice, Platform } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
 import type { CapabilitiesV2 } from '../client/contract';
+import { defaultClock } from '../client/connection';
+import { formatBytes } from '../ui/format';
 import type { VaultAdapter } from './adapter';
 import { SyncApiError } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
+import { FileManager, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
 import { PathIndex } from './paths';
 import type { Binding, LocalStore } from './store';
-import { NOOP_FILE_HOOKS, TreeSync, type TreeApi } from './tree';
+import { TreeSync, type TreeApi } from './tree';
+
+const DEFAULT_MAX_FILE_BYTES = 268_435_456;
+const DEFAULT_PIECE_BYTES = 4_194_304;
+const DEFAULT_MOBILE_DOWNLOAD_BYTES = 20_971_520;
+
+export interface EngineFilesStatus extends FilesStatus {
+  maxFileBytes: number;
+}
 
 export interface SyncStatus {
   state: 'off' | 'starting' | 'live' | 'offline' | 'signed-out' | 'error';
@@ -24,6 +36,8 @@ export interface SyncStatus {
     kind: 'persistence' | 'renewal' | 'revoked';
     error: string;
   }>;
+  files: EngineFilesStatus;
+  filesSummary: string | null;
   lastError?: string;
 }
 
@@ -32,7 +46,7 @@ export interface InitialBindResult {
   connected: boolean;
 }
 
-export interface SyncEngineApi extends TreeApi, FeedApi, PassApi {
+export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi {
   capabilities(): Promise<CapabilitiesV2>;
 }
 
@@ -53,6 +67,7 @@ export interface SyncEngineDeps {
   createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
   now?: () => number;
   random?: () => number;
+  mobileDownloadMb?: () => number | null;
 }
 
 /** Composes tree, feed, document and editor lifecycles around one durable local store. */
@@ -76,9 +91,12 @@ export class SyncEngine {
     notSynced: [],
     pendingDocumentUpdates: 0,
     documentFailures: [],
+    files: emptyFilesStatus(),
+    filesSummary: null,
   };
   private docs: DocManager | null = null;
   private tree: TreeSync | null = null;
+  private files: FileManager | null = null;
   private feed: FeedClient | null = null;
   private offVault: (() => void) | null = null;
   private offOpenNotes: (() => void) | null = null;
@@ -88,6 +106,9 @@ export class SyncEngine {
   private binding: Binding | null = null;
   private acceptingWork = false;
   private editorBindingToken: object = {};
+  private filesSummary: string | null = null;
+  private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
+  private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: SyncEngineDeps) {
     this.api = deps.api;
@@ -100,6 +121,7 @@ export class SyncEngine {
     this.createDocSocket = deps.createDocSocket ?? ((url) => new HocuspocusProviderWebsocket({ url }));
     this.now = deps.now ?? (() => Date.now() / 1_000);
     this.random = deps.random;
+    this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
   }
 
   get bindingToken(): object {
@@ -175,6 +197,7 @@ export class SyncEngine {
       ...this.status,
       notSynced: [...this.status.notSynced],
       documentFailures: this.status.documentFailures.map((failure) => ({ ...failure })),
+      files: cloneFilesStatus(this.status.files),
     };
   }
 
@@ -219,6 +242,18 @@ export class SyncEngine {
     await docs.ingestDisk(nodeId, text);
   }
 
+  async downloadFile(nodeId: string): Promise<void> {
+    const files = this.files;
+    if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
+    await files.download(nodeId);
+  }
+
+  async downloadAllFiles(): Promise<void> {
+    const files = this.files;
+    if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
+    await files.downloadAll();
+  }
+
   private async startNow(
     binding: Binding,
     generation: number,
@@ -227,12 +262,16 @@ export class SyncEngine {
     let committed = initial === undefined;
     await this.stopComponents();
     if (generation !== this.generation) return { committed, connected: false };
+    this.filesSummary = null;
+    this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
     this.setStatus({
       state: 'starting',
       queued: 0,
       notSynced: [],
       pendingDocumentUpdates: 0,
       documentFailures: [],
+      files: emptyFilesStatus(),
+      filesSummary: null,
     });
     try {
       const capabilities = await this.api.capabilities();
@@ -257,19 +296,79 @@ export class SyncEngine {
       });
       // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
-      const tree = new TreeSync({
+      const limits = {
+        maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+        pieceBytes: DEFAULT_PIECE_BYTES,
+        mobileDownloadBytes: DEFAULT_MOBILE_DOWNLOAD_BYTES,
+      };
+      let tree!: TreeSync;
+      let files!: FileManager;
+      const refreshStorageAfterCommit = (): void => {
+        void files.refreshStorage().catch(() => undefined);
+      };
+      const filesApi: FilesApi = {
+        storage: async () => {
+          const info = await this.api.storage();
+          limits.maxFileBytes = info.max_file_bytes;
+          limits.pieceBytes = info.piece_bytes;
+          limits.mobileDownloadBytes = info.mobile_download_bytes;
+          if (generation === this.generation && this.files === files) {
+            this.maxFileBytes = info.max_file_bytes;
+          }
+          return info;
+        },
+        startUpload: async (vaultId, request) => {
+          const result = await this.api.startUpload(vaultId, request);
+          if (result.status === 'committed') refreshStorageAfterCommit();
+          return result;
+        },
+        putPiece: (uploadId, index, data, sha256) => this.api.putPiece(uploadId, index, data, sha256),
+        commitUpload: async (uploadId) => {
+          const result = await this.api.commitUpload(uploadId);
+          refreshStorageAfterCommit();
+          return result;
+        },
+        downloadRange: (nodeId, versionId, start, end) =>
+          this.api.downloadRange(nodeId, versionId, start, end),
+      };
+      files = new FileManager({
+        api: filesApi,
+        store: this.store,
+        adapter: this.adapter,
+        nodes: () => tree.trackedNodes(),
+        splitOccupied: (nodeId) => tree.splitOccupiedFile(nodeId),
+        recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
+        vaultId: binding.vaultId,
+        isMobile: Platform.isMobile,
+        downloadThreshold: () => {
+          const override = this.mobileDownloadMb();
+          return override === null ? limits.mobileDownloadBytes : override * 1_048_576;
+        },
+        maxFileBytes: () => limits.maxFileBytes,
+        pieceBytes: () => limits.pieceBytes,
+        onNotice: (notice) => new Notice(fileNoticeText(notice, limits.maxFileBytes)),
+        onStatus: () => {
+          if (generation === this.generation && this.files === files) {
+            void this.refreshStatus().catch(() => undefined);
+          }
+        },
+        clock: defaultClock(),
+      });
+      tree = new TreeSync({
         api: this.api,
         store: this.store,
         adapter: this.adapter,
         vaultId: binding.vaultId,
         deviceName: this.deviceName,
         docs,
-        // Task 11 wires FileManager
-        files: NOOP_FILE_HOOKS,
-        maxFileBytes: () => 268_435_456,
+        files,
+        maxFileBytes: () => limits.maxFileBytes,
       });
       this.docs = docs;
       this.tree = tree;
+      this.files = files;
+      await files.refreshStorage().catch(() => undefined);
+      if (generation !== this.generation) return { committed, connected: false };
       await tree.start();
       if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined) {
@@ -289,10 +388,17 @@ export class SyncEngine {
         void this.queueChange(async () => {
           const activeTree = this.tree;
           const activeDocs = this.docs;
-          if (activeTree === null || activeDocs === null || generation !== this.generation) return;
+          const activeFiles = this.files;
+          if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
+          const trackedFile = [...activeTree.trackedNodes().values()]
+            .find((node) => node.kind === 'file' && node.path === change.path);
           if (change.type === 'modify') {
             const nodeId = await this.noteIdAtPath(change.path);
             if (nodeId !== null) await activeDocs.ingestDisk(nodeId, await this.adapter.readText(change.path));
+            else if (trackedFile !== undefined) await activeFiles.localChanged(trackedFile.id);
+            else await activeTree.onLocalChange(change);
+          } else if (change.type === 'create' && trackedFile !== undefined) {
+            await activeFiles.localChanged(trackedFile.id);
           } else {
             await activeTree.onLocalChange(change);
           }
@@ -310,6 +416,19 @@ export class SyncEngine {
         await this.reconcileOpenNotes(true);
       }
 
+      let filesStart: Promise<void> | null = null;
+      const initializeFiles = (): Promise<void> => {
+        filesStart ??= (async () => {
+          const firstReconciliation = await this.store.filesReconciledAt() === null;
+          const adopted = await tree.adoptUntrackedFiles();
+          await files.start();
+          if (!firstReconciliation || generation !== this.generation) return;
+          await this.store.setFilesReconciledAt(this.now());
+          this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} uploaded, ${adopted.copies} kept beside`;
+          await this.refreshStatus();
+        })();
+        return filesStart;
+      };
       const feed = new FeedClient({
         api: this.api,
         store: this.store,
@@ -329,8 +448,13 @@ export class SyncEngine {
         onStatus: (status) => this.feedStatus(status),
         onCaughtUp: () => {
           if (this.feedRecoveryState(generation, feed) === null) return;
-          this.acceptingWork = true;
-          void this.refreshFeedStatus(generation, feed).catch(() => undefined);
+          void this.queueChange(async () => {
+            if (this.feedRecoveryState(generation, feed) === null) return;
+            await initializeFiles();
+            if (this.feedRecoveryState(generation, feed) === null) return;
+            this.acceptingWork = true;
+            await this.refreshFeedStatus(generation, feed);
+          });
         },
       });
       this.feed = feed;
@@ -344,6 +468,8 @@ export class SyncEngine {
       }
       feed.start();
       await feed.catchUp();
+      if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
+      await initializeFiles();
       if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
       this.acceptingWork = true;
       // Status may already be live from the socket; editor hosts still need the readiness transition.
@@ -378,6 +504,7 @@ export class SyncEngine {
     const disposing = docs?.dispose() ?? Promise.resolve();
     this.feed = null;
     this.tree = null;
+    this.files = null;
     await this.changeTail;
     this.docs = null;
     await disposing;
@@ -393,6 +520,7 @@ export class SyncEngine {
     this.offOpenNotes = null;
     this.feed?.stop();
     this.tree?.dispose();
+    this.files?.dispose();
     // dispose() marks the manager first and synchronously rejects network waits.
     void this.docs?.dispose();
   }
@@ -492,12 +620,19 @@ export class SyncEngine {
       ? undefined
       : `${documentFailures.length} note${documentFailures.length === 1 ? '' : 's'} need attention`;
     const statusError = lastError ?? documentError;
+    const managerFiles = this.files?.status() ?? emptyFilesStatus();
+    const tooLarge = new Set(managerFiles.tooLarge);
+    for (const record of unsyncable) {
+      if (record.reason === 'too-large') tooLarge.add(record.path);
+    }
     this.setStatus({
       state: documentFailures.length > 0 ? 'error' : state,
       queued: queued.length,
       notSynced: unsyncable.map((record) => record.path).sort(),
       pendingDocumentUpdates: documents.pendingUpdates,
       documentFailures,
+      files: { ...managerFiles, tooLarge: [...tooLarge].sort(), maxFileBytes: this.maxFileBytes },
+      filesSummary: this.filesSummary,
       ...(statusError === undefined ? {} : { lastError: statusError }),
     });
   }
@@ -516,6 +651,8 @@ export class SyncEngine {
       && this.status.queued === status.queued
       && this.status.lastError === status.lastError
       && this.status.pendingDocumentUpdates === status.pendingDocumentUpdates
+      && this.status.filesSummary === status.filesSummary
+      && sameFilesStatus(this.status.files, status.files)
       && this.status.notSynced.length === status.notSynced.length
       && this.status.notSynced.every((path, index) => path === status.notSynced[index])
       && this.status.documentFailures.length === status.documentFailures.length
@@ -546,4 +683,47 @@ function feedUrl(serviceUrl: string, vaultId: string): string {
   url.search = '';
   url.hash = '';
   return url.toString();
+}
+
+function emptyFilesStatus(): EngineFilesStatus {
+  return {
+    transfer: null,
+    queued: 0,
+    notDownloaded: [],
+    tooLarge: [],
+    storage: null,
+    quotaBlocked: null,
+    maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+  };
+}
+
+function cloneFilesStatus(status: EngineFilesStatus): EngineFilesStatus {
+  return {
+    ...status,
+    transfer: status.transfer === null ? null : { ...status.transfer },
+    notDownloaded: status.notDownloaded.map((file) => ({ ...file })),
+    tooLarge: [...status.tooLarge],
+    storage: status.storage === null ? null : { ...status.storage },
+    quotaBlocked: status.quotaBlocked === null ? null : { ...status.quotaBlocked },
+  };
+}
+
+function sameFilesStatus(left: EngineFilesStatus, right: EngineFilesStatus): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+export function fileNoticeText(notice: FileNotice, maxFileBytes: number): string {
+  const name = fileName(notice.path);
+  if (notice.kind === 'replaced') {
+    return `${name}: your version replaced a newer one from ${notice.deviceName ?? 'another device'}. Theirs is in the file's history.`;
+  }
+  if (notice.kind === 'quota') {
+    const owner = notice.owner === 'you' ? 'your' : `${notice.owner}'s`;
+    return `${name} was not uploaded: ${owner} storage is full (${formatBytes(notice.usedBytes)} of ${formatBytes(notice.quotaBytes)}).`;
+  }
+  return `${name} is over ${formatBytes(maxFileBytes)} and will not sync.`;
+}
+
+function fileName(path: string): string {
+  return path.split('/').at(-1) ?? path;
 }

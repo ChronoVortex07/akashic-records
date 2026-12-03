@@ -63,6 +63,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private syncBinding: Binding | null = null;
   private pendingSyncBinding: Binding | null = null;
   private syncNoteIdsByPath = new Map<string, string>();
+  private syncFilePaths = new Set<string>();
   private bindingNotSynced: NotSyncedFile[] = [];
   private browserContinuationModal: BrowserContinuationModal | null = null;
 
@@ -142,13 +143,24 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.addCommand({
       id: 'show-version-history',
       name: 'Show version history',
-      editorCheckCallback: (checking, _editor, context) => {
-        const nodeId = context.file === null ? undefined : this.syncNoteIdsByPath.get(context.file.path);
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        const nodeId = file === null ? undefined : this.syncNoteIdsByPath.get(file.path);
         if (nodeId === undefined) return false;
-        if (!checking) this.openHistoryModal(nodeId);
+        const mode = file !== null && this.syncFilePaths.has(file.path) ? 'file' : 'note';
+        if (!checking) this.openHistoryModal(nodeId, mode);
         return true;
       },
     });
+    this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+      if (!this.syncFilePaths.has(file.path)) return;
+      const nodeId = this.syncNoteIdsByPath.get(file.path);
+      if (nodeId === undefined) return;
+      menu.addItem((item) => item
+        .setTitle('Show version history')
+        .setIcon('history')
+        .onClick(() => this.openHistoryModal(nodeId, 'file')));
+    }));
     this.addCommand({
       id: 'open-trash',
       name: 'Open trash',
@@ -326,6 +338,14 @@ export default class AkashicRecordsPlugin extends Plugin {
     return [...files.values()].sort((left, right) => left.path.localeCompare(right.path));
   }
 
+  async downloadFile(nodeId: string): Promise<void> {
+    await this.syncEngine?.downloadFile(nodeId);
+  }
+
+  async downloadAllFiles(): Promise<void> {
+    await this.syncEngine?.downloadAllFiles();
+  }
+
   openBindModal(): void {
     if (
       this.disposed || this.sessions.getState().kind !== 'signed_in' || this.syncBinding !== null
@@ -457,6 +477,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncBinding = null;
     this.bindingNotSynced = [];
     this.syncNoteIdsByPath.clear();
+    this.syncFilePaths.clear();
     this.notifySyncUi();
   }
 
@@ -578,6 +599,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncBinding = null;
     this.pendingSyncBinding = null;
     this.syncNoteIdsByPath.clear();
+    this.syncFilePaths.clear();
     this.bindingNotSynced = [];
     this.notifySyncUi();
     if (previous !== null) await previous.stop();
@@ -595,6 +617,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       deviceName: state.deviceName,
       deviceSessionId: state.deviceSessionId,
       openNotes: workspaceOpenNotes(this.app),
+      mobileDownloadMb: () => this.settings.mobileDownloadMb,
     });
     this.syncEngine = engine;
     this.offSyncStatus = engine.subscribe(() => {
@@ -661,7 +684,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.activeBindModal = null;
   }
 
-  private openHistoryModal(nodeId: string): void {
+  private openHistoryModal(nodeId: string, mode: 'note' | 'file' = 'note'): void {
     const binding = this.syncBinding;
     if (this.disposed || binding === null) return;
     this.trackSyncModal(new HistoryModal(
@@ -670,6 +693,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       nodeId,
       undefined,
       this.captureSyncContext(binding),
+      mode,
     ));
   }
 
@@ -703,8 +727,11 @@ export default class AkashicRecordsPlugin extends Plugin {
     const nodes = await this.syncStore.nodes();
     if (engine !== this.syncEngine || this.disposed) return;
     this.syncNoteIdsByPath = new Map(nodes
-      .filter((node) => node.kind === 'note')
+      .filter((node) => node.kind === 'note' || node.kind === 'file')
       .map((node) => [node.path, node.id] as const));
+    this.syncFilePaths = new Set(nodes
+      .filter((node) => node.kind === 'file')
+      .map((node) => node.path));
   }
 
   private notifySyncUi(): void {
@@ -820,6 +847,16 @@ function emptySyncStatus(): SyncStatus {
     notSynced: [],
     pendingDocumentUpdates: 0,
     documentFailures: [],
+    files: {
+      transfer: null,
+      queued: 0,
+      notDownloaded: [],
+      tooLarge: [],
+      storage: null,
+      quotaBlocked: null,
+      maxFileBytes: 268_435_456,
+    },
+    filesSummary: null,
   };
 }
 
