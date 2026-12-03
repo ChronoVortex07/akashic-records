@@ -45,7 +45,8 @@ containing only `backend/`, `scripts/`, and `contracts/`; the working implementa
 
 | Control disabled in scratch copy | Test(s) | Observed failure |
 |---|---|---|
-| JPEG/WebP magic-byte checks (`/tmp/akashic-task1-magic.kmBe4m`) | `test_thumbnail_with_html_bytes_is_refused` | 3 failed: HTML, PNG, and the truncated JPEG header were accepted (`DID NOT RAISE InvalidThumbnail`) |
+| JPEG magic-byte check (prior combined mutation in `/tmp/akashic-task1-magic.kmBe4m`) | `test_thumbnail_with_html_bytes_is_refused` | 3 failed: HTML, PNG, and the truncated JPEG header were accepted (`DID NOT RAISE InvalidThumbnail`) |
+| WebP `RIFF`/`WEBP` magic-byte checks (`/tmp/akashic-task1-webp.LS8sTc`; only the WebP branch changed to accept arbitrary bytes) | `test_thumbnail_with_html_bytes_is_refused` | 3 failed: wrong `RIFF`, wrong `WEBP` fourcc, and a payload shorter than 12 bytes were accepted (`DID NOT RAISE InvalidThumbnail`) |
 | 49,152-byte service limit (`/tmp/akashic-task1-size.6gXIvQ`) | `test_thumbnail_with_html_bytes_is_refused` | 1 failed: the 49,153-byte JPEG was accepted (`DID NOT RAISE InvalidThumbnail`) |
 | READ permission on thumbnail GET (`/tmp/akashic-task1-read.U5Ylu5`) | `test_thumbnail_requires_write_and_read_permission` | 1 failed: another owner read the thumbnail (`DID NOT RAISE NotVisible`) |
 

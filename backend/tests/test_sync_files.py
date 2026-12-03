@@ -439,6 +439,9 @@ def test_thumbnail_round_trip_jpeg_and_webp(h):
         (b"<html>active content</html>", "image/jpeg"),
         (b"\x89PNG\r\n\x1a\nimage", "image/jpeg"),
         (b"\xff\xd8", "image/jpeg"),
+        (b"NOPE\x0f\x00\x00\x00WEBPthumbnail-webp", "image/webp"),
+        (b"RIFF\x0f\x00\x00\x00NOPEthumbnail-webp", "image/webp"),
+        (b"RIFF\x00\x00\x00", "image/webp"),
         (b"\xff\xd8\xff" + b"x" * (49_153 - 3), "image/jpeg"),
         (JPEG, "text/html"),
     ],
@@ -466,6 +469,36 @@ def test_first_thumbnail_wins(h):
 
     assert h.files.get_thumbnail(OWNER, NODE, version.version_id) == JPEG
     assert h.scalar("SELECT count(*) FROM thumbnails") == 1
+
+
+def test_concurrent_first_thumbnail_wins(h):
+    version = h.commit()
+    barrier = Barrier(2)
+
+    def put(candidate):
+        session_id, data, content_type = candidate
+        barrier.wait(timeout=5)
+        try:
+            outcome = h.files.put_thumbnail(
+                OWNER, session_id, NODE, version.version_id, data, content_type
+            )
+        except Exception as error:
+            outcome = error
+        return data, outcome
+
+    candidates = [
+        (SESSION, JPEG, "image/jpeg"),
+        (PHONE, WEBP, "image/webp"),
+    ]
+    with ThreadPoolExecutor(2) as executor:
+        results = list(executor.map(put, candidates))
+
+    errors = [outcome for _, outcome in results if isinstance(outcome, Exception)]
+    assert errors == []
+    assert sorted(outcome for _, outcome in results if isinstance(outcome, bool)) == [False, True]
+    first_payload = next(data for data, stored in results if stored is True)
+    assert h.scalar("SELECT count(*) FROM thumbnails") == 1
+    assert h.files.get_thumbnail(OWNER, NODE, version.version_id) == first_payload
 
 
 def test_thumbnail_requires_write_and_read_permission(h, monkeypatch):
