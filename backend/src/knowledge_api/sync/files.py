@@ -316,25 +316,36 @@ class FileService:
                 self._discard_upload(upload_id)
                 raise UploadMismatch()
 
-            with self._db.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                upload, node = self._require_upload(conn, user_id, session_id, upload_id)
-                # Adoption is inside the same write transaction as the version
-                # reference, so GC cannot delete a blob between these steps.
-                self._adopt_verified(upload_id, upload["sha256"])
-                now = format_utc(self._clock.now())
-                conn.execute(
-                    "INSERT OR IGNORE INTO blobs(sha256, size, created_at) VALUES (?, ?, ?)",
-                    (upload["sha256"], upload["size"], now),
-                )
-                result, sequence = self._new_version(
-                    conn, node, user_id, session_id, upload["sha256"], upload["size"],
-                    "upload", upload["base_version_id"], now,
-                )
-                self._mark_committed(conn, upload_id, result, now)
-                # The full size was already reserved. Converting it to a
-                # reference adds no bytes, even if quota was lowered meanwhile.
-                quota.recompute(conn, quota.vault_owner(conn, node["vault_id"]))
+            adoption_started = False
+            try:
+                with self._db.connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    upload, node = self._require_upload(conn, user_id, session_id, upload_id)
+                    # Adoption is inside the same write transaction as the version
+                    # reference, so GC cannot delete a blob between these steps.
+                    adoption_started = True
+                    self._adopt_verified(upload_id, upload["sha256"])
+                    now = format_utc(self._clock.now())
+                    conn.execute(
+                        "INSERT OR IGNORE INTO blobs(sha256, size, created_at) VALUES (?, ?, ?)",
+                        (upload["sha256"], upload["size"], now),
+                    )
+                    result, sequence = self._new_version(
+                        conn, node, user_id, session_id, upload["sha256"], upload["size"],
+                        "upload", upload["base_version_id"], now,
+                    )
+                    self._mark_committed(conn, upload_id, result, now)
+                    # The full size was already reserved. Converting it to a
+                    # reference adds no bytes, even if quota was lowered meanwhile.
+                    quota.recompute(conn, quota.vault_owner(conn, node["vault_id"]))
+            except BaseException:
+                if adoption_started:
+                    # Rollback removes metadata, not adopted bytes. Recheck after
+                    # taking the write lock: another upload may now reference them.
+                    with self._db.connect() as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        self._delete_untracked_blob(conn, upload["sha256"])
+                raise
             self._staging.delete(upload_id)
         self._notifier.publish(node["vault_id"], sequence)
         return result
@@ -416,11 +427,12 @@ class FileService:
                 with self._db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     row = conn.execute(
-                        "SELECT vault_id FROM uploads WHERE id = ? AND last_activity_at <= ?",
+                        "SELECT vault_id, sha256 FROM uploads WHERE id = ? AND last_activity_at <= ?",
                         (upload_id, cutoff),
                     ).fetchone()
                     if row is None:
                         continue
+                    self._delete_untracked_blob(conn, row["sha256"])
                     self._staging.delete(upload_id)
                     conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
                     quota.recompute(conn, quota.vault_owner(conn, row["vault_id"]))
@@ -441,12 +453,29 @@ class FileService:
             finally:
                 self._staging.delete(adoption_id)
 
+    def _delete_untracked_blob(self, conn: sqlite3.Connection, sha256: str) -> None:
+        # Caller holds BEGIN IMMEDIATE through the reference check and unlink.
+        # Leave recorded blobs to normal GC; rollback can leave an unrecorded
+        # blob, including when adoption raises after moving the file. Unlinking
+        # that pathname preserves the original staging hard link for retry.
+        tracked = conn.execute(
+            """SELECT 1 FROM blobs WHERE sha256 = ?
+               UNION ALL SELECT 1 FROM versions WHERE sha256 = ? LIMIT 1""",
+            (sha256, sha256),
+        ).fetchone()
+        if tracked is None:
+            self._blobs.delete(sha256)
+
     def _discard_upload(self, upload_id: str) -> None:
         # Caller holds the upload lock; rollback must not resurrect a reservation
         # for an upload whose mismatch has already been reported to the client.
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT vault_id FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+            row = conn.execute("SELECT vault_id, sha256 FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+            if row is not None:
+                # Retry cleanup before losing its upload record if rollback
+                # cleanup failed or the process stopped after adoption.
+                self._delete_untracked_blob(conn, row["sha256"])
             self._staging.delete(upload_id)
             if row is not None:
                 conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))

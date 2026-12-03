@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier, Event
@@ -24,6 +25,7 @@ from knowledge_api.sync.files import (
     TooManyUploads,
     UploadMismatch,
 )
+from knowledge_api.sync.maintenance import run_maintenance
 from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.policy import NotVisible, Permission, VaultRole
 from knowledge_api.sync.quota import QuotaExceeded
@@ -483,24 +485,115 @@ def test_adopt_holds_sqlite_write_lock(h, monkeypatch):
     h.files.commit_upload(OWNER, SESSION, upload)
 
 
-def test_failed_transaction_after_adopt_keeps_staging_for_retry(h, monkeypatch):
+@pytest.mark.parametrize("failure_at", ["adopt", "version"])
+def test_failed_adoption_then_expiry_and_gc_leaves_no_untracked_blob(h, monkeypatch, failure_at):
     upload = h.stage()
-    adopt = h.blobs.adopt
+    target, name = (h.blobs, "adopt") if failure_at == "adopt" else (h.files, "_new_version")
+    original = getattr(target, name)
+    delete = h.blobs.delete
+    deleted = []
+
+    def fail_after_write(*args):
+        original(*args)
+        raise OSError("injected failure after adoption")
+
+    def checked_delete(sha256):
+        with h.db.connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                conn.execute("BEGIN IMMEDIATE")
+            assert conn.execute("SELECT 1 FROM versions WHERE sha256 = ?", (sha256,)).fetchone() is None
+        delete(sha256)
+        deleted.append(sha256)
+
+    monkeypatch.setattr(target, name, fail_after_write)
+    monkeypatch.setattr(h.blobs, "delete", checked_delete)
+    with pytest.raises(OSError, match="injected failure after adoption"):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.staging.path(upload).read_bytes() == b"hello"
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+    assert h.scalar("SELECT count(*) FROM blobs") == 0
+    assert h.files.storage(OWNER).used_bytes == 5
+
+    h.clock.advance(24 * 60 * 60)
+    assert h.files.expire_uploads() == 1
+    run_maintenance(h.db, h.blobs, h.clock)
+    assert h.scalar("SELECT count(*) FROM uploads") == 0
+    assert h.scalar("SELECT count(*) FROM blobs") == 0
+    assert h.files.storage(OWNER).used_bytes == 0
+    assert h.staging.ids() == set()
+    with pytest.raises(FileNotFoundError):
+        h.blobs.get(digest(b"hello"))
+    assert digest(b"hello") in deleted
+
+
+@pytest.mark.parametrize("failure_at", ["adopt", "version"])
+def test_failed_transaction_after_adopt_keeps_staging_for_retry(h, monkeypatch, failure_at):
+    upload = h.stage()
+    target, name = (h.blobs, "adopt") if failure_at == "adopt" else (h.files, "_new_version")
+    original = getattr(target, name)
+
+    def fail_after_write(*args):
+        original(*args)
+        raise OSError("injected failure after adoption")
+
+    monkeypatch.setattr(target, name, fail_after_write)
+    with pytest.raises(OSError):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.staging.path(upload).read_bytes() == b"hello"
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+    assert h.scalar("SELECT count(*) FROM blobs") == 0
+    with pytest.raises(FileNotFoundError):
+        h.blobs.get(digest(b"hello"))
+    assert h.files.storage(OWNER).used_bytes == 5
+    monkeypatch.setattr(target, name, original)
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.blobs.get(result.node.content.sha256) == b"hello"
+    assert h.scalar("SELECT count(*) FROM blobs") == 1
+    assert h.scalar("SELECT count(*) FROM versions") == 1
+    assert h.staging.ids() == set()
+
+
+@pytest.mark.parametrize("discard", ["expiry", "mismatch"])
+def test_failed_rollback_cleanup_is_retried_before_discarding_upload(h, monkeypatch, discard):
+    upload = h.stage()
+    adopt, delete = h.blobs.adopt, h.blobs.delete
 
     def failed_adopt(source, sha256):
         adopt(source, sha256)
         raise OSError("injected failure after adoption")
 
+    def failed_delete(sha256):
+        raise OSError("injected unlink failure")
+
     monkeypatch.setattr(h.blobs, "adopt", failed_adopt)
+    monkeypatch.setattr(h.blobs, "delete", failed_delete)
     with pytest.raises(OSError):
         h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.blobs.get(digest(b"hello")) == b"hello"
     assert h.staging.path(upload).read_bytes() == b"hello"
-    assert h.scalar("SELECT count(*) FROM versions") == 0
-    assert h.files.storage(OWNER).used_bytes == 5
-    monkeypatch.setattr(h.blobs, "adopt", adopt)
-    result = h.files.commit_upload(OWNER, SESSION, upload)
-    assert h.blobs.get(result.node.content.sha256) == b"hello"
-    assert h.staging.ids() == set()
+    assert h.scalar("SELECT count(*) FROM uploads") == 1
+
+    if discard == "expiry":
+        h.clock.advance(24 * 60 * 60)
+        with pytest.raises(OSError, match="injected unlink failure"):
+            h.files.expire_uploads()
+        assert h.staging.path(upload).read_bytes() == b"hello"
+        assert h.scalar("SELECT count(*) FROM uploads") == 1
+    else:
+        h.staging.delete(upload)
+    monkeypatch.setattr(h.blobs, "delete", delete)
+    if discard == "expiry":
+        assert h.files.expire_uploads() == 1
+    else:
+        with pytest.raises(UploadMismatch):
+            h.files.commit_upload(OWNER, SESSION, upload)
+    run_maintenance(h.db, h.blobs, h.clock)
+    assert h.scalar("SELECT count(*) FROM uploads") == 0
+    assert h.scalar("SELECT count(*) FROM blobs") == 0
+    assert h.files.storage(OWNER).used_bytes == 0
+    with pytest.raises(FileNotFoundError):
+        h.blobs.get(digest(b"hello"))
 
 
 def test_resumed_piece_cannot_mutate_blob_after_failed_commit(h, monkeypatch):
@@ -518,7 +611,64 @@ def test_resumed_piece_cannot_mutate_blob_after_failed_commit(h, monkeypatch):
     assert h.files.put_piece(OWNER, SESSION, upload, 0, b"hello", digest(b"hello")) == []
     with pytest.raises(PieceMismatch):
         h.files.put_piece(OWNER, SESSION, upload, 0, b"wrong", digest(b"wrong"))
+    monkeypatch.setattr(h.blobs, "adopt", adopt)
+    h.files.commit_upload(OWNER, SESSION, upload)
     assert h.blobs.get(digest(b"hello")) == b"hello"
+
+
+def test_failed_adoption_and_expiry_preserve_blob_referenced_by_another_upload(h, monkeypatch):
+    upload = h.stage()
+    shared = h.commit(node=SECOND)
+    adopt = h.blobs.adopt
+
+    def failed_adopt(source, sha256):
+        adopt(source, sha256)
+        raise OSError("injected failure after adoption")
+
+    monkeypatch.setattr(h.blobs, "adopt", failed_adopt)
+    with pytest.raises(OSError):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.staging.path(upload).read_bytes() == b"hello"
+    assert h.blobs.get(digest(b"hello")) == b"hello"
+    h.clock.advance(24 * 60 * 60)
+    assert h.files.expire_uploads() == 2
+    run_maintenance(h.db, h.blobs, h.clock)
+    assert h.files.read_range(OWNER, SECOND, shared.version_id, 0, None) == (b"hello", 0, 5)
+
+
+def test_rollback_cleanup_rechecks_blob_committed_after_failed_transaction(h, monkeypatch):
+    upload = h.stage()
+    other = h.stage(node=SECOND)
+    adopt, connect = h.blobs.adopt, h.db.connect
+    committed = []
+
+    def failed_adopt(source, sha256):
+        adopt(source, sha256)
+        monkeypatch.setattr(h.blobs, "adopt", adopt)
+        raise OSError("injected failure after adoption")
+
+    @contextmanager
+    def commit_other_after_rollback():
+        try:
+            with connect() as conn:
+                yield conn
+        except OSError:
+            # Another writer wins the gap between rollback and cleanup.
+            monkeypatch.setattr(h.db, "connect", connect)
+            committed.append(h.files.commit_upload(OWNER, SESSION, other))
+            raise
+
+    monkeypatch.setattr(h.blobs, "adopt", failed_adopt)
+    monkeypatch.setattr(h.db, "connect", commit_other_after_rollback)
+    with pytest.raises(OSError, match="injected failure after adoption"):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert len(committed) == 1
+    assert h.files.read_range(OWNER, SECOND, committed[0].version_id, 0, None) == (b"hello", 0, 5)
+    assert h.staging.path(upload).read_bytes() == b"hello"
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.files.read_range(OWNER, NODE, result.version_id, 0, None) == (b"hello", 0, 5)
+    assert h.scalar("SELECT count(*) FROM versions") == 2
+    assert h.scalar("SELECT count(*) FROM blobs") == 1
 
 
 def test_concurrent_same_key_starts_share_one_reservation(h):
