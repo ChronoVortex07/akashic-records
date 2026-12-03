@@ -119,8 +119,21 @@ class FakeFilesApi implements FilesApi {
   });
 }
 
-async function fixture(options: { local?: string; remote?: string; mobile?: boolean; threshold?: number; max?: number } = {}) {
+async function fixture(options: { local?: string; remote?: string; mobile?: boolean; threshold?: number; max?: number; legacy?: boolean } = {}) {
   const idb = new IDBFactory();
+  if (options.legacy) {
+    const legacy = {
+      nodeId: FILE, versionId: VERSION, sha256: await sha256Bytes(bytes(options.remote!)),
+      size: bytes(options.remote!).length, mtime: 0, pinned: false, status: 'not-downloaded',
+    };
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open('files', 6);
+      request.onupgradeneeded = () => request.result.createObjectStore('fileStates', { keyPath: 'nodeId' }).put(legacy);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+  }
   const store = await openLocalStore('files', idb);
   stores.push(store);
   const vault = new MemoryVault(options.local === undefined ? {} : { 'asset.bin': options.local });
@@ -193,6 +206,313 @@ const networkError = () => new SyncApiError('network', 'offline');
 const quotaError = () => new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
 
 describe('FileManager', () => {
+  it.each([true, false])('a large remote file becomes a placeholder on mobile only (mobile=%s)', async (mobile) => {
+    const f = await fixture({ remote: 'large', mobile, threshold: 4 });
+    await f.manager.start();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(mobile ? '' : 'large'));
+    expect((await f.store.fileStates())[0]?.status).toBe(mobile ? 'placeholder' : 'synced');
+    expect(f.manager.isPlaceholder('asset.bin')).toBe(mobile);
+    expect(f.manager.isPlaceholder('unknown.bin')).toBe(false);
+    expect(f.vault.calls.some((call) => call.method === 'createEmptyFile')).toBe(mobile);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('own placeholder creation is not a local change', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    const create = f.vault.createEmptyFile.bind(f.vault);
+    vi.spyOn(f.vault, 'createEmptyFile').mockImplementation(async (path) => {
+      expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder-pending' }]);
+      return create(path);
+    });
+    f.vault.onChange((change) => { if (change.type === 'create') void f.manager.localChanged(FILE); });
+    await f.manager.start();
+    await idle(f.manager);
+    await changed(f.manager, FILE); // Delayed create/modify echoes are equally harmless.
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+    expect(await f.store.transfers()).toEqual([]);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+  });
+
+  it('placeholder-pending survives a crash and is materialised at start', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    vi.spyOn(f.vault, 'createEmptyFile').mockRejectedValueOnce(new Error('crash before create'));
+    await expect(f.manager.start()).rejects.toThrow('crash before create');
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder-pending' }]);
+    f.manager.dispose();
+    await f.makeManager().start();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
+  });
+
+  it.each(['placeholder', 'placeholder-pending'] as const)('a missing placeholder is recreated at start (%s)', async (status) => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.baseline('large', { status });
+    await f.manager.start();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'placeholder-pending'] as const)('a pre-existing empty file is never adopted as a placeholder (%s)', async (status) => {
+    const f = await fixture({ local: '', remote: 'large', mobile: true, threshold: 0 });
+    if (status) await f.baseline('large', { status });
+    await f.manager.start();
+    expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE);
+    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes(''));
+    expect(f.vault.calls.filter((call) => call.method === 'createEmptyFile')).toHaveLength(1);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
+  });
+
+  it('an occupied creation race preserves the user file before creating a placeholder', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    const create = f.vault.createEmptyFile.bind(f.vault);
+    vi.spyOn(f.vault, 'createEmptyFile').mockImplementationOnce(async (path) => {
+      await f.vault.writeBinary(path, bytes('user bytes'));
+      return create(path);
+    });
+    await f.manager.start();
+    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('user bytes'));
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('a pending placeholder with an occupied path after a crash follows the occupied-path rule', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    const put = f.store.putFileState.bind(f.store);
+    vi.spyOn(f.store, 'putFileState').mockImplementation(async (state) => {
+      if (state.status === 'placeholder') throw new Error('crash after create');
+      await put(state);
+    });
+    await expect(f.manager.start()).rejects.toThrow('crash after create');
+    f.manager.dispose();
+    vi.mocked(f.store.putFileState).mockImplementation(put);
+    await f.makeManager().start();
+    expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE);
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('an empty server version is downloaded, not placeheld', async () => {
+    const f = await fixture({ remote: '', mobile: true, threshold: 0 });
+    await f.manager.start();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'synced' }]);
+    expect(f.manager.isPlaceholder('asset.bin')).toBe(false);
+    expect(f.vault.calls.some((call) => call.method === 'createEmptyFile')).toBe(false);
+    await changed(f.manager, FILE);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('a newer server version keeps the placeholder', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.remote('new large', OTHER);
+    await f.manager.fileContentChanged(FILE);
+    await idle(f.manager);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(f.manager.status().placeholders).toEqual([{ nodeId: FILE, path: 'asset.bin', size: 9, versionId: OTHER }]);
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', versionId: OTHER }]);
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('content written into a placeholder uploads as a new version of the same node', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.remote('newer remote', OTHER); // The feed advanced before its hook ran.
+    await f.vault.writeBinary('asset.bin', bytes('local'));
+    await changed(f.manager, FILE);
+    expect(f.api.committed).toHaveLength(1);
+    expect(f.api.committed[0]!.request).toMatchObject({ node_id: FILE, base_version_id: OTHER });
+    expect(f.api.committed[0]!.data).toEqual(bytes('local'));
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+    expect(f.manager.isPlaceholder('asset.bin')).toBe(false);
+  });
+
+  it('a download preserves content written into its placeholder during the request', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    const download = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementationOnce(async (...args) => {
+      await f.vault.writeBinary('asset.bin', bytes('local'));
+      return download(...args);
+    });
+    await f.manager.download(FILE);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('local'));
+    expect(f.api.committed[0]!.request).toMatchObject({ node_id: FILE, base_version_id: VERSION });
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+  });
+
+  it('a download treats old server bytes pasted into a placeholder as an unsent local edit', async () => {
+    const f = await fixture({ remote: 'old server', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.remote('new server', OTHER);
+    const download = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementationOnce(async (...args) => {
+      await f.vault.writeBinary('asset.bin', bytes('old server'));
+      return download(...args);
+    });
+    await f.manager.download(FILE);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('old server'));
+    expect(f.api.committed[0]!.request).toMatchObject({ node_id: FILE, base_version_id: OTHER });
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+  });
+
+  it('a stale automatic download keeps a placeholder when the latest version is above the threshold', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 4 });
+    await f.manager.start();
+    await f.remote('tiny', OTHER);
+    const download = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementationOnce(async (...args) => {
+      await f.remote('new large', '5'.repeat(32));
+      return download(...args);
+    });
+    await f.manager.fileContentChanged(FILE);
+    await idle(f.manager);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(f.api.downloadRange).toHaveBeenCalledTimes(1);
+    expect(f.manager.status().placeholders).toEqual([{ nodeId: FILE, path: 'asset.bin', size: 9, versionId: '5'.repeat(32) }]);
+  });
+
+  it('a replacement upload intent for a filled placeholder uses the current server base', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.vault.writeBinary('asset.bin', bytes('local'));
+    f.api.startUpload.mockImplementationOnce(async () => {
+      await f.remote('new large', OTHER);
+      throw new SyncApiError('upload_mismatch', 'expired intent');
+    });
+    await changed(f.manager, FILE);
+    f.clock.advance(1000);
+    await idle(f.manager);
+    expect(f.api.committed[0]!.request.base_version_id).toBe(OTHER);
+    expect(f.api.committed[0]!.data).toEqual(bytes('local'));
+  });
+
+  it('a placeholder emptied again before an upload retry never uploads empty bytes', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.vault.writeBinary('asset.bin', bytes('local'));
+    f.api.putPiece.mockRejectedValueOnce(networkError());
+    await changed(f.manager, FILE);
+    const transfer = (await f.store.transfers())[0]!;
+    await f.vault.writeBinary('asset.bin', bytes(''));
+    f.clock.advance(1000);
+    await idle(f.manager);
+    expect(f.api.committed).toEqual([]);
+    expect(f.api.startUpload.mock.calls.every(([, request]) => request.size > 0)).toBe(true);
+    expect(f.api.cancelUploadIntent).toHaveBeenCalledWith(transfer.intentId);
+    expect(await f.store.transfers()).toEqual([]);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+  });
+
+  it('opening a placeholder downloads it and pins it', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await expect(f.manager.openPlaceholder(FILE)).resolves.toBe('downloaded');
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', pinned: true }]);
+    expect(f.manager.status().placeholders).toEqual([]);
+  });
+
+  it.each(['network', 'invalid_response'] as const)('opening a placeholder reports %s and keeps the placeholder', async (kind) => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    f.api.downloadRange.mockRejectedValueOnce(new SyncApiError(kind, 'failed'));
+    await expect(f.manager.openPlaceholder(FILE)).resolves.toBe(kind === 'network' ? 'offline' : 'failed');
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', pinned: true }]);
+  });
+
+  it('a pinned placeholder downloads newer versions', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    f.api.downloadRange.mockRejectedValueOnce(networkError());
+    await f.manager.openPlaceholder(FILE);
+    await f.remote('new large', OTHER);
+    await f.manager.fileContentChanged(FILE);
+    f.clock.advance(1000);
+    await idle(f.manager);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('new large'));
+    expect(await f.store.fileStates()).toMatchObject([{ pinned: true, status: 'synced', versionId: OTHER }]);
+  });
+
+  it.each(['tiny', ''])('a server version at or below the threshold replaces a placeholder (%s)', async (text) => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 4 });
+    await f.manager.start();
+    await f.remote(text, OTHER);
+    await f.manager.fileContentChanged(FILE);
+    await idle(f.manager);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(text));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', versionId: OTHER }]);
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+  });
+
+  it('downloadAll replaces placeholders', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.manager.downloadAll();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', pinned: true }]);
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+  });
+
+  it('beforeRemoteRemoval deletes a still-empty placeholder outright without a transfer', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.manager.beforeRemoteRemoval(FILE);
+    expect(await f.vault.stat('asset.bin')).toBeNull();
+    expect(f.vault.calls.filter((call) => call.method === 'deleteFile')).toHaveLength(1);
+    expect(f.vault.calls.some((call) => call.method === 'trash')).toBe(false);
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('remote removal preserves content gained by a placeholder (refused=%s)', async (refused) => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.vault.writeBinary('asset.bin', bytes('local'));
+    if (refused) f.api.startUpload.mockRejectedValue(quotaError());
+    await f.manager.beforeRemoteRemoval(FILE);
+    expect(f.vault.calls.some((call) => call.method === 'deleteFile')).toBe(false);
+    if (refused) {
+      expect(f.splitOccupied).toHaveBeenCalledWith(FILE, true);
+      expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('local'));
+    } else expect(f.api.committed[0]!.data).toEqual(bytes('local'));
+  });
+
+  it('upgrade: not-downloaded states become placeholders without transfers', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0, legacy: true });
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder-pending' }]);
+    await f.manager.start();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
+  });
+
+  it.each(['', 'user', 'large'])('upgrade: an occupied not-downloaded path follows the occupied-path rule (%s)', async (local) => {
+    const f = await fixture({ local, remote: 'large', mobile: true, threshold: 0, legacy: true });
+    await f.manager.start();
+    if (local === 'large') {
+      expect(f.splitOccupied).not.toHaveBeenCalled();
+      expect(await f.store.fileStates()).toMatchObject([{ status: 'synced' }]);
+    } else {
+      expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes(local));
+      expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+      expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+    }
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
+  });
+
   it('a disposed manager receiving upload_mismatch cannot replace a newer pending commit intent', async () => {
     const f = await fixture({ local: 'A' });
     let release!: () => void;
@@ -237,13 +557,16 @@ describe('FileManager', () => {
     'upload', 'committed replay', 'superseded upload', 'removed intent', 'legacy removal',
     'mismatch', 'expired upload', 'too large', 'server refusal', 'unchanged queued file',
     'download', 'occupied download', 'deferred download', 'preservation',
+    'placeholder download', 'placeholder removal',
   ] as const)('refuses every durable write after disposal across %s awaits', async (scenario) => {
     const exercise = async (stopAfter: number) => {
+      const placeholder = scenario.startsWith('placeholder');
       const downloading = scenario.includes('download');
-      const f = await fixture(downloading
+      const f = await fixture(placeholder ? { remote: 'remote', mobile: true, threshold: 0 } : downloading
         ? { remote: 'remote', ...(scenario === 'occupied download' ? { local: 'occupied' } : {}),
           mobile: scenario === 'deferred download', threshold: 0 }
         : { local: scenario === 'unchanged queued file' ? 'A' : 'B', max: scenario === 'too large' ? 0 : 100 });
+      if (placeholder) await f.manager.start();
       if (['superseded upload', 'removed intent', 'legacy removal', 'unchanged queued file', 'too large'].includes(scenario)) {
         await f.baseline('A');
         await f.store.putTransfer({
@@ -289,6 +612,8 @@ describe('FileManager', () => {
       f.vault.stat = observe('stat', f.vault.stat.bind(f.vault));
       f.vault.readBinary = observe('readBinary', f.vault.readBinary.bind(f.vault));
       f.vault.writeBinary = observe('writeBinary', f.vault.writeBinary.bind(f.vault), true);
+      f.vault.createEmptyFile = observe('createEmptyFile', f.vault.createEmptyFile.bind(f.vault), true);
+      f.vault.deleteFile = observe('deleteFile', f.vault.deleteFile.bind(f.vault), true);
       f.recordCommitted.mockImplementation(observe('recordCommitted', f.recordCommitted.getMockImplementation()!, true));
       f.splitOccupied.mockImplementation(observe('splitOccupied', f.splitOccupied.getMockImplementation()!, true));
       f.api.startUpload.mockImplementation(observe('startUpload', f.api.startUpload.getMockImplementation()!, true));
@@ -300,8 +625,8 @@ describe('FileManager', () => {
 
       try {
         if (stopAfter === 0) dispose();
-        const operation = scenario === 'preservation' ? f.manager.beforeRemoteRemoval(FILE)
-          : scenario === 'download' ? f.manager.downloadAll() : f.manager.start();
+        const operation = scenario === 'preservation' || scenario === 'placeholder removal' ? f.manager.beforeRemoteRemoval(FILE)
+          : scenario === 'download' || scenario === 'placeholder download' ? f.manager.downloadAll() : f.manager.start();
         await operation.catch((error: unknown) => { if (!disposed) throw error; });
         await idle(f.manager);
         if (Number.isFinite(stopAfter)) {
@@ -847,7 +1172,7 @@ describe('FileManager', () => {
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
     expect(f.api.downloadRange).not.toHaveBeenCalled();
-    expect(f.manager.status().notDownloaded).toEqual([{ nodeId: FILE, path: 'asset.bin', size: 5 }]);
+    expect(f.manager.status().placeholders).toEqual([{ nodeId: FILE, path: 'asset.bin', size: 5, versionId: VERSION }]);
     await f.manager.download(FILE);
     expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
     expect(await f.store.fileStates()).toMatchObject([{ pinned: true, status: 'synced' }]);
@@ -1014,10 +1339,10 @@ describe('FileManager', () => {
     await changed(f.manager, FILE);
     expect(f.splitOccupied).toHaveBeenCalledWith(FILE);
     expect(await f.vault.stat('asset (from iPad).bin')).toMatchObject({ size: 0 });
-    expect(await f.vault.stat('asset.bin')).toBeNull();
+    expect(await f.vault.stat('asset.bin')).toMatchObject({ size: 0 });
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect(f.api.downloadRange).not.toHaveBeenCalled();
-    expect(f.manager.status().notDownloaded).toHaveLength(1);
+    expect(f.manager.status().placeholders).toHaveLength(1);
   });
 
   it('a too-large local file is moved beside before a newer remote version is written', async () => {

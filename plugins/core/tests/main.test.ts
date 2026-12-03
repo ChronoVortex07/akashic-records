@@ -78,6 +78,25 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it.each(['downloaded', 'offline', 'failed', null] as const)('file-open routes a placeholder and reopens only after download (%s)', async (result) => {
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const completion = deferred<typeof result>();
+    const openPlaceholder = vi.fn(() => completion.promise);
+    const openFile = vi.fn(async () => undefined);
+    Object.assign(app.workspace, { getLeaf: () => ({ openFile }) });
+    plugin.syncEngine = { openPlaceholder } as unknown as SyncEngine;
+    const file = { path: 'scan.pdf' };
+    setActiveFile(file);
+    workspaceHandlers.get('file-open')?.(file);
+    expect(openPlaceholder).toHaveBeenCalledExactlyOnceWith(file.path);
+    expect(openFile).not.toHaveBeenCalled();
+    completion.resolve(result);
+    await flush();
+    expect(openFile).toHaveBeenCalledTimes(result === 'downloaded' ? 1 : 0);
+    plugin.syncEngine = null;
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -488,7 +507,7 @@ describe('plugin account wiring', () => {
       status: {
         state: 'live', queued: 0, notSynced: [], pendingDocumentUpdates: 0, documentFailures: [],
         files: {
-          transfer: null, queued: 0, notDownloaded: [], tooLarge: [], storage: null,
+          transfer: null, queued: 0, placeholders: [], tooLarge: [], storage: null,
           quotaBlocked: null, maxFileBytes: 268_435_456,
         },
         filesSummary: null,

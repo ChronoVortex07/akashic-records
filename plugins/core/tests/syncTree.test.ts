@@ -129,6 +129,20 @@ afterAll(() => {
 });
 
 describe('TreeSync local operation queue', () => {
+  it.each([false, true])('a removal whose local path is already absent skips trashing (removed by hook=%s)', async (removedByHook) => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [fileNode()] });
+    const adapter = new MemoryVault(removedByHook ? { 'scan.pdf': '' } : {});
+    const { tree, files } = makeTree(fileApi(), store, adapter);
+    if (removedByHook) files.beforeRemoteRemoval = async () => adapter.deleteFile('scan.pdf');
+    await tree.applyRemotePage([{ seq: 2, kind: 'node.removed', node_id: NOTE_ID, node: null }], false, 2);
+    expect(adapter.calls.some((call) => call.method === 'trash')).toBe(false);
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.deferred()).toEqual([]);
+    tree.dispose();
+    store.close();
+  });
+
   it('persists an op before sending and retries it after a network failure without duplicating', async () => {
     const store = await makeStore();
     const adapter = new MemoryVault({ 'Note.md': 'text' });

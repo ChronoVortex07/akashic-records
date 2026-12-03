@@ -37,6 +37,123 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('file-open of a placeholder routes to openPlaceholder and waits for real bytes', async () => {
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      isMobile: true, mobileDownloadMb: () => 0,
+    });
+    fixture.api.downloadRange = vi.fn(async () => new TextEncoder().encode('remote'));
+    await fixture.engine.start(binding(fixture.server));
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
+    const open = vi.spyOn(FileManager.prototype, 'openPlaceholder');
+    expect(await fixture.engine.openPlaceholder('Note.md')).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+    expect(await fixture.engine.openPlaceholder('scan.pdf')).toBe('downloaded');
+    expect(open).toHaveBeenCalledExactlyOnceWith(FILE_ID);
+    expect(fixture.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('remote'));
+    expect(await fixture.store.fileStates()).toMatchObject([{ status: 'synced', pinned: true }]);
+    expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
+  });
+
+  it.each([false, true])('deleting a placeholder for a remote removal queues no op (delayed echo=%s)', async (delayed) => {
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
+    let events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      getFeed: async (_vault, after) => ({ events: events.filter((event) => event.seq > after), last_seq: events.at(-1)?.seq ?? after, reset: false }),
+      isMobile: true, mobileDownloadMb: () => 0,
+    });
+    const echoes: Array<() => void> = [];
+    const onChange = fixture.vault.onChange.bind(fixture.vault);
+    vi.spyOn(fixture.vault, 'onChange').mockImplementation((callback) => onChange((change) => {
+      if (delayed && change.type === 'delete') echoes.push(() => callback(change));
+      else callback(change);
+    }));
+    const applyOps = vi.spyOn(fixture.api, 'applyOps');
+    const enqueue = vi.spyOn(fixture.store, 'mutate');
+    await fixture.engine.start(binding(fixture.server));
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
+    events = [{ seq: 2, kind: 'node.removed', node_id: FILE_ID, node: null }];
+    await fixture.engine.onResume();
+    for (const echo of echoes) echo();
+    await waitForAsync(async () => (await fixture.store.fileStates()).length === 0, 'removal hook did not finish');
+    // Wait for the shared vault/feed queue to finish the echoed delete too.
+    await (fixture.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    expect(await fixture.vault.stat('scan.pdf')).toBeNull();
+    expect(fixture.vault.calls.filter((call) => call.method === 'deleteFile')).toEqual([{ method: 'deleteFile', path: 'scan.pdf' }]);
+    expect(fixture.vault.calls.some((call) => call.method === 'trash')).toBe(false);
+    expect(applyOps).not.toHaveBeenCalled();
+    expect(enqueue.mock.calls.flatMap(([mutation]) => mutation.enqueueOps ?? [])).toEqual([]);
+    expect(await fixture.store.queued()).toEqual([]);
+    expect(fixture.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('a remote move renames the placeholder', async () => {
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
+    let events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      getFeed: async (_vault, after) => ({ events: events.filter((event) => event.seq > after), last_seq: events.at(-1)?.seq ?? after, reset: false }),
+      isMobile: true, mobileDownloadMb: () => 0,
+    });
+    await fixture.engine.start(binding(fixture.server));
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
+    const folder = { ...nodeView(), id: 'c'.repeat(32), kind: 'folder' as const, name: 'Media' };
+    events = [
+      { seq: 2, kind: 'node.upsert', node_id: folder.id, node: folder },
+      { seq: 3, kind: 'node.upsert', node_id: FILE_ID, node: { ...fileNodeView(), name: 'moved.pdf', parent_id: folder.id, revision: 2, content } },
+    ];
+    await fixture.engine.onResume();
+    expect(await fixture.vault.stat('scan.pdf')).toBeNull();
+    expect(fixture.vault.binary('Media/moved.pdf')).toEqual(new Uint8Array());
+    await waitFor(() => fixture.engine.getStatus().files.placeholders[0]?.path === 'Media/moved.pdf', 'placeholder path did not follow move');
+    expect(fixture.api.startUpload).not.toHaveBeenCalled();
+    expect(fixture.api.downloadRange).not.toHaveBeenCalled();
+  });
+
+  it('a placeholder deletion echo queues no op even when recording the remote removal fails', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval });
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
+    let events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      getFeed: async (_vault, after) => ({ events: events.filter((event) => event.seq > after), last_seq: events.at(-1)?.seq ?? after, reset: false }),
+      isMobile: true, mobileDownloadMb: () => 0, clock: new FakeClock(),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
+    const mutate = fixture.store.mutate.bind(fixture.store);
+    const enqueue = vi.spyOn(fixture.store, 'mutate').mockImplementation(async (mutation) => {
+      if (mutation.deleteNodeIds?.includes(FILE_ID)) throw new Error('cannot record removal yet');
+      await mutate(mutation);
+    });
+    events = [{ seq: 2, kind: 'node.removed', node_id: FILE_ID, node: null }];
+    await fixture.engine.onResume().catch(() => undefined);
+    await (fixture.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    expect(enqueue.mock.calls.flatMap(([mutation]) => mutation.enqueueOps ?? [])).toEqual([]);
+    expect(await fixture.vault.stat('scan.pdf')).toBeNull();
+  });
+
+  it.each(['rename', 'delete'] as const)('a local placeholder %s remains an ordinary tree operation', async (operation) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval });
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      isMobile: true, mobileDownloadMb: () => 0, clock: new FakeClock(),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
+    fixture.api.applyOps = vi.fn(async () => { throw new Error('offline'); });
+    if (operation === 'rename') {
+      await fixture.vault.rename('scan.pdf', 'renamed.pdf');
+      fixture.vault.emit({ type: 'rename', oldPath: 'scan.pdf', path: 'renamed.pdf', kind: 'file' });
+    } else await fixture.vault.deleteFile('scan.pdf');
+    await waitForAsync(async () => (await fixture.store.queued()).some((op) => op.type === operation), 'local operation was suppressed');
+    expect(await fixture.store.queued()).toEqual(expect.arrayContaining([expect.objectContaining({ type: operation, node_id: FILE_ID })]));
+    expect(fixture.api.startUpload).not.toHaveBeenCalled();
+  });
+
   it.each(['resume', 'backoff', 'reconnect'] as const)('a failed first attachment relist recovers on %s and keeps its failure visible', async (recovery) => {
     vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval });
     const clock = new FakeClock();
@@ -122,7 +239,7 @@ describe('SyncEngine lifecycle', () => {
     const fixture = await makeFixture({ legacyFile: true, getTree, isMobile: true, mobileDownloadMb: () => 0 });
     expect(await fixture.store.cursor()).toBe(100);
     await fixture.engine.start(binding(fixture.server));
-    await waitFor(() => fixture.engine.getStatus().files.notDownloaded.length === 1, 'consumed attachment is missing');
+    await waitFor(() => fixture.engine.getStatus().files.placeholders.length === 1, 'consumed attachment is missing');
     expect(getTree).toHaveBeenCalledOnce();
     expect(await fixture.store.filesReconciledAt()).not.toBeNull();
     await fixture.engine.start(binding(fixture.server));

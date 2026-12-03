@@ -573,7 +573,7 @@ describe('sync panel', () => {
   it('both panel download controls report failure and re-enable themselves', async () => {
     const failure = async () => { throw new Error('private path'); };
     const view = new SyncView({} as WorkspaceLeaf, boundViewHost(syncStatus({
-      notDownloaded: [{ nodeId: NODE_ID, path: 'private.bin', size: 25 }],
+      placeholders: [{ nodeId: NODE_ID, path: 'private.bin', size: 25, versionId: 'b'.repeat(32) }],
     }), { downloadFile: failure, downloadAllFiles: failure }));
     await view.onOpen();
     const section = (view.contentEl as unknown as FakeEl).find('akashic-sync-not-downloaded')!;
@@ -592,7 +592,7 @@ describe('sync panel', () => {
     const downloadFile = vi.fn(async () => undefined);
     const downloadAllFiles = vi.fn(async () => undefined);
     const status = syncStatus({
-      notDownloaded: [{ nodeId: NODE_ID, path: 'Media/photo.png', size: 25 * 1024 * 1024 }],
+      placeholders: [{ nodeId: NODE_ID, path: 'Media/photo.png', size: 25 * 1024 * 1024, versionId: 'b'.repeat(32) }],
     });
     const host = boundViewHost(status, { downloadFile, downloadAllFiles });
     const view = new SyncView({} as WorkspaceLeaf, host);
@@ -640,7 +640,7 @@ function emptyFilesStatus(): EngineFilesStatus {
   return {
     transfer: null,
     queued: 0,
-    notDownloaded: [],
+    placeholders: [],
     tooLarge: [],
     storage: null,
     quotaBlocked: null,

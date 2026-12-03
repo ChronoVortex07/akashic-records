@@ -275,6 +275,13 @@ export class SyncEngine {
     await files.download(nodeId);
   }
 
+  async openPlaceholder(path: string): Promise<'downloaded' | 'offline' | 'failed' | null> {
+    const files = this.files;
+    if (!this.acceptingWork || files === null || !files.isPlaceholder(path)) return null;
+    const node = [...this.tree!.trackedNodes().values()].find((candidate) => candidate.path === path);
+    return node === undefined ? null : files.openPlaceholder(node.id);
+  }
+
   async downloadAllFiles(): Promise<void> {
     const files = this.files;
     if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
@@ -485,6 +492,7 @@ export class SyncEngine {
       }
 
       this.offVault = this.adapter.onChange((change) => {
+        if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return;
         void this.queueChange(async () => {
           const activeTree = this.tree;
           const activeDocs = this.docs;
@@ -870,7 +878,7 @@ function emptyFilesStatus(): EngineFilesStatus {
   return {
     transfer: null,
     queued: 0,
-    notDownloaded: [],
+    placeholders: [],
     tooLarge: [],
     storage: null,
     quotaBlocked: null,
@@ -882,7 +890,7 @@ function cloneFilesStatus(status: EngineFilesStatus): EngineFilesStatus {
   return {
     ...status,
     transfer: status.transfer === null ? null : { ...status.transfer },
-    notDownloaded: status.notDownloaded.map((file) => ({ ...file })),
+    placeholders: status.placeholders.map((file) => ({ ...file })),
     tooLarge: [...status.tooLarge],
     storage: status.storage === null ? null : { ...status.storage },
     quotaBlocked: status.quotaBlocked === null ? null : { ...status.quotaBlocked },

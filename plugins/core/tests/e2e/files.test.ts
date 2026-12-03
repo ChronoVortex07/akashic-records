@@ -290,7 +290,7 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     );
   }, TEST_TIMEOUT);
 
-  it('a mobile device leaves a large file not downloaded until asked', async () => {
+  it('a mobile device keeps a large file as a placeholder until asked', async () => {
     const fixture = await createFixture({
       b: { isMobile: true, mobileDownloadMb: () => 1 },
     });
@@ -299,15 +299,16 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     await fixture.a.vault.writeBinary(path, data);
     const node = await waitForCommittedFile(fixture.a, path);
     await waitFor(
-      () => fixture.b.engine.getStatus().files.notDownloaded.some((file) => file.nodeId === node.id),
+      () => fixture.b.engine.getStatus().files.placeholders.some((file) => file.nodeId === node.id),
       'mobile device did not defer the large attachment',
     );
 
-    expect(await fixture.b.vault.stat(path)).toBeNull();
+    expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
+    expect(fixture.b.vault.binary(path)).toEqual(new Uint8Array());
     await fixture.b.engine.downloadFile(node.id);
     await waitForFile(fixture.b, path, data);
     await waitFor(
-      () => fixture.b.engine.getStatus().files.notDownloaded.length === 0,
+      () => fixture.b.engine.getStatus().files.placeholders.length === 0,
       'downloaded mobile attachment remained listed as not downloaded',
     );
   }, TEST_TIMEOUT);
@@ -505,7 +506,7 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     try {
       old = await bindRuntime(deviceB, new MemoryVault(), fixture.a.binding, new IDBFactory(), { legacy });
       await expect(assertFileDelivered(old, path, data)).rejects.toThrow();
-      expect(old.engine.getStatus().files.notDownloaded).toEqual([]);
+      expect(old.engine.getStatus().files.placeholders).toEqual([]);
     } finally {
       noRelist.mockRestore();
       await old?.engine.stop();

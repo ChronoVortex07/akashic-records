@@ -121,7 +121,7 @@ export class SyncView extends ItemView {
 
   private renderNotDownloaded(root: HTMLElement, status: SyncStatus | null, generation: number): void {
     const section = root.createDiv({ cls: 'akashic-sync-not-downloaded' });
-    const files = status?.files.notDownloaded ?? [];
+    const files = status?.files.placeholders ?? [];
     new Setting(section)
       .setName('Not downloaded')
       .addButton((button) => button.setButtonText('Download all').setDisabled(files.length === 0).onClick(async () => {

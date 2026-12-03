@@ -41,7 +41,7 @@ export type FileNotice =
 export interface FilesStatus {
   transfer: { path: string; doneBytes: number; totalBytes: number; direction: 'up' | 'down' } | null;
   queued: number;
-  notDownloaded: Array<{ nodeId: string; path: string; size: number }>;
+  placeholders: Array<{ nodeId: string; path: string; size: number; versionId: string }>;
   tooLarge: string[];
   storage: { usedBytes: number; quotaBytes: number } | null;
   quotaBlocked: { path: string; owner: string } | null;
@@ -77,6 +77,7 @@ export class FileManager implements FileHooks {
   private readonly jobs: Job[] = [];
   private readonly uploadFailures = new Map<string, number>();
   private readonly hooks: HookJob[] = [];
+  private readonly placeholderDeletes = new Set<string>();
   private activeJob: Job | null = null;
   private tail: Promise<void> = Promise.resolve();
   private loaded = false;
@@ -120,6 +121,7 @@ export class FileManager implements FileHooks {
     this.clearRetry();
     this.clearQuotaTimer();
     this.progress = null;
+    this.placeholderDeletes.clear();
   }
 
   fileCreatedLocally(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
@@ -168,6 +170,24 @@ export class FileManager implements FileHooks {
     await this.run(async () => {
       const node = this.node(nodeId);
       if (!node) return;
+      if (this.states.get(nodeId)?.status === 'placeholder') {
+        const stat = await this.deps.adapter.stat(node.path);
+        if (stat?.size === 0 && this.node(nodeId)?.path === node.path) {
+          // No awaited operation between the empty-file guard and permanent deletion.
+          // Any abandoned transfer is cancelled by the durable removal hook afterward.
+          this.placeholderDeletes.add(node.path);
+          try {
+            await this.mutate(() => this.deps.adapter.deleteFile(node.path));
+          } catch (error: unknown) {
+            // A failed deletion must not swallow a later user delete. If the call
+            // did reach disk, retain its receipt for a delayed vault event.
+            if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
+            throw error;
+          }
+          this.removeJobs(nodeId);
+          return;
+        }
+      }
       for (let attempt = this.uploadFailures.get(nodeId) ?? 0; attempt < 3 && !this.disposed; attempt++) {
         try {
           await this.reconcile(nodeId, false);
@@ -221,6 +241,27 @@ export class FileManager implements FileHooks {
     });
   }
 
+  async openPlaceholder(nodeId: string): Promise<'downloaded' | 'offline' | 'failed'> {
+    try {
+      await this.download(nodeId);
+      return this.disposed ? 'failed' : 'downloaded';
+    } catch (error: unknown) {
+      return error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
+        ? 'offline' : 'failed';
+    }
+  }
+
+  isPlaceholder(path: string): boolean {
+    if (this.disposed) return false;
+    return [...this.states.values()].some((state) =>
+      state.status === 'placeholder' && this.node(state.nodeId)?.path === path);
+  }
+
+  /** Consume at vault-event arrival, before TreeSync's removal bookkeeping can fail. */
+  consumePlaceholderDelete(path: string): boolean {
+    return this.placeholderDeletes.delete(path);
+  }
+
   downloadAll(): Promise<void> {
     return this.run(async () => {
       this.clearRetry();
@@ -244,19 +285,21 @@ export class FileManager implements FileHooks {
   }
 
   status(): FilesStatus {
-    const notDownloaded: FilesStatus['notDownloaded'] = [];
+    const placeholders: FilesStatus['placeholders'] = [];
     // Local-only conflict copies are reported by TreeSync's durable UnsyncableRecord.
     const tooLarge = new Set<string>();
     for (const state of this.states.values()) {
       const node = this.node(state.nodeId);
       if (!node) continue;
-      if (state.status === 'placeholder-pending') notDownloaded.push({ nodeId: node.id, path: node.path, size: state.size });
+      if (state.status === 'placeholder' && state.versionId !== null) {
+        placeholders.push({ nodeId: node.id, path: node.path, size: state.size, versionId: state.versionId });
+      }
       if (state.status === 'too-large') tooLarge.add(node.path);
     }
     return {
       transfer: this.progress === null ? null : { ...this.progress },
       queued: this.jobs.filter((job) => job !== this.activeJob).length,
-      notDownloaded, tooLarge: [...tooLarge],
+      placeholders, tooLarge: [...tooLarge],
       storage: this.storageInfo === null ? null : { ...this.storageInfo },
       quotaBlocked: this.quotaBlocked === null ? null : { ...this.quotaBlocked },
     };
@@ -357,6 +400,12 @@ export class FileManager implements FileHooks {
         await this.queueDownload(node);
         return;
       }
+    } else if (state.status === 'placeholder') {
+      // The server descriptor in this state is not a baseline for the local empty file.
+      if (stat.size === 0) {
+        if (remote) await this.queueDownload(node);
+        return;
+      }
     } else if (sameStat(stat, state)) {
       if (remote) await this.queueDownload(node);
       return;
@@ -368,9 +417,10 @@ export class FileManager implements FileHooks {
     }
     const disk = await this.readDisk(nodeId);
     if (!disk || this.disposed) return;
+    if (state?.status === 'placeholder' && disk.size === 0) return;
     if (content !== null && disk.sha256 === content.sha256) {
       await this.recordSynced(nodeId, content, disk);
-    } else if (state?.sha256 === disk.sha256) {
+    } else if (state?.status !== 'placeholder' && state?.sha256 === disk.sha256) {
       await this.saveState({ ...state, mtime: disk.mtime, size: disk.size, status: 'synced' });
       if (remote) await this.queueDownload(node);
     } else {
@@ -438,7 +488,8 @@ export class FileManager implements FileHooks {
       intentId: same && existing.intentId ? existing.intentId : newId(),
       ...(same && existing.acknowledgedSeq !== undefined ? { acknowledgedSeq: existing.acknowledgedSeq } : {}),
       sha256: disk.sha256, size: disk.size,
-      baseVersionId: same && existing.intentId ? existing.baseVersionId : this.states.get(nodeId)?.versionId ?? null,
+      baseVersionId: same && existing.intentId ? existing.baseVersionId
+        : this.uploadBase(nodeId),
       queuedAt: existing?.queuedAt ?? Math.max(this.deps.clock.now(), this.queuedAt + 1),
     };
     await this.mutate(() => this.deps.store.putTransfer(transfer));
@@ -446,6 +497,11 @@ export class FileManager implements FileHooks {
     this.queuedAt = Math.max(this.queuedAt, transfer.queuedAt);
     this.addJob(nodeId, 'up');
     return transfer;
+  }
+
+  private uploadBase(nodeId: string): string | null {
+    const state = this.states.get(nodeId);
+    return state?.status === 'placeholder' ? this.node(nodeId)?.contentVersionId ?? null : state?.versionId ?? null;
   }
 
   private async deleteUpload(nodeId: string, reconcileRemote = false, acknowledged = false): Promise<void> {
@@ -474,13 +530,44 @@ export class FileManager implements FileHooks {
     const state = this.states.get(node.id);
     if (!missing && state?.versionId === content.version_id && state.sha256 === content.sha256 &&
         (state.status === 'synced' || state.status === 'too-large')) return;
-    const allowed = !this.deps.isMobile || state?.pinned === true || state?.status === 'synced' ||
-      state?.status === 'too-large' || content.size <= this.deps.downloadThreshold();
-    if (!allowed) {
-      await this.saveState(remoteState(node, state?.pinned ?? false));
+    if (!this.shouldDownload(content, state)) {
+      await this.materializePlaceholder(node);
       return;
     }
     this.addJob(node.id, 'down');
+  }
+
+  private shouldDownload(content: FileContent, state: FileState | undefined): boolean {
+    return !this.deps.isMobile || state?.pinned === true || state?.status === 'synced' ||
+      state?.status === 'too-large' || content.size === 0 || content.size <= this.deps.downloadThreshold();
+  }
+
+  private async materializePlaceholder(node: LocalNode): Promise<void> {
+    const state = this.states.get(node.id);
+    const stat = await this.deps.adapter.stat(node.path);
+    if (this.disposed) return;
+    if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
+    if (stat !== null) {
+      if (state?.status === 'placeholder' && stat.size === 0) {
+        await this.saveState({ ...remoteState(node, state.pinned), status: 'placeholder', mtime: stat.mtime });
+      } else {
+        // A pending row (including a migrated v6 row) proves intent, not ownership.
+        // Even an empty occupied path must be linked or preserved beside.
+        await this.reconcile(node.id, false);
+      }
+      return;
+    }
+    await this.saveState(remoteState(node, state?.pinned ?? false));
+    if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
+    const created = await this.mutate(() => this.deps.adapter.createEmptyFile(node.path));
+    if (created) {
+      await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder' });
+      // A writer may have filled it during creation; handle those bytes as a same-node edit.
+      await this.reconcile(node.id, false);
+    } else {
+      if (await this.deps.adapter.stat(node.path) === null) throw new Error('Occupied attachment path is unavailable');
+      await this.reconcile(node.id, true);
+    }
   }
 
   private addJob(nodeId: string, direction: Job['direction']): void {
@@ -562,7 +649,7 @@ export class FileManager implements FileHooks {
           await this.cancelTransfer(transfer);
           const fresh: Transfer = {
             nodeId, uploadId: null, intentId: newId(), sha256: transfer.sha256, size: transfer.size,
-            baseVersionId: this.states.get(nodeId)?.versionId ?? this.node(nodeId)?.contentVersionId ?? null,
+            baseVersionId: this.uploadBase(nodeId) ?? this.node(nodeId)?.contentVersionId ?? null,
             queuedAt: transfer.queuedAt,
           };
           await this.mutate(() => this.deps.store.putTransfer(fresh));
@@ -584,6 +671,10 @@ export class FileManager implements FileHooks {
       if (this.disposed) return;
       if (!disk) { await this.deleteUpload(nodeId, true); return; }
       const previous = this.states.get(nodeId);
+      if (previous?.status === 'placeholder' && disk.size === 0) {
+        await this.deleteUpload(nodeId, true);
+        return;
+      }
       if (previous?.status === 'synced' && previous.sha256 === disk.sha256) {
         disk.data = null;
         await this.saveState({ ...previous, mtime: disk.mtime, size: disk.size });
@@ -681,6 +772,11 @@ export class FileManager implements FileHooks {
       const node = this.node(nodeId);
       const content = node && contentOf(node);
       if (!node || !content || this.uploads.has(nodeId)) return;
+      // The descriptor may have changed while an earlier version's ranges were in flight.
+      if (!this.shouldDownload(content, this.states.get(nodeId))) {
+        await this.materializePlaceholder(node);
+        return;
+      }
       const pieceBytes = this.deps.pieceBytes();
       if (!Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
       // Exactly one destination buffer: ranges are copied at their offsets, never concatenated.
@@ -730,6 +826,7 @@ export class FileManager implements FileHooks {
       if (this.disposed) return false;
       if (stat === null) return true;
       const state = this.states.get(node.id);
+      if (state?.status === 'placeholder' && stat.size === 0) return true;
       if (state?.status === 'synced' && sameStat(stat, state)) return true;
       if (stat.size > this.maxBytes()) {
         await this.markTooLarge(node, stat);
@@ -739,6 +836,7 @@ export class FileManager implements FileHooks {
       const disk = await this.readDisk(node.id);
       if (this.disposed) return false;
       if (!disk) continue; // Missing or grown since the first stat; check again without allocating.
+      if (state?.status === 'placeholder' && disk.size === 0) return true;
       if (disk.sha256 === content.sha256) {
         await this.recordSynced(node.id, content, disk);
         return false;
@@ -747,7 +845,7 @@ export class FileManager implements FileHooks {
         await this.split(node);
         continue;
       }
-      if (disk.sha256 === state.sha256) return true;
+      if (state.status !== 'placeholder' && disk.sha256 === state.sha256) return true;
       await this.queueUpload(node.id, disk);
       return false;
     }

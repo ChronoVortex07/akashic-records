@@ -91,6 +91,15 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.signInFlow = new SignInFlow(this.sessions, secrets, installId, clock);
     this.applyConnectionConfig();
     registerDownloadButtons(this, this.notDownloadedIndex, (nodeId) => this.downloadFile(nodeId));
+    this.registerEvent(this.app.workspace.on('file-open', (file) => {
+      if (file === null) return;
+      const engine = this.syncEngine;
+      void engine?.openPlaceholder(file.path).then(async (result) => {
+        if (result === 'downloaded' && this.syncEngine === engine && this.app.workspace.getActiveFile() === file) {
+          await this.app.workspace.getLeaf(false).openFile(file);
+        }
+      }).catch(() => undefined);
+    }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync));
     this.offSession = this.sessions.subscribe((state) => { void this.setSyncState(state); });
     await this.setSyncState(this.sessions.getState());
@@ -629,7 +638,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     });
     this.syncEngine = engine;
     this.offSyncStatus = engine.subscribe(() => {
-      this.notDownloadedIndex.update(engine.getStatus().files.notDownloaded);
+      this.notDownloadedIndex.update(engine.getStatus().files.placeholders);
       this.notifySyncUi();
     });
     this.offSyncNodes = engine.subscribeNodes(() => {
@@ -864,7 +873,7 @@ function emptySyncStatus(): SyncStatus {
     files: {
       transfer: null,
       queued: 0,
-      notDownloaded: [],
+      placeholders: [],
       tooLarge: [],
       storage: null,
       quotaBlocked: null,
