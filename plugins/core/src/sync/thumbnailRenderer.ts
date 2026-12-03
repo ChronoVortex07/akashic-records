@@ -1,6 +1,6 @@
 import { TFile, type App } from 'obsidian';
 
-import type { ThumbnailType } from './imageType';
+import { thumbnailType, type ThumbnailType } from './imageType';
 
 const MAX_LONG_SIDE_PX = 320;
 const MAX_THUMBNAIL_BYTES = 49_152;
@@ -48,11 +48,11 @@ interface PdfPage {
 
 interface PdfDocument {
   getPage(pageNumber: number): Promise<PdfPage>;
-  destroy(): Promise<void>;
 }
 
 interface PdfLoadingTask {
   promise: Promise<PdfDocument>;
+  destroy(): Promise<void>;
 }
 
 interface PdfJs {
@@ -61,21 +61,16 @@ interface PdfJs {
 
 /** Encode WebP when supported, otherwise JPEG, reducing quality through the fixed 0.8…0.4 range. */
 export async function encodeWithinLimit(canvas: CanvasEncoder): Promise<ThumbnailResult | null> {
-  const firstWebp = await canvasBlob(canvas, 'image/webp', QUALITIES[0]);
-  if (firstWebp?.type === 'image/webp') {
-    if (firstWebp.size <= MAX_THUMBNAIL_BYTES) return blobResult(firstWebp, 'image/webp');
-    for (const quality of QUALITIES.slice(1)) {
-      const blob = await canvasBlob(canvas, 'image/webp', quality);
-      if (blob?.type !== 'image/webp') return null;
-      if (blob.size <= MAX_THUMBNAIL_BYTES) return blobResult(blob, 'image/webp');
-    }
-    return null;
+  for (const quality of QUALITIES) {
+    const result = await encodedBlobResult(canvas, 'image/webp', quality);
+    if (result?.type !== 'image/webp') break;
+    if (result.data.byteLength <= MAX_THUMBNAIL_BYTES) return result;
   }
 
   for (const quality of QUALITIES) {
-    const blob = await canvasBlob(canvas, 'image/jpeg', quality);
-    if (blob?.type !== 'image/jpeg') return null;
-    if (blob.size <= MAX_THUMBNAIL_BYTES) return blobResult(blob, 'image/jpeg');
+    const result = await encodedBlobResult(canvas, 'image/jpeg', quality);
+    if (result?.type !== 'image/jpeg') return null;
+    if (result.data.byteLength <= MAX_THUMBNAIL_BYTES) return result;
   }
   return null;
 }
@@ -176,10 +171,24 @@ async function renderPdf(
   const { loadPdfJs } = await import('obsidian');
   const pdfJs = await loadPdfJs() as unknown as PdfJs;
   const loading = pdfJs.getDocument({ data: Uint8Array.from(bytes) });
-  const pdf = await loading.promise;
+  let cleanup: Promise<void> | null = null;
+  const destroyLoading = (): Promise<void> => {
+    if (cleanup !== null) return cleanup;
+    try {
+      cleanup = loading.destroy().catch(() => undefined);
+    } catch {
+      cleanup = Promise.resolve();
+    }
+    return cleanup;
+  };
+  const abortLoading = () => { void destroyLoading(); };
+  signal.addEventListener('abort', abortLoading, { once: true });
   try {
     throwIfAborted(signal);
+    const pdf = await loading.promise;
+    throwIfAborted(signal);
     const page = await pdf.getPage(1);
+    throwIfAborted(signal);
     const original = page.getViewport({ scale: 1 });
     const scale = fitScale(original.width, original.height);
     const viewport = page.getViewport({ scale });
@@ -197,7 +206,8 @@ async function renderPdf(
     throwIfAborted(signal);
     return encodeWithinLimit(canvas);
   } finally {
-    await pdf.destroy();
+    signal.removeEventListener('abort', abortLoading);
+    await destroyLoading();
   }
 }
 
@@ -277,8 +287,16 @@ function canvasBlob(canvas: CanvasEncoder, type: ThumbnailType, quality: number)
   return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
 }
 
-async function blobResult(blob: Blob, type: ThumbnailType): Promise<ThumbnailResult> {
-  return { data: new Uint8Array(await blob.arrayBuffer()), type };
+async function encodedBlobResult(
+  canvas: CanvasEncoder,
+  requestedType: ThumbnailType,
+  quality: number,
+): Promise<ThumbnailResult | null> {
+  const blob = await canvasBlob(canvas, requestedType, quality);
+  if (blob === null) return null;
+  const data = new Uint8Array(await blob.arrayBuffer());
+  const type = thumbnailType(data);
+  return type === null ? null : { data, type };
 }
 
 function withTimeout<T>(

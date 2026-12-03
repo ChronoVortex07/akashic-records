@@ -137,6 +137,7 @@ export class ThumbnailService {
 
   private async load(nodeId: string, versionId: string): Promise<AvailableThumbnail | null> {
     const cached = await this.deps.store.thumbnail(versionId);
+    if (this.disposed) return null;
     const available = availableThumbnail(cached);
     if (available !== null) return available;
     if (cached?.data === null && this.deps.clock.now() - cached.fetchedAt < MISSING_THUMBNAIL_TTL_MS) return null;

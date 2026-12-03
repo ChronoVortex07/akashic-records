@@ -1,15 +1,30 @@
 import { IDBFactory } from 'fake-indexeddb';
+import type { App } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SyncApi } from '../src/sync/api';
 import {
+  createBrowserThumbnailRenderer,
   encodeWithinLimit,
   type ThumbnailRenderer,
   type ThumbnailResult,
 } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
-import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
+import {
+  openLocalStore,
+  type FileState,
+  type LocalNode,
+  type LocalStore,
+  type ThumbnailRecord,
+} from '../src/sync/store';
 import { deferred, FakeClock, flush } from './helpers';
+
+const { loadPdfJsMock } = vi.hoisted(() => ({ loadPdfJsMock: vi.fn() }));
+
+vi.mock('obsidian', async (importOriginal) => ({
+  ...await importOriginal<object>(),
+  loadPdfJs: loadPdfJsMock,
+}));
 
 const FILE = '1'.repeat(32);
 const OTHER = '2'.repeat(32);
@@ -28,6 +43,7 @@ const services: ThumbnailService[] = [];
 afterEach(() => {
   for (const service of services.splice(0)) service.dispose();
   for (const store of stores.splice(0)) store.close();
+  loadPdfJsMock.mockReset();
   vi.restoreAllMocks();
 });
 
@@ -257,6 +273,23 @@ describe('ThumbnailService', () => {
     expect(f.renderer.render).not.toHaveBeenCalled();
     expect(f.api.putThumbnail).not.toHaveBeenCalled();
   });
+
+  it('dispose while a prefetch awaits the cache prevents a network fetch', async () => {
+    const cached = deferred<ThumbnailRecord | null>();
+    const f = await fixture();
+    const cacheLookup = vi.spyOn(f.store, 'thumbnail').mockReturnValue(cached.promise);
+
+    f.service.prefetch(FILE, VERSION);
+    f.clock.advance(0);
+    await flush();
+    expect(cacheLookup).toHaveBeenCalledWith(VERSION);
+
+    f.service.dispose();
+    cached.resolve(null);
+    await flush();
+
+    expect(f.api.getThumbnail).not.toHaveBeenCalled();
+  });
 });
 
 describe('encodeWithinLimit', () => {
@@ -266,7 +299,7 @@ describe('encodeWithinLimit', () => {
     const canvas = {
       toBlob(callback: BlobCallback, type?: string, quality?: number) {
         calls.push({ type, quality });
-        callback(new Blob([new Uint8Array(sizes.shift()!)], { type }));
+        callback(imageBlob(WEBP, sizes.shift()!, type));
       },
     };
 
@@ -281,13 +314,37 @@ describe('encodeWithinLimit', () => {
     ]);
   });
 
+  it('falls back to JPEG when declared WebP bytes are not WebP', async () => {
+    const calls: Array<{ type: string | undefined; quality: number | undefined }> = [];
+    const canvas = {
+      toBlob(callback: BlobCallback, type?: string, quality?: number) {
+        calls.push({ type, quality });
+        const magic = type === 'image/webp'
+          ? new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+          : JPEG;
+        callback(imageBlob(magic, 4_000, type));
+      },
+    };
+
+    const result = await encodeWithinLimit(canvas);
+
+    expect(result).toMatchObject({ type: 'image/jpeg' });
+    expect(result?.data.subarray(0, JPEG.byteLength)).toEqual(JPEG);
+    expect(calls).toEqual([
+      { type: 'image/webp', quality: 0.8 },
+      { type: 'image/jpeg', quality: 0.8 },
+    ]);
+  });
+
   it('falls back to JPEG and gives up after quality 0.4', async () => {
     const calls: Array<{ type: string | undefined; quality: number | undefined }> = [];
     const canvas = {
       toBlob(callback: BlobCallback, type?: string, quality?: number) {
         calls.push({ type, quality });
-        const actualType = type === 'image/webp' ? 'image/png' : type;
-        callback(new Blob([new Uint8Array(60_000)], { type: actualType }));
+        const magic = type === 'image/webp'
+          ? new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+          : JPEG;
+        callback(imageBlob(magic, 60_000, type));
       },
     };
 
@@ -302,3 +359,41 @@ describe('encodeWithinLimit', () => {
     ]);
   });
 });
+
+describe('createBrowserThumbnailRenderer', () => {
+  it('destroys a stalled PDF loading task on timeout and handles destroy rejection', async () => {
+    const loading = deferred<never>();
+    const destroy = vi.fn(async () => {
+      loading.reject(new Error('PDF loading cancelled'));
+      throw new Error('PDF cleanup failed');
+    });
+    const getDocument = vi.fn(() => ({ promise: loading.promise, destroy }));
+    loadPdfJsMock.mockResolvedValue({ getDocument });
+    let timeout: (() => void) | undefined;
+    const view = {
+      setTimeout(callback: () => void) {
+        timeout = callback;
+        return 1;
+      },
+      clearTimeout: vi.fn(),
+    };
+    const document = { defaultView: view };
+    const app = {
+      workspace: { containerEl: { ownerDocument: document } },
+    } as unknown as App;
+    const renderer = createBrowserThumbnailRenderer(app);
+
+    const result = renderer.render({ path: 'stalled.pdf', bytes: JPEG, extension: 'pdf' });
+    await vi.waitFor(() => expect(getDocument).toHaveBeenCalledTimes(1));
+    timeout?.();
+
+    await expect(result).resolves.toBeNull();
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+});
+
+function imageBlob(magic: Uint8Array, size: number, type: string | undefined): Blob {
+  const data = new Uint8Array(size);
+  data.set(magic);
+  return new Blob([data], { type });
+}
