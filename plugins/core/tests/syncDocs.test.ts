@@ -843,6 +843,7 @@ function storeWithOverrides(
     deferred: () => store.deferred(),
     unsyncable: () => store.unsyncable(),
     pendingHooks: () => store.pendingHooks(),
+    bindingJournal: () => store.bindingJournal(),
     cursor: () => store.cursor(),
     mutate: (mutation) => store.mutate(mutation),
     appendUpdate: overrides.appendUpdate ?? ((nodeId, update) => store.appendUpdate(nodeId, update)),

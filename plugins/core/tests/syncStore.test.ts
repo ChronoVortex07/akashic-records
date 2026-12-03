@@ -5,6 +5,7 @@ import {
   LocalStoreError,
   openLocalStore,
   type Binding,
+  type BindingJournalEntry,
   type DeferredRemote,
   type LocalNode,
   type PendingHook,
@@ -43,6 +44,15 @@ const hook: PendingHook = {
   nodeId: node.id,
 };
 
+const bindingJournal: BindingJournalEntry = {
+  id: `server:${node.id}`,
+  action: 'server',
+  stage: 'planned',
+  path: node.path,
+  nodeId: node.id,
+  kind: 'note',
+};
+
 describe('LocalStore', () => {
   it('atomically commits tree state, queue, deferred events, status, hooks and cursor', async () => {
     const store = await openLocalStore('akashic-records-sync:atomic-mutation', new IDBFactory());
@@ -63,6 +73,7 @@ describe('LocalStore', () => {
       putDeferred: [deferred],
       putUnsyncable: [status],
       putPendingHooks: [hook],
+      putBindingJournal: [bindingJournal],
       cursor: 8,
     });
 
@@ -71,6 +82,7 @@ describe('LocalStore', () => {
     expect(await store.deferred()).toEqual([deferred]);
     expect(await store.unsyncable()).toEqual([status]);
     expect(await store.pendingHooks()).toEqual([hook]);
+    expect(await store.bindingJournal()).toEqual([bindingJournal]);
     expect(await store.cursor()).toBe(8);
   });
 
@@ -81,12 +93,14 @@ describe('LocalStore', () => {
       putNodes: [node],
       enqueueOps: [op, op],
       putPendingHooks: [hook],
+      putBindingJournal: [bindingJournal],
       cursor: 9,
     })).rejects.toBeDefined();
 
     expect(await store.nodes()).toEqual([]);
     expect(await store.queued()).toEqual([]);
     expect(await store.pendingHooks()).toEqual([]);
+    expect(await store.bindingJournal()).toEqual([]);
     expect(await store.cursor()).toBe(0);
   });
 
@@ -96,7 +110,12 @@ describe('LocalStore', () => {
     expect(await store.getBinding()).toBeNull();
     expect(await store.cursor()).toBe(0);
     await store.setBinding(binding);
-    await store.mutate({ putNodes: [node], enqueueOps: [op], cursor: 7 });
+    await store.mutate({
+      putNodes: [node],
+      enqueueOps: [op],
+      putBindingJournal: [bindingJournal],
+      cursor: 7,
+    });
     await store.appendUpdate(node.id, new Uint8Array([1, 2, 3]));
     await store.appendUpdate(node.id, new Uint8Array([4, 5]));
 
@@ -104,14 +123,20 @@ describe('LocalStore', () => {
     expect(await store.nodes()).toEqual([node]);
     expect(await store.queued()).toEqual([op]);
     expect(await store.cursor()).toBe(7);
+    expect(await store.bindingJournal()).toEqual([bindingJournal]);
     expect(await store.updates(node.id)).toEqual([new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])]);
 
     await store.setBinding(null);
-    await store.mutate({ deleteNodeIds: [node.id], dequeueOpIds: [op.op_id] });
+    await store.mutate({
+      deleteNodeIds: [node.id],
+      dequeueOpIds: [op.op_id],
+      deleteBindingJournalIds: [bindingJournal.id],
+    });
     await store.deleteDoc(node.id);
     expect(await store.getBinding()).toBeNull();
     expect(await store.nodes()).toEqual([]);
     expect(await store.queued()).toEqual([]);
+    expect(await store.bindingJournal()).toEqual([]);
     expect(await store.updates(node.id)).toEqual([]);
   });
 
@@ -137,7 +162,13 @@ describe('LocalStore', () => {
   it('clear empties every store and resets the cursor', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000004', new IDBFactory());
     await store.setBinding(binding);
-    await store.mutate({ putNodes: [node], enqueueOps: [op], putPendingHooks: [hook], cursor: 42 });
+    await store.mutate({
+      putNodes: [node],
+      enqueueOps: [op],
+      putPendingHooks: [hook],
+      putBindingJournal: [bindingJournal],
+      cursor: 42,
+    });
     await store.appendUpdate(node.id, new Uint8Array([1]));
 
     await store.clear();
@@ -146,6 +177,7 @@ describe('LocalStore', () => {
     expect(await store.nodes()).toEqual([]);
     expect(await store.queued()).toEqual([]);
     expect(await store.pendingHooks()).toEqual([]);
+    expect(await store.bindingJournal()).toEqual([]);
     expect(await store.cursor()).toBe(0);
     expect(await store.updates(node.id)).toEqual([]);
   });

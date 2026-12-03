@@ -1,10 +1,23 @@
-import { nameKey, validateName } from '@akashic-records/sync-shared';
+import { newId } from '@akashic-records/sync-shared';
 
 import type { VaultAdapter } from './adapter';
 import type { NodeKind, NodeView, TreeSnapshot } from './contract';
 import type { DocManager } from './docs';
-import { childPath, classify, PathIndex } from './paths';
-import type { LocalNode, LocalStore } from './store';
+import {
+  childPath,
+  classify,
+  conflictCopyPath,
+  pathKey,
+  PathIndex,
+  sanitizeDeviceLabel,
+} from './paths';
+import type {
+  BindingJournalAction,
+  BindingJournalEntry,
+  BindingJournalStage,
+  LocalNode,
+  LocalStore,
+} from './store';
 import type { TreeSync } from './tree';
 
 export interface LocalNoteInfo {
@@ -17,6 +30,7 @@ export interface BindingPath {
   nodeId?: string;
   kind: NodeKind;
   sha256?: string;
+  reason?: string;
   /** Internal server spelling used when a case-fold-equal local path has different casing. */
   serverPath?: string;
   /** Present for every server-backed entry. */
@@ -43,6 +57,8 @@ interface ApplyBindingDeps {
   adapter: VaultAdapter;
   store: LocalStore;
   deviceName: string;
+  /** Test-only interruption hook called immediately after durable sequence awaits. */
+  afterAwait?: (completed: string) => void;
 }
 
 interface ResolvedServerNode {
@@ -51,8 +67,28 @@ interface ResolvedServerNode {
   valid: boolean;
 }
 
+interface BindingWork {
+  action: BindingJournalAction;
+  entry: BindingPath;
+}
+
+/** Lists and hashes only syncable notes, excluding the configured Obsidian directory before reads. */
+export async function inventoryLocalNotes(adapter: VaultAdapter): Promise<LocalNoteInfo[]> {
+  const entries = await adapter.list();
+  return Promise.all(entries
+    .filter((entry) => classify(entry.path, entry.kind, adapter.configDir) === 'note')
+    .map(async (entry) => ({
+      path: entry.path,
+      sha256: await sha256(await adapter.readText(entry.path)),
+    })));
+}
+
 /** Compares local note hashes with the server tree using server-compatible path equality. */
-export function planBinding(local: LocalNoteInfo[], server: TreeSnapshot): BindingPlan {
+export function planBinding(
+  local: LocalNoteInfo[],
+  server: TreeSnapshot,
+  configDir: string,
+): BindingPlan {
   const plan: BindingPlan = {
     identical: [],
     differ: [],
@@ -63,27 +99,44 @@ export function planBinding(local: LocalNoteInfo[], server: TreeSnapshot): Bindi
   const localIndex = new PathIndex();
   const localById = new Map<string, LocalNoteInfo>();
   const matchedLocalIds = new Set<string>();
+  const candidates = new Map<string, Array<{ id: string; note: LocalNoteInfo }>>();
 
   local.forEach((note, index) => {
-    if (classify(note.path, 'file', '') !== 'note') {
-      plan.notSynced.push(localPath(note));
-      return;
-    }
-    if (localIndex.byPath(note.path) !== null) {
+    if (classify(note.path, 'file', configDir) !== 'note') {
       plan.notSynced.push(localPath(note));
       return;
     }
     const id = `local:${index}`;
-    localIndex.set(id, note.path);
-    localById.set(id, note);
+    const key = pathKey(note.path);
+    const group = candidates.get(key) ?? [];
+    group.push({ id, note });
+    candidates.set(key, group);
   });
+
+  const duplicateKeys = new Set<string>();
+  for (const [key, group] of candidates) {
+    if (group.length > 1) {
+      duplicateKeys.add(key);
+      for (const { note } of group) {
+        plan.notSynced.push({ ...localPath(note), reason: 'duplicate-name' });
+      }
+      continue;
+    }
+    const candidate = group[0]!;
+    localIndex.set(candidate.id, candidate.note.path);
+    localById.set(candidate.id, candidate.note);
+  }
 
   for (const resolved of resolveServerPaths(server.nodes)) {
     const { node, path, valid } = resolved;
     const entry = serverPath(resolved);
     const classification = node.kind === 'folder'
-      ? classify(path, 'folder', '')
-      : classify(path, 'file', '');
+      ? classify(path, 'folder', configDir)
+      : classify(path, 'file', configDir);
+    if (duplicateKeys.has(pathKey(path))) {
+      plan.notSynced.push({ ...entry, reason: 'duplicate-name' });
+      continue;
+    }
     if (!valid || node.kind === 'file' || classification === 'not-synced' || classification === 'excluded') {
       plan.notSynced.push(entry);
       continue;
@@ -119,64 +172,157 @@ export function planBinding(local: LocalNoteInfo[], server: TreeSnapshot): Bindi
   return plan;
 }
 
-/** Applies a non-destructive binding plan, with server folders linked before any note work. */
+/** Applies a non-destructive binding plan, resuming every incomplete durable journal entry first. */
 export async function* applyBinding(
   plan: BindingPlan,
   deps: ApplyBindingDeps,
 ): AsyncIterable<BindingProgress> {
-  const folders = plan.serverOnly.filter((entry) => entry.kind === 'folder');
-  const notes = [
-    ...plan.identical.map((entry) => ({ entry, action: 'server' as const })),
-    ...plan.differ.map((entry) => ({ entry, action: 'differ' as const })),
-    ...plan.localOnly.map((entry) => ({ entry, action: 'local' as const })),
-    ...plan.serverOnly
-      .filter((entry) => entry.kind === 'note')
-      .map((entry) => ({ entry, action: 'server' as const })),
-  ];
-  const total = folders.length + notes.length;
+  const persisted = await deps.store.bindingJournal();
+  const current = planWork(plan);
+  const currentIds = new Set(current.map((work) => journalId(work.entry)));
+  const workById = new Map<string, BindingWork>();
+  for (const journal of persisted) {
+    if (journal.stage !== 'done' || currentIds.has(journal.id)) {
+      workById.set(journal.id, journalWork(journal));
+    }
+  }
+  for (const work of current) {
+    const id = journalId(work.entry);
+    if (!workById.has(id)) workById.set(id, work);
+  }
+  const work = [...workById.values()].sort((left, right) =>
+    Number(right.action === 'folder') - Number(left.action === 'folder'));
+  const reservedPaths = bindingPaths(plan, persisted);
   let done = 0;
 
-  for (const entry of folders) {
-    if (!await linkedToServer(deps.store, entry)) {
-      await importServerNode(deps.tree, entry);
+  for (const item of work) {
+    let journal = persisted.find(({ id }) => id === journalId(item.entry));
+    if (journal === undefined) {
+      journal = await createJournal(item, reservedPaths, deps);
     }
-    yield { done: ++done, total, phase: 'folders' };
-  }
-
-  for (const { entry, action } of notes) {
-    if (action === 'local') {
-      await importLocalNote(entry, deps);
-    } else if (!await linkedToServer(deps.store, entry)) {
-      if (action === 'differ') await importDifferingNote(entry, deps);
-      else await importServerNote(entry, deps);
-    }
-    yield { done: ++done, total, phase: 'notes' };
+    if (journal.stage !== 'done') await applyJournalEntry(journal, deps);
+    yield {
+      done: ++done,
+      total: work.length,
+      phase: item.action === 'folder' ? 'folders' : 'notes',
+    };
   }
 }
 
-async function importServerNote(entry: BindingPath, deps: ApplyBindingDeps): Promise<void> {
-  const desiredPath = entry.serverPath ?? entry.path;
-  if (entry.path !== desiredPath && await deps.adapter.stat(desiredPath) === null) {
-    await deps.adapter.rename(entry.path, desiredPath);
+async function createJournal(
+  work: BindingWork,
+  reservedPaths: string[],
+  deps: ApplyBindingDeps,
+): Promise<BindingJournalEntry> {
+  const entry = work.entry;
+  let journal: BindingJournalEntry = {
+    id: journalId(entry),
+    action: work.action,
+    stage: 'planned',
+    path: entry.path,
+    kind: entry.kind,
+  };
+  if (entry.serverPath !== undefined) journal.serverPath = entry.serverPath;
+  if (entry.nodeId !== undefined) journal.nodeId = entry.nodeId;
+  if (entry.sha256 !== undefined) journal.sha256 = entry.sha256;
+  if (entry.node !== undefined) journal.node = { ...entry.node };
+  if (work.action === 'differ') {
+    const deviceLabel = sanitizeDeviceLabel(deps.deviceName);
+    const allocation = await availableConflictPath(entry.path, deviceLabel, reservedPaths, deps.adapter);
+    journal = {
+      ...journal,
+      conflictPath: allocation.path,
+      conflictNodeId: newId(),
+      deviceLabel,
+      reservedPaths: [...reservedPaths],
+      ordinal: allocation.ordinal,
+    };
   }
-  await importServerNode(deps.tree, entry);
-  await deps.docs.attach(requireServerNode(entry).id, 'once');
+  await checkpoint(deps.store.mutate({ putBindingJournal: [journal] }), deps, 'journal-planned');
+  return journal;
 }
 
-async function importDifferingNote(entry: BindingPath, deps: ApplyBindingDeps): Promise<void> {
-  const sourceExists = await deps.adapter.stat(entry.path) !== null;
-  if (!sourceExists) {
-    await importServerNote(entry, deps);
+async function applyJournalEntry(journal: BindingJournalEntry, deps: ApplyBindingDeps): Promise<void> {
+  if (journal.action === 'differ') {
+    await importDifferingNote(journal, deps);
     return;
   }
-  const conflictPath = await availableConflictPath(entry.path, deps.deviceName, deps.adapter);
-  await deps.adapter.rename(entry.path, conflictPath);
-  await importServerNode(deps.tree, entry);
-  await deps.docs.attach(requireServerNode(entry).id, 'once');
-  await deps.tree.onLocalChange({ type: 'create', path: conflictPath, kind: 'file' });
-  const conflict = await nodeAtPath(deps.store, conflictPath);
-  if (conflict === null) throw new Error(`Could not link conflict copy: ${conflictPath}`);
-  await deps.docs.attach(conflict.id, 'once');
+  if (journal.action === 'local') {
+    if (journal.stage === 'planned') {
+      await importLocalNote(journalPath(journal), deps);
+      journal = await advance(journal, 'local-linked', deps);
+    }
+    if (journal.stage === 'local-linked') await advance(journal, 'done', deps);
+    return;
+  }
+
+  if (journal.stage === 'planned') {
+    await importServerEntry(journalPath(journal), deps);
+    if (journal.action === 'server') {
+      await deps.docs.attach(requireServerNode(journalPath(journal)).id, 'once');
+    }
+    journal = await advance(journal, 'server-linked', deps);
+  }
+  if (journal.stage === 'server-linked') await advance(journal, 'done', deps);
+}
+
+async function importDifferingNote(
+  initial: BindingJournalEntry,
+  deps: ApplyBindingDeps,
+): Promise<void> {
+  let journal = requireConflictJournal(initial);
+  if (journal.stage === 'planned') {
+    const source = await checkpoint(deps.adapter.stat(journal.path), deps, 'source-checked');
+    const target = await checkpoint(deps.adapter.stat(journal.conflictPath), deps, 'conflict-checked');
+    if (source !== null) {
+      if (target !== null) throw new Error(`Conflict-copy path became occupied: ${journal.conflictPath}`);
+      await checkpoint(
+        deps.adapter.rename(journal.path, journal.conflictPath),
+        deps,
+        'local-renamed',
+      );
+    } else if (target === null) {
+      const linked = await nodeById(deps.store, journal.conflictNodeId);
+      if (linked === null) throw new Error(`Could not recover preserved note: ${journal.path}`);
+      journal = { ...journal, conflictPath: linked.path };
+    }
+    journal = requireConflictJournal(await checkpoint(
+      advance(journal, 'local-renamed', deps), deps, 'rename-recorded'));
+  }
+
+  if (journal.stage === 'local-renamed') {
+    const linked = await checkpoint(deps.tree.linkBindingConflict(
+      journal.conflictPath,
+      journal.conflictNodeId,
+      {
+        sourcePath: journal.path,
+        deviceLabel: journal.deviceLabel,
+        reservedPaths: journal.reservedPaths,
+        ordinal: journal.ordinal,
+      },
+    ), deps, 'conflict-linked');
+    if (linked === null) throw new Error(`Could not link conflict copy: ${journal.conflictPath}`);
+    journal = { ...journal, conflictPath: linked.path };
+    await checkpoint(deps.docs.attach(linked.id, 'once'), deps, 'conflict-attached');
+    journal = requireConflictJournal(await checkpoint(
+      advance(journal, 'conflict-linked', deps), deps, 'conflict-recorded'));
+  }
+
+  if (journal.stage === 'conflict-linked') {
+    const entry = journalPath(journal);
+    await checkpoint(importServerNode(deps.tree, entry), deps, 'server-linked');
+    await checkpoint(
+      deps.docs.attach(requireServerNode(entry).id, 'once'),
+      deps,
+      'server-attached',
+    );
+    journal = requireConflictJournal(await checkpoint(
+      advance(journal, 'server-linked', deps), deps, 'server-recorded'));
+  }
+
+  if (journal.stage === 'server-linked') {
+    await checkpoint(advance(journal, 'done', deps), deps, 'done-recorded');
+  }
 }
 
 async function importLocalNote(entry: BindingPath, deps: ApplyBindingDeps): Promise<void> {
@@ -200,11 +346,33 @@ async function importServerNode(tree: TreeSync, entry: BindingPath): Promise<voi
   }]);
 }
 
-async function linkedToServer(store: LocalStore, entry: BindingPath): Promise<boolean> {
-  if (entry.nodeId === undefined) return false;
-  const nodes = await store.nodes();
-  const index = new PathIndex(nodes.map((node) => [node.id, node.path] as const));
-  return index.byPath(entry.serverPath ?? entry.path) === entry.nodeId;
+async function importServerEntry(entry: BindingPath, deps: ApplyBindingDeps): Promise<void> {
+  const desiredPath = entry.serverPath ?? entry.path;
+  if (entry.path !== desiredPath && await deps.adapter.stat(desiredPath) === null &&
+      await deps.adapter.stat(entry.path) !== null) {
+    await deps.adapter.rename(entry.path, desiredPath);
+  }
+  await importServerNode(deps.tree, entry);
+}
+
+async function advance(
+  journal: BindingJournalEntry,
+  stage: BindingJournalStage,
+  deps: ApplyBindingDeps,
+): Promise<BindingJournalEntry> {
+  const advanced = { ...journal, stage };
+  await deps.store.mutate({ putBindingJournal: [advanced] });
+  return advanced;
+}
+
+async function checkpoint<T>(
+  pending: Promise<T>,
+  deps: ApplyBindingDeps,
+  completed: string,
+): Promise<T> {
+  const value = await pending;
+  deps.afterAwait?.(completed);
+  return value;
 }
 
 async function nodeAtPath(store: LocalStore, path: string): Promise<LocalNode | null> {
@@ -214,23 +382,94 @@ async function nodeAtPath(store: LocalStore, path: string): Promise<LocalNode | 
   return id === null ? null : nodes.find((node) => node.id === id) ?? null;
 }
 
+async function nodeById(store: LocalStore, nodeId: string): Promise<LocalNode | null> {
+  return (await store.nodes()).find(({ id }) => id === nodeId) ?? null;
+}
+
 async function availableConflictPath(
-  path: string,
-  deviceName: string,
+  sourcePath: string,
+  deviceLabel: string,
+  reservedPaths: readonly string[],
   adapter: VaultAdapter,
-): Promise<string> {
-  const slash = path.lastIndexOf('/');
-  const parent = slash < 0 ? '' : path.slice(0, slash);
-  const name = slash < 0 ? path : path.slice(slash + 1);
-  const extension = nameKey(name).endsWith('.md') ? name.slice(-3) : '';
-  const stem = extension === '' ? name : name.slice(0, -3);
-  for (let counter = 1; ; counter++) {
-    const ordinal = counter === 1 ? '' : ` ${counter}`;
-    const candidateName = `${stem} (from ${deviceName}${ordinal})${extension}`;
-    if (validateName(candidateName) !== null) throw new Error('The conflict copy name is not syncable');
-    const candidate = parent === '' ? candidateName : `${parent}/${candidateName}`;
-    if (await adapter.stat(candidate) === null) return candidate;
+): Promise<{ path: string; ordinal: number }> {
+  const reserved = new Set(reservedPaths.map(pathKey));
+  for (let ordinal = 1; ; ordinal++) {
+    const candidate = conflictCopyPath(sourcePath, deviceLabel, ordinal);
+    if (!reserved.has(pathKey(candidate)) && await adapter.stat(candidate) === null) {
+      return { path: candidate, ordinal };
+    }
   }
+}
+
+function planWork(plan: BindingPlan): BindingWork[] {
+  return [
+    ...plan.serverOnly
+      .filter((entry) => entry.kind === 'folder')
+      .map((entry) => ({ entry, action: 'folder' as const })),
+    ...plan.identical.map((entry) => ({ entry, action: 'server' as const })),
+    ...plan.differ.map((entry) => ({ entry, action: 'differ' as const })),
+    ...plan.localOnly.map((entry) => ({ entry, action: 'local' as const })),
+    ...plan.serverOnly
+      .filter((entry) => entry.kind === 'note')
+      .map((entry) => ({ entry, action: 'server' as const })),
+  ];
+}
+
+function bindingPaths(plan: BindingPlan, journals: readonly BindingJournalEntry[]): string[] {
+  const paths = new Set<string>();
+  const categories: BindingPath[][] = [
+    plan.identical,
+    plan.differ,
+    plan.localOnly,
+    plan.serverOnly,
+    plan.notSynced,
+  ];
+  for (const entries of categories) {
+    for (const entry of entries) {
+      paths.add(entry.path);
+      if (entry.serverPath !== undefined) paths.add(entry.serverPath);
+    }
+  }
+  for (const journal of journals) {
+    paths.add(journal.path);
+    if (journal.serverPath !== undefined) paths.add(journal.serverPath);
+    if (journal.conflictPath !== undefined) paths.add(journal.conflictPath);
+  }
+  return [...paths];
+}
+
+function journalId(entry: BindingPath): string {
+  return entry.nodeId === undefined ? `local:${pathKey(entry.path)}` : `server:${entry.nodeId}`;
+}
+
+function journalWork(journal: BindingJournalEntry): BindingWork {
+  return { action: journal.action, entry: journalPath(journal) };
+}
+
+function journalPath(journal: BindingJournalEntry): BindingPath {
+  const entry: BindingPath = { path: journal.path, kind: journal.kind };
+  if (journal.serverPath !== undefined) entry.serverPath = journal.serverPath;
+  if (journal.nodeId !== undefined) entry.nodeId = journal.nodeId;
+  if (journal.sha256 !== undefined) entry.sha256 = journal.sha256;
+  if (journal.node !== undefined) entry.node = { ...journal.node };
+  return entry;
+}
+
+type ConflictJournal = BindingJournalEntry & {
+  conflictPath: string;
+  conflictNodeId: string;
+  deviceLabel: string;
+  reservedPaths: string[];
+  ordinal: number;
+};
+
+function requireConflictJournal(entry: BindingJournalEntry): ConflictJournal {
+  if (entry.action !== 'differ' || entry.conflictPath === undefined ||
+      entry.conflictNodeId === undefined || entry.deviceLabel === undefined ||
+      entry.reservedPaths === undefined || entry.ordinal === undefined) {
+    throw new Error(`Binding journal has incomplete conflict work for ${entry.path}`);
+  }
+  return entry as ConflictJournal;
 }
 
 function resolveServerPaths(nodes: readonly NodeView[]): ResolvedServerNode[] {
@@ -281,4 +520,9 @@ function serverPath(resolved: ResolvedServerNode): BindingPath {
 function requireServerNode(entry: BindingPath): NodeView {
   if (entry.node === undefined) throw new Error(`Binding plan has no server node for ${entry.path}`);
   return entry.node;
+}
+
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }

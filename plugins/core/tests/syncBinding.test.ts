@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { backupNotes } from '../src/sync/backup';
 import {
   applyBinding,
+  inventoryLocalNotes,
   planBinding,
   type BindingPlan,
   type LocalNoteInfo,
@@ -16,7 +17,7 @@ import {
 import type { NodeView, OpResult, TreeOp, TreeSnapshot } from '../src/sync/contract';
 import { DocManager } from '../src/sync/docs';
 import { detectOtherSync } from '../src/sync/otherSync';
-import { PathIndex } from '../src/sync/paths';
+import { PathIndex, sanitizeDeviceLabel } from '../src/sync/paths';
 import { openLocalStore, type LocalStore } from '../src/sync/store';
 import { TreeSync, type TreeApi } from '../src/sync/tree';
 import { MemoryVault } from './memoryVault';
@@ -26,6 +27,7 @@ const IDENTICAL_ID = '20202020202020202020202020202020';
 const DIFFER_ID = '30303030303030303030303030303030';
 const REMOTE_ID = '40404040404040404040404040404040';
 const FILE_ID = '50505050505050505050505050505050';
+const RACE_ID = '60606060606060606060606060606060';
 
 interface EngineFixture {
   adapter: MemoryVault;
@@ -68,7 +70,7 @@ describe('binding plan', () => {
       { path: 'Bad?.md', sha256: await sha256('bad') },
     ];
 
-    const plan = planBinding(local, snapshot);
+    const plan = planBinding(local, snapshot, '.obsidian');
 
     expect(paths(plan.identical)).toEqual(['same.md']);
     expect(plan.identical[0]?.nodeId).toBe(IDENTICAL_ID);
@@ -76,6 +78,64 @@ describe('binding plan', () => {
     expect(paths(plan.localOnly)).toEqual(['Local.md']);
     expect(paths(plan.serverOnly)).toEqual(['Folder', 'Remote.md']);
     expect(paths(plan.notSynced)).toEqual(['asset.pdf', 'Bad?.md', 'image.png']);
+  });
+
+  it.each([
+    ['case-only', 'Duplicate.md', 'duplicate.md'],
+    ['NFC/NFD', 'Caf\u00e9.md', 'Cafe\u0301.md'],
+  ])('leaves every member of a %s duplicate identity untouched', async (_label, first, second) => {
+    const hash = await sha256('same');
+    const server = await makeServer();
+    const adapter = new MemoryVault({ [first]: 'same', [second]: 'same' });
+    const api = new MemoryTreeApi(server, [node(IDENTICAL_ID, first, 'note', hash)]);
+    const engine = await makeEngine(server, adapter, api, 'Phone');
+    const plan = planBinding([
+      { path: first, sha256: hash },
+      { path: second, sha256: hash },
+    ], api.snapshot(), adapter.configDir);
+
+    expect(plan.identical).toEqual([]);
+    expect(plan.differ).toEqual([]);
+    expect(plan.localOnly).toEqual([]);
+    expect(plan.serverOnly).toEqual([]);
+    expect(plan.notSynced).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: first, reason: 'duplicate-name' }),
+      expect.objectContaining({ path: second, reason: 'duplicate-name' }),
+      expect.objectContaining({ nodeId: IDENTICAL_ID, reason: 'duplicate-name' }),
+    ]));
+
+    adapter.calls.splice(0);
+    await collect(applyBinding(plan, {
+      tree: engine.tree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: 'Phone',
+    }));
+    expect(adapter.calls).toEqual([]);
+    await expect(adapter.readText(first)).resolves.toBe('same');
+    await expect(adapter.readText(second)).resolves.toBe('same');
+  });
+
+  it('excludes the configured Obsidian directory before inventory reads or hashes files', async () => {
+    const adapter = new MemoryVault({
+      '.config/plugins/example/README.md': 'plugin documentation',
+      'Visible.md': 'visible',
+    }, '.config');
+
+    const local = await inventoryLocalNotes(adapter);
+    const plan = planBinding(local, { seq: 0, nodes: [] }, adapter.configDir);
+    const directPlan = planBinding([{
+      path: '.config/plugins/example/README.md',
+      sha256: await sha256('plugin documentation'),
+    }], { seq: 0, nodes: [] }, adapter.configDir);
+
+    expect(paths(plan.localOnly)).toEqual(['Visible.md']);
+    expect(paths(directPlan.notSynced)).toEqual(['.config/plugins/example/README.md']);
+    expect(adapter.calls).not.toContainEqual({
+      method: 'readText',
+      path: '.config/plugins/example/README.md',
+    });
   });
 });
 
@@ -109,7 +169,7 @@ describe('binding import', () => {
       { path: 'Local.md', sha256: await sha256('local only') },
       { path: 'asset.pdf', sha256: await sha256('never inspect this') },
       { path: 'Bad?.md', sha256: await sha256('nor this') },
-    ], engine.api.snapshot());
+    ], engine.api.snapshot(), adapter.configDir);
 
     const progress = await collect(applyBinding(plan, {
       tree: engine.tree,
@@ -178,6 +238,7 @@ describe('binding import', () => {
     const firstPlan = planBinding(
       await localInfo(firstVault, ['Shared.md']),
       api.snapshot(),
+      firstVault.configDir,
     );
     await collect(applyBinding(firstPlan, {
       tree: first.tree,
@@ -195,6 +256,7 @@ describe('binding import', () => {
     const secondPlan = planBinding(
       await localInfo(secondVault, ['Shared.md']),
       api.snapshot(),
+      secondVault.configDir,
     );
     expect(paths(secondPlan.identical)).toEqual(['Shared.md']);
     secondVault.calls.splice(0);
@@ -215,6 +277,152 @@ describe('binding import', () => {
     expect(server.liveText(created.id) ?? server.kapi.text(created.id)).toBe('hello');
     expect(await storedText(second.store, created.id)).toBe('hello');
   }, 15_000);
+
+  it('sanitizes and bounds device labels and reserves normalized local and server names', async () => {
+    expect(sanitizeDeviceLabel('   ')).toBe('this device');
+    const server = await makeServer();
+    const serverHash = await sha256('server');
+    const existing = 'Cafe\u0301 (FROM phone-work---).MD';
+    const initialNodes = [
+      node(DIFFER_ID, 'Caf\u00e9.md', 'note', serverHash),
+      node(RACE_ID, 'Long.md', 'note', serverHash),
+    ];
+    putServerText(server, DIFFER_ID, 'server');
+    putServerText(server, RACE_ID, 'server');
+    const adapter = new MemoryVault({
+      'Caf\u00e9.md': 'local',
+      [existing]: 'existing collision',
+      'Long.md': 'local',
+    });
+    const api = new MemoryTreeApi(server, initialNodes);
+    const engine = await makeEngine(server, adapter, api, ' Phone/Work:*? ');
+    const plan = planBinding(await localInfo(adapter, ['Caf\u00e9.md', existing, 'Long.md']), api.snapshot(), adapter.configDir);
+
+    await collect(applyBinding(plan, {
+      tree: engine.tree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: ' Phone/Work:*? ',
+    }));
+
+    await expect(adapter.readText('Caf\u00e9 (from Phone-Work--- 2).md')).resolves.toBe('local');
+    await expect(adapter.readText(`Long (from ${'x'.repeat(32)}).md`)).rejects.toThrow();
+
+    const longAdapter = new MemoryVault({ 'Long.md': 'local' });
+    const longEngine = await makeEngine(server, longAdapter, api, 'x'.repeat(80));
+    const longPlan = planBinding(
+      await localInfo(longAdapter, ['Long.md']),
+      api.snapshot(),
+      longAdapter.configDir,
+    );
+    await collect(applyBinding(longPlan, {
+      tree: longEngine.tree,
+      docs: longEngine.docs,
+      adapter: longAdapter,
+      store: longEngine.store,
+      deviceName: 'x'.repeat(80),
+    }));
+    await expect(longAdapter.readText(`Long (from ${'x'.repeat(32)}).md`)).resolves.toBe('local');
+  }, 20_000);
+
+  it('retries a server-side conflict-copy name collision with the next ordinal', async () => {
+    const server = await makeServer();
+    const serverHash = await sha256('server');
+    putServerText(server, DIFFER_ID, 'server');
+    const adapter = new MemoryVault({ 'Different.md': 'phone version' });
+    const api = new MemoryTreeApi(server, [node(DIFFER_ID, 'Different.md', 'note', serverHash)]);
+    const engine = await makeEngine(server, adapter, api, 'Phone');
+    const plan = planBinding(
+      await localInfo(adapter, ['Different.md']),
+      api.snapshot(),
+      adapter.configDir,
+    );
+    api.addNode(node(RACE_ID, 'Different (from Phone).md', 'note', await sha256('other device')));
+    putServerText(server, RACE_ID, 'other device');
+
+    await collect(applyBinding(plan, {
+      tree: engine.tree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: 'Phone',
+    }));
+
+    await expect(adapter.readText('Different.md')).resolves.toBe('server');
+    await expect(adapter.readText('Different (from Phone).md')).resolves.toBe('other device');
+    await expect(adapter.readText('Different (from Phone 2).md')).resolves.toBe('phone version');
+    expect(api.snapshot().nodes.filter(({ name }) => name === 'Different (from Phone 2).md')).toHaveLength(1);
+  }, 15_000);
+
+  it('resumes every differing-note await boundary with both texts linked exactly once', async () => {
+    const checkpoints = [
+      'journal-planned',
+      'source-checked',
+      'conflict-checked',
+      'local-renamed',
+      'rename-recorded',
+      'conflict-linked',
+      'conflict-attached',
+      'conflict-recorded',
+      'server-linked',
+      'server-attached',
+      'server-recorded',
+      'done-recorded',
+    ];
+
+    for (const checkpoint of checkpoints) {
+      const server = await makeServer();
+      const serverHash = await sha256('server version');
+      putServerText(server, DIFFER_ID, 'server version');
+      const adapter = new MemoryVault({ 'Different.md': 'phone version' });
+      const api = new MemoryTreeApi(server, [node(DIFFER_ID, 'Different.md', 'note', serverHash)]);
+      const engine = await makeEngine(server, adapter, api, 'Phone');
+      const plan = planBinding(
+        await localInfo(adapter, ['Different.md']),
+        api.snapshot(),
+        adapter.configDir,
+      );
+      let injected = false;
+
+      await expect(collect(applyBinding(plan, {
+        tree: engine.tree,
+        docs: engine.docs,
+        adapter,
+        store: engine.store,
+        deviceName: 'Phone',
+        afterAwait: (completed) => {
+          if (!injected && completed === checkpoint) {
+            injected = true;
+            throw new Error(`interrupted after ${checkpoint}`);
+          }
+        },
+      }))).rejects.toThrow(`interrupted after ${checkpoint}`);
+      expect(injected).toBe(true);
+
+      await collect(applyBinding(plan, {
+        tree: engine.tree,
+        docs: engine.docs,
+        adapter,
+        store: engine.store,
+        deviceName: 'Phone',
+      }));
+
+      await expect(adapter.readText('Different.md')).resolves.toBe('server version');
+      await expect(adapter.readText('Different (from Phone).md')).resolves.toBe('phone version');
+      const journal = await engine.store.bindingJournal();
+      expect(journal).toContainEqual(expect.objectContaining({
+        action: 'differ',
+        stage: 'done',
+        path: 'Different.md',
+        conflictPath: 'Different (from Phone).md',
+      }));
+      const nodes = await engine.store.nodes();
+      expect(nodes.filter(({ path }) => path === 'Different.md')).toHaveLength(1);
+      expect(nodes.filter(({ path }) => path === 'Different (from Phone).md')).toHaveLength(1);
+      expect(api.snapshot().nodes.filter(({ name }) => name === 'Different (from Phone).md')).toHaveLength(1);
+    }
+  }, 60_000);
 });
 
 describe('other sync detection', () => {
@@ -255,6 +463,18 @@ describe('other sync detection', () => {
       path: '.obsidian/core-plugins.json',
     });
     await expect(detectOtherSync(disabled)).resolves.toEqual([]);
+  });
+
+  it('reports an unreadable core-plugin file but treats malformed JSON as not enabled', async () => {
+    const unreadable = new MemoryVault({ '.obsidian/core-plugins.json': '[]' });
+    vi.spyOn(unreadable, 'readText').mockRejectedValueOnce(new Error('permission denied'));
+    const malformed = new MemoryVault({ '.obsidian/core-plugins.json': '{' });
+
+    await expect(detectOtherSync(unreadable)).resolves.toContainEqual({
+      kind: 'unreadable',
+      path: '.obsidian/core-plugins.json',
+    });
+    await expect(detectOtherSync(malformed)).resolves.toEqual([]);
   });
 });
 
@@ -340,6 +560,10 @@ class MemoryTreeApi implements TreeApi {
     const current = this.nodes.get(nodeId);
     if (current === undefined) throw new Error(`unknown node ${nodeId}`);
     this.nodes.set(nodeId, { ...current, text_sha256: hash });
+  }
+
+  addNode(value: NodeView): void {
+    this.nodes.set(value.id, { ...value });
   }
 }
 

@@ -45,8 +45,43 @@ export function childPath(parentPath: string, name: string): string | null {
   return parent.length === 0 ? name : `${parentPath}/${name}`;
 }
 
-function pathKey(path: string): string {
+export function pathKey(path: string): string {
   return JSON.stringify(path.split('/').map((segment) => nameKey(segment)));
+}
+
+/** Makes a user-facing device label safe and bounded for conflict-copy filenames. */
+export function sanitizeDeviceLabel(label: string): string {
+  const safe = [...label.trim()].map((character) => {
+    const codePoint = character.codePointAt(0);
+    return codePoint === undefined
+      || codePoint < 0x20
+      || codePoint === 0x7f
+      || '/\\:*?"<>|'.includes(character)
+      ? '-'
+      : character;
+  }).slice(0, 32).join('').trim();
+  return safe === '' ? 'this device' : safe;
+}
+
+/** Builds a valid conflict-copy path, shortening a maximum-length source stem if necessary. */
+export function conflictCopyPath(path: string, deviceLabel: string, ordinal: number): string {
+  const slash = path.lastIndexOf('/');
+  const parent = slash < 0 ? '' : path.slice(0, slash);
+  const name = slash < 0 ? path : path.slice(slash + 1);
+  const extension = nameKey(name).endsWith('.md') ? name.slice(-3) : '';
+  const stem = extension === '' ? name : name.slice(0, -3);
+  const suffix = ` (from ${sanitizeDeviceLabel(deviceLabel)}${ordinal === 1 ? '' : ` ${ordinal}`})${extension}`;
+  const characters = [...stem];
+  while (characters.length > 0) {
+    const candidateName = `${characters.join('')}${suffix}`;
+    if (validateName(candidateName) === null) {
+      return parent === '' ? candidateName : `${parent}/${candidateName}`;
+    }
+    characters.pop();
+  }
+  if (validateName(suffix.trimStart()) !== null) throw new Error('The conflict copy name is not syncable');
+  const candidateName = suffix.trimStart();
+  return parent === '' ? candidateName : `${parent}/${candidateName}`;
 }
 
 /** A one-to-one node-id/local-path index using server-compatible name equality. */

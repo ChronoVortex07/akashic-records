@@ -9,7 +9,8 @@ export type OtherSyncKind =
   | 'syncthing'
   | 'dropbox'
   | 'icloud-placeholder'
-  | 'conflict-copy';
+  | 'conflict-copy'
+  | 'unreadable';
 
 export interface OtherSyncSignal {
   kind: OtherSyncKind;
@@ -22,8 +23,14 @@ export async function detectOtherSync(adapter: VaultAdapter): Promise<OtherSyncS
   const result: OtherSyncSignal[] = [];
   const corePluginsPath = `${adapter.configDir}/core-plugins.json`;
   const corePlugins = entryAt(entries, corePluginsPath);
-  if (corePlugins?.kind === 'file' && await obsidianSyncEnabled(adapter, corePlugins.path)) {
-    result.push({ kind: 'obsidian-sync', path: corePlugins.path });
+  if (corePlugins?.kind === 'file') {
+    try {
+      if (await obsidianSyncEnabled(adapter, corePlugins.path)) {
+        result.push({ kind: 'obsidian-sync', path: corePlugins.path });
+      }
+    } catch {
+      result.push({ kind: 'unreadable', path: corePlugins.path });
+    }
   }
 
   for (const kind of ['remotely-save', 'obsidian-livesync'] as const) {
@@ -52,9 +59,10 @@ export async function detectOtherSync(adapter: VaultAdapter): Promise<OtherSyncS
 }
 
 async function obsidianSyncEnabled(adapter: VaultAdapter, path: string): Promise<boolean> {
+  const text = await adapter.readText(path);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await adapter.readText(path)) as unknown;
+    parsed = JSON.parse(text) as unknown;
   } catch {
     return false;
   }

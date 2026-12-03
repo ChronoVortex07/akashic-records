@@ -1,4 +1,4 @@
-import { nameKey, newId, validateName } from '@akashic-records/sync-shared';
+import { nameKey, newId } from '@akashic-records/sync-shared';
 
 import type { LocalChange, VaultAdapter } from './adapter';
 import type {
@@ -10,8 +10,9 @@ import type {
   TreeOp,
   TreeSnapshot,
 } from './contract';
-import { childPath, classify, PathIndex } from './paths';
+import { childPath, classify, conflictCopyPath, pathKey, PathIndex } from './paths';
 import type {
+  BindingConflictRetry,
   DeferredRemote,
   LocalNode,
   LocalStore,
@@ -44,6 +45,11 @@ interface TreeSyncDeps {
   vaultId: string;
   deviceName: string;
   docs: DocHooks;
+}
+
+interface LocalCreateOptions {
+  nodeId: string;
+  bindingConflict: BindingConflictRetry;
 }
 
 /** Reconciles vault paths with one durable tree-state mutation boundary. */
@@ -117,6 +123,22 @@ export class TreeSync {
     if (change.type !== 'rename' || this.classifyLocal(change.oldPath, change.kind) === null) return;
     await this.renameLocal(change);
     await this.flush();
+  }
+
+  /** Creates one binding conflict copy with a stable id and ordinal server-name retries. */
+  async linkBindingConflict(
+    path: string,
+    nodeId: string,
+    bindingConflict: BindingConflictRetry,
+  ): Promise<LocalNode | null> {
+    await this.ensureReady();
+    if (!this.localNodes.has(nodeId)) {
+      if (this.index.byPath(path) !== null) return null;
+      await this.createLocal(path, 'note', { nodeId, bindingConflict });
+    }
+    await this.flush();
+    const stillQueued = (await this.store.queued()).some((operation) => operation.node_id === nodeId);
+    return stillQueued ? null : this.localNodes.get(nodeId) ?? null;
   }
 
   /** Durably represents a feed page and its cursor before returning to FeedClient. */
@@ -207,8 +229,13 @@ export class TreeSync {
     return null;
   }
 
-  private async createLocal(path: string, kind: 'note' | 'folder'): Promise<void> {
-    if (this.index.byPath(path) !== null) return;
+  private async createLocal(
+    path: string,
+    kind: 'note' | 'folder',
+    options?: LocalCreateOptions,
+  ): Promise<string | null> {
+    const existing = this.index.byPath(path);
+    if (existing !== null) return existing;
     const stagedByPath = new Map<string, LocalNode>();
     const nodes: LocalNode[] = [];
     const operations: QueuedOp[] = [];
@@ -219,14 +246,15 @@ export class TreeSync {
       if (this.index.byPath(current) !== null || stagedByPath.has(current)) continue;
       const currentKind = index === parts.length - 1 ? kind : 'folder';
       const stats = await this.adapter.stat(current);
-      if (stats === null) return;
+      if (stats === null) return null;
       const parent = parentPath(current);
       const parentId = parent === ''
         ? null
         : this.index.byPath(parent) ?? stagedByPath.get(parent)?.id ?? null;
-      if (parent !== '' && parentId === null) return;
+      if (parent !== '' && parentId === null) return null;
+      const isLeaf = index === parts.length - 1;
       const node: LocalNode = {
-        id: newId(),
+        id: isLeaf ? options?.nodeId ?? newId() : newId(),
         parentId,
         name: baseName(current),
         kind: currentKind,
@@ -238,7 +266,7 @@ export class TreeSync {
       };
       stagedByPath.set(current, node);
       nodes.push(node);
-      operations.push({
+      const operation: QueuedOp = {
         op_id: newId(),
         type: 'create',
         node_id: node.id,
@@ -247,9 +275,11 @@ export class TreeSync {
         kind: node.kind,
         retryCount: 0,
         originPath: node.path,
-      });
+      };
+      if (isLeaf && options !== undefined) operation.bindingConflict = options.bindingConflict;
+      operations.push(operation);
     }
-    if (nodes.length === 0) return;
+    if (nodes.length === 0) return null;
     const created = nodes.at(-1)!;
     await this.store.mutate({
       putNodes: nodes,
@@ -260,6 +290,7 @@ export class TreeSync {
     });
     for (const node of nodes) this.applyNode(node);
     await this.replayPendingHooks();
+    return created.id;
   }
 
   private async renameLocal(change: Extract<LocalChange, { type: 'rename' }>): Promise<void> {
@@ -567,7 +598,10 @@ export class TreeSync {
       await this.store.mutate({ dequeueOpIds: [operation.op_id] });
       return;
     }
-    const renamed = await this.availableConflictPath(local.path);
+    const allocation = operation.bindingConflict === undefined
+      ? { path: await this.availableConflictPath(local.path), ordinal: undefined }
+      : await this.availableBindingConflictPath(operation.bindingConflict);
+    const renamed = allocation.path;
     await this.adapter.rename(local.path, renamed);
     if (await this.adapter.stat(local.path) === null) await this.adapter.writeText(local.path, '');
     const conflictCopy = { ...local, path: renamed, name: baseName(renamed) };
@@ -579,6 +613,9 @@ export class TreeSync {
       retryCount: 0,
       originPath: renamed,
     };
+    if (operation.bindingConflict !== undefined && allocation.ordinal !== undefined) {
+      retry.bindingConflict = { ...operation.bindingConflict, ordinal: allocation.ordinal };
+    }
     await this.store.mutate({
       putNodes: [conflictCopy, serverLocal],
       dequeueOpIds: [operation.op_id],
@@ -591,18 +628,25 @@ export class TreeSync {
   }
 
   private async availableConflictPath(path: string): Promise<string> {
-    const parent = parentPath(path);
-    const name = baseName(path);
-    const extension = nameKey(name).endsWith('.md') ? name.slice(-3) : '';
-    const stem = extension === '' ? name : name.slice(0, -3);
     let counter = 1;
     while (true) {
-      const ordinal = counter === 1 ? '' : ` ${counter}`;
-      const candidateName = `${stem} (from ${this.deviceName}${ordinal})${extension}`;
-      if (validateName(candidateName) !== null) throw new Error('The conflict copy name is not syncable');
-      const candidate = parent === '' ? candidateName : `${parent}/${candidateName}`;
+      const candidate = conflictCopyPath(path, this.deviceName, counter);
       if (await this.adapter.stat(candidate) === null) return candidate;
       counter++;
+    }
+  }
+
+  private async availableBindingConflictPath(
+    conflict: BindingConflictRetry,
+  ): Promise<{ path: string; ordinal: number }> {
+    const reserved = new Set(conflict.reservedPaths.map(pathKey));
+    let ordinal = conflict.ordinal + 1;
+    while (true) {
+      const candidate = conflictCopyPath(conflict.sourcePath, conflict.deviceLabel, ordinal);
+      if (!reserved.has(pathKey(candidate)) && await this.adapter.stat(candidate) === null) {
+        return { path: candidate, ordinal };
+      }
+      ordinal++;
     }
   }
 
@@ -892,7 +936,12 @@ export class TreeSync {
 }
 
 function wireOperation(operation: QueuedOp): TreeOp {
-  const { retryCount: _retryCount, originPath: _originPath, ...wire } = operation;
+  const {
+    retryCount: _retryCount,
+    originPath: _originPath,
+    bindingConflict: _bindingConflict,
+    ...wire
+  } = operation;
   return wire;
 }
 
