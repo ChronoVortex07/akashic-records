@@ -602,17 +602,24 @@ export class FileManager implements FileHooks {
     while (!this.disposed) {
       const node = this.node(nodeId);
       if (!node) return null;
-      const before = await step(() => this.deps.adapter.stat(node.path));
-      if (before === null || this.disposed) return null;
-      if (before.size > limit) { await step(() => this.markTooLarge(node, before)); return null; }
-      const data = await step(() => this.deps.adapter.readBinary(node.path));
-      const sha256 = await step(() => sha256Bytes(data));
-      const after = await step(() => this.deps.adapter.stat(node.path));
-      if (this.disposed) return null;
-      if (this.node(nodeId)?.path === node.path && after !== null &&
-          sameStat(before, after) && data.length === after.size) {
-        // Only the piece sender needs to retain bytes; reconciliation and verification keep metadata.
-        return { data: retainData ? data : null, sha256, ...after, path: node.path };
+      try {
+        const before = await step(() => this.deps.adapter.stat(node.path));
+        if (this.node(nodeId)?.path !== node.path) continue;
+        if (before === null || this.disposed) return null;
+        if (before.size > limit) { await step(() => this.markTooLarge(node, before)); return null; }
+        const data = await step(() => this.deps.adapter.readBinary(node.path));
+        const sha256 = await step(() => sha256Bytes(data));
+        const after = await step(() => this.deps.adapter.stat(node.path));
+        if (this.disposed) return null;
+        if (this.node(nodeId)?.path === node.path && after !== null &&
+            sameStat(before, after) && data.length === after.size) {
+          // Only the piece sender needs to retain bytes; reconciliation and verification keep metadata.
+          return { data: retainData ? data : null, sha256, ...after, path: node.path };
+        }
+      } catch (error: unknown) {
+        // An unguarded post-write verification follows a rename even when the old
+        // path disappears before a read. Pre-write destination checks still abort.
+        if (error instanceof DownloadChanged || this.node(nodeId)?.path === node.path) throw error;
       }
     }
     return null;
@@ -995,15 +1002,15 @@ export class FileManager implements FileHooks {
           ownership !== this.ownershipTail || checkOwner &&
           (owner !== this.placeholderOwners.get(nodeId) || owner?.path !== ownerPath)) throw new DownloadChanged();
     };
-    // Every asynchronous transfer/guard operation uses the same destination boundary.
+    // Every asynchronous pre-write transfer/guard uses the same destination boundary.
     // Check even a rejected read: a rename can make its old path disappear mid-read.
     const step: DownloadStep = async (operation) => {
       check();
       try { return await operation(); }
       finally { check(); }
     };
-    // Bookkeeping deliberately releases placeholder ownership. It still must not
-    // acknowledge a different placement or version after its asynchronous save.
+    // Non-write decisions still require the original destination. Saving a state
+    // deliberately releases placeholder ownership, so ignore it on completion.
     const finish: DownloadStep = async (operation) => {
       check();
       try { return await operation(); }
@@ -1043,15 +1050,22 @@ export class FileManager implements FileHooks {
     }
     // R10: no awaited operation between the final disk guard and writeBinary.
     // A writer racing the write call itself is outside the adapter's guarantee.
-    await step(() => this.mutate(() => this.deps.adapter.writeBinary(node.path, data!)));
+    check();
+    await this.mutate(() => this.deps.adapter.writeBinary(node.path, data!));
     data = null; // Release the destination before allocating the post-write verification read.
     if (this.disposed) return;
+    // Once we write, finish verifying and durably record those bytes before any
+    // destination/version check can retry. Otherwise our own bytes in a placeholder
+    // would become a local edit and upload over a newer remote version. readDisk
+    // follows the node's current path and verifies a stable snapshot across renames.
     // Permit verification of a downloaded version above a subsequently lowered upload limit,
     // but do not allocate a newly grown local file beyond both limits.
-    const disk = await step(() => this.readDisk(nodeId, Math.max(content.size, this.maxBytes()), false, step));
+    const disk = await this.readDisk(nodeId, Math.max(content.size, this.maxBytes()));
     if (!disk) throw new DownloadChanged();
-    if (disk.sha256 === content.sha256) await finish(() => this.recordSynced(nodeId, content, disk));
-    else {
+    if (disk.sha256 === content.sha256) {
+      await this.recordSynced(nodeId, content, disk);
+      check(false);
+    } else {
       // Another writer finished after us: never persist a synced state for its bytes.
       if (disk.size > this.maxBytes()) await finish(() => this.markTooLarge(node, disk));
       else await step(() => this.queueUpload(nodeId, disk));

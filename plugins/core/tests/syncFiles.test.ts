@@ -570,6 +570,87 @@ describe('FileManager', () => {
     },
   );
 
+  it.each([
+    { phase: 'write completion', rename: false }, { phase: 'write completion', rename: true },
+    { phase: 'post-write verification', rename: false }, { phase: 'post-write verification', rename: true },
+    { phase: 'post-write stat lookup', rename: true }, { phase: 'post-write read lookup', rename: true },
+  ])('a newer version during $phase downloads without uploading our older bytes (rename=$rename)', async ({ phase, rename }) => {
+    const f = await placeholderTree();
+    const newer = bytes('newer remote content');
+    const olderHash = await sha256Bytes(bytes('large'));
+    const content = { version_id: OTHER, sha256: await sha256Bytes(newer), size: newer.length, seq: 2 };
+    f.api.contents.set(OTHER, newer);
+    f.api.contentSequence = content.seq;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    let written = false;
+    const write = f.vault.writeBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'writeBinary').mockImplementationOnce(async (path, data) => {
+      await write(path, data);
+      written = true;
+      if (phase === 'write completion') { held = true; await gate; }
+    });
+    const hold = async <T>(operation: () => Promise<T>): Promise<T> => {
+      // A rename may settle either before the read reaches the adapter or while
+      // its successful result is returning. Both must finish recording our write.
+      if (phase.endsWith('lookup')) {
+        held = true;
+        await gate;
+        return operation();
+      }
+      const result = await operation();
+      held = true;
+      await gate;
+      return result;
+    };
+    if (phase === 'post-write stat lookup') {
+      const stat = f.vault.stat.bind(f.vault);
+      vi.spyOn(f.vault, 'stat').mockImplementation((path) => written && !held ? hold(() => stat(path)) : stat(path));
+    } else if (phase !== 'write completion') {
+      const read = f.vault.readBinary.bind(f.vault);
+      vi.spyOn(f.vault, 'readBinary').mockImplementationOnce((path) => hold(() => read(path)));
+    }
+    let baselineBeforeNewerDownload: FileState[] | undefined;
+    const range = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementation(async (...args) => {
+      if (args[1] === OTHER && args[2] === 0) baselineBeforeNewerDownload = await f.store.fileStates();
+      return range(...args);
+    });
+    const pending = f.manager.download(FILE).then(() => 'downloaded', (error: unknown) => error);
+    try {
+      await waitFor(() => held);
+      expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
+      await f.tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE, node: {
+        id: FILE, parent_id: null, name: 'asset.bin', kind: 'file', revision: 1, text_sha256: null, content,
+      } }], false, 2);
+      if (rename) await f.rename('moved.bin');
+      const path = rename ? 'moved.bin' : 'asset.bin';
+      const writtenStat = await f.vault.stat(path);
+      release();
+      expect(await pending).toBe('downloaded');
+      await idle(f.manager);
+      expect(f.vault.binary(path)).toEqual(newer);
+      if (rename) expect(await f.vault.stat('asset.bin')).toBeNull();
+      expect(f.splitOccupied).not.toHaveBeenCalled();
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(f.api.commitUpload).not.toHaveBeenCalled();
+      expect(f.api.committed).toEqual([]);
+      expect(f.recordCommitted).not.toHaveBeenCalled();
+      expect(baselineBeforeNewerDownload).toEqual([{
+        nodeId: FILE, status: 'synced', pinned: true, versionId: VERSION, sha256: olderHash, seq: 1, ...writtenStat,
+      }]);
+      expect(await f.store.fileStates()).toEqual([{
+        nodeId: FILE, status: 'synced', pinned: true, versionId: OTHER, sha256: content.sha256,
+        seq: content.seq, ...await f.vault.stat(path),
+      }]);
+      expect(f.tree.trackedNodes().get(FILE)).toMatchObject({ path, contentVersionId: OTHER, syncedSha256: content.sha256 });
+      expect(await f.store.nodes()).toMatchObject([{ path, contentVersionId: OTHER, syncedSha256: content.sha256 }]);
+      expect(await f.store.transfers()).toEqual([]);
+      expect(f.manager.status().queued).toBe(0);
+    } finally { release(); await pending; f.close(); }
+  });
+
   it.each(['download', 'openPlaceholder'] as const)(
     '%s bounds repeated renames and retains the download for retries with backoff', async (method) => {
       const f = await placeholderTree();
