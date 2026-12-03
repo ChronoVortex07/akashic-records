@@ -548,3 +548,35 @@ authenticated upload, ranged download and `GET /v2/storage` need a signed-in dev
 | C6 | Delete a file: it goes to Obsidian's trash on the other device; restore it from the trash view; back on both | skipped (owner) | ✅ owner | ✅ owner | skipped (owner) | ✅ `node.trashed` by the iPad session, `node.restored` by the Android session, same node `8b3ce5ea…` |
 | C7 | Over quota: with the quota lowered below usage, adding a file shows "storage is full" and notes still sync; restore the quota and the upload proceeds | skipped (owner) | ✅ owner (refusal) | ✅ owner (refusal) | skipped (owner) | ✅ two `user.quota_changed`; two `quota.refused` (409) for node `60058409…` while notes kept syncing. ⏳ recovery: no upload attempt yet for that node as of 16:38Z, one minute after the quota was restored (the plugin retries within 15 min or on the next start) — re-check |
 | C8 | Both devices already holding the same attachments (bound in 2A) reconcile without duplicates or conflict copies | skipped (owner) | ✅ owner | ✅ owner | skipped (owner) | ✅ 27 live file nodes, 26 versions, 0 nodes with duplicate versions, 0 `(from …)` conflict copies |
+
+## 7. Attachments in place (milestone 2B.1) — owner device check
+
+Run the deployment checks after the owner-approved schema-5 rollout and before beta `0.4.0-beta.2`; run the device
+rows only after that beta is published. This section is deployment preparation: 2B.1 is not merged or deployed, and
+none of the checks below has run. Per the owner's standing ruling, hands-on coverage is Android and iPad only;
+Windows and iPhone are explicitly skipped. Record Obsidian/OS versions and only identifiers, counts, sizes, statuses
+and audit actions—never file names, paths, content, credentials or passes.
+
+Before giving the beta to the owner, the controller records these deployment checks through the public path. Use
+disposable owner-controlled file versions with no thumbnail so first-upload-wins cannot hide a validation result.
+
+| Deployment check | Expected | Recorded result |
+|---|---|---|
+| Back up and roll both images from the same commit | SQLite backup integrity `ok`; both image tags match; startup reports database schema version 5; both services healthy | not run |
+| Unauthenticated thumbnail routes | A JPEG-magic `PUT` and `GET /v2/files/<node_id>/versions/<version_id>/thumbnail` each return 401 `auth_missing` | not run |
+| Exact PUT boundary through the unchanged gateway | An authenticated 49,152-byte JPEG-magic body returns 200; 49,153 bytes returns 413 `payload_too_large` naming the 49,152-byte application limit; the existing 64 KB gateway limit does not reject the valid body | not run |
+| Type and magic validation | On a version still lacking a thumbnail, an unsupported content type and invalid thumbnail magic each return 422 `validation_failed` | not run |
+| Download and absence | The stored body returns 200 with `application/octet-stream`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`; a version without a thumbnail returns 404 | not run |
+| No announcement or audit | A thumbnail PUT leaves the file's `content.seq`, feed rows, file-version count and audit rows unchanged; quota use includes the new distinct blob | not run |
+
+| Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
+|---|---|---|---|---|---|---|
+| P1 | A file over 20 MB added on one device appears on the other in the explorer with a download icon; no Sync panel exists | skipped (owner) | not run | not run | skipped (owner) | One current file version above 20,971,520 bytes; no content request from the receiving session before P2; no new file version or 0-byte commit when its placeholder appears |
+| P2 | Tapping it in the explorer downloads it and opens the real file; the icon disappears | skipped (owner) | not run | not run | skipped (owner) | A 200/206 content response for the same node/version from the receiving session; file-version count and `content.seq` unchanged; no `file.committed` from the download |
+| P3 | A note embedding a not-downloaded image shows its thumbnail card; a video shows a still frame; a PDF shows its first page; another type shows an info card; Download in the card renders the real embed | skipped (owner) | not run | not run | skipped (owner) | Thumbnail PUT/GET statuses and stored sizes for the image, video and PDF versions (each ≤ 49,152 bytes); 404 for the unsupported version; content request only after Download; no thumbnail audit or feed row |
+| P4 | Renaming, moving and deleting a placeholder syncs like a file; the placeholder is never uploaded | skipped (owner) | not run | not run | skipped (owner) | Tree operations/feed rows for the same node id; file-version count and `content.seq` unchanged; no `file.committed` while the placeholder is empty |
+| P5 | Existing attachments gain thumbnails over time (backfill) without new file versions | skipped (owner) | not run | not run | skipped (owner) | Thumbnail rows appear one at a time for existing current version ids; file-version count, `content.seq`, feed rows and `file.committed` audit count remain unchanged |
+| P6 | Settings show storage, Download all, and the lists formerly in the panel; explorer icons show uploading / waiting for storage | skipped (owner) | not run | not run | skipped (owner) | Authenticated storage values plus transfer statuses; when exercised with C7, the matching 409 `quota_exceeded` and `quota.refused` audit identify the waiting transfer without paths |
+| C4 | Edit the same `.canvas` attachment on both devices while offline, then reconnect → both versions are in history and the device that commits last shows a notice | skipped (owner) | not run | not run | skipped (owner) | The one node has two new file versions and two `file.committed` audits; current content identifies the last server arrival; no conflict-copy node |
+| C5 | Restore the older C4 version from the history modal → it reaches the other device and the pre-restore state remains in history | skipped (owner) | not run | not run | skipped (owner) | One `version.restored` audit; a new restored file version becomes current while both C4 versions remain; the other session requests the restored content |
+| C7 | With quota below usage, add a file → storage-full state while notes still sync; restore quota → the parked upload proceeds | skipped (owner) | not run | not run | skipped (owner) | 409 `quota_exceeded` plus `quota.refused`; a note-content event while blocked; quota-change audits; then one `file.committed` and one file version for the parked node after quota is restored |

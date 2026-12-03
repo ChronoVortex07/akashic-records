@@ -224,3 +224,25 @@ through the live-editing WebSocket was rejected because large transfers would co
 the relay forward data to Python; ~60 KB HTTP pieces were rejected because interrupted large uploads would require
 thousands of requests.
 
+## ADR-015 — Milestone 2B.1 attachments in place: placeholders and device-made thumbnails (2026-12-04)
+
+On phones and tablets, an on-demand attachment now exists at its real vault path as an exactly 0-byte placeholder
+created by the plugin. This was chosen over drawing synthetic file-explorer rows through Obsidian's undocumented
+internals: ordinary links, search, file menus, moves, renames and deletes continue to operate on a real vault file.
+`FileState`, never size alone, identifies a placeholder. The plugin persists `placeholder-pending` before creating
+the file, never overwrites existing bytes, never uploads an empty placeholder, and downloads real empty server files
+instead. Desktop behavior is unchanged.
+
+Preview cards replace broken embeds for placeholders. Their image, video-frame or PDF-first-page thumbnails are made
+by a device that holds the source bytes, limited to JPEG or WebP at 320 px on the long side and 49,152 bytes, and
+stored once per file version. The server treats thumbnails as opaque blobs: it checks only content type, magic bytes
+and size, never decodes media, counts the blob toward the owner's quota, and deletes it with the version. The first
+valid upload wins. Thumbnail upload and download use dedicated guarded HTTP routes, while downloads retain 2B's inert
+attachment headers.
+
+Thumbnails add no field to the API contract's node/content shapes and no feed event; storing one does not change
+`content.seq`. Clients ask for a version's thumbnail as needed, remember a 404 for 10 minutes, and cache successful
+responses by version. The separate Sync panel, its command and its view type are removed. Per-file state and transfer
+progress move to explorer rows, file menus and note previews; aggregate storage, Download all, reconciliation and
+error lists move to settings. A stale stored workspace leaf for the removed view type is tolerated during loading.
+

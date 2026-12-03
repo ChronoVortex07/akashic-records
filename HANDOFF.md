@@ -2,7 +2,7 @@
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
 project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and the **Phase 1
-platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 is the latest), and evidence is in
+platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-015 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
 ## State (Phase 0, 2026-12-01)
@@ -78,7 +78,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 
   binding/import with backup; version/trash UI; and two-device headless end-to-end coverage. Task 16 measured
   **21.6 ms p95** loopback propagation (21.2 ms after its fix round) across 50 edits.
 
-## Milestone 2B (attachment sync) — DEPLOYED 2026-12-04 (`a1391fba50c0`, beta `0.4.0-beta.1`), device check pending
+## Milestone 2B (attachment sync) — DEPLOYED 2026-12-04 (`a1391fba50c0`, beta `0.4.0-beta.1`), 2B.1 follow-up identified
 
 - Non-Markdown vault files sync as immutable whole-file blob versions in resumable 4 MiB HTTPS pieces, with a
   256 MiB default limit, restart-safe transfer state, SHA-256 verification, ranged downloads, newest-arrival wins,
@@ -110,16 +110,37 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 
 - **Deployed 2026-12-04** with the owner's approval: `main` pushed (CI green at `a1391fb`), both images
   `a1391fba50c0` rolled (schema 4; backup `/srv/dev/archives/akashic-records-pre-m2b-20261204`), the live gateway
   edited in place (piece route first with 5 MB, 64 KB on every other handle; backup `Caddyfile.bak-20261204-000646`),
-  public-path checks recorded in test matrix §6, BRAT beta `0.4.0-beta.1` published. **Next: the owner's Android +
-  iPad device check (§6 C1–C8).** Windows and iPhone are skipped by owner ruling.
+  public-path checks recorded in test matrix §6, BRAT beta `0.4.0-beta.1` published. The Android + iPad findings in
+  §6 led to 2B.1; its C4/C5/C7 evidence gaps are carried into §7. Windows and iPhone are skipped by owner ruling.
 - CI note: the 2A docs commit's CI run failed on two `test_feed_ws.py` WebSocket tests (CancelledError on the GitHub
   runner); they passed locally and on the next run. Watch for that flake.
 
+## Milestone 2B.1 (attachments in place) — BUILT on branch `m2b1-in-place`; not merged or deployed
+
+- The 2B device check drove this follow-up: mobile on-demand files now use plugin-created, exactly 0-byte
+  placeholders at their real vault paths instead of appearing only in a Sync panel. FileState is authoritative;
+  placeholders are mobile-only, are never uploaded while empty, never replace existing bytes, and become ordinary
+  same-node local edits if another app fills them. Explorer icons, file menus and note previews carry per-file state.
+- Placeholder embeds render preview cards. A device holding the source creates a JPEG or WebP thumbnail for images,
+  video and PDFs; the server never decodes media. Thumbnails are at most 49,152 bytes and 320 px on the long side,
+  belong to one file version, count toward quota, and use first-upload-wins storage. Missing or unsupported previews
+  use an info card. The separate Sync panel, view type and command are removed; aggregate controls and lists moved to
+  settings.
+- Schema 5 adds thumbnail metadata and the guarded
+  `PUT`/`GET /v2/files/{node_id}/versions/{version_id}/thumbnail` routes. There is no thumbnail contract field or
+  feed event, and uploading one does not change `content.seq`. The gateway configuration does not change: the maximum
+  49,152-byte thumbnail PUT fits the existing 64 KB ordinary-route limit.
+- Deployment preparation is in `docs/deployment-runbook.md`; the unrun owner matrix is in `docs/test-matrix.md` §7.
+  Final controller checks, review, merge, backup, both-image schema-5 roll, public-path thumbnail checks, beta
+  `0.4.0-beta.2`, and the Android + iPad matrix are still pending. Do not infer any deployment or device result from
+  the implementation state. Windows and iPhone remain `skipped (owner)`.
+
 ## Next steps
 
-1. Complete the Android + iPad attachment matrix (test matrix §6, beta `0.4.0-beta.1`). Then
-   begin milestone 3 sharing; milestone 4 is hardening/go-live. Capture sessions and the handwriting evaluation
-   are designed afterwards on top of the platform.
+1. Finish the 2B.1 controller review and checks, then merge only when green. With the owner's approval, back up the
+   deployed 2B state, roll both images through schema 5, verify the thumbnail routes through the public path, release
+   beta `0.4.0-beta.2`, and ask the owner to run the Android + iPad matrix in test matrix §7 (including the C4/C5/C7
+   re-runs). Then begin milestone 3 sharing; milestone 4 is hardening/go-live.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 
