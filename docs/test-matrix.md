@@ -5,6 +5,26 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 2B Task 4 (2026-12-03): `scripts/test-backend.sh tests/test_sync_files.py -o addopts= --strict-markers -q`
+passed **49 tests** covering resumable attachment uploads, immutable pieces, whole-file verification,
+session and node permissions, owner-scoped deduplication, quota reservations, concurrent starts/commits,
+trash races, idempotent commits, version history/restores, range reads, expiry, and app wiring.
+Failure injection also verifies that a failed transaction after blob adoption preserves staging for retry,
+and that adoption holds SQLite's write lock against garbage collection.
+The final complete backend run, `scripts/test-backend.sh -q`, passed with exit code 0 (2026-12-03).
+
+Task 4 mutation checks ran only in `/tmp/akashic-task4-mutations.lsl7dI`, using its copy of
+`scripts/test-backend.sh`; the working implementation was never mutated. Each invocation used the test
+selectors below with `-o addopts= --strict-markers -q`:
+
+| Control disabled in scratch copy | Test(s) in `tests/test_sync_files.py` | Observed failure |
+|---|---|---|
+| Piece SHA-256 comparison | `test_piece_hash_mismatch_is_refused` | 1 failed; `DID NOT RAISE PieceMismatch` |
+| Staged whole-file SHA-256 comparison | `test_commit_verifies_whole_file` | 1 failed; `DID NOT RAISE UploadMismatch` |
+| Upload session binding | `test_piece_from_other_session_is_not_visible` | 1 failed; `DID NOT RAISE NotVisible` |
+| Quota admission | `test_quota_refusal_audits_and_reserves_nothing`, `test_concurrent_starts_cannot_both_pass_quota` | 2 failed; no `QuotaExceeded`, both concurrent starts admitted |
+| Vault-owner scope of deduplication | `test_start_never_skips_for_blob_held_by_another_owner` | 1 failed; returned `committed` instead of `open` |
+
 | Suite | Command | Covers | Last result |
 |---|---|---|---|
 | Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 885 passed (2026-12-02) |

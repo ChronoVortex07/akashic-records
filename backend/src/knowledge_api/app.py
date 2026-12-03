@@ -56,10 +56,12 @@ from .tokens import Principal, TokenStore, TokenStoreError
 from .sync.blobs import LocalBlobStore
 from .sync.documents import DocumentService
 from .sync.feed_notify import FeedNotifier
+from .sync.files import FileService
 from .sync.kicks import KickDrainMiddleware, LocalKickTarget, drain_kicks
 from .sync.maintenance import run_maintenance
 from .sync.passes import PassIssuer, PassService, load_pass_keys
 from .sync.sync_client import SyncClient, UnixSyncClient
+from .sync.staging import StagingStore
 from .sync.tree import TreeService
 from .web.account_pages import build_account_router
 from .web.admin_pages import build_admin_router
@@ -333,6 +335,7 @@ def create_app(
     notifier: FeedNotifier | None = None
     blob_store: LocalBlobStore | None = None
     documents: DocumentService | None = None
+    files: FileService | None = None
     tree_service: TreeService | None = None
     pass_issuer: PassIssuer | None = None
     pass_service: PassService | None = None
@@ -357,6 +360,15 @@ def create_app(
             blob_store,
             app_clock,
             notifier,
+        )
+        files = FileService(
+            database,
+            blob_store,
+            StagingStore(settings.staging_dir),
+            app_clock,
+            notifier,
+            audit_log,
+            settings,
         )
         tree_service = TreeService(
             database,
@@ -455,6 +467,7 @@ def create_app(
     api.state.email_codes = email_codes
     api.state.oidc_registry = oidc_registry
     api.state.documents = documents
+    api.state.files = files
     api.state.tree_service = tree_service
     api.state.pass_service = pass_service
     api.state.sync_client = app_sync_client
@@ -505,6 +518,7 @@ def create_app(
     app.oidc_registry = oidc_registry  # type: ignore[attr-defined]
     app.oidc_http = app_oidc_http  # type: ignore[attr-defined]
     app.documents = documents  # type: ignore[attr-defined]
+    app.files = files  # type: ignore[attr-defined]
     app.tree_service = tree_service  # type: ignore[attr-defined]
     app.pass_service = pass_service  # type: ignore[attr-defined]
     app.sync_client = app_sync_client  # type: ignore[attr-defined]

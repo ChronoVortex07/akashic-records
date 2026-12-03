@@ -64,12 +64,14 @@ def require_node(
     user_id: str,
     node_id: str,
     need: Permission,
+    *,
+    allow_trashed: bool = False,
 ) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
     if row is None:
         raise NotVisible()
     require(conn, user_id, row["vault_id"], need)
-    if row["deleted_at"] is not None and need not in {
+    if not allow_trashed and row["deleted_at"] is not None and need not in {
         Permission.RESTORE,
         Permission.EMPTY_TRASH,
     }:

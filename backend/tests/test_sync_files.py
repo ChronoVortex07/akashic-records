@@ -1,0 +1,679 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Barrier, Event
+
+import pytest
+
+from knowledge_api.audit import AuditLog
+from knowledge_api.clock import format_utc
+from knowledge_api.config import PIECE_BYTES, Settings
+from knowledge_api.db import Database
+from knowledge_api.sync import policy
+from knowledge_api.sync.blobs import LocalBlobStore
+from knowledge_api.sync.files import (
+    FileService,
+    FileTooLarge,
+    PieceMismatch,
+    RangeNotSatisfiable,
+    TooManyUploads,
+    UploadMismatch,
+)
+from knowledge_api.sync.models import TreeOp
+from knowledge_api.sync.policy import NotVisible, Permission, VaultRole
+from knowledge_api.sync.quota import QuotaExceeded
+from knowledge_api.sync.staging import StagingStore
+from knowledge_api.sync.tree import TreeService
+from tests.conftest import FakeClock
+from tests.test_sync_documents import RecordingNotifier, _insert_node, _insert_user, _insert_vault
+
+
+OWNER = "01" * 16
+OTHER = "02" * 16
+VAULT = "10" * 16
+OTHER_VAULT = "20" * 16
+NODE = "30" * 16
+SECOND = "31" * 16
+FOREIGN = "32" * 16
+SESSION = "40" * 16
+PHONE = "41" * 16
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass
+class Harness:
+    db: Database
+    files: FileService
+    blobs: LocalBlobStore
+    staging: StagingStore
+    clock: FakeClock
+    notifier: RecordingNotifier
+    tree: TreeService
+    settings: Settings
+
+    def start(self, data=b"hello", *, node=NODE, session=SESSION, base=None):
+        return self.files.start_upload(
+            OWNER, session, VAULT, node, digest(data), len(data), base
+        )
+
+    def stage(self, data=b"hello", *, node=NODE, session=SESSION, base=None):
+        upload = self.start(data, node=node, session=session, base=base)
+        assert upload.status == "open"
+        assert upload.upload_id is not None
+        for index in upload.missing:
+            piece = data[index * PIECE_BYTES : (index + 1) * PIECE_BYTES]
+            self.files.put_piece(OWNER, session, upload.upload_id, index, piece, digest(piece))
+        return upload.upload_id
+
+    def commit(self, data=b"hello", *, node=NODE, session=SESSION, base=None):
+        upload = self.stage(data, node=node, session=session, base=base)
+        return self.files.commit_upload(OWNER, session, upload)
+
+    def scalar(self, sql, args=()):
+        with self.db.connect() as conn:
+            return conn.execute(sql, args).fetchone()[0]
+
+    def quota(self, value):
+        with self.db.connect() as conn:
+            conn.execute("UPDATE users SET quota_bytes = ? WHERE id = ?", (value, OWNER))
+
+
+@pytest.fixture
+def h(database: Database, settings: Settings, clock: FakeClock, tmp_path: Path):
+    for user, vault, name in [(OWNER, VAULT, "Owner"), (OTHER, OTHER_VAULT, "Other")]:
+        _insert_user(database, clock, user, f"{user}@example.com", name, role="member")
+        _insert_vault(database, clock, vault, user)
+    with database.connect() as conn:
+        conn.execute("UPDATE users SET quota_bytes = 1000000000")
+        for session, name in [(SESSION, "iPad"), (PHONE, "Android")]:
+            conn.execute(
+                """INSERT INTO device_sessions
+                   (id, user_id, name, created_at, last_seen_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (session, OWNER, name, format_utc(clock.now()),
+                 format_utc(clock.now()), "2030-01-01T00:00:00Z"),
+            )
+    for node, vault in [(NODE, VAULT), (SECOND, VAULT), (FOREIGN, OTHER_VAULT)]:
+        _insert_node(database, clock, node, vault, kind="file")
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    staging = StagingStore(tmp_path / "staging")
+    notifier = RecordingNotifier(database, [], [])
+    audit = AuditLog(database, clock)
+    return Harness(
+        database, FileService(database, blobs, staging, clock, notifier, audit, settings),
+        blobs, staging, clock, notifier, TreeService(database, audit, clock, notifier), settings,
+    )
+
+
+def test_start_commits_immediately_when_content_unchanged(h):
+    first = h.commit()
+    h.quota(0)
+    start = h.start()
+    assert (start.status, start.upload_id, start.missing) == ("committed", None, [])
+    assert start.result == first
+    assert h.scalar("SELECT count(*) FROM versions") == 1
+    assert len(h.notifier.published) == 1
+
+
+def test_start_skips_transfer_when_owner_holds_blob(h):
+    h.commit()
+    h.quota(0)
+    start = h.start(node=SECOND)
+    assert start.status == "committed" and start.upload_id is None
+    assert start.result.node.id == SECOND
+    assert start.result.node.content.sha256 == digest(b"hello")
+    assert h.scalar("SELECT count(*) FROM versions") == 2
+    assert h.scalar("SELECT count(*) FROM blobs") == 1
+    assert h.files.storage(OWNER).used_bytes == 5
+
+
+def test_start_never_skips_for_blob_held_by_another_owner(h):
+    h.commit()
+    start = h.files.start_upload(OTHER, "42" * 16, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None)
+    assert start.status == "open" and start.missing == [0]
+    assert start.result is None
+    assert h.files.storage(OTHER).used_bytes == 5
+
+
+def test_resume_returns_missing_pieces(h):
+    data = b"a" * PIECE_BYTES + b"tail"
+    start = h.start(data)
+    assert start.missing == [0, 1]
+    assert h.files.put_piece(OWNER, SESSION, start.upload_id, 1, b"tail", digest(b"tail")) == [0]
+    h.clock.advance(10)
+    resumed = h.start(data)
+    assert resumed.upload_id == start.upload_id and resumed.missing == [0]
+    assert h.files.storage(OWNER).used_bytes == len(data)
+    assert h.scalar("SELECT last_activity_at FROM uploads") == format_utc(h.clock.now())
+
+
+def test_piece_hash_mismatch_is_refused(h):
+    start = h.start()
+    with pytest.raises(PieceMismatch):
+        h.files.put_piece(OWNER, SESSION, start.upload_id, 0, b"hello", digest(b"wrong"))
+    assert h.start().missing == [0]
+
+
+@pytest.mark.parametrize("index,data", [(-1, b"hello"), (1, b"hello"), (0, b"hell"), (0, b"helloo")])
+def test_piece_bounds_and_exact_length(h, index, data):
+    start = h.start()
+    with pytest.raises(PieceMismatch):
+        h.files.put_piece(OWNER, SESSION, start.upload_id, index, data, digest(data))
+    assert h.start().missing == [0]
+
+
+def test_piece_from_other_session_is_not_visible(h):
+    start = h.start()
+    with pytest.raises(NotVisible):
+        h.files.put_piece(OWNER, PHONE, start.upload_id, 0, b"hello", digest(b"hello"))
+    assert h.start().missing == [0]
+
+
+def test_upload_ids_are_bound_to_user_and_session_for_commit_too(h):
+    upload = h.stage()
+    for user, session in [(OTHER, SESSION), (OWNER, PHONE)]:
+        with pytest.raises(NotVisible):
+            h.files.commit_upload(user, session, upload)
+        with pytest.raises(NotVisible):
+            h.files.put_piece(user, session, upload, 0, b"hello", digest(b"hello"))
+
+
+def test_commit_verifies_whole_file(h):
+    upload = h.stage()
+    h.staging.write(upload, 0, b"wrong")
+    with pytest.raises(UploadMismatch):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+    assert h.scalar("SELECT count(*) FROM uploads") == 0
+    assert h.scalar("SELECT used_bytes FROM users WHERE id = ?", (OWNER,)) == 0
+    assert h.staging.ids() == set()
+    assert h.notifier.published == []
+
+
+def test_unreceived_zero_filled_piece_cannot_be_committed(h):
+    start = h.start(b"\0" * 10)
+    with pytest.raises(UploadMismatch):
+        h.files.commit_upload(OWNER, SESSION, start.upload_id)
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+
+
+def test_commit_sets_current_and_emits_node_upsert_without_revision_bump(h):
+    revision = h.scalar("SELECT revision FROM nodes WHERE id = ?", (NODE,))
+    result = h.commit()
+    assert result.node.revision == revision
+    assert result.node.content.version_id == result.version_id
+    assert result.node.content.size == 5
+    assert h.scalar("SELECT current_version_id FROM nodes WHERE id = ?", (NODE,)) == result.version_id
+    assert h.scalar("SELECT kind FROM versions") == "file"
+    assert h.scalar("SELECT reason FROM versions") == "upload"
+    page = h.tree.feed(OWNER, VAULT, 0)
+    assert [(event.kind, event.node) for event in page.events] == [("node.upsert", result.node)]
+    assert h.notifier.rows_were_committed == [True]
+    with h.db.connect() as conn:
+        audit = conn.execute("SELECT * FROM audit_events WHERE action = 'file.committed'").fetchone()
+    assert audit["target_id"] == NODE and json.loads(audit["details_json"]) == {"size": 5}
+    assert h.files.storage(OWNER).used_bytes == 5
+
+
+def test_newest_wins_keeps_previous_and_reports_replaced(h):
+    first = h.commit(b"first")
+    left = h.stage(b"left", base=first.version_id)
+    right = h.stage(b"right", session=PHONE, base=first.version_id)
+    h.clock.advance(1)
+    second = h.files.commit_upload(OWNER, SESSION, left)
+    assert second.replaced is None
+    h.clock.advance(1)
+    third = h.files.commit_upload(OWNER, PHONE, right)
+    assert third.replaced.version_id == second.version_id
+    assert third.replaced.device_name == "iPad"
+    versions = h.files.list_versions(OWNER, NODE)
+    assert [v.id for v in versions] == [third.version_id, second.version_id, first.version_id]
+    assert [v.device_name for v in versions] == ["Android", "iPad", "iPad"]
+    assert all(v.author_display_name == "Owner" for v in versions)
+    assert h.files.read_range(OWNER, NODE, second.version_id, 0, None) == (b"left", 0, 4)
+
+
+@pytest.mark.parametrize("trash_before_start", [False, True])
+def test_commit_into_trashed_node_is_kept_as_its_newest_version(h, trash_before_start):
+    def trash():
+        revision = h.scalar("SELECT revision FROM nodes WHERE id = ?", (NODE,))
+        h.tree.apply_ops(OWNER, SESSION, VAULT, [TreeOp("50" * 16, "delete", NODE, expected_revision=revision)])
+
+    if trash_before_start:
+        trash()
+    upload = h.stage()
+    if not trash_before_start:
+        trash()
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.scalar("SELECT current_version_id FROM nodes WHERE id = ?", (NODE,)) == result.version_id
+    assert h.scalar("SELECT deleted_at FROM nodes WHERE id = ?", (NODE,)) is not None
+    assert all(node.id != NODE for node in h.tree.get_tree(OWNER, VAULT).nodes)
+    revision = result.node.revision
+    h.tree.apply_ops(OWNER, SESSION, VAULT, [TreeOp("51" * 16, "restore", NODE, expected_revision=revision)])
+    assert next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE).content == result.node.content
+
+
+def test_commit_is_idempotent(h):
+    first = h.commit(b"first")
+    upload = h.stage(b"second", base=None)
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    assert result.replaced.version_id == first.version_id
+    h.commit(b"third", session=PHONE)
+    count = len(h.notifier.published)
+    assert h.files.commit_upload(OWNER, SESSION, upload) == result
+    assert h.scalar("SELECT status FROM uploads WHERE id = ?", (upload,)) == "committed"
+    assert h.scalar("SELECT count(*) FROM versions") == 3
+    assert len(h.notifier.published) == count
+
+
+def test_zero_byte_file_commits_without_pieces(h):
+    start = h.start(b"")
+    assert start.missing == []
+    result = h.files.commit_upload(OWNER, SESSION, start.upload_id)
+    assert result.node.content.size == 0
+    assert h.files.read_range(OWNER, NODE, result.version_id, 0, None) == (b"", 0, 0)
+
+
+def test_size_over_limit_is_refused(h):
+    with pytest.raises(FileTooLarge) as error:
+        h.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"x"), h.settings.max_file_bytes + 1, None)
+    assert error.value.max_file_bytes == 268_435_456
+    assert h.scalar("SELECT count(*) FROM uploads") == 0
+
+
+def test_quota_refusal_audits_and_reserves_nothing(h):
+    h.quota(4)
+    with pytest.raises(QuotaExceeded) as error:
+        h.start()
+    assert (error.value.used_bytes, error.value.quota_bytes, error.value.owner_user_id) == (0, 4, OWNER)
+    assert h.scalar("SELECT count(*) FROM uploads") == 0
+    assert h.staging.ids() == set()
+    assert h.files.storage(OWNER).used_bytes == 0
+    with h.db.connect() as conn:
+        audit = conn.execute("SELECT * FROM audit_events WHERE action = 'quota.refused'").fetchone()
+    assert audit["actor_user_id"] == OWNER and audit["device_session_id"] == SESSION
+    assert json.loads(audit["details_json"]) == {"size": 5}
+
+
+def test_concurrent_starts_cannot_both_pass_quota(h):
+    h.quota(5)
+    barrier = Barrier(2)
+
+    def start(node):
+        barrier.wait(timeout=5)
+        try:
+            return h.start(node=node).status
+        except QuotaExceeded:
+            return "refused"
+
+    with ThreadPoolExecutor(2) as executor:
+        results = list(executor.map(start, [NODE, SECOND]))
+    assert sorted(results) == ["open", "refused"]
+    assert h.scalar("SELECT count(*) FROM uploads") == 1
+    assert h.files.storage(OWNER).used_bytes == 5
+
+
+def test_ninth_open_upload_is_refused(h):
+    h.commit(b"committed")
+    starts = [h.start(bytes([i])) for i in range(8)]
+    assert h.start(b"\0").upload_id == starts[0].upload_id
+    with pytest.raises(TooManyUploads):
+        h.start(b"ninth")
+    with h.db.connect() as conn:
+        conn.execute("UPDATE uploads SET status = 'committing' WHERE id = ?", (starts[0].upload_id,))
+    with pytest.raises(TooManyUploads):
+        h.start(b"still ninth")
+
+
+def test_a_piece_sent_during_commit_is_refused_and_the_committed_blob_matches_its_hash(h, monkeypatch):
+    upload = h.stage()
+    verifying, release, piece_started = Event(), Event(), Event()
+    original = h.staging.sha256
+
+    def paused_hash(upload_id):
+        verifying.set()
+        assert release.wait(5)
+        return original(upload_id)
+
+    monkeypatch.setattr(h.staging, "sha256", paused_hash)
+
+    def piece():
+        piece_started.set()
+        with pytest.raises(PieceMismatch):
+            h.files.put_piece(OWNER, SESSION, upload, 0, b"wrong", digest(b"wrong"))
+
+    with ThreadPoolExecutor(2) as executor:
+        commit = executor.submit(h.files.commit_upload, OWNER, SESSION, upload)
+        try:
+            assert verifying.wait(5)
+            assert h.scalar("SELECT status FROM uploads WHERE id = ?", (upload,)) == "committing"
+            write = executor.submit(piece)
+            assert piece_started.wait(5)
+        finally:
+            release.set()
+        result = commit.result(timeout=5)
+        write.result(timeout=5)
+    assert h.blobs.get(result.node.content.sha256) == b"hello"
+
+
+def test_restore_creates_new_current_version_without_new_bytes(h):
+    first = h.commit(b"first")
+    h.clock.advance(1)
+    second = h.commit(b"second", base=first.version_id)
+    before = h.files.storage(OWNER).used_bytes
+    h.quota(0)
+    h.clock.advance(1)
+    node = h.files.restore_version(OWNER, PHONE, NODE, first.version_id)
+    assert node.content.version_id not in {first.version_id, second.version_id}
+    assert node.content.sha256 == first.node.content.sha256
+    assert node.revision == first.node.revision
+    assert h.files.storage(OWNER).used_bytes == before
+    assert h.files.list_versions(OWNER, NODE)[0].reason == "restored"
+    assert h.scalar("SELECT count(*) FROM audit_events WHERE action = 'version.restored'") == 1
+    with h.db.connect() as conn:
+        audit = conn.execute("SELECT target_type, target_id FROM audit_events WHERE action = 'version.restored'").fetchone()
+    assert tuple(audit) == ("version", first.version_id)
+    assert h.notifier.rows_were_committed == [True, True, True]
+    assert h.tree.feed(OWNER, VAULT, 0).events[-1].node == node
+
+
+def test_read_range_checks_permission_and_version(h):
+    result = h.commit()
+    other = h.commit(b"other", node=SECOND)
+    assert h.files.read_range(OWNER, NODE, result.version_id, 1, 3) == (b"ell", 1, 5)
+    assert h.files.read_range(OWNER, NODE, result.version_id, 3, 999) == (b"lo", 3, 5)
+    for user, node, version in [(OTHER, NODE, result.version_id), (OWNER, NODE, other.version_id),
+                                (OWNER, NODE, "ff" * 16)]:
+        with pytest.raises(NotVisible):
+            h.files.read_range(user, node, version, 0, None)
+        with pytest.raises(NotVisible):
+            h.files.restore_version(user, SESSION, node, version)
+    with pytest.raises(NotVisible):
+        h.files.list_versions(OTHER, NODE)
+
+
+@pytest.mark.parametrize("start,end", [(-1, None), (5, None), (2, 1)])
+def test_unsatisfiable_ranges_report_size(h, start, end):
+    result = h.commit()
+    with pytest.raises(RangeNotSatisfiable) as error:
+        h.files.read_range(OWNER, NODE, result.version_id, start, end)
+    assert error.value.size == 5
+
+
+def test_storage_reports_usage_and_limits(h):
+    h.commit()
+    h.start(b"pending")
+    storage = h.files.storage(OWNER)
+    assert (storage.used_bytes, storage.quota_bytes) == (12, 1000000000)
+    assert (storage.max_file_bytes, storage.piece_bytes, storage.mobile_download_bytes) == (
+        268_435_456, 4_194_304, 20_971_520,
+    )
+
+
+def test_policy_allow_trashed_is_opt_in_and_preserves_permissions(h):
+    with h.db.connect() as conn:
+        conn.execute("UPDATE nodes SET deleted_at = ? WHERE id = ?", (format_utc(h.clock.now()), NODE))
+        with pytest.raises(NotVisible):
+            policy.require_node(conn, OWNER, NODE, Permission.WRITE)
+        assert policy.require_node(conn, OWNER, NODE, Permission.WRITE, allow_trashed=True)["id"] == NODE
+        with pytest.raises(NotVisible):
+            policy.require_node(conn, OTHER, NODE, Permission.WRITE, allow_trashed=True)
+
+
+def test_start_requires_matching_vault_and_file_node(h):
+    with pytest.raises(NotVisible):
+        h.files.start_upload(OWNER, SESSION, OTHER_VAULT, NODE, digest(b"hello"), 5, None)
+    with pytest.raises(NotVisible):
+        h.files.start_upload(OTHER, SESSION, VAULT, NODE, digest(b"hello"), 5, None)
+    with h.db.connect() as conn:
+        conn.execute("UPDATE nodes SET kind = 'folder' WHERE id = ?", (NODE,))
+    with pytest.raises(NotVisible):
+        h.start()
+
+
+def test_permission_is_rechecked_at_commit_and_restore_requires_restore(h, monkeypatch):
+    upload = h.stage()
+    monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.VIEWER)
+    with pytest.raises(NotVisible):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.OWNER)
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.EDITOR)
+    with pytest.raises(NotVisible):
+        h.files.restore_version(OWNER, SESSION, NODE, result.version_id)
+
+
+def test_expiry_releases_only_idle_uploads_of_every_status(h):
+    h.commit(b"committed")
+    old = h.start(b"old")
+    stuck = h.start(b"stuck")
+    with h.db.connect() as conn:
+        conn.execute("UPDATE uploads SET status = 'committing' WHERE id = ?", (stuck.upload_id,))
+    h.clock.advance(24 * 60 * 60 - 1)
+    assert h.files.expire_uploads() == 0
+    fresh = h.start(b"fresh")
+    h.clock.advance(1)
+    assert h.files.expire_uploads() == 3
+    assert h.staging.ids() == {fresh.upload_id}
+    assert h.files.storage(OWNER).used_bytes == len(b"committedfresh")
+    with pytest.raises(NotVisible):
+        h.files.commit_upload(OWNER, SESSION, old.upload_id)
+
+
+def test_adopt_holds_sqlite_write_lock(h, monkeypatch):
+    upload = h.stage()
+    adopt = h.blobs.adopt
+
+    def checked_adopt(source, sha256):
+        with h.db.connect() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                conn.execute("BEGIN IMMEDIATE")
+        adopt(source, sha256)
+
+    monkeypatch.setattr(h.blobs, "adopt", checked_adopt)
+    h.files.commit_upload(OWNER, SESSION, upload)
+
+
+def test_failed_transaction_after_adopt_keeps_staging_for_retry(h, monkeypatch):
+    upload = h.stage()
+    adopt = h.blobs.adopt
+
+    def failed_adopt(source, sha256):
+        adopt(source, sha256)
+        raise OSError("injected failure after adoption")
+
+    monkeypatch.setattr(h.blobs, "adopt", failed_adopt)
+    with pytest.raises(OSError):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.staging.path(upload).read_bytes() == b"hello"
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+    assert h.files.storage(OWNER).used_bytes == 5
+    monkeypatch.setattr(h.blobs, "adopt", adopt)
+    result = h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.blobs.get(result.node.content.sha256) == b"hello"
+    assert h.staging.ids() == set()
+
+
+def test_resumed_piece_cannot_mutate_blob_after_failed_commit(h, monkeypatch):
+    upload = h.stage()
+    adopt = h.blobs.adopt
+
+    def failed_adopt(source, sha256):
+        adopt(source, sha256)
+        raise OSError("injected failure")
+
+    monkeypatch.setattr(h.blobs, "adopt", failed_adopt)
+    with pytest.raises(OSError):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.start().upload_id == upload
+    assert h.files.put_piece(OWNER, SESSION, upload, 0, b"hello", digest(b"hello")) == []
+    with pytest.raises(PieceMismatch):
+        h.files.put_piece(OWNER, SESSION, upload, 0, b"wrong", digest(b"wrong"))
+    assert h.blobs.get(digest(b"hello")) == b"hello"
+
+
+def test_concurrent_same_key_starts_share_one_reservation(h):
+    barrier = Barrier(2)
+
+    def start(_):
+        barrier.wait(timeout=5)
+        return h.start()
+
+    with ThreadPoolExecutor(2) as executor:
+        left, right = executor.map(start, range(2))
+    assert left.upload_id == right.upload_id
+    assert h.scalar("SELECT count(*) FROM uploads") == 1
+    assert h.staging.ids() == {left.upload_id}
+    assert h.files.storage(OWNER).used_bytes == 5
+
+
+def test_concurrent_commits_preserve_both_versions_and_report_previous(h):
+    uploads = [h.stage(b"first"), h.stage(b"second", session=PHONE)]
+    barrier = Barrier(2)
+
+    def commit(args):
+        session, upload = args
+        barrier.wait(timeout=5)
+        return h.files.commit_upload(OWNER, session, upload)
+
+    with ThreadPoolExecutor(2) as executor:
+        results = list(executor.map(commit, zip([SESSION, PHONE], uploads)))
+    earlier = next(result for result in results if result.replaced is None)
+    later = next(result for result in results if result.replaced is not None)
+    assert later.replaced.version_id == earlier.version_id
+    assert h.scalar("SELECT current_version_id FROM nodes WHERE id = ?", (NODE,)) == later.version_id
+    assert h.scalar("SELECT count(*) FROM versions") == 2
+    assert h.files.storage(OWNER).used_bytes == 11
+
+
+def test_commit_rechecks_permission_after_hashing(h, monkeypatch):
+    upload = h.stage()
+    sha256 = h.staging.sha256
+
+    def revoke_after_hash(upload_id):
+        result = sha256(upload_id)
+        monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.VIEWER)
+        return result
+
+    monkeypatch.setattr(h.staging, "sha256", revoke_after_hash)
+    with pytest.raises(NotVisible):
+        h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.scalar("SELECT count(*) FROM versions") == 0
+    assert h.staging.path(upload).read_bytes() == b"hello"
+
+
+def test_expiry_waits_for_commit_and_rechecks_activity(h, monkeypatch):
+    upload = h.stage()
+    verifying, release, expiring = Event(), Event(), Event()
+    original = h.staging.sha256
+
+    def paused_hash(upload_id):
+        verifying.set()
+        assert release.wait(5)
+        return original(upload_id)
+
+    def expire():
+        expiring.set()
+        return h.files.expire_uploads()
+
+    monkeypatch.setattr(h.staging, "sha256", paused_hash)
+    with ThreadPoolExecutor(2) as executor:
+        commit = executor.submit(h.files.commit_upload, OWNER, SESSION, upload)
+        try:
+            assert verifying.wait(5)
+            h.clock.advance(24 * 60 * 60)
+            expiry = executor.submit(expire)
+            assert expiring.wait(5)
+        finally:
+            release.set()
+        result = commit.result(timeout=5)
+        assert expiry.result(timeout=5) == 0
+    assert h.blobs.get(result.node.content.sha256) == b"hello"
+    assert h.files.commit_upload(OWNER, SESSION, upload) == result
+
+
+def test_declared_size_must_match_existing_content_and_resumed_upload(h):
+    start = h.start()
+    with pytest.raises(UploadMismatch):
+        h.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"hello"), 4, None)
+    h.files.put_piece(OWNER, SESSION, start.upload_id, 0, b"hello", digest(b"hello"))
+    h.files.commit_upload(OWNER, SESSION, start.upload_id)
+    with pytest.raises(UploadMismatch):
+        h.files.start_upload(OWNER, SESSION, VAULT, SECOND, digest(b"hello"), 0, None)
+    assert h.scalar("SELECT count(*) FROM versions") == 1
+
+
+def test_deduplicated_start_completes_existing_reservation(h):
+    pending = h.stage()
+    h.commit(node=SECOND)
+    start = h.start()
+    assert start.status == "committed"
+    assert h.files.commit_upload(OWNER, SESSION, pending) == start.result
+    assert h.files.storage(OWNER).used_bytes == 5
+    assert h.staging.ids() == set()
+
+
+def test_commit_consumes_existing_reservation_when_quota_was_lowered(h):
+    upload = h.stage()
+    h.quota(0)
+    h.files.commit_upload(OWNER, SESSION, upload)
+    assert h.files.storage(OWNER).used_bytes == 5
+
+
+def test_owner_scope_and_quota_follow_target_vault_not_uploading_user(h, monkeypatch):
+    h.commit()
+    monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.EDITOR)
+    with h.db.connect() as conn:
+        conn.execute("UPDATE users SET quota_bytes = 4 WHERE id = ?", (OTHER,))
+    with pytest.raises(QuotaExceeded) as error:
+        h.files.start_upload(OWNER, SESSION, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None)
+    assert error.value.owner_user_id == OTHER
+    assert error.value.owner_display_name == "Other"
+
+
+def test_deleted_and_absent_author_metadata_are_nullable(h):
+    h.commit()
+    with h.db.connect() as conn:
+        conn.execute("DELETE FROM device_sessions WHERE id = ?", (SESSION,))
+        conn.execute("UPDATE users SET status = 'deleted' WHERE id = ?", (OWNER,))
+    version = h.files.list_versions(OWNER, NODE)[0]
+    assert version.author_display_name is None and version.device_name is None
+
+
+def test_start_replaces_committed_row_when_its_content_is_no_longer_held(h):
+    upload = h.stage()
+    committed = h.files.commit_upload(OWNER, SESSION, upload)
+    # Exercise R1's replacement path without relying on retention (file
+    # retention is a separate task; normal file versions are never thinned).
+    with h.db.connect() as conn:
+        conn.execute("UPDATE nodes SET current_version_id = NULL WHERE id = ?", (NODE,))
+        conn.execute("DELETE FROM versions WHERE id = ?", (committed.version_id,))
+    start = h.start()
+    assert start.status == "open" and start.upload_id != upload
+    assert h.scalar("SELECT count(*) FROM uploads") == 1
+    assert h.files.storage(OWNER).used_bytes == 5
+
+
+def test_file_service_is_wired_once_when_sync_is_enabled(h, tmp_path, mailer):
+    from knowledge_api.app import create_app
+    from tests.test_api_sync import _sync_settings
+
+    configured = _sync_settings(h.settings, tmp_path)
+    app = create_app(configured, clock=h.clock, mailer=mailer)
+    assert isinstance(app.files, FileService)
+    assert app.files is app.fastapi.state.files
+    start = app.files.start_upload(OWNER, SESSION, VAULT, NODE, digest(b"hello"), 5, None)
+    assert (configured.staging_dir / start.upload_id).is_file()
+
+
+def test_file_service_is_disabled_with_sync(app):
+    assert app.files is None and app.fastapi.state.files is None
