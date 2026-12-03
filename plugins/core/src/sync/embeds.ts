@@ -290,12 +290,17 @@ function isLineStart(text: string, offset: number): boolean {
   return offset === 0 || text[offset - 1] === '\n';
 }
 
+type CodeContainer =
+  | { kind: 'blockquote' }
+  | { indentation: number; kind: 'list' };
+
 function codeBlockEnd(text: string, lineStart: number): number | null {
   const firstEnd = lineEnd(text, lineStart);
   const firstLine = text.slice(lineStart, withoutCarriageReturn(text, firstEnd));
-  if (/^(?: {4}|\t)/.test(firstLine)) return firstEnd;
+  const opening = codeBlockOpening(firstLine);
+  if (/^(?: {4}|\t)/.test(opening.content)) return firstEnd;
 
-  const opener = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(firstLine);
+  const opener = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(opening.content);
   if (opener === null) return null;
   const marker = opener[2] ?? '';
   const info = opener[3] ?? '';
@@ -305,7 +310,15 @@ function codeBlockEnd(text: string, lineStart: number): number | null {
   while (next < text.length) {
     const end = lineEnd(text, next);
     const line = text.slice(next, withoutCarriageReturn(text, end));
-    const closing = /^( {0,3})(`+|~+)[ \t]*$/.exec(line);
+    const content = codeBlockContent(line, opening.containers);
+    if (content === null) {
+      if (line.trim() === '') {
+        next = end;
+        continue;
+      }
+      return next;
+    }
+    const closing = /^( {0,3})(`+|~+)[ \t]*$/.exec(content);
     if (
       closing !== null
       && closing[2]?.[0] === marker[0]
@@ -316,6 +329,51 @@ function codeBlockEnd(text: string, lineStart: number): number | null {
     next = end;
   }
   return text.length;
+}
+
+function codeBlockOpening(line: string): { containers: CodeContainer[]; content: string } {
+  const containers: CodeContainer[] = [];
+  let offset = 0;
+  while (offset < line.length) {
+    const remainder = line.slice(offset);
+    const blockquote = /^( {0,3})>[ \t]?/.exec(remainder);
+    if (blockquote !== null) {
+      containers.push({ kind: 'blockquote' });
+      offset += blockquote[0].length;
+      continue;
+    }
+
+    const list = /^( {0,3})([*+-]|\d{1,9}[.)])([ \t]+)/.exec(remainder);
+    if (list === null) break;
+    const leading = list[1] ?? '';
+    const marker = list[2] ?? '';
+    const spacing = list[3] ?? '';
+    const padding = spacing.startsWith('\t') || spacing.length > 4 ? 1 : spacing.length;
+    const indentation = leading.length + marker.length + padding;
+    containers.push({ indentation, kind: 'list' });
+    offset += indentation;
+  }
+  return { containers, content: line.slice(offset) };
+}
+
+function codeBlockContent(line: string, containers: CodeContainer[]): string | null {
+  let offset = 0;
+  for (const container of containers) {
+    if (container.kind === 'blockquote') {
+      const blockquote = /^( {0,3})>[ \t]?/.exec(line.slice(offset));
+      if (blockquote === null) return null;
+      offset += blockquote[0].length;
+      continue;
+    }
+
+    let indentation = 0;
+    while (indentation < container.indentation && /[ \t]/.test(line[offset] ?? '')) {
+      indentation++;
+      offset++;
+    }
+    if (indentation < container.indentation) return null;
+  }
+  return line.slice(offset);
 }
 
 function lineEnd(text: string, lineStart: number): number {
@@ -393,9 +451,11 @@ function markdownLabelEnd(text: string, contentStart: number): number | null {
 }
 
 function markdownDestinationAt(text: string, contentStart: number): DownloadLink | null {
-  const destination = text[contentStart] === '<'
-    ? angleDestination(text, contentStart)
-    : bareDestination(text, contentStart);
+  const leading = linkWhitespaceEnd(text, contentStart);
+  if (leading === null) return null;
+  const destination = text[leading.end] === '<'
+    ? angleDestination(text, leading.end)
+    : bareDestination(text, leading.end);
   if (destination === null) return null;
 
   const whitespace = linkWhitespaceEnd(text, destination.end);

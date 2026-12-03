@@ -126,6 +126,25 @@ describe('registerDownloadButtons', () => {
     view.destroy();
   });
 
+  it('the live-preview scanner skips code inside blockquotes and list items', () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    const view = editorView([
+      '> ~~~md',
+      '> [[Media/video.mp4]]',
+      '> ~~~',
+      '>     ![[Media/video.mp4]]',
+      '- ~~~md',
+      '  [[Media/video.mp4]]',
+      '  ~~~',
+      '-     ![[Media/video.mp4]]',
+      '[[Media/video.mp4]]',
+    ].join('\n'), fixture.extension);
+
+    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(1);
+    view.destroy();
+  });
+
   it('the live-preview scanner supports CommonMark image destinations and titles', () => {
     const index = new NotDownloadedIndex();
     index.update([
@@ -142,6 +161,18 @@ describe('registerDownloadButtons', () => {
     ].join('\n'), fixture.extension);
 
     expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(5);
+    view.destroy();
+  });
+
+  it('the live-preview scanner allows whitespace around CommonMark destinations', () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    const view = editorView([
+      '![]( Media/video.mp4 )',
+      '![](\t<../Media/video.mp4>\t)',
+    ].join('\n'), fixture.extension);
+
+    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(2);
     view.destroy();
   });
 
