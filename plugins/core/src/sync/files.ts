@@ -10,6 +10,7 @@ import type { FileState, LocalNode, LocalStore, Transfer } from './store';
 const INITIAL_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 60_000;
 const QUOTA_RETRY_MS = 15 * 60_000;
+const MAX_DOWNLOAD_RESOLUTIONS = 3;
 
 export interface FilesApi {
   storage: SyncApi['storage'];
@@ -75,6 +76,18 @@ interface DiskSnapshot { data: Uint8Array | null; sha256: string; size: number; 
 // without an exact creation path must use occupied-path recovery, just like pending rows.
 interface OwnedFileState extends FileState { placeholderPath?: string }
 interface PlaceholderOwner { path: string }
+type DownloadStep = <T>(operation: () => Promise<T>) => Promise<T>;
+type WriteDecision =
+  | { kind: 'write' }
+  | { kind: 'synced' | 'upload'; disk: DiskSnapshot }
+  | { kind: 'split'; stat: { size: number; mtime: number } };
+
+class DownloadChanged extends Error {
+  readonly retryable = true;
+  constructor() { super('Attachment destination changed; download remains queued for retry'); }
+}
+
+const perform: DownloadStep = (operation) => operation();
 
 /** Owns attachment bytes. TreeSync owns paths and forwards vault events to localChanged. */
 export class FileManager implements FileHooks {
@@ -583,16 +596,18 @@ export class FileManager implements FileHooks {
 
   private maxBytes(): number { return Math.min(this.deps.maxFileBytes(), this.serverMaxBytes); }
 
-  private async readDisk(nodeId: string, limit = this.maxBytes(), retainData = false): Promise<DiskSnapshot | null> {
+  private async readDisk(
+    nodeId: string, limit = this.maxBytes(), retainData = false, step: DownloadStep = perform,
+  ): Promise<DiskSnapshot | null> {
     while (!this.disposed) {
       const node = this.node(nodeId);
       if (!node) return null;
-      const before = await this.deps.adapter.stat(node.path);
+      const before = await step(() => this.deps.adapter.stat(node.path));
       if (before === null || this.disposed) return null;
-      if (before.size > limit) { await this.markTooLarge(node, before); return null; }
-      const data = await this.deps.adapter.readBinary(node.path);
-      const sha256 = await sha256Bytes(data);
-      const after = await this.deps.adapter.stat(node.path);
+      if (before.size > limit) { await step(() => this.markTooLarge(node, before)); return null; }
+      const data = await step(() => this.deps.adapter.readBinary(node.path));
+      const sha256 = await step(() => sha256Bytes(data));
+      const after = await step(() => this.deps.adapter.stat(node.path));
       if (this.disposed) return null;
       if (this.node(nodeId)?.path === node.path && after !== null &&
           sameStat(before, after) && data.length === after.size) {
@@ -946,7 +961,8 @@ export class FileManager implements FileHooks {
   }
 
   private async fetchFile(nodeId: string): Promise<void> {
-    while (!this.disposed) {
+    for (let attempt = 0; attempt < MAX_DOWNLOAD_RESOLUTIONS && !this.disposed; attempt++) {
+      await this.flushOwnership();
       const node = this.node(nodeId);
       const content = node && contentOf(node);
       if (!node || !content || this.uploads.has(nodeId)) return;
@@ -955,83 +971,107 @@ export class FileManager implements FileHooks {
         await this.materializePlaceholder(node);
         return;
       }
-      const pieceBytes = this.deps.pieceBytes();
-      if (!Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
-      // Exactly one destination buffer: ranges are copied at their offsets, never concatenated.
-      let data: Uint8Array | null = new Uint8Array(content.size);
-      this.setProgress(node.path, 'down', 0, content.size);
-      for (let offset = 0; offset < content.size; offset += pieceBytes) {
-        const end = Math.min(offset + pieceBytes, content.size);
-        const piece = await this.deps.api.downloadRange(nodeId, content.version_id, offset, end - 1);
-        if (this.disposed) return;
-        if (piece.length !== end - offset) throw invalidResponse();
-        data.set(piece, offset);
-        this.setProgress(node.path, 'down', end, content.size);
+      try {
+        await this.fetchToDestination(node, content);
+        return;
+      } catch (error: unknown) {
+        if (!(error instanceof DownloadChanged)) throw error;
+        // Removal is cancellation; a moving destination must retain its job.
+        if (!this.node(nodeId)) return;
       }
-      if (await sha256Bytes(data) !== content.sha256) throw invalidResponse();
-      if (this.disposed) return;
+    }
+    if (!this.disposed) throw new DownloadChanged();
+  }
+
+  private async fetchToDestination(node: LocalNode, content: FileContent): Promise<void> {
+    const nodeId = node.id;
+    const ownership = this.ownershipTail;
+    const owner = this.placeholderOwners.get(nodeId);
+    const ownerPath = owner?.path;
+    const check = (checkOwner = true): void => {
+      if (this.disposed) throw new Error('File synchronization was disposed');
       const current = this.node(nodeId);
-      if (!current) return;
-      if (!sameContent(contentOf(current), content) || current.path !== node.path) continue;
-      if (!await this.mayWrite(current, content) || this.disposed) return;
-      // Recheck identity after the asynchronous local-file guard / conflict split.
-      const latest = this.node(nodeId);
-      if (!latest) return;
-      if (latest.path !== node.path || !sameContent(contentOf(latest), content)) continue;
-      // R10: no awaited operation between the final disk guard and writeBinary.
-      // A writer racing the write call itself is outside the adapter's guarantee.
-      await this.mutate(() => this.deps.adapter.writeBinary(node.path, data!));
-      data = null; // Release the destination before allocating the post-write verification read.
+      if (!current || current.path !== node.path || !sameContent(contentOf(current), content) ||
+          ownership !== this.ownershipTail || checkOwner &&
+          (owner !== this.placeholderOwners.get(nodeId) || owner?.path !== ownerPath)) throw new DownloadChanged();
+    };
+    // Every asynchronous transfer/guard operation uses the same destination boundary.
+    // Check even a rejected read: a rename can make its old path disappear mid-read.
+    const step: DownloadStep = async (operation) => {
+      check();
+      try { return await operation(); }
+      finally { check(); }
+    };
+    // Bookkeeping deliberately releases placeholder ownership. It still must not
+    // acknowledge a different placement or version after its asynchronous save.
+    const finish: DownloadStep = async (operation) => {
+      check();
+      try { return await operation(); }
+      finally { check(false); }
+    };
+    await step(() => this.flushOwnership());
+    const pieceBytes = this.deps.pieceBytes();
+    if (!Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
+    // Exactly one destination buffer: ranges are copied at their offsets, never concatenated.
+    let data: Uint8Array | null = new Uint8Array(content.size);
+    this.setProgress(node.path, 'down', 0, content.size);
+    for (let offset = 0; offset < content.size; offset += pieceBytes) {
+      const end = Math.min(offset + pieceBytes, content.size);
+      const piece = await step(() => this.deps.api.downloadRange(nodeId, content.version_id, offset, end - 1));
       if (this.disposed) return;
-      // Permit verification of a downloaded version above a subsequently lowered upload limit,
-      // but do not allocate a newly grown local file beyond both limits.
-      const disk = await this.readDisk(nodeId, Math.max(content.size, this.maxBytes()));
-      if (!disk || this.disposed) return;
-      if (disk.sha256 === content.sha256) await this.recordSynced(nodeId, content, disk);
-      else {
-        // Another writer finished after us: never persist a synced state for its bytes.
-        if (disk.size > this.maxBytes()) await this.markTooLarge(node, disk);
-        else await this.queueUpload(nodeId, disk);
-      }
+      if (piece.length !== end - offset) throw invalidResponse();
+      data.set(piece, offset);
+      this.setProgress(node.path, 'down', end, content.size);
+    }
+    if (await step(() => sha256Bytes(data!)) !== content.sha256) throw invalidResponse();
+    const decision = await step(() => this.mayWrite(node, content, step));
+    if (decision.kind === 'synced') {
+      await finish(() => this.recordSynced(nodeId, content, decision.disk));
       return;
+    }
+    if (decision.kind === 'upload') {
+      await step(() => this.queueUpload(nodeId, decision.disk));
+      return;
+    }
+    if (decision.kind === 'split') {
+      if (decision.stat.size > this.maxBytes()) await finish(() => this.markTooLarge(node, decision.stat));
+      // A split deliberately changes ownership. Resolve again afterward, using
+      // the same bounded retry path as external moves.
+      check(false);
+      await this.split(node);
+      throw new DownloadChanged();
+    }
+    // R10: no awaited operation between the final disk guard and writeBinary.
+    // A writer racing the write call itself is outside the adapter's guarantee.
+    await step(() => this.mutate(() => this.deps.adapter.writeBinary(node.path, data!)));
+    data = null; // Release the destination before allocating the post-write verification read.
+    if (this.disposed) return;
+    // Permit verification of a downloaded version above a subsequently lowered upload limit,
+    // but do not allocate a newly grown local file beyond both limits.
+    const disk = await step(() => this.readDisk(nodeId, Math.max(content.size, this.maxBytes()), false, step));
+    if (!disk) throw new DownloadChanged();
+    if (disk.sha256 === content.sha256) await finish(() => this.recordSynced(nodeId, content, disk));
+    else {
+      // Another writer finished after us: never persist a synced state for its bytes.
+      if (disk.size > this.maxBytes()) await finish(() => this.markTooLarge(node, disk));
+      else await step(() => this.queueUpload(nodeId, disk));
     }
   }
 
-  private async mayWrite(node: LocalNode, content: FileContent): Promise<boolean> {
-    while (!this.disposed) {
-      await this.flushOwnership();
-      if (this.disposed) return false;
-      if (this.node(node.id)?.path !== node.path) return false;
-      const ownership = this.ownershipTail;
-      const stat = await this.deps.adapter.stat(node.path);
-      if (this.disposed) return false;
-      if (ownership !== this.ownershipTail) continue;
-      if (stat === null) { this.placeholderOwners.delete(node.id); return true; }
-      const state = this.stateFor(node);
-      if (state?.status === 'placeholder' && stat.size === 0) return true;
-      if (state?.status === 'synced' && sameStat(stat, state)) return true;
-      if (stat.size > this.maxBytes()) {
-        await this.markTooLarge(node, stat);
-        await this.split(node);
-        continue; // Re-stat after the awaited split before authorizing the write.
-      }
-      const disk = await this.readDisk(node.id);
-      if (this.disposed) return false;
-      if (!disk) continue; // Missing or grown since the first stat; check again without allocating.
-      if (state?.status === 'placeholder' && disk.size === 0) return true;
-      if (disk.sha256 === content.sha256) {
-        await this.recordSynced(node.id, content, disk);
-        return false;
-      }
-      if (!state || state.status === 'placeholder-pending' || state.status === 'too-large') {
-        await this.split(node);
-        continue;
-      }
-      if (state.status !== 'placeholder' && disk.sha256 === state.sha256) return true;
-      await this.queueUpload(node.id, disk);
-      return false;
-    }
-    return false;
+  private async mayWrite(node: LocalNode, content: FileContent, step: DownloadStep): Promise<WriteDecision> {
+    const stat = await step(() => this.deps.adapter.stat(node.path));
+    if (stat === null) return { kind: 'write' };
+    const state = this.stateFor(node);
+    if (state?.status === 'placeholder' && stat.size === 0) return { kind: 'write' };
+    if (state?.status === 'synced' && sameStat(stat, state)) return { kind: 'write' };
+    if (stat.size > this.maxBytes()) return { kind: 'split', stat };
+    const disk = await step(() => this.readDisk(node.id, this.maxBytes(), false, step));
+    if (!disk) throw new DownloadChanged();
+    if (state?.status === 'placeholder' && disk.size === 0) return { kind: 'write' };
+    if (disk.sha256 === content.sha256) return { kind: 'synced', disk };
+    if (!state || state.status === 'placeholder-pending' || state.status === 'too-large') return { kind: 'split', stat };
+    if (state.status !== 'placeholder' && disk.sha256 === state.sha256) return { kind: 'write' };
+    return { kind: 'upload', disk };
   }
 
   private setProgress(path: string, direction: 'up' | 'down', doneBytes: number, totalBytes: number): void {

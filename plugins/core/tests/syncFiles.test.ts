@@ -212,6 +212,37 @@ const changed = async (manager: FileManager, nodeId: string) => {
 const networkError = () => new SyncApiError('network', 'offline');
 const quotaError = () => new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
 
+async function placeholderTree() {
+  vi.stubGlobal('window', { setTimeout, clearTimeout });
+  const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+  await f.manager.start();
+  const tree = new TreeSync({
+    api: { getTree: vi.fn(), applyOps: vi.fn().mockRejectedValue(networkError()) }, store: f.store, adapter: f.vault,
+    vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100,
+    docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() },
+  });
+  await tree.start();
+  f.deps.nodes = () => tree.trackedNodes();
+  f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
+  f.recordCommitted.mockImplementation((id, content) => tree.recordFileCommitted(id, content));
+  let renamed = Promise.resolve();
+  const off = f.vault.onChange((change) => {
+    if (change.type === 'rename') renamed = tree.onLocalChange(change);
+  });
+  return {
+    ...f, tree,
+    rename: async (path: string) => {
+      const oldPath = tree.trackedNodes().get(FILE)!.path;
+      // A vault-originated move must bypass FileManager's wrapped adapter method.
+      await MemoryVault.prototype.rename.call(f.vault, oldPath, path);
+      f.vault.emit({ type: 'rename', oldPath, path, kind: 'file' });
+      await renamed;
+      expect(tree.trackedNodes().get(FILE)?.path).toBe(path);
+    },
+    close: () => { off(); tree.dispose(); },
+  };
+}
+
 describe('FileManager', () => {
   it.each([true, false])('a large remote file becomes a placeholder on mobile only (mobile=%s)', async (mobile) => {
     const f = await fixture({ remote: 'large', mobile, threshold: 4 });
@@ -443,7 +474,13 @@ describe('FileManager', () => {
     let releaseVerification!: () => void;
     const verificationGate = new Promise<void>((resolve) => { releaseVerification = resolve; });
     const range = f.api.downloadRange.getMockImplementation()!;
-    f.api.downloadRange.mockImplementationOnce(async (...args) => { await gate; return range(...args); });
+    let fetched = false;
+    f.api.downloadRange.mockImplementationOnce(async (...args) => {
+      await gate;
+      const result = await range(...args);
+      fetched = true;
+      return result;
+    });
     try {
       await tree.start();
       f.deps.nodes = () => tree.trackedNodes();
@@ -471,8 +508,9 @@ describe('FileManager', () => {
       else await waitFor(() => f.manager.isPlaceholder('moved.bin'));
       release();
       if (delayedVerification) {
-        // Both path attempts finish fetching while ownership verification is held.
-        await waitFor(() => f.api.downloadRange.mock.calls.length === 4);
+        // The range has returned, but the next destination resolution must wait
+        // for ownership verification before it can authorize any disk write.
+        await waitFor(() => fetched);
         expect(f.splitOccupied).not.toHaveBeenCalled();
         expect(f.vault.binary('moved.bin')).toEqual(bytes(local));
       }
@@ -488,6 +526,91 @@ describe('FileManager', () => {
       expect(await f.store.fileStates()).toMatchObject([{ nodeId: FILE, status: 'synced', pinned: true }]);
     } finally { release(); releaseVerification(); off(); tree.dispose(); }
   });
+
+  it.each(['range fetch', 'verification', 'guard stat', 'post-write verification'] as const)(
+    'a vault rename during %s writes real bytes at the current TreeSync path', async (phase) => {
+      const f = await placeholderTree();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let held = false;
+      const hold = async <T>(operation: () => Promise<T>): Promise<T> => {
+        const result = await operation();
+        held = true;
+        await gate;
+        return result;
+      };
+      if (phase === 'range fetch') {
+        const range = f.api.downloadRange.getMockImplementation()!;
+        f.api.downloadRange.mockImplementationOnce((...args) => hold(() => range(...args)));
+      } else if (phase === 'verification') {
+        const hash = hashing.sha256Bytes;
+        vi.spyOn(hashing, 'sha256Bytes').mockImplementationOnce((data) => hold(() => hash(data)));
+      } else if (phase === 'guard stat') {
+        const stat = f.vault.stat.bind(f.vault);
+        vi.spyOn(f.vault, 'stat').mockImplementation((path) =>
+          !held && f.api.downloadRange.mock.calls.length > 0 ? hold(() => stat(path)) : stat(path));
+      } else {
+        const read = f.vault.readBinary.bind(f.vault);
+        vi.spyOn(f.vault, 'readBinary').mockImplementationOnce((path) => hold(() => read(path)));
+      }
+      const pending = f.manager.download(FILE).then(() => 'downloaded', (error: unknown) => error);
+      try {
+        await waitFor(() => held);
+        await f.rename('moved.bin');
+        release();
+        expect(await pending).toBe('downloaded');
+        await idle(f.manager);
+        expect(f.vault.binary('moved.bin')).toEqual(bytes('large'));
+        expect(await f.vault.stat('asset.bin')).toBeNull();
+        expect(f.splitOccupied).not.toHaveBeenCalled();
+        expect(f.api.startUpload).not.toHaveBeenCalled();
+        expect(await f.store.fileStates()).toMatchObject([{ nodeId: FILE, status: 'synced', pinned: true }]);
+        expect(f.manager.status().queued).toBe(0);
+      } finally { release(); await pending; f.close(); }
+    },
+  );
+
+  it.each(['download', 'openPlaceholder'] as const)(
+    '%s bounds repeated renames and retains the download for retries with backoff', async (method) => {
+      const f = await placeholderTree();
+      let renames = 0;
+      const range = f.api.downloadRange.getMockImplementation()!;
+      f.api.downloadRange.mockImplementation(async (...args) => {
+        if (args[2] === 0 && renames < 6) await f.rename(`moved-${++renames}.bin`);
+        return range(...args);
+      });
+      try {
+        const outcome: unknown = await f.manager[method](FILE).catch((error: unknown) => error);
+        if (method === 'download') expect(outcome).toMatchObject({ retryable: true });
+        else expect(outcome).toBe('failed');
+        expect(renames).toBe(3);
+        expect(f.manager.status().queued).toBe(1);
+        expect(f.vault.binary('moved-3.bin')).toEqual(bytes(''));
+        expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', pinned: true }]);
+        f.clock.advance(999);
+        await idle(f.manager);
+        expect(renames).toBe(3);
+        f.clock.advance(1);
+        await idle(f.manager);
+        expect(renames).toBe(6);
+        expect(f.manager.status().queued).toBe(1);
+        expect(f.vault.binary('moved-6.bin')).toEqual(bytes(''));
+        f.clock.advance(1_999);
+        await idle(f.manager);
+        expect(f.vault.binary('moved-6.bin')).toEqual(bytes(''));
+        f.clock.advance(1);
+        await idle(f.manager);
+        expect(f.vault.binary('moved-6.bin')).toEqual(bytes('large'));
+        expect(await f.vault.stat('asset.bin')).toBeNull();
+        for (let i = 1; i < 6; i++) expect(await f.vault.stat(`moved-${i}.bin`)).toBeNull();
+        expect(f.splitOccupied).not.toHaveBeenCalled();
+        expect(f.api.startUpload).not.toHaveBeenCalled();
+        expect(f.manager.status().queued).toBe(0);
+        expect(f.clock.timers.size).toBe(0);
+        expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', pinned: true }]);
+      } finally { f.close(); }
+    },
+  );
 
   it.each([false, true])('a delayed rename echo cannot move ownership of a new placeholder at the old path (restart=%s)', async (restart) => {
     const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
