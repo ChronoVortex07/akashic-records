@@ -243,6 +243,11 @@ from on to off. `shows competing-sync warnings before the plan and defaults back
 value was false (1 failed, 6 passed). The mutation existed only in
 `/tmp/akashic-task15-mutation/BindModal.ts`, mounted read-only over the container source; the scratch file was
 restored and byte-compared with the working-tree source, and the real implementation was never mutated.
+On 2026-12-03, Task 16's isolated scratch harness removed the compact-JWS expression from the credential log
+scanner. Both live suites still passed (17 tests), but the injected-pass self-check failed with
+`FAIL: log mutation check accepted an injected sync pass`, and the harness exited 1. The detector was restored,
+the normalized scratch content was compared with `scripts/e2e.sh`, and the scratch file was removed; the real
+implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

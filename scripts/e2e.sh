@@ -1,66 +1,133 @@
 #!/usr/bin/env bash
-# Live contract check: build the backend image, start it with v1 device tokens and v2 account
-# sign-in enabled, then run the plugin against it from a container sharing its network
-# namespace. Everything runs in containers; v1 tokens travel only as 0600 files.
+# Live contract check: build the backend and sync-server images, start hardened sibling
+# containers with v1 device tokens, v2 account sign-in and note sync enabled, then run the
+# plugin against them from a container sharing their network namespace. Everything runs in
+# containers; credentials travel only as 0600 files.
 set -Eeuo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="akashic-e2e-api-$$"
+SYNC_NAME="akashic-e2e-sync-$$"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/akashic-e2e.XXXXXX")"
 U="$(id -u):$(id -g)"
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$WORK"; }
+cleanup() {
+  docker rm -f "$SYNC_NAME" >/dev/null 2>&1 || true
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+}
 trap cleanup EXIT
 mkdir -p "$WORK/data/mail" "$WORK/service-secrets" "$WORK/plugin-secrets"
+mkdir -m 0700 "$WORK/run"
 
 docker build -q -t knowledge-api:e2e "$ROOT/backend" >/dev/null
+docker build -q -t akashic-sync-server:e2e -f "$ROOT/services/sync-server/Dockerfile" "$ROOT" >/dev/null
 docker build -q -t akashic-records-node -f "$ROOT/tools/node.Dockerfile" "$ROOT/tools" >/dev/null
 cli() { docker run --rm --network none --user "$U" -v "$WORK/data":/data knowledge-api:e2e python -m knowledge_api.cli "$@"; }
 
 umask 077
 docker run --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secrets \
   knowledge-api:e2e python -m knowledge_api.cli secret init --path /run/secrets/kapi_secret_key >/dev/null
+docker run --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secrets \
+  knowledge-api:e2e python -m knowledge_api.cli secret init-pass-key --path /run/secrets/kapi_pass_signing_key >/dev/null
 cli tokens create --name e2e-valid 2>/dev/null > "$WORK/plugin-secrets/valid.token"
 cli tokens create --name e2e-revoked 2>/dev/null > "$WORK/plugin-secrets/revoked.token"
 cli tokens revoke "$(cut -d_ -f2 "$WORK/plugin-secrets/revoked.token")" >/dev/null
 cli admin create-owner --email e2e-owner@example.com --name "E2E Owner" >/dev/null
 
 docker run -d --name "$NAME" --user "$U" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --health-interval 1s --health-start-period 1s --health-retries 30 \
   -e KAPI_INSTANCE_NAME=e2e -e KAPI_ALLOW_INSECURE_TEST_FEATURES=true \
   -e KAPI_EMAIL_BACKEND=file -e KAPI_EMAIL_FILE_DIR=/data/mail \
   -e KAPI_PUBLIC_URL=http://127.0.0.1:8080 -e KAPI_JOIN_MODE=approval \
+  -e KAPI_INTERNAL_SOCKET=/run/akashic/kapi.sock \
+  -e KAPI_SYNC_SOCKET=/run/akashic/sync.sock \
+  -e KAPI_INTERNAL_SECRET_FILE=/run/secrets/kapi_secret_key \
+  -e KAPI_PASS_SIGNING_KEY_FILE=/run/secrets/kapi_pass_signing_key \
+  -e KAPI_SYNC_URL=ws://127.0.0.1:8090 \
   -v "$WORK/data":/data \
+  -v "$WORK/run":/run/akashic \
   -v "$WORK/service-secrets":/run/secrets:ro knowledge-api:e2e >/dev/null
-for _ in $(seq 1 30); do
-  state="$(docker inspect -f '{{.State.Health.Status}}' "$NAME" 2>/dev/null || echo starting)"
-  [[ "$state" == healthy ]] && break
-  docker exec "$NAME" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=1)" >/dev/null 2>&1 && break
-  sleep 1
-done
+
+wait_healthy() {
+  local container="$1"
+  local label="$2"
+  local state
+  for _ in $(seq 1 45); do
+    state="$(docker inspect -f '{{.State.Health.Status}}' "$container" 2>/dev/null || echo starting)"
+    if [[ "$state" == healthy ]]; then
+      echo "$label health check: healthy"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "FAIL: $label health check did not become healthy (last state: $state)" >&2
+  docker logs "$container" >&2 || true
+  return 1
+}
+
+wait_healthy "$NAME" "API"
+
+docker run -d --name "$SYNC_NAME" --network "container:$NAME" --user "$U" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --health-interval 1s --health-start-period 1s --health-retries 30 \
+  -e SYNC_PORT=8090 -e SYNC_HOST=127.0.0.1 \
+  -e SYNC_INTERNAL_SOCKET=/run/akashic/sync.sock \
+  -e KAPI_INTERNAL_SOCKET=/run/akashic/kapi.sock \
+  -e SYNC_INTERNAL_SECRET_FILE=/run/secrets/kapi_secret_key \
+  -v "$WORK/run":/run/akashic \
+  -v "$WORK/service-secrets":/run/secrets:ro akashic-sync-server:e2e >/dev/null
+
+wait_healthy "$SYNC_NAME" "sync server"
 
 status=0
-docker run --rm --network "container:$NAME" --user "$U" -e HOME=/tmp \
-  -e KAPI_E2E_URL=http://127.0.0.1:8080 -e KAPI_E2E_INSTANCE=e2e -e KAPI_E2E_SECRETS_DIR=/secrets \
-  -e KAPI_E2E_MAIL_DIR=/mail -v "$WORK/data/mail":/mail:ro \
-  -v "$WORK/plugin-secrets":/secrets:ro -v "$ROOT":/repo -w /repo/plugins/core akashic-records-node \
-  node_modules/.bin/vitest run tests/e2e || status=$?
+run_live_test() {
+  docker run --rm --network "container:$NAME" --user "$U" -e HOME=/tmp \
+    -e KAPI_E2E_URL=http://127.0.0.1:8080 -e KAPI_E2E_INSTANCE=e2e -e KAPI_E2E_SECRETS_DIR=/secrets \
+    -e KAPI_E2E_MAIL_DIR=/mail -v "$WORK/data/mail":/mail:ro \
+    -v "$WORK/plugin-secrets":/secrets:ro -v "$ROOT":/repo -w /repo/plugins/core akashic-records-node \
+    node_modules/.bin/vitest run "$1" || status=$?
+}
+run_live_test tests/e2e/live.test.ts
+# M1 and the two-device suite intentionally exercise several owner sign-ins. Reset the
+# in-memory email limiter between them while preserving the real database and sync server.
+docker restart "$NAME" >/dev/null
+wait_healthy "$NAME" "API after limiter reset"
+docker restart "$SYNC_NAME" >/dev/null
+wait_healthy "$SYNC_NAME" "sync server after network reset"
+run_live_test tests/e2e/sync.test.ts
 
-echo "--- server log (JSON lines; must contain no token material) ---"
-docker logs "$NAME" > "$WORK/server.log" 2>&1
-tail -n 60 "$WORK/server.log"
-LOG_PATTERN='kapi_[0-9a-f]{12}_[A-Za-z0-9_-]{43}|(kat|krt|kws|kfl|kin)_[0-9a-f]{16}_[A-Za-z0-9_-]{43}|Bearer |code[^0-9]{0,32}[0-9]{6}'
+echo "--- API log (JSON lines; must contain no token material) ---"
+docker logs "$NAME" > "$WORK/api.log" 2>&1
+tail -n 60 "$WORK/api.log"
+echo "--- sync-server log (JSON lines; must contain no token material) ---"
+docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
+tail -n 60 "$WORK/sync.log"
+LOG_PATTERN='kapi_[0-9a-f]{12}_[A-Za-z0-9_-]{43}|(kat|krt|kws|kfl|kin)_[0-9a-f]{16}_[A-Za-z0-9_-]{43}|eyJ[A-Za-z0-9_-]{8,}\.eyJ|Bearer |code[^0-9]{0,32}[0-9]{6}'
 scan_log() { ! grep -qiE "$LOG_PATTERN" "$1"; }
 
-cp "$WORK/server.log" "$WORK/server-log-mutation.log"
-printf '%s\n' '{"event":"mutation code 123456"}' >> "$WORK/server-log-mutation.log"
-if scan_log "$WORK/server-log-mutation.log"; then
-  echo "FAIL: server log mutation check accepted injected token material" >&2
+cp "$WORK/api.log" "$WORK/code-log-mutation.log"
+printf '%s\n' '{"event":"mutation code 123456"}' >> "$WORK/code-log-mutation.log"
+if scan_log "$WORK/code-log-mutation.log"; then
+  echo "FAIL: log mutation check accepted an injected email code" >&2
   status=1
 else
-  echo "server log mutation check: injected token material rejected"
+  echo "log mutation check: injected email code rejected"
 fi
 
-if ! scan_log "$WORK/server.log"; then
-  echo "FAIL: token material found in server logs" >&2; status=1
+cp "$WORK/sync.log" "$WORK/pass-log-mutation.log"
+printf '%s\n' '{"event":"mutation pass eyJabcdefgh.eyJ"}' >> "$WORK/pass-log-mutation.log"
+if scan_log "$WORK/pass-log-mutation.log"; then
+  echo "FAIL: log mutation check accepted an injected sync pass" >&2
+  status=1
 else
-  echo "server log check: no token material"
+  echo "log mutation check: injected sync pass rejected"
 fi
+
+for log in api sync; do
+  if ! scan_log "$WORK/$log.log"; then
+    echo "FAIL: token material found in $log logs" >&2
+    status=1
+  else
+    echo "$log log check: no token material"
+  fi
+done
 exit "$status"
