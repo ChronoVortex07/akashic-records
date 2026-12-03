@@ -126,6 +126,13 @@ LOG_CANARIES=(
   'ARLogCanaryMedia-4a1e'
   'ARLogCanaryMedia-4a1e/ARLogCanaryAttachment-5c2d.png'
   'AR_LOG_CANARY_FILE_BYTES_2e6f'
+  'mobile-placeholder.mp4'
+  'mobile-open.mp4'
+  'placeholder-tree.bin'
+  'placeholder-renamed.bin'
+  'filled-placeholder.bin'
+  'thumbnail-prefetch.png'
+  'remote-placeholder-delete.bin'
 )
 scan_log() {
   if grep -qiE "$LOG_PATTERN" "$1" || grep -qF "$INTERNAL_BEARER_HEX" "$1"; then
