@@ -380,20 +380,35 @@ export default class AkashicRecordsPlugin extends Plugin {
       ) {
         await this.syncStore.clear();
       }
-      const adapter = new ObsidianVaultAdapter(this.app);
-      if (saveBackup) await backupNotes(adapter, preview.localNotePaths);
-      const target = preview.target.kind === 'existing'
-        ? preview.target.vault
-        : (await this.createSyncApi().createVault(newId(), preview.target.name)).vault;
-      const binding: Binding = {
-        serviceUrl: this.settings.serviceUrl,
-        vaultId: target.id,
-        vaultName: target.name,
+      const serviceUrl = this.settings.serviceUrl;
+      const pending = await this.syncStore.getPendingBinding();
+      const requestedVault = preview.target.kind === 'existing'
+        ? { id: preview.target.vault.id as string | null, name: preview.target.vault.name }
+        : { id: null, name: preview.target.name };
+      if (pending !== null && (
+        pending.userId !== session.user.id ||
+        serviceUrlIdentity(pending.serviceUrl) !== serviceUrlIdentity(serviceUrl) ||
+        (requestedVault.id !== null && pending.vaultId !== requestedVault.id) ||
+        (requestedVault.id === null && pending.vaultName !== requestedVault.name)
+      )) {
+        throw new Error(`Finish or cancel the pending binding to ${pending.vaultName} before choosing another vault`);
+      }
+      const binding: Binding = pending ?? {
+        serviceUrl,
+        vaultId: requestedVault.id ?? newId(),
+        vaultName: requestedVault.name,
         userId: session.user.id,
         boundAt: Date.now(),
       };
+      if (pending === null) await this.syncStore.setPendingBinding(binding);
+      const adapter = new ObsidianVaultAdapter(this.app);
+      if (saveBackup) await backupNotes(adapter, preview.localNotePaths);
+      if (preview.target.kind === 'new') {
+        await this.createSyncApi().createVault(binding.vaultId, binding.vaultName);
+      }
       const result = await engine.bind(binding, preview.plan, onProgress);
       if (!result.committed) throw new Error('Sync binding was interrupted');
+      await this.syncStore.setPendingBinding(null);
       const currentSession = this.sessions.getState();
       if (
         this.disposed || engine !== this.syncEngine || currentSession.kind !== 'signed_in'

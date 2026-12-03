@@ -45,7 +45,8 @@ const hook: PendingHook = {
 };
 
 const bindingJournal: BindingJournalEntry = {
-  id: `server:${node.id}`,
+  id: `${binding.vaultId}:server:${node.id}`,
+  vaultId: binding.vaultId,
   action: 'server',
   stage: 'planned',
   path: node.path,
@@ -123,7 +124,9 @@ describe('LocalStore', () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000001', new IDBFactory());
 
     expect(await store.getBinding()).toBeNull();
+    expect(await store.getPendingBinding()).toBeNull();
     expect(await store.cursor()).toBe(0);
+    await store.setPendingBinding(binding);
     await store.setBinding(binding);
     await store.mutate({
       putNodes: [node],
@@ -135,6 +138,7 @@ describe('LocalStore', () => {
     await store.appendUpdate(node.id, new Uint8Array([4, 5]));
 
     expect(await store.getBinding()).toEqual(binding);
+    expect(await store.getPendingBinding()).toEqual(binding);
     expect(await store.nodes()).toEqual([node]);
     expect(await store.queued()).toEqual([op]);
     expect(await store.cursor()).toBe(7);
@@ -142,6 +146,7 @@ describe('LocalStore', () => {
     expect(await store.updates(node.id)).toEqual([new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])]);
 
     await store.setBinding(null);
+    await store.setPendingBinding(null);
     await store.mutate({
       deleteNodeIds: [node.id],
       dequeueOpIds: [op.op_id],
@@ -149,6 +154,7 @@ describe('LocalStore', () => {
     });
     await store.deleteDoc(node.id);
     expect(await store.getBinding()).toBeNull();
+    expect(await store.getPendingBinding()).toBeNull();
     expect(await store.nodes()).toEqual([]);
     expect(await store.queued()).toEqual([]);
     expect(await store.bindingJournal()).toEqual([]);

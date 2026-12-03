@@ -1,7 +1,14 @@
-import type { LocalChange, LocalEntry, VaultAdapter } from '../src/sync/adapter';
+import type {
+  LocalChange,
+  LocalDirectoryListing,
+  LocalEntry,
+  VaultAdapter,
+} from '../src/sync/adapter';
 
 export type MemoryVaultCall =
   | { method: 'list' }
+  | { method: 'pathExists'; path: string }
+  | { method: 'listPath'; path: string }
   | { method: 'readText'; path: string }
   | { method: 'writeText'; path: string; text: string }
   | { method: 'writeBinary'; path: string; data: Uint8Array }
@@ -19,16 +26,27 @@ const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
 export class MemoryVault implements VaultAdapter {
   readonly calls: MemoryVaultCall[] = [];
   private readonly entries = new Map<string, StoredEntry>();
+  private readonly hiddenEntries = new Map<string, StoredEntry>();
   private readonly listeners = new Set<(change: LocalChange) => void>();
   private nextMtime = 1;
 
   constructor(
     initialFiles: Readonly<Record<string, string>> = {},
     readonly configDir = '.obsidian',
+    hiddenFiles: Readonly<Record<string, string>> = {},
   ) {
     for (const [path, text] of Object.entries(initialFiles).sort(([left], [right]) => left.localeCompare(right))) {
       this.addParents(path);
       this.entries.set(path, {
+        path,
+        kind: 'file',
+        mtime: this.nextMtime++,
+        size: byteLength(text),
+        text,
+      });
+    }
+    for (const [path, text] of Object.entries(hiddenFiles).sort(([left], [right]) => left.localeCompare(right))) {
+      this.hiddenEntries.set(path, {
         path,
         kind: 'file',
         mtime: this.nextMtime++,
@@ -45,9 +63,38 @@ export class MemoryVault implements VaultAdapter {
       .sort((left, right) => left.path.localeCompare(right.path));
   }
 
+  async pathExists(path: string): Promise<boolean> {
+    this.calls.push({ method: 'pathExists', path });
+    return this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path);
+  }
+
+  async listPath(path: string): Promise<LocalDirectoryListing> {
+    this.calls.push({ method: 'listPath', path });
+    const files = new Set<string>();
+    const folders = new Set<string>();
+    const prefix = path === '' ? '' : `${path}/`;
+    const all = [...this.entries.values(), ...this.hiddenEntries.values()];
+    for (const entry of all) {
+      if (!entry.path.startsWith(prefix) || entry.path === path) continue;
+      const remainder = entry.path.slice(prefix.length);
+      const slash = remainder.indexOf('/');
+      if (slash >= 0) {
+        folders.add(`${prefix}${remainder.slice(0, slash)}`);
+      } else if (entry.kind === 'folder') {
+        folders.add(entry.path);
+      } else {
+        files.add(entry.path);
+      }
+    }
+    return {
+      files: [...files].sort((left, right) => left.localeCompare(right)),
+      folders: [...folders].sort((left, right) => left.localeCompare(right)),
+    };
+  }
+
   async readText(path: string): Promise<string> {
     this.calls.push({ method: 'readText', path });
-    const entry = this.entries.get(path);
+    const entry = this.entries.get(path) ?? this.hiddenEntries.get(path);
     if (entry?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
     return entry.text ?? '';
   }
@@ -163,5 +210,19 @@ export class MemoryVault implements VaultAdapter {
         this.entries.set(parent, { path: parent, kind: 'folder', mtime: 0, size: 0 });
       }
     }
+  }
+
+  private impliedHiddenFolders(): Set<string> {
+    const folders = new Set<string>();
+    for (const path of this.hiddenEntries.keys()) {
+      const parts = path.split('/');
+      parts.pop();
+      let parent = '';
+      for (const part of parts) {
+        parent = parent === '' ? part : `${parent}/${part}`;
+        folders.add(parent);
+      }
+    }
+    return folders;
   }
 }

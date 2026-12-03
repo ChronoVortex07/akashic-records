@@ -1,7 +1,7 @@
 import { validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
-import type { LocalChange, LocalEntry, VaultAdapter } from './adapter';
+import type { LocalChange, LocalDirectoryListing, LocalEntry, VaultAdapter } from './adapter';
 
 function checkedSegments(path: string): string[] {
   if (path === '' || path.startsWith('/') || path.endsWith('/')) {
@@ -33,8 +33,26 @@ export class ObsidianVaultAdapter implements VaultAdapter {
       .sort((left, right) => left.path.localeCompare(right.path));
   }
 
+  async pathExists(path: string): Promise<boolean> {
+    if (path !== '') checkedSegments(path);
+    return this.app.vault.adapter.exists(path);
+  }
+
+  async listPath(path: string): Promise<LocalDirectoryListing> {
+    if (path !== '') checkedSegments(path);
+    const listed = await this.app.vault.adapter.list(path);
+    return {
+      files: [...listed.files].sort((left, right) => left.localeCompare(right)),
+      folders: [...listed.folders].sort((left, right) => left.localeCompare(right)),
+    };
+  }
+
   async readText(path: string): Promise<string> {
-    return this.app.vault.read(this.requireFile(path));
+    checkedSegments(path);
+    const loaded = this.app.vault.getAbstractFileByPath(path);
+    if (loaded instanceof TFile) return this.app.vault.read(loaded);
+    if (loaded !== null) throw new Error(`Expected a file at vault path: ${path}`);
+    return this.app.vault.adapter.read(path);
   }
 
   async writeText(path: string, text: string): Promise<void> {

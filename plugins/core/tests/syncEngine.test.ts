@@ -157,6 +157,45 @@ describe('SyncEngine lifecycle', () => {
     await expect(fixture.engine.attach(NOTE_ID, 'live')).rejects.toThrow('not running');
   });
 
+  it('uploads text for a note created by another plugin without ever opening it', async () => {
+    const fixture = await makeFixture({
+      applyOps: async (server, _vaultId, operations) => ({
+        results: operations.map((operation) => {
+          if (operation.type === 'create' && operation.kind === 'note') {
+            const empty = new Y.Doc();
+            server.kapi.documents.set(operation.node_id, Y.encodeStateAsUpdate(empty));
+            empty.destroy();
+          }
+          return {
+            op_id: operation.op_id,
+            status: 'ok' as const,
+            node: operation.type === 'delete' ? null : {
+              id: operation.node_id,
+              parent_id: operation.parent_id ?? null,
+              name: operation.name ?? '',
+              kind: operation.kind ?? 'note',
+              revision: 1,
+              text_sha256: null,
+            },
+          };
+        }),
+      }),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    await fixture.vault.writeText('Closed.md', 'created while closed');
+    fixture.vault.emit({ type: 'create', path: 'Closed.md', kind: 'file' });
+
+    let closedId: string | undefined;
+    await waitForAsync(async () => {
+      closedId = (await fixture.store.nodes()).find((node) => node.path === 'Closed.md')?.id;
+      return closedId !== undefined;
+    }, 'closed note was not linked');
+    await waitFor(() => serverDocumentText(fixture.server, closedId!) === 'created while closed',
+      'closed note text was not uploaded');
+
+    expect(fixture.engine.ydoc(closedId!)).toBeNull();
+  });
+
   it.each(['preview mode', 'a source editor whose explicit bind is delayed'])(
     'never writes through processText while a note is workspace-open in %s',
     async (mode) => {
@@ -290,6 +329,8 @@ interface FixtureOptions {
   getFeed?: SyncEngineApi['getFeed'];
   onUnauthorized?: SyncEngineApi['onUnauthorized'];
   wrapStore?: (store: LocalStore) => LocalStore;
+  applyOps?: (server: TestServer, vaultId: string, operations: TreeOp[]) =>
+    ReturnType<SyncEngineApi['applyOps']>;
 }
 
 async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
@@ -308,6 +349,9 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const api = apiFor(server);
   if (options.getFeed !== undefined) api.getFeed = options.getFeed;
   if (options.onUnauthorized !== undefined) api.onUnauthorized = options.onUnauthorized;
+  if (options.applyOps !== undefined) {
+    api.applyOps = (vaultId, operations) => options.applyOps!(server, vaultId, operations);
+  }
   const engine = new SyncEngine({
     api,
     store,
@@ -444,9 +488,27 @@ async function vaultTexts(vault: MemoryVault): Promise<Record<string, string>> {
   return texts;
 }
 
+function serverDocumentText(server: TestServer, nodeId: string): string | null {
+  const update = server.kapi.documents.get(nodeId);
+  if (update === undefined) return null;
+  const document = new Y.Doc();
+  Y.applyUpdate(document, update);
+  const text = document.getText('content').toString();
+  document.destroy();
+  return text;
+}
+
 async function waitFor(check: () => boolean, message: string, timeout = 4_000): Promise<void> {
   const deadline = Date.now() + timeout;
   while (!check()) {
+    if (Date.now() >= deadline) throw new Error(message);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function waitForAsync(check: () => Promise<boolean>, message: string, timeout = 4_000): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!await check()) {
     if (Date.now() >= deadline) throw new Error(message);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }

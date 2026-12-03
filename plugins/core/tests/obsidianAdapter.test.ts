@@ -85,6 +85,28 @@ describe('ObsidianVaultAdapter', () => {
     expect(await adapter.stat('missing.md')).toBeNull();
   });
 
+  it('uses the raw adapter only for exact hidden-path checks and listings', async () => {
+    const { adapter, vault } = makeAdapter();
+    const raw = {
+      exists: vi.fn(async (path: string) => path === '.stfolder'),
+      list: vi.fn(async () => ({ files: ['.Hidden.md.icloud'], folders: ['.stfolder'] })),
+      read: vi.fn(async (path: string) => path === '.obsidian/core-plugins.json' ? '["sync"]' : ''),
+    };
+    Object.assign(vault, { adapter: raw });
+
+    await expect(adapter.pathExists('.stfolder')).resolves.toBe(true);
+    await expect(adapter.listPath('')).resolves.toEqual({
+      files: ['.Hidden.md.icloud'],
+      folders: ['.stfolder'],
+    });
+    await expect(adapter.readText('.obsidian/core-plugins.json')).resolves.toBe('["sync"]');
+
+    expect(raw.exists).toHaveBeenCalledExactlyOnceWith('.stfolder');
+    expect(raw.list).toHaveBeenCalledExactlyOnceWith('');
+    expect(raw.read).toHaveBeenCalledExactlyOnceWith('.obsidian/core-plugins.json');
+    expect(vault.getAllLoadedFiles()).toEqual([]);
+  });
+
   it('creates folders idempotently and rejects a file in the requested folder path', async () => {
     const { adapter, vault } = makeAdapter();
     await adapter.createFolder('One/Two');

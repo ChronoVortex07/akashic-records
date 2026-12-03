@@ -839,6 +839,8 @@ function storeWithOverrides(
     close: () => store.close(),
     getBinding: () => store.getBinding(),
     setBinding: (binding) => store.setBinding(binding),
+    getPendingBinding: () => store.getPendingBinding(),
+    setPendingBinding: (binding) => store.setPendingBinding(binding),
     nodes: () => store.nodes(),
     queued: () => store.queued(),
     deferred: () => store.deferred(),

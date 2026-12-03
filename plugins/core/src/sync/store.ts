@@ -41,11 +41,18 @@ export interface PendingNameTakenRecovery {
   stage: 'rename-planned' | 'local-renamed';
 }
 
+export interface PendingOperationCollision {
+  fromPath: string;
+  stage: 'rename-planned' | 'local-renamed';
+  followupParentId?: string | null;
+}
+
 export type QueuedOp = TreeOp & {
   retryCount?: number;
   originPath?: string;
   bindingConflict?: BindingConflictRetry;
   pendingNameTaken?: PendingNameTakenRecovery;
+  pendingCollision?: PendingOperationCollision;
 };
 
 export interface DeferredRemote {
@@ -61,11 +68,11 @@ export interface UnsyncableRecord {
 }
 
 export interface PendingHook {
-  kind: 'noteCreatedLocally' | 'noteChangedRemotely' | 'noteRemoved';
+  kind: 'noteCreatedLocally' | 'noteChangedRemotely' | 'noteRemoved' | 'upload';
   nodeId: string;
 }
 
-export type BindingJournalAction = 'folder' | 'server' | 'local' | 'differ';
+export type BindingJournalAction = 'folder' | 'server' | 'local' | 'differ' | 'remote';
 export type BindingJournalStage =
   | 'planned'
   | 'local-renamed'
@@ -77,6 +84,7 @@ export type BindingJournalStage =
 /** Durable binding work sufficient to resume even when a fresh plan classifies the path differently. */
 export interface BindingJournalEntry {
   id: string;
+  vaultId: string;
   action: BindingJournalAction;
   stage: BindingJournalStage;
   path: string;
@@ -90,6 +98,7 @@ export interface BindingJournalEntry {
   deviceLabel?: string;
   reservedPaths?: string[];
   ordinal?: number;
+  deferredKey?: string;
 }
 
 export interface TreeMutation {
@@ -121,6 +130,8 @@ export interface LocalStore {
   close(): void;
   getBinding(): Promise<Binding | null>;
   setBinding(binding: Binding | null): Promise<void>;
+  getPendingBinding(): Promise<Binding | null>;
+  setPendingBinding(binding: Binding | null): Promise<void>;
   nodes(): Promise<LocalNode[]>;
   queued(): Promise<QueuedOp[]>;
   deferred(): Promise<DeferredRemote[]>;
@@ -162,6 +173,7 @@ interface QueueRecord {
   origin_path?: string;
   binding_conflict?: BindingConflictRetry;
   pending_name_taken?: PendingNameTakenRecovery;
+  pending_collision?: PendingOperationCollision;
 }
 
 type DeferredRecord = DeferredRemote;
@@ -200,6 +212,20 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
+  async getPendingBinding(): Promise<Binding | null> {
+    const record = await this.readMeta('pendingBinding');
+    if (record === undefined) return null;
+    if (!isBinding(record.value)) throw invalidStoredValue('pending binding');
+    return record.value;
+  }
+
+  async setPendingBinding(binding: Binding | null): Promise<void> {
+    const transaction = this.database.transaction(META, 'readwrite');
+    if (binding === null) transaction.objectStore(META).delete('pendingBinding');
+    else transaction.objectStore(META).put({ key: 'pendingBinding', value: binding } satisfies MetaRecord);
+    await transactionDone(transaction);
+  }
+
   async nodes(): Promise<LocalNode[]> {
     const transaction = this.database.transaction(NODES, 'readonly');
     const stored = await requestResult(transaction.objectStore(NODES).getAll());
@@ -230,11 +256,15 @@ class IndexedDbLocalStore implements LocalStore {
       if (record.pending_name_taken !== undefined && !isPendingNameTakenRecovery(record.pending_name_taken)) {
         throw invalidStoredValue('operation queue');
       }
+      if (record.pending_collision !== undefined && !isPendingOperationCollision(record.pending_collision)) {
+        throw invalidStoredValue('operation queue');
+      }
       const queued: QueuedOp = operation.value;
       if (record.retry_count !== undefined) queued.retryCount = record.retry_count;
       if (record.origin_path !== undefined) queued.originPath = record.origin_path;
       if (record.binding_conflict !== undefined) queued.bindingConflict = record.binding_conflict;
       if (record.pending_name_taken !== undefined) queued.pendingNameTaken = record.pending_name_taken;
+      if (record.pending_collision !== undefined) queued.pendingCollision = record.pending_collision;
       operations.push(queued);
     }
     return operations;
@@ -308,12 +338,13 @@ class IndexedDbLocalStore implements LocalStore {
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
     for (const opId of mutation.dequeueOpIds ?? []) deleteQueued(queue, opId);
     for (const operation of mutation.enqueueOps ?? []) {
-      const { retryCount, originPath, bindingConflict, pendingNameTaken, ...op } = operation;
+      const { retryCount, originPath, bindingConflict, pendingNameTaken, pendingCollision, ...op } = operation;
       const record: QueueRecord = { op_id: op.op_id, op };
       if (retryCount !== undefined) record.retry_count = retryCount;
       if (originPath !== undefined) record.origin_path = originPath;
       if (bindingConflict !== undefined) record.binding_conflict = bindingConflict;
       if (pendingNameTaken !== undefined) record.pending_name_taken = pendingNameTaken;
+      if (pendingCollision !== undefined) record.pending_collision = pendingCollision;
       queue.add(record);
     }
     for (const record of mutation.putDeferred ?? []) deferred.put(record);
@@ -510,7 +541,8 @@ function isPendingHook(value: unknown): value is PendingHookRecord {
   return isObject(value) &&
     (value.kind === 'noteCreatedLocally' ||
       value.kind === 'noteChangedRemotely' ||
-      value.kind === 'noteRemoved') &&
+      value.kind === 'noteRemoved' ||
+      value.kind === 'upload') &&
     typeof value.nodeId === 'string';
 }
 
@@ -529,12 +561,21 @@ function isPendingNameTakenRecovery(value: unknown): value is PendingNameTakenRe
     (value.stage === 'rename-planned' || value.stage === 'local-renamed');
 }
 
+function isPendingOperationCollision(value: unknown): value is PendingOperationCollision {
+  return isObject(value) &&
+    typeof value.fromPath === 'string' &&
+    (value.stage === 'rename-planned' || value.stage === 'local-renamed') &&
+    (value.followupParentId === undefined || value.followupParentId === null ||
+      typeof value.followupParentId === 'string');
+}
+
 function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
   if (!isObject(value)) return false;
   const node = value.node === undefined ? null : parseNodeView(value.node);
   return typeof value.id === 'string' &&
+    typeof value.vaultId === 'string' &&
     (value.action === 'folder' || value.action === 'server' ||
-      value.action === 'local' || value.action === 'differ') &&
+      value.action === 'local' || value.action === 'differ' || value.action === 'remote') &&
     (value.stage === 'planned' || value.stage === 'local-renamed' || value.stage === 'local-linked' ||
       value.stage === 'conflict-linked' || value.stage === 'server-linked' || value.stage === 'done') &&
     typeof value.path === 'string' &&
@@ -549,7 +590,8 @@ function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
     (value.reservedPaths === undefined ||
       Array.isArray(value.reservedPaths) && value.reservedPaths.every((path) => typeof path === 'string')) &&
     (value.ordinal === undefined ||
-      typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1);
+      typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1) &&
+    (value.deferredKey === undefined || typeof value.deferredKey === 'string');
 }
 
 function isRetryCount(value: unknown): value is number {

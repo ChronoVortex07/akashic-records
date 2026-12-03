@@ -280,6 +280,17 @@ made both direct session-revocation and user-suspension cases fail. The mutation
 restored node broke the delete/restore scenario (1 of 8 live sync tests failed); generation-tracked node denials now
 retire only when they predate a successful validation, while a kick arriving during validation still wins. The
 unchanged final live gate passed all 8 sync tests.
+On 2026-12-03, milestone 2A final-review fix wave part 2a mounted nine isolated scratch mutations read-only over
+the plugin container. Removing the durable post-create upload hook failed 4 tree tests; omitting descendant node
+writes on a remote folder rename failed the descendant write-back test; adopting an occupied untracked path
+without its conflict-copy journal failed the local-survival test; recursively trashing a removed folder failed the
+attachment-preservation test; ignoring rename/move `name_taken`, `invalid_parent`, and rename/move `not_found`
+failed all 4 terminal-outcome tests; suppressing changed hooks failed the relist-replay and restore-content-hook
+tests; disabling exact-path competing-sync checks failed all 4 detection tests; allocating a fresh vault id on
+binding retry failed the pending-identity test; and removing vault-id journal filtering failed the cross-vault
+journal test. Every mutation exited 1 and lived only under `/tmp/akashic-fw2a-mutations`; none modified the working
+tree. The unchanged implementation passed 483 plugin tests, and the full plugin gate passed lint, typechecks,
+55 shared tests, 54 sync-server tests, build, packaging, and release checks.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

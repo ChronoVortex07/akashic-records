@@ -1,6 +1,6 @@
 import { nameKey } from '@akashic-records/sync-shared';
 
-import type { LocalEntry, VaultAdapter } from './adapter';
+import type { VaultAdapter } from './adapter';
 
 export type OtherSyncKind =
   | 'obsidian-sync'
@@ -22,32 +22,47 @@ export async function detectOtherSync(adapter: VaultAdapter): Promise<OtherSyncS
   const entries = await adapter.list();
   const result: OtherSyncSignal[] = [];
   const corePluginsPath = `${adapter.configDir}/core-plugins.json`;
-  const corePlugins = entryAt(entries, corePluginsPath);
-  if (corePlugins?.kind === 'file') {
+  if (await existsOrUnreadable(adapter, corePluginsPath, result)) {
     try {
-      if (await obsidianSyncEnabled(adapter, corePlugins.path)) {
-        result.push({ kind: 'obsidian-sync', path: corePlugins.path });
+      if (await obsidianSyncEnabled(adapter, corePluginsPath)) {
+        result.push({ kind: 'obsidian-sync', path: corePluginsPath });
       }
     } catch {
-      result.push({ kind: 'unreadable', path: corePlugins.path });
+      result.push({ kind: 'unreadable', path: corePluginsPath });
     }
   }
 
   for (const kind of ['remotely-save', 'obsidian-livesync'] as const) {
     const path = `${adapter.configDir}/plugins/${kind}`;
-    if (hasEntryAtOrBelow(entries, path)) result.push({ kind, path });
+    if (await existsOrUnreadable(adapter, path, result)) result.push({ kind, path });
   }
-  const stfolder = entryAt(entries, '.stfolder');
-  if (stfolder !== undefined) result.push({ kind: 'syncthing', path: stfolder.path });
-  const dropbox = entryAt(entries, '.dropbox');
-  if (dropbox !== undefined) result.push({ kind: 'dropbox', path: dropbox.path });
+  if (await existsOrUnreadable(adapter, '.stfolder', result)) {
+    result.push({ kind: 'syncthing', path: '.stfolder' });
+  }
+  if (await existsOrUnreadable(adapter, '.dropbox', result)) {
+    result.push({ kind: 'dropbox', path: '.dropbox' });
+  }
 
-  for (const entry of entries) {
-    if (entry.kind !== 'file') continue;
-    const name = entry.path.split('/').at(-1) ?? entry.path;
-    const key = nameKey(name);
-    if (key.endsWith('.icloud')) result.push({ kind: 'icloud-placeholder', path: entry.path });
+  const icloud = new Set(entries.filter((entry) => entry.kind === 'file')
+    .map((entry) => entry.path)
+    .filter(isIcloudPlaceholder));
+  const directories = new Set(['', ...entries.flatMap((entry) => entry.kind === 'folder'
+    ? [entry.path]
+    : [parentPath(entry.path)])]);
+  for (const directory of directories) {
+    try {
+      const listed = await adapter.listPath(directory);
+      for (const path of listed.files) {
+        if (isIcloudPlaceholder(path)) icloud.add(path);
+      }
+    } catch {
+      result.push({ kind: 'unreadable', path: directory });
+    }
   }
+  for (const path of [...icloud].sort((left, right) => left.localeCompare(right))) {
+    result.push({ kind: 'icloud-placeholder', path });
+  }
+
   for (const entry of entries) {
     const name = entry.path.split('/').at(-1) ?? entry.path;
     const key = nameKey(name);
@@ -56,6 +71,29 @@ export async function detectOtherSync(adapter: VaultAdapter): Promise<OtherSyncS
     }
   }
   return result;
+}
+
+async function existsOrUnreadable(
+  adapter: VaultAdapter,
+  path: string,
+  result: OtherSyncSignal[],
+): Promise<boolean> {
+  try {
+    return await adapter.pathExists(path);
+  } catch {
+    result.push({ kind: 'unreadable', path });
+    return false;
+  }
+}
+
+function isIcloudPlaceholder(path: string): boolean {
+  const name = path.split('/').at(-1) ?? path;
+  return nameKey(name).endsWith('.icloud');
+}
+
+function parentPath(path: string): string {
+  const slash = path.lastIndexOf('/');
+  return slash < 0 ? '' : path.slice(0, slash);
 }
 
 async function obsidianSyncEnabled(adapter: VaultAdapter, path: string): Promise<boolean> {
@@ -68,23 +106,6 @@ async function obsidianSyncEnabled(adapter: VaultAdapter, path: string): Promise
   }
   if (Array.isArray(parsed)) return parsed.includes('sync');
   return isRecord(parsed) && parsed.sync === true;
-}
-
-function entryAt(entries: readonly LocalEntry[], path: string): LocalEntry | undefined {
-  const key = pathKey(path);
-  return entries.find((entry) => pathKey(entry.path) === key);
-}
-
-function hasEntryAtOrBelow(entries: readonly LocalEntry[], path: string): boolean {
-  const parts = path.split('/').map(nameKey);
-  return entries.some((entry) => {
-    const candidate = entry.path.split('/').map(nameKey);
-    return candidate.length >= parts.length && parts.every((part, index) => candidate[index] === part);
-  });
-}
-
-function pathKey(path: string): string {
-  return JSON.stringify(path.split('/').map(nameKey));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

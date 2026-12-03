@@ -13,10 +13,12 @@ import type {
 import { childPath, classify, conflictCopyPath, pathKey, PathIndex } from './paths';
 import type {
   BindingConflictRetry,
+  BindingJournalEntry,
   DeferredRemote,
   LocalNode,
   LocalStore,
   PendingNameTakenRecovery,
+  PendingOperationCollision,
   PendingHook,
   QueuedOp,
   TreeMutation,
@@ -32,6 +34,7 @@ export interface DocHooks {
   noteCreatedLocally(nodeId: string): Promise<void>;
   noteChangedRemotely(nodeIds: string[]): Promise<void>;
   noteRemoved(nodeId: string): Promise<void>;
+  upload(nodeId: string): Promise<void>;
 }
 
 export interface TreeApi {
@@ -49,8 +52,8 @@ interface TreeSyncDeps {
 }
 
 interface LocalCreateOptions {
-  nodeId: string;
-  bindingConflict: BindingConflictRetry;
+  nodeId?: string;
+  bindingConflict?: BindingConflictRetry;
 }
 
 type AwaitCheckpoint = (completed: string) => void;
@@ -81,6 +84,10 @@ export class TreeSync {
     this.vaultId = deps.vaultId;
     this.deviceName = deps.deviceName;
     this.docs = deps.docs;
+  }
+
+  bindingVaultId(): string {
+    return this.vaultId;
   }
 
   /** Replays durable document work before starting queue and feed recovery. */
@@ -170,7 +177,7 @@ export class TreeSync {
       cursor,
     });
     await this.drainDeferred();
-    if ((await this.store.deferred()).length > 0) await this.flush();
+    if ((await this.store.deferred()).length > 0 || (await this.store.queued()).length > 0) await this.flush();
   }
 
   async applyRemote(events: FeedEvent[]): Promise<void> {
@@ -179,7 +186,13 @@ export class TreeSync {
       putDeferred: events.map((event) => deferredEvent(`direct:${event.seq}:${event.kind}:${event.node_id}`, event)),
     });
     await this.drainDeferred();
-    if ((await this.store.deferred()).length > 0) await this.flush();
+    if ((await this.store.deferred()).length > 0 || (await this.store.queued()).length > 0) await this.flush();
+  }
+
+  /** Binding has already classified an occupied local path, so it may be adopted deliberately. */
+  async linkBindingServer(node: NodeView, localSha256?: string): Promise<void> {
+    await this.ensureReady();
+    await this.applyUpsert(node, undefined, true, undefined, localSha256);
   }
 
   flush(afterAwait?: AwaitCheckpoint): Promise<void> {
@@ -220,9 +233,12 @@ export class TreeSync {
     if (deferred.length > 0) await this.store.mutate({ putDeferred: deferred });
 
     const remoteIds = new Set(snapshot.nodes.map((node) => node.id));
+    const missingIds = new Set([...this.localNodes.values()]
+      .filter((local) => !remoteIds.has(local.id) && !queuedIds.has(local.id))
+      .map((local) => local.id));
     for (const local of [...this.localNodes.values()]) {
-      if (remoteIds.has(local.id) || queuedIds.has(local.id)) continue;
-      if (await this.adapter.stat(local.path) !== null) await this.adapter.trash(local.path);
+      if (!missingIds.has(local.id) || local.parentId !== null && missingIds.has(local.parentId)) continue;
+      await this.removeTrackedEntries(local.id);
       await this.commitRemoval(local.id, undefined, true);
     }
   }
@@ -240,6 +256,7 @@ export class TreeSync {
   private async loadState(): Promise<void> {
     for (const node of await this.store.nodes()) this.applyNode(node);
     for (const status of await this.store.unsyncable()) this.unsyncableByPath.set(status.path, status);
+    await this.resumeRemoteConflicts();
   }
 
   private classifyLocal(path: string, kind: 'file' | 'folder'): 'note' | 'folder' | null {
@@ -296,7 +313,7 @@ export class TreeSync {
         retryCount: 0,
         originPath: node.path,
       };
-      if (isLeaf && options !== undefined) operation.bindingConflict = options.bindingConflict;
+      if (isLeaf && options?.bindingConflict !== undefined) operation.bindingConflict = options.bindingConflict;
       operations.push(operation);
     }
     if (nodes.length === 0) return null;
@@ -395,11 +412,17 @@ export class TreeSync {
       if (queued.length === 0) {
         this.clearRetry();
         await this.drainDeferred();
+        if ((await this.store.queued()).length > 0) continue;
         return;
       }
       const pendingRecovery = queued.find((operation) => operation.pendingNameTaken !== undefined);
       if (pendingRecovery !== undefined) {
         await this.resumeNameTakenRecovery(pendingRecovery, afterAwait);
+        continue;
+      }
+      const pendingCollision = queued.find((operation) => operation.pendingCollision !== undefined);
+      if (pendingCollision !== undefined) {
+        await this.resumeOperationCollision(pendingCollision, afterAwait);
         continue;
       }
       const batch = queued.slice(0, MAX_BATCH);
@@ -479,6 +502,15 @@ export class TreeSync {
       }
     }
 
+    if (result.status === 'name_taken' && (operation.type === 'rename' || operation.type === 'move')) {
+      if ((operation.retryCount ?? 0) < 1) {
+        await this.keepOperationConflictCopy(operation, afterAwait);
+      } else {
+        await this.resolveRejectedPlacement(operation, 'The server already has an item at that name');
+      }
+      return true;
+    }
+
     if (result.status === 'invalid_name') {
       const local = this.localNodes.get(operation.node_id);
       const path = operation.originPath ?? local?.path;
@@ -501,6 +533,14 @@ export class TreeSync {
       await this.commitRemoval(operation.node_id, operation.op_id, true);
       return true;
     }
+    if (result.status === 'not_found' && (operation.type === 'rename' || operation.type === 'move')) {
+      await this.recreateMissingNode(operation);
+      return true;
+    }
+    if (result.status === 'invalid_parent') {
+      await this.resolveRejectedPlacement(operation, 'The destination folder is no longer available');
+      return true;
+    }
     return false;
   }
 
@@ -520,13 +560,18 @@ export class TreeSync {
       return;
     }
     const local = await this.localFromView(node, path);
+    const hooks: PendingHook[] = operation.type === 'create' && node.kind === 'note'
+      ? [{ kind: 'upload', nodeId: node.id }]
+      : [];
     await this.store.mutate({
       putNodes: [local],
       dequeueOpIds: [operation.op_id],
       deleteUnsyncablePaths: operation.originPath === undefined ? [] : [operation.originPath],
+      putPendingHooks: hooks,
     });
     if (operation.originPath !== undefined) this.unsyncableByPath.delete(operation.originPath);
     this.applyNode(local);
+    if (hooks.length > 0) await this.replayPendingHooks();
   }
 
   private async resolveTerminalConflict(operation: QueuedOp, server: NodeView | null): Promise<void> {
@@ -737,6 +782,187 @@ export class TreeSync {
     afterAwait?.('conflict-tree-name-hook-replayed');
   }
 
+  private async keepOperationConflictCopy(
+    operation: QueuedOp,
+    afterAwait?: AwaitCheckpoint,
+  ): Promise<void> {
+    const local = this.localNodes.get(operation.node_id);
+    if (local === undefined) {
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      return;
+    }
+    const targetPath = await this.availableConflictPath(local.path, afterAwait);
+    const moved = this.repathedNodes(local.path, targetPath).map((candidate) => candidate.id === local.id
+      ? { ...candidate, name: baseName(targetPath) }
+      : candidate);
+    const recovery: QueuedOp = {
+      op_id: newId(),
+      type: 'rename',
+      node_id: operation.node_id,
+      name: baseName(targetPath),
+      expected_revision: operation.expected_revision,
+      retryCount: (operation.retryCount ?? 0) + 1,
+      originPath: targetPath,
+      pendingCollision: {
+        fromPath: local.path,
+        stage: 'rename-planned',
+        ...(operation.type === 'move'
+          ? { followupParentId: operation.parent_id ?? null }
+          : {}),
+      },
+    };
+    await this.store.mutate({
+      putNodes: moved,
+      dequeueOpIds: [operation.op_id],
+      enqueueOps: [recovery],
+    });
+    for (const candidate of moved) this.applyNode(candidate);
+    await this.resumeOperationCollision(recovery, afterAwait);
+  }
+
+  private async resumeOperationCollision(
+    operation: QueuedOp,
+    afterAwait?: AwaitCheckpoint,
+  ): Promise<void> {
+    let active = operation;
+    let pending = requirePendingCollision(active);
+    const local = this.localNodes.get(active.node_id);
+    if (local === undefined) throw new Error(`Missing local item for operation collision: ${active.node_id}`);
+
+    if (pending.stage === 'rename-planned') {
+      const source = await this.adapter.stat(pending.fromPath);
+      afterAwait?.('operation-collision-source-checked');
+      const target = await this.adapter.stat(local.path);
+      afterAwait?.('operation-collision-target-checked');
+      if (target === null) {
+        if (source === null) throw new Error(`Could not recover local item: ${pending.fromPath}`);
+        await this.adapter.rename(pending.fromPath, local.path);
+        afterAwait?.('operation-collision-local-renamed');
+      } else if (source !== null) {
+        throw new Error(`Conflict-copy path became occupied: ${local.path}`);
+      }
+      const recorded: QueuedOp = {
+        ...active,
+        op_id: newId(),
+        pendingCollision: { ...pending, stage: 'local-renamed' },
+      };
+      await this.store.mutate({
+        dequeueOpIds: [active.op_id],
+        enqueueOps: [recorded],
+      });
+      active = recorded;
+      pending = requirePendingCollision(active);
+    }
+
+    const retry: QueuedOp = {
+      op_id: newId(),
+      type: 'rename',
+      node_id: active.node_id,
+      name: active.name,
+      expected_revision: active.expected_revision,
+      retryCount: active.retryCount,
+      originPath: active.originPath,
+    };
+    const operations = [retry];
+    if (pending.followupParentId !== undefined) {
+      operations.push({
+        op_id: newId(),
+        type: 'move',
+        node_id: active.node_id,
+        parent_id: pending.followupParentId,
+        retryCount: active.retryCount,
+        originPath: active.originPath,
+      });
+    }
+    await this.store.mutate({
+      dequeueOpIds: [active.op_id],
+      enqueueOps: operations,
+    });
+  }
+
+  private async resolveRejectedPlacement(operation: QueuedOp, reason: string): Promise<void> {
+    let server: NodeView | null = null;
+    try {
+      server = (await this.api.getTree(this.vaultId)).nodes
+        .find((candidate) => candidate.id === operation.node_id) ?? null;
+    } catch {
+      this.scheduleRetry();
+      throw new Error('Could not reconcile the rejected tree operation');
+    }
+    if (server !== null) {
+      await this.resolveTerminalConflict(operation, server);
+      return;
+    }
+    const local = this.localNodes.get(operation.node_id);
+    const path = operation.originPath ?? local?.path ?? operation.node_id;
+    const status: UnsyncableRecord = {
+      path,
+      reason,
+      nodeId: operation.node_id,
+      kind: local?.kind ?? operation.kind ?? 'file',
+    };
+    await this.store.mutate({ dequeueOpIds: [operation.op_id], putUnsyncable: [status] });
+    this.unsyncableByPath.set(status.path, status);
+  }
+
+  private async recreateMissingNode(operation: QueuedOp): Promise<void> {
+    const missing = this.localNodes.get(operation.node_id);
+    if (missing === undefined) {
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      return;
+    }
+    const replacement: LocalNode = {
+      ...missing,
+      id: newId(),
+      revision: 1,
+      syncedSha256: null,
+    };
+    const children = [...this.localNodes.values()]
+      .filter((node) => node.parentId === missing.id)
+      .map((node) => ({ ...node, parentId: replacement.id }));
+    const queued = await this.store.queued();
+    const obsolete = queued.filter((candidate) => candidate.node_id === missing.id ||
+      candidate.parent_id === missing.id);
+    const reparented = obsolete
+      .filter((candidate) => candidate.node_id !== missing.id && candidate.parent_id === missing.id)
+      .map((candidate) => ({ ...candidate, op_id: newId(), parent_id: replacement.id }));
+    const create: QueuedOp = {
+      op_id: newId(),
+      type: 'create',
+      node_id: replacement.id,
+      parent_id: replacement.parentId,
+      name: replacement.name,
+      kind: replacement.kind,
+      retryCount: 0,
+      originPath: replacement.path,
+    };
+    const status: UnsyncableRecord = {
+      path: replacement.path,
+      reason: 'The server item was missing; the local item is being re-created',
+      nodeId: replacement.id,
+      kind: replacement.kind,
+    };
+    const hooks: PendingHook[] = missing.kind === 'note'
+      ? [
+          { kind: 'noteCreatedLocally', nodeId: replacement.id },
+          { kind: 'noteRemoved', nodeId: missing.id },
+        ]
+      : [];
+    await this.store.mutate({
+      putNodes: [replacement, ...children],
+      deleteNodeIds: [missing.id],
+      dequeueOpIds: obsolete.map((candidate) => candidate.op_id),
+      enqueueOps: [create, ...reparented],
+      putUnsyncable: [status],
+      putPendingHooks: hooks,
+    });
+    this.deleteNode(missing.id);
+    this.applyNode(replacement);
+    for (const child of children) this.applyNode(child);
+    this.unsyncableByPath.set(status.path, status);
+    await this.replayPendingHooks();
+  }
+
   private async availableConflictPath(
     path: string,
     afterAwait?: AwaitCheckpoint,
@@ -802,9 +1028,7 @@ export class TreeSync {
     }
     if (event.kind === 'node.removed') {
       const local = this.localNodes.get(event.node_id);
-      if (local !== undefined && await this.adapter.stat(local.path) !== null) {
-        await this.adapter.trash(local.path);
-      }
+      if (local !== undefined) await this.removeTrackedEntries(local.id);
       await this.commitRemoval(event.node_id, undefined, true, record.key);
       return;
     }
@@ -820,6 +1044,7 @@ export class TreeSync {
     deferredKey?: string,
     force = false,
     knownPaths?: Set<string>,
+    adoptedSha256?: string,
   ): Promise<void> {
     const existing = this.localNodes.get(node.id);
     if (!force && existing !== undefined && node.revision <= existing.revision) {
@@ -828,29 +1053,172 @@ export class TreeSync {
     }
     const desiredPath = this.pathForNode(node);
     if (desiredPath === null) return;
+    let repathed: LocalNode[] = [];
+    let contentMissing = false;
     if (existing !== undefined && existing.path !== desiredPath) {
       const sourceExists = knownPaths?.has(existing.path) ?? await this.adapter.stat(existing.path) !== null;
       const targetExists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
       if (sourceExists && (!targetExists || nameKey(existing.path) === nameKey(desiredPath))) {
         await this.adapter.rename(existing.path, desiredPath);
-        knownPaths?.delete(existing.path);
+        for (const path of [...(knownPaths ?? [])]) {
+          if (path === existing.path || path.startsWith(`${existing.path}/`)) {
+            knownPaths?.delete(path);
+            knownPaths?.add(`${desiredPath}${path.slice(existing.path.length)}`);
+          }
+        }
+        repathed = this.repathedNodes(existing.path, desiredPath)
+          .filter((candidate) => candidate.id !== existing.id);
+      } else if (!sourceExists && targetExists) {
+        repathed = this.repathedNodes(existing.path, desiredPath)
+          .filter((candidate) => candidate.id !== existing.id);
+      } else if (!sourceExists) {
+        contentMissing = node.kind === 'note';
+        await this.createRemoteEntry(node.kind, desiredPath);
         knownPaths?.add(desiredPath);
+        repathed = this.repathedNodes(existing.path, desiredPath)
+          .filter((candidate) => candidate.id !== existing.id);
       } else if (sourceExists && targetExists) {
         return;
       }
-    } else if (existing === undefined) {
+    } else if (existing !== undefined) {
       const exists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
       if (!exists) {
+        contentMissing = node.kind === 'note';
+        await this.createRemoteEntry(node.kind, desiredPath);
+        knownPaths?.add(desiredPath);
+      }
+    } else if (existing === undefined) {
+      const exists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
+      if (exists && node.kind === 'note' && adoptedSha256 === undefined) {
+        await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
+        return;
+      }
+      if (!exists) {
+        contentMissing = node.kind === 'note';
         await this.createRemoteEntry(node.kind, desiredPath);
         knownPaths?.add(desiredPath);
       }
     }
     const local = await this.localFromView(node, desiredPath);
-    const mutation: TreeMutation = { putNodes: [local] };
+    const previousHash = existing?.syncedSha256 ?? adoptedSha256 ?? null;
+    const hooks: PendingHook[] = node.kind === 'note' &&
+      (contentMissing || node.text_sha256 !== previousHash)
+      ? [{ kind: 'noteChangedRemotely', nodeId: node.id }]
+      : [];
+    const mutation: TreeMutation = { putNodes: [local, ...repathed], putPendingHooks: hooks };
     if (deferredKey !== undefined) mutation.deleteDeferredKeys = [deferredKey];
     await this.store.mutate(mutation);
     this.applyNode(local);
+    for (const descendant of repathed) this.applyNode(descendant);
     this.removedHooks.delete(node.id);
+    if (hooks.length > 0) await this.replayPendingHooks();
+  }
+
+  private async preserveRemoteCreateConflict(
+    node: NodeView,
+    path: string,
+    deferredKey?: string,
+  ): Promise<void> {
+    const reservedPaths = [...this.localNodes.values()].map((local) => local.path);
+    const reserved = new Set(reservedPaths.map(pathKey));
+    let ordinal = 1;
+    let conflictPath = conflictCopyPath(path, this.deviceName, ordinal);
+    while (reserved.has(pathKey(conflictPath)) || await this.adapter.stat(conflictPath) !== null) {
+      ordinal++;
+      conflictPath = conflictCopyPath(path, this.deviceName, ordinal);
+    }
+    const journal: BindingJournalEntry = {
+      id: `${this.vaultId}:remote:${node.id}`,
+      vaultId: this.vaultId,
+      action: 'remote',
+      stage: 'planned',
+      path,
+      nodeId: node.id,
+      kind: node.kind,
+      node: { ...node },
+      conflictPath,
+      conflictNodeId: newId(),
+      deviceLabel: this.deviceName,
+      reservedPaths,
+      ordinal,
+      ...(deferredKey === undefined ? {} : { deferredKey }),
+    };
+    await this.store.mutate({ putBindingJournal: [journal] });
+    await this.resumeRemoteConflict(journal);
+  }
+
+  private async resumeRemoteConflicts(): Promise<void> {
+    const journals = (await this.store.bindingJournal())
+      .filter((journal) => journal.vaultId === this.vaultId && journal.action === 'remote');
+    for (const journal of journals) await this.resumeRemoteConflict(journal);
+  }
+
+  private async resumeRemoteConflict(initial: BindingJournalEntry): Promise<void> {
+    let journal = requireRemoteConflict(initial);
+    if (journal.stage === 'planned') {
+      const source = await this.adapter.stat(journal.path);
+      const target = await this.adapter.stat(journal.conflictPath);
+      if (target === null) {
+        if (source === null) throw new Error(`Could not recover occupied local note: ${journal.path}`);
+        await this.adapter.rename(journal.path, journal.conflictPath);
+      } else if (source !== null) {
+        throw new Error(`Conflict-copy path became occupied: ${journal.conflictPath}`);
+      }
+      journal = requireRemoteConflict({ ...journal, stage: 'local-renamed' });
+      await this.store.mutate({ putBindingJournal: [journal] });
+    }
+
+    if (journal.stage === 'local-renamed') {
+      if (!this.localNodes.has(journal.conflictNodeId)) {
+        const linked = await this.createLocal(journal.conflictPath, 'note', {
+          nodeId: journal.conflictNodeId,
+        });
+        if (linked === null) throw new Error(`Could not preserve occupied local note: ${journal.path}`);
+      }
+      journal = requireRemoteConflict({ ...journal, stage: 'conflict-linked' });
+      await this.store.mutate({ putBindingJournal: [journal] });
+    }
+
+    if (journal.stage === 'conflict-linked') {
+      if (await this.adapter.stat(journal.path) === null) {
+        await this.createRemoteEntry(journal.node.kind, journal.path);
+      }
+      const local = await this.localFromView(journal.node, journal.path);
+      const hook: PendingHook = { kind: 'noteChangedRemotely', nodeId: journal.node.id };
+      await this.store.mutate({
+        putNodes: [local],
+        deleteBindingJournalIds: [journal.id],
+        deleteDeferredKeys: journal.deferredKey === undefined ? [] : [journal.deferredKey],
+        putPendingHooks: [hook],
+      });
+      this.applyNode(local);
+      this.removedHooks.delete(local.id);
+      await this.replayPendingHooks();
+    }
+  }
+
+  private async removeTrackedEntries(nodeId: string): Promise<void> {
+    const nodes = [...this.subtreeIds(nodeId)]
+      .map((id) => this.localNodes.get(id))
+      .filter((node): node is LocalNode => node !== undefined);
+    const notes = nodes.filter((node) => node.kind === 'note')
+      .sort((left, right) => right.path.length - left.path.length);
+    for (const note of notes) {
+      if (await this.adapter.stat(note.path) !== null) await this.adapter.trash(note.path);
+    }
+    const folders = nodes.filter((node) => node.kind === 'folder')
+      .sort((left, right) => right.path.length - left.path.length);
+    for (const folder of folders) {
+      if (await this.adapter.stat(folder.path) === null) continue;
+      let empty = false;
+      try {
+        const listing = await this.adapter.listPath(folder.path);
+        empty = listing.files.length === 0 && listing.folders.length === 0;
+      } catch {
+        empty = false;
+      }
+      if (empty) await this.adapter.trash(folder.path);
+    }
   }
 
   private async commitRemoval(
@@ -901,6 +1269,8 @@ export class TreeSync {
             await this.docs.noteCreatedLocally(hook.nodeId);
           } else if (hook.kind === 'noteChangedRemotely') {
             await this.docs.noteChangedRemotely([hook.nodeId]);
+          } else if (hook.kind === 'upload') {
+            await this.docs.upload(hook.nodeId);
           } else {
             this.removedHooks.add(hook.nodeId);
             await this.docs.noteRemoved(hook.nodeId);
@@ -1059,6 +1429,7 @@ function wireOperation(operation: QueuedOp): TreeOp {
     originPath: _originPath,
     bindingConflict: _bindingConflict,
     pendingNameTaken: _pendingNameTaken,
+    pendingCollision: _pendingCollision,
     ...wire
   } = operation;
   return wire;
@@ -1069,6 +1440,28 @@ function requirePendingNameTaken(operation: QueuedOp): PendingNameTakenRecovery 
     throw new Error(`Queued operation has no name-collision recovery: ${operation.op_id}`);
   }
   return operation.pendingNameTaken;
+}
+
+function requirePendingCollision(operation: QueuedOp): PendingOperationCollision {
+  if (operation.pendingCollision === undefined) {
+    throw new Error(`Queued operation has no collision recovery: ${operation.op_id}`);
+  }
+  return operation.pendingCollision;
+}
+
+type RemoteConflictJournal = BindingJournalEntry & {
+  action: 'remote';
+  node: NodeView;
+  conflictPath: string;
+  conflictNodeId: string;
+};
+
+function requireRemoteConflict(journal: BindingJournalEntry): RemoteConflictJournal {
+  if (journal.action !== 'remote' || journal.node === undefined || journal.node.kind !== 'note' ||
+      journal.conflictPath === undefined || journal.conflictNodeId === undefined) {
+    throw new Error(`Remote conflict journal is incomplete for ${journal.path}`);
+  }
+  return journal as RemoteConflictJournal;
 }
 
 async function treeCheckpoint<T>(

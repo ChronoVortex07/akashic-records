@@ -234,6 +234,10 @@ export class DocManager implements DocHooks {
     await Promise.all([...new Set(nodeIds)].map((nodeId) => this.attach(nodeId, 'once')));
   }
 
+  async upload(nodeId: string): Promise<void> {
+    await this.attach(nodeId, 'once');
+  }
+
   async noteRemoved(nodeId: string): Promise<void> {
     this.ensureActive();
     await this.startup;

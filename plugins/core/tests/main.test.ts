@@ -7,6 +7,7 @@ import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import * as syncStore from '../src/sync/store';
+import type { Binding } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
@@ -129,14 +130,16 @@ describe('plugin account wiring', () => {
       bind: vi.fn(() => binding.promise),
       getStatus: () => ({ state: 'error' as const, queued: 0, notSynced: [], lastError: 'offline' }),
     };
-    const createVault = vi.fn(async () => ({
-      vault: { id: '33333333333333333333333333333333', name: 'New vault', role: 'owner' as const },
+    const createVault = vi.fn(async (id: string, name: string) => ({
+      vault: { id, name, role: 'owner' as const },
     }));
     Object.assign(plugin as unknown as Record<string, unknown>, {
       sessions: { getState: () => signedIn },
       syncEngine: engine,
       syncStore: {
         getBinding: vi.fn(async () => null),
+        getPendingBinding: vi.fn(async () => null),
+        setPendingBinding: vi.fn(async () => undefined),
         clear: vi.fn(async () => undefined),
         nodes: vi.fn(async () => []),
       },
@@ -162,9 +165,64 @@ describe('plugin account wiring', () => {
     await expect(first).resolves.toEqual({ connected: false });
     expect(plugin.getSyncSectionState()).toMatchObject({
       kind: 'bound',
-      binding: { vaultId: '33333333333333333333333333333333' },
+      binding: { vaultId: createVault.mock.calls[0]![0] },
       status: { state: 'error' },
     });
+  });
+
+  it('reuses one pending server-vault identity after an interrupted binding retry', async () => {
+    const { plugin } = setup();
+    const signedIn = {
+      kind: 'signed_in' as const,
+      user: USER,
+      deviceSessionId: '11111111111111111111111111111111',
+      deviceName: 'Linux desktop',
+    };
+    let pending: Binding | null = null;
+    const bind = vi.fn()
+      .mockRejectedValueOnce(new Error('interrupted after local mutation'))
+      .mockResolvedValueOnce({ committed: true, connected: true });
+    const createdVaultIds = new Set<string>();
+    const createVault = vi.fn(async (id: string, name: string) => {
+      createdVaultIds.add(id);
+      return { vault: { id, name, role: 'owner' as const } };
+    });
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      sessions: { getState: () => signedIn },
+      syncEngine: {
+        bind,
+        getStatus: () => ({ state: 'starting' as const, queued: 0, notSynced: [] }),
+      },
+      syncStore: {
+        getBinding: vi.fn(async () => null),
+        getPendingBinding: vi.fn(async () => pending),
+        setPendingBinding: vi.fn(async (binding: Binding | null) => {
+          pending = binding;
+        }),
+        clear: vi.fn(async () => undefined),
+        nodes: vi.fn(async () => []),
+      },
+      createSyncApi: vi.fn(() => ({ createVault })),
+    });
+    const preview = {
+      target: { kind: 'new' as const, name: 'Retry vault' },
+      plan: {
+        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+      },
+      localNotePaths: [],
+    };
+
+    await expect(plugin.startBinding(preview, false, vi.fn()))
+      .rejects.toThrow('interrupted after local mutation');
+    const pendingAfterFailure = pending;
+    await expect(plugin.startBinding(preview, false, vi.fn())).resolves.toEqual({ connected: true });
+
+    expect(pendingAfterFailure).not.toBeNull();
+    expect(createVault).toHaveBeenCalledTimes(2);
+    expect(createVault.mock.calls[0]![0]).toBe(createVault.mock.calls[1]![0]);
+    expect(createdVaultIds).toHaveLength(1);
+    expect(bind.mock.calls[0]![0]).toEqual(bind.mock.calls[1]![0]);
+    expect(pending).toBeNull();
   });
 
   it('closes tracked sync modals immediately on sign-out', async () => {

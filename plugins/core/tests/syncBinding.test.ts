@@ -150,6 +150,39 @@ describe('binding plan', () => {
 });
 
 describe('binding import', () => {
+  it('does not replay a binding journal that belongs to another vault', async () => {
+    const server = await makeServer();
+    const adapter = new MemoryVault();
+    const engine = await makeEngine(server, adapter, new MemoryTreeApi(server), 'Phone');
+    const otherVaultId = '81818181818181818181818181818181';
+    await engine.store.mutate({
+      putBindingJournal: [{
+        id: `${otherVaultId}:local:${JSON.stringify(['ghost.md'])}`,
+        vaultId: otherVaultId,
+        action: 'local',
+        stage: 'planned',
+        path: 'Ghost.md',
+        kind: 'note',
+      }],
+    });
+    const emptyPlan: BindingPlan = {
+      identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+    };
+
+    await expect(collect(applyBinding(emptyPlan, {
+      tree: engine.tree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: 'Phone',
+    }))).resolves.toEqual([]);
+
+    expect(await engine.store.bindingJournal()).toEqual([
+      expect.objectContaining({ vaultId: otherVaultId, path: 'Ghost.md', stage: 'planned' }),
+    ]);
+    expect(adapter.calls).toEqual([]);
+  });
+
   it('imports every category without deletion, keeps both differing texts, and is a no-op when repeated', async () => {
     const server = await makeServer();
     const sameHash = await sha256('same');
@@ -571,6 +604,27 @@ describe('other sync detection', () => {
       path: '.obsidian/core-plugins.json',
     });
     await expect(detectOtherSync(disabled)).resolves.toEqual([]);
+  });
+
+  it('detects exact hidden markers that are absent from the loaded-file listing', async () => {
+    const adapter = new MemoryVault({}, '.obsidian', {
+      '.obsidian/core-plugins.json': JSON.stringify({ sync: true }),
+      '.obsidian/plugins/remotely-save/main.js': '',
+      '.obsidian/plugins/obsidian-livesync/main.js': '',
+      '.stfolder': '',
+      '.dropbox': '',
+      '.Hidden.md.icloud': '',
+    });
+
+    expect(await adapter.list()).toEqual([]);
+    expect(await detectOtherSync(adapter)).toEqual([
+      { kind: 'obsidian-sync', path: '.obsidian/core-plugins.json' },
+      { kind: 'remotely-save', path: '.obsidian/plugins/remotely-save' },
+      { kind: 'obsidian-livesync', path: '.obsidian/plugins/obsidian-livesync' },
+      { kind: 'syncthing', path: '.stfolder' },
+      { kind: 'dropbox', path: '.dropbox' },
+      { kind: 'icloud-placeholder', path: '.Hidden.md.icloud' },
+    ]);
   });
 
   it('reports an unreadable core-plugin file but treats malformed JSON as not enabled', async () => {

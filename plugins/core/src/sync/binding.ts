@@ -77,7 +77,7 @@ interface ResolvedServerNode {
 }
 
 interface BindingWork {
-  action: BindingJournalAction;
+  action: Exclude<BindingJournalAction, 'remote'>;
   entry: BindingPath;
 }
 
@@ -205,9 +205,11 @@ export async function* applyBinding(
   plan: BindingPlan,
   deps: ApplyBindingDeps,
 ): AsyncIterable<BindingProgress> {
-  const persisted = await deps.store.bindingJournal();
+  const vaultId = deps.tree.bindingVaultId();
+  const persisted = (await deps.store.bindingJournal())
+    .filter((journal) => journal.vaultId === vaultId && journal.action !== 'remote');
   const current = planWork(plan);
-  const currentIds = new Set(current.map((work) => journalId(work.entry)));
+  const currentIds = new Set(current.map((work) => journalId(vaultId, work.entry)));
   const workById = new Map<string, BindingWork>();
   for (const journal of persisted) {
     if (journal.stage !== 'done' || currentIds.has(journal.id)) {
@@ -215,7 +217,7 @@ export async function* applyBinding(
     }
   }
   for (const work of current) {
-    const id = journalId(work.entry);
+    const id = journalId(vaultId, work.entry);
     if (!workById.has(id)) workById.set(id, work);
   }
   const work = [...workById.values()].sort((left, right) =>
@@ -224,7 +226,7 @@ export async function* applyBinding(
   let done = 0;
 
   for (const item of work) {
-    let journal = persisted.find(({ id }) => id === journalId(item.entry));
+    let journal = persisted.find(({ id }) => id === journalId(vaultId, item.entry));
     if (journal === undefined) {
       journal = await createJournal(item, reservedPaths, deps);
     }
@@ -244,7 +246,8 @@ async function createJournal(
 ): Promise<BindingJournalEntry> {
   const entry = work.entry;
   let journal: BindingJournalEntry = {
-    id: journalId(entry),
+    id: journalId(deps.tree.bindingVaultId(), entry),
+    vaultId: deps.tree.bindingVaultId(),
     action: work.action,
     stage: 'planned',
     path: entry.path,
@@ -367,12 +370,7 @@ async function importLocalNote(entry: BindingPath, deps: ApplyBindingDeps): Prom
 
 async function importServerNode(tree: TreeSync, entry: BindingPath): Promise<void> {
   const node = requireServerNode(entry);
-  await tree.applyRemote([{
-    seq: node.revision,
-    kind: 'node.upsert',
-    node_id: node.id,
-    node,
-  }]);
+  await tree.linkBindingServer(node, entry.sha256);
 }
 
 async function importServerEntry(entry: BindingPath, deps: ApplyBindingDeps): Promise<void> {
@@ -467,11 +465,13 @@ function bindingPaths(plan: BindingPlan, journals: readonly BindingJournalEntry[
   return [...paths];
 }
 
-function journalId(entry: BindingPath): string {
-  return entry.nodeId === undefined ? `local:${pathKey(entry.path)}` : `server:${entry.nodeId}`;
+function journalId(vaultId: string, entry: BindingPath): string {
+  const workId = entry.nodeId === undefined ? `local:${pathKey(entry.path)}` : `server:${entry.nodeId}`;
+  return `${vaultId}:${workId}`;
 }
 
 function journalWork(journal: BindingJournalEntry): BindingWork {
+  if (journal.action === 'remote') throw new Error('Remote tree work is not binding work');
   return { action: journal.action, entry: journalPath(journal) };
 }
 

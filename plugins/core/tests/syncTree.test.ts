@@ -40,6 +40,7 @@ class RecordingDocs implements DocHooks {
   readonly created: string[] = [];
   readonly changed: string[][] = [];
   readonly removed: string[] = [];
+  readonly uploads: string[] = [];
 
   async noteCreatedLocally(nodeId: string): Promise<void> {
     this.created.push(nodeId);
@@ -51,6 +52,10 @@ class RecordingDocs implements DocHooks {
 
   async noteRemoved(nodeId: string): Promise<void> {
     this.removed.push(nodeId);
+  }
+
+  async upload(nodeId: string): Promise<void> {
+    this.uploads.push(nodeId);
   }
 }
 
@@ -122,6 +127,38 @@ describe('TreeSync local operation queue', () => {
     expect(calls[1]).toEqual(calls[0]);
     expect(await store.queued()).toEqual([]);
     expect(docs.created).toEqual([queued[0]!.node_id]);
+    expect(docs.uploads).toEqual([queued[0]!.node_id]);
+  });
+
+  it('keeps the post-create upload hook durable and replays it after restart', async () => {
+    const idb = new IDBFactory();
+    const databaseName = 'tree-sync-upload-hook-restart';
+    const firstStore = await openLocalStore(databaseName, idb);
+    const adapter = new MemoryVault({ 'Closed.md': 'closed note text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: ops.map((operation) => okFor(operation)),
+      })),
+    };
+    const failingDocs = new RecordingDocs();
+    failingDocs.upload = vi.fn(async () => {
+      throw new Error('upload unavailable');
+    });
+    const first = makeTree(api, firstStore, adapter, failingDocs).tree;
+
+    await expect(first.onLocalChange({ type: 'create', path: 'Closed.md', kind: 'file' }))
+      .rejects.toThrow('upload unavailable');
+    const created = (await firstStore.nodes()).find((node) => node.path === 'Closed.md')!;
+    expect(await firstStore.queued()).toEqual([]);
+    expect(await firstStore.pendingHooks()).toEqual([{ kind: 'upload', nodeId: created.id }]);
+
+    const reopened = await openLocalStore(databaseName, idb);
+    const replayed = new RecordingDocs();
+    await makeTree(api, reopened, adapter, replayed).tree.start();
+
+    expect(replayed.uploads).toEqual([created.id]);
+    expect(await reopened.pendingHooks()).toEqual([]);
   });
 
   it('case-only rename round trips', async () => {
@@ -298,6 +335,181 @@ describe('TreeSync local operation queue', () => {
     expect(await store.queued()).toEqual([]);
   });
 
+  it('renames an offline rename collision to a conflict copy and retries once', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [localNode({ name: 'Before.md', path: 'Before.md' })] });
+    const adapter = new MemoryVault({ 'Before.md': 'local text' });
+    await adapter.rename('Before.md', 'Taken.md');
+    const sent: TreeOp[] = [];
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [view({ name: 'Before.md' })] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => {
+        sent.push(...ops);
+        return {
+          results: ops.map((op) => sent.length === 1
+            ? { op_id: op.op_id, status: 'name_taken' as const, node: view({ id: COLLISION_ID, name: 'Taken.md' }) }
+            : { op_id: op.op_id, status: 'ok' as const, node: view({ name: op.name ?? 'Before.md', revision: 2 }) }),
+        };
+      }),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.onLocalChange({ type: 'rename', oldPath: 'Before.md', path: 'Taken.md', kind: 'file' });
+
+    expect(sent.map((operation) => operation.name)).toEqual(['Taken.md', 'Taken (from Phone).md']);
+    expect(await adapter.readText('Taken (from Phone).md')).toBe('local text');
+    expect(await adapter.stat('Taken.md')).toBeNull();
+    expect(await store.queued()).toEqual([]);
+  });
+
+  it('turns an offline move collision into a server rename followed by the move', async () => {
+    const from = localNode({ id: FOLDER_ID, name: 'From', kind: 'folder', path: 'From', mtime: 0, size: 0 });
+    const to = localNode({ id: SERVER_FOLDER_ID, name: 'To', kind: 'folder', path: 'To', mtime: 0, size: 0 });
+    const note = localNode({ parentId: FOLDER_ID, path: 'From/Note.md' });
+    const store = await makeStore();
+    await store.mutate({ putNodes: [from, to, note] });
+    const adapter = new MemoryVault({ 'From/Note.md': 'local text', 'To/keep.pdf': 'attachment' });
+    await adapter.rename('From/Note.md', 'To/Note.md');
+    const batches: TreeOp[][] = [];
+    let serverName = 'Note.md';
+    let serverParent = FOLDER_ID;
+    let revision = 1;
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => {
+        batches.push(ops);
+        if (batches.length === 1) {
+          return { results: [{
+            op_id: ops[0]!.op_id,
+            status: 'name_taken' as const,
+            node: view({ id: COLLISION_ID, parent_id: SERVER_FOLDER_ID }),
+          }] };
+        }
+        return { results: ops.map((op) => {
+          if (op.type === 'rename') serverName = op.name!;
+          if (op.type === 'move') serverParent = op.parent_id!;
+          return {
+            op_id: op.op_id,
+            status: 'ok' as const,
+            node: view({ name: serverName, parent_id: serverParent, revision: ++revision }),
+          };
+        }) };
+      }),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.onLocalChange({ type: 'rename', oldPath: 'From/Note.md', path: 'To/Note.md', kind: 'file' });
+
+    expect(batches[1]?.map((operation) => operation.type)).toEqual(['rename', 'move']);
+    expect(batches[1]?.[0]?.name).toBe('Note (from Phone).md');
+    expect(batches[1]?.[1]?.parent_id).toBe(SERVER_FOLDER_ID);
+    expect(await adapter.readText('To/Note (from Phone).md')).toBe('local text');
+    expect(await store.queued()).toEqual([]);
+  });
+
+  it('dequeues invalid_parent, adopts the server placement and leaves a visible note', async () => {
+    const store = await makeStore();
+    await store.mutate({
+      putNodes: [localNode({ name: 'Note.md', path: 'Missing/Note.md' })],
+      enqueueOps: [{
+        op_id: 'abababababababababababababababab',
+        type: 'move',
+        node_id: NOTE_ID,
+        parent_id: FOLDER_ID,
+        expected_revision: 1,
+        originPath: 'Missing/Note.md',
+      }],
+    });
+    const adapter = new MemoryVault({ 'Missing/Note.md': 'local text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 1, nodes: [view()] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: [{ op_id: ops[0]!.op_id, status: 'invalid_parent' as const, node: null }],
+      })),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.flush();
+
+    expect(await store.queued()).toEqual([]);
+    expect(await adapter.readText('Note.md')).toBe('local text');
+    expect(await store.unsyncable()).toContainEqual(expect.objectContaining({
+      path: 'Note.md',
+      nodeId: NOTE_ID,
+    }));
+  });
+
+  it('re-creates a rename whose server node disappeared and unblocks its removal event', async () => {
+    const store = await makeStore();
+    await store.mutate({
+      putNodes: [localNode({ name: 'Mine.md', path: 'Mine.md' })],
+      enqueueOps: [{
+        op_id: 'acacacacacacacacacacacacacacacac',
+        type: 'rename',
+        node_id: NOTE_ID,
+        name: 'Mine.md',
+        expected_revision: 1,
+        originPath: 'Mine.md',
+      }],
+      putDeferred: [{
+        key: 'feed:2',
+        event: { seq: 2, kind: 'node.removed', node_id: NOTE_ID, node: null },
+      }],
+    });
+    const adapter = new MemoryVault({ 'Mine.md': 'local text' });
+    let first = true;
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: ops.map((op) => {
+          if (first) {
+            first = false;
+            return { op_id: op.op_id, status: 'not_found' as const, node: null };
+          }
+          return okFor(op);
+        }),
+      })),
+    };
+    const { tree, docs } = makeTree(api, store, adapter);
+
+    await tree.flush();
+
+    const nodes = await store.nodes();
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]).toMatchObject({ path: 'Mine.md', kind: 'note' });
+    expect(nodes[0]!.id).not.toBe(NOTE_ID);
+    expect(await adapter.readText('Mine.md')).toBe('local text');
+    expect(await store.queued()).toEqual([]);
+    expect(await store.deferred()).toEqual([]);
+    expect(docs.created).toContain(nodes[0]!.id);
+    expect(docs.uploads).toContain(nodes[0]!.id);
+  });
+
+  it('drops a delete that the server already considers absent', async () => {
+    const store = await makeStore();
+    await store.mutate({
+      putNodes: [localNode()],
+      enqueueOps: [{
+        op_id: 'adadadadadadadadadadadadadadadad',
+        type: 'delete',
+        node_id: NOTE_ID,
+        expected_revision: 1,
+      }],
+    });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: [{ op_id: ops[0]!.op_id, status: 'not_found' as const, node: null }],
+      })),
+    };
+    const { tree } = makeTree(api, store, new MemoryVault());
+
+    await tree.flush();
+
+    expect(await store.queued()).toEqual([]);
+    expect(await store.nodes()).toEqual([]);
+  });
+
   it('sends at most 100 persisted operations per request and preserves order', async () => {
     const store = await makeStore();
     for (let index = 0; index < 101; index++) {
@@ -428,6 +640,114 @@ describe('TreeSync local operation queue', () => {
 });
 
 describe('TreeSync remote reconciliation', () => {
+  it('preserves an occupied untracked note before adopting a remote create and uploads the copy', async () => {
+    const store = await makeStore();
+    const adapter = new MemoryVault({ 'Note.md': 'local-only text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: ops.map((operation) => okFor(operation)),
+      })),
+    };
+    const { tree, docs } = makeTree(api, store, adapter);
+
+    await tree.applyRemote([{
+      seq: 1,
+      kind: 'node.upsert',
+      node_id: NOTE_ID,
+      node: view({ text_sha256: 'a'.repeat(64) }),
+    }]);
+
+    expect(await adapter.readText('Note (from Phone).md')).toBe('local-only text');
+    expect(await adapter.readText('Note.md')).toBe('');
+    const copy = (await store.nodes()).find((node) => node.path === 'Note (from Phone).md');
+    expect(copy).toBeDefined();
+    expect(docs.changed).toContainEqual([NOTE_ID]);
+    expect(docs.created).toContain(copy!.id);
+    expect(docs.uploads).toContain(copy!.id);
+    expect(await store.bindingJournal()).toEqual([]);
+  });
+
+  it('updates every descendant path atomically after a remote folder rename', async () => {
+    const folder = localNode({ id: FOLDER_ID, name: 'Before', kind: 'folder', path: 'Before', mtime: 0, size: 0 });
+    const child = localNode({ parentId: FOLDER_ID, path: 'Before/Note.md' });
+    const store = await makeStore();
+    await store.mutate({ putNodes: [folder, child] });
+    const adapter = new MemoryVault({ 'Before/Note.md': 'child text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async () => ({ results: [] })),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.applyRemote([{
+      seq: 2,
+      kind: 'node.upsert',
+      node_id: FOLDER_ID,
+      node: view({ id: FOLDER_ID, name: 'After', kind: 'folder', revision: 2 }),
+    }]);
+    const storedChild = (await store.nodes()).find((node) => node.id === NOTE_ID)!;
+    await adapter.processText(storedChild.path, (text) => `${text} edited`);
+
+    expect(storedChild.path).toBe('After/Note.md');
+    expect(await adapter.readText('After/Note.md')).toBe('child text edited');
+    expect(adapter.calls).toContainEqual({ method: 'processText', path: 'After/Note.md' });
+  });
+
+  it('records a changed hook for a differing relist and replays it after restart', async () => {
+    const idb = new IDBFactory();
+    const databaseName = 'tree-sync-changed-hook-restart';
+    const firstStore = await openLocalStore(databaseName, idb);
+    await firstStore.mutate({ putNodes: [localNode({ syncedSha256: 'old-hash' })] });
+    const adapter = new MemoryVault({ 'Note.md': 'old text' });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({
+        seq: 2,
+        nodes: [view({ revision: 2, text_sha256: 'new-hash' })],
+      })),
+      applyOps: vi.fn(async () => ({ results: [] })),
+    };
+    const failingDocs = new RecordingDocs();
+    failingDocs.noteChangedRemotely = vi.fn(async () => {
+      throw new Error('document pull unavailable');
+    });
+    const first = makeTree(api, firstStore, adapter, failingDocs).tree;
+
+    await expect(first.relist()).rejects.toThrow('document pull unavailable');
+    expect(await firstStore.pendingHooks()).toEqual([{ kind: 'noteChangedRemotely', nodeId: NOTE_ID }]);
+
+    const reopened = await openLocalStore(databaseName, idb);
+    const replayed = new RecordingDocs();
+    await makeTree(api, reopened, adapter, replayed).tree.start();
+
+    expect(replayed.changed).toEqual([[NOTE_ID]]);
+    expect(await reopened.pendingHooks()).toEqual([]);
+  });
+
+  it('removes tracked notes from a remote folder deletion but preserves an untracked attachment', async () => {
+    const folder = localNode({ id: FOLDER_ID, name: 'Folder', kind: 'folder', path: 'Folder', mtime: 0, size: 0 });
+    const child = localNode({ parentId: FOLDER_ID, path: 'Folder/Note.md' });
+    const store = await makeStore();
+    await store.mutate({ putNodes: [folder, child] });
+    const adapter = new MemoryVault({
+      'Folder/Note.md': 'tracked',
+      'Folder/local.pdf': 'not synced',
+    });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async () => ({ results: [] })),
+    };
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.applyRemote([{ seq: 2, kind: 'node.removed', node_id: FOLDER_ID, node: null }]);
+
+    expect(await adapter.stat('Folder/Note.md')).toBeNull();
+    expect(await adapter.readText('Folder/local.pdf')).toBe('not synced');
+    expect(await adapter.stat('Folder')).not.toBeNull();
+    expect(adapter.calls).not.toContainEqual({ method: 'trash', path: 'Folder' });
+    expect(await store.nodes()).toEqual([]);
+  });
+
   it('keeps a rejected removal hook durable and completes it on retry', async () => {
     const store = await makeStore();
     await store.mutate({ putNodes: [localNode()] });
@@ -756,6 +1076,7 @@ describe('TreeSync remote reconciliation', () => {
     ]);
     expect(await adapter.stat('Note.md')).not.toBeNull();
     expect(docs.removed).toEqual([NOTE_ID]);
+    expect(docs.changed).toEqual([[NOTE_ID]]);
 
     await tree.applyRemote([{ seq: 3, kind: 'node.removed', node_id: NOTE_ID, node: null }]);
     expect(docs.removed).toEqual([NOTE_ID, NOTE_ID]);

@@ -5,6 +5,11 @@ export interface LocalEntry {
   size: number;
 }
 
+export interface LocalDirectoryListing {
+  files: string[];
+  folders: string[];
+}
+
 export type LocalChange =
   | { type: 'create' | 'modify' | 'delete'; path: string; kind: LocalEntry['kind'] }
   | { type: 'rename'; path: string; oldPath: string; kind: LocalEntry['kind'] };
@@ -13,6 +18,10 @@ export type LocalChange =
 export interface VaultAdapter {
   readonly configDir: string;
   list(): Promise<LocalEntry[]>;
+  /** Read-only exact-path access, including entries hidden from Obsidian's loaded-file index. */
+  pathExists(path: string): Promise<boolean>;
+  /** Read-only direct-child listing for one exact directory path. */
+  listPath(path: string): Promise<LocalDirectoryListing>;
   readText(path: string): Promise<string>;
   writeText(path: string, text: string): Promise<void>;
   writeBinary(path: string, data: Uint8Array): Promise<void>;
