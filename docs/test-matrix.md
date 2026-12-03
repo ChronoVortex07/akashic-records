@@ -248,6 +248,17 @@ scanner. Both live suites still passed (17 tests), but the injected-pass self-ch
 `FAIL: log mutation check accepted an injected sync pass`, and the harness exited 1. The detector was restored,
 the normalized scratch content was compared with `scripts/e2e.sh`, and the scratch file was removed; the real
 implementation was never mutated.
+Task 16 loopback performance (2026-12-03): the original green `scripts/e2e.sh` run reported **21.6 ms p95**, and
+the restored fix-round run reported **21.2 ms p95**, for 50 sequential single-character propagations against the
+real API and sync-server containers. The Node test container and sync server shared the API container's local
+Docker network namespace, so document traffic used `ws://127.0.0.1:8090`; the required ceiling was 1,000 ms.
+Task 16 fix round 1's scratch checks injected open feed and document paths after shutdown, duplicated the offline
+base text, regenerated a create operation ID after its lost response, copied rather than moved a remotely renamed
+note, appended ` LATE` only to the Python-bound persisted state, and removed the internal-bearer fixed-string log
+scan. The corresponding live tests failed in each case (the combined identity/move/persistence run failed exactly
+3 tests), while the scanner mutation left all 17 functional tests green but failed its injected-secret self-check.
+Each mutation was reverted and the three touched source/test files were byte-compared with their pre-mutation
+hashes. A separate UID-0 container invocation failed immediately at the harness's non-root guard.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

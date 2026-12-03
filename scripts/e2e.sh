@@ -4,11 +4,16 @@
 # plugin against them from a container sharing their network namespace. Everything runs in
 # containers; credentials travel only as 0600 files.
 set -Eeuo pipefail
+INVOKING_UID="$(id -u)"
+if [[ "$INVOKING_UID" -eq 0 ]]; then
+  echo "FAIL: scripts/e2e.sh must be invoked by a non-root user" >&2
+  exit 1
+fi
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="akashic-e2e-api-$$"
 SYNC_NAME="akashic-e2e-sync-$$"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/akashic-e2e.XXXXXX")"
-U="$(id -u):$(id -g)"
+U="$INVOKING_UID:$(id -g)"
 cleanup() {
   docker rm -f "$SYNC_NAME" >/dev/null 2>&1 || true
   docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -28,6 +33,11 @@ docker run --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secre
   knowledge-api:e2e python -m knowledge_api.cli secret init --path /run/secrets/kapi_secret_key >/dev/null
 docker run --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secrets \
   knowledge-api:e2e python -m knowledge_api.cli secret init-pass-key --path /run/secrets/kapi_pass_signing_key >/dev/null
+INTERNAL_BEARER_HEX="$(od -An -v -tx1 "$WORK/service-secrets/kapi_secret_key" | tr -d ' \n')"
+if [[ ! "$INTERNAL_BEARER_HEX" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "FAIL: internal bearer did not encode to 64 lowercase hexadecimal characters" >&2
+  exit 1
+fi
 cli tokens create --name e2e-valid 2>/dev/null > "$WORK/plugin-secrets/valid.token"
 cli tokens create --name e2e-revoked 2>/dev/null > "$WORK/plugin-secrets/revoked.token"
 cli tokens revoke "$(cut -d_ -f2 "$WORK/plugin-secrets/revoked.token")" >/dev/null
@@ -82,7 +92,10 @@ status=0
 run_live_test() {
   docker run --rm --network "container:$NAME" --user "$U" -e HOME=/tmp \
     -e KAPI_E2E_URL=http://127.0.0.1:8080 -e KAPI_E2E_INSTANCE=e2e -e KAPI_E2E_SECRETS_DIR=/secrets \
-    -e KAPI_E2E_MAIL_DIR=/mail -v "$WORK/data/mail":/mail:ro \
+    -e KAPI_E2E_MAIL_DIR=/mail -e KAPI_E2E_INTERNAL_SOCKET=/run/akashic/kapi.sock \
+    -e KAPI_E2E_INTERNAL_SECRET_FILE=/service-secrets/kapi_secret_key \
+    -v "$WORK/data/mail":/mail:ro -v "$WORK/run":/run/akashic:ro \
+    -v "$WORK/service-secrets":/service-secrets:ro \
     -v "$WORK/plugin-secrets":/secrets:ro -v "$ROOT":/repo -w /repo/plugins/core akashic-records-node \
     node_modules/.bin/vitest run "$1" || status=$?
 }
@@ -102,7 +115,9 @@ echo "--- sync-server log (JSON lines; must contain no token material) ---"
 docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
 tail -n 60 "$WORK/sync.log"
 LOG_PATTERN='kapi_[0-9a-f]{12}_[A-Za-z0-9_-]{43}|(kat|krt|kws|kfl|kin)_[0-9a-f]{16}_[A-Za-z0-9_-]{43}|eyJ[A-Za-z0-9_-]{8,}\.eyJ|Bearer |code[^0-9]{0,32}[0-9]{6}'
-scan_log() { ! grep -qiE "$LOG_PATTERN" "$1"; }
+scan_log() {
+  ! grep -qiE "$LOG_PATTERN" "$1" && ! grep -qF "$INTERNAL_BEARER_HEX" "$1"
+}
 
 cp "$WORK/api.log" "$WORK/code-log-mutation.log"
 printf '%s\n' '{"event":"mutation code 123456"}' >> "$WORK/code-log-mutation.log"
@@ -120,6 +135,15 @@ if scan_log "$WORK/pass-log-mutation.log"; then
   status=1
 else
   echo "log mutation check: injected sync pass rejected"
+fi
+
+cp "$WORK/api.log" "$WORK/internal-bearer-log-mutation.log"
+printf '%s\n' "$INTERNAL_BEARER_HEX" >> "$WORK/internal-bearer-log-mutation.log"
+if scan_log "$WORK/internal-bearer-log-mutation.log"; then
+  echo "FAIL: log mutation check accepted an injected internal bearer" >&2
+  status=1
+else
+  echo "log mutation check: injected internal bearer rejected"
 fi
 
 for log in api sync; do

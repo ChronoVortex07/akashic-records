@@ -1,11 +1,12 @@
 // Two headless plugin devices against the real knowledge-api and sync-server containers.
 // Run only through scripts/e2e.sh; the ordinary unit suite has no KAPI_E2E_URL.
 import { readdirSync, readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { newId, TEXT_KEY } from '@akashic-records/sync-shared';
 import { IDBFactory } from 'fake-indexeddb';
-import type * as Y from 'yjs';
+import * as Y from 'yjs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { SignInFlow } from '../../src/account/signin';
@@ -23,6 +24,8 @@ import { MemoryVault } from '../memoryVault';
 
 const URL_ = process.env.KAPI_E2E_URL;
 const MAIL = process.env.KAPI_E2E_MAIL_DIR;
+const INTERNAL_SOCKET = process.env.KAPI_E2E_INTERNAL_SOCKET;
+const INTERNAL_SECRET_FILE = process.env.KAPI_E2E_INTERNAL_SECRET_FILE;
 const OWNER_EMAIL = 'e2e-owner@example.com';
 const TEST_TIMEOUT = 30_000;
 
@@ -108,7 +111,9 @@ interface Runtime {
   store: LocalStore;
   engine: SyncEngine;
   binding: Binding;
-  docSockets: HocuspocusProviderWebsocket[];
+  feedSockets: Array<{ path: string; socket: WebSocket }>;
+  rawDocSockets: Array<{ path: string; socket: WebSocket }>;
+  docSockets: Array<{ path: string; socket: HocuspocusProviderWebsocket }>;
 }
 
 interface Fixture {
@@ -163,6 +168,12 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
   it('offline edits on both devices merge on reconnect without conflict copies', async () => {
     const fixture = await createFixture({ initialText: 'middle' });
     await Promise.all([fixture.a.engine.stop(), fixture.b.engine.stop()]);
+    await waitFor(
+      () => openSocketPaths(fixture.a).length === 0 && openSocketPaths(fixture.b).length === 0,
+      'offline devices still had an open feed or document socket',
+    );
+    expect(openSocketPaths(fixture.a)).toEqual([]);
+    expect(openSocketPaths(fixture.b)).toEqual([]);
     await fixture.a.vault.writeText(fixture.path, 'left middle');
     await fixture.b.vault.writeText(fixture.path, 'middle right');
 
@@ -176,9 +187,30 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
     ]);
 
     await waitFor(
-      () => docText(left) === docText(right) && docText(left).includes('left') && docText(left).includes('right'),
+      () => docText(left) === docText(right)
+        && docText(left).includes('left')
+        && docText(left).includes('right'),
       'offline edits did not merge',
     );
+    expect(docText(left)).toBe('left middle right');
+    expect(docText(right)).toBe('left middle right');
+    fixture.a.engine.detach(fixture.noteId);
+    fixture.b.engine.detach(fixture.noteId);
+    await waitFor(
+      () => fixture.a.engine.ydoc(fixture.noteId) === null && fixture.b.engine.ydoc(fixture.noteId) === null,
+      'live offline documents did not detach before vault write-back',
+    );
+    await Promise.all([
+      fixture.a.engine.attach(fixture.noteId, 'once'),
+      fixture.b.engine.attach(fixture.noteId, 'once'),
+    ]);
+    await waitFor(
+      async () => await fixture.a.vault.readText(fixture.path) === 'left middle right'
+        && await fixture.b.vault.readText(fixture.path) === 'left middle right',
+      'merged offline text was not written to both vault files',
+    );
+    expect(await fixture.a.vault.readText(fixture.path)).toBe('left middle right');
+    expect(await fixture.b.vault.readText(fixture.path)).toBe('left middle right');
     const allPaths = [
       ...(await fixture.a.vault.list()).map(({ path }) => path),
       ...(await fixture.b.vault.list()).map(({ path }) => path),
@@ -189,8 +221,12 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
   it('a retried create does not duplicate the note', async () => {
     const fixture = await createFixture();
     const originalApply = fixture.a.auth.api.applyOps.bind(fixture.a.auth.api);
+    const createCalls: TreeOp[] = [];
     let loseFirstResponse = true;
     fixture.a.auth.api.applyOps = async (vaultId: string, operations: TreeOp[]) => {
+      createCalls.push(...operations
+        .filter((operation) => operation.type === 'create' && operation.name === 'Retried.md')
+        .map((operation) => ({ ...operation })));
       const response = await originalApply(vaultId, operations);
       if (loseFirstResponse && operations.some(({ type }) => type === 'create')) {
         loseFirstResponse = false;
@@ -204,7 +240,8 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
       fixture.a.vault.emit({ type: 'create', path: 'Retried.md', kind: 'file' });
       await waitFor(async () => {
         const tree = await fixture.a.auth.api.getTree(fixture.a.binding.vaultId);
-        return tree.nodes.filter(({ name }) => name === 'Retried.md').length === 1
+        return createCalls.length >= 2
+          && tree.nodes.filter(({ name }) => name === 'Retried.md').length === 1
           && (await fixture.a.store.queued()).length === 0;
       }, 'retried create did not settle exactly once');
     } finally {
@@ -212,6 +249,10 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
     }
 
     const tree = await fixture.a.auth.api.getTree(fixture.a.binding.vaultId);
+    expect(createCalls.length).toBeGreaterThanOrEqual(2);
+    expect(createCalls.map(({ op_id }) => op_id)).toEqual(
+      createCalls.map(() => createCalls[0]!.op_id),
+    );
     expect(tree.nodes.filter(({ name }) => name === 'Retried.md')).toHaveLength(1);
   }, TEST_TIMEOUT);
 
@@ -258,7 +299,20 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
       path: movedPath,
       kind: 'file',
     });
-    await waitFor(async () => await fixture.b.vault.stat(movedPath) !== null, 'rename and move did not propagate');
+    await waitFor(async () => await fixture.b.vault.stat(movedPath) !== null
+      && await fixture.b.vault.stat(fixture.path) === null,
+      'rename and move did not propagate exactly once');
+    expect(await fixture.a.vault.stat(fixture.path)).toBeNull();
+    expect(await fixture.b.vault.stat(fixture.path)).toBeNull();
+    for (const runtime of [fixture.a, fixture.b]) {
+      expect((await runtime.vault.list()).filter(({ kind }) => kind === 'file').map(({ path }) => path))
+        .toEqual([movedPath]);
+    }
+    const movedTree = await deviceA.api.getTree(fixture.a.binding.vaultId);
+    expect(movedTree.nodes.filter(({ kind }) => kind === 'note')).toEqual([
+      expect.objectContaining({ id: fixture.noteId, name: 'Renamed.md' }),
+    ]);
+    expect(movedTree.nodes.filter(({ id }) => id === fixture.noteId)).toHaveLength(1);
 
     await fixture.a.vault.trash(movedPath);
     fixture.a.vault.emit({ type: 'delete', path: movedPath, kind: 'file' });
@@ -310,25 +364,22 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
     const bDoc = requireDoc(fixture.b, fixture.noteId);
     bDoc.getText(TEXT_KEY).insert(bDoc.getText(TEXT_KEY).length, ' before sign-out');
     await waitFor(() => docText(aDoc) === 'accepted before sign-out', 'pre-sign-out edit was not stored');
+    await waitFor(
+      async () => await persistedText(fixture.noteId) === 'accepted before sign-out',
+      'pre-sign-out edit did not reach Python persistence',
+    );
 
     await signingOutB.sessions.signOut();
     await waitFor(
       () => fixture.b.docSockets.length > 0
-        && fixture.b.docSockets.every(({ status }) => status === 'disconnected'),
+        && fixture.b.docSockets.every(({ socket }) => socket.status === 'disconnected'),
       'device B document socket did not close after sign-out',
     );
     bDoc.getText(TEXT_KEY).insert(bDoc.getText(TEXT_KEY).length, ' LATE');
     await delay(2_500);
 
     expect(docText(aDoc)).toBe('accepted before sign-out');
-    const observer = await bindRuntime(
-      deviceA,
-      new MemoryVault(),
-      { ...fixture.a.binding, boundAt: Date.now() },
-      new IDBFactory(),
-    );
-    const observed = await observer.engine.attach(fixture.noteId, 'live');
-    expect(docText(observed)).toBe('accepted before sign-out');
+    expect(await persistedText(fixture.noteId)).toBe('accepted before sign-out');
   }, TEST_TIMEOUT);
 
   it('p95 propagation for 50 single-character edits is under 1 s on loopback', async () => {
@@ -416,28 +467,40 @@ async function bindRuntime(
   idb: IDBFactory,
 ): Promise<Runtime> {
   const store = await openLocalStore('akashic-sync-e2e', idb);
-  const docSockets: HocuspocusProviderWebsocket[] = [];
+  const feedSockets: Runtime['feedSockets'] = [];
+  const rawDocSockets: Runtime['rawDocSockets'] = [];
+  const docSockets: Runtime['docSockets'] = [];
+  class InstrumentedDocWebSocket extends WebSocket {
+    constructor(url: string | URL, protocols?: string | string[]) {
+      super(url, protocols);
+      rawDocSockets.push({ path: `document:${new URL(url).pathname}`, socket: this });
+    }
+  }
   const engine = new SyncEngine({
     api: auth.api,
     store,
     adapter: vault,
     deviceName: auth.capabilities.auth.device_name,
     deviceSessionId: auth.capabilities.auth.device_session_id,
-    openFeedSocket: (url, protocols) => new WebSocket(url, protocols) as unknown as WebSocketLike,
+    openFeedSocket: (url, protocols) => {
+      const socket = new WebSocket(url, protocols);
+      feedSockets.push({ path: `feed:${new URL(url).pathname}`, socket });
+      return socket as unknown as WebSocketLike;
+    },
     createDocSocket: (url) => {
       const socket = new HocuspocusProviderWebsocket({
         url,
-        WebSocketPolyfill: WebSocket,
+        WebSocketPolyfill: InstrumentedDocWebSocket,
         delay: 10,
         minDelay: 10,
         maxDelay: 100,
         jitter: false,
       });
-      docSockets.push(socket);
+      docSockets.push({ path: `document:${new URL(url).pathname}`, socket });
       return socket;
     },
   });
-  const runtime = { auth, vault, store, engine, binding, docSockets };
+  const runtime = { auth, vault, store, engine, binding, feedSockets, rawDocSockets, docSockets };
   runtimes.push(runtime);
   const plan = planBinding(
     await inventoryLocalNotes(vault),
@@ -462,6 +525,51 @@ function requireDoc(runtime: Runtime, nodeId: string): Y.Doc {
 
 function docText(doc: Y.Doc): string {
   return doc.getText(TEXT_KEY).toString();
+}
+
+function openSocketPaths(runtime: Runtime): string[] {
+  return [
+    ...runtime.feedSockets
+      .filter(({ socket }) => socket.readyState !== WebSocket.CLOSED)
+      .map(({ path }) => path),
+    ...runtime.rawDocSockets
+      .filter(({ socket }) => socket.readyState !== WebSocket.CLOSED)
+      .map(({ path }) => path),
+  ];
+}
+
+async function persistedText(nodeId: string): Promise<string> {
+  if (INTERNAL_SOCKET === undefined || INTERNAL_SECRET_FILE === undefined) {
+    throw new Error('Python persistence socket credentials are required');
+  }
+  const authorization = `Bearer ${readFileSync(INTERNAL_SECRET_FILE).toString('hex')}`;
+  const state = await new Promise<Buffer>((resolve, reject) => {
+    const request = httpRequest({
+      socketPath: INTERNAL_SOCKET,
+      method: 'POST',
+      path: `/internal/documents/${encodeURIComponent(nodeId)}/load`,
+      headers: { Authorization: authorization, Connection: 'close' },
+    }, (response) => {
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.on('end', () => {
+        if (response.statusCode !== 200) {
+          reject(new Error(`Python document load returned ${response.statusCode ?? 'no status'}`));
+          return;
+        }
+        resolve(Buffer.concat(chunks));
+      });
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  const document = new Y.Doc();
+  try {
+    Y.applyUpdate(document, state);
+    return docText(document);
+  } finally {
+    document.destroy();
+  }
 }
 
 async function findVersion(api: SyncApi, nodeId: string, versionIds: string[], text: string): Promise<string> {
