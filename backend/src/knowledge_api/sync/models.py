@@ -28,6 +28,13 @@ class Vault:
 
 
 @dataclass(frozen=True)
+class FileContent:
+    version_id: str
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True)
 class NodeView:
     id: str
     parent_id: str | None
@@ -35,6 +42,7 @@ class NodeView:
     kind: NodeKind
     revision: int
     text_sha256: str | None
+    content: FileContent | None
 
 
 @dataclass(frozen=True)

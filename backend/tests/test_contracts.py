@@ -12,6 +12,7 @@ from pydantic import BaseModel, ValidationError
 from knowledge_api import schemas
 from knowledge_api.app import build_fastapi
 from knowledge_api.config import Settings
+from knowledge_api.errors import ErrorCode
 from knowledge_api.tokens import TokenStore
 
 from .conftest import CONTRACTS
@@ -65,6 +66,20 @@ SYNC_MODELS: dict[str, type[BaseModel]] = {
 }
 SYNC_VALID = sorted((CONTRACTS / "examples" / "sync").glob("*.json"))
 SYNC_INVALID = sorted((CONTRACTS / "examples" / "sync" / "invalid").glob("*.json"))
+ATTACHMENT_MODELS = (
+    "CommitResponse",
+    "FileVersionsResponse",
+    "NodeView",
+    "PieceResponse",
+    "RestoreFileResponse",
+    "StartUploadRequest",
+    "StartUploadResponse",
+    "StorageInfo",
+)
+ALL_SYNC_MODELS = {
+    **SYNC_MODELS,
+    **{name: getattr(schemas, name) for name in ATTACHMENT_MODELS},
+}
 OP_SPECIFIC_INVALID = {
     "TreeOp--create-null-required-fields.json",
     "TreeOp--rename-null-expected-revision.json",
@@ -83,7 +98,7 @@ def test_fixture_sets_cover_every_schema() -> None:
 
 
 def test_sync_fixture_sets_cover_every_sync_schema() -> None:
-    assert {p.name.split("--")[0] for p in SYNC_VALID} == set(SYNC_MODELS)
+    assert {p.name.split("--")[0] for p in SYNC_VALID} == set(ALL_SYNC_MODELS)
     assert {p.name.split("--")[0] for p in SYNC_INVALID} == set(SYNC_MODELS)
     assert OP_SPECIFIC_INVALID <= {path.name for path in SYNC_INVALID}
 
@@ -102,9 +117,43 @@ def test_invalid_fixture_is_rejected_by_server_model(path: Path) -> None:
 
 @pytest.mark.parametrize("path", SYNC_VALID, ids=lambda p: p.name)
 def test_valid_sync_fixture_matches_server_model(path: Path) -> None:
-    SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
+    ALL_SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
         json.loads(path.read_text()), strict=True
     )
+
+
+@pytest.mark.parametrize("name", ATTACHMENT_MODELS)
+def test_attachment_contract_examples_match_server_models(name: str) -> None:
+    paths = sorted((CONTRACTS / "examples" / "sync").glob(f"{name}--*.json"))
+    assert paths
+    model = getattr(schemas, name)
+    for path in paths:
+        model.model_validate(json.loads(path.read_text()), strict=True)
+
+
+def test_empty_attachment_requests_forbid_fields() -> None:
+    for model in (schemas.CommitUploadRequest, schemas.RestoreFileRequest):
+        assert model.model_validate({}, strict=True).model_dump() == {}
+        with pytest.raises(ValidationError):
+            model.model_validate({"unexpected": True}, strict=True)
+
+
+def test_attachment_error_codes_are_pinned() -> None:
+    assert {
+        ErrorCode.QUOTA_EXCEEDED: "quota_exceeded",
+        ErrorCode.FILE_TOO_LARGE: "file_too_large",
+        ErrorCode.PIECE_MISMATCH: "piece_mismatch",
+        ErrorCode.UPLOAD_MISMATCH: "upload_mismatch",
+        ErrorCode.TOO_MANY_UPLOADS: "too_many_uploads",
+        ErrorCode.RANGE_NOT_SATISFIABLE: "range_not_satisfiable",
+    } == {code: str(code) for code in (
+        ErrorCode.QUOTA_EXCEEDED,
+        ErrorCode.FILE_TOO_LARGE,
+        ErrorCode.PIECE_MISMATCH,
+        ErrorCode.UPLOAD_MISMATCH,
+        ErrorCode.TOO_MANY_UPLOADS,
+        ErrorCode.RANGE_NOT_SATISFIABLE,
+    )}
 
 
 @pytest.mark.parametrize("path", SYNC_INVALID, ids=lambda p: p.name)

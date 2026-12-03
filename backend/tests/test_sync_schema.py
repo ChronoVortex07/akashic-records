@@ -28,6 +28,7 @@ SYNC_COLUMNS = {
         "trash_root",
         "original_parent_id",
         "purge_after",
+        "current_version_id",
     ],
     "documents": [
         "node_id",
@@ -44,11 +45,28 @@ SYNC_COLUMNS = {
         "id",
         "node_id",
         "created_at",
+        "kind",
         "reason",
         "author_user_id",
         "device_session_id",
         "sha256",
         "size",
+    ],
+    "uploads": [
+        "id",
+        "vault_id",
+        "node_id",
+        "user_id",
+        "device_session_id",
+        "sha256",
+        "size",
+        "base_version_id",
+        "received_json",
+        "status",
+        "version_id",
+        "replaced_version_id",
+        "created_at",
+        "last_activity_at",
     ],
     "blobs": ["sha256", "size", "created_at"],
     "feed_events": ["vault_id", "seq", "node_id", "kind", "at"],
@@ -75,7 +93,7 @@ SYNC_COLUMNS = {
 def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "sync.db")
 
-    assert database.migrate() == 3
+    assert database.migrate() == 4
     with database.connect() as connection:
         tables = {
             row[0]
@@ -93,7 +111,7 @@ def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
 
     assert SYNC_COLUMNS.keys() <= tables
     assert columns == SYNC_COLUMNS
-    assert [row[0] for row in versions] == [1, 2, 3]
+    assert [row[0] for row in versions] == [1, 2, 3, 4]
 
 
 def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) -> None:
@@ -122,7 +140,7 @@ def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) ->
         _insert_user(connection)
         _insert_session(connection)
 
-    assert database.migrate() == 3
+    assert database.migrate() == 4
     with database.connect() as connection:
         user = connection.execute(
             "select id, display_name from users where id = 'user-1'"
@@ -170,7 +188,7 @@ def test_migrate_from_schema_two_preserves_feed_and_adds_durable_state(
             (NOW,),
         )
 
-    assert database.migrate() == 3
+    assert database.migrate() == 4
     with database.connect() as connection:
         event = connection.execute(
             """SELECT vault_id, seq, node_id, kind
@@ -183,6 +201,140 @@ def test_migrate_from_schema_two_preserves_feed_and_adds_durable_state(
 
     assert tuple(event) == ("vault-1", 1, "note-1", "node.upsert")
     assert tuple(state) == (1, 0)
+
+
+def test_migration_0004_from_schema_3_keeps_versions(tmp_path: Path) -> None:
+    database = Database(tmp_path / "sync.db")
+    migrations = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "knowledge_api"
+        / "db"
+        / "migrations"
+    )
+    with database.connect() as connection:
+        connection.execute(
+            """CREATE TABLE schema_version (
+                   version INTEGER PRIMARY KEY,
+                   applied_at TEXT NOT NULL
+               )"""
+        )
+        for version, name in (
+            (1, "0001_accounts.sql"),
+            (2, "0002_sync.sql"),
+            (3, "0003_feed_state.sql"),
+        ):
+            connection.executescript(
+                f"BEGIN IMMEDIATE;\n{(migrations / name).read_text(encoding='utf-8')}"
+            )
+            connection.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+                (version, NOW),
+            )
+        _insert_user(connection)
+        _insert_session(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "note-1")
+        connection.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 7, ?)",
+            ("a" * 64, NOW),
+        )
+        connection.executemany(
+            """INSERT INTO versions
+               (id, node_id, created_at, reason, author_user_id,
+                device_session_id, sha256, size)
+               VALUES (?, 'note-1', ?, ?, 'user-1', 'session-1', ?, 7)""",
+            (
+                ("version-1", NOW, "idle", "a" * 64),
+                ("version-2", NOW, "restored", "a" * 64),
+            ),
+        )
+
+    assert database.migrate() == 4
+    with database.connect() as connection:
+        rows = connection.execute(
+            """SELECT id, kind, reason, sha256, size
+               FROM versions ORDER BY id"""
+        ).fetchall()
+        indexes = {
+            row[1]
+            for row in connection.execute("PRAGMA index_list(versions)")
+        }
+
+    assert [tuple(row) for row in rows] == [
+        ("version-1", "text", "idle", "a" * 64, 7),
+        ("version-2", "text", "restored", "a" * 64, 7),
+    ]
+    assert "versions_sha256" in indexes
+
+
+def test_versions_reject_unknown_kind_and_reason(database: Database) -> None:
+    with database.connect() as connection:
+        _insert_user(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "note-1")
+        connection.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 1, ?)",
+            ("a" * 64, NOW),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
+        connection.execute(
+            """INSERT INTO versions
+               (id, node_id, created_at, kind, reason, sha256, size)
+               VALUES ('bad-kind', 'note-1', ?, 'archive', 'idle', ?, 1)""",
+            (NOW, "a" * 64),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
+        connection.execute(
+            """INSERT INTO versions
+               (id, node_id, created_at, kind, reason, sha256, size)
+               VALUES ('bad-reason', 'note-1', ?, 'text', 'before-trash', ?, 1)""",
+            (NOW, "a" * 64),
+        )
+
+
+def test_uploads_unique_resume_key(database: Database) -> None:
+    with database.connect() as connection:
+        _insert_user(connection)
+        _insert_session(connection)
+        _insert_vault(connection)
+        _insert_node(connection, "file-1", name="photo.png", kind="file")
+        connection.execute(
+            """INSERT INTO uploads
+               (id, vault_id, node_id, user_id, device_session_id, sha256,
+                size, status, version_id, replaced_version_id, created_at,
+                last_activity_at)
+               VALUES ('upload-1', 'vault-1', 'file-1', 'user-1', 'session-1',
+                       ?, 123, 'committed', 'version-1', 'version-0', ?, ?)""",
+            ("b" * 64, NOW, NOW),
+        )
+        stored = connection.execute(
+            """SELECT status, version_id, replaced_version_id
+               FROM uploads WHERE id = 'upload-1'"""
+        ).fetchone()
+
+    assert tuple(stored) == ("committed", "version-1", "version-0")
+    with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
+        connection.execute(
+            """INSERT INTO uploads
+               (id, vault_id, node_id, user_id, device_session_id, sha256,
+                size, created_at, last_activity_at)
+               VALUES ('upload-2', 'vault-1', 'file-1', 'user-1', 'session-1',
+                       ?, 123, ?, ?)""",
+            ("b" * 64, NOW, NOW),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError), database.connect() as connection:
+        connection.execute(
+            """INSERT INTO uploads
+               (id, vault_id, node_id, user_id, device_session_id, sha256,
+                size, status, created_at, last_activity_at)
+               VALUES ('upload-3', 'vault-1', 'file-1', 'user-1', 'session-1',
+                       ?, 123, 'finished', ?, ?)""",
+            ("c" * 64, NOW, NOW),
+        )
 
 
 def test_live_name_key_is_unique_but_trashed_duplicate_is_allowed(
@@ -281,7 +433,7 @@ def test_trashing_note_enqueues_one_kick_but_trashing_folder_does_not(
 
 
 def test_version_reason_check_uses_the_pinned_reason_set(database: Database) -> None:
-    allowed = ("idle", "interval", "before-restore", "restored")
+    allowed = ("idle", "interval", "before-restore", "restored", "upload")
     with database.connect() as connection:
         _insert_user(connection)
         _insert_session(connection)

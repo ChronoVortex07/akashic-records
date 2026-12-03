@@ -164,6 +164,12 @@ class CreateVaultResponse(_Model):
     vault: VaultInfo
 
 
+class FileContent(_Model):
+    version_id: str = Field(pattern=_ID_PATTERN)
+    sha256: str = Field(pattern=_SHA256_PATTERN)
+    size: int = Field(ge=0)
+
+
 class NodeView(_Model):
     id: str = Field(pattern=_ID_PATTERN)
     parent_id: str | None = Field(pattern=_ID_PATTERN)
@@ -171,6 +177,71 @@ class NodeView(_Model):
     kind: Literal["folder", "note", "file"]
     revision: int = Field(ge=1)
     text_sha256: str | None = Field(pattern=_SHA256_PATTERN)
+    content: FileContent | None
+
+
+class StorageInfo(_Model):
+    used_bytes: int = Field(ge=0)
+    quota_bytes: int = Field(ge=0)
+    max_file_bytes: int = Field(ge=0)
+    piece_bytes: int = Field(ge=0)
+    mobile_download_bytes: int = Field(ge=0)
+
+
+class StartUploadRequest(_Model):
+    node_id: str = Field(pattern=_ID_PATTERN)
+    sha256: str = Field(pattern=_SHA256_PATTERN)
+    size: int = Field(ge=0)
+    base_version_id: str | None = Field(pattern=_ID_PATTERN)
+
+
+class ReplacedVersion(_Model):
+    version_id: str = Field(pattern=_ID_PATTERN)
+    device_name: str | None
+
+
+class CommitResponse(_Model):
+    node: NodeView
+    version_id: str = Field(pattern=_ID_PATTERN)
+    replaced: ReplacedVersion | None
+
+
+class StartUploadResponse(_Model):
+    status: Literal["open", "committed"]
+    upload_id: str | None = Field(pattern=_ID_PATTERN)
+    piece_bytes: int = Field(ge=0)
+    missing: list[Annotated[int, Field(ge=0)]]
+    result: CommitResponse | None
+
+
+class PieceResponse(_Model):
+    missing: list[Annotated[int, Field(ge=0)]]
+
+
+class CommitUploadRequest(_Model):
+    pass
+
+
+class FileVersionInfo(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    created_at: str
+    reason: Literal["upload", "restored"]
+    size: int = Field(ge=0)
+    sha256: str = Field(pattern=_SHA256_PATTERN)
+    device_name: str | None
+    author_display_name: str | None
+
+
+class FileVersionsResponse(_Model):
+    versions: list[FileVersionInfo]
+
+
+class RestoreFileRequest(_Model):
+    pass
+
+
+class RestoreFileResponse(_Model):
+    node: NodeView
 
 
 class TreeSnapshot(_Model):

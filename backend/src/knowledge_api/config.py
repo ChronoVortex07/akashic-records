@@ -14,6 +14,7 @@ _LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
 _JOIN_MODES = {"open", "approval", "invite"}
 _EMAIL_BACKENDS = {"smtp", "file", "disabled"}
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+PIECE_BYTES = 4 * 1024 * 1024
 
 
 class ConfigError(ValueError):
@@ -137,6 +138,13 @@ class Settings:
     pass_previous_key_file: Path | None = None
     sync_url: str = ""
     max_connections: int = 256
+    max_file_bytes: int = 268_435_456
+    mobile_download_bytes: int = 20_971_520
+    file_request_timeout_s: float = 60.0
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.data_dir / "staging"
 
     @property
     def sync_enabled(self) -> bool:
@@ -187,6 +195,25 @@ class Settings:
                 "sync configuration requires KAPI_INTERNAL_SOCKET, KAPI_SYNC_SOCKET, "
                 "KAPI_INTERNAL_SECRET_FILE, KAPI_PASS_SIGNING_KEY_FILE, and KAPI_SYNC_URL"
             )
+        max_file_bytes = _int(
+            env,
+            "KAPI_MAX_FILE_BYTES",
+            268_435_456,
+            1_048_576,
+            2_147_483_648,
+        )
+        mobile_download_bytes = _int(
+            env,
+            "KAPI_MOBILE_DOWNLOAD_BYTES",
+            20_971_520,
+            0,
+            max_file_bytes,
+        )
+        if mobile_download_bytes > max_file_bytes:
+            raise ConfigError(
+                "KAPI_MOBILE_DOWNLOAD_BYTES must be between 0 and "
+                f"{max_file_bytes}"
+            )
         return cls(
             tokens_file=Path(env.get("KAPI_TOKENS_FILE", "") or "/data/tokens.json"),
             instance_name=instance,
@@ -231,5 +258,14 @@ class Settings:
                 256,
                 64,
                 4096,
+            ),
+            max_file_bytes=max_file_bytes,
+            mobile_download_bytes=mobile_download_bytes,
+            file_request_timeout_s=_float(
+                env,
+                "KAPI_FILE_REQUEST_TIMEOUT_S",
+                60.0,
+                0.1,
+                120.0,
             ),
         )

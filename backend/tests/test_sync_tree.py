@@ -9,6 +9,7 @@ import pytest
 from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
+from knowledge_api.sync import models
 from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.feed_store import write_event
 from knowledge_api.sync.models import OpResult, TreeOp
@@ -105,6 +106,125 @@ def create(
             name=name,
             kind=kind,
         ),
+    )
+
+
+def test_file_node_view_carries_content(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+) -> None:
+    file_result = create(
+        tree,
+        owner,
+        vault,
+        op_number=90,
+        node_number=90,
+        name="photo.png",
+        kind="file",
+    )
+    note_result = create(
+        tree,
+        owner,
+        vault,
+        op_number=91,
+        node_number=91,
+        name="note.md",
+        kind="note",
+    )
+    assert file_result.node is not None
+    assert note_result.node is not None
+    version_id = hex_id(92)
+    sha256 = "ab" * 32
+    with database.connect() as connection:
+        connection.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 123, ?)",
+            (sha256, "2026-01-01T00:00:00.000Z"),
+        )
+        connection.execute(
+            """INSERT INTO versions
+               (id, node_id, created_at, kind, reason, sha256, size)
+               VALUES (?, ?, ?, 'file', 'upload', ?, 123)""",
+            (
+                version_id,
+                file_result.node.id,
+                "2026-01-01T00:00:00.000Z",
+                sha256,
+            ),
+        )
+        connection.execute(
+            "UPDATE nodes SET current_version_id = ? WHERE id = ?",
+            (version_id, file_result.node.id),
+        )
+
+    by_id = {node.id: node for node in tree.get_tree(owner, vault).nodes}
+
+    assert by_id[file_result.node.id].content == models.FileContent(
+        version_id=version_id,
+        sha256=sha256,
+        size=123,
+    )
+    assert by_id[note_result.node.id].content is None
+
+
+def test_file_content_changes_are_emitted_as_node_upsert(
+    tree: TreeService,
+    owner: str,
+    vault: str,
+    database: Database,
+    clock: FakeClock,
+) -> None:
+    created = create(
+        tree,
+        owner,
+        vault,
+        op_number=93,
+        node_number=93,
+        name="manual.pdf",
+        kind="file",
+    )
+    assert created.node is not None
+    before = tree.get_tree(owner, vault).seq
+    version_id = hex_id(94)
+    sha256 = "cd" * 32
+    with database.connect() as connection:
+        connection.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 456, ?)",
+            (sha256, format_utc(clock.now())),
+        )
+        connection.execute(
+            """INSERT INTO versions
+               (id, node_id, created_at, kind, reason, sha256, size)
+               VALUES (?, ?, ?, 'file', 'upload', ?, 456)""",
+            (version_id, created.node.id, format_utc(clock.now()), sha256),
+        )
+        connection.execute(
+            "UPDATE nodes SET current_version_id = ? WHERE id = ?",
+            (version_id, created.node.id),
+        )
+        write_event(
+            connection,
+            vault,
+            created.node.id,
+            "node.upsert",
+            format_utc(clock.now()),
+        )
+
+    page = tree.feed(owner, vault, after=before)
+
+    assert {event.kind for event in page.events} <= {
+        "node.upsert",
+        "node.removed",
+        "note.content",
+    }
+    assert len(page.events) == 1
+    assert page.events[0].kind == "node.upsert"
+    assert page.events[0].node is not None
+    assert page.events[0].node.content == models.FileContent(
+        version_id=version_id,
+        sha256=sha256,
+        size=456,
     )
 
 

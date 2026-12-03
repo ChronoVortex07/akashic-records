@@ -1,0 +1,61 @@
+ALTER TABLE nodes ADD COLUMN current_version_id TEXT;
+
+CREATE TABLE versions_v4 (
+    id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'file')),
+    reason TEXT NOT NULL CHECK (
+        reason IN ('idle', 'interval', 'before-restore', 'restored', 'upload')
+    ),
+    author_user_id TEXT,
+    device_session_id TEXT,
+    sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+    size INTEGER NOT NULL
+);
+
+INSERT INTO versions_v4(
+    id,
+    node_id,
+    created_at,
+    kind,
+    reason,
+    author_user_id,
+    device_session_id,
+    sha256,
+    size
+)
+SELECT id,
+       node_id,
+       created_at,
+       'text',
+       reason,
+       author_user_id,
+       device_session_id,
+       sha256,
+       size
+FROM versions;
+
+DROP TABLE versions;
+ALTER TABLE versions_v4 RENAME TO versions;
+CREATE INDEX versions_sha256 ON versions(sha256);
+
+CREATE TABLE uploads (
+    id TEXT PRIMARY KEY,
+    vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    device_session_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    base_version_id TEXT,
+    received_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (
+        status IN ('open', 'committing', 'committed')
+    ),
+    version_id TEXT,
+    replaced_version_id TEXT,
+    created_at TEXT NOT NULL,
+    last_activity_at TEXT NOT NULL,
+    UNIQUE (device_session_id, node_id, sha256)
+);

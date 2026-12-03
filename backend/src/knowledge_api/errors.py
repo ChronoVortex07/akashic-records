@@ -25,6 +25,12 @@ class ErrorCode(StrEnum):
     NOT_FOUND = "not_found"
     METHOD_NOT_ALLOWED = "method_not_allowed"
     REQUEST_TIMEOUT = "request_timeout"
+    QUOTA_EXCEEDED = "quota_exceeded"
+    FILE_TOO_LARGE = "file_too_large"
+    PIECE_MISMATCH = "piece_mismatch"
+    UPLOAD_MISMATCH = "upload_mismatch"
+    TOO_MANY_UPLOADS = "too_many_uploads"
+    RANGE_NOT_SATISFIABLE = "range_not_satisfiable"
     INTERNAL_ERROR = "internal_error"
 
 

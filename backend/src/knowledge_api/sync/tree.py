@@ -19,6 +19,7 @@ from . import policy
 from .feed_notify import FeedNotifier
 from .feed_store import current_sequence, write_event
 from .models import (
+    FileContent,
     FeedEvent,
     FeedKind,
     FeedPage,
@@ -106,9 +107,12 @@ class TreeService:
             seq = current_sequence(conn, vault_id)
             rows = conn.execute(
                 """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
-                          d.text_sha256
+                          d.text_sha256, v.id AS content_version_id,
+                          v.sha256 AS content_sha256, v.size AS content_size
                    FROM nodes AS n
                    LEFT JOIN documents AS d ON d.node_id = n.id
+                   LEFT JOIN versions AS v
+                     ON v.id = n.current_version_id AND n.kind = 'file'
                    WHERE n.vault_id = ? AND n.deleted_at IS NULL
                    ORDER BY n.id""",
                 (vault_id,),
@@ -734,9 +738,12 @@ class TreeService:
     ) -> sqlite3.Row | None:
         return conn.execute(
             """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
-                      d.text_sha256
+                      d.text_sha256, v.id AS content_version_id,
+                      v.sha256 AS content_sha256, v.size AS content_size
                FROM nodes AS n
                LEFT JOIN documents AS d ON d.node_id = n.id
+               LEFT JOIN versions AS v
+                 ON v.id = n.current_version_id AND n.kind = 'file'
                WHERE n.vault_id = ? AND n.parent_id IS ? AND n.name_key = ?
                  AND n.deleted_at IS NULL AND (? IS NULL OR n.id <> ?)""",
             (vault_id, parent_id, name_key(name), exclude_id, exclude_id),
@@ -751,9 +758,12 @@ class TreeService:
     ) -> NodeView | None:
         row = conn.execute(
             """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
-                      d.text_sha256
+                      d.text_sha256, v.id AS content_version_id,
+                      v.sha256 AS content_sha256, v.size AS content_size
                FROM nodes AS n
                LEFT JOIN documents AS d ON d.node_id = n.id
+               LEFT JOIN versions AS v
+                 ON v.id = n.current_version_id AND n.kind = 'file'
                WHERE n.id = ? AND n.vault_id = ? AND n.deleted_at IS NULL""",
             (node_id, vault_id),
         ).fetchone()
@@ -761,6 +771,13 @@ class TreeService:
 
     @staticmethod
     def _node_view(row: sqlite3.Row) -> NodeView:
+        content = None
+        if row["kind"] == "file" and row["content_version_id"] is not None:
+            content = FileContent(
+                version_id=row["content_version_id"],
+                sha256=row["content_sha256"],
+                size=row["content_size"],
+            )
         return NodeView(
             id=row["id"],
             parent_id=row["parent_id"],
@@ -768,6 +785,7 @@ class TreeService:
             kind=cast(NodeKind, row["kind"]),
             revision=row["revision"],
             text_sha256=row["text_sha256"],
+            content=content,
         )
 
     @staticmethod
@@ -798,6 +816,15 @@ class TreeService:
                 "kind": result.node.kind,
                 "revision": result.node.revision,
                 "text_sha256": result.node.text_sha256,
+                "content": (
+                    None
+                    if result.node.content is None
+                    else {
+                        "version_id": result.node.content.version_id,
+                        "sha256": result.node.content.sha256,
+                        "size": result.node.content.size,
+                    }
+                ),
             }
         return json.dumps(
             {"op_id": result.op_id, "status": result.status, "node": node},
@@ -811,6 +838,16 @@ class TreeService:
         raw_node = value["node"]
         node = None
         if raw_node is not None:
+            raw_content = raw_node.get("content")
+            content = (
+                None
+                if raw_content is None
+                else FileContent(
+                    version_id=raw_content["version_id"],
+                    sha256=raw_content["sha256"],
+                    size=raw_content["size"],
+                )
+            )
             node = NodeView(
                 id=raw_node["id"],
                 parent_id=raw_node["parent_id"],
@@ -818,6 +855,7 @@ class TreeService:
                 kind=cast(NodeKind, raw_node["kind"]),
                 revision=raw_node["revision"],
                 text_sha256=raw_node["text_sha256"],
+                content=content,
             )
         return OpResult(
             op_id=value["op_id"],

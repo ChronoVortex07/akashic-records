@@ -535,6 +535,33 @@
         "title": "FeedPage",
         "type": "object"
       },
+      "FileContent": {
+        "additionalProperties": false,
+        "properties": {
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size": {
+            "minimum": 0.0,
+            "title": "Size",
+            "type": "integer"
+          },
+          "version_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version_id",
+          "sha256",
+          "size"
+        ],
+        "title": "FileContent",
+        "type": "object"
+      },
       "HealthResponse": {
         "additionalProperties": false,
         "properties": {
@@ -570,6 +597,16 @@
       "NodeView": {
         "additionalProperties": false,
         "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileContent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "pattern": "^[0-9a-f]{32}$",
             "title": "Id",
@@ -624,7 +661,8 @@
           "name",
           "kind",
           "revision",
-          "text_sha256"
+          "text_sha256",
+          "content"
         ],
         "title": "NodeView",
         "type": "object"
