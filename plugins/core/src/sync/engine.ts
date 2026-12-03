@@ -118,6 +118,9 @@ export class SyncEngine {
   private docs: DocManager | null = null;
   private tree: TreeSync | null = null;
   private files: FileManager | null = null;
+  private localFilesStatus: FilesStatus | null = null;
+  private readonly pendingDownloads = new Set<string>();
+  private readonly pendingDownloadRuns = new Map<string, FileManager>();
   private thumbnails: ThumbnailService | null = null;
   private feed: FeedClient | null = null;
   private offVault: (() => void) | null = null;
@@ -161,6 +164,8 @@ export class SyncEngine {
   }
 
   start(binding: Binding): Promise<void> {
+    if (this.binding?.vaultId !== binding.vaultId || this.binding.userId !== binding.userId
+      || this.binding.serviceUrl !== binding.serviceUrl) this.pendingDownloads.clear();
     this.editorBindingToken = {};
     this.binding = { ...binding };
     const generation = ++this.generation;
@@ -175,6 +180,7 @@ export class SyncEngine {
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
   ): Promise<InitialBindResult> {
+    this.pendingDownloads.clear();
     this.editorBindingToken = {};
     this.binding = { ...binding };
     const generation = ++this.generation;
@@ -184,6 +190,7 @@ export class SyncEngine {
   }
 
   stop(): Promise<void> {
+    this.pendingDownloads.clear();
     this.editorBindingToken = {};
     this.binding = null;
     this.generation++;
@@ -242,6 +249,7 @@ export class SyncEngine {
       await this.refreshCurrentStorage?.(true);
       await this.retryFilesStart?.();
       if (generation !== this.generation || this.feed !== feed) return;
+      this.retryPendingDownloads();
       await this.refreshFeedStatus(generation, feed);
     });
   }
@@ -303,7 +311,9 @@ export class SyncEngine {
   }
 
   async nodeIdForPath(path: string): Promise<string | null> {
-    if (!this.acceptingWork || this.docs === null) return null;
+    if (!this.acceptingWork || this.docs === null) {
+      return this.localFilesStatus?.placeholders.find((entry) => entry.path === path)?.nodeId ?? null;
+    }
     const nodes = await this.store.nodes();
     return new PathIndex(nodes.map((node) => [node.id, node.path] as const)).byPath(path);
   }
@@ -340,8 +350,13 @@ export class SyncEngine {
 
   async downloadFile(nodeId: string): Promise<void> {
     const files = this.files;
+    if (!this.acceptingWork && this.localFilesStatus?.placeholders.some((entry) => entry.nodeId === nodeId)) {
+      this.pendingDownloads.add(nodeId);
+      throw new SyncApiError('network', 'Attachment download is waiting for a connection');
+    }
     if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
     await files.download(nodeId);
+    if (this.files === files) this.pendingDownloads.delete(nodeId);
   }
 
   subscribeThumbnail(nodeId: string, versionId: string, listener: () => void): () => void {
@@ -353,13 +368,18 @@ export class SyncEngine {
     versionId: string,
   ): Promise<{ url: string; revoke(): void } | null> {
     const thumbnails = this.thumbnails;
-    return !this.acceptingWork || thumbnails === null
+    return thumbnails === null || !this.acceptingWork && this.localFilesStatus === null
       ? null
       : thumbnails.thumbnailFor(nodeId, versionId);
   }
 
   async openPlaceholder(path: string): Promise<'downloaded' | 'offline' | 'failed' | null> {
     const files = this.files;
+    const local = this.localFilesStatus?.placeholders.find((entry) => entry.path === path);
+    if (!this.acceptingWork && local !== undefined) {
+      this.pendingDownloads.add(local.nodeId);
+      return 'offline';
+    }
     if (!this.acceptingWork || files === null || !files.isPlaceholder(path)) return null;
     const node = [...this.tree!.trackedNodes().values()].find((candidate) => candidate.path === path);
     return node === undefined ? null : files.openPlaceholder(node.id);
@@ -369,6 +389,18 @@ export class SyncEngine {
     const files = this.files;
     if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
     await files.downloadAll();
+  }
+
+  private retryPendingDownloads(): void {
+    const files = this.files;
+    if (!this.acceptingWork || this.localFilesStatus !== null || files === null) return;
+    for (const nodeId of this.pendingDownloads) {
+      if (this.pendingDownloadRuns.get(nodeId) === files) continue;
+      this.pendingDownloadRuns.set(nodeId, files);
+      void this.downloadFile(nodeId).catch(() => undefined).finally(() => {
+        if (this.pendingDownloadRuns.get(nodeId) === files) this.pendingDownloadRuns.delete(nodeId);
+      });
+    }
   }
 
   private async startNow(
@@ -393,28 +425,8 @@ export class SyncEngine {
       filesSummary: null,
     });
     try {
-      const capabilities = await this.api.capabilities();
-      if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
+      const cachedNodes = new Map((await this.store.nodes()).map((node) => [node.id, node]));
       if (generation !== this.generation) return { committed, connected: false };
-      // Seed ownership before DocManager's startup microtask can ingest changed disk files.
-      if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
-      if (generation !== this.generation) return { committed, connected: false };
-
-      const docs = new DocManager({
-        api: this.api,
-        store: this.store,
-        adapter: this.adapter,
-        syncUrl: capabilities.sync.url,
-        createSocket: this.createDocSocket,
-        now: this.now,
-        onStatusChange: () => {
-          if (generation === this.generation) {
-            void this.refreshStatus(this.transportState()).catch(() => undefined);
-          }
-        },
-      });
-      // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
-      docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       const limits = {
         maxFileBytes: DEFAULT_MAX_FILE_BYTES,
         pieceBytes: DEFAULT_PIECE_BYTES,
@@ -422,12 +434,13 @@ export class SyncEngine {
       };
       let tree!: TreeSync;
       let files!: FileManager;
+      const nodes = () => tree?.trackedNodes() ?? cachedNodes;
       const thumbnails = new ThumbnailService({
         api: this.api,
         store: this.store,
         renderer: this.createThumbnailRenderer(),
         clock: this.clock,
-        nodes: () => tree.trackedNodes(),
+        nodes,
         fileStates: () => this.store.fileStates(),
         readBinary: (path) => this.adapter.readBinary(path),
       });
@@ -534,7 +547,7 @@ export class SyncEngine {
         api: filesApi,
         store: this.store,
         adapter: this.adapter,
-        nodes: () => tree.trackedNodes(),
+        nodes,
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
         afterCommit: (nodeId, versionId, path, sha256) => { void thumbnails.afterCommit(nodeId, versionId, path, sha256); },
@@ -556,6 +569,32 @@ export class SyncEngine {
         },
         clock: this.clock,
       });
+      this.files = files;
+      this.localFilesStatus = emptyFilesStatus();
+      if (initial === undefined) this.localFilesStatus = await files.hydrateStatus();
+      if (generation !== this.generation) return { committed, connected: false };
+      await this.refreshStatus();
+      const capabilities = await this.api.capabilities();
+      if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
+      if (generation !== this.generation) return { committed, connected: false };
+      // Seed ownership before DocManager's startup microtask can ingest changed disk files.
+      if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
+      if (generation !== this.generation) return { committed, connected: false };
+      const docs = new DocManager({
+        api: this.api,
+        store: this.store,
+        adapter: this.adapter,
+        syncUrl: capabilities.sync.url,
+        createSocket: this.createDocSocket,
+        now: this.now,
+        onStatusChange: () => {
+          if (generation === this.generation) {
+            void this.refreshStatus(this.transportState()).catch(() => undefined);
+          }
+        },
+      });
+      // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
+      docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       tree = new TreeSync({
         api: this.api,
         store: this.store,
@@ -661,8 +700,12 @@ export class SyncEngine {
             }
             // Tree reconciliation completes before activation; transfers remain background work.
             filesStarted = true;
+            this.localFilesStatus = null;
             void files.start().then(() => {
-              if (filesStartActive() && this.thumbnails === thumbnails) thumbnails.startBackfill();
+              if (filesStartActive() && this.thumbnails === thumbnails) {
+                thumbnails.startBackfill();
+                this.retryPendingDownloads();
+              }
             }).catch(() => undefined);
             this.filesStartError = null;
             filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
@@ -722,6 +765,7 @@ export class SyncEngine {
             await initializeFiles();
             if (this.feedRecoveryState(generation, feed) === null) return;
             this.acceptingWork = true;
+            this.retryPendingDownloads();
             await this.refreshFeedStatus(generation, feed);
           });
         },
@@ -742,6 +786,7 @@ export class SyncEngine {
       await initializeFiles();
       if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
       this.acceptingWork = true;
+      this.retryPendingDownloads();
       // Status may already be live from the socket; editor hosts still need the readiness transition.
       for (const listener of this.listeners) listener();
       const connected = await this.refreshFeedStatus(generation, feed);
@@ -761,21 +806,24 @@ export class SyncEngine {
       }
       if (initial !== undefined) this.binding = null;
       this.acceptingWork = false;
-      await this.stopComponents();
+      await this.stopComponents(state === 'offline' && initial === undefined && this.localFilesStatus !== null);
       await this.refreshStatus(state, message);
       throw error;
     }
   }
 
-  private async stopComponents(): Promise<void> {
+  private async stopComponents(keepLocalAttachments = false): Promise<void> {
     this.acceptingWork = false;
-    this.quiesceComponents();
+    this.quiesceComponents(keepLocalAttachments);
     const docs = this.docs;
     const disposing = docs?.dispose() ?? Promise.resolve();
     this.feed = null;
     this.tree = null;
-    this.files = null;
-    this.thumbnails = null;
+    if (!keepLocalAttachments) {
+      this.files = null;
+      this.thumbnails = null;
+      this.localFilesStatus = null;
+    }
     await this.changeTail;
     this.docs = null;
     await disposing;
@@ -784,7 +832,7 @@ export class SyncEngine {
   }
 
   /** Stops producers synchronously; their already-running work is drained by stopComponents. */
-  private quiesceComponents(): void {
+  private quiesceComponents(keepLocalAttachments = false): void {
     this.stopFilesStart?.();
     this.stopFilesStart = null;
     this.retryFilesStart = null;
@@ -797,9 +845,12 @@ export class SyncEngine {
     this.offOpenNotes = null;
     this.feed?.stop();
     this.tree?.dispose();
-    this.files?.dispose();
-    this.thumbnails?.dispose();
-    this.thumbnails = null;
+    if (!keepLocalAttachments) {
+      this.files?.dispose();
+      this.thumbnails?.dispose();
+      this.thumbnails = null;
+      this.localFilesStatus = null;
+    }
     // dispose() marks the manager first and synchronously rejects network waits.
     void this.docs?.dispose();
   }
@@ -905,7 +956,7 @@ export class SyncEngine {
     const statusError = lastError ?? documentError ?? this.filesStartError ?? this.storageError ?? undefined;
     const requestedState = state ?? this.status.state;
     const initializationFailed = this.filesStartError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
-    const managerFiles = this.files?.status() ?? emptyFilesStatus();
+    const managerFiles = this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus();
     const tooLarge = new Set(managerFiles.tooLarge);
     for (const record of unsyncable) {
       if (record.reason === 'too-large') tooLarge.add(record.path);

@@ -42,6 +42,87 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it.each(['pending', 'missing', 'filled', 'other-path', 'unowned'] as const)(
+    'offline hydration does not expose an invalid placeholder (%s) or mutate its ownership', async (kind) => {
+      const fixture = await makeFixture({ isMobile: true, mobileDownloadMb: () => 0 });
+      await fixture.vault.writeBinary('scan.pdf', new TextEncoder().encode(kind === 'filled' ? 'user bytes' : ''));
+      if (kind === 'missing') await fixture.vault.deleteFile('scan.pdf');
+      await fixture.store.mutate({ putNodes: [{
+        id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
+        path: 'scan.pdf', syncedSha256: await sha256('remote'), contentVersionId: THUMBNAIL_VERSION,
+        contentSeq: 1, contentSize: 6, size: 0, mtime: 0,
+      }] });
+      const state = {
+        nodeId: FILE_ID, versionId: THUMBNAIL_VERSION, sha256: await sha256('remote'),
+        size: 6, mtime: 0, pinned: false,
+        status: kind === 'pending' ? 'placeholder-pending' as const : 'placeholder' as const,
+        ...(kind === 'unowned' ? {} : { placeholderPath: kind === 'other-path' ? 'other.pdf' : 'scan.pdf' }),
+      };
+      await fixture.store.putFileState(state);
+      fixture.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
+      const mutate = vi.spyOn(fixture.store, 'mutate');
+      const putState = vi.spyOn(fixture.store, 'putFileState');
+      await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
+      expect(fixture.engine.getStatus().files.placeholders).toEqual([]);
+      expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
+      expect(await fixture.store.fileStates()).toEqual([state]);
+      expect(mutate).not.toHaveBeenCalled();
+      expect(putState).not.toHaveBeenCalled();
+      expect(fixture.api.downloadRange).not.toHaveBeenCalled();
+      expect(fixture.api.startUpload).not.toHaveBeenCalled();
+    },
+  );
+
+  it('cold offline startup exposes owned placeholders and cached previews and retains open intent for recovery', async () => {
+    const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 };
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      isMobile: true, mobileDownloadMb: () => 0,
+    });
+    await fixture.vault.writeBinary('scan.pdf', new Uint8Array());
+    await fixture.store.mutate({ putNodes: [{
+      id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
+      path: 'scan.pdf', syncedSha256: content.sha256, contentVersionId: THUMBNAIL_VERSION,
+      contentSeq: 1, contentSize: 6, size: 0, mtime: 0,
+    }] });
+    const state = {
+      nodeId: FILE_ID, versionId: THUMBNAIL_VERSION, sha256: content.sha256,
+      size: 6, mtime: 0, pinned: false, status: 'placeholder' as const, placeholderPath: 'scan.pdf',
+    };
+    await fixture.store.putFileState(state);
+    await fixture.store.putThumbnail({ versionId: THUMBNAIL_VERSION, data: JPEG, type: 'image/jpeg', fetchedAt: 0 });
+    const capabilities = fixture.api.capabilities;
+    fixture.api.capabilities = vi.fn(async () => { throw new SyncApiError('network', 'offline'); });
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:offline-preview');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
+    expect(fixture.engine.getStatus().state).toBe('offline');
+    expect(fixture.engine.getStatus().files.placeholders).toEqual([{
+      nodeId: FILE_ID, path: 'scan.pdf', size: 6, versionId: THUMBNAIL_VERSION,
+    }]);
+    expect(fixture.engine.badgeFor('scan.pdf')?.badge).toBe('not-downloaded');
+    expect(await fixture.engine.nodeIdForPath('scan.pdf')).toBe(FILE_ID);
+    const thumbnail = await fixture.engine.thumbnailFor(FILE_ID, THUMBNAIL_VERSION);
+    expect(thumbnail?.url).toBe('blob:offline-preview');
+    expect(createObjectURL).toHaveBeenCalledOnce();
+    thumbnail?.revoke();
+    expect(revokeObjectURL).toHaveBeenCalledOnce();
+    expect(fixture.api.getThumbnail).not.toHaveBeenCalled();
+    expect(await fixture.engine.openPlaceholder('scan.pdf')).toBe('offline');
+    await expect(fixture.engine.downloadFile(FILE_ID)).rejects.toMatchObject({ kind: 'network' });
+    expect(fixture.api.downloadRange).not.toHaveBeenCalled();
+    fixture.api.capabilities = capabilities;
+    fixture.api.downloadRange = vi.fn(async () => new TextEncoder().encode('remote'));
+    await fixture.engine.onResume();
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'synced', 'offline open was lost');
+    expect(fixture.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('remote'));
+    expect(await fixture.store.fileStates()).toMatchObject([{ pinned: true }]);
+    expect(fixture.api.startUpload).not.toHaveBeenCalled();
+    await fixture.engine.stop();
+    expect(await fixture.engine.thumbnailFor(FILE_ID, THUMBNAIL_VERSION)).toBeNull();
+    expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
+  });
+
   it('owns one thumbnail service per generation and starts backfill after files', async () => {
     const order: string[] = [];
     const startFiles = FileManager.prototype.start;

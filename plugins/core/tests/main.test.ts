@@ -79,22 +79,142 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it.each(['navigation', 'tab close'])('an offline opened placeholder shows its cached preview and releases it on %s', async (action) => {
+    const { Window } = await import('happy-dom');
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const browser = new Window();
+    const contentEl = browser.document.createElement('div');
+    const file = { path: 'manual.pdf' };
+    const leaf = { view: { file, contentEl } };
+    Object.assign(app.workspace, { activeLeaf: leaf, getLeaf: () => leaf });
+    setActiveFile(file);
+    const revoke = vi.fn();
+    (plugin as unknown as { notDownloadedIndex: { update(entries: unknown[]): void } }).notDownloadedIndex.update([{
+      nodeId: '3'.repeat(32), path: file.path, size: 1_024, versionId: '4'.repeat(32),
+    }]);
+    const thumbnailFor = vi.fn(async () => ({ url: 'blob:cached', revoke }));
+    plugin.syncEngine = {
+      badgeFor: (path: string) => path === file.path ? { badge: 'not-downloaded' } : null,
+      openPlaceholder: async () => 'offline', thumbnailFor,
+    } as unknown as SyncEngine;
+    workspaceHandlers.get('file-open')?.(file);
+    await flush();
+    expect(contentEl.querySelector('img')?.src).toBe('blob:cached');
+    expect(thumbnailFor).toHaveBeenCalledExactlyOnceWith('3'.repeat(32), '4'.repeat(32));
+    if (action === 'navigation') {
+      const note = { path: 'Ordinary.md' };
+      leaf.view.file = note;
+      setActiveFile(note);
+      workspaceHandlers.get('file-open')?.(note);
+    } else {
+      Object.assign(app.workspace, { iterateAllLeaves: () => undefined });
+      workspaceHandlers.get('layout-change')?.();
+    }
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(contentEl.querySelector('.akashic-preview-card')).toBeNull();
+    plugin.syncEngine = null;
+  });
+
+  it('a completed placeholder download never reloads a leaf that navigated to an ordinary note', async () => {
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const file = { path: 'manual.pdf' };
+    const onLoadFile = vi.fn(async () => undefined);
+    const leaf = { view: { file, onLoadFile, onUnloadFile: async () => undefined } };
+    Object.assign(app.workspace, { activeLeaf: leaf });
+    setActiveFile(file);
+    const completion = deferred<'downloaded'>();
+    plugin.syncEngine = {
+      badgeFor: (path: string) => path === file.path ? { badge: 'not-downloaded' } : null,
+      openPlaceholder: () => completion.promise,
+    } as unknown as SyncEngine;
+    workspaceHandlers.get('file-open')?.(file);
+    const note = { path: 'Ordinary.md' };
+    leaf.view.file = note;
+    setActiveFile(note);
+    workspaceHandlers.get('file-open')?.(note);
+    completion.resolve('downloaded');
+    await flush();
+    expect(onLoadFile).not.toHaveBeenCalled();
+    expect(app.workspace.getActiveFile()).toBe(note);
+    plugin.syncEngine = null;
+  });
+
+  it.each(['png', 'mp4', 'pdf'])('opening a %s placeholder preserves and reloads the native viewer', async (extension) => {
+    const { Window } = await import('happy-dom');
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const browser = new Window();
+    const contentEl = browser.document.createElement('div');
+    const nativeViewer = browser.document.createElement('div');
+    contentEl.append(nativeViewer);
+    const file = { path: `asset.${extension}`, name: `asset.${extension}`, stat: { size: 0 } };
+    const completion = deferred<'downloaded'>();
+    const view = {
+      file, contentEl,
+      onUnloadFile: vi.fn(async () => { nativeViewer.textContent = ''; }),
+      onLoadFile: vi.fn(async () => { nativeViewer.textContent = 'Real attachment'; }),
+    };
+    const leaf = { view, openFile: vi.fn(async () => { /* FileView.loadFile short-circuits the same TFile. */ }) };
+    Object.assign(app.workspace, { getLeaf: () => leaf, activeLeaf: leaf });
+    setActiveFile(file);
+    plugin.syncEngine = {
+      badgeFor: () => ({ badge: 'not-downloaded' }),
+      openPlaceholder: () => completion.promise,
+    } as unknown as SyncEngine;
+    workspaceHandlers.get('file-open')?.(file);
+    expect(contentEl.contains(nativeViewer)).toBe(true);
+    expect(contentEl.querySelector('.akashic-preview-card')).not.toBeNull();
+    completion.resolve('downloaded');
+    await flush();
+    expect(contentEl.contains(nativeViewer)).toBe(true);
+    expect(nativeViewer.textContent).toBe('Real attachment');
+    expect(contentEl.querySelector('.akashic-preview-card')).toBeNull();
+    plugin.syncEngine = null;
+  });
+
+  it.each([false, true])('file-open never selects another leaf (placeholder=%s)', async (placeholder) => {
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const file = { path: placeholder ? 'asset.pdf' : 'Pinned.md' };
+    const pinned = { view: { file } };
+    const other = { view: { file: { path: 'Other.md' } } };
+    const getLeaf = vi.fn(() => { setActiveFile(other.view.file); return other; });
+    Object.assign(app.workspace, { getLeaf, activeLeaf: pinned });
+    setActiveFile(file);
+    const openPlaceholder = vi.fn(async () => placeholder ? 'offline' : null);
+    plugin.syncEngine = {
+      badgeFor: () => placeholder ? { badge: 'not-downloaded' } : null,
+      openPlaceholder,
+    } as unknown as SyncEngine;
+    workspaceHandlers.get('file-open')?.(file);
+    await flush();
+    expect(app.workspace.getActiveFile()).toBe(file);
+    expect(getLeaf).not.toHaveBeenCalled();
+    expect(openPlaceholder).toHaveBeenCalledTimes(placeholder ? 1 : 0);
+    plugin.syncEngine = null;
+  });
+
   it.each(['downloaded', 'offline', 'failed', null] as const)('file-open routes a placeholder and reopens only after download (%s)', async (result) => {
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     await plugin.onload();
     const completion = deferred<typeof result>();
     const openPlaceholder = vi.fn(() => completion.promise);
-    const openFile = vi.fn(async () => undefined);
-    Object.assign(app.workspace, { getLeaf: () => ({ openFile }) });
-    plugin.syncEngine = { openPlaceholder } as unknown as SyncEngine;
     const file = { path: 'scan.pdf' };
+    const openFile = vi.fn(async () => undefined);
+    const onLoadFile = vi.fn(async () => undefined);
+    const leaf = { openFile, view: { file, onLoadFile, onUnloadFile: async () => undefined } };
+    Object.assign(app.workspace, { getLeaf: () => leaf, activeLeaf: leaf });
+    plugin.syncEngine = { openPlaceholder, badgeFor: () => ({ badge: 'not-downloaded' }) } as unknown as SyncEngine;
     setActiveFile(file);
     workspaceHandlers.get('file-open')?.(file);
     expect(openPlaceholder).toHaveBeenCalledExactlyOnceWith(file.path);
     expect(openFile).not.toHaveBeenCalled();
     completion.resolve(result);
     await flush();
-    expect(openFile).toHaveBeenCalledTimes(result === 'downloaded' ? 1 : 0);
+    expect(onLoadFile).toHaveBeenCalledTimes(result === 'downloaded' ? 1 : 0);
+    expect(openFile).not.toHaveBeenCalled();
     plugin.syncEngine = null;
   });
 
@@ -114,7 +234,8 @@ describe('plugin account wiring', () => {
     const browser = new Window();
     const contentEl = browser.document.createElement('div') as unknown as HTMLElement;
     const openFile = vi.fn(async () => undefined);
-    const leaf = { view: { file, contentEl }, openFile };
+    const onLoadFile = vi.fn(async () => undefined);
+    const leaf = { view: { file, contentEl, onLoadFile, onUnloadFile: async () => undefined }, openFile };
     Object.assign(app.workspace, { getLeaf: () => leaf, activeLeaf: leaf });
     setActiveFile(file);
     (plugin as unknown as {
@@ -126,7 +247,9 @@ describe('plugin account wiring', () => {
       .mockResolvedValueOnce('offline')
       .mockResolvedValueOnce('downloaded');
     const onResume = vi.fn(async () => undefined);
-    plugin.syncEngine = { openPlaceholder, onResume } as unknown as SyncEngine;
+    plugin.syncEngine = {
+      openPlaceholder, onResume, badgeFor: () => ({ badge: 'not-downloaded' }), thumbnailFor: async () => null,
+    } as unknown as SyncEngine;
 
     workspaceHandlers.get('file-open')?.(file);
     await flush();
@@ -141,7 +264,8 @@ describe('plugin account wiring', () => {
 
     expect(onResume).toHaveBeenCalledOnce();
     expect(openPlaceholder).toHaveBeenCalledTimes(2);
-    expect(openFile).toHaveBeenCalledExactlyOnceWith(file);
+    expect(onLoadFile).toHaveBeenCalledExactlyOnceWith(file);
+    expect(openFile).not.toHaveBeenCalled();
     plugin.syncEngine = null;
   });
 

@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe('NotDownloadedIndex', () => {
-  it('resolve matches exact, relative and unique basename paths', () => {
+  it('resolve uses the metadata result for exact, relative and basename links', () => {
     const index = new NotDownloadedIndex();
     index.update([
       { nodeId: PHOTO_ID, path: 'photo.png', size: 1_024, versionId: PHOTO_VERSION },
@@ -34,40 +34,74 @@ describe('NotDownloadedIndex', () => {
       { nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION },
     ]);
 
-    expect(index.resolve('PHOTO.PNG', 'Notes/Page.md')).toMatchObject({ nodeId: PHOTO_ID, size: 1_024 });
-    expect(index.resolve('MANUAL.PDF', 'Notes/Page.md')).toMatchObject({ nodeId: MANUAL_ID, size: 2_048 });
-    expect(index.resolve('VIDEO.MP4', 'Notes/Page.md')).toMatchObject({
+    const resolve = vi.fn((link: string) => ({ path: {
+      'PHOTO.PNG': 'photo.png', 'MANUAL.PDF': 'Notes/manual.pdf', 'VIDEO.MP4': 'Media/video.mp4',
+    }[link]! }));
+    expect(index.resolve('PHOTO.PNG', 'Notes/Page.md', resolve)).toMatchObject({ nodeId: PHOTO_ID, size: 1_024 });
+    expect(index.resolve('MANUAL.PDF', 'Notes/Page.md', resolve)).toMatchObject({ nodeId: MANUAL_ID, size: 2_048 });
+    expect(index.resolve('VIDEO.MP4', 'Notes/Page.md', resolve)).toMatchObject({
       nodeId: VIDEO_ID,
       size: 25 * 1_024 * 1_024,
     });
   });
 
-  it('an ambiguous basename resolves to nothing', () => {
+  it('an unresolved basename is never matched against just the placeholders', () => {
     const index = new NotDownloadedIndex();
     index.update([
       { nodeId: PHOTO_ID, path: 'First/photo.png', size: 1_024, versionId: PHOTO_VERSION },
       { nodeId: VIDEO_ID, path: 'Second/PHOTO.PNG', size: 2_048, versionId: VIDEO_VERSION },
     ]);
 
-    expect(index.resolve('photo.png', 'Notes/Page.md')).toBeNull();
+    expect(index.resolve('photo.png', 'Notes/Page.md', () => null)).toBeNull();
   });
 
   it('headings and aliases are ignored', () => {
     const index = new NotDownloadedIndex();
     index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION }]);
 
-    expect(index.resolve('Media/video.mp4#t=30|Watch this', 'Notes/Page.md')).toMatchObject({
+    const resolve = vi.fn((path: string) => ({ path }));
+    expect(index.resolve('Media/video.mp4#t=30|Watch this', 'Notes/Page.md', resolve)).toMatchObject({
       nodeId: VIDEO_ID,
       size: 25 * 1_024 * 1_024,
     });
-    expect(index.resolve('Media/video.mp4|Watch this#later', 'Notes/Page.md')).toMatchObject({
+    expect(index.resolve('Media/video.mp4|Watch this#later', 'Notes/Page.md', resolve)).toMatchObject({
       nodeId: VIDEO_ID,
       size: 25 * 1_024 * 1_024,
     });
+    expect(resolve).toHaveBeenCalledWith('Media/video.mp4', 'Notes/Page.md');
   });
 });
 
 describe('registerDownloadButtons', () => {
+  it.each(['![multi\nline](Media/video.mp4)', '![](\nMedia/video.mp4)'])(
+    'multiline embeds render safely in real CodeMirror: %s', (embed) => {
+      const fixture = pluginFixture(videoIndex());
+      const view = editorView(`Before\n${embed}\nAfter`, fixture.extension);
+      expect(view.dom.querySelector('.akashic-preview-card')).not.toBeNull();
+      view.dispatch({ selection: { anchor: 0 } });
+      expect(view.dom.textContent).toContain('After');
+      view.destroy();
+    },
+  );
+
+  it.each(['Local/photo.png', 'photo.png', '../Local/photo.png']) (
+    'both renderers leave the resolved downloaded attachment untouched: %s', (link) => {
+      const index = new NotDownloadedIndex();
+      index.update([{ nodeId: PHOTO_ID, path: 'Remote/photo.png', size: 25, versionId: PHOTO_VERSION }]);
+      const resolve = vi.fn(() => ({ path: 'Local/photo.png' }));
+      const fixture = pluginFixture(index, resolve);
+      const root = document.createElement('div');
+      root.innerHTML = `<span class="internal-embed" src="${link}"></span>`;
+      fixture.processor(root, context('Local/Page.md'));
+      expect(root.querySelector('.internal-embed')).not.toBeNull();
+      const view = editorView(`Before\n![[${link}]]`, fixture.extension);
+      expect(view.dom.querySelector('.akashic-preview-card')).toBeNull();
+      expect(resolve).toHaveBeenCalledWith(link, 'Local/Page.md');
+      expect(resolve).toHaveBeenCalledWith(link, 'Notes/Page.md');
+      view.destroy();
+    },
+  );
+
   it('download from the card re-renders the real embed', async () => {
     const index = new NotDownloadedIndex();
     const fixture = pluginFixture(index);
@@ -160,7 +194,9 @@ describe('registerDownloadButtons', () => {
 
   it.each(['https://example.test/', 'http://example.test/', 'data:', 'obsidian:', 'custom:', '//example.test/'])(
     'never resolves external destinations via basename: %s', (prefix) => {
-      expect(videoIndex().resolve(`${prefix}video.mp4`, 'Note.md')).toBeNull();
+      const resolve = vi.fn(() => ({ path: 'Media/video.mp4' }));
+      expect(videoIndex().resolve(`${prefix}video.mp4`, 'Note.md', resolve)).toBeNull();
+      expect(resolve).not.toHaveBeenCalled();
     },
   );
 
@@ -516,7 +552,9 @@ class NativeEmbedWidget extends WidgetType {
   }
 }
 
-function pluginFixture(index: NotDownloadedIndex): {
+function pluginFixture(index: NotDownloadedIndex, resolve = vi.fn((path: string) => ({
+  path: path === 'video.mp4' ? 'Media/video.mp4' : path.replace(/^\.\.\//, ''),
+}))): {
   processor: MarkdownPostProcessor;
   extension: Extension;
   download: ReturnType<typeof vi.fn<(nodeId: string) => Promise<DownloadResult>>>;
@@ -534,7 +572,10 @@ function pluginFixture(index: NotDownloadedIndex): {
   const updateOptions = vi.fn();
   const rerender = vi.fn();
   const plugin = {
-    app: { workspace: { updateOptions, getLeavesOfType: () => [{ view: { previewMode: { rerender } } }] } },
+    app: {
+      metadataCache: { getFirstLinkpathDest: resolve },
+      workspace: { updateOptions, getLeavesOfType: () => [{ view: { previewMode: { rerender } } }] },
+    },
     register: vi.fn(),
     registerMarkdownPostProcessor: vi.fn((next: MarkdownPostProcessor) => {
       processor = next;

@@ -1,12 +1,10 @@
-import { nameKey } from '@akashic-records/sync-shared';
-import { Prec, StateEffect, type EditorState } from '@codemirror/state';
+import { Prec, StateEffect, StateField, type EditorState } from '@codemirror/state';
 import {
   Decoration,
   EditorView,
   ViewPlugin,
   WidgetType,
   type DecorationSet,
-  type ViewUpdate,
 } from '@codemirror/view';
 import {
   editorInfoField,
@@ -35,6 +33,7 @@ interface ResolvedDownload extends NotDownloadedEntry {
 
 type DownloadResult = 'downloaded' | 'offline' | 'failed';
 type Download = (nodeId: string) => Promise<DownloadResult>;
+type ResolveFile = (linkpath: string, sourcePath: string) => { path: string } | null;
 type Thumbnail = { url: string; revoke(): void };
 type ThumbnailFor = {
   (nodeId: string, versionId: string): Promise<Thumbnail | null>;
@@ -61,7 +60,6 @@ interface DownloadLink {
 /** Resolves note linkpaths against the files deliberately left off this device. */
 export class NotDownloadedIndex {
   private byPath = new Map<string, NotDownloadedEntry>();
-  private byBasename = new Map<string, NotDownloadedEntry | null>();
   private readonly listeners = new Set<() => void>();
   private readonly downloadStates = new Map<string, Exclude<PreviewCardInput['state'], 'idle'>>();
   private nodeIds = new Set<string>();
@@ -75,35 +73,28 @@ export class NotDownloadedIndex {
     this.signature = signature;
     this.transfer = download;
     this.byPath = new Map();
-    this.byBasename = new Map();
     this.nodeIds = new Set(entries.map((entry) => entry.nodeId));
     for (const nodeId of this.downloadStates.keys()) {
       if (!this.nodeIds.has(nodeId)) this.downloadStates.delete(nodeId);
     }
     for (const value of entries) {
       const entry = { ...value };
-      this.byPath.set(pathKey(entry.path), entry);
-      const basename = pathKey(fileName(entry.path));
-      this.byBasename.set(basename, this.byBasename.has(basename) ? null : entry);
+      this.byPath.set(entry.path, entry);
     }
     this.emit();
   }
 
-  resolve(linkpath: string, sourcePath: string): ResolvedDownload | null {
+  atPath(path: string): ResolvedDownload | null {
+    const entry = this.byPath.get(path);
+    return entry === undefined ? null : this.resolved(entry);
+  }
+
+  resolve(linkpath: string, sourcePath: string, resolveFile: ResolveFile): ResolvedDownload | null {
     const clean = cleanLinkpath(linkpath);
     if (clean === '' || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(clean)) return null;
 
-    const exact = this.byPath.get(pathKey(clean));
-    if (exact !== undefined) return this.resolved(exact);
-
-    const relative = normalizeRelativePath(folderPath(sourcePath), clean);
-    if (relative !== null) {
-      const match = this.byPath.get(pathKey(relative));
-      if (match !== undefined) return this.resolved(match);
-    }
-
-    const basename = this.byBasename.get(pathKey(fileName(clean)));
-    return basename === undefined || basename === null ? null : this.resolved(basename);
+    const file = resolveFile(clean, sourcePath);
+    return file === null ? null : this.atPath(file.path);
   }
 
   subscribe(listener: () => void): () => void {
@@ -128,7 +119,7 @@ export class NotDownloadedIndex {
   private resolved(entry: NotDownloadedEntry): ResolvedDownload {
     const name = fileName(entry.path);
     const transfer = this.transfer?.direction === 'down'
-      && pathKey(this.transfer.path) === pathKey(entry.path) ? this.transfer : null;
+      && this.transfer.path === entry.path ? this.transfer : null;
     const state = transfer === null
       ? this.downloadStates.get(entry.nodeId) ?? 'idle'
       : 'downloading';
@@ -155,6 +146,8 @@ export function registerDownloadButtons(
   download: Download,
   thumbnailFor: ThumbnailFor,
 ): void {
+  const resolveFile: ResolveFile = (linkpath, sourcePath) =>
+    plugin.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath);
   const rerender = () => {
     plugin.app.workspace.updateOptions();
     for (const leaf of plugin.app.workspace.getLeavesOfType('markdown')) {
@@ -172,7 +165,7 @@ export function registerDownloadButtons(
         ? target.getAttribute('src')
         : target.getAttribute('data-href') ?? target.getAttribute('href');
       if (linkpath === null) continue;
-      const match = index.resolve(linkpath, context.sourcePath);
+      const match = index.resolve(linkpath, context.sourcePath, resolveFile);
       if (match === null) continue;
 
       if (target.classList.contains('internal-embed')) {
@@ -192,7 +185,7 @@ export function registerDownloadButtons(
     }
   });
   plugin.registerEditorExtension(Prec.highest(
-    livePreviewDownloads(index, download, thumbnailFor, rerender),
+    livePreviewDownloads(index, download, thumbnailFor, rerender, resolveFile),
   ));
 }
 
@@ -201,38 +194,38 @@ function livePreviewDownloads(
   download: Download,
   thumbnailFor: ThumbnailFor,
   rerender: () => void,
+  resolveFile: ResolveFile,
 ) {
-  return ViewPlugin.fromClass(class {
-    decorations: DecorationSet;
+  // Direct state decorations may replace line breaks. View-plugin decorations
+  // are computed after layout and cannot represent valid multiline embeds.
+  const decorations = StateField.define<DecorationSet>({
+    create: (state) => downloadDecorations(state, index, download, thumbnailFor, rerender, resolveFile),
+    update: (value, transaction) => {
+      if (transaction.docChanged || transaction.selection !== undefined
+        || editorPath(transaction.startState) !== editorPath(transaction.state)
+        || isLivePreview(transaction.startState) !== isLivePreview(transaction.state)
+        || transaction.effects.some((effect) => effect.is(refreshDownloads))) {
+        return downloadDecorations(transaction.state, index, download, thumbnailFor, rerender, resolveFile);
+      }
+      return value;
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
+  return [decorations, ViewPlugin.fromClass(class {
     private destroyed = false;
     private readonly unsubscribe: () => void;
 
     constructor(private readonly view: EditorView) {
-      this.decorations = downloadDecorations(view.state, index, download, thumbnailFor, rerender);
       this.unsubscribe = index.subscribe(() => {
         if (!this.destroyed) this.view.dispatch({ effects: refreshDownloads.of() });
       });
-    }
-
-    update(update: ViewUpdate): void {
-      if (
-        update.docChanged
-        || update.selectionSet
-        || update.viewportChanged
-        || editorPath(update.startState) !== editorPath(update.state)
-        || isLivePreview(update.startState) !== isLivePreview(update.state)
-        || update.transactions.some((transaction) =>
-          transaction.effects.some((effect) => effect.is(refreshDownloads)))
-      ) {
-        this.decorations = downloadDecorations(update.state, index, download, thumbnailFor, rerender);
-      }
     }
 
     destroy(): void {
       this.destroyed = true;
       this.unsubscribe();
     }
-  }, { decorations: (value) => value.decorations });
+  })];
 }
 
 function downloadDecorations(
@@ -241,6 +234,7 @@ function downloadDecorations(
   download: Download,
   thumbnailFor: ThumbnailFor,
   rerender: () => void,
+  resolveFile: ResolveFile,
 ): DecorationSet {
   if (!isLivePreview(state)) return Decoration.none;
   const sourcePath = editorPath(state);
@@ -249,7 +243,7 @@ function downloadDecorations(
   const ranges: ReturnType<ReturnType<typeof Decoration.widget>['range']>[] = [];
 
   for (const link of scanDownloadLinks(text)) {
-    addDownloadDecoration(ranges, link, state, sourcePath, index, download, thumbnailFor, rerender);
+    addDownloadDecoration(ranges, link, state, sourcePath, index, download, thumbnailFor, rerender, resolveFile);
   }
   return Decoration.set(ranges, true);
 }
@@ -271,8 +265,9 @@ function addDownloadDecoration(
   download: Download,
   thumbnailFor: ThumbnailFor,
   rerender: () => void,
+  resolveFile: ResolveFile,
 ): void {
-  const match = index.resolve(link.linkpath, sourcePath);
+  const match = index.resolve(link.linkpath, sourcePath, resolveFile);
   if (match === null) return;
   if (link.embedded && !selectionInside(state, link)) {
     ranges.push(Decoration.replace({
@@ -853,31 +848,8 @@ function cleanLinkpath(linkpath: string): string {
   return linkpath.slice(0, end).trim();
 }
 
-function pathKey(path: string): string {
-  return nameKey(path);
-}
-
-function folderPath(path: string): string {
-  const slash = path.lastIndexOf('/');
-  return slash < 0 ? '' : path.slice(0, slash);
-}
-
 function fileName(path: string): string {
   return path.split('/').at(-1) ?? path;
-}
-
-function normalizeRelativePath(folder: string, linkpath: string): string | null {
-  const result: string[] = [];
-  for (const part of `${folder}/${linkpath}`.split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') {
-      if (result.length === 0) return null;
-      result.pop();
-    } else {
-      result.push(part);
-    }
-  }
-  return result.join('/');
 }
 
 function fileExtension(name: string): string {

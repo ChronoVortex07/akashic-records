@@ -284,6 +284,24 @@ export class FileManager implements FileHooks {
     });
   }
 
+  /** Read-only startup snapshot. Ownership still comes from the durable receipt;
+   * disk validation only excludes missing or filled files from placeholder UI.
+   * No reconciliation, pinning, transfers, or durable writes run here. */
+  async hydrateStatus(): Promise<FilesStatus> {
+    let status = this.status();
+    await this.run(async () => {
+      const loaded = this.status();
+      const placeholders: FilesStatus['placeholders'] = [];
+      for (const entry of loaded.placeholders) {
+        const stat = await this.deps.adapter.stat(entry.path);
+        if (this.disposed) return;
+        if (stat?.size === 0 && this.isPlaceholder(entry.path)) placeholders.push(entry);
+      }
+      status = { ...loaded, placeholders };
+    });
+    return status;
+  }
+
   dispose(): void {
     this.disposed = true;
     this.clearRetry();

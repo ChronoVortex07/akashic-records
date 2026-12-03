@@ -5,6 +5,7 @@ import {
   Plugin,
   type App,
   type EventRef,
+  type FileView,
   type Modal,
   type TFile,
   type WorkspaceLeaf,
@@ -44,7 +45,8 @@ import { ConnectionView, VIEW_TYPE_CONNECTION } from './ui/ConnectionView';
 import { DevicesModal } from './ui/DevicesModal';
 import { ExplorerDecorations } from './ui/explorerDecorations';
 import { HistoryModal } from './ui/HistoryModal';
-import { renderPreviewCard, type PreviewCardInput } from './ui/PreviewCard';
+import type { PreviewCardInput } from './ui/PreviewCard';
+import { PlaceholderOpenView } from './ui/PlaceholderOpenView';
 import { AkashicSettingTab } from './ui/SettingsTab';
 import { SignInCodeModal } from './ui/SignInCodeModal';
 import type { NotSyncedFile, SyncSectionState } from './ui/SyncSection';
@@ -85,6 +87,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private explorerDecorations: ExplorerDecorations | null = null;
   private filesSummaryNoticeShown = false;
   private readonly pendingPlaceholderOpens = new Map<WorkspaceLeaf, { engine: SyncEngine; file: TFile }>();
+  private readonly placeholderOpenViews = new Map<WorkspaceLeaf, { file: TFile; card: PlaceholderOpenView }>();
 
   override async onload(): Promise<void> {
     const settings: unknown = await this.loadData();
@@ -123,6 +126,14 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on('file-open', (file) => {
       if (file === null) return;
       this.routePlaceholderOpen(file);
+    }));
+    this.registerEvent(this.app.workspace.on('layout-change', () => {
+      if (this.placeholderOpenViews.size === 0) return;
+      const leaves = new Set<WorkspaceLeaf>();
+      this.app.workspace.iterateAllLeaves((leaf) => { leaves.add(leaf); });
+      for (const [leaf, owned] of this.placeholderOpenViews) {
+        if (!leaves.has(leaf) || !this.leafStillShows(leaf, owned.file)) this.clearPlaceholderOpenView(leaf);
+      }
     }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync));
     this.offSession = this.sessions.subscribe((state) => { void this.setSyncState(state); });
@@ -239,6 +250,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncNodes?.();
     this.offSyncNodes = null;
     this.pendingPlaceholderOpens.clear();
+    for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
     this.explorerDecorations?.stop();
     this.explorerDecorations = null;
     this.editorSync.setEngine(null);
@@ -427,7 +439,11 @@ export default class AkashicRecordsPlugin extends Plugin {
   private routePlaceholderOpen(file: TFile): void {
     const engine = this.syncEngine;
     if (engine === null) return;
-    const leaf = this.app.workspace.getLeaf(false);
+    const leaf = this.app.workspace.activeLeaf;
+    if (leaf == null || !this.leafStillShows(leaf, file)) return;
+    const previous = this.placeholderOpenViews.get(leaf);
+    if (previous !== undefined && previous.file !== file) this.clearPlaceholderOpenView(leaf);
+    if (engine.badgeFor(file.path)?.badge !== 'not-downloaded') return;
     this.pendingPlaceholderOpens.delete(leaf);
     void this.openPlaceholderInLeaf(engine, file, leaf, false).catch(() => undefined);
   }
@@ -438,7 +454,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     leaf: WorkspaceLeaf,
     reopenIfAlreadyDownloaded: boolean,
   ): Promise<void> {
-    if (this.syncEngine !== engine) return;
+    if (this.syncEngine !== engine || !this.leafStillShows(leaf, file)) return;
     this.pendingPlaceholderOpens.delete(leaf);
     if (engine.badgeFor?.(file.path)?.badge === 'not-downloaded') {
       this.renderPlaceholderOpenCard(file, leaf, 'downloading', () => {
@@ -449,13 +465,13 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.syncEngine !== engine || !this.leafStillShows(leaf, file)) return;
     if (result === 'downloaded') {
       this.pendingPlaceholderOpens.delete(leaf);
-      await leaf.openFile(file);
+      await this.reloadPlaceholderViewer(engine, leaf, file);
       return;
     }
     if (result === null) {
       this.pendingPlaceholderOpens.delete(leaf);
       if (reopenIfAlreadyDownloaded && engine.badgeFor?.(file.path)?.badge !== 'not-downloaded') {
-        await leaf.openFile(file);
+        await this.reloadPlaceholderViewer(engine, leaf, file);
       }
       return;
     }
@@ -476,10 +492,16 @@ export default class AkashicRecordsPlugin extends Plugin {
     const view = leaf.view as (typeof leaf.view & { contentEl?: HTMLElement }) | undefined;
     const container = view?.contentEl;
     if (container === undefined || typeof container.replaceChildren !== 'function') return;
-    const match = this.notDownloadedIndex.resolve(file.path, '');
+    let owned = this.placeholderOpenViews.get(leaf);
+    if (owned?.file !== file) {
+      this.clearPlaceholderOpenView(leaf);
+      owned = { file, card: new PlaceholderOpenView(container) };
+      this.placeholderOpenViews.set(leaf, owned);
+    }
+    const match = this.notDownloadedIndex.atPath(file.path);
     const name = match?.name ?? file.name;
     const dot = name.lastIndexOf('.');
-    renderPreviewCard(container, {
+    owned.card.render({
       name,
       size: match?.size ?? file.stat.size,
       extension: match?.extension ?? (dot < 0 ? '' : name.slice(dot + 1)),
@@ -487,13 +509,31 @@ export default class AkashicRecordsPlugin extends Plugin {
       state,
       ...(match?.progress === undefined ? {} : { progress: match.progress }),
       onDownload: retry,
-    });
+    }, match === null ? undefined : () => this.thumbnailFor(match.nodeId, match.versionId));
   }
 
   private leafStillShows(leaf: WorkspaceLeaf, file: TFile): boolean {
     const view = leaf.view as (typeof leaf.view & { file?: TFile | null }) | undefined;
     const leafFile = view?.file;
-    return leafFile === undefined ? this.app.workspace.getActiveFile() === file : leafFile === file;
+    return leafFile === file;
+  }
+
+  private async reloadPlaceholderViewer(engine: SyncEngine, leaf: WorkspaceLeaf, file: TFile): Promise<void> {
+    const view = leaf.view as FileView;
+    if (this.syncEngine !== engine || !this.leafStillShows(leaf, file)) return;
+    // openFile/loadFile skips the same TFile. The public onLoadFile hook is also
+    // the native PDF view's modify handler; it reloads without navigating.
+    this.placeholderOpenViews.get(leaf)?.card.showNative();
+    await view.onLoadFile(file);
+    if (this.syncEngine === engine && leaf.view === view && this.leafStillShows(leaf, file)) {
+      this.clearPlaceholderOpenView(leaf);
+    }
+  }
+
+  private clearPlaceholderOpenView(leaf: WorkspaceLeaf): void {
+    this.placeholderOpenViews.get(leaf)?.card.dispose();
+    this.placeholderOpenViews.delete(leaf);
+    this.pendingPlaceholderOpens.delete(leaf);
   }
 
   private async resumeSync(): Promise<void> {
@@ -770,6 +810,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.editorSync.setEngine(null);
     this.syncEngine = null;
     this.pendingPlaceholderOpens.clear();
+    for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
     this.explorerDecorations?.setEngine(null);
     this.syncCacheGeneration++;
     this.syncBinding = null;
