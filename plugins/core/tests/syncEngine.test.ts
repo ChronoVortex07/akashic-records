@@ -317,6 +317,69 @@ describe('SyncEngine lifecycle', () => {
     expect(storage).toHaveBeenCalledTimes(2);
   });
 
+  it('coalesces attachment commits into a trailing storage refresh during an active refresh', async () => {
+    const staleRefresh = deferred<Awaited<ReturnType<SyncEngineApi['storage']>>>();
+    const storageInfo = (usedBytes: number) => ({
+      used_bytes: usedBytes,
+      quota_bytes: 10_737_418_240,
+      max_file_bytes: 268_435_456,
+      piece_bytes: 4_194_304,
+      mobile_download_bytes: 20_971_520,
+    });
+    const storage = vi.fn()
+      .mockResolvedValueOnce(storageInfo(0))
+      .mockImplementationOnce(() => staleRefresh.promise)
+      .mockResolvedValue(storageInfo(16));
+    const content = {
+      version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      sha256: await sha256('local attachment'),
+      size: new TextEncoder().encode('local attachment').length,
+    };
+    const startUpload = vi.fn(async () => ({
+      status: 'committed' as const,
+      upload_id: null,
+      piece_bytes: 4_194_304,
+      missing: [],
+      result: {
+        node: { ...fileNodeView(), content },
+        version_id: content.version_id,
+        replaced: null,
+      },
+    }));
+    const fixture = await makeFixture({
+      storage,
+      startUpload,
+    });
+    await fixture.engine.start(binding(fixture.server));
+
+    fixture.feedSockets[0]!.readyState = 1;
+    fixture.feedSockets[0]!.onopen?.();
+    await waitFor(() => storage.mock.calls.length === 2, 'reconnect storage refresh did not start');
+    const manager = (fixture.engine as unknown as { files: FileManager | null }).files;
+    if (manager === null) throw new Error('file manager did not start');
+    const filesApi = (manager as unknown as {
+      deps: { api: Pick<SyncEngineApi, 'startUpload'> };
+    }).deps.api;
+    const uploadRequest = {
+      node_id: FILE_ID,
+      sha256: content.sha256,
+      size: content.size,
+      base_version_id: null,
+    };
+    await filesApi.startUpload(VAULT_ID, uploadRequest);
+    await filesApi.startUpload(VAULT_ID, uploadRequest);
+
+    staleRefresh.resolve(storageInfo(0));
+    await waitFor(() => storage.mock.calls.length === 3, 'post-commit storage refresh was discarded', 250);
+    await waitFor(
+      () => fixture.engine.getStatus().files.storage?.usedBytes === 16,
+      'trailing storage refresh was not applied',
+    );
+
+    expect(startUpload).toHaveBeenCalledTimes(2);
+    expect(storage).toHaveBeenCalledTimes(3);
+  });
+
   it('formats attachment notices with the required copy', () => {
     expect(fileNoticeText({ kind: 'replaced', path: 'Media/photo.png', deviceName: 'iPad' }, 268_435_456))
       .toBe("photo.png: your version replaced a newer one from iPad. Theirs is in the file's history.");

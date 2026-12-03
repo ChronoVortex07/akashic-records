@@ -330,6 +330,7 @@ export class SyncEngine {
       let cachedStorage: StorageInfo | null = null;
       let filesStarted = false;
       let storageInFlight: Promise<void> | null = null;
+      let storageForcePending = false;
       let storageRetryTimer: unknown = null;
       let storageRetryMs = INITIAL_STORAGE_RETRY_MS;
       let storageStopped = false;
@@ -355,7 +356,11 @@ export class SyncEngine {
       const refreshStorage = (force = false): Promise<void> => {
         if (storageStopped || generation !== this.generation) return Promise.resolve();
         if (force) clearStorageRetry();
-        if (storageInFlight !== null) return storageInFlight;
+        if (storageInFlight !== null) {
+          if (force) storageForcePending = true;
+          return storageInFlight;
+        }
+        let runForcedRefresh = false;
         let tracked!: Promise<void>;
         tracked = (async () => {
           try {
@@ -374,11 +379,16 @@ export class SyncEngine {
             this.storageError = `Could not refresh attachment storage: ${detail}`;
             scheduleStorageRetry();
           } finally {
-            if (storageInFlight === tracked) storageInFlight = null;
+            if (storageInFlight === tracked) {
+              storageInFlight = null;
+              runForcedRefresh = storageForcePending;
+              storageForcePending = false;
+            }
           }
           if (!storageStopped && generation === this.generation && this.files === files) {
             await this.refreshStatus();
           }
+          if (runForcedRefresh) await refreshStorage(true);
         })();
         storageInFlight = tracked;
         return tracked;
