@@ -39,6 +39,7 @@ describe('SyncEngine lifecycle', () => {
       localOnly: [],
       serverOnly: [],
       notSynced: [],
+      attachments: 0,
       reservedLocalPaths: ['Note.md'],
     };
     const progress = vi.fn();
@@ -73,6 +74,7 @@ describe('SyncEngine lifecycle', () => {
       localOnly: [],
       serverOnly: [],
       notSynced: [],
+      attachments: 0,
       reservedLocalPaths: ['Note.md'],
     };
 
@@ -118,6 +120,7 @@ describe('SyncEngine lifecycle', () => {
       localOnly: [],
       serverOnly: [],
       notSynced: [],
+      attachments: 0,
       reservedLocalPaths: ['Note.md'],
     };
     await fixture.engine.bind(selected, plan, vi.fn());

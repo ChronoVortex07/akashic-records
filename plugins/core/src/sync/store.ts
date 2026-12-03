@@ -24,6 +24,10 @@ export interface LocalNode {
   revision: number;
   path: string;
   syncedSha256: string | null;
+  /** Current server file version; absent on legacy rows and non-file nodes. */
+  contentVersionId?: string | null;
+  /** Current server file size; absent on legacy rows and files without content. */
+  contentSize?: number;
   mtime: number;
   size: number;
   /** Exact Yjs state corresponding to the last disk ingest/write-back. Absent on legacy rows. */
@@ -70,8 +74,28 @@ export interface UnsyncableRecord {
 }
 
 export interface PendingHook {
-  kind: 'noteCreatedLocally' | 'noteChangedRemotely' | 'noteRemoved' | 'upload';
+  kind: 'noteCreatedLocally' | 'noteChangedRemotely' | 'noteRemoved' | 'upload' |
+    'fileCreatedLocally' | 'fileContentChanged' | 'fileRemoved';
   nodeId: string;
+}
+
+export interface FileState {
+  nodeId: string;
+  versionId: string | null;
+  sha256: string | null;
+  size: number;
+  mtime: number;
+  status: 'synced' | 'not-downloaded' | 'too-large';
+  pinned: boolean;
+}
+
+export interface Transfer {
+  nodeId: string;
+  uploadId: string | null;
+  sha256: string;
+  size: number;
+  baseVersionId: string | null;
+  queuedAt: number;
 }
 
 export type BindingJournalAction = 'folder' | 'server' | 'local' | 'differ' | 'remote';
@@ -143,6 +167,14 @@ export interface LocalStore {
   unsyncable(): Promise<UnsyncableRecord[]>;
   pendingHooks(): Promise<PendingHook[]>;
   bindingJournal(): Promise<BindingJournalEntry[]>;
+  fileStates(): Promise<FileState[]>;
+  putFileState(state: FileState): Promise<void>;
+  deleteFileState(nodeId: string): Promise<void>;
+  transfers(): Promise<Transfer[]>;
+  putTransfer(transfer: Transfer): Promise<void>;
+  deleteTransfer(nodeId: string): Promise<void>;
+  filesReconciledAt(): Promise<number | null>;
+  setFilesReconciledAt(at: number): Promise<void>;
   cursor(): Promise<number>;
   mutate(mutation: TreeMutation): Promise<void>;
   appendUpdate(nodeId: string, update: Uint8Array): Promise<void>;
@@ -152,7 +184,7 @@ export interface LocalStore {
   clear(): Promise<void>;
 }
 
-const DATABASE_VERSION = 5;
+const DATABASE_VERSION = 6;
 const META = 'meta';
 const NODES = 'nodes';
 const QUEUE = 'queue';
@@ -161,6 +193,8 @@ const UNSYNCABLE = 'unsyncable';
 const PENDING_HOOKS = 'pendingHooks';
 const BINDING_JOURNAL = 'bindingJournal';
 const UPDATES = 'updates';
+const FILE_STATES = 'fileStates';
+const TRANSFERS = 'transfers';
 const OP_ID = 'op_id';
 const NODE_ID = 'node_id';
 const HOOK_ID = 'hook_id';
@@ -321,6 +355,62 @@ class IndexedDbLocalStore implements LocalStore {
     return stored;
   }
 
+  async fileStates(): Promise<FileState[]> {
+    const transaction = this.database.transaction(FILE_STATES, 'readonly');
+    const stored = await requestResult(transaction.objectStore(FILE_STATES).getAll());
+    await transactionDone(transaction);
+    if (!Array.isArray(stored) || !stored.every(isFileState)) throw invalidStoredValue('file states');
+    return stored;
+  }
+
+  async putFileState(state: FileState): Promise<void> {
+    const transaction = this.database.transaction(FILE_STATES, 'readwrite');
+    transaction.objectStore(FILE_STATES).put(state);
+    await transactionDone(transaction);
+  }
+
+  async deleteFileState(nodeId: string): Promise<void> {
+    const transaction = this.database.transaction(FILE_STATES, 'readwrite');
+    transaction.objectStore(FILE_STATES).delete(nodeId);
+    await transactionDone(transaction);
+  }
+
+  async transfers(): Promise<Transfer[]> {
+    const transaction = this.database.transaction(TRANSFERS, 'readonly');
+    const stored = await requestResult(transaction.objectStore(TRANSFERS).getAll());
+    await transactionDone(transaction);
+    if (!Array.isArray(stored) || !stored.every(isTransfer)) throw invalidStoredValue('file transfers');
+    return stored;
+  }
+
+  async putTransfer(transfer: Transfer): Promise<void> {
+    const transaction = this.database.transaction(TRANSFERS, 'readwrite');
+    transaction.objectStore(TRANSFERS).put(transfer);
+    await transactionDone(transaction);
+  }
+
+  async deleteTransfer(nodeId: string): Promise<void> {
+    const transaction = this.database.transaction(TRANSFERS, 'readwrite');
+    transaction.objectStore(TRANSFERS).delete(nodeId);
+    await transactionDone(transaction);
+  }
+
+  async filesReconciledAt(): Promise<number | null> {
+    const record = await this.readMeta('filesReconciledAt');
+    if (record === undefined) return null;
+    if (!isTimestamp(record.value)) throw invalidStoredValue('file reconciliation time');
+    return record.value;
+  }
+
+  async setFilesReconciledAt(at: number): Promise<void> {
+    if (!isTimestamp(at)) {
+      throw new LocalStoreError('invalid_argument', 'File reconciliation time must be a non-negative number');
+    }
+    const transaction = this.database.transaction(META, 'readwrite');
+    transaction.objectStore(META).put({ key: 'filesReconciledAt', value: at } satisfies MetaRecord);
+    await transactionDone(transaction);
+  }
+
   async cursor(): Promise<number> {
     const record = await this.readMeta('cursor');
     if (record === undefined) return 0;
@@ -414,7 +504,18 @@ class IndexedDbLocalStore implements LocalStore {
 
   async clear(): Promise<void> {
     const transaction = this.database.transaction(
-      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES],
+      [
+        META,
+        NODES,
+        QUEUE,
+        DEFERRED,
+        UNSYNCABLE,
+        PENDING_HOOKS,
+        BINDING_JOURNAL,
+        UPDATES,
+        FILE_STATES,
+        TRANSFERS,
+      ],
       'readwrite',
     );
     transaction.objectStore(META).clear();
@@ -425,6 +526,8 @@ class IndexedDbLocalStore implements LocalStore {
     transaction.objectStore(PENDING_HOOKS).clear();
     transaction.objectStore(BINDING_JOURNAL).clear();
     transaction.objectStore(UPDATES).clear();
+    transaction.objectStore(FILE_STATES).clear();
+    transaction.objectStore(TRANSFERS).clear();
     await transactionDone(transaction);
   }
 
@@ -465,6 +568,12 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
       if (!database.objectStoreNames.contains(UPDATES)) {
         const updates = database.createObjectStore(UPDATES, { keyPath: 'sequence', autoIncrement: true });
         updates.createIndex(NODE_ID, NODE_ID);
+      }
+      if (!database.objectStoreNames.contains(FILE_STATES)) {
+        database.createObjectStore(FILE_STATES, { keyPath: 'nodeId' });
+      }
+      if (!database.objectStoreNames.contains(TRANSFERS)) {
+        database.createObjectStore(TRANSFERS, { keyPath: 'nodeId' });
       }
       if (event.oldVersion < 5 && database.objectStoreNames.contains(BINDING_JOURNAL)) {
         discardLegacyBindingJournals(request.transaction!.objectStore(BINDING_JOURNAL));
@@ -555,6 +664,9 @@ function isLocalNode(value: unknown): value is LocalNode {
     typeof value.revision === 'number' && Number.isInteger(value.revision) && value.revision >= 1 &&
     typeof value.path === 'string' &&
     (value.syncedSha256 === null || typeof value.syncedSha256 === 'string') &&
+    (value.contentVersionId === undefined || value.contentVersionId === null ||
+      typeof value.contentVersionId === 'string') &&
+    (value.contentSize === undefined || isNonNegativeNumber(value.contentSize)) &&
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array);
@@ -583,8 +695,32 @@ function isPendingHook(value: unknown): value is PendingHookRecord {
     (value.kind === 'noteCreatedLocally' ||
       value.kind === 'noteChangedRemotely' ||
       value.kind === 'noteRemoved' ||
-      value.kind === 'upload') &&
+      value.kind === 'upload' ||
+      value.kind === 'fileCreatedLocally' ||
+      value.kind === 'fileContentChanged' ||
+      value.kind === 'fileRemoved') &&
     typeof value.nodeId === 'string';
+}
+
+function isFileState(value: unknown): value is FileState {
+  return isObject(value) &&
+    typeof value.nodeId === 'string' &&
+    (value.versionId === null || typeof value.versionId === 'string') &&
+    (value.sha256 === null || typeof value.sha256 === 'string') &&
+    isNonNegativeNumber(value.size) &&
+    typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
+    (value.status === 'synced' || value.status === 'not-downloaded' || value.status === 'too-large') &&
+    typeof value.pinned === 'boolean';
+}
+
+function isTransfer(value: unknown): value is Transfer {
+  return isObject(value) &&
+    typeof value.nodeId === 'string' &&
+    (value.uploadId === null || typeof value.uploadId === 'string') &&
+    typeof value.sha256 === 'string' &&
+    isNonNegativeNumber(value.size) &&
+    (value.baseVersionId === null || typeof value.baseVersionId === 'string') &&
+    isTimestamp(value.queuedAt);
 }
 
 function isBindingConflictRetry(value: unknown): value is BindingConflictRetry {
@@ -641,6 +777,14 @@ function isRetryCount(value: unknown): value is number {
 
 function isCursor(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
 function invalidStoredValue(name: string): LocalStoreError {

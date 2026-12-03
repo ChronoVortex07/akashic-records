@@ -1,6 +1,6 @@
 import { nameKey, validateName } from '@akashic-records/sync-shared';
 
-export type PathClassification = 'note' | 'folder' | 'excluded' | 'not-synced';
+export type PathClassification = 'note' | 'file' | 'folder' | 'excluded' | 'not-synced';
 
 const ROOT_EXCLUSIONS = new Set(['.trash', 'Akashic Records backups'].map((name) => nameKey(name)));
 
@@ -34,7 +34,8 @@ export function classify(
   if (kind === 'folder') return 'folder';
 
   const name = parts.at(-1);
-  return name !== undefined && nameKey(name).endsWith('.md') ? 'note' : 'not-synced';
+  if (name === undefined) return 'not-synced';
+  return nameKey(name).endsWith('.md') ? 'note' : 'file';
 }
 
 /** Joins one validated name to a validated vault-relative parent path. */
@@ -68,8 +69,9 @@ export function conflictCopyPath(path: string, deviceLabel: string, ordinal: num
   const slash = path.lastIndexOf('/');
   const parent = slash < 0 ? '' : path.slice(0, slash);
   const name = slash < 0 ? path : path.slice(slash + 1);
-  const extension = nameKey(name).endsWith('.md') ? name.slice(-3) : '';
-  const stem = extension === '' ? name : name.slice(0, -3);
+  const extensionStart = name.lastIndexOf('.');
+  const extension = extensionStart > 0 ? name.slice(extensionStart) : '';
+  const stem = extension === '' ? name : name.slice(0, extensionStart);
   const suffix = ` (from ${sanitizeDeviceLabel(deviceLabel)}${ordinal === 1 ? '' : ` ${ordinal}`})${extension}`;
   const characters = [...stem];
   while (characters.length > 0) {

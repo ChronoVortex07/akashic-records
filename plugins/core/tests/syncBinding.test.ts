@@ -77,7 +77,8 @@ describe('binding plan', () => {
     expect(paths(plan.differ)).toEqual(['Different.md']);
     expect(paths(plan.localOnly)).toEqual(['Local.md']);
     expect(paths(plan.serverOnly)).toEqual(['Folder', 'Remote.md']);
-    expect(paths(plan.notSynced)).toEqual(['asset.pdf', 'Bad?.md', 'image.png']);
+    expect(paths(plan.notSynced)).toEqual(['Bad?.md']);
+    expect(plan.attachments).toBe(2);
   });
 
   it.each([
@@ -132,6 +133,7 @@ describe('binding plan', () => {
     }], { seq: 0, nodes: [] }, adapter.configDir);
 
     expect(paths(plan.localOnly)).toEqual(['Visible.md']);
+    expect(plan.attachments).toBe(1);
     expect(paths(directPlan.notSynced)).toEqual(['.config/plugins/example/README.md']);
     expect(plan.reservedLocalPaths).toEqual(expect.arrayContaining([
       'Folder',
@@ -228,7 +230,8 @@ describe('binding import', () => {
       }],
     });
     const emptyPlan: BindingPlan = {
-      identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+      identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+      reservedLocalPaths: [],
     };
 
     await expect(collect(applyBinding(emptyPlan, {

@@ -7,9 +7,11 @@ import {
   type Binding,
   type BindingJournalEntry,
   type DeferredRemote,
+  type FileState,
   type LocalNode,
   type PendingHook,
   type QueuedOp,
+  type Transfer,
   type UnsyncableRecord,
 } from '../src/sync/store';
 
@@ -42,6 +44,25 @@ const op: QueuedOp = {
 const hook: PendingHook = {
   kind: 'noteRemoved',
   nodeId: node.id,
+};
+
+const fileState: FileState = {
+  nodeId: '40404040404040404040404040404040',
+  versionId: '50505050505050505050505050505050',
+  sha256: 'a'.repeat(64),
+  size: 12,
+  mtime: 456,
+  status: 'synced',
+  pinned: true,
+};
+
+const transfer: Transfer = {
+  nodeId: fileState.nodeId,
+  uploadId: '60606060606060606060606060606060',
+  sha256: 'a'.repeat(64),
+  size: fileState.size,
+  baseVersionId: fileState.versionId,
+  queuedAt: 1_700_000_000_001,
 };
 
 const bindingJournal: BindingJournalEntry = {
@@ -238,6 +259,109 @@ describe('LocalStore', () => {
 
     expect(await store.bindingJournal()).toEqual([]);
   });
+
+  it('upgrades from version 5 without losing nodes, queued operations or document updates', async () => {
+    const idb = new IDBFactory();
+    const name = 'akashic-records-sync:v5-file-store-migration';
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(name, 5);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore('meta', { keyPath: 'key' });
+        request.result.createObjectStore('nodes', { keyPath: 'id' }).put(node);
+        const queue = request.result.createObjectStore('queue', { keyPath: 'sequence', autoIncrement: true });
+        queue.createIndex('op_id', 'op_id', { unique: true });
+        queue.put({ op_id: op.op_id, op });
+        request.result.createObjectStore('deferred', { keyPath: 'key' });
+        request.result.createObjectStore('unsyncable', { keyPath: 'path' });
+        const hooks = request.result.createObjectStore('pendingHooks', {
+          keyPath: 'sequence', autoIncrement: true,
+        });
+        hooks.createIndex('hook_id', ['kind', 'nodeId']);
+        request.result.createObjectStore('bindingJournal', { keyPath: 'id' });
+        const updates = request.result.createObjectStore('updates', {
+          keyPath: 'sequence', autoIncrement: true,
+        });
+        updates.createIndex('node_id', 'node_id');
+        updates.put({ node_id: node.id, update: new Uint8Array([1, 2, 3]) });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+
+    const store = await openLocalStore(name, idb);
+
+    expect(await store.nodes()).toEqual([node]);
+    expect(await store.queued()).toEqual([op]);
+    expect(await store.updates(node.id)).toEqual([new Uint8Array([1, 2, 3])]);
+    expect(await store.fileStates()).toEqual([]);
+    expect(await store.transfers()).toEqual([]);
+    expect(await store.filesReconciledAt()).toBeNull();
+  });
+
+  it('round trips, deletes and clears file states, transfers and reconciliation time', async () => {
+    const store = await openLocalStore('akashic-records-sync:file-state', new IDBFactory());
+
+    await store.putFileState(fileState);
+    await store.putTransfer(transfer);
+    await store.setFilesReconciledAt(1_700_000_000_002);
+
+    expect(await store.fileStates()).toEqual([fileState]);
+    expect(await store.transfers()).toEqual([transfer]);
+    expect(await store.filesReconciledAt()).toBe(1_700_000_000_002);
+
+    await store.deleteFileState(fileState.nodeId);
+    await store.deleteTransfer(transfer.nodeId);
+    expect(await store.fileStates()).toEqual([]);
+    expect(await store.transfers()).toEqual([]);
+
+    await store.putFileState(fileState);
+    await store.putTransfer(transfer);
+    await store.clear();
+    expect(await store.fileStates()).toEqual([]);
+    expect(await store.transfers()).toEqual([]);
+    expect(await store.filesReconciledAt()).toBeNull();
+  });
+
+  it('updates tree-owned file content metadata without absorbing FileManager state', async () => {
+    const store = await openLocalStore('akashic-records-sync:file-ownership', new IDBFactory());
+    const original: LocalNode = {
+      ...node,
+      kind: 'file',
+      name: 'image.png',
+      path: 'image.png',
+      syncedSha256: 'a'.repeat(64),
+      contentVersionId: '70707070707070707070707070707070',
+      contentSize: 12,
+      diskBaseline: new Uint8Array([1, 2, 3]),
+    };
+    const changed: LocalNode = {
+      ...original,
+      syncedSha256: 'b'.repeat(64),
+      contentVersionId: '80808080808080808080808080808080',
+      contentSize: 20,
+      diskBaseline: undefined,
+    };
+    await store.mutate({ putNodes: [original] });
+    await store.putFileState(fileState);
+
+    await store.mutate({ putTreeNodes: [changed] });
+
+    expect(await store.nodes()).toEqual([{ ...changed, diskBaseline: new Uint8Array([1, 2, 3]) }]);
+    expect(await store.fileStates()).toEqual([fileState]);
+  });
+
+  it.each(['fileCreatedLocally', 'fileContentChanged', 'fileRemoved'] as const)(
+    'round trips the %s pending file hook',
+    async (kind) => {
+      const store = await openLocalStore(`akashic-records-sync:hook-${kind}`, new IDBFactory());
+      const fileHook: PendingHook = { kind, nodeId: fileState.nodeId };
+
+      await store.mutate({ putPendingHooks: [fileHook] });
+
+      expect(await store.pendingHooks()).toEqual([fileHook]);
+    },
+  );
 
   it('keeps queued operations in insertion order', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000002', new IDBFactory());

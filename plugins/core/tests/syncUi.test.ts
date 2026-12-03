@@ -125,6 +125,7 @@ describe('bind modal', () => {
           localOnly: [{ path: 'Local.md', kind: 'note' as const }],
           serverOnly: [{ path: 'Remote.md', kind: 'note' as const }],
           notSynced: [{ path: 'image.png', kind: 'file' as const }],
+          attachments: 0,
           reservedLocalPaths: ['Same.md', 'Changed.md', 'Local.md', 'image.png'],
         },
         localNotePaths: ['Same.md', 'Changed.md', 'Local.md'],
@@ -161,7 +162,8 @@ describe('bind modal', () => {
       previewBinding: vi.fn(async (target) => ({
         target,
         plan: {
-          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+          reservedLocalPaths: [],
         },
         localNotePaths: [],
       })),
@@ -205,7 +207,8 @@ describe('bind modal', () => {
       previewBinding: vi.fn(async (target) => ({
         target,
         plan: {
-          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+          reservedLocalPaths: [],
         },
         localNotePaths: [],
       })),

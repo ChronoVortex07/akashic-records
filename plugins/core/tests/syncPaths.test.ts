@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { childPath, classify, PathIndex } from '../src/sync/paths';
+import { childPath, classify, conflictCopyPath, PathIndex } from '../src/sync/paths';
 import { MemoryVault } from './memoryVault';
 
 describe('sync path mapping', () => {
@@ -60,14 +60,31 @@ describe('sync path mapping', () => {
   });
 
   it('classifies files and folders from the actual entry kind', () => {
-    expect(classify('attachments/photo.png', 'file', '.obsidian')).toBe('not-synced');
-    expect(classify('LICENSE', 'file', '.obsidian')).toBe('not-synced');
+    expect(classify('attachments/photo.png', 'file', '.obsidian')).toBe('file');
+    expect(classify('LICENSE', 'file', '.obsidian')).toBe('file');
     expect(classify('Research.v2', 'folder', '.obsidian')).toBe('folder');
     expect(classify('Notes.md', 'folder', '.obsidian')).toBe('folder');
     expect(classify('Notes.md/inner.md', 'file', '.obsidian')).toBe('note');
     expect(classify('bad:name/Note.md', 'file', '.obsidian')).toBe('not-synced');
     expect(classify('Projects', 'folder', '.obsidian')).toBe('folder');
     expect(classify('Projects/Note.md', 'file', '.obsidian')).toBe('note');
+  });
+
+  it.each([
+    ['photo.png', 'photo (from iPad).png'],
+    ['.env', '.env (from iPad)'],
+    ['Note.md', 'Note (from iPad).md'],
+  ])('keeps the extension when making a conflict copy of %s', (path, expected) => {
+    expect(conflictCopyPath(path, 'iPad', 1)).toBe(expected);
+  });
+
+  it('shortens a maximum-length name without dropping its extension', () => {
+    const path = `${'a'.repeat(251)}.png`;
+
+    const conflict = conflictCopyPath(path, 'iPad', 1);
+
+    expect(conflict.endsWith('.png')).toBe(true);
+    expect(classify(conflict, 'file', '.obsidian')).toBe('file');
   });
 });
 

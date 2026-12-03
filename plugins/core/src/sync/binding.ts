@@ -50,6 +50,7 @@ export interface BindingPlan {
   localOnly: BindingPath[];
   serverOnly: BindingPath[];
   notSynced: BindingPath[];
+  attachments: number;
   /** Every non-excluded local path, including reservation-only folders and non-note files. */
   reservedLocalPaths: string[];
 }
@@ -113,8 +114,10 @@ export function planBinding(
     localOnly: [],
     serverOnly: [],
     notSynced: [],
+    attachments: 0,
     reservedLocalPaths: [],
   };
+  const attachmentPaths = new Set<string>();
   const localIndex = new PathIndex();
   const localById = new Map<string, LocalNoteInfo>();
   const matchedLocalIds = new Set<string>();
@@ -146,8 +149,13 @@ export function planBinding(
     }
     const candidate = group[0]!;
     const kind = candidate.entry.kind ?? 'file';
-    if (classify(candidate.entry.path, kind, configDir) !== 'note' || candidate.entry.sha256 === undefined) {
-      if (kind === 'file') plan.notSynced.push(localPath(candidate.entry));
+    const classification = classify(candidate.entry.path, kind, configDir);
+    if (classification === 'file') {
+      attachmentPaths.add(key);
+      continue;
+    }
+    if (classification !== 'note' || candidate.entry.sha256 === undefined) {
+      if (classification === 'not-synced' || kind === 'file') plan.notSynced.push(localPath(candidate.entry));
       continue;
     }
     const note: LocalNoteInfo = { path: candidate.entry.path, sha256: candidate.entry.sha256, kind };
@@ -165,8 +173,12 @@ export function planBinding(
       plan.notSynced.push({ ...entry, reason: 'duplicate-name' });
       continue;
     }
-    if (!valid || node.kind === 'file' || classification === 'not-synced' || classification === 'excluded') {
+    if (!valid || classification === 'not-synced' || classification === 'excluded') {
       plan.notSynced.push(entry);
+      continue;
+    }
+    if (node.kind === 'file') {
+      attachmentPaths.add(pathKey(path));
       continue;
     }
     if (node.kind === 'folder') {
@@ -197,6 +209,7 @@ export function planBinding(
   for (const [id, note] of localById) {
     if (!matchedLocalIds.has(id)) plan.localOnly.push(localPath(note));
   }
+  plan.attachments = attachmentPaths.size;
   return plan;
 }
 

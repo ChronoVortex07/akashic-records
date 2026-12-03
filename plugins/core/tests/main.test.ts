@@ -148,7 +148,8 @@ describe('plugin account wiring', () => {
     const preview = {
       target: { kind: 'new' as const, name: 'New vault' },
       plan: {
-        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+        reservedLocalPaths: [],
       },
       localNotePaths: [],
     };
@@ -207,7 +208,8 @@ describe('plugin account wiring', () => {
     const preview = {
       target: { kind: 'new' as const, name: 'Retry vault' },
       plan: {
-        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], reservedLocalPaths: [],
+        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+        reservedLocalPaths: [],
       },
       localNotePaths: [],
     };

@@ -313,13 +313,14 @@ export default class AkashicRecordsPlugin extends Plugin {
     const records = await this.syncStore.unsyncable();
     const files = new Map<string, NotSyncedFile>();
     for (const record of records) {
+      if (record.reason !== 'invalid_name' && record.reason !== 'too-large') continue;
       files.set(record.path, { path: record.path, reason: reasonLabel(record.reason) });
     }
     for (const file of this.bindingNotSynced) files.set(file.path, file);
     const adapter = new ObsidianVaultAdapter(this.app);
     for (const entry of await adapter.list()) {
       if (classify(entry.path, entry.kind, adapter.configDir) === 'not-synced' && !files.has(entry.path)) {
-        files.set(entry.path, { path: entry.path, reason: 'Unsupported file type' });
+        files.set(entry.path, { path: entry.path, reason: reasonLabel('invalid_name') });
       }
     }
     return [...files.values()].sort((left, right) => left.path.localeCompare(right.path));
@@ -424,10 +425,16 @@ export default class AkashicRecordsPlugin extends Plugin {
         || currentSession.deviceSessionId !== session.deviceSessionId
       ) return { connected: result.connected };
       this.syncBinding = binding;
-      this.bindingNotSynced = preview.plan.notSynced.map((entry) => ({
-        path: entry.path,
-        reason: reasonLabel(entry.reason ?? 'unsupported-file'),
-      }));
+      this.bindingNotSynced = preview.plan.notSynced
+        .filter((entry) => entry.reason === 'too-large' || classify(
+          entry.path,
+          entry.kind === 'folder' ? 'folder' : 'file',
+          adapter.configDir,
+        ) === 'not-synced')
+        .map((entry) => ({
+          path: entry.path,
+          reason: reasonLabel(entry.reason ?? 'invalid_name'),
+        }));
       await this.refreshSyncNoteCache(engine).catch(() => undefined);
       this.notifySyncUi();
       return { connected: result.connected };
@@ -818,6 +825,7 @@ function emptySyncStatus(): SyncStatus {
 
 function reasonLabel(reason: string): string {
   if (reason === 'invalid_name') return 'The server rejected this file name';
+  if (reason === 'too-large') return 'Too large to sync';
   if (reason === 'duplicate-name') return 'Duplicate file name';
   if (reason === 'unsupported-file') return 'Unsupported file type';
   return reason.charAt(0).toUpperCase() + reason.slice(1);
