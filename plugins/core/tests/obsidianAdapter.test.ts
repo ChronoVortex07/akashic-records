@@ -57,6 +57,18 @@ describe('ObsidianVaultAdapter', () => {
     expect(create).toHaveBeenCalledWith('Parent/Child/New.md', 'created');
   });
 
+  it('creates binary files after missing parent folders', async () => {
+    const { adapter, vault } = makeAdapter();
+    const createBinary = vi.spyOn(vault, 'createBinary');
+    const bytes = new Uint8Array([0, 1, 2, 255]);
+
+    await adapter.writeBinary('Backups/notes.zip', bytes);
+
+    expect(createBinary).toHaveBeenCalledOnce();
+    expect(createBinary.mock.calls[0]?.[0]).toBe('Backups/notes.zip');
+    expect(new Uint8Array(createBinary.mock.calls[0]![1])).toEqual(bytes);
+  });
+
   it('lists files and folders, reads files, reports stats and exposes the real config dir', async () => {
     const { adapter, vault } = makeAdapter('_settings');
     await vault.createFolder('Folder');

@@ -64,6 +64,7 @@ export class Vault {
   configDir = '.obsidian';
   private readonly entries = new Map<string, TAbstractFile>();
   private readonly contents = new Map<TFile, string>();
+  private readonly binaries = new Map<TFile, Uint8Array>();
   private readonly refs = new Set<EventRef>();
   private nextRef = 1;
   private nextMtime = 1;
@@ -90,6 +91,15 @@ export class Vault {
     const file = new TFile(this, path, this.nextMtime++, new TextEncoder().encode(data).byteLength);
     this.addEntry(file);
     this.contents.set(file, data);
+    return file;
+  }
+  async createBinary(path: string, data: ArrayBuffer): Promise<TFile> {
+    if (this.entries.has(path)) throw new Error(`Vault path already exists: ${path}`);
+    this.requireParent(path);
+    const copy = new Uint8Array(data.slice(0));
+    const file = new TFile(this, path, this.nextMtime++, copy.byteLength);
+    this.addEntry(file);
+    this.binaries.set(file, copy);
     return file;
   }
   async read(file: TFile): Promise<string> {
@@ -161,7 +171,10 @@ export class Vault {
     for (const [path, candidate] of [...this.entries]) {
       if (path === entry.path || path.startsWith(`${entry.path}/`)) {
         this.entries.delete(path);
-        if (candidate instanceof TFile) this.contents.delete(candidate);
+        if (candidate instanceof TFile) {
+          this.contents.delete(candidate);
+          this.binaries.delete(candidate);
+        }
       }
     }
     this.rebuildRelationships();

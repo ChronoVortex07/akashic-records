@@ -4,6 +4,7 @@ export type MemoryVaultCall =
   | { method: 'list' }
   | { method: 'readText'; path: string }
   | { method: 'writeText'; path: string; text: string }
+  | { method: 'writeBinary'; path: string; data: Uint8Array }
   | { method: 'processText'; path: string }
   | { method: 'createFolder'; path: string }
   | { method: 'rename'; from: string; to: string }
@@ -11,7 +12,7 @@ export type MemoryVaultCall =
   | { method: 'stat'; path: string }
   | { method: 'onChange' };
 
-type StoredEntry = LocalEntry & { text?: string };
+type StoredEntry = LocalEntry & { text?: string; binary?: Uint8Array };
 
 const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
 
@@ -63,6 +64,25 @@ export class MemoryVault implements VaultAdapter {
       size: byteLength(text),
       text,
     });
+  }
+
+  async writeBinary(path: string, data: Uint8Array): Promise<void> {
+    const copy = data.slice();
+    this.calls.push({ method: 'writeBinary', path, data: copy });
+    const existing = this.entries.get(path);
+    if (existing !== undefined) throw new Error(`Vault path already exists: ${path}`);
+    this.addParents(path);
+    this.entries.set(path, {
+      path,
+      kind: 'file',
+      mtime: this.nextMtime++,
+      size: copy.byteLength,
+      binary: copy,
+    });
+  }
+
+  binary(path: string): Uint8Array | null {
+    return this.entries.get(path)?.binary?.slice() ?? null;
   }
 
   async processText(path: string, fn: (current: string) => string): Promise<void> {

@@ -49,6 +49,15 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     await this.app.vault.create(path, text);
   }
 
+  async writeBinary(path: string, data: Uint8Array): Promise<void> {
+    checkedSegments(path);
+    if (this.app.vault.getAbstractFileByPath(path) !== null) {
+      throw new Error(`Vault path already exists: ${path}`);
+    }
+    await this.ensureParentFolders(path);
+    await this.app.vault.createBinary(path, Uint8Array.from(data).buffer);
+  }
+
   async processText(path: string, fn: (current: string) => string): Promise<void> {
     await this.app.vault.process(this.requireFile(path), fn);
   }

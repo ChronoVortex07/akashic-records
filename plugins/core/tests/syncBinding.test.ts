@@ -1,0 +1,473 @@
+import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { nameKey } from '@akashic-records/sync-shared';
+import { startTestServer, type TestServer } from '@akashic-records/sync-server/testing';
+import { IDBFactory } from 'fake-indexeddb';
+import { strFromU8, unzipSync } from 'fflate';
+import * as Y from 'yjs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { backupNotes } from '../src/sync/backup';
+import {
+  applyBinding,
+  planBinding,
+  type BindingPlan,
+  type LocalNoteInfo,
+} from '../src/sync/binding';
+import type { NodeView, OpResult, TreeOp, TreeSnapshot } from '../src/sync/contract';
+import { DocManager } from '../src/sync/docs';
+import { detectOtherSync } from '../src/sync/otherSync';
+import { PathIndex } from '../src/sync/paths';
+import { openLocalStore, type LocalStore } from '../src/sync/store';
+import { TreeSync, type TreeApi } from '../src/sync/tree';
+import { MemoryVault } from './memoryVault';
+
+const FOLDER_ID = '10101010101010101010101010101010';
+const IDENTICAL_ID = '20202020202020202020202020202020';
+const DIFFER_ID = '30303030303030303030303030303030';
+const REMOTE_ID = '40404040404040404040404040404040';
+const FILE_ID = '50505050505050505050505050505050';
+
+interface EngineFixture {
+  adapter: MemoryVault;
+  api: MemoryTreeApi;
+  docs: DocManager;
+  store: LocalStore;
+  tree: TreeSync;
+}
+
+const servers: TestServer[] = [];
+const engines: EngineFixture[] = [];
+let databaseSequence = 0;
+
+afterEach(async () => {
+  for (const engine of engines.splice(0)) await engine.docs.dispose();
+  for (const server of servers.splice(0)) await server.stop();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('binding plan', () => {
+  it('uses server-compatible path keys and reports all five categories', async () => {
+    const sameHash = await sha256('same');
+    const serverHash = await sha256('server');
+    const snapshot: TreeSnapshot = {
+      seq: 7,
+      nodes: [
+        node(FOLDER_ID, 'Folder', 'folder'),
+        node(IDENTICAL_ID, 'Same.md', 'note', sameHash),
+        node(DIFFER_ID, 'Different.md', 'note', serverHash),
+        node(REMOTE_ID, 'Remote.md', 'note', await sha256('remote')),
+        node(FILE_ID, 'image.png', 'file'),
+      ],
+    };
+    const local: LocalNoteInfo[] = [
+      { path: 'same.md', sha256: sameHash },
+      { path: 'Different.md', sha256: await sha256('local') },
+      { path: 'Local.md', sha256: await sha256('only here') },
+      { path: 'asset.pdf', sha256: await sha256('asset') },
+      { path: 'Bad?.md', sha256: await sha256('bad') },
+    ];
+
+    const plan = planBinding(local, snapshot);
+
+    expect(paths(plan.identical)).toEqual(['same.md']);
+    expect(plan.identical[0]?.nodeId).toBe(IDENTICAL_ID);
+    expect(paths(plan.differ)).toEqual(['Different.md']);
+    expect(paths(plan.localOnly)).toEqual(['Local.md']);
+    expect(paths(plan.serverOnly)).toEqual(['Folder', 'Remote.md']);
+    expect(paths(plan.notSynced)).toEqual(['asset.pdf', 'Bad?.md', 'image.png']);
+  });
+});
+
+describe('binding import', () => {
+  it('imports every category without deletion, keeps both differing texts, and is a no-op when repeated', async () => {
+    const server = await makeServer();
+    const sameHash = await sha256('same');
+    const serverHash = await sha256('server version');
+    const remoteHash = await sha256('remote only');
+    const initialNodes = [
+      node(FOLDER_ID, 'Server folder', 'folder'),
+      node(IDENTICAL_ID, 'Same.md', 'note', sameHash),
+      node(DIFFER_ID, 'Different.md', 'note', serverHash),
+      node(REMOTE_ID, 'Remote.md', 'note', remoteHash),
+      node(FILE_ID, 'server.bin', 'file'),
+    ];
+    putServerText(server, IDENTICAL_ID, 'same');
+    putServerText(server, DIFFER_ID, 'server version');
+    putServerText(server, REMOTE_ID, 'remote only');
+    const adapter = new MemoryVault({
+      'Same.md': 'same',
+      'Different.md': 'phone version',
+      'Local.md': 'local only',
+      'asset.pdf': 'never inspect this',
+      'Bad?.md': 'nor this',
+    });
+    const engine = await makeEngine(server, adapter, new MemoryTreeApi(server, initialNodes), 'Phone');
+    const plan = planBinding([
+      { path: 'Same.md', sha256: sameHash },
+      { path: 'Different.md', sha256: await sha256('phone version') },
+      { path: 'Local.md', sha256: await sha256('local only') },
+      { path: 'asset.pdf', sha256: await sha256('never inspect this') },
+      { path: 'Bad?.md', sha256: await sha256('nor this') },
+    ], engine.api.snapshot());
+
+    const progress = await collect(applyBinding(plan, {
+      tree: engine.tree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: 'Phone',
+    }));
+
+    expect(progress.at(-1)).toMatchObject({ done: progress.at(-1)?.total });
+    expect(progress.map(({ phase }) => phase)).toEqual([
+      ...progress.filter(({ phase }) => phase === 'folders').map(() => 'folders' as const),
+      ...progress.filter(({ phase }) => phase === 'notes').map(() => 'notes' as const),
+    ]);
+    const forbiddenPaths = new Set(['asset.pdf', 'Bad?.md', 'server.bin']);
+    const boundaryCalls = adapter.calls.filter((call) => {
+      if (
+        call.method === 'readText'
+        || call.method === 'writeText'
+        || call.method === 'writeBinary'
+        || call.method === 'processText'
+        || call.method === 'trash'
+      ) {
+        return forbiddenPaths.has(call.path);
+      }
+      if (call.method === 'rename') return forbiddenPaths.has(call.from) || forbiddenPaths.has(call.to);
+      return false;
+    });
+    expect(boundaryCalls).toEqual([]);
+    await expect(adapter.readText('Same.md')).resolves.toBe('same');
+    await expect(adapter.readText('Different.md')).resolves.toBe('server version');
+    await expect(adapter.readText('Different (from Phone).md')).resolves.toBe('phone version');
+    await expect(adapter.readText('Local.md')).resolves.toBe('local only');
+    await expect(adapter.readText('Remote.md')).resolves.toBe('remote only');
+    await expect(adapter.readText('asset.pdf')).resolves.toBe('never inspect this');
+    await expect(adapter.readText('Bad?.md')).resolves.toBe('nor this');
+    expect(engine.api.operations.some(({ type }) => type === 'delete')).toBe(false);
+    expect(adapter.calls.some(({ method }) => method === 'trash')).toBe(false);
+    expect(engine.api.snapshot().nodes).toEqual(expect.arrayContaining(initialNodes));
+
+    const beforeSecondApply = await vaultTexts(adapter);
+    adapter.calls.splice(0);
+    await collect(applyBinding(plan, {
+      tree: engine.tree,
+      docs: engine.docs,
+      adapter,
+      store: engine.store,
+      deviceName: 'Phone',
+    }));
+
+    expect(await vaultTexts(adapter)).toEqual(beforeSecondApply);
+    expect(adapter.calls.filter((call) =>
+      call.method === 'writeText'
+      || call.method === 'processText'
+      || call.method === 'createFolder'
+      || call.method === 'rename'
+      || call.method === 'trash'
+    )).toEqual([]);
+  }, 15_000);
+
+  it('binding a second device with an identical file adopts the server Yjs state without changing text', async () => {
+    const server = await makeServer();
+    const api = new MemoryTreeApi(server);
+    const firstVault = new MemoryVault({ 'Shared.md': 'hello' });
+    const first = await makeEngine(server, firstVault, api, 'Laptop');
+    const firstPlan = planBinding(
+      await localInfo(firstVault, ['Shared.md']),
+      api.snapshot(),
+    );
+    await collect(applyBinding(firstPlan, {
+      tree: first.tree,
+      docs: first.docs,
+      adapter: firstVault,
+      store: first.store,
+      deviceName: 'Laptop',
+    }));
+    const created = api.snapshot().nodes.find((candidate) => candidate.name === 'Shared.md');
+    if (created === undefined) throw new Error('first binding did not create the server note');
+    api.setHash(created.id, await sha256('hello'));
+
+    const secondVault = new MemoryVault({ 'Shared.md': 'hello' });
+    const second = await makeEngine(server, secondVault, api, 'Phone');
+    const secondPlan = planBinding(
+      await localInfo(secondVault, ['Shared.md']),
+      api.snapshot(),
+    );
+    expect(paths(secondPlan.identical)).toEqual(['Shared.md']);
+    secondVault.calls.splice(0);
+
+    await collect(applyBinding(secondPlan, {
+      tree: second.tree,
+      docs: second.docs,
+      adapter: secondVault,
+      store: second.store,
+      deviceName: 'Phone',
+    }));
+
+    expect(await secondVault.readText('Shared.md')).toBe('hello');
+    expect(secondVault.calls).not.toContainEqual(expect.objectContaining({
+      method: 'writeText',
+      path: 'Shared.md',
+    }));
+    expect(server.liveText(created.id) ?? server.kapi.text(created.id)).toBe('hello');
+    expect(await storedText(second.store, created.id)).toBe('hello');
+  }, 15_000);
+});
+
+describe('other sync detection', () => {
+  it('detects every warning signal, including the array core-plugin format', async () => {
+    const adapter = new MemoryVault({
+      '.obsidian/core-plugins.json': JSON.stringify(['file-explorer', 'sync']),
+      '.obsidian/plugins/remotely-save/main.js': '',
+      '.obsidian/plugins/obsidian-livesync/main.js': '',
+      '.stfolder': '',
+      '.dropbox': '',
+      '.Note.md.icloud': '',
+      'Note sync-conflict-20261203.md': '',
+      'Other (conflicted copy).md': '',
+    });
+
+    expect(await detectOtherSync(adapter)).toEqual([
+      { kind: 'obsidian-sync', path: '.obsidian/core-plugins.json' },
+      { kind: 'remotely-save', path: '.obsidian/plugins/remotely-save' },
+      { kind: 'obsidian-livesync', path: '.obsidian/plugins/obsidian-livesync' },
+      { kind: 'syncthing', path: '.stfolder' },
+      { kind: 'dropbox', path: '.dropbox' },
+      { kind: 'icloud-placeholder', path: '.Note.md.icloud' },
+      { kind: 'conflict-copy', path: 'Note sync-conflict-20261203.md' },
+      { kind: 'conflict-copy', path: 'Other (conflicted copy).md' },
+    ]);
+  });
+
+  it('detects enabled Obsidian Sync in the object format but ignores a disabled entry', async () => {
+    const enabled = new MemoryVault({
+      '.obsidian/core-plugins.json': JSON.stringify({ sync: true, canvas: false }),
+    });
+    const disabled = new MemoryVault({
+      '.obsidian/core-plugins.json': JSON.stringify({ sync: false }),
+    });
+
+    await expect(detectOtherSync(enabled)).resolves.toContainEqual({
+      kind: 'obsidian-sync',
+      path: '.obsidian/core-plugins.json',
+    });
+    await expect(detectOtherSync(disabled)).resolves.toEqual([]);
+  });
+});
+
+describe('note backup', () => {
+  it('writes a readable zip containing exactly the requested note paths', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 3, 4, 5, 6));
+    const adapter = new MemoryVault({
+      'One.md': 'one',
+      'Folder/Two.md': 'two',
+      'Excluded.md': 'not in the backup',
+    });
+
+    const path = await backupNotes(adapter, ['One.md', 'Folder/Two.md']);
+    const binary = adapter.binary(path);
+    if (binary === null) throw new Error('backup was not written');
+    const archive = unzipSync(binary);
+
+    expect(path).toBe('Akashic Records backups/backup-20261203-040506.zip');
+    expect(Object.keys(archive).sort()).toEqual(['Folder/Two.md', 'One.md']);
+    expect(strFromU8(archive['One.md']!)).toBe('one');
+    expect(strFromU8(archive['Folder/Two.md']!)).toBe('two');
+    expect(adapter.calls).toContainEqual({ method: 'writeBinary', path, data: binary });
+    expect(adapter.calls).not.toContainEqual({ method: 'readText', path: 'Excluded.md' });
+  });
+});
+
+class MemoryTreeApi implements TreeApi {
+  readonly operations: TreeOp[] = [];
+  private readonly nodes = new Map<string, NodeView>();
+  private sequence = 0;
+
+  constructor(
+    private readonly server: TestServer,
+    initialNodes: NodeView[] = [],
+  ) {
+    for (const initial of initialNodes) this.nodes.set(initial.id, { ...initial });
+  }
+
+  async getTree(_vaultId: string): Promise<TreeSnapshot> {
+    return this.snapshot();
+  }
+
+  async applyOps(_vaultId: string, operations: TreeOp[]): Promise<{ results: OpResult[] }> {
+    const results: OpResult[] = [];
+    for (const operation of operations) {
+      this.operations.push({ ...operation });
+      if (operation.type !== 'create') throw new Error(`unsupported binding test operation ${operation.type}`);
+      const existing = [...this.nodes.values()].find((candidate) =>
+        candidate.parent_id === (operation.parent_id ?? null)
+        && nameKey(candidate.name) === nameKey(operation.name ?? '')
+      );
+      if (existing !== undefined) {
+        results.push({ op_id: operation.op_id, status: 'name_taken', node: { ...existing } });
+        continue;
+      }
+      const created: NodeView = {
+        id: operation.node_id,
+        parent_id: operation.parent_id ?? null,
+        name: operation.name ?? '',
+        kind: operation.kind ?? 'note',
+        revision: 1,
+        text_sha256: null,
+      };
+      this.nodes.set(created.id, created);
+      this.sequence++;
+      if (created.kind === 'note' && !this.server.kapi.documents.has(created.id)) {
+        putServerText(this.server, created.id, '');
+      }
+      results.push({ op_id: operation.op_id, status: 'ok', node: { ...created } });
+    }
+    return { results };
+  }
+
+  snapshot(): TreeSnapshot {
+    return {
+      seq: this.sequence,
+      nodes: [...this.nodes.values()].map((candidate) => ({ ...candidate })),
+    };
+  }
+
+  setHash(nodeId: string, hash: string): void {
+    const current = this.nodes.get(nodeId);
+    if (current === undefined) throw new Error(`unknown node ${nodeId}`);
+    this.nodes.set(nodeId, { ...current, text_sha256: hash });
+  }
+}
+
+async function makeServer(): Promise<TestServer> {
+  const server = await startTestServer();
+  servers.push(server);
+  return server;
+}
+
+async function makeEngine(
+  server: TestServer,
+  adapter: MemoryVault,
+  api: MemoryTreeApi,
+  deviceName: string,
+): Promise<EngineFixture> {
+  const store = await openLocalStore(`sync-binding-${databaseSequence++}`, new IDBFactory());
+  const docs = new DocManager({
+    api: {
+      issuePasses: async (nodeIds) => {
+        const now = Math.floor(Date.now() / 1_000);
+        return {
+          passes: nodeIds.map((nodeId) => ({
+            node_id: nodeId,
+            pass: server.keys.mintPass({
+              sub: 'binding-user',
+              sid: `binding-${deviceName}`,
+              doc: nodeId,
+              mode: 'edit',
+              iat: now,
+              exp: now + 300,
+            }),
+            mode: 'edit' as const,
+            expires_in: 300,
+          })),
+        };
+      },
+    },
+    store,
+    adapter,
+    syncUrl: server.url,
+    createSocket: (url) => new HocuspocusProviderWebsocket({
+      url,
+      WebSocketPolyfill: WebSocket,
+      delay: 10,
+      minDelay: 10,
+      maxDelay: 20,
+      jitter: false,
+      maxAttempts: 3,
+    }),
+    now: () => Date.now() / 1_000,
+    retryScheduler: {
+      set: (callback, delay) => setTimeout(callback, delay),
+      clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+    },
+  });
+  const tree = new TreeSync({
+    api,
+    store,
+    adapter,
+    vaultId: '90909090909090909090909090909090',
+    deviceName,
+    docs,
+  });
+  const fixture = { adapter, api, docs, store, tree };
+  engines.push(fixture);
+  return fixture;
+}
+
+function node(
+  id: string,
+  name: string,
+  kind: NodeView['kind'],
+  textSha256: string | null = null,
+  parentId: string | null = null,
+): NodeView {
+  return {
+    id,
+    parent_id: parentId,
+    name,
+    kind,
+    revision: 1,
+    text_sha256: textSha256,
+  };
+}
+
+async function localInfo(adapter: MemoryVault, pathsToRead: string[]): Promise<LocalNoteInfo[]> {
+  return Promise.all(pathsToRead.map(async (path) => ({
+    path,
+    sha256: await sha256(await adapter.readText(path)),
+  })));
+}
+
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function putServerText(server: TestServer, nodeId: string, text: string): void {
+  const document = new Y.Doc();
+  if (text !== '') document.getText('content').insert(0, text);
+  server.kapi.documents.set(nodeId, Y.encodeStateAsUpdate(document));
+  document.destroy();
+}
+
+async function storedText(store: LocalStore, nodeId: string): Promise<string> {
+  const document = new Y.Doc();
+  for (const update of await store.updates(nodeId)) Y.applyUpdate(document, update);
+  const text = document.getText('content').toString();
+  document.destroy();
+  return text;
+}
+
+function paths(entries: BindingPlan['identical']): string[] {
+  return entries.map(({ path }) => path);
+}
+
+async function collect<T>(values: AsyncIterable<T>): Promise<T[]> {
+  const result: T[] = [];
+  for await (const value of values) result.push(value);
+  return result;
+}
+
+async function vaultTexts(adapter: MemoryVault): Promise<Record<string, string>> {
+  const result: Record<string, string> = {};
+  for (const entry of await adapter.list()) {
+    if (entry.kind === 'file' && !entry.path.endsWith('.zip')) {
+      result[entry.path] = await adapter.readText(entry.path);
+    }
+  }
+  return result;
+}
