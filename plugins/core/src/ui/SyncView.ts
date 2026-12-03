@@ -1,4 +1,4 @@
-import { ItemView, Setting, type WorkspaceLeaf } from 'obsidian';
+import { ItemView, Notice, Setting, type WorkspaceLeaf } from 'obsidian';
 
 import type { SyncStatus } from '../sync/engine';
 import type { SyncSectionHost, SyncSectionState } from './SyncSection';
@@ -89,7 +89,7 @@ export class SyncView extends ItemView {
     const tooLarge = new Set(status?.files.tooLarge ?? []);
     files = files.filter((file) => !tooLarge.has(file.path));
     if (files.length === 0) {
-      filesEl.createEl('p', { text: 'All supported files are synced.' });
+      filesEl.createEl('p', { text: attachmentWorkPending(status) ? 'Attachments are waiting to sync.' : 'All supported files are synced.' });
       return;
     }
     for (const file of files) {
@@ -102,9 +102,15 @@ export class SyncView extends ItemView {
   private renderTransfers(root: HTMLElement, status: SyncStatus | null): void {
     const section = root.createDiv({ cls: 'akashic-sync-transfers' });
     section.createEl('h5', { text: 'Transfers' });
+    const queued = status?.files.queued ?? 0;
+    if (queued > 0) section.createEl('p', { text: `${queued} attachment transfer${queued === 1 ? '' : 's'} queued.` });
+    const blocked = status?.files.quotaBlocked;
+    if (blocked) section.createEl('p', { text: blocked.owner === 'you'
+      ? 'Your storage is full. Attachment uploads are waiting.'
+      : `${blocked.owner}'s storage is full. Attachment uploads are waiting.` });
     const transfer = status?.files.transfer;
     if (transfer === null || transfer === undefined) {
-      section.createEl('p', { text: 'No attachment transfers.' });
+      if (!attachmentWorkPending(status)) section.createEl('p', { text: 'No attachment transfers.' });
       return;
     }
     const direction = transfer.direction === 'up' ? 'Uploading' : 'Downloading';
@@ -122,6 +128,8 @@ export class SyncView extends ItemView {
         button.setDisabled(true);
         try {
           await this.host.downloadAllFiles();
+        } catch {
+          new Notice('The file could not be downloaded. Try again from the Sync panel.');
         } finally {
           if (generation === this.generation) button.setDisabled(false);
         }
@@ -135,6 +143,8 @@ export class SyncView extends ItemView {
           button.setDisabled(true);
           try {
             await this.host.downloadFile(file.nodeId);
+          } catch {
+            new Notice('The file could not be downloaded. Try again from the Sync panel.');
           } finally {
             if (generation === this.generation) button.setDisabled(false);
           }
@@ -181,4 +191,8 @@ function stateLabel(state: SyncSectionState): string {
 
 function fileName(path: string): string {
   return path.split('/').at(-1) ?? path;
+}
+
+function attachmentWorkPending(status: SyncStatus | null): boolean {
+  return status !== null && (status.files.queued > 0 || status.files.transfer !== null || status.files.quotaBlocked !== null);
 }

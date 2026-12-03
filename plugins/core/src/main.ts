@@ -332,7 +332,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const records = await this.syncStore.unsyncable();
     const files = new Map<string, NotSyncedFile>();
     for (const record of records) {
-      if (record.reason !== 'invalid_name' && record.reason !== 'too-large') continue;
+      if (record.reason === 'unsupported-file') continue;
       files.set(record.path, { path: record.path, reason: reasonLabel(record.reason) });
     }
     for (const file of this.bindingNotSynced) files.set(file.path, file);
@@ -453,11 +453,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       ) return { connected: result.connected };
       this.syncBinding = binding;
       this.bindingNotSynced = preview.plan.notSynced
-        .filter((entry) => entry.reason === 'too-large' || classify(
-          entry.path,
-          entry.kind === 'folder' ? 'folder' : 'file',
-          adapter.configDir,
-        ) === 'not-synced')
+        .filter((entry) => entry.reason !== 'unsupported-file')
         .map((entry) => ({
           path: entry.path,
           reason: reasonLabel(entry.reason ?? 'invalid_name'),
@@ -881,6 +877,7 @@ function emptySyncStatus(): SyncStatus {
 function reasonLabel(reason: string): string {
   if (reason === 'invalid_name') return 'The server rejected this file name';
   if (reason === 'too-large') return 'Too large to sync';
+  if (reason === 'preserved-local') return 'Kept on this device because preservation could not upload';
   if (reason === 'duplicate-name') return 'Duplicate file name';
   if (reason === 'unsupported-file') return 'Unsupported file type';
   return reason.charAt(0).toUpperCase() + reason.slice(1);

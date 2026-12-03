@@ -374,6 +374,7 @@ function apiFor(server: TestServer): SyncEngineApi {
     startUpload: async () => { throw new Error('unexpected upload'); },
     putPiece: async () => ({ missing: [] }),
     commitUpload: async () => { throw new Error('unexpected commit'); },
+    cancelUpload: async () => undefined,
     downloadRange: async () => new Uint8Array(),
   };
 }

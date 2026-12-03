@@ -12,9 +12,11 @@ import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager } from '../src/sync/files';
+import { DocManager } from '../src/sync/docs';
 import { TreeSync } from '../src/sync/tree';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { deferred, FakeClock } from './helpers';
+import { seedLegacyStore } from './legacyStore';
 import { MemoryVault } from './memoryVault';
 
 const NOTE_ID = '11111111111111111111111111111111';
@@ -35,12 +37,69 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('a v5 device with an advanced cursor authoritatively relists attachments once', async () => {
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('remote'), size: 6 };
+    const getTree = vi.fn(async () => ({ seq: 100, nodes: [nodeView(), { ...fileNodeView(), content }] }));
+    const fixture = await makeFixture({ legacyFile: true, getTree, isMobile: true, mobileDownloadMb: () => 0 });
+    expect(await fixture.store.cursor()).toBe(100);
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => fixture.engine.getStatus().files.notDownloaded.length === 1, 'consumed attachment is missing');
+    expect(getTree).toHaveBeenCalledOnce();
+    expect(await fixture.store.filesReconciledAt()).not.toBeNull();
+    await fixture.engine.start(binding(fixture.server));
+    expect(getTree).toHaveBeenCalledOnce();
+  });
+
+  it('note modifications and editor startup proceed while an attachment request is pending', async () => {
+    const blocked = deferred<Awaited<ReturnType<SyncEngineApi['startUpload']>>>();
+    const startUpload = vi.fn(() => blocked.promise);
+    const ingest = vi.spyOn(DocManager.prototype, 'ingestDisk');
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }), startUpload, clock: new FakeClock(),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+    let started = false;
+    const starting = fixture.engine.start(binding(fixture.server)).then(() => { started = true; });
+    await waitFor(() => startUpload.mock.calls.length > 0, 'attachment did not start');
+    try {
+      await waitFor(() => started, 'editor startup waits for attachment network');
+      fixture.vault.emit({ type: 'modify', path: 'scan.pdf', kind: 'file' });
+      fixture.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
+      await waitFor(() => ingest.mock.calls.length > 0, 'note modify is blocked by attachment network');
+    } finally {
+      blocked.reject(new Error('offline'));
+      await starting;
+    }
+  });
+
+  it('replayed durable file hooks wait until the initial feed catch-up', async () => {
+    const catchUp = deferred<FeedPage>();
+    const getFeed = vi.fn(() => catchUp.promise);
+    const startUpload = vi.fn(async () => { throw new Error('offline'); });
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }), getFeed, startUpload, clock: new FakeClock(),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+    await fixture.durableStore.mutate({ putPendingHooks: [{ nodeId: FILE_ID, kind: 'fileCreatedLocally' }] });
+    const starting = fixture.engine.start(binding(fixture.server));
+    await waitFor(() => getFeed.mock.calls.length > 0, 'catch-up did not start');
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(startUpload).not.toHaveBeenCalled();
+    } finally {
+      catchUp.resolve({ events: [], last_seq: 0, reset: false });
+      await starting;
+    }
+    await waitFor(() => startUpload.mock.calls.length > 0, 'hook did not run after catch-up');
+  });
+
   it('does not load or delete persisted transfers before deferred first catch-up', async () => {
     const catchUp = deferred<FeedPage>();
     const getFeed = vi.fn(() => catchUp.promise);
     const managerStart = vi.spyOn(FileManager.prototype, 'start');
     const localSha256 = await sha256('local attachment');
     const content = {
+      seq: 1,
       version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
       sha256: localSha256,
       size: new TextEncoder().encode('local attachment').length,
@@ -126,7 +185,7 @@ describe('SyncEngine lifecycle', () => {
     await fixture.engine.start(binding(fixture.server));
 
     expect(fixture.engine.getStatus().filesSummary)
-      .toBe('120 attachments matched, 3 uploaded, 1 kept beside');
+      .toBe('120 attachments matched, 3 queued, 1 kept beside');
     expect(await fixture.durableStore.filesReconciledAt()).not.toBeNull();
 
     await fixture.engine.start(binding(fixture.server));
@@ -290,6 +349,7 @@ describe('SyncEngine lifecycle', () => {
       mobile_download_bytes: 20_971_520,
     }));
     const content = {
+      seq: 1,
       version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
       sha256: await sha256('local attachment'),
       size: new TextEncoder().encode('local attachment').length,
@@ -331,6 +391,7 @@ describe('SyncEngine lifecycle', () => {
       .mockImplementationOnce(() => staleRefresh.promise)
       .mockResolvedValue(storageInfo(16));
     const content = {
+      seq: 1,
       version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
       sha256: await sha256('local attachment'),
       size: new TextEncoder().encode('local attachment').length,
@@ -361,6 +422,7 @@ describe('SyncEngine lifecycle', () => {
       deps: { api: Pick<SyncEngineApi, 'startUpload'> };
     }).deps.api;
     const uploadRequest = {
+      intent_id: 'c'.repeat(32),
       node_id: FILE_ID,
       sha256: content.sha256,
       size: content.size,
@@ -848,6 +910,7 @@ interface Fixture {
 }
 
 interface FixtureOptions {
+  legacyFile?: boolean;
   openPaths?: string[];
   getTree?: SyncEngineApi['getTree'];
   getFeed?: SyncEngineApi['getFeed'];
@@ -870,7 +933,13 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   initial.getText('content').insert(0, 'hello');
   server.kapi.documents.set(NOTE_ID, Y.encodeStateAsUpdate(initial));
   initial.destroy();
-  const durableStore = await openLocalStore(`sync-engine-${databaseSequence++}`, new IDBFactory());
+  const dbName = `sync-engine-${databaseSequence++}`;
+  const idb = new IDBFactory();
+  if (options.legacyFile) await seedLegacyStore(idb, dbName, binding(server), [{
+    id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
+    path: 'scan.pdf', syncedSha256: null, mtime: 0, size: 0,
+  }], 100);
+  const durableStore = await openLocalStore(dbName, idb);
   const vault = new MemoryVault({ 'Note.md': 'hello' });
   await putNote(durableStore, vault);
   const store = options.wrapStore?.(durableStore) ?? durableStore;
@@ -927,7 +996,7 @@ function apiFor(server: TestServer): SyncEngineApi {
   const treeNode = nodeView();
   return {
     capabilities: async () => capabilities(server.url),
-    getTree: async () => ({ seq: 0, nodes: [treeNode] }),
+    getTree: async () => ({ seq: 0, nodes: [{ ...treeNode, text_sha256: await sha256('hello') }] }),
     applyOps: async (_vaultId: string, operations: TreeOp[]) => ({
       results: operations.map((operation) => ({ op_id: operation.op_id, status: 'ok' as const, node: treeNode })),
     }),
@@ -964,6 +1033,7 @@ function apiFor(server: TestServer): SyncEngineApi {
     startUpload: vi.fn(async () => { throw new Error('unexpected upload'); }),
     putPiece: vi.fn(async () => ({ missing: [] })),
     commitUpload: vi.fn(async () => { throw new Error('unexpected commit'); }),
+    cancelUpload: vi.fn(async () => undefined),
     downloadRange: vi.fn(async () => new Uint8Array()),
   };
 }

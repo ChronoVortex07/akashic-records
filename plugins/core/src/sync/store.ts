@@ -131,6 +131,8 @@ export interface BindingJournalEntry {
   deferredKey?: string;
   /** Detached, completed remote journal row retained until its file rename event is consumed. */
   pendingFileRename?: boolean;
+  /** Removal preservation that must stay local even when within the upload size limit. */
+  localOnly?: boolean;
 }
 
 export interface TreeMutation {
@@ -790,7 +792,8 @@ function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
     (value.ordinal === undefined ||
       typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1) &&
     (value.deferredKey === undefined || typeof value.deferredKey === 'string') &&
-    (value.pendingFileRename === undefined || typeof value.pendingFileRename === 'boolean');
+    (value.pendingFileRename === undefined || typeof value.pendingFileRename === 'boolean') &&
+    (value.localOnly === undefined || typeof value.localOnly === 'boolean');
 }
 
 function isRetryCount(value: unknown): value is number {

@@ -14,6 +14,20 @@ const makeAdapter = (configDir = '.obsidian') => {
 };
 
 describe('ObsidianVaultAdapter', () => {
+  it('passes full-span production binary buffers by identity and isolates partial views', async () => {
+    const { adapter, vault } = makeAdapter();
+    const create = vi.spyOn(vault, 'createBinary');
+    const modify = vi.spyOn(vault, 'modifyBinary');
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    await adapter.writeBinary('asset.bin', bytes);
+    expect(create.mock.calls[0]![1]).toBe(bytes.buffer);
+    await adapter.writeBinary('asset.bin', bytes);
+    expect(modify.mock.calls[0]![1]).toBe(bytes.buffer);
+    await adapter.writeBinary('slice.bin', bytes.subarray(1, 3));
+    expect(create.mock.calls[1]![1]).not.toBe(bytes.buffer);
+    expect(new Uint8Array(create.mock.calls[1]![1])).toEqual(new Uint8Array([2, 3]));
+  });
+
   it('uses vault.rename for a remote rename and never the file manager', async () => {
     const { adapter, fileManager, vault } = makeAdapter();
     const file = await vault.create('Before.md', 'text');

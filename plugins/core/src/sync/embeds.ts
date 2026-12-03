@@ -58,7 +58,7 @@ export class NotDownloadedIndex {
 
   resolve(linkpath: string, sourcePath: string): ResolvedDownload | null {
     const clean = cleanLinkpath(linkpath);
-    if (clean === '') return null;
+    if (clean === '' || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(clean)) return null;
 
     const exact = this.byPath.get(pathKey(clean));
     if (exact !== undefined) return resolved(exact);
@@ -85,7 +85,15 @@ export function registerDownloadButtons(
   index: NotDownloadedIndex,
   download: Download,
 ): void {
-  const rerender = () => plugin.app.workspace.updateOptions();
+  const rerender = () => {
+    plugin.app.workspace.updateOptions();
+    for (const leaf of plugin.app.workspace.getLeavesOfType('markdown')) {
+      // Obsidian 1.15.1 reading mode updateOptions is a no-op. Rebuild its sections
+      // so post-processors run for newly indexed links and completed downloads.
+      const view = leaf.view as typeof leaf.view & { previewMode?: { rerender(force: boolean): void } };
+      view.previewMode?.rerender(true);
+    }
+  };
   plugin.register(index.subscribe(rerender));
   plugin.registerMarkdownPostProcessor((root, context) => {
     const candidates = root.querySelectorAll<HTMLElement>('.internal-embed, a.internal-link');
@@ -275,7 +283,7 @@ function scanDownloadLinks(text: string): DownloadLink[] {
       offset = wiki.end;
       continue;
     }
-    const image = markdownImageAt(text, offset);
+    const image = markdownLinkAt(text, offset);
     if (image !== null) {
       links.push(image);
       offset = image.end;
@@ -428,9 +436,11 @@ function wikiLinkAt(text: string, start: number): DownloadLink | null {
   return { end: end + 2, linkpath: text.slice(contentStart, end) };
 }
 
-function markdownImageAt(text: string, start: number): DownloadLink | null {
-  if (!text.startsWith('![', start) || text.startsWith('![[', start)) return null;
-  const labelEnd = markdownLabelEnd(text, start + 2);
+function markdownLinkAt(text: string, start: number): DownloadLink | null {
+  const image = text.startsWith('![', start);
+  const link = text[start] === '[' && text[start - 1] !== '!' && text[start - 1] !== '[';
+  if ((!image && !link) || text.startsWith('![[', start) || text.startsWith('[[', start)) return null;
+  const labelEnd = markdownLabelEnd(text, start + (image ? 2 : 1));
   if (labelEnd === null || text[labelEnd] !== '(') return null;
   return markdownDestinationAt(text, labelEnd + 1);
 }
@@ -470,7 +480,7 @@ function markdownDestinationAt(text: string, contentStart: number): DownloadLink
     end = trailing.end;
   }
   if (text[end] !== ')') return null;
-  return { end: end + 1, linkpath: unescapeMarkdown(destination.value) };
+  return { end: end + 1, linkpath: decodeDestination(unescapeMarkdown(destination.value)) };
 }
 
 function angleDestination(
@@ -545,6 +555,10 @@ function linkTitleEnd(text: string, start: number): number | null {
 
 function unescapeMarkdown(value: string): string {
   return value.replace(/\\([!-/:-@[-`{-~])/g, '$1');
+}
+
+function decodeDestination(value: string): string {
+  try { return decodeURIComponent(value); } catch { return value; }
 }
 
 function cleanLinkpath(linkpath: string): string {

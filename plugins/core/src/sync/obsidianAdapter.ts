@@ -78,14 +78,16 @@ export class ObsidianVaultAdapter implements VaultAdapter {
   async writeBinary(path: string, data: Uint8Array): Promise<void> {
     checkedSegments(path);
     const existing = this.app.vault.getAbstractFileByPath(path);
-    const copy = Uint8Array.from(data).buffer;
+    const buffer = data.buffer instanceof ArrayBuffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+      ? data.buffer
+      : Uint8Array.from(data).buffer;
     if (existing instanceof TFile) {
-      await this.app.vault.modifyBinary(existing, copy);
+      await this.app.vault.modifyBinary(existing, buffer);
       return;
     }
     if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
     await this.ensureParentFolders(path);
-    await this.app.vault.createBinary(path, copy);
+    await this.app.vault.createBinary(path, buffer);
   }
 
   async processText(path: string, fn: (current: string) => string): Promise<void> {

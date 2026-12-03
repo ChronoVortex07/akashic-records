@@ -118,7 +118,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     syncedSha256: null, contentVersionId: null, mtime: 0, size: 0,
   }]]);
   const notices: FileNotice[] = [];
-  const splitOccupied = vi.fn(async (id: string): Promise<string | null> => {
+  const splitOccupied = vi.fn(async (id: string, _localOnly?: boolean): Promise<string | null> => {
     const node = nodes.get(id)!;
     const path = node.path.replace('.bin', ' (from iPad).bin');
     await vault.rename(node.path, path);
@@ -140,6 +140,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   };
   const makeManager = () => {
     const manager = new FileManager(deps);
+    Object.assign(manager, { started: true });
     managers.push(manager);
     return manager;
   };
@@ -171,10 +172,83 @@ const idle = async (manager: FileManager) => {
   let tail: Promise<void>;
   do { tail = queue.tail; await tail; } while (queue.tail !== tail);
 };
+const changed = async (manager: FileManager, nodeId: string) => {
+  await manager.localChanged(nodeId);
+  await idle(manager);
+};
 const networkError = () => new SyncApiError('network', 'offline');
 const quotaError = () => new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
 
 describe('FileManager', () => {
+  it('background startup retries a transient disk failure without another vault event', async () => {
+    const f = await fixture({ local: 'unsent' });
+    vi.spyOn(f.vault, 'stat').mockRejectedValueOnce(new Error('disk temporarily unavailable'));
+    await expect(f.manager.start()).rejects.toThrow('disk temporarily unavailable');
+    f.clock.advance(1_000);
+    await idle(f.manager);
+    expect(f.api.committed).toHaveLength(1);
+  });
+
+  it('preservation counts prior consecutive upload failures toward its three-attempt bound', async () => {
+    const f = await fixture({ local: 'unsent' });
+    f.api.startUpload.mockRejectedValue(networkError());
+    await changed(f.manager, FILE);
+    f.clock.advance(1_000);
+    await idle(f.manager);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(2);
+    await f.manager.beforeRemoteRemoval(FILE);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(3);
+    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
+  });
+
+  it.each(['quota', 'network'] as const)('a %s-blocked removal preserves bytes locally and processes the following note event', async (failure) => {
+    const f = await fixture({ local: 'unsent' });
+    const note = { ...f.nodes.get(FILE)!, id: OTHER, name: 'Note.md', path: 'Note.md', kind: 'note' as const };
+    await f.vault.writeText('Note.md', 'note');
+    await f.store.mutate({ putTreeNodes: [note] });
+    const docs = { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() };
+    const tree = new TreeSync({
+      api: { getTree: vi.fn(), applyOps: vi.fn() }, store: f.store, adapter: f.vault,
+      vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100, docs,
+    });
+    await tree.start();
+    f.deps.nodes = () => tree.trackedNodes();
+    f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
+    f.api.startUpload.mockRejectedValue(failure === 'quota' ? quotaError() : networkError());
+    // Ordinary hooks are gated; deletion preservation is the deliberate exception.
+    Object.assign(f.manager, { started: false });
+    const applying = tree.applyRemotePage([
+      { seq: 1, kind: 'node.removed', node_id: FILE, node: null },
+      { seq: 2, kind: 'note.content', node_id: OTHER, node: null },
+    ], false, 2);
+    try {
+      await waitFor(() => docs.noteChangedRemotely.mock.calls.length === 1);
+      await applying;
+      expect(f.api.startUpload).toHaveBeenCalledTimes(failure === 'quota' ? 1 : 3);
+      expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
+      expect(await f.vault.stat('asset.bin')).toBeNull();
+      expect(await f.store.unsyncable()).toMatchObject([{ path: 'asset (from iPad).bin', reason: 'preserved-local' }]);
+      expect((await f.store.nodes()).map((node) => node.path)).toEqual(['Note.md']);
+      expect(await f.store.queued()).toEqual([]);
+      expect(await f.store.cursor()).toBe(2);
+    } finally {
+      f.manager.dispose();
+      await applying.catch(() => undefined);
+      tree.dispose();
+    }
+  });
+
+  it('explicit download rejects range failures while background retries remain queued', async () => {
+    const f = await fixture({ remote: 'remote', mobile: true, threshold: 0 });
+    await f.manager.start();
+    f.api.downloadRange.mockRejectedValueOnce(networkError());
+    await expect(f.manager.download(FILE)).rejects.toMatchObject({ kind: 'network' });
+    expect(f.manager.status().queued).toBe(1);
+    f.clock.advance(1_000);
+    await idle(f.manager);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('remote'));
+  });
+
   it('a newer feed event before a delayed commit acknowledgement ends with the newer bytes on disk', async () => {
     const f = await fixture({ local: 'A' });
     const tree = new TreeSync({
@@ -196,7 +270,7 @@ describe('FileManager', () => {
       return ack;
     });
     try {
-      await f.manager.localChanged(FILE);
+      await changed(f.manager, FILE);
       await idle(f.manager);
       expect(f.vault.binary('asset.bin')).toEqual(bytes('B'));
       expect(await f.store.fileStates()).toMatchObject([{ versionId: VERSION, seq: 2 }]);
@@ -207,7 +281,7 @@ describe('FileManager', () => {
   it('a lost acknowledgement resumes its original intent after an intervening winner', async () => {
     const f = await fixture({ local: 'A' });
     f.recordCommitted.mockRejectedValueOnce(networkError());
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     const original = f.api.committed[0]!;
     f.manager.dispose();
     const other = await f.api.startUpload(VAULT, { ...original.request, intent_id: 'b'.repeat(32),
@@ -233,7 +307,7 @@ describe('FileManager', () => {
       if (replacements < 10) await f.vault.writeBinary('asset.bin', bytes(`version-${++replacements}`));
       return response;
     });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.cancelUpload).toHaveBeenCalledTimes(10);
     expect(f.api.uploads.size).toBe(0);
     expect(f.api.committed.at(-1)?.data).toEqual(bytes('version-10'));
@@ -248,7 +322,7 @@ describe('FileManager', () => {
     await f.api.commitUpload(seed.upload_id!);
     const start = f.api.startUpload.getMockImplementation()!;
     f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     const saved = (await f.store.transfers())[0]!;
     expect(saved.uploadId).toBeNull();
     expect(saved.intentId).toMatch(/^[0-9a-f]{32}$/);
@@ -268,7 +342,7 @@ describe('FileManager', () => {
     const f = await fixture({ local: 'A' });
     const start = f.api.startUpload.getMockImplementation()!;
     f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     const original = (await f.store.transfers())[0]!;
     f.manager.dispose();
     await f.vault.writeBinary('asset.bin', bytes('B'));
@@ -287,7 +361,7 @@ describe('FileManager', () => {
   it('abandoning a removed node cancels its persisted upload', async () => {
     const f = await fixture({ local: 'pending' });
     f.api.putPiece.mockRejectedValueOnce(networkError());
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     const upload = (await f.store.transfers())[0]!.uploadId;
     f.nodes.delete(FILE);
     await f.manager.fileRemoved(FILE);
@@ -322,9 +396,9 @@ describe('FileManager', () => {
     await idle(f.manager);
     await f.manager.fileCreatedLocally(FILE);
     await idle(f.manager);
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     await f.vault.writeBinary('asset.bin', bytes('abc'));
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.startUpload).toHaveBeenCalledTimes(1);
   });
 
@@ -414,7 +488,7 @@ describe('FileManager', () => {
       return response;
     });
     if (phase === 'retry') f.api.putPiece.mockRejectedValueOnce(networkError());
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     if (phase === 'retry') { f.clock.advance(1000); await idle(f.manager); }
     expect(f.api.committed).toHaveLength(1);
     expect(ownedAtRead.length).toBeGreaterThanOrEqual(3);
@@ -477,7 +551,7 @@ describe('FileManager', () => {
       await f.manager.start();
       await f.vault.writeBinary('asset.bin', bytes('B'));
       f.api.putPiece.mockRejectedValueOnce(networkError());
-      await f.manager.localChanged(FILE);
+      await changed(f.manager, FILE);
       expect(await f.store.transfers()).toHaveLength(1);
       await f.remote('C', '5'.repeat(32));
       await f.manager.fileContentChanged(FILE);
@@ -507,7 +581,7 @@ describe('FileManager', () => {
     const f = await fixture({ remote: 'first' });
     const echoes: Promise<void>[] = [];
     f.vault.onChange((change) => {
-      if (change.type === 'create' || change.type === 'modify') echoes.push(f.manager.localChanged(FILE));
+      if (change.type === 'create' || change.type === 'modify') echoes.push(changed(f.manager, FILE));
     });
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
@@ -515,7 +589,7 @@ describe('FileManager', () => {
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
     await Promise.all(echoes);
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect(f.vault.binary('asset.bin')).toEqual(bytes('second'));
   });
@@ -592,7 +666,7 @@ describe('FileManager', () => {
   it('replaced commits raise a notice', async () => {
     const f = await fixture({ local: 'new' });
     f.api.replaced = { version_id: VERSION, device_name: 'iPad' };
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.notices).toEqual([{ kind: 'replaced', path: 'asset.bin', deviceName: 'iPad' }]);
   });
 
@@ -601,12 +675,12 @@ describe('FileManager', () => {
     const start = f.api.startUpload.getMockImplementation()!;
     f.api.startUpload.mockRejectedValue(quotaError());
     f.api.info.used_bytes = f.api.info.quota_bytes;
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.manager.status().quotaBlocked).toEqual({ path: 'asset.bin', owner: 'you' });
     expect(f.manager.status().queued).toBe(1);
     await f.manager.refreshStorage();
     expect(f.api.startUpload).toHaveBeenCalledTimes(1);
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.startUpload).toHaveBeenCalledTimes(2);
     expect(f.notices.filter((notice) => notice.kind === 'quota')).toEqual([
       { kind: 'quota', path: 'asset.bin', owner: 'you', usedBytes: 100, quotaBytes: 100 },
@@ -622,7 +696,7 @@ describe('FileManager', () => {
   it('quota refusal retries every 15 minutes and permits downloads while parked', async () => {
     const f = await fixture({ local: 'local' });
     f.api.startUpload.mockRejectedValue(quotaError());
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'other.bin' });
     await f.remote('download', '6'.repeat(32), OTHER);
     await f.manager.fileContentChanged(OTHER);
@@ -645,7 +719,7 @@ describe('FileManager', () => {
     expect(f.notices).toEqual([{ kind: 'too-large', path: 'asset.bin' }]);
     expect(f.manager.status().tooLarge).toEqual(['asset.bin']);
     await f.vault.writeBinary('asset.bin', bytes('fits'));
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.committed[0]!.data).toEqual(bytes('fits'));
     expect(f.manager.status().tooLarge).toEqual([]);
   });
@@ -653,8 +727,8 @@ describe('FileManager', () => {
   it('a server file_too_large refusal records state and notices once', async () => {
     const f = await fixture({ local: 'contents' });
     f.api.startUpload.mockRejectedValue(new SyncApiError('file_too_large', 'limit', { maxFileBytes: 4 }));
-    await f.manager.localChanged(FILE);
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
+    await changed(f.manager, FILE);
     expect(await f.store.fileStates()).toMatchObject([{ status: 'too-large' }]);
     expect(f.notices).toEqual([{ kind: 'too-large', path: 'asset.bin' }]);
   });
@@ -691,7 +765,7 @@ describe('FileManager', () => {
   it.each([false, true])('a file appearing with the same bytes is marked synced (not-downloaded=%s)', async (hasState) => {
     const f = await fixture({ local: 'same', remote: 'same', mobile: true, threshold: 0 });
     if (hasState) await f.baseline('same', { status: 'not-downloaded', mtime: 0 });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(await f.store.fileStates()).toMatchObject([{ status: 'synced' }]);
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect(f.api.downloadRange).not.toHaveBeenCalled();
@@ -701,7 +775,7 @@ describe('FileManager', () => {
   it.each([false, true])('a different appearing file is split beside, never uploaded over the server version (not-downloaded=%s)', async (hasState) => {
     const f = await fixture({ local: '', remote: 'server', mobile: true, threshold: 0 });
     if (hasState) await f.baseline('server', { status: 'not-downloaded', mtime: 0 });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.splitOccupied).toHaveBeenCalledWith(FILE);
     expect(await f.vault.stat('asset (from iPad).bin')).toMatchObject({ size: 0 });
     expect(await f.vault.stat('asset.bin')).toBeNull();
@@ -740,13 +814,13 @@ describe('FileManager', () => {
     await idle(f.manager);
     expect(await f.vault.stat('asset.bin')).toBeNull();
     await f.vault.writeBinary('asset.bin', bytes('local'));
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.committed[0]!.request.base_version_id).toBeNull();
   });
 
   it('zero-byte files upload and download without invalid ranges', async () => {
     const f = await fixture({ local: '' });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.putPiece).not.toHaveBeenCalled();
     expect(f.api.committed[0]!.data).toHaveLength(0);
     const remote = await fixture({ remote: '' });
@@ -773,9 +847,9 @@ describe('FileManager', () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const piece = f.api.putPiece.getMockImplementation()!;
     f.api.putPiece.mockImplementationOnce(async (...args) => { await gate; return piece(...args); });
-    const first = f.manager.localChanged(FILE);
+    const first = changed(f.manager, FILE);
     await waitFor(() => f.api.putPiece.mock.calls.length === 1);
-    const second = f.manager.localChanged(OTHER);
+    const second = changed(f.manager, OTHER);
     expect(f.manager.status().transfer).toEqual({ path: 'asset.bin', direction: 'up', doneBytes: 0, totalBytes: 8 });
     expect(f.api.startUpload).toHaveBeenCalledTimes(1);
     release();
@@ -835,7 +909,7 @@ describe('FileManager', () => {
   it('a restart between commit and acknowledgement records the commit without re-uploading', async () => {
     const f = await fixture({ local: 'winner' });
     f.recordCommitted.mockRejectedValueOnce(new Error('interrupted acknowledgement'));
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.committed).toHaveLength(1);
     expect(await f.store.transfers()).toHaveLength(1);
     expect(await f.store.fileStates()).toEqual([]);
@@ -866,7 +940,7 @@ describe('FileManager', () => {
       expect(await f.store.transfers()).toHaveLength(1);
       await put(state);
     });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.recordCommitted).toHaveBeenCalledTimes(1);
     expect(await f.store.transfers()).toEqual([]);
   });
@@ -892,7 +966,7 @@ describe('FileManager', () => {
       f.vault.calls.length = 0;
       return { missing: [] };
     });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.vault.calls.filter((call) => call.method === 'readBinary')).toEqual([]);
     expect(f.api.commitUpload).not.toHaveBeenCalled();
     expect(await f.store.fileStates()).toMatchObject([{ status: 'too-large' }]);
@@ -927,7 +1001,7 @@ describe('FileManager', () => {
     if (phase === 'start') f.api.startUpload.mockImplementationOnce(refuse);
     else if (phase === 'piece') f.api.putPiece.mockImplementationOnce(refuse);
     else f.api.commitUpload.mockImplementationOnce(refuse);
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(f.api.committed[0]?.data).toEqual(bytes('fits'));
     expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', size: 4 }]);
     expect(f.notices.filter((notice) => notice.kind === 'too-large')).toEqual([]);
@@ -943,7 +1017,7 @@ describe('FileManager', () => {
     });
     const counts: number[] = [];
     f.onStatus.mockImplementation(() => counts.push(f.manager.status().queued));
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     expect(counts.length).toBeGreaterThan(0);
     expect(Math.min(...counts)).toBe(0);
   });
@@ -978,7 +1052,7 @@ describe('FileManager', () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const piece = f.api.putPiece.getMockImplementation()!;
     f.api.putPiece.mockImplementationOnce(async (...args) => { await gate; return piece(...args); });
-    const pending = f.manager.localChanged(FILE);
+    const pending = changed(f.manager, FILE);
     await waitFor(() => f.api.putPiece.mock.calls.length === 1);
     let returned = false;
     void f.manager.fileCreatedLocally(OTHER).then(() => { returned = true; });
@@ -1024,7 +1098,7 @@ describe('FileManager', () => {
 
   it('a tracked too-large FileState remains visible after restart without rereading bytes', async () => {
     const f = await fixture({ local: 'too large', max: 4 });
-    await f.manager.localChanged(FILE);
+    await changed(f.manager, FILE);
     f.manager.dispose();
     f.vault.calls.length = 0;
     const manager = f.makeManager();
@@ -1049,18 +1123,12 @@ describe('FileManager', () => {
     expect(await f.store.fileStates()).toMatchObject([{ status: 'synced' }]);
   });
 
-  it('remote removal preserves an upload that becomes too-large while parked', async () => {
+  it('remote removal immediately preserves a quota-parked upload beside', async () => {
     const f = await fixture({ local: 'fits', max: 4 });
     f.api.startUpload.mockRejectedValueOnce(quotaError());
-    let removed = false;
-    const pending = f.manager.beforeRemoteRemoval(FILE).then(() => { removed = true; });
-    await waitFor(() => f.manager.status().quotaBlocked !== null && f.manager.status().transfer === null);
-    expect(removed).toBe(false);
-    await f.vault.writeBinary('asset.bin', bytes('now too large'));
-    f.clock.advance(900_000);
-    await pending;
+    await f.manager.beforeRemoteRemoval(FILE);
     expect(await f.vault.stat('asset.bin')).toBeNull();
-    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('now too large'));
+    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('fits'));
     expect(f.api.committed).toEqual([]);
   });
 
@@ -1075,7 +1143,7 @@ describe('FileManager', () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const piece = f.api.putPiece.getMockImplementation()!;
     f.api.putPiece.mockImplementationOnce(async (...args) => { await gate; return piece(...args); });
-    const pending = f.manager.localChanged(FILE);
+    const pending = changed(f.manager, FILE);
     await waitFor(() => f.api.putPiece.mock.calls.length === 1);
     await f.store.mutate({ deleteNodeIds: [OTHER] });
     f.nodes.delete(OTHER);

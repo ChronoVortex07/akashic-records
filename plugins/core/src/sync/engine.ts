@@ -413,6 +413,7 @@ export class SyncEngine {
           if (result.status === 'committed') refreshStorageAfterCommit();
           return result;
         },
+        cancelUpload: (uploadId) => this.api.cancelUpload(uploadId),
         putPiece: (uploadId, index, data, sha256) => this.api.putPiece(uploadId, index, data, sha256),
         commitUpload: async (uploadId) => {
           const result = await this.api.commitUpload(uploadId);
@@ -427,7 +428,7 @@ export class SyncEngine {
         store: this.store,
         adapter: this.adapter,
         nodes: () => tree.trackedNodes(),
-        splitOccupied: (nodeId) => tree.splitOccupiedFile(nodeId),
+        splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
         vaultId: binding.vaultId,
         isMobile: this.isMobile,
@@ -518,13 +519,19 @@ export class SyncEngine {
       const initializeFiles = (): Promise<void> => {
         filesStart ??= (async () => {
           const firstReconciliation = await this.store.filesReconciledAt() === null;
+          if (firstReconciliation) {
+            await tree.relist();
+            this.notifyNodes();
+          }
           const adopted = await tree.adoptUntrackedFiles();
-          await files.start();
-          filesStarted = true;
+          // Disk and tree state retain the intent; attachment network work must not hold
+          // the shared note queue or editor startup.
           if (cachedStorage !== null) await files.refreshStorage();
+          filesStarted = true;
+          void files.start().catch(() => undefined);
           if (!firstReconciliation || generation !== this.generation) return;
           await this.store.setFilesReconciledAt(this.now());
-          this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} uploaded, ${adopted.copies} kept beside`;
+          this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} queued, ${adopted.copies} kept beside`;
           await this.refreshStatus();
         })();
         return filesStart;
@@ -713,7 +720,7 @@ export class SyncEngine {
     void this.refreshStatus(state).catch(() => undefined);
   }
 
-  private async refreshStatus(state = this.status.state, lastError?: string): Promise<void> {
+  private async refreshStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
     const [queued, unsyncable, nodes] = await Promise.all([
       this.store.queued(),
       this.store.unsyncable(),
@@ -735,7 +742,7 @@ export class SyncEngine {
       if (record.reason === 'too-large') tooLarge.add(record.path);
     }
     this.setStatus({
-      state: documentFailures.length > 0 ? 'error' : state,
+      state: documentFailures.length > 0 ? 'error' : state ?? this.status.state,
       queued: queued.length,
       notSynced: unsyncable.map((record) => record.path).sort(),
       pendingDocumentUpdates: documents.pendingUpdates,

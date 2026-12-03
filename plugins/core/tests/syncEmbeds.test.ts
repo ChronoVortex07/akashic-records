@@ -65,6 +65,55 @@ describe('NotDownloadedIndex', () => {
 });
 
 describe('registerDownloadButtons', () => {
+  it('rerenders reading previews when the index arrives and replaces a downloaded button with the embed', async () => {
+    const index = new NotDownloadedIndex();
+    const fixture = pluginFixture(index);
+    const root = document.createElement('div');
+    const markup = '<span class="internal-embed" src="Media/video.mp4"></span>';
+    fixture.rerender.mockImplementation(() => {
+      root.innerHTML = markup;
+      fixture.processor(root, context('Notes/Page.md'));
+    });
+    root.innerHTML = markup;
+    fixture.processor(root, context('Notes/Page.md'));
+    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 }]);
+    expect(fixture.rerender).toHaveBeenCalledWith(true);
+    const button = root.querySelector<HTMLButtonElement>('.akashic-download-button');
+    expect(button).not.toBeNull();
+    fixture.download.mockImplementation(async () => { index.update([]); });
+    button!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(root.querySelector('.akashic-download-button')).toBeNull();
+    expect(root.querySelector('.internal-embed')).not.toBeNull();
+  });
+
+  it('resolves ordinary Markdown links and encoded destinations while keeping wiki filenames literal', () => {
+    const index = new NotDownloadedIndex();
+    index.update([
+      { nodeId: VIDEO_ID, path: 'Media/my video(1).mp4', size: 25 },
+      { nodeId: PHOTO_ID, path: 'literal%20name.png', size: 25 },
+    ]);
+    const fixture = pluginFixture(index);
+    const view = editorView([
+      '[Video](Media/my%20video(1).mp4 "title")',
+      '![](Media/my%20video(1).mp4)',
+      '[Video](<../Media/my video(1).mp4>)',
+      '[[literal%20name.png]]',
+      '`[Video](Media/my%20video(1).mp4)`',
+      '%% [Video](Media/my%20video(1).mp4) %%',
+      String.raw`\[Video](Media/my%20video(1).mp4)`,
+    ].join('\n'), fixture.extension);
+    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(4);
+    view.destroy();
+  });
+
+  it.each(['https://example.test/', 'http://example.test/', 'data:', 'obsidian:', 'custom:', '//example.test/'])(
+    'never resolves external destinations via basename: %s', (prefix) => {
+      expect(videoIndex().resolve(`${prefix}video.mp4`, 'Note.md')).toBeNull();
+    },
+  );
+
   it('the reading-view processor adds one button per unresolved target', () => {
     const index = videoIndex();
     const fixture = pluginFixture(index);
@@ -243,13 +292,15 @@ function pluginFixture(index: NotDownloadedIndex): {
   extension: Extension;
   download: ReturnType<typeof vi.fn<(nodeId: string) => Promise<void>>>;
   updateOptions: ReturnType<typeof vi.fn>;
+  rerender: ReturnType<typeof vi.fn>;
 } {
   let processor: MarkdownPostProcessor | null = null;
   let extension: Extension | null = null;
   const download = vi.fn<(nodeId: string) => Promise<void>>(async () => {});
   const updateOptions = vi.fn();
+  const rerender = vi.fn();
   const plugin = {
-    app: { workspace: { updateOptions } },
+    app: { workspace: { updateOptions, getLeavesOfType: () => [{ view: { previewMode: { rerender } } }] } },
     register: vi.fn(),
     registerMarkdownPostProcessor: vi.fn((next: MarkdownPostProcessor) => {
       processor = next;
@@ -261,7 +312,7 @@ function pluginFixture(index: NotDownloadedIndex): {
   } as unknown as Plugin;
   registerDownloadButtons(plugin, index, download);
   if (processor === null || extension === null) throw new Error('Download buttons were not registered');
-  return { processor, extension, download, updateOptions };
+  return { processor, extension, download, updateOptions, rerender };
 }
 
 function editorView(text: string, extension: Extension): EditorView {

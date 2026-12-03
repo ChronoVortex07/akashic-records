@@ -133,6 +133,39 @@ describe('plugin account wiring', () => {
     ]));
   });
 
+  it('getNotSyncedFiles retains binding duplicates and actionable inventory exclusions', async () => {
+    const { plugin, app } = setup();
+    const store = await syncStore.openLocalStore('not-synced-filter', new IDBFactory());
+    await store.mutate({ putUnsyncable: [
+      { path: 'huge.bin', reason: 'too-large', nodeId: '1'.repeat(32), kind: 'file' },
+      { path: 'preserved.bin', reason: 'preserved-local', nodeId: '2'.repeat(32), kind: 'file' },
+    ] });
+    await app.vault.createBinary('ordinary.png', new ArrayBuffer(1));
+    await app.vault.create('bad?.md', 'invalid');
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      sessions: { getState: () => ({ kind: 'signed_in', user: USER, deviceSessionId: '1'.repeat(32) }) },
+      syncStore: store,
+      syncEngine: { bind: async () => ({ committed: true, connected: true }), getStatus: () => ({}) },
+      createSyncApi: () => ({ createVault: async () => undefined }),
+    });
+    await plugin.startBinding({
+      target: { kind: 'new', name: 'test' }, localNotePaths: [],
+      plan: { identical: [], differ: [], localOnly: [], serverOnly: [], attachments: 0, reservedLocalPaths: [],
+        notSynced: [
+          { path: 'photo.png', kind: 'file', reason: 'duplicate-name' },
+          { path: 'ordinary.png', kind: 'file', reason: 'unsupported-file' },
+        ],
+      },
+    }, false, () => undefined);
+    const files = await plugin.getNotSyncedFiles();
+    expect(files).toContainEqual({ path: 'photo.png', reason: 'Duplicate file name' });
+    expect(files).toContainEqual({ path: 'huge.bin', reason: 'Too large to sync' });
+    expect(files.some((file) => file.path === 'bad?.md')).toBe(true);
+    expect(files.some((file) => file.path === 'preserved.bin')).toBe(true);
+    expect(files.some((file) => file.path === 'ordinary.png')).toBe(false);
+    store.close();
+  });
+
   it('allows only one host binding operation while the first is pending', async () => {
     const { plugin } = setup();
     const binding = deferred<{ committed: boolean; connected: boolean }>();

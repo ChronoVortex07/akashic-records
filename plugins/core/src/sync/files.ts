@@ -52,7 +52,7 @@ export interface FileManagerDeps {
   adapter: VaultAdapter;
   nodes: () => ReadonlyMap<string, LocalNode>;
   /** May await FileHooks, but must never call beforeRemoteRemoval from inside a split. */
-  splitOccupied: (nodeId: string) => Promise<string | null>;
+  splitOccupied: (nodeId: string, localOnly?: boolean) => Promise<string | null>;
   /** Durably updates TreeSync's content fields before FileState/Transfer acknowledge a commit. */
   recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
   vaultId: string;
@@ -68,18 +68,19 @@ export interface FileManagerDeps {
 interface HookJob { nodeId: string; kind: 'local' | 'remote' | 'removed' }
 interface Job { nodeId: string; direction: 'up' | 'down' }
 interface DiskSnapshot { data: Uint8Array | null; sha256: string; size: number; mtime: number; path: string }
-interface RemovalWaiter { resolve(): void; reject(error: Error): void }
 
 /** Owns attachment bytes. TreeSync owns paths and forwards vault events to localChanged. */
 export class FileManager implements FileHooks {
   private readonly states = new Map<string, FileState>();
   private readonly uploads = new Map<string, Transfer>();
   private readonly jobs: Job[] = [];
-  private readonly removalWaiters = new Map<string, Set<RemovalWaiter>>();
+  private readonly uploadFailures = new Map<string, number>();
   private readonly hooks: HookJob[] = [];
   private activeJob: Job | null = null;
   private tail: Promise<void> = Promise.resolve();
   private loaded = false;
+  private started = false;
+  private needsReconciliation = false;
   private disposed = false;
   private retryTimer: unknown = null;
   private quotaTimer: unknown = null;
@@ -94,6 +95,8 @@ export class FileManager implements FileHooks {
   constructor(private readonly deps: FileManagerDeps) {}
 
   start(): Promise<void> {
+    this.started = true;
+    this.needsReconciliation = true;
     return this.run(async () => {
       // A removed node is durable removal intent even if its hook was interrupted.
       for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
@@ -103,7 +106,11 @@ export class FileManager implements FileHooks {
         if (this.disposed) return;
         if (node.kind === 'file') await this.reconcile(node.id, true);
       }
-      await this.drain();
+      this.needsReconciliation = false;
+      await this.flushHooks();
+    }).catch((error: unknown) => {
+      this.scheduleRetry();
+      throw error;
     });
   }
 
@@ -112,20 +119,12 @@ export class FileManager implements FileHooks {
     this.clearRetry();
     this.clearQuotaTimer();
     this.progress = null;
-    for (const waiters of this.removalWaiters.values()) {
-      for (const waiter of waiters) waiter.reject(new Error('File synchronization was disposed'));
-    }
-    this.removalWaiters.clear();
   }
 
   fileCreatedLocally(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
 
   localChanged(nodeId: string): Promise<void> {
-    return this.run(async () => {
-      this.unparkQuota();
-      await this.reconcile(nodeId, false);
-      await this.drain();
-    });
+    return this.enqueueHook(nodeId, 'local');
   }
 
   fileContentChanged(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'remote'); }
@@ -137,7 +136,7 @@ export class FileManager implements FileHooks {
     // Durable intent already lives in TreeSync's nodes and the on-disk file, with FileState
     // retaining the old baseline. Do not wait on the serial section: splitOccupied awaits hooks.
     this.hooks.push({ nodeId, kind });
-    void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
+    if (this.started) void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
     return Promise.resolve();
   }
 
@@ -159,47 +158,71 @@ export class FileManager implements FileHooks {
     await this.deps.store.deleteFileState(nodeId);
     this.states.delete(nodeId);
     this.removeJobs(nodeId);
-    this.settleRemoval(nodeId);
     this.deps.onStatus();
   }
 
   async beforeRemoteRemoval(nodeId: string): Promise<void> {
-    await this.localChanged(nodeId);
-    if (this.disposed) throw new Error('File synchronization was disposed');
-    if (this.uploads.has(nodeId)) {
-      // Do not hold the serial queue while waiting: retries must be able to make progress.
-      await new Promise<void>((resolve, reject) => {
-        const waiters = this.removalWaiters.get(nodeId) ?? new Set<RemovalWaiter>();
-        waiters.add({ resolve, reject });
-        this.removalWaiters.set(nodeId, waiters);
-      });
-    }
+    // Preservation is allowed before start(), but only for this node. Bound the attempts
+    // so a refused or unreachable upload cannot retain the feed's shared queue forever.
     await this.run(async () => {
       const node = this.node(nodeId);
-      if (node && this.states.get(nodeId)?.status === 'too-large' &&
-          await this.deps.adapter.stat(node.path) !== null) await this.split(node);
+      if (!node) return;
+      for (let attempt = this.uploadFailures.get(nodeId) ?? 0; attempt < 3 && !this.disposed; attempt++) {
+        try {
+          await this.reconcile(nodeId, false);
+          if (this.states.get(nodeId)?.status === 'too-large') break;
+          if (!this.uploads.has(nodeId)) return;
+          if (this.quotaBlocked !== null) break;
+          await this.upload(nodeId);
+          if (!this.uploads.has(nodeId)) return;
+        } catch (error: unknown) {
+          this.uploadFailures.set(nodeId, (this.uploadFailures.get(nodeId) ?? 0) + 1);
+          if (error instanceof SyncApiError && error.kind === 'quota_exceeded') {
+            this.parkQuota(node, error);
+            break;
+          }
+          if (error instanceof SyncApiError && error.kind === 'file_too_large') break;
+        }
+      }
+      if (this.disposed) return;
+      if (await this.deps.adapter.stat(node.path) !== null) await this.split(node, true);
+      // Retain Transfer until cancellation succeeds in the removal hook. Cleanup is
+      // durable and retryable, but cannot delay a removal after bytes are safely beside.
+      this.removeJobs(nodeId);
     });
     if (this.disposed) throw new Error('File synchronization was disposed');
   }
 
   download(nodeId: string): Promise<void> {
     return this.run(async () => {
+      this.clearRetry();
       await this.pin(nodeId);
       await this.reconcile(nodeId, true);
-      await this.drain();
+      await this.drain(new Set([nodeId]));
+      this.requireDownloaded(nodeId);
     });
   }
 
   downloadAll(): Promise<void> {
     return this.run(async () => {
+      this.clearRetry();
+      const requested = new Set<string>();
       for (const node of this.deps.nodes().values()) {
         if (this.disposed) return;
         if (node.kind !== 'file' || contentOf(node) === null) continue;
+        requested.add(node.id);
         await this.pin(node.id);
         await this.reconcile(node.id, true);
       }
-      await this.drain();
+      await this.drain(requested);
+      for (const nodeId of requested) this.requireDownloaded(nodeId);
     });
+  }
+
+  private requireDownloaded(nodeId: string): void {
+    const node = this.node(nodeId);
+    const state = this.states.get(nodeId);
+    if (!node || state?.status !== 'synced' || state.versionId !== node.contentVersionId) throw invalidResponse();
   }
 
   status(): FilesStatus {
@@ -229,7 +252,7 @@ export class FileManager implements FileHooks {
       this.serverMaxBytes = info.max_file_bytes;
       if (info.used_bytes < info.quota_bytes) this.unparkQuota();
       this.deps.onStatus();
-      await this.drain();
+      if (this.started) await this.drain();
     });
   }
 
@@ -365,8 +388,9 @@ export class FileManager implements FileHooks {
     if (state?.status !== 'too-large') this.deps.onNotice({ kind: 'too-large', path: node.path });
   }
 
-  private async split(node: LocalNode): Promise<void> {
-    await this.deps.splitOccupied(node.id);
+  private async split(node: LocalNode, localOnly?: boolean): Promise<void> {
+    if (localOnly) await this.deps.splitOccupied(node.id, true);
+    else await this.deps.splitOccupied(node.id);
     if (this.disposed) return;
     if (await this.deps.adapter.stat(node.path) !== null) {
       throw new Error('Occupied attachment path was not preserved');
@@ -377,6 +401,7 @@ export class FileManager implements FileHooks {
     const existing = this.uploads.get(nodeId);
     const same = existing?.sha256 === disk.sha256;
     if (existing && !same) await this.cancelTransfer(existing);
+    if (!same) this.uploadFailures.delete(nodeId);
     const transfer: Transfer & { intentId: string } = {
       nodeId, uploadId: existing?.sha256 === disk.sha256 ? existing.uploadId : null,
       intentId: same && existing.intentId ? existing.intentId : newId(),
@@ -398,6 +423,7 @@ export class FileManager implements FileHooks {
     if (transfer && !acknowledged) await this.cancelTransfer(transfer);
     await this.deps.store.deleteTransfer(nodeId);
     this.uploads.delete(nodeId);
+    this.uploadFailures.delete(nodeId);
     this.removeJobs(nodeId, 'up');
     // Remote hooks may have run while this transfer owned the path. An abandoned upload
     // must reconsider the current nodes() content, even with no further hook or restart.
@@ -452,7 +478,7 @@ export class FileManager implements FileHooks {
     }
   }
 
-  private async drain(): Promise<void> {
+  private async drain(requested?: ReadonlySet<string>): Promise<void> {
     if (this.retryTimer !== null) return;
     while (!this.disposed) {
       const job = this.jobs.find((candidate) => candidate.direction === 'down' || this.quotaBlocked === null);
@@ -466,9 +492,10 @@ export class FileManager implements FileHooks {
         if (this.disposed) break;
         this.removeJobs(job.nodeId, job.direction);
         this.retryMs = INITIAL_RETRY_MS;
-        this.settleRemoval(job.nodeId);
+        this.uploadFailures.delete(job.nodeId);
       } catch (error: unknown) {
         if (this.disposed) break;
+        if (job.direction === 'up') this.uploadFailures.set(job.nodeId, (this.uploadFailures.get(job.nodeId) ?? 0) + 1);
         if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'quota_exceeded') {
           this.parkQuota(node, error);
         } else if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'file_too_large') {
@@ -481,7 +508,7 @@ export class FileManager implements FileHooks {
             if (disk && disk.sha256 !== refused?.sha256) await this.queueUpload(node.id, disk);
             else if (disk) await this.markTooLarge(node, disk);
           } else await this.markTooLarge(node, stat);
-          this.settleRemoval(job.nodeId);
+          this.uploadFailures.delete(job.nodeId);
         } else {
           if (job.direction === 'up' && error instanceof SyncApiError &&
               (error.kind === 'not_found' || error.kind === 'upload_mismatch')) {
@@ -493,6 +520,7 @@ export class FileManager implements FileHooks {
             }
           }
           this.scheduleRetry();
+          if (job.direction === 'down' && requested?.has(job.nodeId)) throw error;
           break;
         }
       } finally {
@@ -693,7 +721,9 @@ export class FileManager implements FileHooks {
     if (this.disposed || this.retryTimer !== null) return;
     this.retryTimer = this.deps.clock.setTimeout(() => {
       this.retryTimer = null;
-      void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
+      if (!this.started) return;
+      const retry = this.needsReconciliation ? this.start() : this.run(() => this.flushHooks());
+      void retry.catch(() => this.scheduleRetry());
     }, this.retryMs);
     this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
   }
@@ -714,7 +744,7 @@ export class FileManager implements FileHooks {
     }
     if (this.quotaTimer === null) this.quotaTimer = this.deps.clock.setTimeout(() => {
       this.quotaTimer = null;
-      void this.run(async () => { this.unparkQuota(); await this.drain(); }).catch(() => this.scheduleRetry());
+      void this.run(async () => { this.unparkQuota(); if (this.started) await this.drain(); }).catch(() => this.scheduleRetry());
     }, QUOTA_RETRY_MS);
   }
 
@@ -726,16 +756,6 @@ export class FileManager implements FileHooks {
   private clearQuotaTimer(): void {
     if (this.quotaTimer !== null) this.deps.clock.clearTimeout(this.quotaTimer);
     this.quotaTimer = null;
-  }
-
-  private settleRemoval(nodeId: string): void {
-    if (this.uploads.has(nodeId)) return;
-    const waiters = this.removalWaiters.get(nodeId);
-    if (!waiters) return;
-    for (const waiter of waiters) {
-      waiter.resolve();
-    }
-    this.removalWaiters.delete(nodeId);
   }
 }
 

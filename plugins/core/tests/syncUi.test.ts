@@ -558,6 +558,36 @@ describe('sync panel', () => {
       .toContain('The not-synced file list is unavailable.');
   });
 
+  it('shows queued attachment work and quota refusal without claiming sync success', async () => {
+    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(syncStatus({
+      queued: 1, quotaBlocked: { path: 'asset.bin', owner: 'you' },
+    })));
+    await view.onOpen();
+    const text = (view.contentEl as unknown as FakeEl).textContent;
+    expect(text).toContain('1 attachment transfer queued');
+    expect(text).toContain('Your storage is full');
+    expect(text).not.toContain('All supported files are synced');
+    expect(text).not.toContain('No attachment transfers');
+  });
+
+  it('both panel download controls report failure and re-enable themselves', async () => {
+    const failure = async () => { throw new Error('private path'); };
+    const view = new SyncView({} as WorkspaceLeaf, boundViewHost(syncStatus({
+      notDownloaded: [{ nodeId: NODE_ID, path: 'private.bin', size: 25 }],
+    }), { downloadFile: failure, downloadAllFiles: failure }));
+    await view.onOpen();
+    const section = (view.contentEl as unknown as FakeEl).find('akashic-sync-not-downloaded')!;
+    for (const row of section.settings) {
+      const button = row.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+      await expect(button.handler()).resolves.toBeUndefined();
+      expect(button.disabled).toBe(false);
+    }
+    expect((Notice as unknown as { messages: string[] }).messages.slice(-2)).toEqual([
+      'The file could not be downloaded. Try again from the Sync panel.',
+      'The file could not be downloaded. Try again from the Sync panel.',
+    ]);
+  });
+
   it('lists not-downloaded files with Download and Download all', async () => {
     const downloadFile = vi.fn(async () => undefined);
     const downloadAllFiles = vi.fn(async () => undefined);

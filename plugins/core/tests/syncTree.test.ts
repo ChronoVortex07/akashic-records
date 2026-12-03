@@ -1420,6 +1420,33 @@ describe('TreeSync file nodes', () => {
     expect(files.removed).toEqual([NOTE_ID]);
   });
 
+  it('a local-only preservation journal survives a crash and stays excluded after restart', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [fileNode()] });
+    const adapter = new MemoryVault({ 'scan.pdf': 'unsent' });
+    const api = fileApi();
+    let tree = makeTree(api, store, adapter).tree;
+    await tree.start();
+    const rename = adapter.rename.bind(adapter);
+    adapter.rename = async (from, to) => { await rename(from, to); throw new Error('crash after rename'); };
+    await expect(tree.splitOccupiedFile(NOTE_ID, true)).rejects.toThrow('crash after rename');
+    tree.dispose();
+    adapter.rename = rename;
+    tree = makeTree(api, store, adapter).tree;
+    await tree.start();
+    const copy = 'scan (from Phone).pdf';
+    await tree.onLocalChange({ type: 'rename', oldPath: 'scan.pdf', path: copy, kind: 'file' });
+    await tree.applyRemotePage([{ seq: 1, kind: 'node.removed', node_id: NOTE_ID, node: null }], false, 1);
+    await tree.onLocalChange({ type: 'modify', path: copy, kind: 'file' });
+    await tree.adoptUntrackedFiles();
+    expect(await adapter.readText(copy)).toBe('unsent');
+    expect(await store.unsyncable()).toMatchObject([{ path: copy, reason: 'preserved-local' }]);
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.queued()).toEqual([]);
+    expect(api.applyOps).not.toHaveBeenCalled();
+    tree.dispose();
+  });
+
   it('splitting an occupied file never renames the server node and consumes its vault event exactly once', async () => {
     const store = await makeStore();
     await store.mutate({ putNodes: [fileNode()] });
@@ -1859,6 +1886,46 @@ describe('TreeSync file adoption recovery', () => {
       .toMatchObject({ name: server.name, path: renamedPath, parentId: server.parent_id });
     expect(sent.filter((op) => op.node_id === NOTE_ID)).toHaveLength(move ? 2 : 1);
     expect(await adapter.readText(renamedPath)).toBe('data');
+  });
+
+  it.each([false, true])('name-taken file recovery consumes a delayed rename receipt (crash=%s)', async (crash) => {
+    const store = await makeStore();
+    const adapter = new MemoryVault({ 'scan.pdf': 'local bytes' });
+    const server = fileView();
+    const serverNodes = new Map([[server.id, server]]);
+    const sent: TreeOp[] = [];
+    const api: TreeApi = {
+      getTree: async () => ({ seq: 1, nodes: [...serverNodes.values()] }),
+      applyOps: async (_vault, ops) => ({ results: ops.map((op): OpResult => {
+        sent.push(op);
+        const collision = [...serverNodes.values()].find((node) => node.name === op.name && node.id !== op.node_id);
+        if (collision) return { op_id: op.op_id, status: 'name_taken', node: collision };
+        const result = okFor(op);
+        if (result.node) serverNodes.set(result.node.id, result.node);
+        return result;
+      }) }),
+    };
+    const rename = adapter.rename.bind(adapter);
+    let crashed = false;
+    adapter.rename = async (from, to) => {
+      await rename(from, to);
+      if (crash && !crashed) { crashed = true; throw new Error('crash after rename'); }
+    };
+    let tree = makeTree(api, store, adapter).tree;
+    if (crash) {
+      await tree.adoptUntrackedFiles().catch(() => undefined);
+      tree.dispose();
+      tree = makeTree(api, store, adapter).tree;
+      await tree.start();
+    } else await tree.adoptUntrackedFiles();
+    const before = sent.length;
+    await tree.onLocalChange({ type: 'rename', oldPath: 'scan.pdf', path: 'scan (from Phone).pdf', kind: 'file' });
+    expect(sent.slice(before)).toEqual([]);
+    expect(serverNodes.get(server.id)?.name).toBe('scan.pdf');
+    expect((await store.nodes()).map((node) => node.path).sort()).toEqual(['scan (from Phone).pdf', 'scan.pdf']);
+    expect(await adapter.readText('scan (from Phone).pdf')).toBe('local bytes');
+    expect(await store.queued()).toEqual([]);
+    tree.dispose();
   });
 
   it.each(['identical', 'empty', 'different'] as const)('reconciles a simultaneous file create when the server file is %s', async (mode) => {

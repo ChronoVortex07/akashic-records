@@ -7,7 +7,7 @@ import { newId, TEXT_KEY } from '@akashic-records/sync-shared';
 import { IDBFactory } from 'fake-indexeddb';
 import { Notice } from 'obsidian';
 import type * as Y from 'yjs';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { SignInFlow } from '../../src/account/signin';
 import { SessionManager, type SecretStore } from '../../src/account/session';
@@ -20,7 +20,10 @@ import type { NodeView, StartUploadResponse } from '../../src/sync/contract';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
 import { sha256Bytes } from '../../src/sync/hash';
-import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
+import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../../src/sync/store';
+import { deferred } from '../helpers';
+import { seedLegacyStore } from '../legacyStore';
+import { TreeSync } from '../../src/sync/tree';
 import { MemoryVault } from '../memoryVault';
 
 const URL_ = process.env.KAPI_E2E_URL;
@@ -130,6 +133,7 @@ interface Fixture {
 }
 
 interface RuntimeOptions {
+  legacy?: { nodes: LocalNode[]; cursor: number };
   isMobile?: boolean;
   mobileDownloadMb?: () => number | null;
 }
@@ -364,7 +368,7 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     expect((await fileNode(fixture.b, path))?.content?.sha256).toBe(originalHash);
   }, TEST_TIMEOUT);
 
-  it('an upload over quota is refused with the owner named and notes keep syncing', async () => {
+  it('quota refusal keeps notes live and resume uploads after quota restoration', async () => {
     const fixture = await createFixture({ note: 'notes remain live' });
     const note = (await fixture.a.auth.api.getTree(fixture.a.binding.vaultId)).nodes
       .find((node) => node.kind === 'note' && node.name === 'Shared.md');
@@ -380,8 +384,9 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     fixture.a.auth.uploadStartResponses.length = 0;
     noticeMessages().length = 0;
     const path = 'over-quota.bin';
+    const data = patternedBytes(1024, 53);
     try {
-      await fixture.a.vault.writeBinary(path, patternedBytes(1024, 53));
+      await fixture.a.vault.writeBinary(path, data);
       await waitFor(
         () => fixture.a.auth.uploadStartResponses.some(({ status }) => status === 409),
         'upload start did not return the quota refusal contract',
@@ -413,34 +418,102 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
         'note edits stopped while the attachment upload was over quota',
       );
       expect(docText(bDoc)).toBe('notes remain live after refusal');
+      // RED state: the eventual recovery assertion fails while storage is refused.
+      await expect(assertFileDelivered(fixture.b, path, data)).rejects.toThrow();
+      await setOwnerQuota(OWNER_QUOTA_GIB);
+      quotaReduced = false;
+      await fixture.a.engine.onResume();
+      await waitForFile(fixture.b, path, data);
+      await waitFor(() => fixture.a.engine.getStatus().files.quotaBlocked === null &&
+        fixture.a.engine.getStatus().files.queued === 0 && fixture.a.engine.getStatus().files.transfer === null,
+      'quota recovery did not clear blocked work');
+      await assertFileDelivered(fixture.b, path, data);
+      expect(await fixture.a.store.transfers()).toEqual([]);
+      expect((await waitForCommittedFile(fixture.a, path)).content?.sha256).toBe(await sha256Bytes(data));
     } finally {
       await setOwnerQuota(OWNER_QUOTA_GIB);
       quotaReduced = false;
     }
   }, TEST_TIMEOUT);
 
-  it('two upgraded devices with identical attachments create no copies', async () => {
+  it('two seeded v5 devices converge while B meets A before its first content commit', async () => {
     const path = 'already-present.epub';
     const data = patternedBytes(32 * 1024, 67);
-    const fixture = await createFixture({
-      aFiles: { [path]: data },
-      bFiles: { [path]: data },
+    const vaultId = newId();
+    const created = await deviceA.api.createVault(vaultId, 'Legacy file devices');
+    const binding: Binding = {
+      serviceUrl: URL_!, vaultId, vaultName: created.vault.name,
+      userId: deviceA.capabilities.auth.user.id, boundAt: 1,
+    };
+    const aVault = new MemoryVault();
+    const bVault = new MemoryVault();
+    await aVault.writeBinary(path, data);
+    await bVault.writeBinary(path, data);
+    const held = deferred<void>();
+    const reached = deferred<void>();
+    const originalStart = deviceA.api.startUpload.bind(deviceA.api);
+    const start = vi.spyOn(deviceA.api, 'startUpload').mockImplementation(async (...args) => {
+      reached.resolve();
+      await held.promise;
+      return originalStart(...args);
     });
-    await waitForFile(fixture.a, path, data);
-    await waitForFile(fixture.b, path, data);
-
-    const tree = await fixture.a.auth.api.getTree(fixture.a.binding.vaultId);
-    const files = tree.nodes.filter((node) => node.kind === 'file');
-    const versions = await fixture.a.auth.api.listFileVersions(files[0]!.id);
-    expect(files).toHaveLength(1);
-    expect(versions.versions).toHaveLength(1);
-    expect(fixture.b.engine.getStatus().filesSummary)
-      .toBe('1 attachments matched, 0 uploaded, 0 kept beside');
-    for (const runtime of [fixture.a, fixture.b]) {
-      const paths = (await runtime.vault.list()).map(({ path: entryPath }) => entryPath);
-      expect(paths.filter((entryPath) => /\(from /i.test(entryPath))).toEqual([]);
-      expect(paths.filter((entryPath) => entryPath === path)).toHaveLength(1);
+    try {
+      const a = await bindRuntime(deviceA, aVault, binding, new IDBFactory(), { legacy: { nodes: [], cursor: 0 } });
+      await reached.promise;
+      const before = await deviceA.api.getTree(vaultId);
+      expect(before.nodes).toHaveLength(1);
+      const pending = before.nodes[0]!;
+      expect(pending.content).toBeNull();
+      expect((await deviceA.api.listFileVersions(pending.id)).versions).toHaveLength(0);
+      // B's 2A store has already consumed A's contentless node, with the same bytes on disk.
+      const b = await bindRuntime(deviceB, bVault, binding, new IDBFactory(), { legacy: {
+        nodes: [legacyFileNode(pending, path)], cursor: before.seq,
+      } });
+      const committed = await waitForCommittedFile(b, path);
+      expect(committed.id).toBe(pending.id);
+      held.resolve();
+      await waitFor(async () => (await a.store.fileStates()).some((state) => state.status === 'synced') &&
+        (await b.store.fileStates()).some((state) => state.status === 'synced') &&
+        (await a.store.transfers()).length === 0 && (await b.store.transfers()).length === 0,
+      'upgraded devices did not finish their shared attachment');
+      const tree = await deviceA.api.getTree(vaultId);
+      expect(tree.nodes).toHaveLength(1);
+      expect((await deviceA.api.listFileVersions(pending.id)).versions).toHaveLength(1);
+      for (const runtime of [a, b]) {
+        await assertFileDelivered(runtime, path, data);
+        expect((await runtime.vault.list()).map((entry) => entry.path)).toEqual([path]);
+        expect(await runtime.store.filesReconciledAt()).not.toBeNull();
+        expect(await runtime.store.getBinding()).toEqual(binding);
+      }
+    } finally {
+      held.resolve();
+      start.mockRestore();
     }
+  }, TEST_TIMEOUT);
+
+  it('a consumed v5 attachment fails without relisting and downloads after the real upgrade', async () => {
+    const path = 'consumed-by-2a.bin';
+    const data = patternedBytes(1024, 71);
+    const fixture = await createFixture({ aFiles: { [path]: data } });
+    const committed = await waitForCommittedFile(fixture.a, path);
+    await fixture.b.engine.stop();
+    const snapshot = await deviceA.api.getTree(fixture.a.binding.vaultId);
+    const legacy = { nodes: [legacyFileNode(committed, path)], cursor: snapshot.seq };
+    // Executable RED control: restore the pre-fix omission against the real service.
+    const noRelist = vi.spyOn(TreeSync.prototype, 'relist').mockResolvedValue();
+    let old: Runtime | undefined;
+    try {
+      old = await bindRuntime(deviceB, new MemoryVault(), fixture.a.binding, new IDBFactory(), { legacy });
+      await expect(assertFileDelivered(old, path, data)).rejects.toThrow();
+      expect(old.engine.getStatus().files.notDownloaded).toEqual([]);
+    } finally {
+      noRelist.mockRestore();
+      await old?.engine.stop();
+    }
+    const upgraded = await bindRuntime(deviceB, new MemoryVault(), fixture.a.binding, new IDBFactory(), { legacy });
+    await waitForFile(upgraded, path, data);
+    await assertFileDelivered(upgraded, path, data);
+    expect((await deviceA.api.listFileVersions(committed.id)).versions).toHaveLength(1);
   }, TEST_TIMEOUT);
 });
 
@@ -543,6 +616,7 @@ async function bindRuntime(
   idb: IDBFactory,
   options: RuntimeOptions = {},
 ): Promise<Runtime> {
+  if (options.legacy) await seedLegacyStore(idb, 'akashic-files-e2e', binding, options.legacy.nodes, options.legacy.cursor);
   const store = await openLocalStore('akashic-files-e2e', idb);
   const engine = new SyncEngine({
     api: auth.api,
@@ -564,6 +638,13 @@ async function bindRuntime(
   });
   const runtime = { auth, vault, store, engine, binding };
   runtimes.push(runtime);
+  if (options.legacy) {
+    expect(await store.getBinding()).toEqual(binding);
+    expect(await store.cursor()).toBe(options.legacy.cursor);
+    expect(await store.filesReconciledAt()).toBeNull();
+    await engine.start(binding);
+    return runtime;
+  }
   const plan = planBinding(
     await inventoryLocalNotes(vault),
     await auth.api.getTree(binding.vaultId),
@@ -695,4 +776,14 @@ function locationOf(response: Response): string {
   const location = response.headers.get('location');
   if (location === null) throw new Error('Expected a redirect Location header');
   return location;
+}
+
+function legacyFileNode(node: NodeView, path: string): LocalNode {
+  return { id: node.id, parentId: node.parent_id, name: node.name, kind: 'file',
+    revision: node.revision, path, syncedSha256: null, mtime: 0, size: 0 };
+}
+
+async function assertFileDelivered(runtime: Runtime, path: string, data: Uint8Array): Promise<void> {
+  expect(await runtime.vault.stat(path)).not.toBeNull();
+  expect(await runtime.vault.readBinary(path)).toEqual(data);
 }

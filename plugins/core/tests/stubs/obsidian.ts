@@ -574,6 +574,9 @@ export class Plugin {
     public manifest: Record<string, unknown>,
   ) {
     const workspace = this.app.workspace;
+    if (workspace !== null && typeof workspace === 'object' && !('getLeavesOfType' in workspace)) {
+      (workspace as { getLeavesOfType: () => unknown[] }).getLeavesOfType = () => [];
+    }
     if (workspace !== null && typeof workspace === 'object' && !('updateOptions' in workspace)) {
       (workspace as { updateOptions: () => void }).updateOptions = () => {};
     }

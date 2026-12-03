@@ -150,7 +150,7 @@ export class TreeSync {
   }
 
   /** Preserves disk bytes without changing the tracked server node's placement. */
-  async splitOccupiedFile(nodeId: string): Promise<string | null> {
+  async splitOccupiedFile(nodeId: string, localOnly = false): Promise<string | null> {
     await this.ensureReady();
     const local = this.localNodes.get(nodeId);
     if (local?.kind !== 'file' || await this.adapter.stat(local.path) === null) return null;
@@ -167,9 +167,9 @@ export class TreeSync {
         size: local.contentSize ?? 0,
         seq: local.contentSeq ?? 0,
       },
-    }, local.path);
+    }, local.path, undefined, localOnly);
     // FileManager may call this from a removal inside runFlush; never await that flush recursively.
-    this.scheduleRetry();
+    if (!localOnly) this.scheduleRetry();
     return copyPath;
   }
 
@@ -196,6 +196,15 @@ export class TreeSync {
 
     const previousPath = change.type === 'rename' ? change.oldPath : change.path;
     const tooLarge = this.unsyncableByPath.get(previousPath);
+    if (tooLarge?.reason === 'preserved-local') {
+      if (change.type === 'delete' || change.type === 'rename') {
+        const moved = change.type === 'rename' ? { ...tooLarge, path: change.path } : null;
+        await this.store.mutate({ deleteUnsyncablePaths: [previousPath], putUnsyncable: moved ? [moved] : [] });
+        this.unsyncableByPath.delete(previousPath);
+        if (moved) this.unsyncableByPath.set(moved.path, moved);
+      }
+      return;
+    }
     if (tooLarge?.reason === 'too-large' && this.index.byPath(previousPath) === null) {
       if (change.type === 'delete') {
         await this.store.mutate({ deleteUnsyncablePaths: [previousPath] });
@@ -905,7 +914,9 @@ export class TreeSync {
       afterAwait?.('conflict-tree-name-target-checked');
       if (target === null) {
         if (source === null) throw new Error(`Could not recover conflict note: ${pending.fromPath}`);
-        await this.adapter.rename(pending.fromPath, local.path);
+        if (local.kind === 'file') {
+          await this.renameFileWithReceipt(`name-taken:${active.op_id}`, pending.fromPath, local.path);
+        } else await this.adapter.rename(pending.fromPath, local.path);
         afterAwait?.('conflict-tree-name-local-renamed');
       } else if (source !== null) {
         throw new Error(`Conflict-copy path became occupied: ${local.path}`);
@@ -1007,7 +1018,9 @@ export class TreeSync {
       afterAwait?.('operation-collision-target-checked');
       if (target === null) {
         if (source === null) throw new Error(`Could not recover local item: ${pending.fromPath}`);
-        await this.adapter.rename(pending.fromPath, local.path);
+        if (local.kind === 'file') {
+          await this.renameFileWithReceipt(`name-taken:${active.op_id}`, pending.fromPath, local.path);
+        } else await this.adapter.rename(pending.fromPath, local.path);
         afterAwait?.('operation-collision-local-renamed');
       } else if (source !== null) {
         throw new Error(`Conflict-copy path became occupied: ${local.path}`);
@@ -1326,6 +1339,7 @@ export class TreeSync {
     node: NodeView,
     path: string,
     deferredKey?: string,
+    localOnly = false,
   ): Promise<string> {
     const reservedPaths = [...this.localNodes.values()].map((local) => local.path);
     const reserved = new Set(reservedPaths.map(pathKey));
@@ -1346,6 +1360,7 @@ export class TreeSync {
       node: { ...node },
       conflictPath,
       conflictNodeId: newId(),
+      ...(localOnly ? { localOnly: true } : {}),
       deviceLabel: this.deviceName,
       reservedPaths,
       ordinal,
@@ -1384,7 +1399,13 @@ export class TreeSync {
     }
 
     if (journal.stage === 'local-renamed') {
-      if (!this.localNodes.has(journal.conflictNodeId)) {
+      if (journal.localOnly) {
+        const record: UnsyncableRecord = {
+          path: journal.conflictPath, nodeId: journal.conflictNodeId, kind: 'file', reason: 'preserved-local',
+        };
+        await this.store.mutate({ putUnsyncable: [record] });
+        this.unsyncableByPath.set(record.path, record);
+      } else if (!this.localNodes.has(journal.conflictNodeId)) {
         const linked = await this.createLocal(journal.conflictPath, journal.node.kind, {
           nodeId: journal.conflictNodeId,
         });
@@ -1429,19 +1450,23 @@ export class TreeSync {
   }
 
   private async renameFileForSplit(journal: RemoteConflictJournal): Promise<void> {
+    await this.renameFileWithReceipt(`${journal.id}:rename:${journal.conflictNodeId}`, journal.path, journal.conflictPath);
+  }
+
+  private async renameFileWithReceipt(id: string, from: string, to: string): Promise<void> {
     // A separate row lets recovery advance/delete the work journal without restoring a
     // consumed event or forgetting an event that arrives after the work has completed.
     const receipt: BindingJournalEntry = {
-      id: `${journal.id}:rename:${journal.conflictNodeId}`,
+      id,
       vaultId: this.vaultId,
       action: 'remote', stage: 'done', kind: 'file',
-      path: journal.path, conflictPath: journal.conflictPath,
+      path: from, conflictPath: to,
       pendingFileRename: true,
     };
     await this.store.mutate({ putBindingJournal: [receipt] });
     this.expectedFileRenames.set(receipt.id, receipt);
     // Keep the receipt on failure: rename may have reached disk before rejecting.
-    await this.adapter.rename(journal.path, journal.conflictPath);
+    await this.adapter.rename(from, to);
   }
 
   private async removeTrackedEntries(nodeId: string): Promise<Set<string>> {
@@ -1719,7 +1744,7 @@ export class TreeSync {
   private unsyncableAt(path: string): UnsyncableRecord | null {
     const identity = pathIdentity(path);
     return [...this.unsyncableByPath.values()].find((record) =>
-      record.reason === 'invalid_name' && pathIdentity(record.path) === identity) ?? null;
+      (record.reason === 'invalid_name' || record.reason === 'preserved-local') && pathIdentity(record.path) === identity) ?? null;
   }
 
   private scheduleRetry(): void {
