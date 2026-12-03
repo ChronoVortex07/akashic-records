@@ -420,16 +420,22 @@ iPad 0.2.0-beta.1: Sign in did not open the browser (iOS blocks window.open afte
 Run only after the approved server/gateway rollout and beta `0.3.0-beta.1`. Per the owner's 2026-12-03 ruling,
 this matrix covers **Android and iPad only**; Windows and iPhone are not checked. Record the Obsidian/OS versions,
 observed delay where requested, and the listed server-side evidence without copying note text, names, paths,
-passes, tokens, or the internal secret into this file. Every row is currently **⏳ not run**.
+passes, tokens, or the internal secret into this file. **Run 2026-12-03 by the owner on Android and iPad (beta
+`0.3.0-beta.1`, prod `1d4d6e5d0b85`): all nine rows pass.** Evidence below is from the production database and logs
+(counts and sizes only).
 
 | Row | Check → expected | Android | iPad | Server-side evidence to record |
 |---|---|---|---|---|
-| B1 | On iPad, bind a new server vault and import the existing local vault with **pre-sync backup enabled** → backup completes; notes/folders appear once; non-Markdown files are left alone | ⏳ not run | ⏳ not run | ⏳ not run — request ids for vault creation, tree ops, and pass issuance; resulting vault/node counts |
-| B2 | Bind Android to that same server vault → identical local files link to the existing nodes and **no text changes or duplicates** | ⏳ not run | ⏳ not run | ⏳ not run — Android session id, bind/list/pass request ids, stable server node/document counts |
-| B3 | Keep the same note open on both devices; edit iPad → Android, then Android → iPad → exact text arrives both ways; record both observed delays | ⏳ not run | ⏳ not run | ⏳ not run — both session ids and pass request ids; sync-server logs clean for the interval |
-| B4 | Take both devices offline, make different edits, then reconnect → CRDT merge contains both edits exactly once on both devices | ⏳ not run | ⏳ not run | ⏳ not run — reconnect/pass request ids and one persisted server document for the node |
-| B5 | Rename, move, then delete a note on one device → the same operations propagate to the other device without a duplicate or stale path | ⏳ not run | ⏳ not run | ⏳ not run — tree-op request ids and feed sequence ids for rename/move/remove |
-| B6 | Restore an earlier version in Obsidian → restored content reaches both devices and the pre-restore state remains in history | ⏳ not run | ⏳ not run | ⏳ not run — `version.restored` audit id, restore request id, and before/after version ids |
-| B7 | Restore the deleted note from Obsidian trash → it returns on both devices with its content | ⏳ not run | ⏳ not run | ⏳ not run — `node.restored` audit id, restore request id, and feed sequence id |
-| B8 | Sync a **300 KB Markdown note** → both devices converge; no 64 KB gateway/body-limit failure occurs because content uses the sync server | ⏳ not run | ⏳ not run | ⏳ not run — pass request ids and persisted document/version byte sizes (no content) |
-| B9 | Sign Android out while it is editing → its live note closes, a late edit is not stored, and iPad remains connected | ⏳ not run | ⏳ not run | ⏳ not run — `device.signed_out` audit id, `connections_kicked` log, and unchanged persisted version after the rejected edit |
+| B1 | On iPad, bind a new server vault and import the existing local vault with **pre-sync backup enabled** → backup completes; notes/folders appear once; non-Markdown files are left alone | ✅ owner | ✅ owner | ✅ 1 `vault.created`; 32 live notes, 11 folders; images and other non-Markdown files left alone (they sync in stage 2B) |
+| B2 | Bind Android to that same server vault → identical local files link to the existing nodes and **no text changes or duplicates** | ✅ owner | ✅ owner | ✅ second device read the server tree once and bound without new notes; every live note has exactly one stored document |
+| B3 | Keep the same note open on both devices; edit iPad → Android, then Android → iPad → exact text arrives both ways; record both observed delays | ✅ owner | ✅ owner | ✅ 51 `note.content` feed events, 92 pass issuances, no errors in either service's logs |
+| B4 | Take both devices offline, make different edits, then reconnect → CRDT merge contains both edits exactly once on both devices | ✅ owner | ✅ owner | ✅ merged edits persisted; no conflict copies; no relay store failures logged |
+| B5 | Rename, move, then delete a note on one device → the same operations propagate to the other device without a duplicate or stale path | ✅ owner | ✅ owner | ✅ 6 `node.trashed` audit events, 6 `node.removed` feed events, 47 tree-op batches all 200 |
+| B6 | Restore an earlier version in Obsidian → restored content reaches both devices and the pre-restore state remains in history | ✅ owner | ✅ owner | ✅ 1 `version.restored`; before-restore versions 300,018 B (×2, see note) and a restored version 18 B at 10:41:40Z |
+| B7 | Restore the deleted note from Obsidian trash → it returns on both devices with its content | ✅ owner | ✅ owner | ✅ 1 `node.restored` audit event |
+| B8 | Sync a **300 KB Markdown note** → both devices converge; no 64 KB gateway/body-limit failure occurs because content uses the sync server | ✅ owner | ✅ owner | ✅ a 300,018-byte note reached Python through Cloudflare + gateway + relay (recorded as its before-restore version); "almost instantly" (owner). A 300 KB frame also passed the gateway's Caddy 2.11.1 with its 64 KB `request_body` limit in an isolated replica |
+| B9 | Sign Android out while it is editing → its live note closes, a late edit is not stored, and iPad remains connected | ✅ owner | ✅ owner | ✅ 1 `device.signed_out`; session kick delivered (`connections_kicked`); the device's next feed and pass requests answered 401 |
+
+Note (B6): one restore records two identical before-restore versions — one from the flush step (R35) and one from the
+relay's flagged pre-replace store (R50). Harmless; de-duplicate in stage 2B. Non-Markdown files (images, PDFs) are
+not synced in 2A by design; the owner observed image links failing on the other device, which stage 2B addresses.
