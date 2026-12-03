@@ -836,6 +836,7 @@ function storeWithOverrides(
   overrides: Partial<Pick<LocalStore, 'appendUpdate' | 'updates' | 'compact'>>,
 ): LocalStore {
   return {
+    close: () => store.close(),
     getBinding: () => store.getBinding(),
     setBinding: (binding) => store.setBinding(binding),
     nodes: () => store.nodes(),

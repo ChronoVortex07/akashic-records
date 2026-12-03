@@ -6,6 +6,7 @@ import AkashicRecordsPlugin from '../src/main';
 import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
+import * as syncStore from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
@@ -149,6 +150,46 @@ describe('plugin account wiring', () => {
     plugin.onunload();
 
     expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('closes the sync store only after the engine drain settles on unload', async () => {
+    const { plugin, secrets } = setup();
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
+      v: 1,
+      base_url: BASE,
+      refresh_token: 'refresh-token',
+      device_session_id: '11111111111111111111111111111111',
+      user: USER,
+      device_name: 'Linux desktop',
+    }));
+    await plugin.onload();
+    const stopping = deferred<void>();
+    vi.spyOn(plugin.syncEngine!, 'stop').mockReturnValue(stopping.promise);
+    const close = vi.spyOn(plugin.syncStore, 'close');
+
+    plugin.onunload();
+    await flush();
+    expect(close).not.toHaveBeenCalled();
+
+    stopping.resolve();
+    await flush();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('closes a store that finishes opening after unload', async () => {
+    const { plugin } = setup();
+    const store = await syncStore.openLocalStore('akashic-records-sync:pending-open', new IDBFactory());
+    const close = vi.spyOn(store, 'close');
+    const opening = deferred<syncStore.LocalStore>();
+    vi.spyOn(syncStore, 'openLocalStore').mockReturnValue(opening.promise);
+
+    const loading = plugin.onload();
+    await flush();
+    plugin.onunload();
+    opening.resolve(store);
+    await loading;
+
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it.each(['command', 'settings'] as const)(

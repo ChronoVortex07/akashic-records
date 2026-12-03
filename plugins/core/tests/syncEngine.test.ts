@@ -9,6 +9,7 @@ import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
+import { deferred } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const NOTE_ID = '11111111111111111111111111111111';
@@ -33,13 +34,81 @@ describe('SyncEngine lifecycle', () => {
     await fixture.engine.start(binding(fixture.server));
     await fixture.engine.attach(NOTE_ID, 'live');
 
-    await fixture.engine.stop();
+    const stopping = fixture.engine.stop();
+    const lookupAfterStop = fixture.engine.nodeIdForPath('Note.md');
+    await expect(lookupAfterStop).resolves.toBeNull();
+    await stopping;
     fixture.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
 
     expect(await vaultTexts(fixture.vault)).toEqual(before);
     expect(fixture.feedSockets[0]?.closes).toEqual([{ code: 1000, reason: 'stopped' }]);
     expect(fixture.engine.getStatus().state).toBe('signed-out');
     await expect(fixture.engine.attach(NOTE_ID, 'live')).rejects.toThrow('not running');
+  });
+
+  it.each(['preview mode', 'a source editor whose explicit bind is delayed'])(
+    'never writes through processText while a note is workspace-open in %s',
+    async (mode) => {
+      const fixture = await makeFixture({
+        openPaths: ['Note.md'],
+        getFeed: async (_vaultId, after) => after === 0 ? {
+          events: [{ seq: 1, kind: 'note.content', node_id: NOTE_ID, node: null }],
+          last_seq: 1,
+          reset: false,
+        } : { events: [], last_seq: after, reset: false },
+      });
+      await fixture.server.replaceText(NOTE_ID, 'hello remote');
+      if (mode.includes('source editor')) await fixture.vault.writeText('Note.md', 'hello local');
+      const processText = vi.spyOn(fixture.vault, 'processText');
+
+      await fixture.engine.start(binding(fixture.server));
+
+      expect(processText).not.toHaveBeenCalled();
+      if (mode.includes('source editor')) await fixture.engine.attach(NOTE_ID, 'live');
+      expect(processText).not.toHaveBeenCalled();
+    },
+  );
+
+  it('drains an in-flight socket feed page before sign-out completes', async () => {
+    const renameStarted = deferred<void>();
+    const releaseRename = deferred<void>();
+    let pageAvailable = false;
+    const fixture = await makeFixture({
+      getFeed: async (_vaultId, after) => pageAvailable && after === 0 ? {
+        events: [{
+          seq: 1,
+          kind: 'node.upsert',
+          node_id: NOTE_ID,
+          node: { ...nodeView(), name: 'Renamed.md', revision: 2 },
+        }],
+        last_seq: 1,
+        reset: false,
+      } : { events: [], last_seq: after, reset: false },
+    });
+    const rename = fixture.vault.rename.bind(fixture.vault);
+    vi.spyOn(fixture.vault, 'rename').mockImplementation(async (from, to) => {
+      if (to === 'Renamed.md') {
+        renameStarted.resolve();
+        await releaseRename.promise;
+      }
+      await rename(from, to);
+    });
+    await fixture.engine.start(binding(fixture.server));
+    pageAvailable = true;
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 1 }) });
+    await renameStarted.promise;
+
+    const stopping = fixture.engine.stop();
+    const stateBeforeRelease = await Promise.race([
+      stopping.then(() => 'stopped' as const),
+      new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 20)),
+    ]);
+    releaseRename.resolve();
+    await stopping;
+    expect(stateBeforeRelease).toBe('pending');
+    expect(await fixture.durableStore.cursor()).toBe(1);
+    expect(await fixture.vault.stat('Renamed.md')).not.toBeNull();
+    expect(fixture.engine.getStatus().state).toBe('signed-out');
   });
 
   it('onResume reconnects the feed and the shared socket', async () => {
@@ -78,30 +147,46 @@ class FeedSocket implements WebSocketLike {
 interface Fixture {
   server: TestServer;
   store: LocalStore;
+  durableStore: LocalStore;
   vault: MemoryVault;
   engine: SyncEngine;
   feedSockets: FeedSocket[];
   docSockets: HocuspocusProviderWebsocket[];
 }
 
-async function makeFixture(): Promise<Fixture> {
+interface FixtureOptions {
+  openPaths?: string[];
+  getFeed?: SyncEngineApi['getFeed'];
+  wrapStore?: (store: LocalStore) => LocalStore;
+}
+
+async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const server = await startTestServer();
   runningServers.push(server);
   const initial = new Y.Doc();
   initial.getText('content').insert(0, 'hello');
   server.kapi.documents.set(NOTE_ID, Y.encodeStateAsUpdate(initial));
   initial.destroy();
-  const store = await openLocalStore(`sync-engine-${databaseSequence++}`, new IDBFactory());
+  const durableStore = await openLocalStore(`sync-engine-${databaseSequence++}`, new IDBFactory());
   const vault = new MemoryVault({ 'Note.md': 'hello' });
-  await putNote(store, vault);
+  await putNote(durableStore, vault);
+  const store = options.wrapStore?.(durableStore) ?? durableStore;
   const feedSockets: FeedSocket[] = [];
   const docSockets: HocuspocusProviderWebsocket[] = [];
+  const api = apiFor(server);
+  if (options.getFeed !== undefined) api.getFeed = options.getFeed;
   const engine = new SyncEngine({
-    api: apiFor(server),
+    api,
     store,
     adapter: vault,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
+    ...(options.openPaths === undefined ? {} : {
+      openNotes: {
+        current: () => options.openPaths ?? [],
+        onChange: () => () => undefined,
+      },
+    }),
     openFeedSocket: () => {
       const socket = new FeedSocket();
       feedSockets.push(socket);
@@ -122,7 +207,7 @@ async function makeFixture(): Promise<Fixture> {
     },
   });
   runningEngines.push(engine);
-  return { server, store, vault, engine, feedSockets, docSockets };
+  return { server, store, durableStore, vault, engine, feedSockets, docSockets };
 }
 
 function apiFor(server: TestServer): SyncEngineApi {

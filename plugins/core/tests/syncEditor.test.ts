@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 
+import { history, historyKeymap } from '@codemirror/commands';
 import { EditorState, type Extension } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { EditorView, keymap } from '@codemirror/view';
 import {
   HocuspocusProviderWebsocket,
 } from '@hocuspocus/provider';
@@ -9,7 +10,6 @@ import { startTestServer, type TestServer } from '@akashic-records/sync-server/t
 import { IDBFactory } from 'fake-indexeddb';
 import { editorInfoField } from 'obsidian';
 import { Awareness } from 'y-protocols/awareness';
-import { yUndoManagerKeymap } from 'y-codemirror.next';
 import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -19,9 +19,12 @@ import { syncEditorExtension, type EditorSyncEngine } from '../src/sync/editor';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
+import { deferred } from './helpers';
 import { MemoryVault } from './memoryVault';
+import { setEditorInfoEffect } from './stubs/obsidian';
 
 const NOTE_ID = '10101010101010101010101010101010';
+const OTHER_NOTE_ID = '11111111111111111111111111111111';
 const VAULT_ID = '20202020202020202020202020202020';
 const USER_ID = '30303030303030303030303030303030';
 const SESSION_ID = '40404040404040404040404040404040';
@@ -60,9 +63,108 @@ describe('syncEditorExtension', () => {
     view.destroy();
   });
 
+  it('attaches first and preserves typing while attach and ingest are deferred', async () => {
+    const fixture = fakeEditorEngine('hello');
+    const attached = deferred<Y.Doc>();
+    const firstIngest = deferred<void>();
+    const order: string[] = [];
+    let ingestCount = 0;
+    fixture.engine.attach.mockImplementation(async () => {
+      order.push('attach');
+      return attached.promise;
+    });
+    fixture.engine.ingestDisk.mockImplementation(async (_nodeId: string, text: string) => {
+      order.push(`ingest:${text}`);
+      ingestCount++;
+      if (ingestCount === 1) await firstIngest.promise;
+      replaceText(fixture.document, text);
+    });
+    const view = editorView('hello', fixture.engine);
+    await waitFor(() => fixture.engine.attach.mock.calls.length === 1, 'attach did not begin');
+
+    view.dispatch({ changes: { from: 5, insert: '!' }, userEvent: 'input.type' });
+    attached.resolve(fixture.document);
+    await waitFor(() => fixture.engine.ingestDisk.mock.calls.length === 1, 'ingest did not begin');
+    view.dispatch({ changes: { from: 6, insert: '?' }, userEvent: 'input.type' });
+    firstIngest.resolve();
+
+    await waitFor(() => fixture.engine.ingestDisk.mock.calls.length === 2, 'changed editor was not re-ingested');
+    await waitFor(() => view.state.doc.toString() === 'hello!?', 'typing was removed during binding');
+    expect(order).toEqual(['attach', 'ingest:hello!', 'ingest:hello!?']);
+    expect(fixture.document.getText('content').toString()).toBe('hello!?');
+    view.destroy();
+  });
+
+  it('rebinds a same-leaf file switch received during a deferred attach', async () => {
+    const first = fakeEditorEngine('first');
+    const secondDocument = new Y.Doc();
+    secondDocument.getText('content').insert(0, 'second');
+    const secondAwareness = new Awareness(secondDocument);
+    const firstAttach = deferred<Y.Doc>();
+    first.engine.nodeIdForPath.mockImplementation(async (path: string) =>
+      path === 'Note.md' ? NOTE_ID : OTHER_NOTE_ID);
+    first.engine.attach.mockImplementation(async (nodeId: string) =>
+      nodeId === NOTE_ID ? firstAttach.promise : secondDocument);
+    first.engine.awareness.mockImplementation((nodeId: string) =>
+      nodeId === NOTE_ID ? first.awareness : secondAwareness);
+    const view = editorView('first', first.engine);
+    await waitFor(() => first.engine.attach.mock.calls.length === 1, 'first attach did not begin');
+
+    view.dispatch({ effects: setEditorInfoEffect.of({ file: { path: 'Other.md' } }) });
+    firstAttach.resolve(first.document);
+
+    await waitFor(() => first.engine.attach.mock.calls.length === 2, 'new file was not attached');
+    await waitFor(() => view.state.doc.toString() === 'second', 'new file was not bound');
+    expect(first.engine.attach.mock.calls.map(([nodeId]) => nodeId)).toEqual([NOTE_ID, OTHER_NOTE_ID]);
+    expect(first.engine.detach).toHaveBeenCalledWith(NOTE_ID);
+    view.destroy();
+    secondAwareness.destroy();
+    secondDocument.destroy();
+  });
+
+  it('retries a transient attach failure with backoff', async () => {
+    const fixture = fakeEditorEngine('server');
+    fixture.engine.attach
+      .mockRejectedValueOnce(new Error('temporary attach failure'))
+      .mockResolvedValue(fixture.document);
+    const view = editorView('disk', fixture.engine);
+
+    await waitFor(() => fixture.engine.attach.mock.calls.length === 2, 'attach was not retried');
+    await waitFor(() => view.state.doc.toString() === 'server', 'retry did not bind the editor');
+    expect(fixture.engine.ingestDisk).toHaveBeenCalledOnce();
+    view.destroy();
+  });
+
+  it('rebinds an engine replacement received during a deferred attach', async () => {
+    const fixture = fakeEditorEngine('server');
+    const firstAttach = deferred<Y.Doc>();
+    fixture.engine.attach
+      .mockImplementationOnce(() => firstAttach.promise)
+      .mockResolvedValue(fixture.document);
+    const view = editorView('disk', fixture.engine);
+    await waitFor(() => fixture.engine.attach.mock.calls.length === 1, 'first attach did not begin');
+
+    (fixture.engine as { bindingToken: object }).bindingToken = {};
+    fixture.notify();
+    firstAttach.resolve(fixture.document);
+
+    await waitFor(() => fixture.engine.attach.mock.calls.length === 2, 'replacement engine was not rebound');
+    await waitFor(() => view.state.doc.toString() === 'server', 'replacement did not bind');
+    expect(fixture.engine.detach).toHaveBeenCalledWith(NOTE_ID);
+    view.destroy();
+  });
+
   it('local undo does not undo a remote edit', async () => {
     const fixture = fakeEditorEngine('hello');
-    const view = editorView('hello', fixture.engine);
+    let historyUndoCalls = 0;
+    const observedHistoryKeymap = historyKeymap.map((binding) => binding.key === 'Mod-z' ? {
+      ...binding,
+      run: (target: EditorView) => {
+        historyUndoCalls++;
+        return binding.run?.(target) ?? false;
+      },
+    } : binding);
+    const view = editorView('hello', fixture.engine, history(), keymap.of(observedHistoryKeymap));
     await waitFor(() => fixture.engine.attach.mock.calls.length === 1, 'editor was not attached');
 
     view.dispatch({ changes: { from: 5, insert: ' local' }, userEvent: 'input.type' });
@@ -72,9 +174,18 @@ describe('syncEditorExtension', () => {
     }, 'remote-test');
     expect(view.state.doc.toString()).toBe('remote hello local');
 
-    expect(yUndoManagerKeymap[0]?.run?.(view)).toBe(true);
+    const undoEvent = new KeyboardEvent('keydown', {
+      key: 'z',
+      code: 'KeyZ',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(view.contentDOM.dispatchEvent(undoEvent)).toBe(false);
+    expect(undoEvent.defaultPrevented).toBe(true);
     expect(fixture.document.getText('content').toString()).toBe('remote hello');
     expect(view.state.doc.toString()).toBe('remote hello');
+    expect(historyUndoCalls).toBe(0);
     view.destroy();
   });
 
@@ -111,8 +222,8 @@ function editorView(text: string, engine: EditorSyncEngine, ...extensions: Exten
     doc: text,
     extensions: [
       editorInfoField.init(() => ({ file: { path: 'Note.md' } } as never)),
-      syncEditorExtension(engine),
       ...extensions,
+      syncEditorExtension(engine),
     ],
   });
   return new EditorView({ state, parent: document.body });
@@ -120,26 +231,48 @@ function editorView(text: string, engine: EditorSyncEngine, ...extensions: Exten
 
 function fakeEditorEngine(text: string): {
   engine: EditorSyncEngine & {
+    nodeIdForPath: ReturnType<typeof vi.fn>;
     attach: ReturnType<typeof vi.fn>;
+    detach: ReturnType<typeof vi.fn>;
+    awareness: ReturnType<typeof vi.fn>;
     ingestDisk: ReturnType<typeof vi.fn>;
   };
   document: Y.Doc;
   awareness: Awareness;
+  notify(): void;
 } {
   const ydoc = new Y.Doc();
   ydoc.getText('content').insert(0, text);
   const awareness = new Awareness(ydoc);
+  const listeners = new Set<() => void>();
   const engine = {
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
+    bindingToken: {},
     nodeIdForPath: vi.fn(async () => NOTE_ID),
     attach: vi.fn(async () => ydoc),
     detach: vi.fn(),
     awareness: vi.fn(() => awareness),
     ingestDisk: vi.fn(async () => undefined),
-    subscribe: vi.fn(() => () => undefined),
+    subscribe: vi.fn((listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }),
   } satisfies EditorSyncEngine;
-  return { engine, document: ydoc, awareness };
+  return {
+    engine,
+    document: ydoc,
+    awareness,
+    notify: () => { for (const listener of listeners) listener(); },
+  };
+}
+
+function replaceText(document: Y.Doc, text: string): void {
+  document.transact(() => {
+    const ytext = document.getText('content');
+    ytext.delete(0, ytext.length);
+    ytext.insert(0, text);
+  }, 'test-ingest');
 }
 
 class FeedSocket implements WebSocketLike {

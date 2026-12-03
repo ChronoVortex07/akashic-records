@@ -17,11 +17,14 @@ const CURSOR_COLORS = [
   '#6d4c41',
   '#546e7a',
 ] as const;
+const INITIAL_BIND_RETRY_MS = 100;
+const MAX_BIND_RETRY_MS = 5_000;
 
 /** The editor-facing subset implemented by SyncEngine and by the plugin's mutable engine host. */
 export interface EditorSyncEngine {
   readonly deviceName: string;
   readonly deviceSessionId: string;
+  readonly bindingToken: object;
   nodeIdForPath(path: string): Promise<string | null>;
   attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc>;
   detach(nodeId: string): void;
@@ -37,8 +40,12 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     private path: string | null;
     private nodeId: string | null = null;
     private sessionId: string | null = null;
+    private bindingToken: object | null = null;
     private undoManager: Y.UndoManager | null = null;
     private binding = false;
+    private bindPending = false;
+    private bindRetryTimer: number | null = null;
+    private bindRetryMs = INITIAL_BIND_RETRY_MS;
     private destroyed = false;
     private generation = 0;
     private readonly unsubscribe: () => void;
@@ -46,10 +53,13 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     constructor(private readonly view: EditorView) {
       this.path = editorPath(view.state);
       this.unsubscribe = engine.subscribe(() => {
-        if (this.nodeId !== null && this.sessionId !== engine.deviceSessionId) this.release();
-        void this.bind();
+        if (
+          this.nodeId !== null
+          && (this.sessionId !== engine.deviceSessionId || this.bindingToken !== engine.bindingToken)
+        ) this.release();
+        this.requestBind();
       });
-      void this.bind();
+      this.requestBind();
     }
 
     update(update: ViewUpdate): void {
@@ -57,86 +67,148 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       if (path === this.path) return;
       this.release();
       this.path = path;
-      void this.bind();
+      this.requestBind();
     }
 
     destroy(): void {
       this.destroyed = true;
       this.unsubscribe();
+      this.bindPending = false;
+      this.clearBindRetry();
       this.release(false);
     }
 
-    private async bind(): Promise<void> {
-      const path = this.path;
-      if (this.destroyed || this.binding || this.nodeId !== null || path === null) return;
+    private requestBind(): void {
+      if (this.destroyed) return;
+      this.bindPending = true;
+      this.clearBindRetry();
+      if (!this.binding) void this.drainBindings();
+    }
+
+    private async drainBindings(): Promise<void> {
+      if (this.binding || this.destroyed) return;
       this.binding = true;
-      const generation = this.generation;
-      const sessionId = engine.deviceSessionId;
-      let attachedId: string | null = null;
       try {
-        const nodeId = await engine.nodeIdForPath(path);
-        if (nodeId === null || !this.isCurrent(path, generation, sessionId)) return;
-
-        // The editor may hold a disk edit which arrived after DocManager's startup inventory.
-        await engine.ingestDisk(nodeId, this.view.state.doc.toString());
-        if (!this.isCurrent(path, generation, sessionId)) return;
-        const document = await engine.attach(nodeId, 'live');
-        attachedId = nodeId;
-        if (!this.isCurrent(path, generation, sessionId)) return;
-        const awareness = engine.awareness(nodeId);
-        if (awareness === null) throw new Error('Live note awareness is unavailable');
-        awareness.setLocalStateField('user', {
-          name: engine.deviceName,
-          color: cursorColor(engine.deviceSessionId),
-        });
-
-        const ytext = document.getText(TEXT_KEY);
-        const undoManager = new Y.UndoManager(ytext, { trackedOrigins: new Set() });
-        const next = ytext.toJSON();
-        const change = minimalChange(this.view.state.doc.toString(), next);
-        const extension = [
-          yCollab(ytext, awareness, { undoManager }),
-          // y-codemirror marks remote editor transactions; keep them out of Obsidian's CM history.
-          EditorState.transactionExtender.of((transaction) =>
-            transaction.annotation(ySyncAnnotation) === undefined
-              ? null
-              : { annotations: Transaction.addToHistory.of(false) }),
-          // This keymap consumes undo/redo before Obsidian's history keymap can see the event.
-          Prec.highest(keymap.of(yUndoManagerKeymap)),
-        ];
-        this.view.dispatch({
-          ...(change === null ? {} : { changes: change }),
-          effects: collaboration.reconfigure(extension),
-          annotations: Transaction.addToHistory.of(false),
-        });
-        this.nodeId = nodeId;
-        this.sessionId = engine.deviceSessionId;
-        this.undoManager = undoManager;
-      } catch {
-        // A later engine/status notification retries the binding.
+        while (this.bindPending && !this.destroyed) {
+          this.bindPending = false;
+          if (await this.bindOnce()) {
+            this.scheduleBindRetry();
+            break;
+          }
+        }
       } finally {
-        if (attachedId !== null && this.nodeId !== attachedId) engine.detach(attachedId);
         this.binding = false;
+        if (this.bindPending && !this.destroyed && this.bindRetryTimer === null) {
+          void this.drainBindings();
+        }
       }
     }
 
-    private isCurrent(path: string, generation: number, sessionId: string): boolean {
+    /** Returns true when a current binding failed transiently and should be retried with backoff. */
+    private async bindOnce(): Promise<boolean> {
+      const path = this.path;
+      if (this.destroyed || this.nodeId !== null || path === null) return false;
+      const generation = this.generation;
+      const sessionId = engine.deviceSessionId;
+      const bindingToken = engine.bindingToken;
+      let attachedId: string | null = null;
+      try {
+        const nodeId = await engine.nodeIdForPath(path);
+        if (nodeId === null || !this.isCurrent(path, generation, sessionId, bindingToken)) return false;
+
+        const document = await engine.attach(nodeId, 'live');
+        attachedId = nodeId;
+        if (!this.isCurrent(path, generation, sessionId, bindingToken)) return false;
+        const awareness = engine.awareness(nodeId);
+        if (awareness === null) throw new Error('Live note awareness is unavailable');
+
+        while (this.isCurrent(path, generation, sessionId, bindingToken)) {
+          // Ingest only a stable editor snapshot. If typing wins the await, repeat with the newer value.
+          const snapshot = this.view.state.doc.toString();
+          await engine.ingestDisk(nodeId, snapshot);
+          if (!this.isCurrent(path, generation, sessionId, bindingToken)) return false;
+          if (this.view.state.doc.toString() !== snapshot) continue;
+
+          // No await is allowed between the stable-snapshot check and the single alignment dispatch.
+          awareness.setLocalStateField('user', {
+            name: engine.deviceName,
+            color: cursorColor(engine.deviceSessionId),
+          });
+          const ytext = document.getText(TEXT_KEY);
+          const undoManager = new Y.UndoManager(ytext, { trackedOrigins: new Set() });
+          const change = minimalChange(snapshot, ytext.toJSON());
+          const extension = [
+            yCollab(ytext, awareness, { undoManager }),
+            // y-codemirror marks remote editor transactions; keep them out of Obsidian's CM history.
+            EditorState.transactionExtender.of((transaction) =>
+              transaction.annotation(ySyncAnnotation) === undefined
+                ? null
+                : { annotations: Transaction.addToHistory.of(false) }),
+            // This keymap consumes undo/redo before Obsidian's history keymap can see the event.
+            Prec.highest(keymap.of(yUndoManagerKeymap)),
+          ];
+          this.view.dispatch({
+            ...(change === null ? {} : { changes: change }),
+            effects: collaboration.reconfigure(extension),
+            annotations: Transaction.addToHistory.of(false),
+          });
+          this.nodeId = nodeId;
+          this.sessionId = engine.deviceSessionId;
+          this.bindingToken = engine.bindingToken;
+          this.undoManager = undoManager;
+          this.bindRetryMs = INITIAL_BIND_RETRY_MS;
+          return false;
+        }
+        return false;
+      } catch {
+        return this.isCurrent(path, generation, sessionId, bindingToken);
+      } finally {
+        if (attachedId !== null && this.nodeId !== attachedId) engine.detach(attachedId);
+      }
+    }
+
+    private scheduleBindRetry(): void {
+      if (this.destroyed || this.path === null || this.nodeId !== null || this.bindRetryTimer !== null) return;
+      const delay = this.bindRetryMs;
+      this.bindRetryMs = Math.min(MAX_BIND_RETRY_MS, this.bindRetryMs * 2);
+      this.bindRetryTimer = window.setTimeout(() => {
+        this.bindRetryTimer = null;
+        this.bindPending = true;
+        if (!this.binding) void this.drainBindings();
+      }, delay);
+    }
+
+    private clearBindRetry(): void {
+      if (this.bindRetryTimer !== null) window.clearTimeout(this.bindRetryTimer);
+      this.bindRetryTimer = null;
+    }
+
+    private isCurrent(path: string, generation: number, sessionId: string, bindingToken: object): boolean {
       return !this.destroyed
         && this.path === path
         && this.generation === generation
-        && engine.deviceSessionId === sessionId;
+        && engine.deviceSessionId === sessionId
+        && engine.bindingToken === bindingToken;
     }
 
     private release(reconfigure = true): void {
       this.generation++;
+      this.bindRetryMs = INITIAL_BIND_RETRY_MS;
+      this.clearBindRetry();
       if (reconfigure && !this.destroyed) {
-        this.view.dispatch({ effects: collaboration.reconfigure([]) });
+        const generation = this.generation;
+        queueMicrotask(() => {
+          if (!this.destroyed && this.generation === generation && this.nodeId === null) {
+            this.view.dispatch({ effects: collaboration.reconfigure([]) });
+          }
+        });
       }
       this.undoManager?.destroy();
       this.undoManager = null;
       if (this.nodeId !== null) engine.detach(this.nodeId);
       this.nodeId = null;
       this.sessionId = null;
+      this.bindingToken = null;
     }
   });
   return [collaboration.of([]), plugin];

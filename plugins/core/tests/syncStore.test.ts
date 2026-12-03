@@ -54,6 +54,21 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it('close releases the IndexedDB connection so deletion is not blocked', async () => {
+    const idb = new IDBFactory();
+    const name = 'akashic-records-sync:close-contract';
+    const store = await openLocalStore(name, idb);
+
+    store.close();
+
+    await new Promise<void>((resolve, reject) => {
+      const request = idb.deleteDatabase(name);
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error ?? new Error('database deletion failed'));
+      request.onblocked = () => reject(new Error('database deletion was blocked by an open LocalStore'));
+    });
+  });
+
   it('atomically commits tree state, queue, deferred events, status, hooks and cursor', async () => {
     const store = await openLocalStore('akashic-records-sync:atomic-mutation', new IDBFactory());
     const deferred: DeferredRemote = {

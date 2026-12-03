@@ -226,6 +226,18 @@ On 2026-12-03, Task 14's isolated mounted-source check added the remote test ori
 local and remote insertions (`hello` instead of `remote hello`; 1 failed, 2 skipped). The mutation existed only in
 `/tmp/akashic-task14-mutation.VBTXKw/editor.ts`, mounted read-only over the container source; the scratch file was
 restored and byte-compared with the working-tree source, and the real implementation was never mutated.
+On 2026-12-03, Task 14 fix round 1's isolated mounted-source checks broke five revised controls. Stopping the
+stable-snapshot loop after typing won an ingest await made `attaches first and preserves typing while attach and
+ingest are deferred` fail because the changed editor was not re-ingested (1 failed, 6 skipped). Removing
+`Prec.highest` from the Yjs undo keymap made `local undo does not undo a remote edit` fail because the observed
+CodeMirror history command ran once (1 failed, 6 skipped). Excluding `workspaceLive` from the write-back guard made
+the preview-mode `never writes through processText while a note is workspace-open` case fail because
+`processText` ran once (1 failed, 4 skipped). Skipping the engine's `changeTail` drain made `drains an in-flight
+socket feed page before sign-out completes` fail because stop settled while the rename was still blocked (1 failed,
+4 skipped). Turning `LocalStore.close()` into a no-op made `close releases the IndexedDB connection so deletion is
+not blocked` fail on the blocked deletion (1 failed, 8 skipped). Every mutation existed only under
+`/tmp/akashic-task14-fix1-mutations`, mounted read-only over the container source; each scratch file was restored
+and byte-compared with the working-tree source, and the real implementation was never mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

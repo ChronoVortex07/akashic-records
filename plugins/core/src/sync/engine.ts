@@ -67,6 +67,8 @@ export class SyncEngine {
   private lifecycleTail: Promise<void> = Promise.resolve();
   private generation = 0;
   private binding: Binding | null = null;
+  private acceptingWork = false;
+  private editorBindingToken: object = {};
 
   constructor(deps: SyncEngineDeps) {
     this.api = deps.api;
@@ -81,15 +83,25 @@ export class SyncEngine {
     this.random = deps.random;
   }
 
+  get bindingToken(): object {
+    return this.editorBindingToken;
+  }
+
   start(binding: Binding): Promise<void> {
+    this.editorBindingToken = {};
     this.binding = { ...binding };
     const generation = ++this.generation;
+    this.acceptingWork = false;
+    this.quiesceComponents();
     return this.enqueueLifecycle(() => this.startNow(binding, generation));
   }
 
   stop(): Promise<void> {
+    this.editorBindingToken = {};
     this.binding = null;
     this.generation++;
+    this.acceptingWork = false;
+    this.quiesceComponents();
     return this.enqueueLifecycle(async () => {
       await this.stopComponents();
       await this.refreshStatus('signed-out');
@@ -134,14 +146,14 @@ export class SyncEngine {
   }
 
   async nodeIdForPath(path: string): Promise<string | null> {
-    if (this.docs === null) return null;
+    if (!this.acceptingWork || this.docs === null) return null;
     const nodes = await this.store.nodes();
     return new PathIndex(nodes.map((node) => [node.id, node.path] as const)).byPath(path);
   }
 
   async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
     const docs = this.docs;
-    if (docs === null) throw new Error('Sync engine is not running');
+    if (!this.acceptingWork || docs === null) throw new Error('Sync engine is not running');
     if (mode === 'live') this.explicitLive.set(nodeId, (this.explicitLive.get(nodeId) ?? 0) + 1);
     try {
       return await docs.attach(nodeId, mode);
@@ -156,16 +168,16 @@ export class SyncEngine {
   }
 
   awareness(nodeId: string): Awareness | null {
-    return this.docs?.awareness(nodeId) ?? null;
+    return this.acceptingWork ? this.docs?.awareness(nodeId) ?? null : null;
   }
 
   ydoc(nodeId: string): Y.Doc | null {
-    return this.docs?.ydoc(nodeId) ?? null;
+    return this.acceptingWork ? this.docs?.ydoc(nodeId) ?? null : null;
   }
 
   async ingestDisk(nodeId: string, text: string): Promise<void> {
     const docs = this.docs;
-    if (docs === null) throw new Error('Sync engine is not running');
+    if (!this.acceptingWork || docs === null) throw new Error('Sync engine is not running');
     await docs.ingestDisk(nodeId, text);
   }
 
@@ -177,6 +189,9 @@ export class SyncEngine {
       const capabilities = await this.api.capabilities();
       if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
       if (generation !== this.generation) return;
+      // Seed ownership before DocManager's startup microtask can ingest changed disk files.
+      if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
+      if (generation !== this.generation) return;
 
       const docs = new DocManager({
         api: this.api,
@@ -186,8 +201,8 @@ export class SyncEngine {
         createSocket: this.createDocSocket,
         now: this.now,
       });
-      // MarkdownView also covers preview mode; only an actual CM binding owns Obsidian's save path.
-      docs.isOpenInEditor = (nodeId) => this.explicitLive.has(nodeId);
+      // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
+      docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       const tree = new TreeSync({
         api: this.api,
         store: this.store,
@@ -202,7 +217,7 @@ export class SyncEngine {
       if (generation !== this.generation) return;
 
       this.offVault = this.adapter.onChange((change) => {
-        this.queueChange(async () => {
+        void this.queueChange(async () => {
           const activeTree = this.tree;
           const activeDocs = this.docs;
           if (activeTree === null || activeDocs === null || generation !== this.generation) return;
@@ -218,12 +233,12 @@ export class SyncEngine {
       });
       if (this.openNotes !== undefined) {
         this.offOpenNotes = this.openNotes.onChange(() => {
-          this.queueChange(async () => {
+          void this.queueChange(async () => {
             await this.reconcileOpenNotes();
             await this.refreshStatus();
           });
         });
-        await this.reconcileOpenNotes();
+        await this.reconcileOpenNotes(true);
       }
 
       const feed = new FeedClient({
@@ -233,10 +248,12 @@ export class SyncEngine {
         wsUrl: feedUrl(binding.serviceUrl, binding.vaultId),
         openSocket: this.openFeedSocket,
         onEvents: async (events, reset, cursor) => {
-          if (generation !== this.generation || this.tree !== tree) return;
-          await tree.applyRemotePage(events, reset, cursor);
-          await this.reconcileOpenNotes();
-          await this.refreshStatus();
+          await this.queueChange(async () => {
+            if (generation !== this.generation || this.tree !== tree) return;
+            await tree.applyRemotePage(events, reset, cursor);
+            await this.reconcileOpenNotes();
+            await this.refreshStatus();
+          });
         },
         now: this.now,
         ...(this.random === undefined ? {} : { random: this.random }),
@@ -246,9 +263,13 @@ export class SyncEngine {
       feed.start();
       await feed.catchUp();
       if (generation !== this.generation || this.feed !== feed) return;
+      this.acceptingWork = true;
+      // Status may already be live from the socket; editor hosts still need the readiness transition.
+      for (const listener of this.listeners) listener();
       await this.refreshStatus(feed.status === 'offline' ? 'offline' : 'live');
     } catch (error) {
       if (generation !== this.generation) return;
+      this.acceptingWork = false;
       await this.stopComponents();
       const message = error instanceof Error ? error.message : 'Note synchronization failed';
       const state = error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
@@ -260,13 +281,9 @@ export class SyncEngine {
   }
 
   private async stopComponents(): Promise<void> {
-    this.offVault?.();
-    this.offVault = null;
-    this.offOpenNotes?.();
-    this.offOpenNotes = null;
-    this.feed?.stop();
+    this.acceptingWork = false;
+    this.quiesceComponents();
     this.feed = null;
-    this.tree?.dispose();
     this.tree = null;
     await this.changeTail;
     const docs = this.docs;
@@ -276,30 +293,49 @@ export class SyncEngine {
     this.explicitLive.clear();
   }
 
-  private queueChange(task: () => Promise<void>): void {
-    this.changeTail = this.changeTail.then(task).catch(async (error: unknown) => {
+  /** Stops producers synchronously; their already-running work is drained by stopComponents. */
+  private quiesceComponents(): void {
+    this.offVault?.();
+    this.offVault = null;
+    this.offOpenNotes?.();
+    this.offOpenNotes = null;
+    this.feed?.stop();
+    this.tree?.dispose();
+  }
+
+  private queueChange(task: () => Promise<void>): Promise<void> {
+    const run = this.changeTail.then(task);
+    this.changeTail = run.catch(async (error: unknown) => {
       const message = error instanceof Error ? error.message : 'Note synchronization failed';
       await this.refreshStatus('error', message);
     });
+    return this.changeTail;
   }
 
-  private async reconcileOpenNotes(): Promise<void> {
+  private async reconcileOpenNotes(attachExisting = false): Promise<void> {
     const source = this.openNotes;
     const docs = this.docs;
     if (source === undefined || docs === null) return;
-    const nodes = await this.store.nodes();
-    const index = new PathIndex(nodes.map((node) => [node.id, node.path] as const));
-    const next = new Set(source.current().flatMap((path) => {
-      const nodeId = index.byPath(path);
-      return nodeId !== null && nodes.some((node) => node.id === nodeId && node.kind === 'note') ? [nodeId] : [];
-    }));
+    const next = await this.resolveOpenNotes();
     const previous = this.workspaceLive;
     this.workspaceLive = next;
     for (const nodeId of previous) {
       if (!next.has(nodeId) && !this.explicitLive.has(nodeId)) docs.detach(nodeId);
     }
-    await Promise.all([...next].filter((nodeId) => !previous.has(nodeId))
+    await Promise.all([...next].filter((nodeId) => attachExisting || !previous.has(nodeId))
       .map((nodeId) => docs.attach(nodeId, 'live').then(() => undefined)));
+  }
+
+  private async resolveOpenNotes(): Promise<Set<string>> {
+    const source = this.openNotes;
+    if (source === undefined) return new Set();
+    const nodes = await this.store.nodes();
+    const index = new PathIndex(nodes.map((node) => [node.id, node.path] as const));
+    const noteIds = new Set(nodes.filter((node) => node.kind === 'note').map((node) => node.id));
+    return new Set(source.current().flatMap((path) => {
+      const nodeId = index.byPath(path);
+      return nodeId !== null && noteIds.has(nodeId) ? [nodeId] : [];
+    }));
   }
 
   private async noteIdAtPath(path: string): Promise<string | null> {

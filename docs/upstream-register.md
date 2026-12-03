@@ -87,13 +87,21 @@ source was copied or modified.
 
 - Python: pytest 9.2.0 (MIT), pluggy, iniconfig (MIT), packaging (Apache-2.0 OR BSD-2), Pygments 2.21.0
   (BSD-2), pip (MIT).
-- JS (312 packages, re-read 2026-11-30 after adding lint): MIT ×263, Apache-2.0 ×25 (incl. typescript 6.0.3),
-  ISC ×9, BSD-2/3 ×8, BlueOak-1.0.0 ×3, Python-2.0 ×1 (argparse), and **MPL-2.0 ×3**: lightningcss (via vite) and
+- JS (325 packages, re-read 2026-12-03 after adding the editor test runtime and real history coverage): MIT ×275,
+  Apache-2.0 ×25 (incl. typescript 6.0.3), ISC ×9, BSD-2/3 ×9, BlueOak-1.0.0 ×3, Python-2.0 ×1 (argparse),
+  and **MPL-2.0 ×3**: lightningcss (via vite) and
   eslint-plugin-no-unsanitized (via eslint-plugin-obsidianmd). MPL is file-level copyleft. It is acceptable here
   because these are build/lint tools, never bundled or distributed. Direct dev deps: esbuild 0.28.2, vitest 5.1.2,
-  typescript 6.0.3, obsidian typings 1.11.4, **happy-dom 21.0.4 (MIT; editor tests only)**, eslint 9.39.5,
-  eslint-plugin-obsidianmd 0.6.0, typescript-eslint 8.74.0. happy-dom's npm metadata and MIT license were checked
-  on 2026-12-03; 21.0.4 was the latest exact 21.x release.
+  typescript 6.0.3, obsidian typings 1.11.4, **happy-dom 21.0.4 (MIT; editor tests only)**,
+  **@codemirror/commands 6.8.1 (MIT; editor history test only)**, eslint 9.39.5,
+  eslint-plugin-obsidianmd 0.6.0, typescript-eslint 8.74.0. happy-dom's exact transitives are
+  @types/whatwg-mimetype 3.0.2 (MIT), @types/ws 8.18.2 (MIT), buffer-image-size 0.6.4 (MIT), entities 7.0.1
+  (BSD-2-Clause), whatwg-mimetype 3.0.0 (MIT), and ws 8.23.1 (MIT). @codemirror/commands' newly resolved exact
+  transitives are @codemirror/language 6.13.1 (MIT), @codemirror/streamparser 6.0.0 (MIT), @lezer/common 1.5.7
+  (MIT), @lezer/highlight 1.2.5 (MIT), and @lezer/lr 1.4.13 (MIT); its other dependencies were already present.
+  Installed package metadata and license files for all thirteen additions were checked on 2026-12-03; 21.0.4
+  was the latest exact happy-dom 21.x release, while commands 6.8.1 was selected to match Obsidian 1.11.4's
+  CodeMirror 6.5 state API.
 - GitHub Actions (CI/release, pinned by commit SHA): actions/checkout v7.0.1, actions/setup-node v7.1.0,
   pnpm/action-setup v6.1.1, actions/attest-build-provenance v4.2.2.
 - Tooling images: `node:22-bookworm-slim@sha256:be979e55…` (+ pnpm 12.23.0), `ghcr.io/astral-sh/uv:python3.13-trixie-slim`

@@ -118,6 +118,7 @@ export class LocalStoreError extends Error {
 }
 
 export interface LocalStore {
+  close(): void;
   getBinding(): Promise<Binding | null>;
   setBinding(binding: Binding | null): Promise<void>;
   nodes(): Promise<LocalNode[]>;
@@ -180,6 +181,10 @@ export async function openLocalStore(name: string, idb: IDBFactory): Promise<Loc
 
 class IndexedDbLocalStore implements LocalStore {
   constructor(private readonly database: IDBDatabase) {}
+
+  close(): void {
+    this.database.close();
+  }
 
   async getBinding(): Promise<Binding | null> {
     const record = await this.readMeta('binding');

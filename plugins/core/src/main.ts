@@ -45,8 +45,12 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed) return;
     this.settings = sanitizeSettings(settings);
     const installId = this.getOrCreateInstallId();
-    this.syncStore = await openLocalStore(`akashic-records-sync:${installId}`, indexedDB);
-    if (this.disposed) return;
+    const syncStore = await openLocalStore(`akashic-records-sync:${installId}`, indexedDB);
+    if (this.disposed) {
+      syncStore.close();
+      return;
+    }
+    this.syncStore = syncStore;
     const secrets: SecretStore = {
       get: (name) => this.app.secretStorage.getSecret(name),
       set: (name, value) => this.app.secretStorage.setSecret(name, value),
@@ -112,7 +116,16 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.editorSync.setEngine(null);
     const engine = this.syncEngine;
     this.syncEngine = null;
-    void engine?.stop();
+    const stopping = engine?.stop() ?? Promise.resolve();
+    const transitions = this.syncTransition;
+    const store = this.syncStore;
+    void (async () => {
+      try {
+        await Promise.allSettled([stopping, transitions]);
+      } finally {
+        store?.close();
+      }
+    })();
     this.signInFlow?.dispose();
     this.sessions?.dispose();
     this.connection.dispose();
@@ -341,6 +354,7 @@ export default class AkashicRecordsPlugin extends Plugin {
 /** Keeps the registered CodeMirror extension stable while signed-in engines are replaced. */
 class EditorEngineHost implements EditorSyncEngine {
   private engine: SyncEngine | null = null;
+  private emptyBindingToken: object = {};
   private offEngine: (() => void) | null = null;
   private readonly listeners = new Set<() => void>();
   private readonly attachmentRoutes = new Map<string, SyncEngine[]>();
@@ -353,11 +367,16 @@ class EditorEngineHost implements EditorSyncEngine {
     return this.engine?.deviceSessionId ?? '';
   }
 
+  get bindingToken(): object {
+    return this.engine?.bindingToken ?? this.emptyBindingToken;
+  }
+
   setEngine(engine: SyncEngine | null): void {
     if (this.engine === engine) return;
     this.offEngine?.();
     this.offEngine = null;
     this.engine = engine;
+    this.emptyBindingToken = {};
     if (engine !== null) this.offEngine = engine.subscribe(() => this.notify());
     this.notify();
   }

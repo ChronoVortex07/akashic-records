@@ -3,7 +3,11 @@
 // (elements, Setting, PluginSettingTab, SecretComponent) to drive the settings tab's
 // two rendering paths. Real rendering is still exercised on devices (test matrix).
 import { vi } from 'vitest';
-import { StateField } from '@codemirror/state';
+import { StateEffect, StateField } from '@codemirror/state';
+
+export const setEditorInfoEffect = StateEffect.define<{
+  file: { path: string } | null;
+}>();
 
 export const activeDocument = { visibilityState: 'visible' } as Document;
 (globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = activeDocument;
@@ -12,7 +16,12 @@ export const editorInfoField = StateField.define<{
   file: { path: string } | null;
 }>({
   create: () => ({ file: null }),
-  update: (value) => value,
+  update: (value, transaction) => {
+    for (const effect of transaction.effects) {
+      if (effect.is(setEditorInfoEffect)) return effect.value;
+    }
+    return value;
+  },
 });
 
 export const requestUrl = vi.fn();
