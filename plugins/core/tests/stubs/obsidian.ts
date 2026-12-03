@@ -24,6 +24,11 @@ export const editorInfoField = StateField.define<{
   },
 });
 
+export const editorLivePreviewField = StateField.define<boolean>({
+  create: () => false,
+  update: (value) => value,
+});
+
 export const requestUrl = vi.fn();
 export class Notice {
   static readonly messages: string[] = [];
@@ -567,7 +572,12 @@ export class Plugin {
   constructor(
     public app: Record<string, unknown>,
     public manifest: Record<string, unknown>,
-  ) {}
+  ) {
+    const workspace = this.app.workspace;
+    if (workspace !== null && typeof workspace === 'object' && !('updateOptions' in workspace)) {
+      (workspace as { updateOptions: () => void }).updateOptions = () => {};
+    }
+  }
   loadData(): Promise<unknown> {
     return Promise.resolve(this.app.pluginData);
   }
@@ -585,9 +595,11 @@ export class Plugin {
     return command;
   }
   registerEvent(_eventRef: unknown): void {}
+  register(_callback: () => void): void {}
   registerObsidianProtocolHandler(action: string, handler: (params: Record<string, string>) => unknown): void {
     this.protocolHandlers.set(action, handler);
   }
   registerEditorExtension(_extension: unknown): void {}
+  registerMarkdownPostProcessor(_postProcessor: unknown): void {}
   registerDomEvent(_target: EventTarget, _type: string, _callback: (event: Event) => unknown): void {}
 }

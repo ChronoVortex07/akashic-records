@@ -424,11 +424,13 @@ describe('plugin account wiring', () => {
       device_name: 'Linux desktop',
     }));
     const registerEditor = vi.spyOn(plugin, 'registerEditorExtension');
+    const registerMarkdown = vi.spyOn(plugin, 'registerMarkdownPostProcessor');
     const registerDomEvent = vi.spyOn(plugin, 'registerDomEvent');
 
     await plugin.onload();
 
-    expect(registerEditor).toHaveBeenCalledOnce();
+    expect(registerEditor).toHaveBeenCalledTimes(2);
+    expect(registerMarkdown).toHaveBeenCalledOnce();
     expect((await indexedDB.databases()).map(({ name }) => name)).toContain(
       `akashic-records-sync:${INSTALL_ID}`,
     );

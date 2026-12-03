@@ -12,6 +12,7 @@ import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/b
 import type { VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
+import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
 import { SyncEngine, type OpenNotesSource, type SyncStatus } from './sync/engine';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { detectOtherSync } from './sync/otherSync';
@@ -55,6 +56,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private offSession: (() => void) | null = null;
   private offSyncStatus: (() => void) | null = null;
   private readonly editorSync = new EditorEngineHost();
+  private readonly notDownloadedIndex = new NotDownloadedIndex();
   private readonly accountModals = new Set<Modal>();
   private readonly syncModals = new Set<Modal>();
   private readonly syncUiListeners = new Set<() => void>();
@@ -86,6 +88,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.sessions = new SessionManager(obsidianTransport, secrets, installId, clock);
     this.signInFlow = new SignInFlow(this.sessions, secrets, installId, clock);
     this.applyConnectionConfig();
+    registerDownloadButtons(this, this.notDownloadedIndex, (nodeId) => this.downloadFile(nodeId));
     this.registerEditorExtension(syncEditorExtension(this.editorSync));
     this.offSession = this.sessions.subscribe((state) => { void this.setSyncState(state); });
     await this.setSyncState(this.sessions.getState());
@@ -601,6 +604,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncNoteIdsByPath.clear();
     this.syncFilePaths.clear();
     this.bindingNotSynced = [];
+    this.notDownloadedIndex.update([]);
     this.notifySyncUi();
     if (previous !== null) await previous.stop();
     if (this.disposed || generation !== this.syncGeneration || state.kind !== 'signed_in') return;
@@ -621,6 +625,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     });
     this.syncEngine = engine;
     this.offSyncStatus = engine.subscribe(() => {
+      this.notDownloadedIndex.update(engine.getStatus().files.notDownloaded);
       this.notifySyncUi();
       void this.refreshSyncNoteCache(engine);
     });
