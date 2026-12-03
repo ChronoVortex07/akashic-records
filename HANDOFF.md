@@ -2,7 +2,7 @@
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
 project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and the **Phase 1
-platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-013 is the latest), and evidence is in
+platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-014 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
 ## State (Phase 0, 2026-12-01)
@@ -63,8 +63,6 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-013 
   `0.3.0-beta.1` is a GitHub pre-release built from that tag (main.js byte-identical to the local build).
 - **Device check passed 2026-12-03** on Android and iPad: B1–B9 all pass with server-side evidence (test matrix §5),
   including a 300,018-byte note over the public path. Images and other non-Markdown files do not sync yet (by design).
-- **Next:** stage 2B (attachments): images/PDFs/other files as whole-file blobs, resumable uploads, large files on
-  demand on phones, quota. Also: de-duplicate the double before-restore version (test matrix §5 note).
 
 - Built subagent-driven from `docs/superpowers/plans/2026-12-03-m2a-notes-sync.md`; every task had a Codex task review
   and fix rounds, then a four-pass final review whose findings were fixed in one wave plus owner-approved residual
@@ -79,22 +77,37 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-013 
   the hardened Hocuspocus sync service; durable IndexedDB client state; live CodeMirror binding; offline merge;
   binding/import with backup; version/trash UI; and two-device headless end-to-end coverage. Task 16 measured
   **21.6 ms p95** loopback propagation (21.2 ms after its fix round) across 50 edits.
-- Deployment configuration is prepared for `knowledge-api:<commit>` plus `akashic-sync:<commit>`, a private shared
-  Unix-socket tmpfs, stack-local internal/pass secrets, and the public
-  `wss://api.chronovortex.dev/akashic-records/sync` route. It has **not** been copied to `/srv/prod`, rolled, or
-  released; the live gateway has not been edited.
-- Deployment needs the owner's approval for the shared gateway change that routes `/akashic-records/sync` to
-  `akashic-sync:8090`. After approval, the controller builds and rolls both images from the reviewed commit, runs
-  the public-path S-checks, publishes beta `0.3.0-beta.1`, and asks the owner to run `docs/test-matrix.md` §5 on
-  Android and iPad. Windows and iPhone are skipped by the owner's 2026-12-03 ruling.
+
+## Milestone 2B (attachment sync) — integration in progress, deployment pending
+
+- Non-Markdown vault files sync as immutable whole-file blob versions in resumable 4 MiB HTTPS pieces, with a
+  256 MiB default limit, restart-safe transfer state, SHA-256 verification, ranged downloads, newest-arrival wins,
+  every version retained, file history/restore/trash, and owner-scoped de-duplication. The 2A duplicate
+  before-restore version is removed. No new feed kind was added: commits and restores use `node.upsert` with
+  `content`, and file restores reuse `version.restored` / reason `restored` (ADR-014).
+- Phones and tablets download files above the 20 MiB default threshold only on demand from note embeds/links or
+  the Sync panel. Existing 2A-bound devices reconcile attachments once without duplicate uploads; oversized files
+  remain local and visible as too large to sync. Quota reservations cover open uploads, quota failures park only
+  attachment work, and note editing continues.
+- Deployment configuration now carries `KAPI_MAX_FILE_BYTES=268435456`,
+  `KAPI_MOBILE_DOWNLOAD_BYTES=20971520`, and `KAPI_FILE_REQUEST_TIMEOUT_S=60`; committed blobs and disposable
+  `staging/` share `/data`. Backups include `blobs/` and exclude `staging/`. The proposed gateway snippet gives
+  only `/v2/uploads/<id>/pieces/<index>` a 5 MB Caddy allowance and keeps 64 KB on every other handle.
+- The gateway rule passed an isolated `caddy:2.11.1` replica: 4 MiB piece `200`, 6,000,000-byte piece `413`,
+  70 KiB operations body `413`, and small operations body `200` (test matrix §6). Nothing was copied to `/srv/prod`,
+  and the live `/srv/infra/gateway/Caddyfile` was not edited. No manifest or version was bumped.
+- The controller still needs to run the integrated `scripts/check.sh` after all concurrent plugin tasks land and
+  reviews finish. With the owner's approval, it then backs up data, builds and rolls both services from the same
+  commit, edits/reloads the live gateway in place, verifies a real piece/range/storage request through Cloudflare,
+  publishes `0.4.0-beta.1`, and asks the owner to run test matrix §6 on Android and iPad. Windows and iPhone are
+  skipped by owner ruling.
 
 ## Next steps
 
-1. Get owner approval, deploy milestone 2A, publish beta `0.3.0-beta.1`, and complete the Android + iPad notes-sync
-   matrix. Then start **milestone 2B (attachments)**; its design is
-   `docs/superpowers/specs/2026-12-03-m2-personal-sync-design.md`. Sharing follows in milestone 3, then hardening
-   and go-live in milestone 4. Capture sessions and the handwriting evaluation are designed afterwards on top of
-   the platform.
+1. Finish milestone 2B integration/review and the controller's full gate. With owner approval, deploy the gateway
+   and stack changes, publish beta `0.4.0-beta.1`, and complete the Android + iPad attachment matrix (§6). Then
+   begin milestone 3 sharing; milestone 4 is hardening/go-live. Capture sessions and the handwriting evaluation
+   are designed afterwards on top of the platform.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 

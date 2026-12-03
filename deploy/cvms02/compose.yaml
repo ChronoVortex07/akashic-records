@@ -4,7 +4,8 @@
 # Images are built from /srv/dev/worktrees/akashic-records/main and tagged with the commit;
 # bump KAPI_TAG and SYNC_TAG together in .env to roll.
 # No published ports: the gateway caddy (edge network) is the only way in, behind the Cloudflare tunnel.
-# The server writes SQLite under /data; the directory must be writable by uid 1000. Admin commands use:
+# The server writes SQLite, blobs/, and resumable-upload staging/ under /data; the directory must be writable by
+# uid 1000. Admin commands use:
 # docker compose run --rm tokens <command>
 name: akashic-records
 
@@ -39,6 +40,9 @@ x-kapi-environment: &kapi-environment
   KAPI_PASS_PREVIOUS_KEY_FILE: "${KAPI_PASS_PREVIOUS_KEY_FILE:-}"
   KAPI_SYNC_URL: "${KAPI_SYNC_URL:-wss://api.chronovortex.dev/akashic-records/sync}"
   KAPI_MAX_CONNECTIONS: "${KAPI_MAX_CONNECTIONS:-256}"
+  KAPI_MAX_FILE_BYTES: "${KAPI_MAX_FILE_BYTES:-268435456}"
+  KAPI_MOBILE_DOWNLOAD_BYTES: "${KAPI_MOBILE_DOWNLOAD_BYTES:-20971520}"
+  KAPI_FILE_REQUEST_TIMEOUT_S: "${KAPI_FILE_REQUEST_TIMEOUT_S:-60}"
 
 services:
   knowledge-api:

@@ -6,7 +6,7 @@ transition needs explicit owner approval. Plugins are created when their phase b
 | Phase | Scope | Status |
 |---|---|---|
 | **0** | Service foundation (healthz, capabilities, connection-test, device tokens) + installable Core plugin (settings, secret token, connection view) + cross-device gate | **Complete: gate approved by the owner 2026-12-01** (evidence in [test-matrix](test-matrix.md)) |
-| 1 | **Platform (redirected 2026-12-01):** user accounts (Google/OIDC/email codes, join requests, roles, admin), live server sync (Yjs, per-note passes), sharing of vaults/folders/files ([design](superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md)); milestones: accounts → personal sync → sharing → hardening and go-live. Then capture sessions + the handwriting evaluation vs Goodnotes on the real iPad (brief §6), designed separately on top of the platform; plugin modules inside `akashic-records` | **In progress. Milestone 1 accounts COMPLETE and deployed 2026-12-03 (`0.2.0-beta.2`, Android + iPad passed). Milestone 2A notes sync is built but not deployed: next = owner-approved gateway/stack roll, `0.3.0-beta.1`, Android + iPad device check; then milestone 2B attachments.** |
+| 1 | **Platform (redirected 2026-12-01):** user accounts (Google/OIDC/email codes, join requests, roles, admin), live server sync (Yjs, per-note passes), sharing of vaults/folders/files ([design](superpowers/specs/2026-12-01-accounts-live-sync-sharing-design.md)); milestones: accounts → personal sync → sharing → hardening and go-live. Then capture sessions + the handwriting evaluation vs Goodnotes on the real iPad (brief §6), designed separately on top of the platform; plugin modules inside `akashic-records` | **In progress. Milestone 1 accounts and milestone 2A notes sync are COMPLETE, deployed, and passed on Android + iPad (`0.2.0-beta.2`, `0.3.0-beta.1`). Milestone 2B attachment sync is in final integration: next = full gate/review, owner-approved gateway/stack roll, `0.4.0-beta.1`, and the Android + iPad attachment matrix; then milestone 3 sharing.** |
 | 2 | Agent sidebar (Ask/Process/Research/Edit), server-side runtime with provider adapters, extraction pipeline with provenance, reviewable diffs and revision-checked commits; plugin: Agent | Not started |
 | 3 | Recall: stable study items, FSRS scheduling (tested library), append-only review events, offline review, misconception tracking; plugin: Recall | Not started |
 | 4 | Declarative interactive widgets (no arbitrary AI code), unified responsive workspace, contextual resurfacing; plugins: Interactive, Workspace | Not started |
@@ -26,7 +26,8 @@ transition needs explicit owner approval. Plugins are created when their phase b
 
 - Streaming transport (Phase 2): `requestUrl` buffers whole responses. Evaluate SSE over `fetch` on mobile vs
   long-polling, and test both on the real devices before committing.
-- Large media (Phase 1+) lives outside the synced vault. The backend owns processing state, and the vault stays
-  authoritative for approved notes. There is no general vault-sync engine.
+- Milestone 2B syncs non-Markdown vault files up to the operator's file-size limit (256 MiB by default) as whole
+  files; larger media remains local/outside sync. The backend owns version and processing state, while the vault
+  remains authoritative for approved notes.
 - Phase 1 candidate evaluation (HandNote, FineNotes, Excalidraw, …) is tracked in
   [upstream-register](upstream-register.md) §2. Nothing there is approved yet.

@@ -28,6 +28,12 @@ curl -s http://127.0.0.1:8792/healthz     # {"status":"ok"}
 In Obsidian on the same machine, use the service URL `http://127.0.0.1:8792` (http and `ws` are allowed only for
 loopback). Python advertises the local sync endpoint as `ws://127.0.0.1:8793/sync`.
 
+Attachment settings use these defaults in both Compose files: `KAPI_MAX_FILE_BYTES=268435456` (256 MiB, allowed
+range 1 MiB–2 GiB), `KAPI_MOBILE_DOWNLOAD_BYTES=20971520` (20 MiB, allowed range 0–the file limit), and
+`KAPI_FILE_REQUEST_TIMEOUT_S=60`. Override them in `.env` before `docker compose up`; lowering the file limit
+affects new uploads only. The fixed piece size advertised to clients is 4,194,304 bytes (4 MiB). Blobs are stored
+under `/data/blobs/`, and incomplete resumable uploads under `/data/staging/`, on the same data volume as SQLite.
+
 ## B. cvms02 — stage the stack (private, no public route)
 
 Run as the `chronovortex` account from the worktree. These staging commands change nothing that is reachable from
@@ -104,8 +110,9 @@ owner-gated step in section C.
    second textual bearer. Only Python reads the pass-signing private key; the sync server fetches public keys over
    the authenticated internal socket.
 
-3. Make `/data` writable by uid 1000. SQLite creates `/data/akashic.db` and its `-wal` and `-shm` files, so making
-   only the database file writable is insufficient.
+3. Make `/data` writable by uid 1000. SQLite creates `/data/akashic.db` and its `-wal` and `-shm` files; attachment
+   versions live in `/data/blobs/`, and incomplete resumable uploads in `/data/staging/`. Making only the database
+   file writable is therefore insufficient.
 
    ```bash
    install -d -m 0700 -o 1000 -g 1000 "$D"
@@ -131,6 +138,9 @@ owner-gated step in section C.
    KAPI_PASS_PREVIOUS_KEY_FILE=
    KAPI_SYNC_URL=wss://api.chronovortex.dev/akashic-records/sync
    KAPI_MAX_CONNECTIONS=256
+   KAPI_MAX_FILE_BYTES=268435456
+   KAPI_MOBILE_DOWNLOAD_BYTES=20971520
+   KAPI_FILE_REQUEST_TIMEOUT_S=60
    SYNC_INTERNAL_SOCKET=/run/akashic/sync.sock
    SYNC_INTERNAL_SECRET_FILE=/run/secrets/kapi_internal_secret
    SYNC_KAPI_TIMEOUT_MS=10000
@@ -324,6 +334,12 @@ owner-gated step in section C.
       Existing signed-in device and web sessions continue; only new sign-ins through a mismatched provider fail
       during a bad rotation.
 
+13. Read storage use on the signed-in user's `/account` page or from authenticated `GET /v2/storage`; the response
+    includes `used_bytes`, `quota_bytes`, `max_file_bytes`, `piece_bytes`, and `mobile_download_bytes`. Owners and
+    admins can see each user's usage on `/admin/users` and set that user's quota there in GiB. The owner may also
+    set their own quota there. A lower quota never deletes data; it refuses only new attachment bytes, while note
+    editing and synchronization continue. Every change records `user.quota_changed` in `/admin/audit`.
+
 Legacy v1 device tokens keep working alongside API v2 until milestone 4.
 
 Verify from inside `edge` (no public exposure needed). Use a short-lived token that never touches the terminal:
@@ -350,9 +366,12 @@ Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $S
 1. **Gateway (owner approval required)**: paste `deploy/cvms02/Caddyfile.snippet` into
    `/srv/infra/gateway/Caddyfile` above the `:80`
    block. Edit that file **in place**: it is a single-file bind mount, so an editor that replaces it leaves the
-   container reading the old inode. The `/akashic-records/sync` WebSocket route goes to `akashic-sync:8090` and
-   must remain before the API matcher. Validate and reload from `/srv/infra/gateway`; this affects every hostname
-   served by the gateway and must not be done before the owner approves it.
+   container reading the old inode. The attachment-piece matcher must remain first: after `handle_path` strips the
+   application prefix, `^/v2/uploads/[^/]+/pieces/[0-9]+$` gets a 5 MB Caddy limit and proxies to
+   `knowledge-api:8080`. Every other handle owns its existing 64 KB limit; do not restore a block-level limit,
+   because nested Caddy limits compose and 64 KB would still reject a valid piece. The `/akashic-records/sync`
+   WebSocket route continues to go to `akashic-sync:8090`. Validate and reload from `/srv/infra/gateway`; this
+   affects every hostname served by the gateway and must not be done before the owner approves it.
    ```bash
    cd /srv/infra/gateway
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
@@ -361,6 +380,21 @@ Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $S
    curl -si -H 'Host: akashic-records.chronovortex.dev' http://127.0.0.1/
    curl -si -H 'Host: knowledge-api.chronovortex.dev' http://127.0.0.1/healthz
    ```
+
+   Before the live edit, load the snippet into a throwaway `caddy:2.11.1` container on a private Docker network
+   with a stub named `knowledge-api` that reads the request body and returns `200` plus its length. Send these four
+   requests to the replica with `Host: api.chronovortex.dev` and assert the exact outcomes:
+
+   | Request | Expected at the replica |
+   |---|---|
+   | 4,194,304-byte `PUT /akashic-records/v2/uploads/0123456789abcdef0123456789abcdef/pieces/0` | `200`; stub reports 4,194,304 bytes |
+   | 6,000,000-byte `PUT` to the same path | `413` from Caddy; stub is not reached |
+   | 71,680-byte `POST /akashic-records/v2/vaults/x/ops` | `413` from Caddy; stub is not reached |
+   | 1,024-byte `POST` to that operations path | `200`; stub reports 1,024 bytes |
+
+   Remove the replica containers and network after the check. The command transcript and last verified results are
+   recorded in [test-matrix.md](test-matrix.md) §6. After the approved rollout, repeat the 4 MiB piece check through
+   Cloudflare with a real authenticated upload, then verify a ranged download and authenticated `GET /v2/storage`.
 2. **Cloudflare (dashboard, owner)**: Zero Trust → Networks → Tunnels → the cvms02 tunnel → Public hostnames.
    Route both `api.chronovortex.dev` and `akashic-records.chronovortex.dev` to
    `http://gateway-caddy-1:80` (not `caddy`: two stacks use that alias). Keep the existing
@@ -404,6 +438,8 @@ cd /srv/dev/worktrees/akashic-records/main
 scripts/release.sh 0.1.1     # clean main only: bumps manifest/versions/package, runs every check, commits, tags, pushes
 # Milestone 2A controller step after the approved rollout and S-checks:
 scripts/release.sh --beta 0.3.0-beta.1
+# Milestone 2B controller step only after the approved attachment rollout and public piece/range/storage checks:
+scripts/release.sh --beta 0.4.0-beta.1
 ```
 
 The tag triggers `.github/workflows/release.yml`. It verifies the tag equals `manifest.json`'s version, runs lint
@@ -434,8 +470,9 @@ all take their files from there. If a release is bad, publish a fixed higher ver
   journal, so investigate repeated Python-store failures promptly even though connected devices retain the state.
 - **Backup**: back up the entire `/srv/prod/data/akashic-records` directory, including `akashic.db`, `blobs/`, and
   legacy `tokens.json`, with a SQLite-consistent backup while the services are stopped or through SQLite's backup
-  API. `akashic.db` contains accounts, audit data, document CRDT state, and version metadata; `blobs/` contains the
-  content-addressed version bodies; `tokens.json` contains legacy token hashes only. Keep the database and `blobs/`
-  from the same backup point. Milestone 4 runs and records the full restore drill; until then, a backup is not
-  considered restore-verified.
+  API, but **exclude `staging/`**: it contains disposable incomplete transfers, not committed attachment data.
+  `akashic.db` contains accounts, audit data, document CRDT state, upload metadata, and version metadata; `blobs/`
+  contains the content-addressed note and attachment version bodies; `tokens.json` contains legacy token hashes
+  only. Keep the database and `blobs/` from the same backup point. Milestone 4 runs and records the full restore
+  drill; until then, a backup is not considered restore-verified.
 - **Unexpose**: remove the gateway block and reload; delete the Cloudflare hostname.

@@ -4,9 +4,9 @@ An Obsidian plugin, and the self-hosted service behind it, for turning what you 
 well-linked knowledge and remembering it: **capture → processing and verification → notes → active recall →
 feedback.** Your notes stay plain Markdown in your vault. The server does the processing.
 
-> **Status: early (Phase 0).** Today the plugin connects a vault to your Akashic Records server and verifies the
-> link from any device: authenticated, with clear diagnostics, on desktop and mobile. Capture, processing and
-> recall arrive in later phases ([roadmap](docs/roadmap.md)).
+> **Status: early (Phase 1).** Accounts and live Markdown sync are deployed in beta; whole-file attachment sync is
+> in final integration and is not deployed yet. Sharing, capture, processing, and recall arrive in later phases
+> ([roadmap](docs/roadmap.md)).
 
 ## Requirements and disclosures
 
@@ -16,12 +16,14 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
   tokens continue to work only through milestone 4.
 - **What the server stores.** It stores the account email and display name, sign-in identities, device
   names/platforms/last-seen times, audit events, synced vault/folder metadata, Markdown note content, version
-  history, and recoverable trash metadata.
-- **The operator can read server-side notes.** Akashic Records is not end-to-end encrypted. Whoever operates the
-  server can read notes and note versions stored there.
-- **What syncs in milestone 2A.** Markdown (`.md`) notes and their folder tree sync. Non-Markdown attachments do
-  not sync until milestone 2B. The Obsidian config directory, Obsidian's `.trash`, and `Akashic Records backups`
-  are always excluded; files in those locations remain local and are never uploaded or deleted by sync.
+  history, attachment bytes and versions, resumable-upload metadata, storage usage, and recoverable trash metadata.
+- **The operator can read server-side notes and attachments.** Akashic Records is not end-to-end encrypted.
+  Whoever operates the server can read every note and attachment version stored there.
+- **What syncs in milestone 2B.** Markdown (`.md`) notes sync live; every other vault file syncs as a whole-file
+  attachment up to the operator's limit (256 MiB by default). On phones and tablets, attachments above 20 MiB by
+  default download only when requested. Larger files stay local and are listed as too large to sync. The Obsidian
+  config directory, Obsidian's `.trash`, `Akashic Records backups/`, invalid names, and their contents are always
+  excluded; those files remain local and are never uploaded or deleted by sync.
 - **Network use.** The plugin connects to the service URL you configure for sign-in, session refresh, API requests,
   and sync. A browser sign-in may also contact an identity provider configured by the operator. There is no
   telemetry or advertising traffic.
@@ -42,8 +44,9 @@ that remains available until milestone 4.
 
 ## Self-hosting
 
-The knowledge service is a small FastAPI app shipped as a Docker image. Accounts and sessions use SQLite under
-`/data`; legacy device tokens remain hashed in `tokens.json`.
+The knowledge service is a small FastAPI app shipped as a Docker image. Accounts, sessions, sync metadata, and
+quota usage use SQLite under `/data`; committed note and attachment versions live under `/data/blobs/`, incomplete
+resumable uploads under `/data/staging/`, and legacy device tokens remain hashed in `tokens.json`.
 
 ```bash
 git clone https://github.com/ChronoVortex07/akashic-records && cd akashic-records/deploy

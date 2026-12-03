@@ -3,8 +3,9 @@
 #   docker compose build; create the three service secrets as documented in docs/deployment-runbook.md
 #   printf '[]\n' > ../.local-config/oidc-providers.json; docker compose up -d
 #   docker compose run --rm tokens tokens create --name windows-desktop
-# The server writes SQLite, WAL, and SHM files under /data. The profile-gated `tokens`
-# service remains the offline admin CLI for tokens, accounts, secrets, and config checks.
+# The server writes SQLite, WAL, SHM, blobs/, and resumable-upload staging/ under /data.
+# The profile-gated `tokens` service remains the offline admin CLI for tokens, accounts,
+# secrets, and config checks.
 name: akashic-records-local
 
 x-hardening: &hardening
@@ -38,6 +39,9 @@ x-kapi-environment: &kapi-environment
   KAPI_PASS_PREVIOUS_KEY_FILE: "${KAPI_PASS_PREVIOUS_KEY_FILE:-}"
   KAPI_SYNC_URL: "${KAPI_SYNC_URL:-ws://127.0.0.1:8793/sync}"
   KAPI_MAX_CONNECTIONS: "${KAPI_MAX_CONNECTIONS:-256}"
+  KAPI_MAX_FILE_BYTES: "${KAPI_MAX_FILE_BYTES:-268435456}"
+  KAPI_MOBILE_DOWNLOAD_BYTES: "${KAPI_MOBILE_DOWNLOAD_BYTES:-20971520}"
+  KAPI_FILE_REQUEST_TIMEOUT_S: "${KAPI_FILE_REQUEST_TIMEOUT_S:-60}"
 
 services:
   knowledge-api:

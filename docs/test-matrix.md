@@ -471,3 +471,54 @@ passes, tokens, or the internal secret into this file. **Run 2026-12-03 by the o
 Note (B6): one restore records two identical before-restore versions — one from the flush step (R35) and one from the
 relay's flagged pre-replace store (R50). Harmless; de-duplicate in stage 2B. Non-Markdown files (images, PDFs) are
 not synced in 2A by design; the owner observed image links failing on the other device, which stage 2B addresses.
+
+## 6. Attachment sync (milestone 2B) — owner device check
+
+Run only after the approved server/gateway rollout and beta `0.4.0-beta.1`. Per the owner's 2026-12-03 ruling,
+the hands-on matrix covers **Android and iPad only**; Windows and iPhone are explicitly skipped. Record
+Obsidian/OS versions and only identifiers, counts, sizes, statuses, and audit actions—never file names, paths,
+content, credentials, or passes.
+
+The gateway rule was verified before deployment on 2026-12-03 with `caddy:2.11.1`, a private internal Docker
+network, and a `python:3.13-slim` `BaseHTTPRequestHandler` stub carrying both `knowledge-api` and `akashic-sync`
+network aliases. The replica image id was
+`sha256:9068f76202c0a03545036d32bf2d424d3b46c1174f254070f605002a2dbc9657`, exactly matching the running
+`gateway-caddy-1` image (read-only inspection). The command sequence was:
+
+```text
+docker network create --internal akashic-task14-gateway
+docker run -d --name akashic-task14-upstream --network akashic-task14-gateway \
+  --network-alias knowledge-api --network-alias akashic-sync python:3.13-slim \
+  python -c '<HTTP stub: read Content-Length bytes; return 200 and X-Received-Bytes>'
+docker run -d --name akashic-task14-caddy --network akashic-task14-gateway \
+  -v "$PWD/deploy/cvms02/Caddyfile.snippet:/etc/caddy/Caddyfile:ro" \
+  caddy:2.11.1 caddy run --config /etc/caddy/Caddyfile
+docker run --rm --network akashic-task14-gateway python:3.13-slim \
+  python -c '<http.client sends and asserts the four cases below>'
+docker rm -f akashic-task14-caddy akashic-task14-upstream
+docker network rm akashic-task14-gateway
+```
+
+The full inline stub and assertion programs are preserved in the Task 14 report beside the SDD task brief.
+
+| Replica request | Status | Stub evidence | Result |
+|---|---:|---:|---|
+| 4,194,304-byte `PUT /akashic-records/v2/uploads/0123456789abcdef0123456789abcdef/pieces/0` | 200 | `X-Received-Bytes: 4194304` | ✅ valid piece passed |
+| 6,000,000-byte `PUT` to the same piece path | 413 | no upstream header | ✅ Caddy refused it |
+| 71,680-byte `POST /akashic-records/v2/vaults/x/ops` | 413 | no upstream header | ✅ 64 KB route limit held |
+| 1,024-byte `POST` to the same operations path | 200 | `X-Received-Bytes: 1024` | ✅ ordinary small body passed |
+
+The two throwaway containers and internal network were removed after the run. After deployment, repeat the first
+case as a real authenticated upload through Cloudflare and the gateway, then verify a ranged content download and
+authenticated `GET /v2/storage` before publishing the beta.
+
+| Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
+|---|---|---|---|---|---|---|
+| C1 | An image added on one device appears and displays in its note on the other; both directions | skipped (owner) | ⏳ | ⏳ | skipped (owner) | Two `file.committed` audits with sizes only; one `versions` row per direction; corresponding `node.upsert` feed rows use the existing kind |
+| C2 | Interrupted upload resumes: start a ~100 MB video upload, cut the connection mid-way, reconnect; the server shows it resumed, not restarted | skipped (owner) | ⏳ | ⏳ | skipped (owner) | During interruption and after reconnect, record the same `uploads.id`, increasing received-piece state and unchanged `created_at`; then `status = 'committed'`, one `file.committed`, and one file `versions` row |
+| C3 | A file over the download threshold shows "Download (size)" in its note and in the Sync panel; tapping downloads it and it opens; an embedded video plays | skipped (owner) | ⏳ | ⏳ | skipped (owner) | `versions.size` is above `mobile_download_bytes`; one `file.committed`; ranged content requests are 206 and never create another version or audit event |
+| C4 | The same image replaced on both devices while offline: both versions in history, a notice on the device that committed last | skipped (owner) | ⏳ | ⏳ | skipped (owner) | Two new `file.committed` audits; two retained `versions` rows for the same node; current version equals the commit that arrived last |
+| C5 | Restore an earlier version of a file from the history modal; it reaches the other device | skipped (owner) | ⏳ | ⏳ | skipped (owner) | One `version.restored` audit; a new `versions` row with reason `restored` points to the restored blob; the prior current row remains |
+| C6 | Delete a file: it goes to Obsidian's trash on the other device; restore it from the trash view; back on both | skipped (owner) | ⏳ | ⏳ | skipped (owner) | `node.trashed` then `node.restored` audits; the file's complete `versions` row set and current version survive the round trip |
+| C7 | Over quota: with the quota lowered below usage, adding a file shows "storage is full" and notes still sync; restore the quota and the upload proceeds | skipped (owner) | ⏳ | ⏳ | skipped (owner) | One `quota.refused` audit with size only and no committed file version while blocked; note content still stores; after quota restoration, one `file.committed` and one file `versions` row |
+| C8 | Both devices already holding the same attachments (bound in 2A) reconcile without duplicates or conflict copies | skipped (owner) | ⏳ | ⏳ | skipped (owner) | Node/version counts remain one per identical attachment; no upload row and no new `file.committed` audit for bytes already held by the same owner |

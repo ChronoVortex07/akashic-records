@@ -200,3 +200,27 @@ foreign resources. Client application of a feed page, cursor advancement, deferr
 post-commit hooks is durable and atomic in IndexedDB; open notes use the live relay and closed notes catch up on
 demand instead of keeping hundreds of mobile document connections alive.
 
+## ADR-014 — Milestone 2B attachments: whole-file blobs over dedicated HTTPS pieces (2026-12-03)
+
+Attachments are immutable whole-file versions stored as content-addressed blobs. A device uploads a file in fixed
+4,194,304-byte (4 MiB) pieces over HTTPS to a dedicated piece route, then commits only after the staged whole file
+matches its declared SHA-256. The gateway gives only that route a 5 MB request-body allowance; every other API
+handle keeps 64 KB, while the application accepts at most 4 MiB + 64 KiB for a piece. The default per-file limit is
+268,435,456 bytes (256 MiB), operator-adjustable from 1 MiB to 2 GiB. Larger files remain local and visible as too
+large to sync. On mobile, downloads above the default 20 MiB threshold are on demand.
+
+The commit that reaches the server last becomes current; device clocks are not trusted, and every prior version is
+retained until permanent deletion. Restoring file content creates another version with the existing `restored`
+reason and audit action `version.restored`. Blob de-duplication is scoped to vaults owned by the same user, so a
+different owner's storage can never be probed through a skipped transfer. Quota accounts for distinct committed
+blobs, document state, and open-upload reservations in the owner's vaults. Exceeding it blocks only new attachment
+bytes—note editing and synchronization continue—and records `quota.refused`.
+
+A committed or restored file is announced as the existing `node.upsert` feed kind with a `content` descriptor;
+there is **no new feed kind**, and content changes do not bump the tree revision. This preserves compatibility with
+milestone 2A clients, whose feed parser rejects unknown kinds. Downloads are always inert attachments
+(`application/octet-stream`, `Content-Disposition: attachment`, `nosniff`, `no-store`). Sending attachment bytes
+through the live-editing WebSocket was rejected because large transfers would contend with typing and would make
+the relay forward data to Python; ~60 KB HTTP pieces were rejected because interrupted large uploads would require
+thousands of requests.
+

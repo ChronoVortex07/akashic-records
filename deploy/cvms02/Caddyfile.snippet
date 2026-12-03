@@ -13,23 +13,40 @@
 http://api.chronovortex.dev {
 	handle_path /akashic-records/* {
 		header X-Application akashic-records
-		request_body {
-			max_size 64KB
+		# Attachment pieces are 4 MiB. Keep this handle first and isolated from the smaller limits below.
+		@akashic_pieces path_regexp ^/v2/uploads/[^/]+/pieces/[0-9]+$
+		handle @akashic_pieces {
+			request_body {
+				max_size 5MB
+			}
+			reverse_proxy knowledge-api:8080
 		}
 		@akashic_sync path /sync /sync/*
 		handle @akashic_sync {
+			request_body {
+				max_size 64KB
+			}
 			reverse_proxy akashic-sync:8090
 		}
 		@akashic_api path /healthz /v1/* /v2/*
 		handle @akashic_api {
+			request_body {
+				max_size 64KB
+			}
 			reverse_proxy knowledge-api:8080
 		}
 		# The plugin opens {service URL}/auth/start in the browser: hand that one hop to the user-side host.
 		@akashic_signin path /auth/start
 		handle @akashic_signin {
+			request_body {
+				max_size 64KB
+			}
 			redir https://akashic-records.chronovortex.dev{uri} 302
 		}
 		handle {
+			request_body {
+				max_size 64KB
+			}
 			respond "akashic-records: no API route for {path}" 404
 		}
 	}
