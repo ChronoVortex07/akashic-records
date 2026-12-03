@@ -522,6 +522,58 @@ describe('DocManager', () => {
     expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
   });
 
+  it('releases a one-shot whose pass is omitted while keeping local text', async () => {
+    const server = await serverWith([[NOTE_ID, '']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello local' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    await store.appendUpdate(NOTE_ID, encodedText('hello local'));
+    const { manager, api, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+    vi.mocked(api.issuePasses).mockResolvedValue({ passes: [] });
+
+    await manager.attach(NOTE_ID, 'once');
+
+    expect(await persistedText(store, NOTE_ID)).toBe('hello local');
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(manager.getNoteState(NOTE_ID)).toBeNull();
+    expect(sockets).toHaveLength(0);
+  });
+
+  it('releases a one-shot receiving 4403 while keeping local text', async () => {
+    const server = await serverWith([[NOTE_ID, '']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello local' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    await store.appendUpdate(NOTE_ID, encodedText('hello local'));
+    let kicked = false;
+    const { manager, sockets } = makeManager(
+      server,
+      store,
+      vault,
+      [NOTE_ID],
+      300,
+      (provider) => {
+        provider.on('synced', () => {
+          if (kicked) return;
+          kicked = true;
+          provider.receiveStateless(JSON.stringify({
+            type: 'akashic-close',
+            code: 4403,
+            reason: 'access-revoked',
+          }));
+        });
+      },
+    );
+
+    await manager.attach(NOTE_ID, 'once');
+
+    expect(kicked).toBe(true);
+    expect(await persistedText(store, NOTE_ID)).toBe('hello local');
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(manager.getNoteState(NOTE_ID)).toBeNull();
+    expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
+  });
+
   it('releases documents and listeners after detach persistence completes', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();

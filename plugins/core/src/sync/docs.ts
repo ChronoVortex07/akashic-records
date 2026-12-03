@@ -350,10 +350,10 @@ export class DocManager implements DocHooks {
   }
 
   private async finishOnce(state: ManagedDoc): Promise<void> {
-    if (this.isRevoked(state.nodeId)) return;
     state.onceActive = true;
     let complete = false;
     try {
+      if (this.isRevoked(state.nodeId)) return;
       this.setStatus(state, 'connecting');
       await this.connect(state);
       if (this.isRevoked(state.nodeId)) return;
@@ -365,12 +365,12 @@ export class DocManager implements DocHooks {
       complete = true;
     } finally {
       state.onceActive = false;
-    }
-    if (complete && !this.liveRequests.has(state.nodeId)) {
-      state.releaseRequested = true;
-      await this.releaseState(state);
-    } else if (this.liveRequests.has(state.nodeId)) {
-      this.setStatus(state, 'live');
+      if (!this.liveRequests.has(state.nodeId)) {
+        state.releaseRequested = true;
+        await this.releaseState(state);
+      } else if (complete && !this.isRevoked(state.nodeId)) {
+        this.setStatus(state, 'live');
+      }
     }
   }
 
@@ -691,6 +691,10 @@ export class DocManager implements DocHooks {
     this.revokedNodeIds.add(state.nodeId);
     this.setStatus(state, 'revoked', new Error('Document access was revoked'));
     this.cancelRenewal(state);
+    if (state.onceActive && state.once !== null) {
+      this.revokeState(state);
+      return;
+    }
     void this.enqueueLifecycle(state, () => {
       this.revokeState(state);
     }).catch((error: unknown) => this.setStatus(state, 'revoked', asError(error)));
