@@ -8,7 +8,7 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
-import { editorInfoField, editorLivePreviewField, type Plugin } from 'obsidian';
+import { editorInfoField, editorLivePreviewField, Notice, type Plugin } from 'obsidian';
 
 import { formatBytes } from '../ui/format';
 
@@ -26,7 +26,13 @@ interface ResolvedDownload {
 type Download = (nodeId: string) => Promise<void>;
 
 const DOWNLOAD_BUTTON_CLASS = 'akashic-download-button';
+const DOWNLOAD_FAILURE_NOTICE = 'The file could not be downloaded. Try again from the Sync panel.';
 const refreshDownloads = StateEffect.define<void>();
+
+interface DownloadLink {
+  end: number;
+  linkpath: string;
+}
 
 /** Resolves note linkpaths against the files deliberately left off this device. */
 export class NotDownloadedIndex {
@@ -150,21 +156,8 @@ function downloadDecorations(
   const text = state.doc.toString();
   const ranges: ReturnType<ReturnType<typeof Decoration.widget>['range']>[] = [];
 
-  const wikiLink = /!?\[\[([^\]\n]+)\]\]/g;
-  for (const match of text.matchAll(wikiLink)) {
-    addDownloadDecoration(ranges, match, match[1] ?? '', sourcePath, index, download, rerender);
-  }
-  const markdownImage = /!\[[^\]\n]*\]\(([^)\n]+)\)/g;
-  for (const match of text.matchAll(markdownImage)) {
-    addDownloadDecoration(
-      ranges,
-      match,
-      markdownDestination(match[1] ?? ''),
-      sourcePath,
-      index,
-      download,
-      rerender,
-    );
+  for (const link of scanDownloadLinks(text)) {
+    addDownloadDecoration(ranges, link, sourcePath, index, download, rerender);
   }
   return Decoration.set(ranges, true);
 }
@@ -179,20 +172,18 @@ function isLivePreview(state: EditorState): boolean {
 
 function addDownloadDecoration(
   ranges: ReturnType<ReturnType<typeof Decoration.widget>['range']>[],
-  syntax: RegExpMatchArray,
-  linkpath: string,
+  link: DownloadLink,
   sourcePath: string,
   index: NotDownloadedIndex,
   download: Download,
   rerender: () => void,
 ): void {
-  const match = index.resolve(linkpath, sourcePath);
-  if (match === null || syntax.index === undefined) return;
-  const end = syntax.index + syntax[0].length;
+  const match = index.resolve(link.linkpath, sourcePath);
+  if (match === null) return;
   ranges.push(Decoration.widget({
     widget: new DownloadWidget(match, download, rerender),
     side: 1,
-  }).range(end));
+  }).range(link.end));
 }
 
 class DownloadWidget extends WidgetType {
@@ -235,12 +226,265 @@ function downloadButton(
       try {
         await download(match.nodeId);
         rerender();
+      } catch {
+        new Notice(DOWNLOAD_FAILURE_NOTICE);
       } finally {
         button.disabled = false;
       }
-    })().catch(() => undefined);
+    })();
   });
   return button;
+}
+
+/** Scans only Markdown text that can produce live-preview links. */
+function scanDownloadLinks(text: string): DownloadLink[] {
+  const links: DownloadLink[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    if (isLineStart(text, offset)) {
+      const blockEnd = codeBlockEnd(text, offset);
+      if (blockEnd !== null) {
+        offset = blockEnd;
+        continue;
+      }
+    }
+
+    if (text.startsWith('<!--', offset)) {
+      offset = commentEnd(text, offset + 4, '-->');
+      continue;
+    }
+    if (text.startsWith('%%', offset)) {
+      offset = commentEnd(text, offset + 2, '%%');
+      continue;
+    }
+    if (text[offset] === '`') {
+      const end = codeSpanEnd(text, offset);
+      if (end !== null) {
+        offset = end;
+        continue;
+      }
+    }
+    if (text[offset] === '\\' && isEscapable(text[offset + 1])) {
+      offset += 2;
+      continue;
+    }
+
+    const wiki = wikiLinkAt(text, offset);
+    if (wiki !== null) {
+      links.push(wiki);
+      offset = wiki.end;
+      continue;
+    }
+    const image = markdownImageAt(text, offset);
+    if (image !== null) {
+      links.push(image);
+      offset = image.end;
+      continue;
+    }
+    offset++;
+  }
+  return links;
+}
+
+function isLineStart(text: string, offset: number): boolean {
+  return offset === 0 || text[offset - 1] === '\n';
+}
+
+function codeBlockEnd(text: string, lineStart: number): number | null {
+  const firstEnd = lineEnd(text, lineStart);
+  const firstLine = text.slice(lineStart, withoutCarriageReturn(text, firstEnd));
+  if (/^(?: {4}|\t)/.test(firstLine)) return firstEnd;
+
+  const opener = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(firstLine);
+  if (opener === null) return null;
+  const marker = opener[2] ?? '';
+  const info = opener[3] ?? '';
+  if (marker[0] === '`' && info.includes('`')) return null;
+
+  let next = firstEnd;
+  while (next < text.length) {
+    const end = lineEnd(text, next);
+    const line = text.slice(next, withoutCarriageReturn(text, end));
+    const closing = /^( {0,3})(`+|~+)[ \t]*$/.exec(line);
+    if (
+      closing !== null
+      && closing[2]?.[0] === marker[0]
+      && (closing[2]?.length ?? 0) >= marker.length
+    ) {
+      return end;
+    }
+    next = end;
+  }
+  return text.length;
+}
+
+function lineEnd(text: string, lineStart: number): number {
+  const newline = text.indexOf('\n', lineStart);
+  return newline < 0 ? text.length : newline + 1;
+}
+
+function withoutCarriageReturn(text: string, lineEndOffset: number): number {
+  let end = lineEndOffset;
+  if (end > 0 && text[end - 1] === '\n') end--;
+  if (end > 0 && text[end - 1] === '\r') end--;
+  return end;
+}
+
+function commentEnd(text: string, contentStart: number, closing: string): number {
+  const end = text.indexOf(closing, contentStart);
+  return end < 0 ? text.length : end + closing.length;
+}
+
+function codeSpanEnd(text: string, start: number): number | null {
+  const markerLength = characterRun(text, start, '`');
+  let offset = start + markerLength;
+  while (offset < text.length) {
+    if (text[offset] !== '`') {
+      offset++;
+      continue;
+    }
+    const closingLength = characterRun(text, offset, '`');
+    if (closingLength === markerLength) return offset + closingLength;
+    offset += closingLength;
+  }
+  return null;
+}
+
+function characterRun(text: string, start: number, character: string): number {
+  let end = start;
+  while (text[end] === character) end++;
+  return end - start;
+}
+
+function isEscapable(value: string | undefined): boolean {
+  return value !== undefined && /^[!-/:-@[-`{-~]$/.test(value);
+}
+
+function wikiLinkAt(text: string, start: number): DownloadLink | null {
+  const embedded = text.startsWith('![[', start);
+  const linked = text.startsWith('[[', start) && text[start - 1] !== '!';
+  if (!embedded && !linked) return null;
+  const contentStart = start + (embedded ? 3 : 2);
+  const end = text.indexOf(']]', contentStart);
+  if (end < 0 || text.slice(contentStart, end).includes('\n')) return null;
+  return { end: end + 2, linkpath: text.slice(contentStart, end) };
+}
+
+function markdownImageAt(text: string, start: number): DownloadLink | null {
+  if (!text.startsWith('![', start) || text.startsWith('![[', start)) return null;
+  const labelEnd = markdownLabelEnd(text, start + 2);
+  if (labelEnd === null || text[labelEnd] !== '(') return null;
+  return markdownDestinationAt(text, labelEnd + 1);
+}
+
+function markdownLabelEnd(text: string, contentStart: number): number | null {
+  let depth = 1;
+  for (let offset = contentStart; offset < text.length; offset++) {
+    if (text[offset] === '\\' && isEscapable(text[offset + 1])) {
+      offset++;
+    } else if (text[offset] === '[') {
+      depth++;
+    } else if (text[offset] === ']') {
+      depth--;
+      if (depth === 0) return offset + 1;
+    }
+  }
+  return null;
+}
+
+function markdownDestinationAt(text: string, contentStart: number): DownloadLink | null {
+  const destination = text[contentStart] === '<'
+    ? angleDestination(text, contentStart)
+    : bareDestination(text, contentStart);
+  if (destination === null) return null;
+
+  const whitespace = linkWhitespaceEnd(text, destination.end);
+  if (whitespace === null) return null;
+  let end = whitespace.end;
+  if (text[end] !== ')') {
+    if (!whitespace.found) return null;
+    const titleEnd = linkTitleEnd(text, end);
+    if (titleEnd === null) return null;
+    const trailing = linkWhitespaceEnd(text, titleEnd);
+    if (trailing === null) return null;
+    end = trailing.end;
+  }
+  if (text[end] !== ')') return null;
+  return { end: end + 1, linkpath: unescapeMarkdown(destination.value) };
+}
+
+function angleDestination(
+  text: string,
+  start: number,
+): { value: string; end: number } | null {
+  for (let offset = start + 1; offset < text.length; offset++) {
+    const character = text[offset];
+    if (character === '\n' || character === '\r' || character === '<') return null;
+    if (character === '\\' && isEscapable(text[offset + 1])) {
+      offset++;
+    } else if (character === '>') {
+      return { value: text.slice(start + 1, offset), end: offset + 1 };
+    }
+  }
+  return null;
+}
+
+function bareDestination(
+  text: string,
+  start: number,
+): { value: string; end: number } | null {
+  let depth = 0;
+  let offset = start;
+  while (offset < text.length) {
+    const character = text[offset];
+    if (character === '\\' && isEscapable(text[offset + 1])) {
+      offset += 2;
+      continue;
+    }
+    if (character === '(') {
+      depth++;
+    } else if (character === ')') {
+      if (depth === 0) break;
+      depth--;
+    } else if (/\s/.test(character ?? '') || character === '<') {
+      break;
+    }
+    offset++;
+  }
+  if (depth !== 0) return null;
+  return { value: text.slice(start, offset), end: offset };
+}
+
+function linkWhitespaceEnd(
+  text: string,
+  start: number,
+): { end: number; found: boolean } | null {
+  let offset = start;
+  let lineEndings = 0;
+  while (offset < text.length && /[ \t\r\n]/.test(text[offset] ?? '')) {
+    if (text[offset] === '\n') lineEndings++;
+    if (lineEndings > 1) return null;
+    offset++;
+  }
+  return { end: offset, found: offset > start };
+}
+
+function linkTitleEnd(text: string, start: number): number | null {
+  const opener = text[start];
+  if (opener !== '"' && opener !== "'" && opener !== '(') return null;
+  const closing = opener === '(' ? ')' : opener;
+  for (let offset = start + 1; offset < text.length; offset++) {
+    if (text[offset] === '\\' && isEscapable(text[offset + 1])) {
+      offset++;
+    } else if (text[offset] === closing) {
+      return offset + 1;
+    }
+  }
+  return null;
+}
+
+function unescapeMarkdown(value: string): string {
+  return value.replace(/\\([!-/:-@[-`{-~])/g, '$1');
 }
 
 function cleanLinkpath(linkpath: string): string {
@@ -249,11 +493,6 @@ function cleanLinkpath(linkpath: string): string {
   const separators = [heading, alias].filter((index) => index >= 0);
   const end = separators.length === 0 ? linkpath.length : Math.min(...separators);
   return linkpath.slice(0, end).trim();
-}
-
-function markdownDestination(value: string): string {
-  const trimmed = value.trim();
-  return trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1).trim() : trimmed;
 }
 
 function pathKey(path: string): string {

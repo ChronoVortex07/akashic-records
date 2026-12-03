@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 
 import { EditorState, type Extension } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { Decoration, EditorView } from '@codemirror/view';
 import {
   editorInfoField,
   editorLivePreviewField,
+  Notice,
   type MarkdownPostProcessor,
   type Plugin,
 } from 'obsidian';
@@ -18,6 +19,7 @@ const MANUAL_ID = '30303030303030303030303030303030';
 
 afterEach(() => {
   document.body.replaceChildren();
+  (Notice as unknown as { messages: string[] }).messages.length = 0;
 });
 
 describe('NotDownloadedIndex', () => {
@@ -103,6 +105,59 @@ describe('registerDownloadButtons', () => {
     view.destroy();
   });
 
+  it('the live-preview scanner skips code, comments and escaped syntax', () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    const view = editorView([
+      '`[[Media/video.mp4]]`',
+      '```md',
+      '[[Media/video.mp4]]',
+      '```',
+      '    ![[Media/video.mp4]]',
+      '%% [[Media/video.mp4]] %%',
+      '<!-- ![[Media/video.mp4]] -->',
+      String.raw`\[[Media/video.mp4]]`,
+      String.raw`!\[[Media/video.mp4]]`,
+      String.raw`\![[Media/video.mp4]]`,
+      '[[Media/video.mp4]]',
+    ].join('\n'), fixture.extension);
+
+    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(1);
+    view.destroy();
+  });
+
+  it('the live-preview scanner supports CommonMark image destinations and titles', () => {
+    const index = new NotDownloadedIndex();
+    index.update([
+      { nodeId: VIDEO_ID, path: 'Media/video(1).mp4', size: 25 * 1_024 * 1_024 },
+      { nodeId: PHOTO_ID, path: 'Media/my photo.png', size: 1_024 },
+    ]);
+    const fixture = pluginFixture(index);
+    const view = editorView([
+      '![](Media/video(1).mp4)',
+      '![](Media/video(1).mp4 "Video title")',
+      '![](<../Media/my photo.png>)',
+      "![](<../Media/my photo.png> 'Photo title')",
+      '![](<../Media/my photo.png> (Photo title))',
+    ].join('\n'), fixture.extension);
+
+    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(5);
+    view.destroy();
+  });
+
+  it('the live-preview widget coexists with another decoration', () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    const otherDecoration = EditorView.decorations.of(Decoration.set([
+      Decoration.mark({ class: 'other-decoration' }).range(0, 1),
+    ]));
+    const view = editorView('X ![[Media/video.mp4]]', [otherDecoration, fixture.extension]);
+
+    expect(view.dom.querySelector('.other-decoration')?.textContent).toBe('X');
+    expect(view.dom.querySelectorAll('.akashic-download-button')).toHaveLength(1);
+    view.destroy();
+  });
+
   it('clicking calls download with the node id', async () => {
     const index = videoIndex();
     const fixture = pluginFixture(index);
@@ -117,6 +172,32 @@ describe('registerDownloadButtons', () => {
     expect(fixture.download).toHaveBeenCalledOnce();
     expect(fixture.download).toHaveBeenCalledWith(VIDEO_ID);
     expect(fixture.updateOptions).toHaveBeenCalledOnce();
+  });
+
+  it('a failed download shows path-free feedback, stays retryable and does not rerender', async () => {
+    const index = videoIndex();
+    const fixture = pluginFixture(index);
+    fixture.download.mockRejectedValueOnce(new Error('private path: Media/video.mp4'));
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
+    fixture.processor(root, context('Notes/Page.md'));
+    const button = root.querySelector<HTMLButtonElement>('.akashic-download-button')!;
+
+    button.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fixture.updateOptions).not.toHaveBeenCalled();
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'The file could not be downloaded. Try again from the Sync panel.',
+    ]);
+    expect(button.disabled).toBe(false);
+
+    button.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fixture.download).toHaveBeenCalledTimes(2);
   });
 });
 
