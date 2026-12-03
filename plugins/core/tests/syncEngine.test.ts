@@ -1,10 +1,12 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { startTestServer, type TestServer } from '@akashic-records/sync-server/testing';
 import { IDBFactory } from 'fake-indexeddb';
+import { Platform } from 'obsidian';
 import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CapabilitiesV2 } from '../src/client/contract';
+import type { Clock } from '../src/client/connection';
 import type { BindingPlan } from '../src/sync/binding';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engine';
@@ -12,7 +14,7 @@ import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager } from '../src/sync/files';
 import { TreeSync } from '../src/sync/tree';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
-import { deferred } from './helpers';
+import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const NOTE_ID = '11111111111111111111111111111111';
@@ -33,6 +35,56 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('does not load or delete persisted transfers before deferred first catch-up', async () => {
+    const catchUp = deferred<FeedPage>();
+    const getFeed = vi.fn(() => catchUp.promise);
+    const managerStart = vi.spyOn(FileManager.prototype, 'start');
+    const localSha256 = await sha256('local attachment');
+    const content = {
+      version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      sha256: localSha256,
+      size: new TextEncoder().encode('local attachment').length,
+    };
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+      getFeed,
+      startUpload: vi.fn(async () => ({
+        status: 'committed' as const,
+        upload_id: null,
+        piece_bytes: 4_194_304,
+        missing: [],
+        result: {
+          node: { ...fileNodeView(), content },
+          version_id: content.version_id,
+          replaced: null,
+        },
+      })),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+    const transfer = {
+      nodeId: FILE_ID,
+      uploadId: null,
+      sha256: localSha256,
+      size: new TextEncoder().encode('local attachment').length,
+      baseVersionId: null,
+      queuedAt: 1,
+    };
+    await fixture.durableStore.putTransfer(transfer);
+
+    const starting = fixture.engine.start(binding(fixture.server));
+    await waitFor(() => getFeed.mock.calls.length === 1, 'first feed catch-up did not defer');
+
+    try {
+      expect(managerStart).not.toHaveBeenCalled();
+      expect(await fixture.durableStore.transfers()).toEqual([transfer]);
+      expect(fixture.api.startUpload).not.toHaveBeenCalled();
+    } finally {
+      catchUp.resolve({ events: [], last_seq: 0, reset: false });
+      await starting;
+    }
+    expect(managerStart).toHaveBeenCalledOnce();
+  });
+
   it('modify on a tracked file reaches the file manager', async () => {
     const localChanged = vi.spyOn(FileManager.prototype, 'localChanged').mockResolvedValue();
     vi.spyOn(FileManager.prototype, 'start').mockResolvedValue();
@@ -101,6 +153,114 @@ describe('SyncEngine lifecycle', () => {
       maxFileBytes: 67_108_864,
       storage: { usedBytes: 2_255_000_000, quotaBytes: 10_737_418_240 },
     });
+  });
+
+  it('retries storage failures with backoff and on reconnect or resume while keeping the error in status', async () => {
+    const clock = new FakeClock();
+    const storage = vi.fn()
+      .mockRejectedValueOnce(new Error('transient storage failure'))
+      .mockResolvedValue({
+        used_bytes: 2_255_000_000,
+        quota_bytes: 10_737_418_240,
+        max_file_bytes: 67_108_864,
+        piece_bytes: 2_097_152,
+        mobile_download_bytes: 8_388_608,
+      });
+    const fixture = await makeFixture({ storage, clock });
+
+    await fixture.engine.start(binding(fixture.server));
+
+    expect(storage).toHaveBeenCalledOnce();
+    expect(fixture.engine.getStatus()).toMatchObject({
+      lastError: expect.stringContaining('transient storage failure'),
+      files: { maxFileBytes: 268_435_456, storage: null },
+    });
+    clock.advance(999);
+    expect(storage).toHaveBeenCalledOnce();
+    clock.advance(1);
+    await waitFor(() => storage.mock.calls.length === 2, 'storage backoff did not retry');
+    await waitFor(() => fixture.engine.getStatus().files.storage !== null, 'retried storage was not applied');
+    expect(fixture.engine.getStatus()).toMatchObject({
+      files: {
+        maxFileBytes: 67_108_864,
+        storage: { usedBytes: 2_255_000_000, quotaBytes: 10_737_418_240 },
+      },
+    });
+    expect(fixture.engine.getStatus().lastError).toBeUndefined();
+
+    storage.mockRejectedValueOnce(new Error('reconnect storage failure'));
+    fixture.feedSockets[0]!.readyState = 1;
+    fixture.feedSockets[0]!.onopen?.();
+    await waitFor(() => storage.mock.calls.length === 3, 'reconnect did not refresh storage');
+    await waitFor(() => fixture.engine.getStatus().lastError !== undefined, 'reconnect failure was not exposed');
+    expect(fixture.engine.getStatus().lastError).toContain('reconnect storage failure');
+
+    await fixture.engine.onResume();
+    await waitFor(() => storage.mock.calls.length === 4, 'resume did not refresh storage');
+    await waitFor(() => fixture.engine.getStatus().lastError === undefined, 'resume did not clear storage failure');
+  });
+
+  it('clamps a mobile threshold override to a reduced server file limit', async () => {
+    Platform.isMobile = true;
+    let threshold: number | null = null;
+    vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager) {
+      threshold = (this as unknown as { deps: { downloadThreshold(): number } }).deps.downloadThreshold();
+      return Promise.resolve();
+    });
+    try {
+      const fixture = await makeFixture({
+        mobileDownloadMb: () => 128,
+        storage: vi.fn(async () => ({
+          used_bytes: 0,
+          quota_bytes: 10_737_418_240,
+          max_file_bytes: 67_108_864,
+          piece_bytes: 4_194_304,
+          mobile_download_bytes: 20_971_520,
+        })),
+      });
+
+      await fixture.engine.start(binding(fixture.server));
+
+      expect(threshold).toBe(67_108_864);
+    } finally {
+      Platform.isMobile = false;
+    }
+  });
+
+  it('signals node path changes after remote rename and delete', async () => {
+    const events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+      getFeed: async (_vaultId, after) => ({
+        events: events.filter((event) => event.seq > after),
+        last_seq: events.at(-1)?.seq ?? after,
+        reset: false,
+      }),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    const changed = vi.fn();
+    fixture.engine.subscribeNodes(changed);
+
+    events.push({
+      seq: 1,
+      kind: 'node.upsert',
+      node_id: FILE_ID,
+      node: { ...fileNodeView(), name: 'renamed.pdf', revision: 2 },
+    });
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 1 }) });
+    await waitForAsync(
+      async () => (await fixture.durableStore.nodes()).some((node) => node.path === 'renamed.pdf'),
+      'remote file rename was not applied',
+    );
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    events.push({ seq: 2, kind: 'node.removed', node_id: FILE_ID, node: null });
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 2 }) });
+    await waitForAsync(
+      async () => !(await fixture.durableStore.nodes()).some((node) => node.id === FILE_ID),
+      'remote file delete was not applied',
+    );
+    expect(changed).toHaveBeenCalledTimes(2);
   });
 
   it('refreshes storage after an attachment commit', async () => {
@@ -617,6 +777,8 @@ interface FixtureOptions {
   createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
   storage?: SyncEngineApi['storage'];
   startUpload?: SyncEngineApi['startUpload'];
+  clock?: Clock;
+  mobileDownloadMb?: () => number | null;
 }
 
 async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
@@ -671,6 +833,8 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
       docSockets.push(socket);
       return socket;
     }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
   });
   runningEngines.push(engine);
   return { server, store, durableStore, vault, engine, api, feedSockets, docSockets };

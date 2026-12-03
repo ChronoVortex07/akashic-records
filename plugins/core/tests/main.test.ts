@@ -6,8 +6,9 @@ import AkashicRecordsPlugin from '../src/main';
 import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
+import { SyncEngine } from '../src/sync/engine';
 import * as syncStore from '../src/sync/store';
-import type { Binding } from '../src/sync/store';
+import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
@@ -379,6 +380,61 @@ describe('plugin account wiring', () => {
     (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add('tracked.pdf');
     callback?.(menu, { path: 'tracked.pdf' }, 'file-explorer');
     expect(titles).toEqual(['Show version history']);
+  });
+
+  it('refreshes tracked file paths after remote rename and delete notifications', async () => {
+    const { plugin, secrets, setActiveFile } = setup();
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
+      v: 1,
+      base_url: BASE,
+      refresh_token: 'refresh-token',
+      device_session_id: '11111111111111111111111111111111',
+      user: USER,
+      device_name: 'Linux desktop',
+    }));
+    let nodesChanged: () => void = () => undefined;
+    vi.spyOn(SyncEngine.prototype, 'subscribeNodes').mockImplementation((listener) => {
+      nodesChanged = listener;
+      return () => undefined;
+    });
+    await plugin.onload();
+    const command = (plugin as unknown as {
+      commands: Array<{ id: string; checkCallback?: (checking: boolean) => boolean }>;
+    }).commands.find(({ id }) => id === 'show-version-history')!;
+    const tracked: LocalNode = {
+      id: '33333333333333333333333333333333',
+      parentId: null,
+      name: 'scan.pdf',
+      kind: 'file',
+      revision: 1,
+      path: 'scan.pdf',
+      syncedSha256: null,
+      contentVersionId: null,
+      mtime: 1,
+      size: 10,
+    };
+    await plugin.syncStore.mutate({ putTreeNodes: [tracked] });
+    nodesChanged();
+    await flush();
+    setActiveFile({ path: 'scan.pdf' });
+    expect(command.checkCallback?.(true)).toBe(true);
+    expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['scan.pdf']));
+
+    await plugin.syncStore.mutate({
+      putTreeNodes: [{ ...tracked, name: 'renamed.pdf', path: 'renamed.pdf', revision: 2 }],
+    });
+    nodesChanged();
+    await flush();
+    expect(command.checkCallback?.(true)).toBe(false);
+    expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['renamed.pdf']));
+    setActiveFile({ path: 'renamed.pdf' });
+    expect(command.checkCallback?.(true)).toBe(true);
+
+    await plugin.syncStore.mutate({ deleteNodeIds: [tracked.id] });
+    nodesChanged();
+    await flush();
+    expect(command.checkCallback?.(true)).toBe(false);
+    expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set());
   });
 
   it('the mobile threshold setting reads the current value in render', async () => {

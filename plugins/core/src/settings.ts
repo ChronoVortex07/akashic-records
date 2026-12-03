@@ -46,6 +46,21 @@ export const DEFAULT_SETTINGS: Readonly<CoreSettings> = Object.freeze({
 });
 
 export const TIMEOUT_LIMITS = { min: 2, max: 60 } as const;
+const MEBIBYTE = 1_048_576;
+
+/** Resolves the per-device override without ever exceeding the service's current file-size limit. */
+export function effectiveMobileDownloadBytes(
+  overrideMb: number | null,
+  serverDefaultBytes: number,
+  maxFileBytes: number,
+): number {
+  const maximum = Number.isFinite(maxFileBytes) ? Math.max(0, Math.round(maxFileBytes)) : 0;
+  const fallback = Number.isFinite(serverDefaultBytes) ? serverDefaultBytes : 0;
+  const requested = overrideMb !== null && Number.isFinite(overrideMb)
+    ? overrideMb * MEBIBYTE
+    : fallback;
+  return Math.min(maximum, Math.max(0, Math.round(requested)));
+}
 
 /** Accept whatever is on disk (missing, old or hand-edited) and return only known keys. */
 export function sanitizeSettings(raw: unknown): CoreSettings {

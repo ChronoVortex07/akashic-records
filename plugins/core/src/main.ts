@@ -55,6 +55,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private syncTransition: Promise<void> = Promise.resolve();
   private offSession: (() => void) | null = null;
   private offSyncStatus: (() => void) | null = null;
+  private offSyncNodes: (() => void) | null = null;
   private readonly editorSync = new EditorEngineHost();
   private readonly notDownloadedIndex = new NotDownloadedIndex();
   private readonly accountModals = new Set<Modal>();
@@ -64,6 +65,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private bindingInFlight = false;
   private syncBinding: Binding | null = null;
   private pendingSyncBinding: Binding | null = null;
+  private syncCacheGeneration = 0;
   private syncNoteIdsByPath = new Map<string, string>();
   private syncFilePaths = new Set<string>();
   private bindingNotSynced: NotSyncedFile[] = [];
@@ -183,6 +185,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSession = null;
     this.offSyncStatus?.();
     this.offSyncStatus = null;
+    this.offSyncNodes?.();
+    this.offSyncNodes = null;
     this.editorSync.setEngine(null);
     const engine = this.syncEngine;
     this.syncEngine = null;
@@ -477,6 +481,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.closeSyncModals();
     await this.syncEngine?.stop();
     await this.syncStore.clear();
+    this.syncCacheGeneration++;
     this.syncBinding = null;
     this.bindingNotSynced = [];
     this.syncNoteIdsByPath.clear();
@@ -597,8 +602,11 @@ export default class AkashicRecordsPlugin extends Plugin {
     const previous = this.syncEngine;
     this.offSyncStatus?.();
     this.offSyncStatus = null;
+    this.offSyncNodes?.();
+    this.offSyncNodes = null;
     this.editorSync.setEngine(null);
     this.syncEngine = null;
+    this.syncCacheGeneration++;
     this.syncBinding = null;
     this.pendingSyncBinding = null;
     this.syncNoteIdsByPath.clear();
@@ -627,6 +635,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncStatus = engine.subscribe(() => {
       this.notDownloadedIndex.update(engine.getStatus().files.notDownloaded);
       this.notifySyncUi();
+    });
+    this.offSyncNodes = engine.subscribeNodes(() => {
       void this.refreshSyncNoteCache(engine);
     });
     this.editorSync.setEngine(engine);
@@ -637,6 +647,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed || generation !== this.syncGeneration) {
       this.offSyncStatus?.();
       this.offSyncStatus = null;
+      this.offSyncNodes?.();
+      this.offSyncNodes = null;
       this.editorSync.setEngine(null);
       this.syncEngine = null;
       await engine.stop();
@@ -729,8 +741,9 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private async refreshSyncNoteCache(engine: SyncEngine): Promise<void> {
+    const generation = ++this.syncCacheGeneration;
     const nodes = await this.syncStore.nodes();
-    if (engine !== this.syncEngine || this.disposed) return;
+    if (engine !== this.syncEngine || this.disposed || generation !== this.syncCacheGeneration) return;
     this.syncNoteIdsByPath = new Map(nodes
       .filter((node) => node.kind === 'note' || node.kind === 'file')
       .map((node) => [node.path, node.id] as const));

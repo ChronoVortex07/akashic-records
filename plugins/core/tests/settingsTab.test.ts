@@ -3,7 +3,7 @@ import type { App, Setting as ObsidianSetting } from 'obsidian';
 import type AkashicRecordsPlugin from '../src/main';
 import type { SessionState } from '../src/account/session';
 import type { ConnectionSnapshot } from '../src/client/connection';
-import { DEFAULT_SETTINGS, type CoreSettings } from '../src/settings';
+import { DEFAULT_SETTINGS, effectiveMobileDownloadBytes, type CoreSettings } from '../src/settings';
 import { AkashicSettingTab, type SettingRow } from '../src/ui/SettingsTab';
 import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
@@ -99,6 +99,11 @@ const summary = (settings: Setting[]) =>
   }));
 
 describe('settings tab', () => {
+  it('clamps the effective mobile threshold to the live server file limit', () => {
+    expect(effectiveMobileDownloadBytes(128, 20 * 1_048_576, 64 * 1_048_576)).toBe(64 * 1_048_576);
+    expect(effectiveMobileDownloadBytes(null, 80 * 1_048_576, 64 * 1_048_576)).toBe(64 * 1_048_576);
+  });
+
   it('declares its settings for Obsidian 1.13+ search', () => {
     const defs = setup().tab.getSettingDefinitions();
     expect(defs.map((d) => d.name)).toEqual(ROW_NAMES);

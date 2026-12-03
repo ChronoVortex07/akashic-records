@@ -4,7 +4,8 @@ import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
 import type { CapabilitiesV2 } from '../client/contract';
-import { defaultClock } from '../client/connection';
+import { defaultClock, type Clock } from '../client/connection';
+import { effectiveMobileDownloadBytes } from '../settings';
 import { formatBytes } from '../ui/format';
 import type { VaultAdapter } from './adapter';
 import { SyncApiError } from './api';
@@ -20,6 +21,8 @@ import { TreeSync, type TreeApi } from './tree';
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
 const DEFAULT_PIECE_BYTES = 4_194_304;
 const DEFAULT_MOBILE_DOWNLOAD_BYTES = 20_971_520;
+const INITIAL_STORAGE_RETRY_MS = 1_000;
+const MAX_STORAGE_RETRY_MS = 60_000;
 
 export interface EngineFilesStatus extends FilesStatus {
   maxFileBytes: number;
@@ -68,6 +71,7 @@ export interface SyncEngineDeps {
   now?: () => number;
   random?: () => number;
   mobileDownloadMb?: () => number | null;
+  clock?: Clock;
 }
 
 /** Composes tree, feed, document and editor lifecycles around one durable local store. */
@@ -81,8 +85,10 @@ export class SyncEngine {
   private readonly openFeedSocket: NonNullable<SyncEngineDeps['openFeedSocket']>;
   private readonly createDocSocket: NonNullable<SyncEngineDeps['createDocSocket']>;
   private readonly now: () => number;
+  private readonly clock: Clock;
   private readonly random?: () => number;
   private readonly listeners = new Set<() => void>();
+  private readonly nodeListeners = new Set<() => void>();
   private readonly explicitLive = new Map<string, number>();
   private workspaceLive = new Set<string>();
   private status: SyncStatus = {
@@ -108,6 +114,9 @@ export class SyncEngine {
   private editorBindingToken: object = {};
   private filesSummary: string | null = null;
   private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
+  private storageError: string | null = null;
+  private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
+  private stopStorageRefresh: (() => void) | null = null;
   private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: SyncEngineDeps) {
@@ -119,7 +128,8 @@ export class SyncEngine {
     this.openNotes = deps.openNotes;
     this.openFeedSocket = deps.openFeedSocket ?? ((url, protocols) => new WebSocket(url, protocols));
     this.createDocSocket = deps.createDocSocket ?? ((url) => new HocuspocusProviderWebsocket({ url }));
-    this.now = deps.now ?? (() => Date.now() / 1_000);
+    this.clock = deps.clock ?? defaultClock();
+    this.now = deps.now ?? (() => this.clock.now() / 1_000);
     this.random = deps.random;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
   }
@@ -159,6 +169,7 @@ export class SyncEngine {
     this.quiesceComponents();
     return this.enqueueLifecycle(async () => {
       await this.stopComponents();
+      this.storageError = null;
       await this.refreshStatus('signed-out');
     });
   }
@@ -188,6 +199,8 @@ export class SyncEngine {
         docs.resume(live),
       ]);
       if (generation !== this.generation || this.feed !== feed) return;
+      await this.refreshCurrentStorage?.(true);
+      if (generation !== this.generation || this.feed !== feed) return;
       await this.refreshFeedStatus(generation, feed);
     });
   }
@@ -204,6 +217,12 @@ export class SyncEngine {
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** Emits after a successful mutation that may change the tracked node/path index. */
+  subscribeNodes(fn: () => void): () => void {
+    this.nodeListeners.add(fn);
+    return () => this.nodeListeners.delete(fn);
   }
 
   async nodeIdForPath(path: string): Promise<string | null> {
@@ -264,6 +283,7 @@ export class SyncEngine {
     if (generation !== this.generation) return { committed, connected: false };
     this.filesSummary = null;
     this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
+    this.storageError = null;
     this.setStatus({
       state: 'starting',
       queued: 0,
@@ -303,18 +323,76 @@ export class SyncEngine {
       };
       let tree!: TreeSync;
       let files!: FileManager;
+      type StorageInfo = Awaited<ReturnType<SyncEngineApi['storage']>>;
+      let cachedStorage: StorageInfo | null = null;
+      let filesStarted = false;
+      let storageInFlight: Promise<void> | null = null;
+      let storageRetryTimer: unknown = null;
+      let storageRetryMs = INITIAL_STORAGE_RETRY_MS;
+      let storageStopped = false;
+      const clearStorageRetry = (): void => {
+        if (storageRetryTimer !== null) this.clock.clearTimeout(storageRetryTimer);
+        storageRetryTimer = null;
+      };
+      const scheduleStorageRetry = (): void => {
+        if (storageStopped || generation !== this.generation || storageRetryTimer !== null) return;
+        const delay = storageRetryMs;
+        storageRetryMs = Math.min(MAX_STORAGE_RETRY_MS, storageRetryMs * 2);
+        storageRetryTimer = this.clock.setTimeout(() => {
+          storageRetryTimer = null;
+          void refreshStorage();
+        }, delay);
+      };
+      const applyLimits = (info: StorageInfo): void => {
+        limits.maxFileBytes = info.max_file_bytes;
+        limits.pieceBytes = info.piece_bytes;
+        limits.mobileDownloadBytes = info.mobile_download_bytes;
+        this.maxFileBytes = info.max_file_bytes;
+      };
+      const refreshStorage = (force = false): Promise<void> => {
+        if (storageStopped || generation !== this.generation) return Promise.resolve();
+        if (force) clearStorageRetry();
+        if (storageInFlight !== null) return storageInFlight;
+        let tracked!: Promise<void>;
+        tracked = (async () => {
+          try {
+            const info = await this.api.storage();
+            if (storageStopped || generation !== this.generation || this.files !== files) return;
+            applyLimits(info);
+            cachedStorage = info;
+            if (filesStarted) await files.refreshStorage();
+            if (storageStopped || generation !== this.generation || this.files !== files) return;
+            this.storageError = null;
+            storageRetryMs = INITIAL_STORAGE_RETRY_MS;
+            clearStorageRetry();
+          } catch (error: unknown) {
+            if (storageStopped || generation !== this.generation || this.files !== files) return;
+            const detail = error instanceof Error ? error.message : 'unknown error';
+            this.storageError = `Could not refresh attachment storage: ${detail}`;
+            scheduleStorageRetry();
+          } finally {
+            if (storageInFlight === tracked) storageInFlight = null;
+          }
+          if (!storageStopped && generation === this.generation && this.files === files) {
+            await this.refreshStatus();
+          }
+        })();
+        storageInFlight = tracked;
+        return tracked;
+      };
+      this.refreshCurrentStorage = refreshStorage;
+      this.stopStorageRefresh = () => {
+        storageStopped = true;
+        clearStorageRetry();
+      };
       const refreshStorageAfterCommit = (): void => {
-        void files.refreshStorage().catch(() => undefined);
+        void refreshStorage(true);
       };
       const filesApi: FilesApi = {
         storage: async () => {
-          const info = await this.api.storage();
-          limits.maxFileBytes = info.max_file_bytes;
-          limits.pieceBytes = info.piece_bytes;
-          limits.mobileDownloadBytes = info.mobile_download_bytes;
-          if (generation === this.generation && this.files === files) {
-            this.maxFileBytes = info.max_file_bytes;
-          }
+          const info = cachedStorage ?? await this.api.storage();
+          cachedStorage = null;
+          applyLimits(info);
           return info;
         },
         startUpload: async (vaultId, request) => {
@@ -340,10 +418,11 @@ export class SyncEngine {
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
         vaultId: binding.vaultId,
         isMobile: Platform.isMobile,
-        downloadThreshold: () => {
-          const override = this.mobileDownloadMb();
-          return override === null ? limits.mobileDownloadBytes : override * 1_048_576;
-        },
+        downloadThreshold: () => effectiveMobileDownloadBytes(
+          this.mobileDownloadMb(),
+          limits.mobileDownloadBytes,
+          limits.maxFileBytes,
+        ),
         maxFileBytes: () => limits.maxFileBytes,
         pieceBytes: () => limits.pieceBytes,
         onNotice: (notice) => new Notice(fileNoticeText(notice, limits.maxFileBytes)),
@@ -352,7 +431,7 @@ export class SyncEngine {
             void this.refreshStatus().catch(() => undefined);
           }
         },
-        clock: defaultClock(),
+        clock: this.clock,
       });
       tree = new TreeSync({
         api: this.api,
@@ -367,7 +446,7 @@ export class SyncEngine {
       this.docs = docs;
       this.tree = tree;
       this.files = files;
-      await files.refreshStorage().catch(() => undefined);
+      await refreshStorage();
       if (generation !== this.generation) return { committed, connected: false };
       await tree.start();
       if (generation !== this.generation) return { committed, connected: false };
@@ -392,16 +471,22 @@ export class SyncEngine {
           if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
           const trackedFile = [...activeTree.trackedNodes().values()]
             .find((node) => node.kind === 'file' && node.path === change.path);
+          let treeChanged = false;
           if (change.type === 'modify') {
             const nodeId = await this.noteIdAtPath(change.path);
             if (nodeId !== null) await activeDocs.ingestDisk(nodeId, await this.adapter.readText(change.path));
             else if (trackedFile !== undefined) await activeFiles.localChanged(trackedFile.id);
-            else await activeTree.onLocalChange(change);
+            else {
+              await activeTree.onLocalChange(change);
+              treeChanged = true;
+            }
           } else if (change.type === 'create' && trackedFile !== undefined) {
             await activeFiles.localChanged(trackedFile.id);
           } else {
             await activeTree.onLocalChange(change);
+            treeChanged = true;
           }
+          if (treeChanged) this.notifyNodes();
           await this.reconcileOpenNotes();
           await this.refreshStatus();
         });
@@ -422,6 +507,8 @@ export class SyncEngine {
           const firstReconciliation = await this.store.filesReconciledAt() === null;
           const adopted = await tree.adoptUntrackedFiles();
           await files.start();
+          filesStarted = true;
+          if (cachedStorage !== null) await files.refreshStorage();
           if (!firstReconciliation || generation !== this.generation) return;
           await this.store.setFilesReconciledAt(this.now());
           this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} uploaded, ${adopted.copies} kept beside`;
@@ -439,6 +526,9 @@ export class SyncEngine {
           await this.queueChange(async () => {
             if (generation !== this.generation || this.tree !== tree) return;
             await tree.applyRemotePage(events, reset, cursor);
+            if (reset || events.some((event) => event.kind === 'node.upsert' || event.kind === 'node.removed')) {
+              this.notifyNodes();
+            }
             await this.reconcileOpenNotes();
             await this.refreshStatus();
           });
@@ -514,6 +604,9 @@ export class SyncEngine {
 
   /** Stops producers synchronously; their already-running work is drained by stopComponents. */
   private quiesceComponents(): void {
+    this.stopStorageRefresh?.();
+    this.stopStorageRefresh = null;
+    this.refreshCurrentStorage = null;
     this.offVault?.();
     this.offVault = null;
     this.offOpenNotes?.();
@@ -575,7 +668,10 @@ export class SyncEngine {
   }
 
   private feedStatus(status: FeedClientStatus): void {
-    if (status === 'connected') this.setState('live');
+    if (status === 'connected') {
+      this.setState('live');
+      if (this.acceptingWork) void this.refreshCurrentStorage?.(true);
+    }
     else if (status === 'offline') this.setState('offline');
     else if (status === 'signed-out') {
       this.acceptingWork = false;
@@ -619,7 +715,7 @@ export class SyncEngine {
     const documentError = documentFailures.length === 0
       ? undefined
       : `${documentFailures.length} note${documentFailures.length === 1 ? '' : 's'} need attention`;
-    const statusError = lastError ?? documentError;
+    const statusError = lastError ?? documentError ?? this.storageError ?? undefined;
     const managerFiles = this.files?.status() ?? emptyFilesStatus();
     const tooLarge = new Set(managerFiles.tooLarge);
     for (const record of unsyncable) {
@@ -664,6 +760,10 @@ export class SyncEngine {
     if (same) return;
     this.status = status;
     for (const listener of this.listeners) listener();
+  }
+
+  private notifyNodes(): void {
+    for (const listener of this.nodeListeners) listener();
   }
 
   private enqueueLifecycle<T>(task: () => Promise<T>): Promise<T> {
