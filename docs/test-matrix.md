@@ -198,6 +198,14 @@ backoff in `onopen` made `keeps increasing reconnect backoff when opened sockets
 opening a third socket before the required two-second delay (1 failed, 9 skipped). All mutations existed only in
 scratch files under `/tmp/akashic-task11-fix-mutation-20261203` mounted read-only over the container source; the
 working-tree implementation was never mutated.
+On 2026-12-03, Task 12's isolated mounted-source checks broke both live-document history controls. Inserting the
+disk file before the first server sync made `adopting server state for an identical file leaves the text unchanged`
+fail with `hellohello` instead of `hello` (1 failed, 10 skipped). Removing the recorded SHA-256 comparison made
+`write-back followed by its modify event produces no Yjs update` fail by reverting `hello remote` to the stale
+echo `hello` (1 failed, 10 skipped). Both mutations existed only in
+`/tmp/akashic-task12-mutation.7lviHB/docs.ts`, mounted read-only over the container source; the scratch file was
+restored and byte-compared with the working-tree source after each check, and the real implementation was never
+mutated.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

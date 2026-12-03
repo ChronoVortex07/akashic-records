@@ -1,0 +1,60 @@
+import type { PassGrant, PassesResponse } from './contract';
+
+const MAX_BATCH = 200;
+const RENEW_BEFORE_SECONDS = 60;
+
+export interface PassApi {
+  issuePasses(nodeIds: string[]): Promise<PassesResponse>;
+}
+
+interface CachedPass {
+  grant: PassGrant;
+  expiresAt: number;
+}
+
+/** Caches short-lived document passes and refreshes them in API-sized batches. */
+export class PassCache {
+  private readonly cached = new Map<string, CachedPass>();
+
+  constructor(
+    private readonly api: PassApi,
+    private readonly now: () => number,
+  ) {}
+
+  async get(nodeIds: string[]): Promise<Map<string, PassGrant>> {
+    const requested = [...new Set(nodeIds)];
+    const refresh: string[] = [];
+    const now = this.now();
+    for (const nodeId of requested) {
+      const entry = this.cached.get(nodeId);
+      if (entry === undefined || entry.expiresAt - now < RENEW_BEFORE_SECONDS) {
+        refresh.push(nodeId);
+      }
+    }
+
+    for (let offset = 0; offset < refresh.length; offset += MAX_BATCH) {
+      const batch = refresh.slice(offset, offset + MAX_BATCH);
+      for (const nodeId of batch) this.cached.delete(nodeId);
+      const issuedAt = this.now();
+      const response = await this.api.issuePasses(batch);
+      for (const grant of response.passes) {
+        if (!batch.includes(grant.node_id)) continue;
+        this.cached.set(grant.node_id, {
+          grant,
+          expiresAt: issuedAt + grant.expires_in,
+        });
+      }
+    }
+
+    const result = new Map<string, PassGrant>();
+    for (const nodeId of requested) {
+      const entry = this.cached.get(nodeId);
+      if (entry !== undefined) result.set(nodeId, entry.grant);
+    }
+    return result;
+  }
+
+  invalidate(nodeId: string): void {
+    this.cached.delete(nodeId);
+  }
+}
