@@ -28,6 +28,10 @@ const INTERNAL_SOCKET = process.env.KAPI_E2E_INTERNAL_SOCKET;
 const INTERNAL_SECRET_FILE = process.env.KAPI_E2E_INTERNAL_SECRET_FILE;
 const OWNER_EMAIL = 'e2e-owner@example.com';
 const TEST_TIMEOUT = 30_000;
+const LOG_CANARY_NOTE_NAME = 'ARLogCanaryNote-7f3a.md';
+const LOG_CANARY_FOLDER_NAME = 'ARLogCanaryFolder-8b4c';
+const LOG_CANARY_PATH = `${LOG_CANARY_FOLDER_NAME}/${LOG_CANARY_NOTE_NAME}`;
+const LOG_CANARY_TEXT = 'AR_LOG_CANARY_TEXT_91d5_live_note';
 
 const fetchTransport: HttpTransport = async (request) => {
   try {
@@ -160,9 +164,32 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
     left.getText(TEXT_KEY).insert(0, 'left ');
     right.getText(TEXT_KEY).insert(right.getText(TEXT_KEY).length, ' right');
 
-    await waitFor(() => docText(left) === docText(right), 'concurrent documents did not converge');
-    expect(docText(left)).toContain('left ');
-    expect(docText(left)).toContain(' right');
+    await waitFor(
+      () => docText(left) === 'left middle right' && docText(right) === 'left middle right',
+      'concurrent documents did not converge exactly',
+    );
+    await waitFor(
+      async () => await persistedText(fixture.noteId) === 'left middle right',
+      'concurrent text did not reach Python persistence exactly',
+    );
+    expect(docText(left)).toBe('left middle right');
+    expect(docText(right)).toBe('left middle right');
+    expect(await persistedText(fixture.noteId)).toBe('left middle right');
+  }, TEST_TIMEOUT);
+
+  it('syncs fixed log-privacy canaries without exposing names, paths or note text', async () => {
+    const fixture = await createFixture();
+    await fixture.a.vault.createFolder(LOG_CANARY_FOLDER_NAME);
+    fixture.a.vault.emit({ type: 'create', path: LOG_CANARY_FOLDER_NAME, kind: 'folder' });
+    await waitFor(async () => await fixture.b.vault.stat(LOG_CANARY_FOLDER_NAME) !== null,
+      'log-canary folder did not sync');
+    await fixture.a.vault.writeText(LOG_CANARY_PATH, LOG_CANARY_TEXT);
+    fixture.a.vault.emit({ type: 'create', path: LOG_CANARY_PATH, kind: 'file' });
+
+    await waitFor(async () => await fixture.b.vault.stat(LOG_CANARY_PATH) !== null
+      && await fixture.b.vault.readText(LOG_CANARY_PATH) === LOG_CANARY_TEXT,
+      'log-canary note did not sync');
+    expect(await fixture.b.vault.readText(LOG_CANARY_PATH)).toBe(LOG_CANARY_TEXT);
   }, TEST_TIMEOUT);
 
   it('offline edits on both devices merge on reconnect without conflict copies', async () => {
@@ -317,6 +344,12 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
     await fixture.a.vault.trash(movedPath);
     fixture.a.vault.emit({ type: 'delete', path: movedPath, kind: 'file' });
     await waitFor(async () => await fixture.b.vault.stat(movedPath) === null, 'delete did not propagate');
+    fixture.a.engine.detach(fixture.noteId);
+    fixture.b.engine.detach(fixture.noteId);
+    await waitFor(
+      () => fixture.a.engine.ydoc(fixture.noteId) === null && fixture.b.engine.ydoc(fixture.noteId) === null,
+      'deleted documents did not detach',
+    );
     const trash = await deviceA.api.listTrash(fixture.a.binding.vaultId);
     expect(trash.entries).toEqual(expect.arrayContaining([
       expect.objectContaining({ node_id: fixture.noteId, name: 'Renamed.md' }),
@@ -328,16 +361,30 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
       node_id: fixture.noteId,
     }]);
     expect(restored.results[0]?.status).toBe('ok');
-    await waitFor(async () => await fixture.b.vault.stat(movedPath) !== null, 'restore did not propagate');
-    // Trashing deliberately kicks every live document connection for the node. A normal
-    // post-restore lifecycle clears that revoked connection before loading the restored text.
-    await fixture.b.engine.stop();
-    await fixture.b.engine.start(fixture.b.binding);
-    await fixture.b.engine.attach(fixture.noteId, 'once');
     await waitFor(
-      async () => await fixture.b.vault.readText(movedPath) === 'keep me',
-      'restored note content did not propagate',
+      async () => await fixture.a.vault.stat(movedPath) !== null
+        && await fixture.b.vault.stat(movedPath) !== null
+        && await fixture.a.vault.readText(movedPath) === 'keep me'
+        && await fixture.b.vault.readText(movedPath) === 'keep me',
+      'restored note content did not propagate exactly to both live engines',
     );
+    await waitFor(
+      async () => fixture.a.engine.ydoc(fixture.noteId) === null
+        && fixture.b.engine.ydoc(fixture.noteId) === null
+        && (await fixture.a.store.pendingHooks()).length === 0
+        && (await fixture.b.store.pendingHooks()).length === 0,
+      'restored-note hooks did not settle',
+    );
+    await settleWithin(
+      editDisk(fixture.a, fixture.noteId, movedPath, 'keep me after restore'),
+      'post-restore edit did not settle',
+    );
+    await waitFor(
+      async () => await fixture.b.vault.readText(movedPath) === 'keep me after restore',
+      'an edit after restore did not sync',
+    );
+    expect(await fixture.a.vault.readText(movedPath)).toBe('keep me after restore');
+    expect(await fixture.b.vault.readText(movedPath)).toBe('keep me after restore');
   }, TEST_TIMEOUT);
 
   it('restoring a version reaches the other device live', async () => {
@@ -372,7 +419,8 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
     await signingOutB.sessions.signOut();
     await waitFor(
       () => fixture.b.docSockets.length > 0
-        && fixture.b.docSockets.every(({ socket }) => socket.status === 'disconnected'),
+        && fixture.b.docSockets.every(({ socket }) => !socket.shouldConnect && socket.webSocket === null)
+        && fixture.b.rawDocSockets.every(({ socket }) => socket.readyState === WebSocket.CLOSED),
       'device B document socket did not close after sign-out',
     );
     bDoc.getText(TEXT_KEY).insert(bDoc.getText(TEXT_KEY).length, ' LATE');
@@ -588,6 +636,24 @@ async function waitFor(
   while (!await check()) {
     if (Date.now() >= deadline) throw new Error(message);
     await delay(20);
+  }
+}
+
+async function settleWithin<T>(
+  promise: Promise<T>,
+  message: string,
+  timeout = 10_000,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeout);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

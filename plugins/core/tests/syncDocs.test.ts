@@ -53,6 +53,31 @@ describe('DocManager', () => {
     expect(manager.ydoc(NOTE_ID)).toBeNull();
   });
 
+  it('uses a fresh transport for an edit after a changed hook releases the last provider', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': '' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+
+    await manager.noteChangedRemotely([NOTE_ID]);
+
+    expect(await vault.readText('Note.md')).toBe('hello');
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.shouldConnect).toBe(false);
+
+    await vault.writeText('Note.md', 'hello after restore');
+    await manager.ingestDisk(NOTE_ID, 'hello after restore');
+
+    expect(sockets).toHaveLength(2);
+    await waitFor(
+      () => (server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)) === 'hello after restore',
+      'fresh transport did not deliver the post-restore edit',
+    );
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello after restore');
+  });
+
   it('a locally created note initializes its Yjs history exactly once', async () => {
     const server = await serverWith([[NOTE_ID, '']]);
     const store = await makeStore();
@@ -179,6 +204,31 @@ describe('DocManager', () => {
     expect(document.getText('content').toString()).toBe('local abc remote');
   });
 
+  it('restarts from the persisted disk baseline without erasing a durable remote edit', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const first = makeManager(server, store, vault, [NOTE_ID]);
+    const firstDocument = await first.manager.attach(NOTE_ID, 'live');
+    await server.replaceText(NOTE_ID, 'hello remote');
+    await waitFor(
+      () => firstDocument.getText('content').toString() === 'hello remote',
+      'remote suffix was not durable before restart',
+    );
+    await first.manager.dispose();
+    await vault.writeText('Note.md', 'local hello');
+
+    const second = makeManager(server, store, vault, [NOTE_ID]);
+    const reconciled = await second.manager.attach(NOTE_ID, 'live');
+
+    expect(reconciled.getText('content').toString()).toBe('local hello remote');
+    await waitFor(
+      () => server.liveText(NOTE_ID) === 'local hello remote',
+      'restart reconciliation was not uploaded',
+    );
+  });
+
   it('keeps a live promotion attached while one-shot cleanup is finishing', async () => {
     const server = await serverWith([[NOTE_ID, 'remote']]);
     const store = await makeStore();
@@ -254,13 +304,23 @@ describe('DocManager', () => {
       await appendGate;
       await durable.appendUpdate(nodeId, update);
     });
-    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+    let provider: HocuspocusProvider | null = null;
+    const { manager } = makeManager(
+      server,
+      store,
+      vault,
+      [NOTE_ID],
+      300,
+      (attachedProvider) => { provider = attachedProvider; },
+    );
     const document = await manager.attach(NOTE_ID, 'live');
+    let outgoingMessages = 0;
+    provider!.on('outgoingMessage', () => { outgoingMessages += 1; });
+    const sentBeforeEdit = outgoingMessages;
 
     document.getText('content').insert(5, ' local');
     await started;
-    await delay(75);
-    expect(server.liveText(NOTE_ID)).toBe('hello');
+    expect(outgoingMessages).toBe(sentBeforeEdit);
     expect(await durable.updates(NOTE_ID)).toHaveLength(1);
 
     releaseAppend();
@@ -286,6 +346,10 @@ describe('DocManager', () => {
 
     await expect(manager.noteCreatedLocally(NOTE_ID)).rejects.toThrow('IndexedDB append failed');
     expect(await durable.updates(NOTE_ID)).toHaveLength(0);
+    expect(manager.getStatusSummary()).toMatchObject({
+      pendingUpdates: 1,
+      failures: [{ nodeId: NOTE_ID, kind: 'persistence', error: 'IndexedDB append failed' }],
+    });
     await waitFor(
       async () => (await persistedText(durable, NOTE_ID)) === 'hello',
       'failed local update was not retried',
@@ -421,6 +485,11 @@ describe('DocManager', () => {
       5_000,
     );
     expect(manager.getNoteState(NOTE_ID)?.error).toContain('pass endpoint unavailable');
+    expect(manager.getStatusSummary().failures).toEqual([expect.objectContaining({
+      nodeId: NOTE_ID,
+      kind: 'renewal',
+      error: 'pass endpoint unavailable',
+    })]);
     failRenewal = false;
     try {
       await waitFor(
@@ -463,6 +532,10 @@ describe('DocManager', () => {
 
     await server.kick('node', NOTE_ID);
     await waitFor(() => manager.awareness(NOTE_ID) === null, 'kicked document stayed attached');
+    expect(manager.getStatusSummary().failures).toEqual([expect.objectContaining({
+      nodeId: NOTE_ID,
+      kind: 'revoked',
+    })]);
     document.getText('content').insert(5, ' local');
     await waitFor(
       async () => (await persistedText(store, NOTE_ID)) === 'hello local',
@@ -497,6 +570,155 @@ describe('DocManager', () => {
     expect(document.getText('content').toString()).toBe('hello');
     expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
     expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
+  });
+
+  it('clears manager revocation only after a changed hook receives a fresh pass', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    let provider: HocuspocusProvider | null = null;
+    const { manager, api } = makeManager(
+      server,
+      store,
+      vault,
+      [NOTE_ID],
+      300,
+      (attachedProvider) => { provider = attachedProvider; },
+    );
+    await manager.attach(NOTE_ID, 'live');
+    provider!.receiveStateless(JSON.stringify({
+      type: 'akashic-close',
+      code: 4403,
+      reason: 'access-revoked',
+    }));
+    await waitFor(() => manager.getNoteState(NOTE_ID)?.kind === 'revoked', 'note was not revoked');
+    const passCalls = vi.mocked(api.issuePasses).mock.calls.length;
+
+    await manager.noteChangedRemotely([NOTE_ID]);
+
+    expect(api.issuePasses).toHaveBeenCalledTimes(passCalls + 1);
+    expect(manager.getNoteState(NOTE_ID)?.kind).toBe('live');
+    expect(manager.awareness(NOTE_ID)).not.toBeNull();
+  });
+
+  it('uses a fresh socket when a changed hook restores a revoked note', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    let provider: HocuspocusProvider | null = null;
+    const { manager, sockets } = makeManager(
+      server,
+      store,
+      vault,
+      [NOTE_ID],
+      300,
+      (attachedProvider) => { provider = attachedProvider; },
+    );
+    await manager.attach(NOTE_ID, 'live');
+    provider!.receiveStateless(JSON.stringify({
+      type: 'akashic-close',
+      code: 4403,
+      reason: 'access-revoked',
+    }));
+    await waitFor(() => manager.getNoteState(NOTE_ID)?.kind === 'revoked', 'note was not revoked');
+    sockets[0]!.disconnect();
+    manager.detach(NOTE_ID);
+    await waitFor(() => manager.ydoc(NOTE_ID) === null, 'revoked document did not detach');
+
+    await manager.noteChangedRemotely([NOTE_ID]);
+
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0]!.shouldConnect).toBe(false);
+    expect(sockets[1]!.shouldConnect).toBe(false);
+    expect(await vault.readText('Note.md')).toBe('hello');
+  });
+
+  it('uses a fresh pass to resume a local edit after a restored note is kicked again', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    let provider: HocuspocusProvider | null = null;
+    const { manager, api } = makeManager(
+      server,
+      store,
+      vault,
+      [NOTE_ID],
+      300,
+      (attachedProvider) => { provider = attachedProvider; },
+    );
+    await manager.attach(NOTE_ID, 'live');
+    provider!.receiveStateless(JSON.stringify({
+      type: 'akashic-close',
+      code: 4403,
+      reason: 'access-revoked',
+    }));
+    await waitFor(() => manager.getNoteState(NOTE_ID)?.kind === 'revoked', 'note was not revoked');
+    const passCalls = vi.mocked(api.issuePasses).mock.calls.length;
+    await vault.writeText('Note.md', 'hello restored edit');
+
+    await manager.ingestDisk(NOTE_ID, 'hello restored edit');
+
+    expect(api.issuePasses).toHaveBeenCalledTimes(passCalls + 1);
+    await waitFor(
+      () => server.liveText(NOTE_ID) === 'hello restored edit',
+      'freshly authorized local edit did not resume syncing',
+    );
+  });
+
+  it('restarts a logically closed provider before sending the next disk edit', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    let provider: HocuspocusProvider | null = null;
+    const { manager } = makeManager(
+      server,
+      store,
+      vault,
+      [NOTE_ID],
+      300,
+      (attachedProvider) => { provider = attachedProvider; },
+    );
+    await manager.attach(NOTE_ID, 'live');
+    const closed = provider!;
+    closed.onClose();
+    await vault.writeText('Note.md', 'hello after close');
+
+    await manager.ingestDisk(NOTE_ID, 'hello after close');
+
+    expect(provider).toBe(closed);
+    await waitFor(
+      () => server.liveText(NOTE_ID) === 'hello after close',
+      'replacement provider did not send the disk edit',
+    );
+  });
+
+  it('treats document hooks for a file deleted by later intent as successful no-ops', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault();
+    await store.mutate({ putNodes: [{
+      id: NOTE_ID,
+      parentId: null,
+      name: 'Missing.md',
+      kind: 'note',
+      revision: 1,
+      path: 'Missing.md',
+      syncedSha256: null,
+      mtime: 0,
+      size: 0,
+    }] });
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
+
+    await expect(manager.noteCreatedLocally(NOTE_ID)).resolves.toBeUndefined();
+    await expect(manager.noteChangedRemotely([NOTE_ID])).resolves.toBeUndefined();
+    await expect(manager.upload(NOTE_ID)).resolves.toBeUndefined();
+
+    expect(api.issuePasses).not.toHaveBeenCalled();
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
   });
 
   it('treats a node omitted from issuePasses after restart as revoked', async () => {
@@ -841,6 +1063,7 @@ function storeWithOverrides(
     setBinding: (binding) => store.setBinding(binding),
     getPendingBinding: () => store.getPendingBinding(),
     setPendingBinding: (binding) => store.setPendingBinding(binding),
+    cancelPendingBinding: () => store.cancelPendingBinding(),
     nodes: () => store.nodes(),
     queued: () => store.queued(),
     deferred: () => store.deferred(),

@@ -161,6 +161,57 @@ describe('LocalStore', () => {
     expect(await store.updates(node.id)).toEqual([]);
   });
 
+  it('cancels only the pending binding identity and its journals', async () => {
+    const store = await openLocalStore('akashic-records-sync:cancel-pending', new IDBFactory());
+    const foreign = { ...bindingJournal, id: `foreign:${node.id}`, vaultId: 'f'.repeat(32) };
+    await store.setPendingBinding(binding);
+    await store.mutate({ putBindingJournal: [bindingJournal, foreign], putNodes: [node] });
+
+    await store.cancelPendingBinding();
+
+    expect(await store.getPendingBinding()).toBeNull();
+    expect(await store.bindingJournal()).toEqual([foreign]);
+    expect(await store.nodes()).toEqual([node]);
+  });
+
+  it('upgrades a version-4 database by discarding journals without a vault id', async () => {
+    const idb = new IDBFactory();
+    const name = 'akashic-records-sync:v4-journal-migration';
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(name, 4);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore('meta', { keyPath: 'key' });
+        request.result.createObjectStore('nodes', { keyPath: 'id' });
+        const queue = request.result.createObjectStore('queue', { keyPath: 'sequence', autoIncrement: true });
+        queue.createIndex('op_id', 'op_id', { unique: true });
+        request.result.createObjectStore('deferred', { keyPath: 'key' });
+        request.result.createObjectStore('unsyncable', { keyPath: 'path' });
+        const hooks = request.result.createObjectStore('pendingHooks', {
+          keyPath: 'sequence', autoIncrement: true,
+        });
+        hooks.createIndex('hook_id', ['kind', 'nodeId']);
+        request.result.createObjectStore('bindingJournal', { keyPath: 'id' }).put({
+          id: 'legacy-journal',
+          action: 'server',
+          stage: 'done',
+          path: 'Note.md',
+          kind: 'note',
+        });
+        const updates = request.result.createObjectStore('updates', {
+          keyPath: 'sequence', autoIncrement: true,
+        });
+        updates.createIndex('node_id', 'node_id');
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+
+    const store = await openLocalStore(name, idb);
+
+    expect(await store.bindingJournal()).toEqual([]);
+  });
+
   it('keeps queued operations in insertion order', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000002', new IDBFactory());
     const first = { ...op, op_id: 'ffffffffffffffffffffffffffffffff' };

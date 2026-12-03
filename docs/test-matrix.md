@@ -300,6 +300,21 @@ generated and committed contract failed the dedicated conditional test while the
 mutations reported respectively 3, 1, 1, 1, and 1 failed tests and lived only under
 `/tmp/akashic-fw1r-mutations`; none modified the working tree. The unchanged focused backend set passed 176 tests,
 the unchanged sync-server suite passed 58 tests, and its typecheck passed.
+On 2026-12-03, milestone 2A final-review FW1r2 removed the relay's before-image state-vector loop, making
+`edit during a stalled before-restore store is preserved after restore and relay restart` fail. The mutation was
+isolated from the working tree.
+On 2026-12-03, milestone 2A final-review fix wave part 2b mounted isolated scratch mutations read-only over the
+plugin container. Removing the editor file-identity transaction boundary failed the single-transaction switch
+probe; ignoring the persisted disk baseline failed restart reconciliation; reusing the last provider's idle
+shared transport failed the post-restore fresh-transport test; disabling the one-shot upload failed the closed-note
+upload test; delaying transport disposal until after the accepted-work drain timed out both sign-out and unload;
+omitting the resume reset failed the stale-open transport test; suppressing document status aggregation failed the
+failure/pending/recovery test; sending before `appendUpdate` failed the deterministic outgoing-message barrier;
+using the pre-upsert relist protection set failed the conflict-copy test; recreating after a later delete failed the
+rename-then-delete test; retaining the version-4 schema failed the legacy-journal upgrade test; and retaining the
+pending binding's journals failed the cancellation test. The mutations reported respectively 1, 1, 1, 1, 2, 1,
+1, 1, 1, 1, 1, and 1 failed tests and lived only under `/tmp/akashic-fw2b-mutations`; none modified the working
+tree.
 
 **What the automated tests do not prove**: `requestUrl` behaviour on real devices, real TLS, Cloudflare in the
 path, SecretStorage persistence and isolation, or touch UI. Those are covered below.

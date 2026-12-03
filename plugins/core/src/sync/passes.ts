@@ -54,6 +54,11 @@ export class PassCache {
     return result;
   }
 
+  async refresh(nodeIds: string[]): Promise<Map<string, PassGrant>> {
+    for (const nodeId of nodeIds) this.cached.delete(nodeId);
+    return this.get(nodeIds);
+  }
+
   invalidate(nodeId: string): void {
     this.cached.delete(nodeId);
   }

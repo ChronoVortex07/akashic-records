@@ -192,6 +192,7 @@ describe('SyncEngine lifecycle', () => {
     }, 'closed note was not linked');
     await waitFor(() => serverDocumentText(fixture.server, closedId!) === 'created while closed',
       'closed note text was not uploaded');
+    await waitFor(() => fixture.engine.ydoc(closedId!) === null, 'one-shot upload did not release');
 
     expect(fixture.engine.ydoc(closedId!)).toBeNull();
   });
@@ -261,6 +262,58 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.engine.getStatus().state).toBe('signed-out');
   });
 
+  it.each(['sign-out', 'plugin unload'])('%s cancels a blocked document sync and keeps the accepted update durable',
+    async () => {
+      const fixture = await makeFixture();
+      await fixture.engine.start(binding(fixture.server));
+      const document = await fixture.engine.attach(NOTE_ID, 'live');
+      const socket = fixture.docSockets[0]!;
+      const before = (await fixture.durableStore.updates(NOTE_ID)).length;
+      if (socket.webSocket === null) throw new Error('document socket did not connect');
+      socket.webSocket.send = vi.fn();
+      await fixture.vault.writeText('Note.md', 'hello durable');
+      fixture.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
+      await waitForAsync(
+        async () => (await fixture.durableStore.updates(NOTE_ID)).length > before,
+        'accepted edit was not persisted before shutdown',
+      );
+
+      await fixture.engine.stop();
+
+      expect(await persistedText(fixture.durableStore, NOTE_ID)).toBe('hello durable');
+      expect(document.getText('content').toString()).toBe('hello durable');
+      expect(fixture.engine.getStatus().state).toBe('signed-out');
+    });
+
+  it('interrupts startup while a document hook is blocked on synchronization', async () => {
+    let blockedSocket: HocuspocusProviderWebsocket | null = null;
+    const fixture = await makeFixture({
+      createDocSocket: (url) => {
+        const socket = new HocuspocusProviderWebsocket({
+          url,
+          WebSocketPolyfill: WebSocket,
+          autoConnect: false,
+        });
+        socket.connect = vi.fn(async () => undefined);
+        blockedSocket = socket;
+        return socket;
+      },
+    });
+    await fixture.store.mutate({
+      putPendingHooks: [{ kind: 'noteChangedRemotely', nodeId: NOTE_ID }],
+    });
+
+    const starting = fixture.engine.start(binding(fixture.server));
+    await waitFor(
+      () => blockedSocket?.configuration.providerMap.has(NOTE_ID) === true,
+      'startup document synchronization did not block',
+    );
+    const stopping = fixture.engine.stop();
+
+    await Promise.all([starting, stopping]);
+    expect(fixture.engine.getStatus().state).toBe('signed-out');
+  });
+
   it('propagates remote page failures and does not report live', async () => {
     const applyError = new Error('remote page failed');
     vi.stubGlobal('window', { setTimeout, clearTimeout });
@@ -277,22 +330,71 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.engine.getStatus().state).not.toBe('live');
   });
 
-  it('onResume reconnects the feed and the shared socket', async () => {
+  it('onResume force-resets stale-open feed and document sockets and sends the exact queued edit', async () => {
     const fixture = await makeFixture();
     await fixture.engine.start(binding(fixture.server));
-    await fixture.engine.attach(NOTE_ID, 'live');
+    const document = await fixture.engine.attach(NOTE_ID, 'live');
     await waitFor(() => fixture.docSockets.length === 1, 'shared socket was not created');
     await waitFor(() => fixture.feedSockets.length === 1, 'feed socket was not created');
     const shared = fixture.docSockets[0]!;
-    shared.disconnect();
-    const reconnect = vi.spyOn(shared, 'connect');
+    if (shared.webSocket === null) throw new Error('document socket did not connect');
+    shared.webSocket.send = vi.fn();
+    const before = (await fixture.durableStore.updates(NOTE_ID)).length;
+    document.getText('content').insert(5, ' queued');
+    await waitForAsync(
+      async () => (await fixture.durableStore.updates(NOTE_ID)).length > before,
+      'queued edit was not durable',
+    );
+    expect(fixture.server.liveText(NOTE_ID)).toBe('hello');
 
     await fixture.engine.onResume();
 
     expect(fixture.feedSockets).toHaveLength(2);
+    expect(fixture.docSockets).toHaveLength(2);
     expect(fixture.feedSockets[0]?.closes).toEqual([{ code: 1000, reason: 'stopped' }]);
-    expect(reconnect).toHaveBeenCalled();
+    await waitFor(() => fixture.server.liveText(NOTE_ID) === 'hello queued', 'queued edit was not resumed');
+    expect(fixture.server.liveText(NOTE_ID)).toBe('hello queued');
     expect(fixture.engine.getStatus().state).toBe('live');
+  });
+
+  it('aggregates document persistence failures and pending updates into engine status, then recovers', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval });
+    let failAppend = false;
+    const fixture = await makeFixture({
+      wrapStore: (durable) => new Proxy(durable, {
+        get(target, property, receiver) {
+          if (property === 'appendUpdate') return async (nodeId: string, update: Uint8Array) => {
+            if (failAppend) throw new Error('IndexedDB append failed');
+            await durable.appendUpdate(nodeId, update);
+          };
+          const value: unknown = Reflect.get(target, property, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    const document = await fixture.engine.attach(NOTE_ID, 'live');
+    failAppend = true;
+
+    document.getText('content').insert(5, ' pending');
+    await waitFor(() => fixture.engine.getStatus().documentFailures.length === 1,
+      'document failure was not aggregated');
+
+    expect(fixture.engine.getStatus()).toMatchObject({
+      state: 'error',
+      pendingDocumentUpdates: 1,
+      lastError: '1 note need attention',
+      documentFailures: [{
+        nodeId: NOTE_ID,
+        path: 'Note.md',
+        kind: 'persistence',
+        error: 'IndexedDB append failed',
+      }],
+    });
+    failAppend = false;
+    await waitFor(() => fixture.engine.getStatus().state === 'live', 'document status did not recover', 4_000);
+    expect(fixture.engine.getStatus().pendingDocumentUpdates).toBe(0);
+    expect(fixture.engine.getStatus().documentFailures).toEqual([]);
   });
 });
 
@@ -331,6 +433,7 @@ interface FixtureOptions {
   wrapStore?: (store: LocalStore) => LocalStore;
   applyOps?: (server: TestServer, vaultId: string, operations: TreeOp[]) =>
     ReturnType<SyncEngineApi['applyOps']>;
+  createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
 }
 
 async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
@@ -369,7 +472,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
       feedSockets.push(socket);
       return socket;
     },
-    createDocSocket: (url) => {
+    createDocSocket: options.createDocSocket ?? ((url) => {
       const socket = new HocuspocusProviderWebsocket({
         url,
         WebSocketPolyfill: WebSocket,
@@ -381,7 +484,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
       });
       docSockets.push(socket);
       return socket;
-    },
+    }),
   });
   runningEngines.push(engine);
   return { server, store, durableStore, vault, engine, feedSockets, docSockets };
@@ -493,6 +596,14 @@ function serverDocumentText(server: TestServer, nodeId: string): string | null {
   if (update === undefined) return null;
   const document = new Y.Doc();
   Y.applyUpdate(document, update);
+  const text = document.getText('content').toString();
+  document.destroy();
+  return text;
+}
+
+async function persistedText(store: LocalStore, nodeId: string): Promise<string> {
+  const document = new Y.Doc();
+  for (const update of await store.updates(nodeId)) Y.applyUpdate(document, update);
   const text = document.getText('content').toString();
   document.destroy();
   return text;

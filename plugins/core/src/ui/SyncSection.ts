@@ -6,6 +6,7 @@ import type { Binding } from '../sync/store';
 export type SyncSectionState =
   | { kind: 'signed-out' }
   | { kind: 'unbound' }
+  | { kind: 'pending'; binding: Binding }
   | { kind: 'bound'; binding: Binding; status: SyncStatus };
 
 export interface SyncSectionHost {
@@ -13,6 +14,7 @@ export interface SyncSectionHost {
   subscribeSyncUi(listener: () => void): () => void;
   openBindModal(): void;
   turnOffSync(): Promise<void>;
+  cancelSyncSetup(): Promise<void>;
 }
 
 export interface SyncSettingRow {
@@ -52,6 +54,12 @@ export function createSyncSettingRow(host: SyncSectionHost): SyncSettingRow {
           action = () => host.openBindModal();
           return;
         }
+        if (state.kind === 'pending') {
+          setting.setDesc(`Setup for ${state.binding.vaultName} did not finish.`);
+          updateButton('Cancel setup', false);
+          action = () => void host.cancelSyncSetup();
+          return;
+        }
         setting.setDesc(`Synced with ${state.binding.vaultName}`);
         setting.descEl.createDiv({ cls: 'akashic-sync-status', text: syncStatusText(state.status) });
         updateButton('Turn off sync', false);
@@ -66,6 +74,8 @@ export function createSyncSettingRow(host: SyncSectionHost): SyncSettingRow {
 
 export function syncStatusText(status: SyncStatus): string {
   const state = status.state.charAt(0).toUpperCase() + status.state.slice(1).replace('-', ' ');
-  const queued = `State: ${state}. Queued operations: ${status.queued}.`;
+  const queued = `State: ${state}. Queued operations: ${status.queued}. ` +
+    `Pending document updates: ${status.pendingDocumentUpdates}. ` +
+    `Document failures: ${status.documentFailures.length}.`;
   return status.lastError === undefined ? queued : `${queued} Last error: ${status.lastError}`;
 }

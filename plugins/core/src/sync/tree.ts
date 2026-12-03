@@ -232,9 +232,13 @@ export class TreeSync {
     }
     if (deferred.length > 0) await this.store.mutate({ putDeferred: deferred });
 
+    // Upserts can preserve an occupied path by creating and queueing a conflict copy.
+    // Refresh protection before classifying local nodes as absent from the snapshot.
+    const queuedAfterUpserts = await this.store.queued();
+    const protectedIds = new Set(queuedAfterUpserts.map((operation) => operation.node_id));
     const remoteIds = new Set(snapshot.nodes.map((node) => node.id));
     const missingIds = new Set([...this.localNodes.values()]
-      .filter((local) => !remoteIds.has(local.id) && !queuedIds.has(local.id))
+      .filter((local) => !remoteIds.has(local.id) && !protectedIds.has(local.id))
       .map((local) => local.id));
     for (const local of [...this.localNodes.values()]) {
       if (!missingIds.has(local.id) || local.parentId !== null && missingIds.has(local.parentId)) continue;
@@ -911,6 +915,28 @@ export class TreeSync {
       await this.store.mutate({ dequeueOpIds: [operation.op_id] });
       return;
     }
+    const queued = await this.store.queued();
+    const operationIndex = queued.findIndex((candidate) => candidate.op_id === operation.op_id);
+    const laterDelete = operationIndex < 0 ? undefined : queued.slice(operationIndex + 1)
+      .find((candidate) => candidate.node_id === missing.id && candidate.type === 'delete');
+    if (laterDelete !== undefined || await this.adapter.stat(missing.path) === null) {
+      const ids = this.subtreeIds(missing.id);
+      const obsoleteIds = queued
+        .filter((candidate) => ids.has(candidate.node_id) || candidate.parent_id !== undefined &&
+          candidate.parent_id !== null && ids.has(candidate.parent_id))
+        .map((candidate) => candidate.op_id);
+      const hooks = [...ids].flatMap((id) => this.localNodes.get(id)?.kind === 'note'
+        ? [{ kind: 'noteRemoved' as const, nodeId: id }]
+        : []);
+      await this.store.mutate({
+        deleteNodeIds: [...ids],
+        dequeueOpIds: obsoleteIds,
+        putPendingHooks: hooks,
+      });
+      for (const id of ids) this.deleteNode(id);
+      await this.replayPendingHooks();
+      return;
+    }
     const replacement: LocalNode = {
       ...missing,
       id: newId(),
@@ -920,7 +946,6 @@ export class TreeSync {
     const children = [...this.localNodes.values()]
       .filter((node) => node.parentId === missing.id)
       .map((node) => ({ ...node, parentId: replacement.id }));
-    const queued = await this.store.queued();
     const obsolete = queued.filter((candidate) => candidate.node_id === missing.id ||
       candidate.parent_id === missing.id);
     const reparented = obsolete
@@ -1331,6 +1356,7 @@ export class TreeSync {
       syncedSha256: node.text_sha256,
       mtime: stats?.mtime ?? current?.mtime ?? 0,
       size: stats?.size ?? current?.size ?? 0,
+      ...(current?.diskBaseline === undefined ? {} : { diskBaseline: current.diskBaseline }),
     };
   }
 

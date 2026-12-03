@@ -36,6 +36,10 @@ export interface EditorSyncEngine {
 /** Binds Obsidian source editors to their note document without replacing the whole editor value. */
 export function syncEditorExtension(engine: EditorSyncEngine): Extension {
   const collaboration = new Compartment();
+  const fileIdentityBoundary = Prec.highest(EditorState.transactionFilter.of((transaction) => {
+    if (editorPath(transaction.startState) === editorPath(transaction.state)) return transaction;
+    return [transaction, { effects: collaboration.reconfigure([]) }];
+  }));
   const plugin = ViewPlugin.fromClass(class {
     private path: string | null;
     private nodeId: string | null = null;
@@ -65,7 +69,8 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     update(update: ViewUpdate): void {
       const path = editorPath(update.state);
       if (path === this.path) return;
-      this.release();
+      // The transaction filter has already removed yCollab before this update can reach it.
+      this.release(false);
       this.path = path;
       this.requestBind();
     }
@@ -196,12 +201,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       this.bindRetryMs = INITIAL_BIND_RETRY_MS;
       this.clearBindRetry();
       if (reconfigure && !this.destroyed) {
-        const generation = this.generation;
-        queueMicrotask(() => {
-          if (!this.destroyed && this.generation === generation && this.nodeId === null) {
-            this.view.dispatch({ effects: collaboration.reconfigure([]) });
-          }
-        });
+        this.view.dispatch({ effects: collaboration.reconfigure([]) });
       }
       this.undoManager?.destroy();
       this.undoManager = null;
@@ -211,7 +211,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       this.bindingToken = null;
     }
   });
-  return [collaboration.of([]), plugin];
+  return [collaboration.of([]), fileIdentityBoundary, plugin];
 }
 
 function editorPath(state: EditorState): string | null {

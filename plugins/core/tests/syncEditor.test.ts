@@ -122,6 +122,34 @@ describe('syncEditorExtension', () => {
     secondDocument.destroy();
   });
 
+  it('removes the old binding in the transaction that switches files and replaces text', async () => {
+    const first = fakeEditorEngine('first');
+    const secondDocument = new Y.Doc();
+    secondDocument.getText('content').insert(0, 'second');
+    const secondAwareness = new Awareness(secondDocument);
+    first.engine.nodeIdForPath.mockImplementation(async (path: string) =>
+      path === 'Note.md' ? NOTE_ID : OTHER_NOTE_ID);
+    first.engine.attach.mockImplementation(async (nodeId: string) =>
+      nodeId === NOTE_ID ? first.document : secondDocument);
+    first.engine.awareness.mockImplementation((nodeId: string) =>
+      nodeId === NOTE_ID ? first.awareness : secondAwareness);
+    const view = editorView('first', first.engine);
+    await waitFor(() => first.engine.attach.mock.calls.length === 1, 'first note was not bound');
+
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: 'second' },
+      effects: setEditorInfoEffect.of({ file: { path: 'Other.md' } }),
+    });
+
+    expect(first.document.getText('content').toString()).toBe('first');
+    await waitFor(() => first.engine.attach.mock.calls.length === 2, 'second note was not bound');
+    expect(first.document.getText('content').toString()).toBe('first');
+    expect(secondDocument.getText('content').toString()).toBe('second');
+    view.destroy();
+    secondAwareness.destroy();
+    secondDocument.destroy();
+  });
+
   it('retries a transient attach failure with backoff', async () => {
     const fixture = fakeEditorEngine('server');
     fixture.engine.attach

@@ -33,6 +33,7 @@ function syncHost(initial: SyncSectionState) {
     },
     openBindModal: vi.fn(),
     turnOffSync: vi.fn(async () => {}),
+    cancelSyncSetup: vi.fn(async () => {}),
   };
   return {
     host,
@@ -72,13 +73,39 @@ describe('sync settings section', () => {
         userId: '44444444444444444444444444444444',
         boundAt: 1,
       },
-      status: { state: 'live', queued: 2, notSynced: ['archive.pdf'] },
+      status: {
+        state: 'live',
+        queued: 2,
+        notSynced: ['archive.pdf'],
+        pendingDocumentUpdates: 0,
+        documentFailures: [],
+      },
     });
     expect(row.descEl.textContent).toContain('Synced with Personal notes');
     expect(row.descEl.textContent).toContain('State: Live. Queued operations: 2.');
     expect(button.label).toBe('Turn off sync');
     button.handler();
     expect(fixture.host.turnOffSync).toHaveBeenCalledOnce();
+  });
+
+  it('offers cancellation for an interrupted setup', () => {
+    const fixture = syncHost({
+      kind: 'pending',
+      binding: {
+        serviceUrl: 'https://knowledge.example.test',
+        vaultId: VAULT_ID,
+        vaultName: 'Interrupted vault',
+        userId: 'user',
+        boundAt: 1,
+      },
+    });
+    const row = renderSyncRow(fixture.host);
+    const button = row.controls[0] as unknown as { label: string; handler: () => unknown };
+
+    expect(row.descEl.textContent).toBe('Setup for Interrupted vault did not finish.');
+    expect(button.label).toBe('Cancel setup');
+    button.handler();
+    expect(fixture.host.cancelSyncSetup).toHaveBeenCalledOnce();
   });
 });
 
@@ -403,6 +430,13 @@ describe('sync panel', () => {
       queued: 3,
       lastError: 'Network unavailable',
       notSynced: ['image.png'],
+      pendingDocumentUpdates: 2,
+      documentFailures: [{
+        nodeId: NODE_ID,
+        path: 'Broken.md',
+        kind: 'persistence',
+        error: 'IndexedDB unavailable',
+      }],
     };
     const host: SyncViewHost = {
       getSyncSectionState: () => ({
@@ -424,7 +458,24 @@ describe('sync panel', () => {
     const text = (view.contentEl as unknown as FakeEl).textContent;
     expect(text).toContain('State Offline');
     expect(text).toContain('Queued operations 3');
+    expect(text).toContain('Pending document updates 2');
+    expect(text).toContain('Document failures 1');
+    expect(text).toContain('Broken.md persistence: IndexedDB unavailable');
     expect(text).toContain('Last error Network unavailable');
     expect(text).toContain('image.png Unsupported file type');
+  });
+
+  it('shows an unavailable message when the not-synced inventory rejects', async () => {
+    const host: SyncViewHost = {
+      getSyncSectionState: () => ({ kind: 'unbound' }),
+      subscribeSyncUi: () => () => undefined,
+      getNotSyncedFiles: vi.fn(async () => { throw new Error('inventory failed'); }),
+    };
+    const view = new SyncView({} as WorkspaceLeaf, host);
+
+    await view.onOpen();
+
+    expect((view.contentEl as unknown as FakeEl).textContent)
+      .toContain('The not-synced file list is unavailable.');
   });
 });

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
-import { Notice, requestUrl, Vault } from 'obsidian';
+import { Modal, Notice, requestUrl, Vault } from 'obsidian';
 import type { App, PluginManifest } from 'obsidian';
 import AkashicRecordsPlugin from '../src/main';
 import { base64url } from '../src/account/pkce';
@@ -223,6 +223,73 @@ describe('plugin account wiring', () => {
     expect(createdVaultIds).toHaveLength(1);
     expect(bind.mock.calls[0]![0]).toEqual(bind.mock.calls[1]![0]);
     expect(pending).toBeNull();
+  });
+
+  it('cancels pending setup after the exact confirmation without touching vault files', async () => {
+    const { app, plugin } = setup();
+    const pendingBinding: Binding = {
+      serviceUrl: BASE,
+      vaultId: 'a'.repeat(32),
+      vaultName: 'Interrupted vault',
+      userId: USER.id,
+      boundAt: 1,
+    };
+    const cancelPendingBinding = vi.fn(async () => undefined);
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      sessions: { getState: () => ({ kind: 'signed_in', user: USER }) },
+      syncStore: { cancelPendingBinding },
+      pendingSyncBinding: pendingBinding,
+    });
+    const fileCalls = [
+      vi.spyOn(app.vault, 'create'),
+      vi.spyOn(app.vault, 'createFolder'),
+      vi.spyOn(app.vault, 'rename'),
+      vi.spyOn(app.vault, 'trash'),
+      vi.spyOn(app.vault, 'delete'),
+    ];
+    let confirmation = '';
+    const originalOpen = Modal.prototype.open;
+    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
+      originalOpen.call(this);
+      confirmation = (this.contentEl as unknown as FakeEl).textContent;
+      const confirm = (this.contentEl as unknown as FakeEl).settings[0]?.controls[1] as unknown as {
+        handler: () => void;
+      };
+      confirm.handler();
+    });
+
+    await plugin.cancelSyncSetup();
+
+    expect(confirmation).toContain('Setup stops on this device. Files already copied stay where they are.');
+    expect(cancelPendingBinding).toHaveBeenCalledOnce();
+    expect(fileCalls.every((spy) => spy.mock.calls.length === 0)).toBe(true);
+    expect(plugin.getSyncSectionState()).toEqual({ kind: 'unbound' });
+  });
+
+  it('shows a pending setup from another account and service so it can be cancelled', async () => {
+    const store = await syncStore.openLocalStore(`akashic-records-sync:${INSTALL_ID}`, indexedDB);
+    const pendingBinding: Binding = {
+      serviceUrl: 'https://previous.example.test',
+      vaultId: 'a'.repeat(32),
+      vaultName: 'Previous setup',
+      userId: 'b'.repeat(32),
+      boundAt: 1,
+    };
+    await store.setPendingBinding(pendingBinding);
+    store.close();
+    const { plugin, secrets } = setup();
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
+      v: 1,
+      base_url: BASE,
+      refresh_token: 'refresh-token',
+      device_session_id: '11111111111111111111111111111111',
+      user: USER,
+      device_name: 'Linux desktop',
+    }));
+
+    await plugin.onload();
+
+    expect(plugin.getSyncSectionState()).toEqual({ kind: 'pending', binding: pendingBinding });
   });
 
   it('closes tracked sync modals immediately on sign-out', async () => {

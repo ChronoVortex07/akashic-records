@@ -61,6 +61,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private activeBindModal: BindModal | null = null;
   private bindingInFlight = false;
   private syncBinding: Binding | null = null;
+  private pendingSyncBinding: Binding | null = null;
   private syncNoteIdsByPath = new Map<string, string>();
   private bindingNotSynced: NotSyncedFile[] = [];
   private browserContinuationModal: BrowserContinuationModal | null = null;
@@ -291,7 +292,11 @@ export default class AkashicRecordsPlugin extends Plugin {
   getSyncSectionState(): SyncSectionState {
     if (this.sessions.getState().kind !== 'signed_in') return { kind: 'signed-out' };
     const binding = this.syncBinding;
-    if (binding === null) return { kind: 'unbound' };
+    if (binding === null) {
+      return this.pendingSyncBinding === null
+        ? { kind: 'unbound' }
+        : { kind: 'pending', binding: this.pendingSyncBinding };
+    }
     return {
       kind: 'bound',
       binding,
@@ -401,6 +406,8 @@ export default class AkashicRecordsPlugin extends Plugin {
         boundAt: Date.now(),
       };
       if (pending === null) await this.syncStore.setPendingBinding(binding);
+      this.pendingSyncBinding = binding;
+      this.notifySyncUi();
       const adapter = new ObsidianVaultAdapter(this.app);
       if (saveBackup) await backupNotes(adapter, preview.localNotePaths);
       if (preview.target.kind === 'new') {
@@ -409,6 +416,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       const result = await engine.bind(binding, preview.plan, onProgress);
       if (!result.committed) throw new Error('Sync binding was interrupted');
       await this.syncStore.setPendingBinding(null);
+      this.pendingSyncBinding = null;
       const currentSession = this.sessions.getState();
       if (
         this.disposed || engine !== this.syncEngine || currentSession.kind !== 'signed_in'
@@ -442,6 +450,19 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncBinding = null;
     this.bindingNotSynced = [];
     this.syncNoteIdsByPath.clear();
+    this.notifySyncUi();
+  }
+
+  async cancelSyncSetup(): Promise<void> {
+    const pending = this.pendingSyncBinding;
+    if (pending === null || this.bindingInFlight) return;
+    const confirmed = await confirmAction(
+      this.app,
+      'Setup stops on this device. Files already copied stay where they are.',
+    );
+    if (!confirmed || this.disposed || this.pendingSyncBinding !== pending || this.bindingInFlight) return;
+    await this.syncStore.cancelPendingBinding();
+    this.pendingSyncBinding = null;
     this.notifySyncUi();
   }
 
@@ -548,6 +569,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.editorSync.setEngine(null);
     this.syncEngine = null;
     this.syncBinding = null;
+    this.pendingSyncBinding = null;
     this.syncNoteIdsByPath.clear();
     this.bindingNotSynced = [];
     this.notifySyncUi();
@@ -573,7 +595,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       void this.refreshSyncNoteCache(engine);
     });
     this.editorSync.setEngine(engine);
-    const binding = await this.syncStore.getBinding();
+    const [binding, pendingBinding] = await Promise.all([
+      this.syncStore.getBinding(),
+      this.syncStore.getPendingBinding(),
+    ]);
     if (this.disposed || generation !== this.syncGeneration) {
       this.offSyncStatus?.();
       this.offSyncStatus = null;
@@ -591,6 +616,9 @@ export default class AkashicRecordsPlugin extends Plugin {
       await engine.start(binding).catch(() => undefined);
       await this.refreshSyncNoteCache(engine);
     }
+    // A setup from a previous service/account must remain visible so the user can
+    // cancel the local journal that would otherwise block every new binding.
+    if (binding === null && pendingBinding !== null) this.pendingSyncBinding = pendingBinding;
     this.notifySyncUi();
   }
 
@@ -779,7 +807,13 @@ function serviceUrlIdentity(value: string): string {
 }
 
 function emptySyncStatus(): SyncStatus {
-  return { state: 'off', queued: 0, notSynced: [] };
+  return {
+    state: 'off',
+    queued: 0,
+    notSynced: [],
+    pendingDocumentUpdates: 0,
+    documentFailures: [],
+  };
 }
 
 function reasonLabel(reason: string): string {

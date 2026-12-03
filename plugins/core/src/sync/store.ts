@@ -26,6 +26,8 @@ export interface LocalNode {
   syncedSha256: string | null;
   mtime: number;
   size: number;
+  /** Exact Yjs state corresponding to the last disk ingest/write-back. Absent on legacy rows. */
+  diskBaseline?: Uint8Array;
 }
 
 export interface BindingConflictRetry {
@@ -132,6 +134,7 @@ export interface LocalStore {
   setBinding(binding: Binding | null): Promise<void>;
   getPendingBinding(): Promise<Binding | null>;
   setPendingBinding(binding: Binding | null): Promise<void>;
+  cancelPendingBinding(): Promise<void>;
   nodes(): Promise<LocalNode[]>;
   queued(): Promise<QueuedOp[]>;
   deferred(): Promise<DeferredRemote[]>;
@@ -147,7 +150,7 @@ export interface LocalStore {
   clear(): Promise<void>;
 }
 
-const DATABASE_VERSION = 4;
+const DATABASE_VERSION = 5;
 const META = 'meta';
 const NODES = 'nodes';
 const QUEUE = 'queue';
@@ -223,6 +226,18 @@ class IndexedDbLocalStore implements LocalStore {
     const transaction = this.database.transaction(META, 'readwrite');
     if (binding === null) transaction.objectStore(META).delete('pendingBinding');
     else transaction.objectStore(META).put({ key: 'pendingBinding', value: binding } satisfies MetaRecord);
+    await transactionDone(transaction);
+  }
+
+  async cancelPendingBinding(): Promise<void> {
+    const transaction = this.database.transaction([META, BINDING_JOURNAL], 'readwrite');
+    const meta = transaction.objectStore(META);
+    const journal = transaction.objectStore(BINDING_JOURNAL);
+    const pending = await requestResult(meta.get('pendingBinding'));
+    meta.delete('pendingBinding');
+    if (isObject(pending) && 'value' in pending && isBinding(pending.value)) {
+      deleteJournalForVault(journal, pending.value.vaultId);
+    }
     await transactionDone(transaction);
   }
 
@@ -421,7 +436,7 @@ class IndexedDbLocalStore implements LocalStore {
 function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = idb.open(name, DATABASE_VERSION);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const database = request.result;
       if (!database.objectStoreNames.contains(META)) database.createObjectStore(META, { keyPath: 'key' });
       if (!database.objectStoreNames.contains(NODES)) database.createObjectStore(NODES, { keyPath: 'id' });
@@ -445,6 +460,9 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
       if (!database.objectStoreNames.contains(UPDATES)) {
         const updates = database.createObjectStore(UPDATES, { keyPath: 'sequence', autoIncrement: true });
         updates.createIndex(NODE_ID, NODE_ID);
+      }
+      if (event.oldVersion < 5 && database.objectStoreNames.contains(BINDING_JOURNAL)) {
+        discardLegacyBindingJournals(request.transaction!.objectStore(BINDING_JOURNAL));
       }
     };
     request.onerror = () => reject(request.error ?? new Error('Could not open local sync storage'));
@@ -493,6 +511,28 @@ function deletePendingHook(store: IDBObjectStore, hook: PendingHook): void {
   };
 }
 
+function deleteJournalForVault(store: IDBObjectStore, vaultId: string): void {
+  const request = store.openCursor();
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (cursor === null) return;
+    const value: unknown = cursor.value;
+    if (isObject(value) && value.vaultId === vaultId) cursor.delete();
+    cursor.continue();
+  };
+}
+
+function discardLegacyBindingJournals(store: IDBObjectStore): void {
+  const request = store.openCursor();
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (cursor === null) return;
+    const value: unknown = cursor.value;
+    if (!isObject(value) || typeof value.vaultId !== 'string') cursor.delete();
+    cursor.continue();
+  };
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -516,7 +556,8 @@ function isLocalNode(value: unknown): value is LocalNode {
     typeof value.path === 'string' &&
     (value.syncedSha256 === null || typeof value.syncedSha256 === 'string') &&
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
-    typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0;
+    typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
+    (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array);
 }
 
 function isUpdateRecord(value: unknown): value is UpdateRecord {

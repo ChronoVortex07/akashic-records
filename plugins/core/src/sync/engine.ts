@@ -17,6 +17,13 @@ export interface SyncStatus {
   state: 'off' | 'starting' | 'live' | 'offline' | 'signed-out' | 'error';
   queued: number;
   notSynced: string[];
+  pendingDocumentUpdates: number;
+  documentFailures: Array<{
+    nodeId: string;
+    path: string;
+    kind: 'persistence' | 'renewal' | 'revoked';
+    error: string;
+  }>;
   lastError?: string;
 }
 
@@ -63,7 +70,13 @@ export class SyncEngine {
   private readonly listeners = new Set<() => void>();
   private readonly explicitLive = new Map<string, number>();
   private workspaceLive = new Set<string>();
-  private status: SyncStatus = { state: 'off', queued: 0, notSynced: [] };
+  private status: SyncStatus = {
+    state: 'off',
+    queued: 0,
+    notSynced: [],
+    pendingDocumentUpdates: 0,
+    documentFailures: [],
+  };
   private docs: DocManager | null = null;
   private tree: TreeSync | null = null;
   private feed: FeedClient | null = null;
@@ -142,14 +155,15 @@ export class SyncEngine {
         return;
       }
       const generation = this.generation;
-      await this.changeTail;
-      this.setState('starting');
-      feed.stop();
-      feed.start();
       const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
+      await this.refreshStatus('starting');
+      feed.stop();
+      docs.resetNetwork(live);
+      await this.changeTail;
+      feed.start();
       await Promise.all([
         feed.catchUp(),
-        ...[...live].map((nodeId) => docs.attach(nodeId, 'live').then(() => undefined)),
+        docs.resume(live),
       ]);
       if (generation !== this.generation || this.feed !== feed) return;
       await this.refreshFeedStatus(generation, feed);
@@ -157,7 +171,11 @@ export class SyncEngine {
   }
 
   getStatus(): SyncStatus {
-    return { ...this.status, notSynced: [...this.status.notSynced] };
+    return {
+      ...this.status,
+      notSynced: [...this.status.notSynced],
+      documentFailures: this.status.documentFailures.map((failure) => ({ ...failure })),
+    };
   }
 
   subscribe(fn: () => void): () => void {
@@ -209,7 +227,13 @@ export class SyncEngine {
     let committed = initial === undefined;
     await this.stopComponents();
     if (generation !== this.generation) return { committed, connected: false };
-    this.setStatus({ state: 'starting', queued: 0, notSynced: [] });
+    this.setStatus({
+      state: 'starting',
+      queued: 0,
+      notSynced: [],
+      pendingDocumentUpdates: 0,
+      documentFailures: [],
+    });
     try {
       const capabilities = await this.api.capabilities();
       if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
@@ -225,6 +249,11 @@ export class SyncEngine {
         syncUrl: capabilities.sync.url,
         createSocket: this.createDocSocket,
         now: this.now,
+        onStatusChange: () => {
+          if (generation === this.generation) {
+            void this.refreshStatus(this.transportState()).catch(() => undefined);
+          }
+        },
       });
       // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
@@ -342,12 +371,13 @@ export class SyncEngine {
   private async stopComponents(): Promise<void> {
     this.acceptingWork = false;
     this.quiesceComponents();
+    const docs = this.docs;
+    const disposing = docs?.dispose() ?? Promise.resolve();
     this.feed = null;
     this.tree = null;
     await this.changeTail;
-    const docs = this.docs;
     this.docs = null;
-    if (docs !== null) await docs.dispose();
+    await disposing;
     this.workspaceLive.clear();
     this.explicitLive.clear();
   }
@@ -360,6 +390,8 @@ export class SyncEngine {
     this.offOpenNotes = null;
     this.feed?.stop();
     this.tree?.dispose();
+    // dispose() marks the manager first and synchronously rejects network waits.
+    void this.docs?.dispose();
   }
 
   private queueChange(task: () => Promise<void>): Promise<void> {
@@ -431,37 +463,64 @@ export class SyncEngine {
   }
 
   private async refreshFeedStatus(generation: number, feed: FeedClient): Promise<boolean> {
-    const [queued, unsyncable] = await Promise.all([this.store.queued(), this.store.unsyncable()]);
     const state = this.feedRecoveryState(generation, feed);
     if (state === null) return false;
-    this.setStatus({
-      state,
-      queued: queued.length,
-      notSynced: unsyncable.map((record) => record.path).sort(),
-    });
+    await this.refreshStatus(state);
     return true;
   }
 
   private setState(state: SyncStatus['state']): void {
-    this.setStatus({ ...this.status, state });
+    void this.refreshStatus(state).catch(() => undefined);
   }
 
   private async refreshStatus(state = this.status.state, lastError?: string): Promise<void> {
-    const [queued, unsyncable] = await Promise.all([this.store.queued(), this.store.unsyncable()]);
+    const [queued, unsyncable, nodes] = await Promise.all([
+      this.store.queued(),
+      this.store.unsyncable(),
+      this.store.nodes(),
+    ]);
+    const paths = new Map(nodes.map((node) => [node.id, node.path]));
+    const documents = this.docs?.getStatusSummary() ?? { failures: [], pendingUpdates: 0 };
+    const documentFailures = documents.failures.map((failure) => ({
+      ...failure,
+      path: paths.get(failure.nodeId) ?? failure.nodeId,
+    }));
+    const documentError = documentFailures.length === 0
+      ? undefined
+      : `${documentFailures.length} note${documentFailures.length === 1 ? '' : 's'} need attention`;
+    const statusError = lastError ?? documentError;
     this.setStatus({
-      state,
+      state: documentFailures.length > 0 ? 'error' : state,
       queued: queued.length,
       notSynced: unsyncable.map((record) => record.path).sort(),
-      ...(lastError === undefined ? {} : { lastError }),
+      pendingDocumentUpdates: documents.pendingUpdates,
+      documentFailures,
+      ...(statusError === undefined ? {} : { lastError: statusError }),
     });
+  }
+
+  private transportState(): SyncStatus['state'] {
+    if (this.feed?.status === 'connected' || this.feed?.status === 'connecting') return 'live';
+    if (this.feed?.status === 'offline') return 'offline';
+    if (this.feed?.status === 'signed-out') return 'signed-out';
+    return this.status.state === 'error' && this.status.documentFailures.length > 0
+      ? 'live'
+      : this.status.state;
   }
 
   private setStatus(status: SyncStatus): void {
     const same = this.status.state === status.state
       && this.status.queued === status.queued
       && this.status.lastError === status.lastError
+      && this.status.pendingDocumentUpdates === status.pendingDocumentUpdates
       && this.status.notSynced.length === status.notSynced.length
-      && this.status.notSynced.every((path, index) => path === status.notSynced[index]);
+      && this.status.notSynced.every((path, index) => path === status.notSynced[index])
+      && this.status.documentFailures.length === status.documentFailures.length
+      && this.status.documentFailures.every((failure, index) => {
+        const next = status.documentFailures[index];
+        return next !== undefined && failure.nodeId === next.nodeId && failure.path === next.path
+          && failure.kind === next.kind && failure.error === next.error;
+      });
     if (same) return;
     this.status = status;
     for (const listener of this.listeners) listener();

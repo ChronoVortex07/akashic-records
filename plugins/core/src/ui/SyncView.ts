@@ -54,10 +54,26 @@ export class SyncView extends ItemView {
     const status = state.kind === 'bound' ? state.status : null;
     addRow(root, 'State', stateLabel(state));
     addRow(root, 'Queued operations', String(status?.queued ?? 0));
+    addRow(root, 'Pending document updates', String(status?.pendingDocumentUpdates ?? 0));
+    addRow(root, 'Document failures', String(status?.documentFailures.length ?? 0));
     addRow(root, 'Last error', status?.lastError ?? 'None');
+    if (status !== null && status.documentFailures.length > 0) {
+      const issues = root.createDiv({ cls: 'akashic-sync-document-failures' });
+      issues.createEl('h5', { text: 'Notes needing attention' });
+      for (const failure of status.documentFailures) {
+        addRow(issues, failure.path, `${failure.kind}: ${failure.error}`);
+      }
+    }
     const filesEl = root.createDiv({ cls: 'akashic-sync-files' });
     filesEl.createEl('h5', { text: 'Not synced' });
-    const files = await this.host.getNotSyncedFiles();
+    let files: NotSyncedFile[];
+    try {
+      files = await this.host.getNotSyncedFiles();
+    } catch {
+      if (generation !== this.generation) return;
+      filesEl.createEl('p', { text: 'The not-synced file list is unavailable.' });
+      return;
+    }
     if (generation !== this.generation) return;
     if (files.length === 0) {
       filesEl.createEl('p', { text: 'All supported notes are synced.' });
@@ -80,5 +96,6 @@ function addRow(root: HTMLElement, label: string, value: string): void {
 function stateLabel(state: SyncSectionState): string {
   if (state.kind === 'signed-out') return 'Signed out';
   if (state.kind === 'unbound') return 'Off';
+  if (state.kind === 'pending') return 'Setup incomplete';
   return state.status.state.charAt(0).toUpperCase() + state.status.state.slice(1).replace('-', ' ');
 }

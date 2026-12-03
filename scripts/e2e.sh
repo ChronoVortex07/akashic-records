@@ -108,15 +108,26 @@ docker restart "$SYNC_NAME" >/dev/null
 wait_healthy "$SYNC_NAME" "sync server after network reset"
 run_live_test tests/e2e/sync.test.ts
 
-echo "--- API log (JSON lines; must contain no token material) ---"
 docker logs "$NAME" > "$WORK/api.log" 2>&1
-tail -n 60 "$WORK/api.log"
-echo "--- sync-server log (JSON lines; must contain no token material) ---"
 docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
-tail -n 60 "$WORK/sync.log"
 LOG_PATTERN='kapi_[0-9a-f]{12}_[A-Za-z0-9_-]{43}|(kat|krt|kws|kfl|kin)_[0-9a-f]{16}_[A-Za-z0-9_-]{43}|eyJ[A-Za-z0-9_-]{8,}\.eyJ|Bearer |code[^0-9]{0,32}[0-9]{6}'
+LOG_CANARIES=(
+  'ARLogCanaryNote-7f3a.md'
+  'ARLogCanaryFolder-8b4c'
+  'ARLogCanaryFolder-8b4c/ARLogCanaryNote-7f3a.md'
+  'AR_LOG_CANARY_TEXT_91d5_live_note'
+)
 scan_log() {
-  ! grep -qiE "$LOG_PATTERN" "$1" && ! grep -qF "$INTERNAL_BEARER_HEX" "$1"
+  if grep -qiE "$LOG_PATTERN" "$1" || grep -qF "$INTERNAL_BEARER_HEX" "$1"; then
+    return 1
+  fi
+  local canary
+  for canary in "${LOG_CANARIES[@]}"; do
+    if grep -qF "$canary" "$1"; then
+      return 1
+    fi
+  done
+  return 0
 }
 
 cp "$WORK/api.log" "$WORK/code-log-mutation.log"
@@ -146,6 +157,20 @@ else
   echo "log mutation check: injected internal bearer rejected"
 fi
 
+canary_index=0
+for canary in "${LOG_CANARIES[@]}"; do
+  canary_index=$((canary_index + 1))
+  mutation_log="$WORK/canary-$canary_index-log-mutation.log"
+  cp "$WORK/sync.log" "$mutation_log"
+  printf '%s\n' "$canary" >> "$mutation_log"
+  if scan_log "$mutation_log"; then
+    echo "FAIL: log mutation check accepted injected fixed-string canary $canary_index" >&2
+    status=1
+  else
+    echo "log mutation check: injected fixed-string canary $canary_index rejected"
+  fi
+done
+
 for log in api sync; do
   if ! scan_log "$WORK/$log.log"; then
     echo "FAIL: token material found in $log logs" >&2
@@ -154,4 +179,10 @@ for log in api sync; do
     echo "$log log check: no token material"
   fi
 done
+if [[ "$status" -ne 0 || "${E2E_VERBOSE:-0}" == 1 ]]; then
+  echo "--- API log (last 60 lines) ---"
+  tail -n 60 "$WORK/api.log"
+  echo "--- sync-server log (last 60 lines) ---"
+  tail -n 60 "$WORK/sync.log"
+fi
 exit "$status"

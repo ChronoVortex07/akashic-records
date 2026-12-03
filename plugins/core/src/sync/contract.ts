@@ -248,10 +248,9 @@ export function parseTreeOp(value: unknown): Parsed<TreeOp> {
     (value.type !== 'create' && value.type !== 'rename' && value.type !== 'move' &&
       value.type !== 'delete' && value.type !== 'restore') ||
     (value.parent_id !== undefined && value.parent_id !== null && !isId(value.parent_id)) ||
-    (value.name !== undefined && value.name !== null && !isString(value.name)) ||
-    (value.kind !== undefined && value.kind !== null && !isNodeKind(value.kind)) ||
-    (value.expected_revision !== undefined && value.expected_revision !== null &&
-      !isIntAtLeast(value.expected_revision, 1))
+    (value.name !== undefined && !isString(value.name)) ||
+    (value.kind !== undefined && !isNodeKind(value.kind)) ||
+    (value.expected_revision !== undefined && !isIntAtLeast(value.expected_revision, 1))
   ) {
     return fail('tree op: missing, extra or malformed fields');
   }
