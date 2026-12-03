@@ -98,6 +98,49 @@ describe('ObsidianVaultAdapter', () => {
     expect(createBinary.mock.calls[0]?.[1].byteLength).toBe(0);
   });
 
+  it('refuses an empty file path occupied only in the raw adapter', async () => {
+    const { adapter, vault } = makeAdapter();
+    const rawExists = vi.fn(async (path: string) => path === 'RawOnly.bin');
+    Object.assign(vault.adapter, { exists: rawExists });
+    const createBinary = vi.spyOn(vault, 'createBinary');
+
+    await expect(adapter.createEmptyFile('RawOnly.bin')).resolves.toBe(false);
+
+    expect(vault.getAbstractFileByPath('RawOnly.bin')).toBeNull();
+    expect(rawExists).toHaveBeenCalledExactlyOnceWith('RawOnly.bin');
+    expect(createBinary).not.toHaveBeenCalled();
+  });
+
+  it('returns false when another creator occupies the exact path during empty-file creation', async () => {
+    const { adapter, vault } = makeAdapter();
+    const rawPaths = new Set<string>();
+    const rawExists = vi.fn(async (path: string) => rawPaths.has(path));
+    Object.assign(vault.adapter, { exists: rawExists });
+    const creationConflict = new Error('Vault path already exists: Raced.bin');
+    const createBinary = vi.spyOn(vault, 'createBinary').mockImplementation(async (path) => {
+      rawPaths.add(path);
+      throw creationConflict;
+    });
+
+    await expect(adapter.createEmptyFile('Raced.bin')).resolves.toBe(false);
+
+    expect(createBinary).toHaveBeenCalledExactlyOnceWith('Raced.bin', expect.any(ArrayBuffer));
+    expect(rawExists).toHaveBeenNthCalledWith(1, 'Raced.bin');
+    expect(rawExists).toHaveBeenNthCalledWith(2, 'Raced.bin');
+  });
+
+  it('rethrows an empty-file creation failure when the exact path remains unoccupied', async () => {
+    const { adapter, vault } = makeAdapter();
+    const rawExists = vi.fn(async () => false);
+    Object.assign(vault.adapter, { exists: rawExists });
+    const unrelatedFailure = new Error('storage unavailable');
+    vi.spyOn(vault, 'createBinary').mockRejectedValue(unrelatedFailure);
+
+    await expect(adapter.createEmptyFile('Failed.bin')).rejects.toBe(unrelatedFailure);
+
+    expect(rawExists).toHaveBeenCalledTimes(2);
+  });
+
   it('permanently deletes a file without moving it to trash', async () => {
     const { adapter, vault } = makeAdapter();
     const file = await vault.createBinary('Placeholder.bin', new ArrayBuffer(0));

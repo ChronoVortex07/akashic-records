@@ -96,8 +96,13 @@ export class ObsidianVaultAdapter implements VaultAdapter {
       return false;
     }
     await this.ensureParentFolders(path);
-    await this.app.vault.createBinary(path, new ArrayBuffer(0));
-    return true;
+    try {
+      await this.app.vault.createBinary(path, new ArrayBuffer(0));
+      return true;
+    } catch (error) {
+      if (await this.app.vault.adapter.exists(path)) return false;
+      throw error;
+    }
   }
 
   async deleteFile(path: string): Promise<void> {
