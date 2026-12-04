@@ -620,38 +620,61 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
 
   it("deleting the file on A mid-upload removes B's placeholder", async () => {
     const path = 'preview-delete-mid-upload.bin';
-    const data = patternedBytes(2 * 1024 * 1024, 89);
+    const data = patternedBytes(PIECE_BYTES + 1024 * 1024, 89);
     const firstPiece = deferred<void>();
     const fixture = await createFixture({ b: { isMobile: false } });
     const originalPutPiece = fixture.a.auth.api.putPiece.bind(fixture.a.auth.api);
+    const originalCommitUpload = fixture.a.auth.api.commitUpload.bind(fixture.a.auth.api);
+    const successfulCommits: string[] = [];
     const putPiece = vi.spyOn(fixture.a.auth.api, 'putPiece').mockImplementation(
       async (uploadId, index, piece, sha256) => {
         await firstPiece.promise;
         return originalPutPiece(uploadId, index, piece, sha256);
       },
     );
+    const commitUpload = vi.spyOn(fixture.a.auth.api, 'commitUpload').mockImplementation(
+      async (uploadId) => {
+        const result = await originalCommitUpload(uploadId);
+        successfulCommits.push(uploadId);
+        return result;
+      },
+    );
     const applyOps = vi.spyOn(fixture.b.auth.api, 'applyOps');
     try {
       await fixture.a.vault.writeBinary(path, data);
       await waitFor(() => putPiece.mock.calls.length === 1, "A did not reach the held first piece");
+      expect(putPiece.mock.calls[0]?.[1]).toBe(0);
+      expect(putPiece.mock.calls[0]?.[2]).toHaveLength(PIECE_BYTES);
       const node = await waitForIncomingFile(fixture.a, path);
       await waitForIncomingPlaceholder(fixture.b, node.id);
+      expect(node.content).toBeNull();
+      expect((await fixture.a.auth.api.listFileVersions(node.id)).versions).toEqual([]);
       expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
 
       await fixture.a.vault.trash(path);
       fixture.a.vault.emit({ type: 'delete', path, kind: 'file' });
-      firstPiece.resolve();
-      await waitFor(
-        async () => await fixture.b.vault.stat(path) === null,
-        'device B retained the placeholder after A deleted the active upload',
-      );
       await waitFor(
         async () => (await fixture.a.auth.api.listTrash(fixture.a.binding.vaultId)).entries
           .some((entry) => entry.node_id === node.id),
         'mid-upload delete did not reach server trash',
       );
+      await waitFor(
+        async () => await fixture.b.vault.stat(path) === null,
+        'device B retained the placeholder after A deleted the active upload',
+      );
+
+      firstPiece.resolve();
+      await waitFor(
+        () => fixture.a.engine.getStatus().files.transfer === null &&
+          fixture.a.engine.getStatus().files.queued === 0,
+        'device A retained upload work after deleting the active upload',
+      );
       await (fixture.b.engine as unknown as { changeTail: Promise<void> }).changeTail;
 
+      expect(commitUpload).not.toHaveBeenCalled();
+      expect(successfulCommits).toEqual([]);
+      expect(fixture.b.vault.calls.some((call) =>
+        call.method === 'writeBinary' && call.path === path && call.data.byteLength > 0)).toBe(false);
       expect((await fixture.b.store.fileStates()).some((state) => state.nodeId === node.id)).toBe(false);
       expect(fixture.b.engine.getStatus().files.incoming.some((file) => file.nodeId === node.id)).toBe(false);
       expect(applyOps.mock.calls.flatMap(([, ops]) => ops)
@@ -659,6 +682,7 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     } finally {
       firstPiece.resolve();
       putPiece.mockRestore();
+      commitUpload.mockRestore();
       applyOps.mockRestore();
     }
   }, TEST_TIMEOUT);
