@@ -1,0 +1,16 @@
+{
+  "id": "22222222222222222222222222222222",
+  "parent_id": null,
+  "name": "arriving.pdf",
+  "kind": "file",
+  "revision": 1,
+  "text_sha256": null,
+  "content": null,
+  "incoming": {
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "size": 8388609,
+    "received": 4194305,
+    "device_name": "iPad",
+    "thumbnail": false
+  }
+}

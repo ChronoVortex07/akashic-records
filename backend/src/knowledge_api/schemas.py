@@ -173,6 +173,15 @@ class FileContent(_Model):
     sha256: str = Field(pattern=_SHA256_PATTERN)
     size: int = Field(ge=0)
     seq: int = Field(ge=1)
+    thumbnail: bool = False
+
+
+class IncomingContent(_Model):
+    sha256: str = Field(pattern=_SHA256_PATTERN)
+    size: int = Field(ge=0)
+    received: int = Field(ge=0)
+    device_name: str | None
+    thumbnail: bool
 
 
 class NodeView(_Model):
@@ -183,6 +192,7 @@ class NodeView(_Model):
     revision: int = Field(ge=1)
     text_sha256: str | None = Field(pattern=_SHA256_PATTERN)
     content: FileContent | None
+    incoming: IncomingContent | None = None
 
 
 class StorageInfo(_Model):

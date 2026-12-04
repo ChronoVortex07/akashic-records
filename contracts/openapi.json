@@ -636,6 +636,11 @@
             "title": "Size",
             "type": "integer"
           },
+          "thumbnail": {
+            "default": false,
+            "title": "Thumbnail",
+            "type": "boolean"
+          },
           "version_id": {
             "pattern": "^[0-9a-f]{32}$",
             "title": "Version Id",
@@ -748,6 +753,50 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "IncomingContent": {
+        "additionalProperties": false,
+        "properties": {
+          "device_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Name"
+          },
+          "received": {
+            "minimum": 0.0,
+            "title": "Received",
+            "type": "integer"
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size": {
+            "minimum": 0.0,
+            "title": "Size",
+            "type": "integer"
+          },
+          "thumbnail": {
+            "title": "Thumbnail",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sha256",
+          "size",
+          "received",
+          "device_name",
+          "thumbnail"
+        ],
+        "title": "IncomingContent",
+        "type": "object"
+      },
       "MeResponse": {
         "additionalProperties": false,
         "properties": {
@@ -782,6 +831,16 @@
             "pattern": "^[0-9a-f]{32}$",
             "title": "Id",
             "type": "string"
+          },
+          "incoming": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IncomingContent"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "kind": {
             "enum": [

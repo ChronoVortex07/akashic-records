@@ -10,7 +10,7 @@ import secrets
 import sqlite3
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 
 from knowledge_api.audit import AuditLog
@@ -18,11 +18,11 @@ from knowledge_api.clock import Clock, format_utc
 from knowledge_api.config import PIECE_BYTES, Settings
 from knowledge_api.db import Database
 
-from . import policy, quota
+from . import node_rows, policy, quota
 from .blobs import BlobStore
 from .feed_notify import FeedNotifier
 from .feed_store import write_event
-from .models import FileContent, NodeView
+from .models import NodeView
 from .policy import NotVisible, Permission
 from .staging import KeyedLocks, StagingStore
 
@@ -273,6 +273,16 @@ class FileService:
                                 (new_id, intent_id, vault_id, node_id, user_id, session_id,
                                  sha256, size, base_version_id, now, now),
                             )
+                            if node["current_version_id"] is None:
+                                sequence = write_event(
+                                    conn, vault_id, node_id, "node.upsert", now
+                                )
+                                conn.execute(
+                                    """UPDATE uploads
+                                       SET announced_received = 0, announced_at = ?
+                                       WHERE id = ?""",
+                                    (now, new_id),
+                                )
                             quota.recompute(conn, owner)
                             response = UploadStart("open", new_id, list(range(self._piece_count(size))), None)
                 except BaseException:
@@ -289,10 +299,14 @@ class FileService:
         self, user_id: str, session_id: str, upload_id: str,
         index: int, data: bytes, piece_sha256: str,
     ) -> list[int]:
+        sequence: int | None = None
+        vault_id: str | None = None
         with self._locks.hold(upload_id):
             with self._db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                upload, _ = self._require_upload(conn, user_id, session_id, upload_id)
+                upload, node = self._require_upload(
+                    conn, user_id, session_id, upload_id
+                )
                 if upload["status"] != "open":
                     raise PieceMismatch()
                 offset = index * PIECE_BYTES
@@ -314,11 +328,47 @@ class FileService:
                 else:
                     self._staging.write(upload_id, offset, data)
                 received.add(index)
+                received_json = json.dumps(sorted(received))
+                now_value = self._clock.now()
+                now = format_utc(now_value)
                 conn.execute(
                     "UPDATE uploads SET received_json = ?, last_activity_at = ? WHERE id = ?",
-                    (json.dumps(sorted(received)), format_utc(self._clock.now()), upload_id),
+                    (received_json, now, upload_id),
                 )
-                return [i for i in range(self._piece_count(upload["size"])) if i not in received]
+                verified = node_rows.received_bytes(upload["size"], received_json)
+                announced_at = upload["announced_at"]
+                enough_time = announced_at is None or (
+                    now_value
+                    - datetime.fromisoformat(announced_at.replace("Z", "+00:00"))
+                    >= timedelta(seconds=2)
+                )
+                enough_bytes = (
+                    verified - upload["announced_received"]
+                ) * 100 >= upload["size"] * 5
+                if (
+                    node["current_version_id"] is None
+                    and enough_time
+                    and enough_bytes
+                ):
+                    sequence = write_event(
+                        conn, node["vault_id"], node["id"], "node.upsert", now
+                    )
+                    conn.execute(
+                        """UPDATE uploads
+                           SET announced_received = ?, announced_at = ?
+                           WHERE id = ?""",
+                        (verified, now, upload_id),
+                    )
+                    vault_id = node["vault_id"]
+                missing = [
+                    i
+                    for i in range(self._piece_count(upload["size"]))
+                    if i not in received
+                ]
+        if sequence is not None:
+            assert vault_id is not None
+            self._notifier.publish(vault_id, sequence)
+        return missing
 
     def commit_upload(self, user_id: str, session_id: str, upload_id: str) -> CommitResult:
         with self._locks.hold(upload_id):
@@ -577,20 +627,22 @@ class FileService:
                 "DELETE FROM cancelled_upload_intents WHERE cancelled_at <= ?", (receipt_cutoff,),
             ).rowcount
         for upload_id in ids:
+            announcement: tuple[str, int] | None = None
             with self._locks.hold(upload_id):
                 with self._db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     row = conn.execute(
-                        f"SELECT vault_id, sha256 FROM uploads WHERE id = ? AND {expired_where}",
+                        f"SELECT id FROM uploads WHERE id = ? AND {expired_where}",
                         (upload_id, cutoff, receipt_cutoff),
                     ).fetchone()
                     if row is None:
                         continue
-                    self._delete_untracked_blob(conn, row["sha256"])
-                    self._staging.delete(upload_id)
-                    conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
-                    quota.recompute(conn, quota.vault_owner(conn, row["vault_id"]))
+                    announcement = self._discard_upload_in_transaction(
+                        conn, upload_id
+                    )
                     expired += 1
+            if announcement is not None:
+                self._notifier.publish(*announcement)
         return expired
 
     def cancel_upload(self, user_id: str, session_id: str, upload_id: str) -> None:
@@ -610,6 +662,7 @@ class FileService:
             raise ValueError("invalid upload intent")
         key = (session_id, intent_id)
         while True:
+            announcement: tuple[str, int] | None = None
             with self._db.connect() as conn:
                 observed = self._find_upload(conn, key)
             observed_id = None if observed is None else observed["id"]
@@ -626,7 +679,9 @@ class FileService:
                             raise NotVisible()
                         if upload["status"] == "committed":
                             return
-                        self._discard_upload_in_transaction(conn, upload["id"])
+                        announcement = self._discard_upload_in_transaction(
+                            conn, upload["id"]
+                        )
                     # Removal and tombstone commit atomically. Start rechecks this
                     # table under the same SQLite write lock before creating anything.
                     conn.execute(
@@ -634,6 +689,8 @@ class FileService:
                            (device_session_id, intent_id, cancelled_at) VALUES (?, ?, ?)""",
                         (*key, format_utc(self._clock.now())),
                     )
+                if announcement is not None:
+                    self._notifier.publish(*announcement)
                 return
 
     def delete_orphan_staging(self) -> int:
@@ -703,10 +760,21 @@ class FileService:
         # for an upload whose mismatch has already been reported to the client.
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._discard_upload_in_transaction(conn, upload_id)
+            announcement = self._discard_upload_in_transaction(conn, upload_id)
+        if announcement is not None:
+            self._notifier.publish(*announcement)
 
-    def _discard_upload_in_transaction(self, conn: sqlite3.Connection, upload_id: str) -> None:
-        row = conn.execute("SELECT vault_id, sha256 FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+    def _discard_upload_in_transaction(
+        self, conn: sqlite3.Connection, upload_id: str
+    ) -> tuple[str, int] | None:
+        row = conn.execute(
+            """SELECT u.vault_id, u.node_id, u.sha256, u.status,
+                      n.id AS existing_node_id, n.current_version_id
+               FROM uploads AS u
+               LEFT JOIN nodes AS n ON n.id = u.node_id
+               WHERE u.id = ?""",
+            (upload_id,),
+        ).fetchone()
         if row is not None:
             # Retry cleanup before losing its upload record if rollback
             # cleanup failed or the process stopped after adoption.
@@ -715,6 +783,20 @@ class FileService:
         if row is not None:
             conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
             quota.recompute(conn, quota.vault_owner(conn, row["vault_id"]))
+            if (
+                row["status"] in ("open", "committing")
+                and row["existing_node_id"] is not None
+                and row["current_version_id"] is None
+            ):
+                sequence = write_event(
+                    conn,
+                    row["vault_id"],
+                    row["node_id"],
+                    "node.upsert",
+                    format_utc(self._clock.now()),
+                )
+                return row["vault_id"], sequence
+        return None
 
     def _new_version(
         self, conn: sqlite3.Connection, node: sqlite3.Row, user_id: str,
@@ -783,12 +865,24 @@ class FileService:
             (result.version_id, None if result.replaced is None else result.replaced.version_id, now, upload_id),
         )
 
-    @classmethod
+    @staticmethod
     def _result(
-        cls, conn: sqlite3.Connection, node: sqlite3.Row,
+        conn: sqlite3.Connection, node: sqlite3.Row,
         version_id: str, replaced_id: str | None,
     ) -> CommitResult:
-        version = cls._version(conn, node["id"], version_id)
+        result_node = conn.execute(
+            f"""SELECT {node_rows.NODE_COLUMNS}
+                FROM (
+                    SELECT id, parent_id, name, kind, revision,
+                           ? AS current_version_id
+                    FROM nodes
+                    WHERE id = ?
+                ) AS n
+                {node_rows.NODE_JOINS}""",
+            (version_id, node["id"]),
+        ).fetchone()
+        if result_node is None or result_node["content_version_id"] is None:
+            raise NotVisible()
         replaced = None
         if replaced_id is not None:
             previous = conn.execute(
@@ -800,8 +894,7 @@ class FileService:
             if previous is not None:
                 replaced = ReplacedVersion(previous["id"], previous["name"])
         return CommitResult(
-            NodeView(node["id"], node["parent_id"], node["name"], "file", node["revision"], None,
-                     FileContent(version_id, version["sha256"], version["size"], version["content_seq"])),
+            node_rows.node_view(result_node),
             version_id, replaced,
         )
 

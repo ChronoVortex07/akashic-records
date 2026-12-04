@@ -128,7 +128,7 @@ def test_start_commits_immediately_when_content_unchanged(h):
     assert (start.status, start.upload_id, start.missing) == ("committed", None, [])
     assert start.result == first
     assert h.scalar("SELECT count(*) FROM versions") == 1
-    assert len(h.notifier.published) == 1
+    assert len(h.notifier.published) == 2
 
 
 def test_start_skips_transfer_when_owner_holds_blob(h):
@@ -203,7 +203,8 @@ def test_commit_verifies_whole_file(h):
     assert h.scalar("SELECT count(*) FROM uploads") == 0
     assert h.scalar("SELECT used_bytes FROM users WHERE id = ?", (OWNER,)) == 0
     assert h.staging.ids() == set()
-    assert h.notifier.published == []
+    assert h.notifier.published == [(VAULT, 1), (VAULT, 2)]
+    assert h.notifier.rows_were_committed == [True, True]
 
 
 def test_unreceived_zero_filled_piece_cannot_be_committed(h):
@@ -223,12 +224,91 @@ def test_commit_sets_current_and_emits_node_upsert_without_revision_bump(h):
     assert h.scalar("SELECT kind FROM versions") == "file"
     assert h.scalar("SELECT reason FROM versions") == "upload"
     page = h.tree.feed(OWNER, VAULT, 0)
-    assert [(event.kind, event.node) for event in page.events] == [("node.upsert", result.node)]
-    assert h.notifier.rows_were_committed == [True]
+    assert [(event.kind, event.node) for event in page.events] == [
+        ("node.upsert", result.node),
+        ("node.upsert", result.node),
+    ]
+    assert h.notifier.rows_were_committed == [True, True]
     with h.db.connect() as conn:
         audit = conn.execute("SELECT * FROM audit_events WHERE action = 'file.committed'").fetchone()
     assert audit["target_id"] == NODE and json.loads(audit["details_json"]) == {"size": 5}
     assert h.files.storage(OWNER).used_bytes == 5
+
+
+def test_incoming_received_counts_verified_piece_bytes(h):
+    data = b"a" * PIECE_BYTES + b"tail"
+    started = h.start(data)
+
+    initial = next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE)
+    assert initial.incoming.received == 0
+
+    h.files.put_piece(
+        OWNER,
+        SESSION,
+        started.upload_id,
+        0,
+        data[:PIECE_BYTES],
+        digest(data[:PIECE_BYTES]),
+    )
+    partial = next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE)
+    assert partial.incoming.received == PIECE_BYTES
+
+    h.files.put_piece(
+        OWNER,
+        SESSION,
+        started.upload_id,
+        1,
+        b"tail",
+        digest(b"tail"),
+    )
+    complete = next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE)
+    assert complete.incoming.received == len(data)
+
+
+def test_incoming_names_the_uploading_device(h):
+    h.start(b"from phone", session=PHONE)
+
+    node = next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE)
+
+    assert node.incoming.device_name == "Android"
+
+
+def test_incoming_absent_for_a_new_version_of_existing_content(h):
+    current = h.commit(b"current")
+    before = h.scalar("SELECT count(*) FROM feed_events")
+
+    h.start(b"replacement", base=current.version_id)
+    node = next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE)
+
+    assert node.content == current.node.content
+    assert node.incoming is None
+    assert h.scalar("SELECT count(*) FROM feed_events") == before
+
+
+def test_most_recently_active_upload_is_described(h):
+    first_data = b"first"
+    first = h.start(first_data, session=SESSION, intent="11" * 16)
+    h.clock.advance(1)
+    second_data = b"second"
+    h.start(second_data, session=PHONE, intent="22" * 16)
+
+    node = next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE)
+    assert node.incoming.sha256 == digest(second_data)
+    assert node.incoming.device_name == "Android"
+
+    h.clock.advance(1)
+    h.files.put_piece(
+        OWNER,
+        SESSION,
+        first.upload_id,
+        0,
+        first_data,
+        digest(first_data),
+    )
+
+    node = next(node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE)
+    assert node.incoming.sha256 == digest(first_data)
+    assert node.incoming.device_name == "iPad"
 
 
 def test_newest_wins_keeps_previous_and_reports_replaced(h):
@@ -389,7 +469,7 @@ def test_restore_creates_new_current_version_without_new_bytes(h):
     with h.db.connect() as conn:
         audit = conn.execute("SELECT target_type, target_id FROM audit_events WHERE action = 'version.restored'").fetchone()
     assert tuple(audit) == ("version", first.version_id)
-    assert h.notifier.rows_were_committed == [True, True, True]
+    assert h.notifier.rows_were_committed == [True, True, True, True]
     assert h.tree.feed(OWNER, VAULT, 0).events[-1].node == node
 
 
@@ -470,6 +550,31 @@ def test_upload_thumbnail_becomes_the_version_thumbnail(h):
     assert h.files.get_thumbnail(OWNER, NODE, result.version_id) == JPEG
     assert h.files.get_content_thumbnail(OWNER, NODE, digest(data)) == JPEG
     assert h.scalar("SELECT count(*) FROM thumbnails") == 1
+
+
+def test_commit_result_carries_thumbnail_flag(h):
+    data = b"previewed content"
+    started = h.start(data)
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, digest(data), JPEG, "image/jpeg"
+    ) is True
+    incoming = next(
+        node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE
+    ).incoming
+    assert incoming is not None and incoming.thumbnail is True
+    h.files.put_piece(
+        OWNER,
+        SESSION,
+        started.upload_id,
+        0,
+        data,
+        digest(data),
+    )
+
+    result = h.files.commit_upload(OWNER, SESSION, started.upload_id)
+
+    assert result.node.content.thumbnail is True
+    assert result.node.incoming is None
 
 
 def test_restored_version_keeps_its_thumbnail(h):

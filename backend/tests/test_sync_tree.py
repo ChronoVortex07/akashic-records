@@ -273,6 +273,36 @@ def test_retried_create_returns_the_stored_result_and_creates_once(
         assert conn.execute("SELECT count(*) FROM documents WHERE node_id = ?", (hex_id(1),)).fetchone()[0] == 1
 
 
+def test_stored_op_result_without_new_fields_decodes() -> None:
+    encoded = json.dumps(
+        {
+            "op_id": hex_id(103),
+            "status": "ok",
+            "node": {
+                "id": hex_id(3),
+                "parent_id": None,
+                "name": "legacy.bin",
+                "kind": "file",
+                "revision": 1,
+                "text_sha256": None,
+                "content": {
+                    "version_id": hex_id(4),
+                    "sha256": "ab" * 32,
+                    "size": 12,
+                    "seq": 1,
+                },
+            },
+        }
+    )
+
+    result = TreeService._decode_result(encoded)
+
+    assert result.node is not None
+    assert result.node.content is not None
+    assert result.node.content.thumbnail is False
+    assert result.node.incoming is None
+
+
 def test_create_after_lost_op_record_with_same_shape_is_ok(
     tree: TreeService,
     owner: str,

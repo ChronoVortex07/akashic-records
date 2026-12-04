@@ -9,6 +9,8 @@
     "version_id": "40404040404040404040404040404040",
     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "size": 5242880,
-    "seq": 1
-  }
+    "seq": 1,
+    "thumbnail": true
+  },
+  "incoming": null
 }

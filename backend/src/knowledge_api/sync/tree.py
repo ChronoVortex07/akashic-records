@@ -15,7 +15,7 @@ from knowledge_api.audit import AuditLog
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
-from . import policy, quota
+from . import node_rows, policy, quota
 from .feed_notify import FeedNotifier
 from .feed_store import current_sequence, write_event
 from .models import (
@@ -23,6 +23,7 @@ from .models import (
     FeedEvent,
     FeedKind,
     FeedPage,
+    IncomingContent,
     NodeKind,
     NodeView,
     OpResult,
@@ -106,18 +107,14 @@ class TreeService:
             policy.require(conn, user_id, vault_id, Permission.READ)
             seq = current_sequence(conn, vault_id)
             rows = conn.execute(
-                """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
-                          d.text_sha256, v.id AS content_version_id,
-                          v.sha256 AS content_sha256, v.size AS content_size, v.content_seq
+                f"""SELECT {node_rows.NODE_COLUMNS}
                    FROM nodes AS n
-                   LEFT JOIN documents AS d ON d.node_id = n.id
-                   LEFT JOIN versions AS v
-                     ON v.id = n.current_version_id AND n.kind = 'file'
+                   {node_rows.NODE_JOINS}
                    WHERE n.vault_id = ? AND n.deleted_at IS NULL
                    ORDER BY n.id""",
                 (vault_id,),
             ).fetchall()
-            nodes = [self._node_view(row) for row in rows]
+            nodes = [node_rows.node_view(row) for row in rows]
         return TreeSnapshot(int(seq), nodes)
 
     def apply_ops(
@@ -321,7 +318,7 @@ class TreeService:
             return OpResult(op.op_id, "invalid_parent", None), []
         collision = self._find_live_name(conn, vault_id, op.parent_id, op.name)
         if collision is not None:
-            return OpResult(op.op_id, "name_taken", self._node_view(collision)), []
+            return OpResult(op.op_id, "name_taken", node_rows.node_view(collision)), []
 
         now = format_utc(self._clock.now())
         conn.execute(
@@ -372,7 +369,7 @@ class TreeService:
             exclude_id=current.id,
         )
         if collision is not None:
-            return OpResult(op.op_id, "name_taken", self._node_view(collision)), []
+            return OpResult(op.op_id, "name_taken", node_rows.node_view(collision)), []
         if current.name == op.name:
             return OpResult(op.op_id, "ok", current), []
 
@@ -414,7 +411,7 @@ class TreeService:
             exclude_id=current.id,
         )
         if collision is not None:
-            return OpResult(op.op_id, "name_taken", self._node_view(collision)), []
+            return OpResult(op.op_id, "name_taken", node_rows.node_view(collision)), []
         if current.parent_id == op.parent_id:
             return OpResult(op.op_id, "ok", current), []
 
@@ -739,13 +736,9 @@ class TreeService:
         exclude_id: str | None = None,
     ) -> sqlite3.Row | None:
         return conn.execute(
-            """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
-                      d.text_sha256, v.id AS content_version_id,
-                      v.sha256 AS content_sha256, v.size AS content_size, v.content_seq
+            f"""SELECT {node_rows.NODE_COLUMNS}
                FROM nodes AS n
-               LEFT JOIN documents AS d ON d.node_id = n.id
-               LEFT JOIN versions AS v
-                 ON v.id = n.current_version_id AND n.kind = 'file'
+               {node_rows.NODE_JOINS}
                WHERE n.vault_id = ? AND n.parent_id IS ? AND n.name_key = ?
                  AND n.deleted_at IS NULL AND (? IS NULL OR n.id <> ?)""",
             (vault_id, parent_id, name_key(name), exclude_id, exclude_id),
@@ -759,37 +752,13 @@ class TreeService:
         node_id: str,
     ) -> NodeView | None:
         row = conn.execute(
-            """SELECT n.id, n.parent_id, n.name, n.kind, n.revision,
-                      d.text_sha256, v.id AS content_version_id,
-                      v.sha256 AS content_sha256, v.size AS content_size, v.content_seq
+            f"""SELECT {node_rows.NODE_COLUMNS}
                FROM nodes AS n
-               LEFT JOIN documents AS d ON d.node_id = n.id
-               LEFT JOIN versions AS v
-                 ON v.id = n.current_version_id AND n.kind = 'file'
+               {node_rows.NODE_JOINS}
                WHERE n.id = ? AND n.vault_id = ? AND n.deleted_at IS NULL""",
             (node_id, vault_id),
         ).fetchone()
-        return None if row is None else cls._node_view(row)
-
-    @staticmethod
-    def _node_view(row: sqlite3.Row) -> NodeView:
-        content = None
-        if row["kind"] == "file" and row["content_version_id"] is not None:
-            content = FileContent(
-                version_id=row["content_version_id"],
-                sha256=row["content_sha256"],
-                size=row["content_size"],
-                seq=row["content_seq"],
-            )
-        return NodeView(
-            id=row["id"],
-            parent_id=row["parent_id"],
-            name=row["name"],
-            kind=cast(NodeKind, row["kind"]),
-            revision=row["revision"],
-            text_sha256=row["text_sha256"],
-            content=content,
-        )
+        return None if row is None else node_rows.node_view(row)
 
     @staticmethod
     def _write_feed(
@@ -827,6 +796,18 @@ class TreeService:
                         "sha256": result.node.content.sha256,
                         "size": result.node.content.size,
                         "seq": result.node.content.seq,
+                        "thumbnail": result.node.content.thumbnail,
+                    }
+                ),
+                "incoming": (
+                    None
+                    if result.node.incoming is None
+                    else {
+                        "sha256": result.node.incoming.sha256,
+                        "size": result.node.incoming.size,
+                        "received": result.node.incoming.received,
+                        "device_name": result.node.incoming.device_name,
+                        "thumbnail": result.node.incoming.thumbnail,
                     }
                 ),
             }
@@ -851,6 +832,19 @@ class TreeService:
                     sha256=raw_content["sha256"],
                     size=raw_content["size"],
                     seq=raw_content["seq"],
+                    thumbnail=raw_content.get("thumbnail", False),
+                )
+            )
+            raw_incoming = raw_node.get("incoming")
+            incoming = (
+                None
+                if raw_incoming is None
+                else IncomingContent(
+                    sha256=raw_incoming["sha256"],
+                    size=raw_incoming["size"],
+                    received=raw_incoming["received"],
+                    device_name=raw_incoming["device_name"],
+                    thumbnail=raw_incoming["thumbnail"],
                 )
             )
             node = NodeView(
@@ -861,6 +855,7 @@ class TreeService:
                 revision=raw_node["revision"],
                 text_sha256=raw_node["text_sha256"],
                 content=content,
+                incoming=incoming,
             )
         return OpResult(
             op_id=value["op_id"],

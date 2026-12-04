@@ -230,6 +230,7 @@ def test_file_routes_happy_paths(file_case: FileCase) -> None:
         "sha256": digest,
         "size": len(data),
         "seq": 1,
+        "thumbnail": False,
     }
     assert committed.json()["replaced"] is None
 

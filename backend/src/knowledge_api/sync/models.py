@@ -33,6 +33,16 @@ class FileContent:
     sha256: str
     size: int
     seq: int
+    thumbnail: bool = False
+
+
+@dataclass(frozen=True)
+class IncomingContent:
+    sha256: str
+    size: int
+    received: int
+    device_name: str | None
+    thumbnail: bool
 
 
 @dataclass(frozen=True)
@@ -44,6 +54,7 @@ class NodeView:
     revision: int
     text_sha256: str | None
     content: FileContent | None
+    incoming: IncomingContent | None = None
 
 
 @dataclass(frozen=True)
