@@ -87,7 +87,14 @@ export default class AkashicRecordsPlugin extends Plugin {
   private explorerDecorations: ExplorerDecorations | null = null;
   private filesSummaryNoticeShown = false;
   private readonly pendingPlaceholderOpens = new Map<WorkspaceLeaf, { engine: SyncEngine; file: TFile }>();
-  private readonly placeholderOpenViews = new Map<WorkspaceLeaf, { file: TFile; card: PlaceholderOpenView }>();
+  private readonly placeholderOpenViews = new Map<WorkspaceLeaf, {
+    file: TFile;
+    nodeId: string | null;
+    sha256: string | null;
+    state: PreviewCardInput['state'];
+    retry: () => void;
+    card: PlaceholderOpenView;
+  }>();
 
   override async onload(): Promise<void> {
     const settings: unknown = await this.loadData();
@@ -492,13 +499,26 @@ export default class AkashicRecordsPlugin extends Plugin {
     const view = leaf.view as (typeof leaf.view & { contentEl?: HTMLElement }) | undefined;
     const container = view?.contentEl;
     if (container === undefined || typeof container.replaceChildren !== 'function') return;
+    const match = this.notDownloadedIndex.atPath(file.path);
     let owned = this.placeholderOpenViews.get(leaf);
     if (owned?.file !== file) {
       this.clearPlaceholderOpenView(leaf);
-      owned = { file, card: new PlaceholderOpenView(container) };
+      owned = {
+        file,
+        nodeId: match?.nodeId ?? null,
+        sha256: match?.sha256 ?? null,
+        state,
+        retry,
+        card: new PlaceholderOpenView(container),
+      };
       this.placeholderOpenViews.set(leaf, owned);
     }
-    const match = this.notDownloadedIndex.atPath(file.path);
+    owned.nodeId = match?.nodeId ?? null;
+    owned.sha256 = match?.sha256 ?? null;
+    owned.state = state;
+    owned.retry = retry;
+    const nodeId = owned.nodeId;
+    const sha256 = owned.sha256;
     const name = match?.name ?? file.name;
     const dot = name.lastIndexOf('.');
     owned.card.render({
@@ -509,7 +529,21 @@ export default class AkashicRecordsPlugin extends Plugin {
       state,
       ...(match?.progress === undefined ? {} : { progress: match.progress }),
       onDownload: retry,
-    }, match === null ? undefined : () => this.thumbnailFor(match.nodeId, match.sha256));
+    }, nodeId === null || sha256 === null ? undefined : {
+      nodeId,
+      sha256,
+      load: () => this.thumbnailFor(nodeId, sha256),
+    });
+  }
+
+  private refreshPlaceholderOpenViews(): void {
+    for (const [leaf, owned] of [...this.placeholderOpenViews]) {
+      if (!this.leafStillShows(leaf, owned.file)) {
+        this.clearPlaceholderOpenView(leaf);
+        continue;
+      }
+      this.renderPlaceholderOpenCard(owned.file, leaf, owned.state, owned.retry);
+    }
   }
 
   private leafStillShows(leaf: WorkspaceLeaf, file: TFile): boolean {
@@ -843,6 +877,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncStatus = engine.subscribe(() => {
       const status = engine.getStatus();
       this.notDownloadedIndex.update(status.files.placeholders, status.files.transfer);
+      this.refreshPlaceholderOpenViews();
       if (status.filesSummary !== null && !this.filesSummaryNoticeShown) {
         this.filesSummaryNoticeShown = true;
         new Notice(status.filesSummary);

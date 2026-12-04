@@ -39,6 +39,7 @@ export class ThumbnailService {
   private readonly attemptedFallbacks = new Set<string>();
   private readonly loading = new Map<string, Promise<AvailableThumbnail | null>>();
   private readonly prefetchedContent = new Set<string>();
+  private readonly pendingSignalReruns = new Set<string>();
   private readonly idleJobs: IdleJob[] = [];
   private readonly retries = new Map<string, unknown>();
   private readonly retained = new Map<string, { nodeId: string; sha256: string }>();
@@ -113,12 +114,22 @@ export class ThumbnailService {
     this.prefetchedContent.add(key);
     this.retained.set(key, { nodeId, sha256 });
     void this.enqueue(async () => {
+      let found = false;
       try {
         const available = await this.load(nodeId, sha256);
-        if (available !== null) this.notifyListeners(key);
+        found = available !== null;
+        if (found) this.notifyListeners(key);
       } finally {
         this.prefetchedContent.delete(key);
-        await this.retryMissing(nodeId, sha256);
+        const rerun = this.pendingSignalReruns.delete(key);
+        if (!found && this.signaledFlags.get(key) === true) this.signaledFlags.delete(key);
+        if (!this.disposed && !found && rerun &&
+            thumbnailFlag(this.deps.nodes().get(nodeId), sha256) === true) {
+          this.signaledFlags.set(key, true);
+          this.prefetch(nodeId, sha256);
+        } else {
+          await this.retryMissing(nodeId, sha256);
+        }
       }
     });
   }
@@ -138,7 +149,12 @@ export class ThumbnailService {
       const key = contentKey(node.id, sha256);
       const previous = this.signaledFlags.get(key);
       this.signaledFlags.set(key, flag);
-      if (flag === true && previous !== true) this.prefetch(node.id, sha256);
+      if (flag !== true) continue;
+      if (this.prefetchedContent.has(key)) {
+        this.pendingSignalReruns.add(key);
+      } else if (previous !== true) {
+        this.prefetch(node.id, sha256);
+      }
     }
   }
 
@@ -171,6 +187,7 @@ export class ThumbnailService {
     this.retained.clear();
     this.listeners.clear();
     this.prefetchedContent.clear();
+    this.pendingSignalReruns.clear();
     this.signaledFlags.clear();
   }
 

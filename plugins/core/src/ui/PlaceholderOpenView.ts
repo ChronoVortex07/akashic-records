@@ -1,5 +1,11 @@
 import { renderPreviewCard, type PreviewCardInput } from './PreviewCard';
 
+interface ThumbnailRequest {
+  nodeId: string;
+  sha256: string;
+  load(): Promise<{ url: string; revoke(): void } | null>;
+}
+
 /** Owns only its card layer; native media/PDF infrastructure stays attached. */
 export class PlaceholderOpenView {
   private readonly layer: HTMLElement;
@@ -7,7 +13,9 @@ export class PlaceholderOpenView {
   private disposed = false;
   private input: PreviewCardInput | null = null;
   private thumbnail: { url: string; revoke(): void } | null = null;
+  private thumbnailIdentity: Pick<ThumbnailRequest, 'nodeId' | 'sha256'> | null = null;
   private thumbnailRequested = false;
+  private thumbnailGeneration = 0;
 
   constructor(container: HTMLElement) {
     this.hidden = Array.from(container.children).filter((child): child is HTMLElement =>
@@ -19,17 +27,40 @@ export class PlaceholderOpenView {
     container.append(this.layer);
   }
 
-  render(input: PreviewCardInput, loadThumbnail?: () => Promise<{ url: string; revoke(): void } | null>): void {
+  render(input: PreviewCardInput, request?: ThumbnailRequest): void {
     if (this.disposed) return;
+    const identityChanged = request === undefined
+      ? this.thumbnailIdentity !== null
+      : this.thumbnailIdentity?.nodeId !== request.nodeId || this.thumbnailIdentity.sha256 !== request.sha256;
+    if (identityChanged) {
+      this.thumbnailGeneration++;
+      this.thumbnailRequested = false;
+      this.thumbnailIdentity = request === undefined
+        ? null
+        : { nodeId: request.nodeId, sha256: request.sha256 };
+      this.thumbnail?.revoke();
+      this.thumbnail = null;
+    }
     this.input = input;
     this.paint();
-    if (loadThumbnail === undefined || this.thumbnailRequested) return;
+    if (request === undefined || this.thumbnailRequested) return;
+    const generation = this.thumbnailGeneration;
     this.thumbnailRequested = true;
-    void loadThumbnail().then((thumbnail) => {
-      if (this.disposed) { thumbnail?.revoke(); return; }
+    void request.load().then((thumbnail) => {
+      if (this.disposed || generation !== this.thumbnailGeneration) {
+        thumbnail?.revoke();
+        return;
+      }
+      if (thumbnail === null) {
+        this.thumbnailRequested = false;
+        return;
+      }
+      this.thumbnail?.revoke();
       this.thumbnail = thumbnail;
       this.paint();
-    }).catch(() => undefined);
+    }).catch(() => {
+      if (!this.disposed && generation === this.thumbnailGeneration) this.thumbnailRequested = false;
+    });
   }
 
   private paint(): void {
@@ -43,6 +74,7 @@ export class PlaceholderOpenView {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.thumbnailGeneration++;
     this.thumbnail?.revoke();
     this.thumbnail = null;
     this.layer.remove();

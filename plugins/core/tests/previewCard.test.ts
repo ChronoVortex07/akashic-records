@@ -3,6 +3,17 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { renderPreviewCard } from '../src/ui/PreviewCard';
+import { PlaceholderOpenView } from '../src/ui/PlaceholderOpenView';
+import { deferred, flush } from './helpers';
+
+const previewInput = (name: string) => ({
+  name,
+  size: 1_024,
+  extension: 'jpg',
+  thumbnail: null,
+  state: 'idle' as const,
+  onDownload: vi.fn(),
+});
 
 describe('renderPreviewCard', () => {
   it('renders an accessible thumbnail card', () => {
@@ -73,5 +84,52 @@ describe('renderPreviewCard', () => {
     if (state === 'downloading') {
       expect(container.querySelector<HTMLProgressElement>('progress')?.value).toBe(0.42);
     }
+  });
+});
+
+describe('PlaceholderOpenView', () => {
+  it('replaces and revokes a loaded thumbnail when the content SHA changes', async () => {
+    const container = document.createElement('div');
+    const view = new PlaceholderOpenView(container);
+    const oldThumbnail = { url: 'blob:old', revoke: vi.fn() };
+    const newThumbnail = { url: 'blob:new', revoke: vi.fn() };
+
+    view.render(previewInput('old.jpg'), {
+      nodeId: '1'.repeat(32), sha256: 'a'.repeat(64), load: async () => oldThumbnail,
+    });
+    await vi.waitFor(() => expect(container.querySelector<HTMLImageElement>('img')?.src).toBe('blob:old'));
+
+    view.render(previewInput('new.jpg'), {
+      nodeId: '1'.repeat(32), sha256: 'b'.repeat(64), load: async () => newThumbnail,
+    });
+    expect(oldThumbnail.revoke).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(container.querySelector<HTMLImageElement>('img')?.src).toBe('blob:new'));
+
+    view.dispose();
+    expect(newThumbnail.revoke).toHaveBeenCalledOnce();
+  });
+
+  it('revokes and ignores an old request that resolves after the content SHA changes', async () => {
+    const container = document.createElement('div');
+    const view = new PlaceholderOpenView(container);
+    const oldRequest = deferred<{ url: string; revoke(): void } | null>();
+    const oldThumbnail = { url: 'blob:late-old', revoke: vi.fn() };
+    const newThumbnail = { url: 'blob:current', revoke: vi.fn() };
+
+    view.render(previewInput('old.jpg'), {
+      nodeId: '1'.repeat(32), sha256: 'a'.repeat(64), load: () => oldRequest.promise,
+    });
+    view.render(previewInput('new.jpg'), {
+      nodeId: '1'.repeat(32), sha256: 'b'.repeat(64), load: async () => newThumbnail,
+    });
+    await vi.waitFor(() => expect(container.querySelector<HTMLImageElement>('img')?.src).toBe('blob:current'));
+
+    oldRequest.resolve(oldThumbnail);
+    await flush();
+
+    expect(oldThumbnail.revoke).toHaveBeenCalledOnce();
+    expect(container.querySelector<HTMLImageElement>('img')?.src).toBe('blob:current');
+    expect(newThumbnail.revoke).not.toHaveBeenCalled();
+    view.dispose();
   });
 });
