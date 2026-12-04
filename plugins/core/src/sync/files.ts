@@ -12,6 +12,8 @@ const MAX_RETRY_MS = 60_000;
 const QUOTA_RETRY_MS = 15 * 60_000;
 const MAX_DOWNLOAD_RESOLUTIONS = 3;
 
+export const INTERLEAVED_READ_LIMIT = 20 * 1024 * 1024;
+
 export interface FilesApi {
   storage: SyncApi['storage'];
   startUpload: SyncApi['startUpload'];
@@ -385,14 +387,36 @@ export class FileManager implements FileHooks {
     await this.saveOwnership();
     while (this.hooks.length > 0 && !this.disposed) {
       const hook = this.hooks[0]!;
-      if (hook.kind === 'removed') await this.forget(hook.nodeId);
-      else {
-        if (hook.kind === 'local') this.unparkQuota();
-        await this.reconcile(hook.nodeId, hook.kind === 'remote');
-      }
+      await this.handleHook(hook);
       this.hooks.shift();
     }
     await this.drain();
+  }
+
+  private async handleHook(hook: HookJob): Promise<void> {
+    if (hook.kind === 'removed') await this.forget(hook.nodeId);
+    else {
+      if (hook.kind === 'local') this.unparkQuota();
+      await this.reconcile(hook.nodeId, hook.kind === 'remote');
+    }
+  }
+
+  private async serviceBetweenSteps(active: Job): Promise<void> {
+    for (let index = 0; index < this.hooks.length && !this.disposed;) {
+      const hook = this.hooks[index]!;
+      if (hook.nodeId === active.nodeId) { index++; continue; }
+      if (hook.kind === 'local') {
+        const node = this.node(hook.nodeId);
+        const stat = node ? await this.deps.adapter.stat(node.path) : null;
+        if (this.disposed) return;
+        if (this.node(hook.nodeId)?.path !== node?.path) continue;
+        if (stat !== null && stat.size > INTERLEAVED_READ_LIMIT) { index++; continue; }
+      }
+      await this.handleHook(hook);
+      // Leave skipped (and failed) hooks in place for the already-scheduled flush.
+      // Reconciliation may append jobs, but only the outer drain may run them.
+      this.hooks.splice(index, 1);
+    }
   }
 
   private async forget(nodeId: string): Promise<void> {
@@ -1125,6 +1149,8 @@ export class FileManager implements FileHooks {
         if (this.disposed) return null;
         done += piece.length;
         this.setProgress(disk.path, 'up', done, disk.size);
+        await this.serviceBetweenSteps({ nodeId, direction: 'up' });
+        if (this.disposed || this.uploads.get(nodeId) !== checkpoint) return null;
       }
       return uploadId;
     } finally {
@@ -1229,6 +1255,7 @@ export class FileManager implements FileHooks {
       if (piece.length !== end - offset) throw invalidResponse();
       data.set(piece, offset);
       this.setProgress(node.path, 'down', end, content.size);
+      await step(() => this.serviceBetweenSteps({ nodeId, direction: 'down' }));
     }
     if (await step(() => sha256Bytes(data!)) !== content.sha256) throw invalidResponse();
     const decision = await step(() => this.mayWrite(node, content, step));
