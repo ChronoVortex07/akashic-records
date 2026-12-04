@@ -115,7 +115,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-015 
 - CI note: the 2A docs commit's CI run failed on two `test_feed_ws.py` WebSocket tests (CancelledError on the GitHub
   runner); they passed locally and on the next run. Watch for that flake.
 
-## Milestone 2B.1 (attachments in place) — BUILT on branch `m2b1-in-place`; not merged or deployed
+## Milestone 2B.1 (attachments in place) — DEPLOYED 2026-12-04 (`c3713c16353e`, schema 5, beta `0.4.0-beta.2`); device check pending
 
 - The 2B device check drove this follow-up: mobile on-demand files now use plugin-created, exactly 0-byte
   placeholders at their real vault paths instead of appearing only in a Sync panel. FileState is authoritative;
@@ -130,17 +130,24 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-015 
   `PUT`/`GET /v2/files/{node_id}/versions/{version_id}/thumbnail` routes. There is no thumbnail contract field or
   feed event, and uploading one does not change `content.seq`. The gateway configuration does not change: the maximum
   49,152-byte thumbnail PUT fits the existing 64 KB ordinary-route limit.
-- Deployment preparation is in `docs/deployment-runbook.md`; the unrun owner matrix is in `docs/test-matrix.md` §7.
-  Final controller checks, review, merge, backup, both-image schema-5 roll, public-path thumbnail checks, beta
-  `0.4.0-beta.2`, and the Android + iPad matrix are still pending. Do not infer any deployment or device result from
-  the implementation state. Windows and iPhone remain `skipped (owner)`.
+- **Deployed 2026-12-04** with the owner's approval: `main` `c3713c1` (CI green), both images `c3713c16353e` rolled to
+  schema 5 (backup `/srv/dev/archives/akashic-records-pre-m2b1-20261204`, integrity `ok`); gateway unchanged. Public
+  path: both thumbnail routes answer 401 without a session, a 49,152-byte thumbnail PUT reaches the app, 49,153 bytes
+  get the app's 413, 2B's 4 MiB piece still passes. BRAT beta `0.4.0-beta.2` published (`main.js` byte-identical).
+  **Next: the owner's Android + iPad matrix, test matrix §7 (incl. the C4/C5/C7 re-runs).**
+- Built subagent-driven (9 tasks; Task 3 hit the 5-round cap on rename/version races during downloads, fixed
+  structurally), a three-pass Astra final review, one two-part fix wave and an owner-approved residual round (N1–N8).
+  Ledger, rulings S1–S11 and review reports: `/srv/dev/archives/akashic-records-m2b1-sdd-ledger-20261204.md`.
+- **Parked (owner-informed, milestone 4 hardening):** (1) after a crash during placeholder creation, an offline rename
+  of that leftover and a turn-off/on, one extra empty file can upload as a new node (the original is untouched);
+  (2) in a crash/race corner, turning sync off can delete a user-created *empty* file at a placeholder path (zero
+  bytes); (3) an in-place edit made during the milliseconds of post-download verification is kept as a local-only copy
+  beside the file instead of uploading; plus 2B's parked delegated-acknowledgement item.
 
 ## Next steps
 
-1. Finish the 2B.1 controller review and checks, then merge only when green. With the owner's approval, back up the
-   deployed 2B state, roll both images through schema 5, verify the thumbnail routes through the public path, release
-   beta `0.4.0-beta.2`, and ask the owner to run the Android + iPad matrix in test matrix §7 (including the C4/C5/C7
-   re-runs). Then begin milestone 3 sharing; milestone 4 is hardening/go-live.
+1. Complete the owner's Android + iPad matrix in test matrix §7 on beta `0.4.0-beta.2` (including the C4/C5/C7
+   re-runs). Then begin milestone 3 sharing; milestone 4 is hardening/go-live (incl. the parked 2B/2B.1 items).
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 
