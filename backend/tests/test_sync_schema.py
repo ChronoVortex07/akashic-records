@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from knowledge_api.db import Database
+from knowledge_api.sync import node_rows
 
 
 NOW = "2026-12-03T00:00:00Z"
@@ -380,23 +381,32 @@ def test_migration_0006_from_schema_5(tmp_path: Path) -> None:
         _insert_node(connection, "file-1", name="file.bin", kind="file")
         content_sha256 = "a" * 64
         thumbnail_sha256 = "b" * 64
+        earlier_thumbnail_sha256 = "c" * 64
+        earlier = "2026-12-02T00:00:00Z"
         connection.executemany(
             "INSERT INTO blobs(sha256, size, created_at) VALUES (?, ?, ?)",
             (
                 (content_sha256, 7, NOW),
                 (thumbnail_sha256, 11, NOW),
+                (earlier_thumbnail_sha256, 12, earlier),
             ),
         )
-        connection.execute(
+        connection.executemany(
             """INSERT INTO versions
                (id, node_id, created_at, kind, reason, sha256, size)
-               VALUES ('version-1', 'file-1', ?, 'file', 'upload', ?, 7)""",
-            (NOW, content_sha256),
+               VALUES (?, 'file-1', ?, 'file', 'upload', ?, 7)""",
+            (
+                ("version-1", NOW, content_sha256),
+                ("version-2", earlier, content_sha256),
+            ),
         )
-        connection.execute(
+        connection.executemany(
             """INSERT INTO thumbnails(version_id, sha256, size, created_at)
-               VALUES ('version-1', ?, 11, ?)""",
-            (thumbnail_sha256, NOW),
+               VALUES (?, ?, ?, ?)""",
+            (
+                ("version-1", thumbnail_sha256, 11, NOW),
+                ("version-2", earlier_thumbnail_sha256, 12, earlier),
+            ),
         )
         connection.execute(
             """INSERT INTO uploads
@@ -406,7 +416,14 @@ def test_migration_0006_from_schema_5(tmp_path: Path) -> None:
                        'session-1', ?, 7, ?, ?)""",
             (content_sha256, NOW, NOW),
         )
-        before = connection.execute("SELECT count(*) FROM thumbnails").fetchone()[0]
+        before_pairs = connection.execute(
+            """SELECT count(*)
+               FROM (
+                   SELECT DISTINCT v.node_id, v.sha256
+                   FROM thumbnails AS t
+                   JOIN versions AS v ON v.id = t.version_id
+               )"""
+        ).fetchone()[0]
 
     assert database.migrate() == 6
     with database.connect() as connection:
@@ -424,12 +441,32 @@ def test_migration_0006_from_schema_5(tmp_path: Path) -> None:
             if row[5] > 0
         ]
 
-    assert len(rows) == before
+    assert len(rows) == before_pairs
     assert [tuple(row) for row in rows] == [
-        ("file-1", content_sha256, thumbnail_sha256, 11, NOW)
+        ("file-1", content_sha256, earlier_thumbnail_sha256, 12, earlier)
     ]
     assert tuple(upload) == (0, None)
     assert primary_key == ["node_id", "content_sha256"]
+
+
+def test_incoming_upload_selection_uses_partial_activity_index(tmp_path: Path) -> None:
+    database = Database(tmp_path / "sync.db")
+    assert database.migrate() == 6
+
+    with database.connect() as connection:
+        plan = connection.execute(
+            f"""EXPLAIN QUERY PLAN
+                SELECT incoming_upload.id
+                FROM nodes AS n
+                {node_rows.NODE_JOINS}"""
+        ).fetchall()
+
+    details = [row[3] for row in plan]
+    assert any(
+        "SEARCH candidate USING INDEX uploads_incoming_node_activity" in detail
+        for detail in details
+    ), details
+    assert not any("USE TEMP B-TREE FOR ORDER BY" in detail for detail in details)
 
 
 def test_versions_reject_unknown_kind_and_reason(database: Database) -> None:

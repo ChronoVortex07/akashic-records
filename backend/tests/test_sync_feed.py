@@ -133,6 +133,73 @@ def test_progress_events_are_throttled_by_time_and_fraction(h):
     assert all(h.notifier.rows_were_committed)
 
 
+@pytest.mark.parametrize("damage", ["missing", "short"])
+@pytest.mark.parametrize("resume", ["start", "piece"])
+def test_staging_recovery_announces_progress_reset_after_commit(h, damage, resume):
+    data = b"a" * PIECE_BYTES + b"tail"
+    started = h.start(data)
+    h.clock.advance(2)
+    h.files.put_piece(
+        OWNER,
+        SESSION,
+        started.upload_id,
+        0,
+        data[:PIECE_BYTES],
+        digest(data[:PIECE_BYTES]),
+    )
+    assert _incoming(h).received == PIECE_BYTES
+    before_events = _feed_count(h)
+    before_notifications = len(h.notifier.published)
+
+    if damage == "missing":
+        h.staging.delete(started.upload_id)
+    else:
+        h.staging.path(started.upload_id).write_bytes(b"short")
+
+    if resume == "start":
+        restarted = h.start(data)
+        assert restarted.missing == [0, 1]
+        reset_received = 0
+    else:
+        assert h.files.put_piece(
+            OWNER,
+            SESSION,
+            started.upload_id,
+            1,
+            b"tail",
+            digest(b"tail"),
+        ) == [0]
+        reset_received = len(b"tail")
+
+    with h.db.connect() as conn:
+        baseline = conn.execute(
+            """SELECT announced_received, announced_at
+               FROM uploads WHERE id = ?""",
+            (started.upload_id,),
+        ).fetchone()
+    assert _incoming(h).received == reset_received
+    assert tuple(baseline) == (reset_received, format_utc(h.clock.now()))
+    assert _feed_count(h) == before_events + 1
+    assert len(h.notifier.published) == before_notifications + 1
+    assert h.notifier.rows_were_committed[-1] is True
+
+    h.clock.advance(2)
+    h.files.put_piece(
+        OWNER,
+        SESSION,
+        started.upload_id,
+        0,
+        data[:PIECE_BYTES],
+        digest(data[:PIECE_BYTES]),
+    )
+    assert _feed_count(h) == before_events + 2
+    assert h.scalar(
+        "SELECT announced_received FROM uploads WHERE id = ?",
+        (started.upload_id,),
+    ) == reset_received + PIECE_BYTES
+    assert h.notifier.rows_were_committed[-1] is True
+
+
 def test_cancel_intent_and_expiry_announce_the_disappearance(h):
     def assert_two_events_since(before: int) -> None:
         with h.db.connect() as conn:

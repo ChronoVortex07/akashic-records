@@ -842,13 +842,19 @@ class FileService:
             and not before.thumbnail
             and after.thumbnail
         )
-        announced = selection_changed or thumbnail_appeared
+        progress_reset = (
+            before is not None
+            and after is not None
+            and (before.id, before.sha256) == (after.id, after.sha256)
+            and after.received < before.received
+        )
+        announced = selection_changed or thumbnail_appeared or progress_reset
         if announced:
             if sequence is None:
                 sequence = write_event(
                     conn, vault_id, node_id, "node.upsert", now
                 )
-            if selection_changed and after is not None:
+            if (selection_changed or progress_reset) and after is not None:
                 conn.execute(
                     """UPDATE uploads
                        SET announced_received = ?, announced_at = ?
