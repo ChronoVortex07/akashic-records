@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, cast
 
 from knowledge_api.config import PIECE_BYTES
@@ -52,11 +53,45 @@ NODE_JOINS = """
 """
 
 
+@dataclass(frozen=True)
+class DescribedIncomingUpload:
+    id: str
+    sha256: str
+    received: int
+    thumbnail: bool
+
+
 def received_bytes(size: int, received_json: str) -> int:
     """Return verified bytes, including the short final piece at its real size."""
 
     indexes = set(json.loads(received_json))
     return sum(min(PIECE_BYTES, size - index * PIECE_BYTES) for index in indexes)
+
+
+def described_incoming_upload(
+    conn: sqlite3.Connection, node_id: str
+) -> DescribedIncomingUpload | None:
+    """Return the upload selected by the shared node-view projection."""
+
+    row = conn.execute(
+        f"""SELECT incoming_upload.id,
+                   incoming_upload.sha256,
+                   incoming_upload.size,
+                   incoming_upload.received_json,
+                   (incoming_thumbnail.node_id IS NOT NULL) AS thumbnail
+            FROM nodes AS n
+            {NODE_JOINS}
+            WHERE n.id = ?""",
+        (node_id,),
+    ).fetchone()
+    if row is None or row["id"] is None:
+        return None
+    return DescribedIncomingUpload(
+        id=row["id"],
+        sha256=row["sha256"],
+        received=received_bytes(row["size"], row["received_json"]),
+        thumbnail=bool(row["thumbnail"]),
+    )
 
 
 def node_view(row: sqlite3.Row | Mapping[str, Any]) -> NodeView:

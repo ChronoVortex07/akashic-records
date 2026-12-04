@@ -210,6 +210,9 @@ class FileService:
                                 return UploadStart("committed", None, [], self._result(
                                     conn, node, existing["version_id"], existing["replaced_version_id"],
                                 ))
+                        before_incoming = node_rows.described_incoming_upload(
+                            conn, node_id
+                        )
                         if size > self._settings.max_file_bytes:
                             raise FileTooLarge(self._settings.max_file_bytes)
                         owner = quota.vault_owner(conn, vault_id)
@@ -273,18 +276,16 @@ class FileService:
                                 (new_id, intent_id, vault_id, node_id, user_id, session_id,
                                  sha256, size, base_version_id, now, now),
                             )
-                            if node["current_version_id"] is None:
-                                sequence = write_event(
-                                    conn, vault_id, node_id, "node.upsert", now
-                                )
-                                conn.execute(
-                                    """UPDATE uploads
-                                       SET announced_received = 0, announced_at = ?
-                                       WHERE id = ?""",
-                                    (now, new_id),
-                                )
                             quota.recompute(conn, owner)
                             response = UploadStart("open", new_id, list(range(self._piece_count(size))), None)
+                        _, sequence, _ = self._announce_incoming_change(
+                            conn,
+                            vault_id,
+                            node_id,
+                            before_incoming,
+                            now,
+                            sequence,
+                        )
                 except BaseException:
                     if created:
                         self._staging.delete(new_id)
@@ -316,6 +317,9 @@ class FileService:
                     or hashlib.sha256(data).hexdigest() != piece_sha256
                 ):
                     raise PieceMismatch()
+                before_incoming = node_rows.described_incoming_upload(
+                    conn, node["id"]
+                )
                 upload = self._recover_staging(conn, upload)
                 received = set(json.loads(upload["received_json"]))
                 if index in received:
@@ -336,6 +340,15 @@ class FileService:
                     (received_json, now, upload_id),
                 )
                 verified = node_rows.received_bytes(upload["size"], received_json)
+                after_incoming, sequence, incoming_announced = (
+                    self._announce_incoming_change(
+                        conn,
+                        node["vault_id"],
+                        node["id"],
+                        before_incoming,
+                        now,
+                    )
+                )
                 announced_at = upload["announced_at"]
                 enough_time = announced_at is None or (
                     now_value
@@ -346,7 +359,9 @@ class FileService:
                     verified - upload["announced_received"]
                 ) * 100 >= upload["size"] * 5
                 if (
-                    node["current_version_id"] is None
+                    not incoming_announced
+                    and after_incoming is not None
+                    and after_incoming.id == upload_id
                     and enough_time
                     and enough_bytes
                 ):
@@ -359,6 +374,7 @@ class FileService:
                            WHERE id = ?""",
                         (verified, now, upload_id),
                     )
+                if sequence is not None:
                     vault_id = node["vault_id"]
                 missing = [
                     i
@@ -372,15 +388,33 @@ class FileService:
 
     def commit_upload(self, user_id: str, session_id: str, upload_id: str) -> CommitResult:
         with self._locks.hold(upload_id):
+            committing_sequence: int | None = None
+            committing_vault_id: str | None = None
             with self._db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 upload, node = self._require_upload(conn, user_id, session_id, upload_id)
                 if upload["status"] == "committed":
                     return self._result(conn, node, upload["version_id"], upload["replaced_version_id"])
+                before_incoming = node_rows.described_incoming_upload(
+                    conn, node["id"]
+                )
+                committing_at = format_utc(self._clock.now())
                 conn.execute(
                     "UPDATE uploads SET status = 'committing', last_activity_at = ? WHERE id = ?",
-                    (format_utc(self._clock.now()), upload_id),
+                    (committing_at, upload_id),
                 )
+                _, committing_sequence, _ = self._announce_incoming_change(
+                    conn,
+                    node["vault_id"],
+                    node["id"],
+                    before_incoming,
+                    committing_at,
+                )
+                committing_vault_id = node["vault_id"]
+
+            if committing_sequence is not None:
+                assert committing_vault_id is not None
+                self._notifier.publish(committing_vault_id, committing_sequence)
 
             # Hash outside the SQLite write transaction, but with the upload
             # lock held from status transition through adoption and commit.
@@ -401,6 +435,9 @@ class FileService:
                 with self._db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     upload, node = self._require_upload(conn, user_id, session_id, upload_id)
+                    before_incoming = node_rows.described_incoming_upload(
+                        conn, node["id"]
+                    )
                     # Adoption is inside the same write transaction as the version
                     # reference, so GC cannot delete a blob between these steps.
                     adoption_started = True
@@ -415,6 +452,14 @@ class FileService:
                         "upload", upload["base_version_id"], now,
                     )
                     self._mark_committed(conn, upload_id, result, now)
+                    _, sequence, _ = self._announce_incoming_change(
+                        conn,
+                        node["vault_id"],
+                        node["id"],
+                        before_incoming,
+                        now,
+                        sequence,
+                    )
                     # The full size was already reserved. Converting it to a
                     # reference adds no bytes, even if quota was lowered meanwhile.
                     quota.recompute(conn, quota.vault_owner(conn, node["vault_id"]))
@@ -480,6 +525,13 @@ class FileService:
             with self._db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 node = self._require_file(conn, user_id, node_id, Permission.WRITE)
+                before_incoming = node_rows.described_incoming_upload(conn, node_id)
+                current_is_target = conn.execute(
+                    """SELECT 1 FROM versions
+                       WHERE id = ? AND node_id = ?
+                         AND kind = 'file' AND sha256 = ?""",
+                    (node["current_version_id"], node_id, sha256),
+                ).fetchone() is not None
                 referenced = conn.execute(
                     """SELECT 1 FROM versions
                        WHERE node_id = ? AND kind = 'file' AND sha256 = ?
@@ -523,7 +575,17 @@ class FileService:
                     (node_id, sha256, stored_sha256, len(data), now),
                 )
                 quota.recompute(conn, owner)
-                sequence = self._publish_if_visible(conn, node, sha256)
+                _, sequence, _ = self._announce_incoming_change(
+                    conn,
+                    node["vault_id"],
+                    node_id,
+                    before_incoming,
+                    now,
+                )
+                if sequence is None and current_is_target:
+                    sequence = write_event(
+                        conn, node["vault_id"], node_id, "node.upsert", now
+                    )
                 vault_id = node["vault_id"]
         except BaseException:
             if stored_sha256 is not None:
@@ -755,6 +817,46 @@ class FileService:
         if tracked is None:
             self._blobs.delete(sha256)
 
+    @staticmethod
+    def _announce_incoming_change(
+        conn: sqlite3.Connection,
+        vault_id: str,
+        node_id: str,
+        before: node_rows.DescribedIncomingUpload | None,
+        now: str,
+        sequence: int | None = None,
+    ) -> tuple[node_rows.DescribedIncomingUpload | None, int | None, bool]:
+        after = node_rows.described_incoming_upload(conn, node_id)
+        selection_changed = (
+            (before is None) != (after is None)
+            or (
+                before is not None
+                and after is not None
+                and (before.id, before.sha256) != (after.id, after.sha256)
+            )
+        )
+        thumbnail_appeared = (
+            before is not None
+            and after is not None
+            and (before.id, before.sha256) == (after.id, after.sha256)
+            and not before.thumbnail
+            and after.thumbnail
+        )
+        announced = selection_changed or thumbnail_appeared
+        if announced:
+            if sequence is None:
+                sequence = write_event(
+                    conn, vault_id, node_id, "node.upsert", now
+                )
+            if selection_changed and after is not None:
+                conn.execute(
+                    """UPDATE uploads
+                       SET announced_received = ?, announced_at = ?
+                       WHERE id = ?""",
+                    (after.received, now, after.id),
+                )
+        return after, sequence, announced
+
     def _discard_upload(self, upload_id: str) -> None:
         # Caller holds the upload lock; rollback must not resurrect a reservation
         # for an upload whose mismatch has already been reported to the client.
@@ -768,14 +870,16 @@ class FileService:
         self, conn: sqlite3.Connection, upload_id: str
     ) -> tuple[str, int] | None:
         row = conn.execute(
-            """SELECT u.vault_id, u.node_id, u.sha256, u.status,
-                      n.id AS existing_node_id, n.current_version_id
+            """SELECT u.vault_id, u.node_id, u.sha256
                FROM uploads AS u
-               LEFT JOIN nodes AS n ON n.id = u.node_id
                WHERE u.id = ?""",
             (upload_id,),
         ).fetchone()
+        before_incoming = None
         if row is not None:
+            before_incoming = node_rows.described_incoming_upload(
+                conn, row["node_id"]
+            )
             # Retry cleanup before losing its upload record if rollback
             # cleanup failed or the process stopped after adoption.
             self._delete_untracked_blob(conn, row["sha256"])
@@ -783,18 +887,14 @@ class FileService:
         if row is not None:
             conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
             quota.recompute(conn, quota.vault_owner(conn, row["vault_id"]))
-            if (
-                row["status"] in ("open", "committing")
-                and row["existing_node_id"] is not None
-                and row["current_version_id"] is None
-            ):
-                sequence = write_event(
-                    conn,
-                    row["vault_id"],
-                    row["node_id"],
-                    "node.upsert",
-                    format_utc(self._clock.now()),
-                )
+            _, sequence, _ = self._announce_incoming_change(
+                conn,
+                row["vault_id"],
+                row["node_id"],
+                before_incoming,
+                format_utc(self._clock.now()),
+            )
+            if sequence is not None:
                 return row["vault_id"], sequence
         return None
 
@@ -826,36 +926,6 @@ class FileService:
                 target_id=node["id"], details={"size": size},
             )
         return self._result(conn, node, version_id, replaced_id), sequence
-
-    def _publish_if_visible(
-        self,
-        conn: sqlite3.Connection,
-        node: sqlite3.Row,
-        sha256: str,
-    ) -> int | None:
-        current = conn.execute(
-            """SELECT 1 FROM versions
-               WHERE id = ? AND node_id = ? AND kind = 'file' AND sha256 = ?""",
-            (node["current_version_id"], node["id"], sha256),
-        ).fetchone()
-        incoming = None
-        if node["current_version_id"] is None:
-            incoming = conn.execute(
-                """SELECT 1 FROM uploads
-                   WHERE node_id = ? AND sha256 = ?
-                     AND status IN ('open', 'committing')
-                   LIMIT 1""",
-                (node["id"], sha256),
-            ).fetchone()
-        if current is None and incoming is None:
-            return None
-        return write_event(
-            conn,
-            node["vault_id"],
-            node["id"],
-            "node.upsert",
-            format_utc(self._clock.now()),
-        )
 
     @staticmethod
     def _mark_committed(conn: sqlite3.Connection, upload_id: str, result: CommitResult, now: str) -> None:

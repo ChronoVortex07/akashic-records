@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+import knowledge_api.sync.files as file_module
+from knowledge_api.clock import format_utc
 from knowledge_api.config import PIECE_BYTES
 from knowledge_api.sync.files import UploadMismatch
 from knowledge_api.sync.models import TreeOp
@@ -23,6 +25,12 @@ def _feed_count(h) -> int:
 
 def _content_seq(h) -> int:
     return h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,))
+
+
+def _incoming(h):
+    return next(
+        node for node in h.tree.get_tree(OWNER, VAULT).nodes if node.id == NODE
+    ).incoming
 
 
 def test_tree_and_feed_describe_an_open_first_upload(h):
@@ -199,3 +207,160 @@ def test_announcement_events_leave_content_seq_unchanged(h):
 
     assert _feed_count(h) == 4
     assert _content_seq(h) == 0
+
+
+def test_multi_upload_piece_and_resume_announce_selected_sha_changes(h):
+    first_data = b"first upload"
+    second_data = b"second upload"
+    first = h.start(first_data, session=SESSION, intent="51" * 16)
+    h.clock.advance(1)
+    second = h.start(second_data, session=PHONE, intent="52" * 16)
+    assert _incoming(h).sha256 == digest(second_data)
+    with h.db.connect() as conn:
+        conn.execute(
+            "UPDATE uploads SET announced_at = ? WHERE id = ?",
+            (format_utc(h.clock.now()), first.upload_id),
+        )
+
+    h.clock.advance(1)
+    h.files.put_piece(
+        OWNER,
+        SESSION,
+        first.upload_id,
+        0,
+        first_data,
+        digest(first_data),
+    )
+    assert _feed_count(h) == 3
+    assert _incoming(h).sha256 == digest(first_data)
+
+    h.clock.advance(1)
+    resumed = h.start(second_data, session=PHONE, intent="52" * 16)
+    assert resumed.upload_id == second.upload_id
+    assert _feed_count(h) == 4
+    assert _incoming(h).sha256 == digest(second_data)
+
+
+def test_multi_upload_same_sha_selection_change_is_announced(h):
+    data = b"shared content"
+    first = h.start(data, session=SESSION, intent="60" * 16)
+    h.clock.advance(1)
+    h.start(data, session=PHONE, intent="61" * 16)
+    assert _incoming(h).device_name == "Android"
+    with h.db.connect() as conn:
+        conn.execute(
+            "UPDATE uploads SET announced_at = ? WHERE id = ?",
+            (format_utc(h.clock.now()), first.upload_id),
+        )
+
+    h.clock.advance(1)
+    h.files.put_piece(
+        OWNER, SESSION, first.upload_id, 0, data, digest(data)
+    )
+
+    assert _incoming(h).device_name == "iPad"
+    assert _feed_count(h) == 3
+
+
+def test_multi_upload_start_does_not_announce_an_unchanged_selection(h, monkeypatch):
+    upload_ids = iter(["00" * 16, "11" * 16])
+    monkeypatch.setattr(file_module.secrets, "token_hex", lambda _: next(upload_ids))
+
+    first = h.start(b"selected", session=SESSION, intent="53" * 16)
+    second = h.start(b"not selected", session=PHONE, intent="54" * 16)
+
+    assert first.upload_id < second.upload_id
+    assert _incoming(h).sha256 == digest(b"selected")
+    assert _feed_count(h) == 1
+
+
+def test_multi_upload_progress_for_a_nonselected_upload_is_not_announced(h, monkeypatch):
+    upload_ids = iter(["00" * 16, "11" * 16])
+    monkeypatch.setattr(file_module.secrets, "token_hex", lambda _: next(upload_ids))
+    h.start(b"selected", session=SESSION, intent="55" * 16)
+    other = h.start(b"not selected", session=PHONE, intent="56" * 16)
+    with h.db.connect() as conn:
+        conn.execute(
+            "UPDATE uploads SET announced_at = NULL WHERE id = ?",
+            (other.upload_id,),
+        )
+    before = _feed_count(h)
+
+    h.files.put_piece(
+        OWNER,
+        PHONE,
+        other.upload_id,
+        0,
+        b"not selected",
+        digest(b"not selected"),
+    )
+
+    assert _incoming(h).sha256 == digest(b"selected")
+    assert _feed_count(h) == before
+
+
+def test_multi_upload_commit_announces_selection_then_disappearance(h):
+    first_data = b"first complete"
+    second_data = b"second complete"
+    first = h.start(first_data, session=SESSION, intent="57" * 16)
+    h.files.put_piece(
+        OWNER, SESSION, first.upload_id, 0, first_data, digest(first_data)
+    )
+    h.clock.advance(1)
+    second = h.start(second_data, session=PHONE, intent="58" * 16)
+    h.files.put_piece(
+        OWNER, PHONE, second.upload_id, 0, second_data, digest(second_data)
+    )
+    h.clock.advance(1)
+    h.start(first_data, session=SESSION, intent="57" * 16)
+    assert _incoming(h).sha256 == digest(first_data)
+    before = _feed_count(h)
+
+    h.clock.advance(1)
+    result = h.files.commit_upload(OWNER, PHONE, second.upload_id)
+
+    assert result.node.content.sha256 == digest(second_data)
+    assert _incoming(h) is None
+    assert _feed_count(h) == before + 2
+
+
+def test_multi_upload_nonselected_cancel_and_expiry_do_not_announce(h):
+    old = h.start(b"old", session=SESSION, intent="59" * 16)
+    h.clock.advance(60 * 60)
+    h.start(b"selected", session=PHONE, intent="5a" * 16)
+    before_cancel = _feed_count(h)
+
+    h.files.cancel_upload(OWNER, SESSION, old.upload_id)
+
+    assert _incoming(h).sha256 == digest(b"selected")
+    assert _feed_count(h) == before_cancel
+
+    h.start(b"old again", session=SESSION, intent="5b" * 16)
+    h.clock.advance(1)
+    h.start(b"selected again", session=PHONE, intent="5c" * 16)
+    h.clock.advance(24 * 60 * 60 - 1)
+    before_expiry = _feed_count(h)
+
+    assert h.files.expire_uploads() == 2
+    assert _incoming(h).sha256 == digest(b"selected again")
+    assert _feed_count(h) == before_expiry
+
+
+def test_multi_upload_thumbnail_for_nonselected_upload_does_not_announce(h, monkeypatch):
+    upload_ids = iter(["00" * 16, "11" * 16])
+    monkeypatch.setattr(file_module.secrets, "token_hex", lambda _: next(upload_ids))
+    h.start(b"selected", session=SESSION, intent="5d" * 16)
+    h.start(b"not selected", session=PHONE, intent="5e" * 16)
+    before = _feed_count(h)
+
+    assert h.files.put_content_thumbnail(
+        OWNER,
+        PHONE,
+        NODE,
+        digest(b"not selected"),
+        JPEG,
+        "image/jpeg",
+    ) is True
+
+    assert _incoming(h).sha256 == digest(b"selected")
+    assert _feed_count(h) == before
