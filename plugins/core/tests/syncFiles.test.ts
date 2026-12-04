@@ -2117,6 +2117,102 @@ describe('FileManager', () => {
     expect(read).toHaveBeenCalledWith('later.bin');
   });
 
+  it('a remote hook for a grown synced file retains both hooks until the active upload ends', async () => {
+    const f = await fixture({ local: 'abcdefgh' });
+    const size = 30 * 1024 * 1024;
+    f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'other.bin' });
+    await f.vault.writeBinary('other.bin', bytes('before'));
+    await f.remote('before', VERSION, OTHER);
+    const baseline: FileState = {
+      nodeId: OTHER, versionId: VERSION, sha256: f.nodes.get(OTHER)!.syncedSha256!,
+      ...(await f.vault.stat('other.bin'))!, status: 'synced', pinned: false,
+    };
+    await f.store.putFileState(baseline);
+    const gates = holdUploadPieces(f.api);
+    const read = vi.spyOn(f.vault, 'readBinary');
+    const queue = f.manager as unknown as { hooks: Array<{ nodeId: string; kind: string }> };
+    await f.manager.fileCreatedLocally(FILE);
+    try {
+      await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+      await f.vault.writeBinary('other.bin', new Uint8Array(size));
+      await f.manager.localChanged(OTHER);
+      await f.manager.fileContentChanged(OTHER);
+      gates.first.resolve();
+      await waitFor(() => f.api.putPiece.mock.calls.length === 2);
+      expect(read).not.toHaveBeenCalledWith('other.bin');
+      expect(queue.hooks).toEqual([{ nodeId: OTHER, kind: 'local' }, { nodeId: OTHER, kind: 'remote' }]);
+      expect(await f.store.fileStates()).toEqual([baseline]);
+      expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE }]);
+      expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+      expect(f.api.commitUpload).not.toHaveBeenCalled();
+      expect(f.splitOccupied).not.toHaveBeenCalled();
+      expect(f.notices).toEqual([]);
+    } finally {
+      const commit = f.api.commitUpload.getMockImplementation()!;
+      f.api.commitUpload.mockImplementationOnce(async (...args) => {
+        const result = await commit(...args);
+        f.api.info.piece_bytes = size;
+        return result;
+      });
+      gates.first.resolve();
+      gates.second.resolve();
+      await idle(f.manager);
+    }
+    expect(queue.hooks).toEqual([]);
+    expect(f.api.committed.map((entry) => entry.request.node_id)).toEqual([FILE, OTHER]);
+    expect(f.api.committed[1]!.request).toMatchObject({ size, base_version_id: VERSION });
+  });
+
+  it.each([1, 2])('a local file growing after stat %s stays queued until the active upload ends', async (growAfterStat) => {
+    const f = await fixture({ local: 'abcdefgh' });
+    const size = 30 * 1024 * 1024;
+    const gates = holdUploadPieces(f.api);
+    const read = vi.spyOn(f.vault, 'readBinary');
+    const queue = f.manager as unknown as { hooks: Array<{ nodeId: string; kind: string }> };
+    await f.manager.fileCreatedLocally(FILE);
+    try {
+      await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+      f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'other.bin' });
+      await f.vault.writeBinary('other.bin', bytes('small'));
+      const stat = f.vault.stat.bind(f.vault);
+      let stats = 0;
+      vi.spyOn(f.vault, 'stat').mockImplementation(async (path) => {
+        const snapshot = await stat(path);
+        // Grow after either eligibility's stat or reconciliation's stat. The
+        // read's own stat must enforce the budget even when both earlier checks pass.
+        if (path === 'other.bin' && ++stats === growAfterStat) {
+          await f.vault.writeBinary(path, new Uint8Array(size));
+        }
+        return snapshot;
+      });
+      await f.manager.fileCreatedLocally(OTHER);
+      gates.first.resolve();
+      await waitFor(() => f.api.putPiece.mock.calls.length === 2);
+      expect(stats).toBeGreaterThan(growAfterStat);
+      expect(read).not.toHaveBeenCalledWith('other.bin');
+      expect(queue.hooks).toEqual([{ nodeId: OTHER, kind: 'local' }]);
+      expect(await f.store.fileStates()).toEqual([]);
+      expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE }]);
+      expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+      expect(f.api.commitUpload).not.toHaveBeenCalled();
+      expect(f.splitOccupied).not.toHaveBeenCalled();
+      expect(f.notices).toEqual([]);
+    } finally {
+      const commit = f.api.commitUpload.getMockImplementation()!;
+      f.api.commitUpload.mockImplementationOnce(async (...args) => {
+        const result = await commit(...args);
+        f.api.info.piece_bytes = size;
+        return result;
+      });
+      gates.first.resolve();
+      gates.second.resolve();
+      await idle(f.manager);
+    }
+    expect(queue.hooks).toEqual([]);
+    expect(f.api.committed.map((entry) => entry.request.node_id)).toEqual([FILE, OTHER]);
+    expect(f.api.committed[1]!.request.size).toBe(size);
+  });
+
   it('hooks for the active node wait for its transfer and retain edit, rename and remote-delete order', async () => {
     const f = await fixture({ local: 'abcdefgh', mobile: true, threshold: 0 });
     const gates = holdUploadPieces(f.api);

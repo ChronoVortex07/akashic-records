@@ -96,6 +96,10 @@ class DownloadChanged extends Error {
   constructor() { super('Attachment destination changed; download remains queued for retry'); }
 }
 
+class InterleavedReadDeferred extends Error {
+  constructor() { super('Attachment read must wait for the active transfer'); }
+}
+
 const perform: DownloadStep = (operation) => operation();
 
 /** Owns attachment bytes. TreeSync owns paths and forwards vault events to localChanged. */
@@ -112,6 +116,8 @@ export class FileManager implements FileHooks {
   private readonly hooks: HookJob[] = [];
   private readonly placeholderDeletes = new Set<string>();
   private activeJob: Job | null = null;
+  // Scoped to hook servicing in the serial section, including recursive reconciliation.
+  private interleavedReadLimit = Infinity;
   private tail: Promise<void> = Promise.resolve();
   private ownershipTail: Promise<void> = Promise.resolve();
   private writtenFile: WrittenFile | null = null;
@@ -396,26 +402,37 @@ export class FileManager implements FileHooks {
   private async handleHook(hook: HookJob): Promise<void> {
     if (hook.kind === 'removed') await this.forget(hook.nodeId);
     else {
-      if (hook.kind === 'local') this.unparkQuota();
       await this.reconcile(hook.nodeId, hook.kind === 'remote');
+      // A deferred reconciliation must not partially apply the local hook.
+      if (hook.kind === 'local') this.unparkQuota();
     }
   }
 
   private async serviceBetweenSteps(active: Job): Promise<void> {
-    for (let index = 0; index < this.hooks.length && !this.disposed;) {
-      const hook = this.hooks[index]!;
-      if (hook.nodeId === active.nodeId) { index++; continue; }
-      if (hook.kind === 'local') {
-        const node = this.node(hook.nodeId);
-        const stat = node ? await this.deps.adapter.stat(node.path) : null;
-        if (this.disposed) return;
-        if (this.node(hook.nodeId)?.path !== node?.path) continue;
-        if (stat !== null && stat.size > INTERLEAVED_READ_LIMIT) { index++; continue; }
+    this.interleavedReadLimit = INTERLEAVED_READ_LIMIT;
+    try {
+      for (let index = 0; index < this.hooks.length && !this.disposed;) {
+        const hook = this.hooks[index]!;
+        if (hook.nodeId === active.nodeId) { index++; continue; }
+        if (hook.kind === 'local') {
+          const node = this.node(hook.nodeId);
+          const stat = node ? await this.deps.adapter.stat(node.path) : null;
+          if (this.disposed) return;
+          if (this.node(hook.nodeId)?.path !== node?.path) continue;
+          if (stat !== null && stat.size > INTERLEAVED_READ_LIMIT) { index++; continue; }
+        }
+        try { await this.handleHook(hook); }
+        catch (error: unknown) {
+          if (!(error instanceof InterleavedReadDeferred)) throw error;
+          index++;
+          continue;
+        }
+        // Leave skipped (and failed) hooks in place for the already-scheduled flush.
+        // Reconciliation may append jobs, but only the outer drain may run them.
+        this.hooks.splice(index, 1);
       }
-      await this.handleHook(hook);
-      // Leave skipped (and failed) hooks in place for the already-scheduled flush.
-      // Reconciliation may append jobs, but only the outer drain may run them.
-      this.hooks.splice(index, 1);
+    } finally {
+      this.interleavedReadLimit = Infinity;
     }
   }
 
@@ -770,6 +787,10 @@ export class FileManager implements FileHooks {
         const before = await step(() => this.deps.adapter.stat(node.path));
         if (this.node(nodeId)?.path !== node.path) continue;
         if (before === null || this.disposed) return null;
+        // Every reconciliation read (local, remote, or recursive) shares this
+        // budget. Check the read's own stat, not the earlier eligibility stat.
+        // Deferral must not mark too-large or look like a missing disk snapshot.
+        if (before.size > this.interleavedReadLimit) throw new InterleavedReadDeferred();
         if (before.size > limit) { await step(() => this.markTooLarge(node, before)); return null; }
         const data = await step(() => this.deps.adapter.readBinary(node.path));
         const sha256 = await step(() => sha256Bytes(data));
@@ -782,7 +803,8 @@ export class FileManager implements FileHooks {
         }
       } catch (error: unknown) {
         // Reconciliation may follow a changed placement; guarded download reads abort.
-        if (error instanceof DownloadChanged || this.node(nodeId)?.path === node.path) throw error;
+        if (error instanceof DownloadChanged || error instanceof InterleavedReadDeferred ||
+            this.node(nodeId)?.path === node.path) throw error;
       }
     }
     return null;
