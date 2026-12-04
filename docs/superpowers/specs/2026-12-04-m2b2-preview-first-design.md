@@ -1,7 +1,7 @@
 # Design: milestone 2B.2 — files show up at once (preview before the upload finishes)
 
-Status: **approach approved by the owner 2026-12-04** ("Preview first"); the rest of this document is builder calls
-awaiting the owner's review. A follow-up to the deployed stages 2B
+Status: **approved by the owner 2026-12-04** (the approach in §2 "Preview first", then the whole design including
+every **(call)**). A follow-up to the deployed stages 2B
 ([`2026-12-03-m2b-attachments-design.md`](2026-12-03-m2b-attachments-design.md), ADR-014) and 2B.1
 ([`2026-12-04-m2b1-attachments-in-place-design.md`](2026-12-04-m2b1-attachments-in-place-design.md), ADR-015).
 Everything not mentioned here stays as 2B and 2B.1 built it. **(owner)** marks owner rulings; **(call)** marks
