@@ -257,6 +257,78 @@ describe('ThumbnailService', () => {
     expect(f.api.getContentThumbnail).toHaveBeenCalledTimes(2);
   });
 
+  it('reruns a thumbnailFor fetch when a true signal overlaps a missing response', async () => {
+    const first = deferred<Uint8Array | null>();
+    const current = node(FILE, 'photo.png', VERSION);
+    const f = await fixture({
+      nodes: [current],
+      get: vi.fn()
+        .mockImplementationOnce(() => first.promise)
+        .mockResolvedValueOnce(JPEG),
+    });
+    const listener = vi.fn();
+    f.service.subscribe(FILE, f.hash, listener);
+    const cacheLookup = vi.spyOn(f.store, 'contentThumbnail');
+    const thumbnail = f.service.thumbnailFor(FILE, f.hash);
+    await vi.waitFor(() => expect(f.api.getContentThumbnail).toHaveBeenCalledOnce());
+
+    const available = { ...current, contentThumbnail: true };
+    f.nodes.set(FILE, available);
+    f.service.notifyNode(available);
+    await vi.waitFor(() => {
+      f.clock.advance(0);
+      expect(cacheLookup).toHaveBeenCalledTimes(2);
+    });
+    await flush();
+    expect(f.api.getContentThumbnail).toHaveBeenCalledOnce();
+    first.resolve(null);
+
+    await vi.waitFor(() => {
+      f.clock.advance(0);
+      expect(listener).toHaveBeenCalledOnce();
+    });
+    expect(f.api.getContentThumbnail).toHaveBeenCalledTimes(2);
+    const loaded = await thumbnail;
+    expect(loaded).not.toBeNull();
+    loaded?.revoke();
+  });
+
+  it('reruns a thumbnailFor fetch when a true signal overlaps a network failure', async () => {
+    const first = deferred<Uint8Array | null>();
+    const current = node(FILE, 'photo.png', VERSION);
+    const f = await fixture({
+      nodes: [current],
+      get: vi.fn()
+        .mockImplementationOnce(() => first.promise)
+        .mockResolvedValueOnce(JPEG),
+    });
+    const listener = vi.fn();
+    f.service.subscribe(FILE, f.hash, listener);
+    const cacheLookup = vi.spyOn(f.store, 'contentThumbnail');
+    const thumbnail = f.service.thumbnailFor(FILE, f.hash);
+    await vi.waitFor(() => expect(f.api.getContentThumbnail).toHaveBeenCalledOnce());
+
+    const available = { ...current, contentThumbnail: true };
+    f.nodes.set(FILE, available);
+    f.service.notifyNode(available);
+    await vi.waitFor(() => {
+      f.clock.advance(0);
+      expect(cacheLookup).toHaveBeenCalledTimes(2);
+    });
+    await flush();
+    expect(f.api.getContentThumbnail).toHaveBeenCalledOnce();
+    first.reject(new Error('offline'));
+
+    await vi.waitFor(() => {
+      f.clock.advance(0);
+      expect(listener).toHaveBeenCalledOnce();
+    });
+    expect(f.api.getContentThumbnail).toHaveBeenCalledTimes(2);
+    const loaded = await thumbnail;
+    expect(loaded).not.toBeNull();
+    loaded?.revoke();
+  });
+
   it('a true signal remains retryable after a network failure', async () => {
     const first = deferred<Uint8Array | null>();
     const available = { ...node(FILE, 'photo.png', VERSION), contentThumbnail: true };

@@ -31,15 +31,19 @@ interface AvailableThumbnail {
   type: ThumbnailType;
 }
 
+interface LoadingThumbnail {
+  promise: Promise<AvailableThumbnail | null>;
+  rerunAfterMiss: boolean;
+}
+
 interface IdleJob { run(): Promise<void>; done(): void }
 
 /** Makes, fetches and caches the one small preview associated with file content. */
 export class ThumbnailService {
   private readonly announcedContent = new Set<string>();
   private readonly attemptedFallbacks = new Set<string>();
-  private readonly loading = new Map<string, Promise<AvailableThumbnail | null>>();
+  private readonly loading = new Map<string, LoadingThumbnail>();
   private readonly prefetchedContent = new Set<string>();
-  private readonly pendingSignalReruns = new Set<string>();
   private readonly idleJobs: IdleJob[] = [];
   private readonly retries = new Map<string, unknown>();
   private readonly retained = new Map<string, { nodeId: string; sha256: string }>();
@@ -121,15 +125,8 @@ export class ThumbnailService {
         if (found) this.notifyListeners(key);
       } finally {
         this.prefetchedContent.delete(key);
-        const rerun = this.pendingSignalReruns.delete(key);
         if (!found && this.signaledFlags.get(key) === true) this.signaledFlags.delete(key);
-        if (!this.disposed && !found && rerun &&
-            thumbnailFlag(this.deps.nodes().get(nodeId), sha256) === true) {
-          this.signaledFlags.set(key, true);
-          this.prefetch(nodeId, sha256);
-        } else {
-          await this.retryMissing(nodeId, sha256);
-        }
+        await this.retryMissing(nodeId, sha256);
       }
     });
   }
@@ -150,9 +147,9 @@ export class ThumbnailService {
       const previous = this.signaledFlags.get(key);
       this.signaledFlags.set(key, flag);
       if (flag !== true) continue;
-      if (this.prefetchedContent.has(key)) {
-        this.pendingSignalReruns.add(key);
-      } else if (previous !== true) {
+      const loading = this.loading.get(key);
+      if (loading !== undefined) loading.rerunAfterMiss = true;
+      if (!this.prefetchedContent.has(key) && previous !== true) {
         this.prefetch(node.id, sha256);
       }
     }
@@ -187,7 +184,6 @@ export class ThumbnailService {
     this.retained.clear();
     this.listeners.clear();
     this.prefetchedContent.clear();
-    this.pendingSignalReruns.clear();
     this.signaledFlags.clear();
   }
 
@@ -300,13 +296,50 @@ export class ThumbnailService {
 
     const key = contentKey(nodeId, sha256);
     const active = this.loading.get(key);
-    if (active !== undefined) return active;
-    const loading = this.fetch(nodeId, sha256, flag === undefined);
+    if (active !== undefined) return active.promise;
+    let resolveLoading!: (thumbnail: AvailableThumbnail | null) => void;
+    let rejectLoading!: (reason: unknown) => void;
+    const loading: LoadingThumbnail = {
+      promise: new Promise((resolve, reject) => {
+        resolveLoading = resolve;
+        rejectLoading = reject;
+      }),
+      rerunAfterMiss: false,
+    };
     this.loading.set(key, loading);
+    void this.fetchWithSignalReruns(nodeId, sha256, flag === undefined, loading)
+      .then(resolveLoading, rejectLoading);
     try {
-      return await loading;
+      return await loading.promise;
     } finally {
       if (this.loading.get(key) === loading) this.loading.delete(key);
+    }
+  }
+
+  private async fetchWithSignalReruns(
+    nodeId: string,
+    sha256: string,
+    rememberMissing: boolean,
+    loading: LoadingThumbnail,
+  ): Promise<AvailableThumbnail | null> {
+    let shouldRememberMissing = rememberMissing;
+    while (true) {
+      let failed = false;
+      let failure: unknown;
+      let available: AvailableThumbnail | null = null;
+      try {
+        available = await this.fetch(nodeId, sha256, shouldRememberMissing);
+      } catch (error) {
+        failed = true;
+        failure = error;
+      }
+      if (available !== null) return available;
+      if (this.disposed || !loading.rerunAfterMiss) {
+        if (failed) throw failure;
+        return null;
+      }
+      loading.rerunAfterMiss = false;
+      shouldRememberMissing = thumbnailFlag(this.deps.nodes().get(nodeId), sha256) === undefined;
     }
   }
 
