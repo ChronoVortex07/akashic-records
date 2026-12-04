@@ -25,13 +25,14 @@ const DEFAULT_PIECE_BYTES = 4_194_304;
 const DEFAULT_MOBILE_DOWNLOAD_BYTES = 20_971_520;
 const INITIAL_STORAGE_RETRY_MS = 1_000;
 const MAX_STORAGE_RETRY_MS = 60_000;
+export const STALLED_MS = 120_000;
 
 export interface EngineFilesStatus extends FilesStatus {
   maxFileBytes: number;
 }
 
 export type FileSyncBadge = 'not-downloaded' | 'transferring' | 'waiting-for-storage' | 'too-large'
-  | 'not-synced' | 'needs-attention';
+  | 'not-synced' | 'needs-attention' | 'arriving';
 
 export interface FileSyncBadgeState {
   badge: FileSyncBadge;
@@ -122,6 +123,12 @@ export class SyncEngine {
   private localFilesStatus: FilesStatus | null = null;
   private readonly pendingDownloads = new Set<string>();
   private readonly pendingDownloadRuns = new Map<string, FileManager>();
+  private readonly incomingProgress = new Map<string, {
+    sha256: string;
+    received: number;
+    changedAt: number;
+    timer: unknown;
+  }>();
   private thumbnails: ThumbnailService | null = null;
   private feed: FeedClient | null = null;
   private offVault: (() => void) | null = null;
@@ -277,6 +284,20 @@ export class SyncEngine {
       return {
         badge: 'transferring',
         detail: `${direction} — ${Math.round(progress * 100)}%`,
+        progress,
+      };
+    }
+    const incoming = this.status.files.incoming.find((file) => file.path === path);
+    if (incoming !== undefined) {
+      const progress = incoming.size <= 0 ? 0 : Math.max(0, Math.min(1, incoming.received / incoming.size));
+      const observed = this.incomingProgress.get(incoming.nodeId);
+      const waiting = observed !== undefined && observed.sha256 === incoming.sha256
+        && observed.received === incoming.received && this.clock.now() - observed.changedAt >= STALLED_MS;
+      const action = waiting ? 'Waiting' : 'Uploading';
+      const preposition = waiting ? 'for' : 'from';
+      return {
+        badge: 'arriving',
+        detail: `${action} ${preposition} ${incoming.deviceName ?? 'another device'} — ${Math.round(progress * 100)}%`,
         progress,
       };
     }
@@ -872,6 +893,7 @@ export class SyncEngine {
 
   /** Stops producers synchronously; their already-running work is drained by stopComponents. */
   private quiesceComponents(keepLocalAttachments = false): void {
+    this.clearIncomingProgress();
     this.stopFilesStart?.();
     this.stopFilesStart = null;
     this.retryFilesStart = null;
@@ -1026,6 +1048,7 @@ export class SyncEngine {
   }
 
   private setStatus(status: SyncStatus): void {
+    this.trackIncomingProgress(status.files.incoming);
     const same = this.status.state === status.state
       && this.status.queued === status.queued
       && this.status.lastError === status.lastError
@@ -1043,6 +1066,39 @@ export class SyncEngine {
     if (same) return;
     this.status = status;
     for (const listener of this.listeners) listener();
+  }
+
+  private trackIncomingProgress(incoming: FilesStatus['incoming']): void {
+    const active = new Set<string>();
+    for (const file of incoming) {
+      active.add(file.nodeId);
+      const previous = this.incomingProgress.get(file.nodeId);
+      if (previous?.sha256 === file.sha256 && previous.received === file.received) continue;
+      if (previous !== undefined) this.clock.clearTimeout(previous.timer);
+      const observed = {
+        sha256: file.sha256,
+        received: file.received,
+        changedAt: this.clock.now(),
+        timer: undefined as unknown,
+      };
+      observed.timer = this.clock.setTimeout(() => {
+        if (this.incomingProgress.get(file.nodeId) !== observed) return;
+        const current = this.status.files.incoming.find((candidate) => candidate.nodeId === file.nodeId);
+        if (current?.sha256 !== observed.sha256 || current.received !== observed.received) return;
+        for (const listener of this.listeners) listener();
+      }, STALLED_MS);
+      this.incomingProgress.set(file.nodeId, observed);
+    }
+    for (const [nodeId, observed] of this.incomingProgress) {
+      if (active.has(nodeId)) continue;
+      this.clock.clearTimeout(observed.timer);
+      this.incomingProgress.delete(nodeId);
+    }
+  }
+
+  private clearIncomingProgress(): void {
+    for (const observed of this.incomingProgress.values()) this.clock.clearTimeout(observed.timer);
+    this.incomingProgress.clear();
   }
 
   private notifyNodes(): void {

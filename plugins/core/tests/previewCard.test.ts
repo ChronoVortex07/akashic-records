@@ -85,6 +85,42 @@ describe('renderPreviewCard', () => {
       expect(container.querySelector<HTMLProgressElement>('progress')?.value).toBe(0.42);
     }
   });
+
+  it('card shows incoming progress without a download button', () => {
+    const container = document.createElement('div');
+
+    renderPreviewCard(container, {
+      name: 'manual.pdf',
+      size: 10_240,
+      extension: 'pdf',
+      thumbnail: null,
+      state: 'incoming',
+      incoming: { deviceName: 'Android phone', percent: 40, waiting: false },
+      onDownload: vi.fn(),
+    });
+
+    expect(container.querySelector('[role="status"]')?.textContent)
+      .toBe('Uploading from Android phone — 40%');
+    expect(container.querySelector('button')).toBeNull();
+  });
+
+  it('unknown device name says another device', () => {
+    const container = document.createElement('div');
+
+    renderPreviewCard(container, {
+      name: 'manual.pdf',
+      size: 10_240,
+      extension: 'pdf',
+      thumbnail: null,
+      state: 'incoming',
+      incoming: { deviceName: null, percent: 40, waiting: true },
+      onDownload: vi.fn(),
+    });
+
+    expect(container.querySelector('[role="status"]')?.textContent)
+      .toBe('Waiting for another device — 40%');
+    expect(container.querySelector('button')).toBeNull();
+  });
 });
 
 describe('PlaceholderOpenView', () => {

@@ -11,6 +11,7 @@ export interface ExplorerSyncSource {
 }
 
 const BADGE_ICONS: Record<FileSyncBadge, string> = {
+  'arriving': 'cloud-upload',
   'not-downloaded': 'download',
   'transferring': 'loader-circle',
   'waiting-for-storage': 'clock-3',

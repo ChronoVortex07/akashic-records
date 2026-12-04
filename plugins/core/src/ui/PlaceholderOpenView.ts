@@ -64,7 +64,14 @@ export class PlaceholderOpenView {
   }
 
   private paint(): void {
-    if (this.input !== null) renderPreviewCard(this.layer, { ...this.input, thumbnail: this.thumbnail });
+    if (this.input === null) return;
+    renderPreviewCard(this.layer, { ...this.input, thumbnail: this.thumbnail });
+    if (this.input.state === 'incoming') {
+      const message = this.layer.ownerDocument.createElement('div');
+      message.className = 'akashic-placeholder-open-message';
+      message.textContent = 'Opens when the upload finishes';
+      this.layer.append(message);
+    }
   }
 
   showNative(): void {

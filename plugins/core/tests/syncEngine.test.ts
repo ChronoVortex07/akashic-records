@@ -474,6 +474,94 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.api.startUpload).not.toHaveBeenCalled();
   });
 
+  it('explorer shows uploading from the sending device with percent', async () => {
+    const incoming = {
+      sha256: await sha256('remote'), size: 100, received: 40,
+      device_name: 'Android phone', thumbnail: false,
+    };
+    const fixture = await makeFixture({
+      getTree: async () => ({
+        seq: 1,
+        nodes: [nodeView(), { ...fileNodeView(), content: null, incoming }],
+      }),
+    });
+
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => fixture.engine.getStatus().files.incoming.length === 1, 'incoming status missing');
+
+    expect(fixture.engine.badgeFor('scan.pdf')).toEqual({
+      badge: 'arriving',
+      detail: 'Uploading from Android phone — 40%',
+      progress: 0.4,
+    });
+  });
+
+  it('unknown incoming device name says another device', async () => {
+    const fixture = await makeFixture({
+      getTree: async () => ({
+        seq: 1,
+        nodes: [nodeView(), { ...fileNodeView(), content: null, incoming: {
+          sha256: await sha256('remote'), size: 4, received: 1,
+          device_name: null, thumbnail: false,
+        } }],
+      }),
+    });
+
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => fixture.engine.getStatus().files.incoming.length === 1, 'incoming status missing');
+
+    expect(fixture.engine.badgeFor('scan.pdf')?.detail)
+      .toBe('Uploading from another device — 25%');
+  });
+
+  it('explorer says waiting after two minutes without progress', async () => {
+    const clock = new FakeClock();
+    const incoming = {
+      sha256: await sha256('remote'), size: 100, received: 40,
+      device_name: 'Android phone', thumbnail: false,
+    };
+    let remote = { ...fileNodeView(), content: null, incoming } as NodeView;
+    let events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      clock,
+      getTree: async () => ({
+        seq: 1,
+        nodes: [nodeView(), remote],
+      }),
+      getFeed: async (_vault, after) => ({
+        events: events.filter((event) => event.seq > after),
+        last_seq: events.at(-1)?.seq ?? after,
+        reset: false,
+      }),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => fixture.engine.getStatus().files.incoming.length === 1, 'incoming status missing');
+    const changed = vi.fn();
+    fixture.engine.subscribe(changed);
+
+    clock.advance(119_999);
+    expect(fixture.engine.badgeFor('scan.pdf')?.detail)
+      .toBe('Uploading from Android phone — 40%');
+    clock.advance(1);
+
+    expect(fixture.engine.badgeFor('scan.pdf')).toEqual({
+      badge: 'arriving',
+      detail: 'Waiting for Android phone — 40%',
+      progress: 0.4,
+    });
+    expect(changed).toHaveBeenCalled();
+
+    remote = { ...remote, incoming: { ...incoming, received: 50 } };
+    events = [{ seq: 2, kind: 'node.upsert', node_id: FILE_ID, node: remote }];
+    await fixture.engine.onResume();
+    await waitFor(() => fixture.engine.getStatus().files.incoming[0]?.received === 50, 'progress did not refresh');
+    expect(fixture.engine.badgeFor('scan.pdf')?.detail)
+      .toBe('Uploading from Android phone — 50%');
+    clock.advance(120_000);
+    expect(fixture.engine.badgeFor('scan.pdf')?.detail)
+      .toBe('Waiting for Android phone — 50%');
+  });
+
   it.each([false, true])('incoming placeholder removed when the upload goes away queues no tree op (delayed echo=%s)', async (delayed) => {
     const remote: NodeView = { ...fileNodeView(), content: null, incoming: {
       sha256: await sha256('remote'), size: 6, received: 3, device_name: null, thumbnail: false,

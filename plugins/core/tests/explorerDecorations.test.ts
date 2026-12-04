@@ -50,6 +50,7 @@ describe('ExplorerDecorations', () => {
   it.each([
     ['not-downloaded', 'download', 'Not downloaded'],
     ['transferring', 'loader-circle', 'Downloading — 42%'],
+    ['arriving', 'cloud-upload', 'Uploading from Android phone — 40%'],
     ['waiting-for-storage', 'clock-3', 'Waiting for storage'],
     ['too-large', 'file-warning', 'Too large to sync'],
     ['not-synced', 'cloud-off', 'Not synced'],

@@ -144,6 +144,10 @@
 .akashic-preview-card-download {
   min-height: 2.25rem;
 }
+.akashic-placeholder-open-message {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
 @media (max-width: 400px) {
   .akashic-preview-card {
     grid-template-columns: 4.5rem minmax(0, 1fr);

@@ -485,7 +485,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const retry = () => {
       void this.openPlaceholderInLeaf(engine, file, leaf, true).catch(() => undefined);
     };
-    this.renderPlaceholderOpenCard(file, leaf, result === 'incoming' ? 'downloading' : result, retry);
+    this.renderPlaceholderOpenCard(file, leaf, result, retry);
     if (result === 'offline') this.pendingPlaceholderOpens.set(leaf, { engine, file });
     else this.pendingPlaceholderOpens.delete(leaf);
   }
@@ -500,6 +500,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const container = view?.contentEl;
     if (container === undefined || typeof container.replaceChildren !== 'function') return;
     const match = this.notDownloadedIndex.atPath(file.path);
+    const effectiveState = match?.state === 'incoming' ? 'incoming' : state;
     let owned = this.placeholderOpenViews.get(leaf);
     if (owned?.file !== file) {
       this.clearPlaceholderOpenView(leaf);
@@ -507,7 +508,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         file,
         nodeId: match?.nodeId ?? null,
         sha256: match?.sha256 ?? null,
-        state,
+        state: effectiveState,
         retry,
         card: new PlaceholderOpenView(container),
       };
@@ -515,7 +516,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     }
     owned.nodeId = match?.nodeId ?? null;
     owned.sha256 = match?.sha256 ?? null;
-    owned.state = state;
+    owned.state = effectiveState;
     owned.retry = retry;
     const nodeId = owned.nodeId;
     const sha256 = owned.sha256;
@@ -526,7 +527,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       size: match?.size ?? file.stat.size,
       extension: match?.extension ?? (dot < 0 ? '' : name.slice(dot + 1)),
       thumbnail: null,
-      state,
+      state: effectiveState,
+      ...(effectiveState === 'incoming' ? {
+        incoming: match?.incoming ?? { deviceName: null, percent: 0, waiting: false },
+      } : {}),
       ...(match?.progress === undefined ? {} : { progress: match.progress }),
       onDownload: retry,
     }, nodeId === null || sha256 === null ? undefined : {
@@ -540,6 +544,22 @@ export default class AkashicRecordsPlugin extends Plugin {
     for (const [leaf, owned] of [...this.placeholderOpenViews]) {
       if (!this.leafStillShows(leaf, owned.file)) {
         this.clearPlaceholderOpenView(leaf);
+        continue;
+      }
+      const match = this.notDownloadedIndex.atPath(owned.file.path);
+      if (owned.state === 'incoming' && match?.state !== 'incoming') {
+        if (match === null) {
+          // Tree state can lose `incoming` one refresh before FileManager exposes
+          // either the committed placeholder or the completed removal.
+          if (this.syncEngine?.isPlaceholder(owned.file.path) === true) continue;
+          this.clearPlaceholderOpenView(leaf);
+          continue;
+        }
+        owned.state = match.state;
+        const engine = this.syncEngine;
+        if (engine !== null) {
+          void this.openPlaceholderInLeaf(engine, owned.file, leaf, true).catch(() => undefined);
+        }
         continue;
       }
       this.renderPlaceholderOpenCard(owned.file, leaf, owned.state, owned.retry);
@@ -876,7 +896,28 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.explorerDecorations?.setEngine(engine);
     this.offSyncStatus = engine.subscribe(() => {
       const status = engine.getStatus();
-      this.notDownloadedIndex.update(status.files.placeholders, status.files.transfer);
+      this.notDownloadedIndex.update([
+        ...status.files.placeholders,
+        ...status.files.incoming.map((file) => {
+          const badge = engine.badgeFor(file.path);
+          const progress = badge?.badge === 'arriving'
+            ? badge.progress ?? 0
+            : file.size <= 0 ? 0 : Math.max(0, Math.min(1, file.received / file.size));
+          return {
+            nodeId: file.nodeId,
+            path: file.path,
+            sha256: file.sha256,
+            size: file.size,
+            versionId: null,
+            thumbnail: file.thumbnail,
+            incoming: {
+              deviceName: file.deviceName,
+              percent: Math.round(progress * 100),
+              waiting: badge?.badge === 'arriving' && badge.detail.startsWith('Waiting for '),
+            },
+          };
+        }),
+      ], status.files.transfer);
       this.refreshPlaceholderOpenViews();
       if (status.filesSummary !== null && !this.filesSummaryNoticeShown) {
         this.filesSummaryNoticeShown = true;

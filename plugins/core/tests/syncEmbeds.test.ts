@@ -172,6 +172,70 @@ describe('registerDownloadButtons', () => {
     view.destroy();
   });
 
+  it('card swaps in the thumbnail when its flag arrives', async () => {
+    const index = incomingIndex();
+    const fixture = pluginFixture(index);
+    let available: (() => void) | undefined;
+    Object.assign(fixture.thumbnailFor, {
+      subscribe: vi.fn((_nodeId: string, _sha256: string, listener: () => void) => {
+        available = listener;
+        return vi.fn();
+      }),
+    });
+    const root = document.createElement('div');
+    root.innerHTML = '<span class="internal-embed" src="Media/video.mp4"></span>';
+
+    fixture.processor(root, context('Notes/Page.md'));
+    await flushPromises();
+    expect(root.querySelector('[role="status"]')?.textContent)
+      .toBe('Uploading from Android phone — 40%');
+    expect(root.querySelector('button')).toBeNull();
+    expect(root.querySelector('img')).toBeNull();
+
+    fixture.thumbnailFor.mockResolvedValue({ url: 'blob:incoming', revoke: vi.fn() });
+    index.update([incomingEntry(true)]);
+    available?.();
+
+    await vi.waitFor(() => {
+      expect(root.querySelector<HTMLImageElement>('.akashic-preview-card img')?.src)
+        .toBe('blob:incoming');
+    });
+    expect(fixture.thumbnailFor).toHaveBeenLastCalledWith(VIDEO_ID, VIDEO_SHA256);
+  });
+
+  it.each(['2B.1 card', 'real embed'] as const)(
+    'card becomes the %s at commit without reload', async (result) => {
+      const index = incomingIndex();
+      const fixture = pluginFixture(index);
+      const root = document.createElement('div');
+      const markup = '<span class="internal-embed" src="Media/video.mp4"></span>';
+      fixture.rerender.mockImplementation(() => {
+        root.innerHTML = markup;
+        fixture.processor(root, context('Notes/Page.md'));
+      });
+      root.innerHTML = markup;
+      fixture.processor(root, context('Notes/Page.md'));
+      expect(root.querySelector('button')).toBeNull();
+
+      index.update(result === '2B.1 card' ? [{
+        nodeId: VIDEO_ID,
+        path: 'Media/video.mp4',
+        sha256: VIDEO_SHA256,
+        size: 25 * 1_024 * 1_024,
+        versionId: VIDEO_VERSION,
+      }] : []);
+      await flushPromises();
+
+      if (result === '2B.1 card') {
+        expect(root.querySelector<HTMLButtonElement>('.akashic-preview-card button')?.textContent)
+          .toBe('Download');
+      } else {
+        expect(root.querySelector('.akashic-preview-card')).toBeNull();
+        expect(root.querySelector('.internal-embed')).not.toBeNull();
+      }
+    },
+  );
+
   it('a non-placeholder embed is untouched', () => {
     const fixture = pluginFixture(new NotDownloadedIndex());
     const root = document.createElement('div');
@@ -557,6 +621,24 @@ function videoIndex(): NotDownloadedIndex {
     size: 25 * 1_024 * 1_024,
     versionId: VIDEO_VERSION,
   }]);
+  return index;
+}
+
+function incomingEntry(thumbnail = false) {
+  return {
+    nodeId: VIDEO_ID,
+    path: 'Media/video.mp4',
+    sha256: VIDEO_SHA256,
+    size: 25 * 1_024 * 1_024,
+    versionId: null,
+    thumbnail,
+    incoming: { deviceName: 'Android phone', percent: 40, waiting: false },
+  };
+}
+
+function incomingIndex(): NotDownloadedIndex {
+  const index = new NotDownloadedIndex();
+  index.update([incomingEntry()]);
   return index;
 }
 

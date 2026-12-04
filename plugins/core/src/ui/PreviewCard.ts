@@ -2,12 +2,19 @@ import { setIcon } from 'obsidian';
 
 import { formatBytes } from './format';
 
+export interface PreviewCardIncoming {
+  deviceName: string | null;
+  percent: number;
+  waiting: boolean;
+}
+
 export interface PreviewCardInput {
   name: string;
   size: number;
   extension: string;
   thumbnail: { url: string } | null;
-  state: 'idle' | 'downloading' | 'offline' | 'failed';
+  state: 'idle' | 'downloading' | 'offline' | 'failed' | 'incoming';
+  incoming?: PreviewCardIncoming;
   progress?: number;
   onDownload: () => void;
 }
@@ -21,7 +28,9 @@ export function renderPreviewCard(container: HTMLElement, input: PreviewCardInpu
   card.className = 'akashic-preview-card';
   card.dataset.state = input.state;
   card.setAttribute('role', 'group');
-  card.setAttribute('aria-label', `${input.name}, not downloaded`);
+  card.setAttribute('aria-label', input.state === 'incoming'
+    ? `${input.name}, ${incomingText(input.incoming)}`
+    : `${input.name}, not downloaded`);
 
   const media = document.createElement('span');
   media.className = 'akashic-preview-card-media';
@@ -70,19 +79,22 @@ export function renderPreviewCard(container: HTMLElement, input: PreviewCardInpu
   }
   card.append(details);
 
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'akashic-preview-card-download';
-  button.textContent = 'Download';
-  button.disabled = input.state === 'downloading';
-  button.addEventListener('click', () => {
-    if (!button.disabled) input.onDownload();
-  });
-  card.append(button);
+  if (input.state !== 'incoming') {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'akashic-preview-card-download';
+    button.textContent = 'Download';
+    button.disabled = input.state === 'downloading';
+    button.addEventListener('click', () => {
+      if (!button.disabled) input.onDownload();
+    });
+    card.append(button);
+  }
   container.append(card);
 }
 
 function stateText(input: PreviewCardInput): string | null {
+  if (input.state === 'incoming') return incomingText(input.incoming);
   if (input.state === 'offline') return 'Not downloaded — no connection';
   if (input.state === 'failed') return 'Download failed — try again';
   if (input.state === 'downloading') {
@@ -91,6 +103,18 @@ function stateText(input: PreviewCardInput): string | null {
       : `Downloading… ${Math.round(normalizedProgress(input.progress) * 100)}%`;
   }
   return null;
+}
+
+function incomingText(incoming: PreviewCardIncoming | undefined): string {
+  const detail = incoming ?? { deviceName: null, percent: 0, waiting: false };
+  const action = detail.waiting ? 'Waiting' : 'Uploading';
+  const preposition = detail.waiting ? 'for' : 'from';
+  return `${action} ${preposition} ${detail.deviceName ?? 'another device'} — ${normalizedPercent(detail.percent)}%`;
+}
+
+function normalizedPercent(percent: number): number {
+  if (!Number.isFinite(percent)) return 0;
+  return Math.round(Math.max(0, Math.min(100, percent)));
 }
 
 function normalizedProgress(progress: number | undefined): number {

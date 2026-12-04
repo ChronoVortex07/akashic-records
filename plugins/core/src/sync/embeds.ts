@@ -15,17 +15,23 @@ import {
 } from 'obsidian';
 
 import { formatBytes } from '../ui/format';
-import { renderPreviewCard, type PreviewCardInput } from '../ui/PreviewCard';
+import {
+  renderPreviewCard,
+  type PreviewCardIncoming,
+  type PreviewCardInput,
+} from '../ui/PreviewCard';
 
-interface NotDownloadedEntry {
+export interface PreviewIndexEntry {
   nodeId: string;
   path: string;
   sha256: string;
   size: number;
-  versionId: string;
+  versionId: string | null;
+  thumbnail?: boolean;
+  incoming?: PreviewCardIncoming;
 }
 
-interface ResolvedDownload extends NotDownloadedEntry {
+interface ResolvedDownload extends PreviewIndexEntry {
   extension: string;
   name: string;
   progress?: number;
@@ -60,14 +66,14 @@ interface DownloadLink {
 
 /** Resolves note linkpaths against the files deliberately left off this device. */
 export class NotDownloadedIndex {
-  private byPath = new Map<string, NotDownloadedEntry>();
+  private byPath = new Map<string, PreviewIndexEntry>();
   private readonly listeners = new Set<() => void>();
-  private readonly downloadStates = new Map<string, Exclude<PreviewCardInput['state'], 'idle'>>();
+  private readonly downloadStates = new Map<string, Exclude<PreviewCardInput['state'], 'idle' | 'incoming'>>();
   private nodeIds = new Set<string>();
   private signature = '';
   private transfer: DownloadTransfer = null;
 
-  update(entries: NotDownloadedEntry[], transfer: DownloadTransfer = null): void {
+  update(entries: PreviewIndexEntry[], transfer: DownloadTransfer = null): void {
     const download = transfer?.direction === 'down' ? transfer : null;
     const signature = JSON.stringify([entries, download]);
     if (signature === this.signature) return;
@@ -105,7 +111,7 @@ export class NotDownloadedIndex {
 
   setDownloadState(
     nodeId: string,
-    state: Exclude<PreviewCardInput['state'], 'idle'> | null,
+    state: Exclude<PreviewCardInput['state'], 'idle' | 'incoming'> | null,
   ): void {
     if (state === null) {
       if (!this.downloadStates.delete(nodeId)) return;
@@ -117,8 +123,17 @@ export class NotDownloadedIndex {
     this.emit();
   }
 
-  private resolved(entry: NotDownloadedEntry): ResolvedDownload {
+  private resolved(entry: PreviewIndexEntry): ResolvedDownload {
     const name = fileName(entry.path);
+    if (entry.incoming !== undefined) {
+      return {
+        ...entry,
+        incoming: { ...entry.incoming },
+        extension: fileExtension(name),
+        name,
+        state: 'incoming',
+      };
+    }
     const transfer = this.transfer?.direction === 'down'
       && this.transfer.path === entry.path ? this.transfer : null;
     const state = transfer === null
@@ -180,7 +195,8 @@ export function registerDownloadButtons(
           thumbnailFor,
           rerender,
         ));
-      } else if (!target.nextElementSibling?.classList.contains(DOWNLOAD_BUTTON_CLASS)) {
+      } else if (match.state !== 'incoming'
+          && !target.nextElementSibling?.classList.contains(DOWNLOAD_BUTTON_CLASS)) {
         target.after(downloadButton(target.ownerDocument, match, download, rerender));
       }
     }
@@ -274,7 +290,7 @@ function addDownloadDecoration(
     ranges.push(Decoration.replace({
       widget: new PreviewCardWidget(match, index, download, thumbnailFor, rerender),
     }).range(link.start, link.end));
-  } else {
+  } else if (match.state !== 'incoming') {
     ranges.push(Decoration.widget({
       widget: new DownloadWidget(match, download, rerender),
       side: 1,
@@ -452,13 +468,16 @@ class PreviewCardController {
       extension: this.match.extension,
       thumbnail: this.thumbnail === null ? null : { url: this.thumbnail.url },
       state: this.state,
+      ...(this.state === 'incoming' && this.match.incoming !== undefined
+        ? { incoming: this.match.incoming }
+        : {}),
       ...(this.progress === undefined ? {} : { progress: this.progress }),
       onDownload: () => { void this.startDownload(); },
     });
   }
 
   private async startDownload(): Promise<void> {
-    if (this.state === 'downloading') return;
+    if (this.state === 'downloading' || this.state === 'incoming') return;
     this.state = 'downloading';
     this.progress = 0;
     this.render();
@@ -484,8 +503,13 @@ class PreviewCardController {
 function sameResolved(left: ResolvedDownload, right: ResolvedDownload): boolean {
   return left.nodeId === right.nodeId
     && left.versionId === right.versionId
+    && left.sha256 === right.sha256
     && left.path === right.path
     && left.size === right.size
+    && left.thumbnail === right.thumbnail
+    && left.incoming?.deviceName === right.incoming?.deviceName
+    && left.incoming?.percent === right.incoming?.percent
+    && left.incoming?.waiting === right.incoming?.waiting
     && left.state === right.state
     && left.progress === right.progress;
 }

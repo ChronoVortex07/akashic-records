@@ -309,6 +309,103 @@ describe('plugin account wiring', () => {
     plugin.syncEngine = null;
   });
 
+  it('open view of an incoming file waits, then opens the real file', async () => {
+    const { Window } = await import('happy-dom');
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const file = { path: 'manual.pdf', name: 'manual.pdf', stat: { size: 0 } };
+    const browser = new Window();
+    const contentEl = browser.document.createElement('div') as unknown as HTMLElement;
+    const onLoadFile = vi.fn(async () => undefined);
+    const leaf = { view: { file, contentEl, onLoadFile } };
+    Object.assign(app.workspace, { getMostRecentLeaf: () => leaf });
+    setActiveFile(file);
+    const index = (plugin as unknown as {
+      notDownloadedIndex: { update(entries: unknown[]): void };
+    }).notDownloadedIndex;
+    index.update([{
+      nodeId: '3'.repeat(32), path: file.path, size: 10_240,
+      versionId: null, sha256: 'a'.repeat(64), thumbnail: false,
+      incoming: { deviceName: 'Android phone', percent: 40, waiting: false },
+    }]);
+    const downloaded = deferred<'downloaded'>();
+    const openPlaceholder = vi.fn()
+      .mockResolvedValueOnce('incoming')
+      .mockReturnValueOnce(downloaded.promise);
+    plugin.syncEngine = {
+      openPlaceholder,
+      isPlaceholder: () => true,
+      thumbnailFor: async () => null,
+    } as unknown as SyncEngine;
+
+    workspaceHandlers.get('file-open')?.(file);
+    await flush();
+
+    expect(contentEl.querySelector('[role="status"]')?.textContent)
+      .toBe('Uploading from Android phone — 40%');
+    expect(contentEl.textContent).toContain('Opens when the upload finishes');
+    expect(contentEl.querySelector('button')).toBeNull();
+
+    index.update([{
+      nodeId: '3'.repeat(32), path: file.path, size: 10_240,
+      versionId: '4'.repeat(32), sha256: 'a'.repeat(64),
+    }]);
+    (plugin as unknown as { refreshPlaceholderOpenViews(): void }).refreshPlaceholderOpenViews();
+    expect(openPlaceholder).toHaveBeenCalledTimes(2);
+    downloaded.resolve('downloaded');
+    await flush();
+
+    expect(onLoadFile).toHaveBeenCalledExactlyOnceWith(file);
+    expect(contentEl.querySelector('.akashic-preview-card')).toBeNull();
+    plugin.syncEngine = null;
+  });
+
+  it('open view of an incoming file that disappears', async () => {
+    const { Window } = await import('happy-dom');
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const file = { path: 'manual.pdf', name: 'manual.pdf', stat: { size: 0 } };
+    const browser = new Window();
+    const contentEl = browser.document.createElement('div') as unknown as HTMLElement;
+    const onLoadFile = vi.fn(async () => undefined);
+    const leaf = { view: { file, contentEl, onLoadFile } };
+    Object.assign(app.workspace, { getMostRecentLeaf: () => leaf });
+    setActiveFile(file);
+    const index = (plugin as unknown as {
+      notDownloadedIndex: { update(entries: unknown[]): void };
+    }).notDownloadedIndex;
+    index.update([{
+      nodeId: '3'.repeat(32), path: file.path, size: 10_240,
+      versionId: null, sha256: 'a'.repeat(64), thumbnail: false,
+      incoming: { deviceName: null, percent: 40, waiting: false },
+    }]);
+    let placeholder = true;
+    const openPlaceholder = vi.fn(async () => 'incoming' as const);
+    plugin.syncEngine = {
+      openPlaceholder,
+      isPlaceholder: () => placeholder,
+      thumbnailFor: async () => null,
+    } as unknown as SyncEngine;
+
+    workspaceHandlers.get('file-open')?.(file);
+    await flush();
+    expect(contentEl.querySelector('.akashic-preview-card')).not.toBeNull();
+
+    index.update([]);
+    (plugin as unknown as { refreshPlaceholderOpenViews(): void }).refreshPlaceholderOpenViews();
+    expect(contentEl.querySelector('.akashic-preview-card')).not.toBeNull();
+
+    placeholder = false;
+    expect(() => {
+      (plugin as unknown as { refreshPlaceholderOpenViews(): void }).refreshPlaceholderOpenViews();
+    }).not.toThrow();
+
+    expect(contentEl.querySelector('.akashic-preview-card')).toBeNull();
+    expect(openPlaceholder).toHaveBeenCalledOnce();
+    expect(onLoadFile).not.toHaveBeenCalled();
+    plugin.syncEngine = null;
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
