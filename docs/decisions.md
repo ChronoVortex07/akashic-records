@@ -246,3 +246,34 @@ responses by version. The separate Sync panel, its command and its view type are
 progress move to explorer rows, file menus and note previews; aggregate storage, Download all, reconciliation and
 error lists move to settings. A stale stored workspace leaf for the removed view type is tolerated during loading.
 
+## ADR-016 — Milestone 2B.2 preview first: announce files before their bytes finish (2026-12-04)
+
+New files are announced as soon as the sender has hashed them, before their pieces finish uploading. A first-version
+open upload appears on the node as `incoming` with its hash, size, verified byte count, sending device and thumbnail
+availability. Receivers create the same plugin-owned, exactly 0-byte placeholder on desktop as well as mobile, show
+upload progress in the explorer and preview card, and replace it under 2B.1's existing commit and download rules.
+Desktop therefore has an incoming placeholder while bytes are still uploading; it downloads over that placeholder
+at commit. Phones and the iPad continue to keep files over 20 MiB on demand unless they were opened or pinned.
+
+Preview only was chosen over relaying uncommitted pieces to other devices: the sender's uplink remains the limit,
+and serving unverified bytes would save only the final download. Carrying `incoming` on the node and announcing it
+through ordinary `node.upsert` events was chosen over a separate progress endpoint, which would omit explorer
+progress and add polling. No feed kind is added, and announcement, progress, thumbnail and disappearance events do
+not change `content.seq`; 0.4.0-beta.2 clients ignore the additive fields and extra unchanged-node events and still
+see files at commit.
+
+Thumbnails now belong to `(file node, content SHA-256)`, chosen over keeping the 2B.1 per-version key because a
+version does not exist before commit. A preview uploaded before commit therefore becomes that committed version's
+thumbnail and returns when that content is restored. The new
+`/v2/files/{node_id}/thumbnails/{sha256}` routes accept content referenced by a version or open/committing upload;
+unreferenced content is concealed as not found. The 2B.1 per-version routes remain aliases for 0.4.0-beta.2
+compatibility. Node content and incoming descriptions carry a thumbnail flag, and only current or incoming thumbnail
+stores announce it; that ordinary `node.upsert` event replaces the old ten-minute remembered-404 race. The server
+still treats thumbnails as opaque, magic-byte-checked JPEG/WebP blobs and never decodes them.
+
+Announcements and transfers are interleaved without adding another full-file memory burden. A transfer may retain
+one file's bytes, while interleaved reads are capped at 20 MiB. Consequently, a local file over 20 MiB added while
+another file is already transferring waits until that transfer ends before it is announced; files dropped together
+are queued before transfer begins and can all be announced first. This is the deliberate exception to "announce as
+soon as queued" and preserves the design's memory anti-goal.
+

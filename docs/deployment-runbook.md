@@ -34,13 +34,16 @@ range 1 MiB–2 GiB), `KAPI_MOBILE_DOWNLOAD_BYTES=20971520` (20 MiB, allowed ran
 affects new uploads only. The fixed piece size advertised to clients is 4,194,304 bytes (4 MiB). Blobs are stored
 under `/data/blobs/`, and incomplete resumable uploads under `/data/staging/`, on the same data volume as SQLite.
 
-Milestone 2B.1 adds opaque per-version thumbnails. A device that has the attachment bytes creates a JPEG or WebP
-thumbnail no larger than 49,152 bytes or 320 px on the long side; the server checks only the declared type and magic
-bytes and never decodes media. `PUT /v2/files/{node_id}/versions/{version_id}/thumbnail` requires WRITE permission
-and is limited to 120 requests/minute/session; `GET` on the same path requires READ permission and is limited to 600.
-The first valid PUT wins, GET uses the attachment download headers, and a missing thumbnail is 404. Thumbnails live
-in `/data/blobs/`, count toward the owner's quota, and are deleted with their file version. They add no thumbnail
-field to node/content response shapes and no feed event, do not change `content.seq`, and are not audited.
+Milestone 2B.2 stores opaque thumbnails per file and content SHA-256. A device that has the attachment bytes creates
+a JPEG or WebP thumbnail no larger than 49,152 bytes or 320 px on the long side; the server checks only the declared
+type and magic bytes and never decodes media. `PUT /v2/files/{node_id}/thumbnails/{sha256}` requires WRITE permission
+and a version or open/committing upload for that content; `GET` requires READ permission. The 2B.1
+`/v2/files/{node_id}/versions/{version_id}/thumbnail` routes remain aliases for 0.4.0-beta.2 clients. PUT and GET keep
+their 120/600 requests-per-minute-per-session limits, first valid PUT wins, GET uses the attachment download headers,
+and a missing thumbnail is 404. Thumbnails live in `/data/blobs/`, count toward the owner's quota, and are collected
+when no version or open upload references that node/content pair. Node content and incoming descriptions advertise
+thumbnail availability through ordinary `node.upsert` events; no new feed kind is added, `content.seq` does not
+change, and thumbnails are not audited.
 
 ## B. cvms02 — stage the stack (private, no public route)
 
@@ -156,13 +159,16 @@ owner-gated step in section C.
    # KAPI_PRIVACY_FILE=/config/privacy.md
    ```
 
-   **Milestone 2B.1 roll (not yet performed):** before changing either image tag, follow section F's backup rule:
-   take a SQLite-consistent copy of the database and `blobs/` from the same point, exclude disposable `staging/`,
-   and back up the stack configuration. Roll `knowledge-api` and `sync-server` from the same reviewed commit. API
-   startup migrates schema 4 to schema 5 by adding the per-version `thumbnails` table; it does not decode or rewrite
-   existing attachment blobs. Confirm the startup log says
-   `database schema version 5`, both services are healthy, and the backup's integrity check is `ok` before proceeding
-   to the public-path checks in section D. Do not roll back to an image pair that is not schema-5-compatible.
+   **Milestone 2B.2 roll:** back up before changing either image tag. Follow section F's backup rule: take a
+   SQLite-consistent copy of the database and `blobs/` from the same point, exclude disposable `staging/`, and back
+   up the stack configuration. Record the schema-5 thumbnail row count before the roll. Roll `knowledge-api` and
+   `sync-server` from the same reviewed commit. API startup applies migration 0006: it re-keys existing thumbnails
+   through their versions to `(node_id, content_sha256)` and adds the upload progress-announcement columns; it does
+   not decode or rewrite attachment or thumbnail blobs. After startup, record the schema-6 thumbnail count and
+   verify every carried row still names the expected node, content hash, blob hash, size and creation time. Confirm
+   the startup log says `database schema version 6`, both services are healthy, and the backup's integrity check is
+   `ok` before proceeding to the public-path checks in section D. Do not roll back to an image pair that is not
+   schema-6-compatible.
 
 5. Roll both images. Build and verify them from the worktree, update both staged tags to the same commit, validate
    all configuration before starting, then recreate the services. Python startup applies database migrations
@@ -389,8 +395,9 @@ Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $S
    WebSocket route continues to go to `akashic-sync:8090`. Validate and reload from `/srv/infra/gateway`; this
    affects every hostname served by the gateway and must not be done before the owner approves it.
 
-   **Milestone 2B.1 requires no gateway edit:** the thumbnail route stays in the ordinary handle because the
-   49,152-byte PUT fits the 64 KB limit. Do not add a thumbnail matcher or change the existing piece-route exception.
+   **Milestone 2B.2 requires no gateway edit:** both the new content-thumbnail route and the retained 2B.1 alias stay
+   in the ordinary handle because the 49,152-byte PUT fits the existing 64 KB limit. Do not add a thumbnail matcher
+   or change the existing piece-route exception.
    ```bash
    cd /srv/infra/gateway
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
@@ -445,20 +452,22 @@ curl -s "$LEGACY/v1/capabilities"           # 401 auth_missing envelope
 read -rs T; curl -s -H "Authorization: Bearer $T" "$API/v1/capabilities"; unset T  # 200, your token_name
 ```
 
-After the owner-approved 2B.1 roll, and before publishing the beta, verify both thumbnail routes through the public
-path. Use two disposable owner-controlled file versions that do not yet have thumbnails: one for rejected requests
-and one for the accepted boundary body. Obtain a short-lived API v2 access token through the normal sign-in flow;
-read it without echo and keep it out of command arguments, output and the test matrix.
+After the owner-approved 2B.2 roll, and before publishing the beta, verify the new content-thumbnail route and the
+retained 2B.1 version alias through the public path. Use a disposable owner-controlled file version that does not
+yet have a thumbnail. Obtain a short-lived API v2 access token through the normal sign-in flow; read it without echo
+and keep it out of command arguments, output and the test matrix.
 
 ```bash
 API=https://api.chronovortex.dev/akashic-records
 read -rp "Node id: " NODE_ID
-read -rp "Version id for rejection checks: " REJECT_VERSION_ID
-read -rp "Version id for acceptance check: " ACCEPT_VERSION_ID
+read -rp "Current version id: " VERSION_ID
+read -rp "Current content SHA-256: " CONTENT_SHA256
+read -rp "Unreferenced SHA-256 for this node: " UNREFERENCED_SHA256
 
 AUTH_CONFIG=$(mktemp); THUMB_OK=$(mktemp); THUMB_BIG=$(mktemp)
-THUMB_BAD=$(mktemp); THUMB_GOT=$(mktemp)
-chmod 0600 "$AUTH_CONFIG" "$THUMB_OK" "$THUMB_BIG" "$THUMB_BAD" "$THUMB_GOT"
+THUMB_BAD=$(mktemp); THUMB_GOT_CONTENT=$(mktemp); THUMB_GOT_VERSION=$(mktemp)
+chmod 0600 "$AUTH_CONFIG" "$THUMB_OK" "$THUMB_BIG" "$THUMB_BAD" \
+  "$THUMB_GOT_CONTENT" "$THUMB_GOT_VERSION"
 read -rsp "Short-lived API v2 access token: " ACCESS_TOKEN; printf '\n'
 printf 'header = "Authorization: Bearer %s"\n' "$ACCESS_TOKEN" > "$AUTH_CONFIG"
 unset ACCESS_TOKEN
@@ -467,32 +476,43 @@ truncate -s 49152 "$THUMB_OK" "$THUMB_BAD"
 printf '\xFF\xD8\xFF' | dd of="$THUMB_OK" bs=1 conv=notrunc status=none
 cp "$THUMB_OK" "$THUMB_BIG"; truncate -s 49153 "$THUMB_BIG"
 
-ACCEPT_URL="$API/v2/files/$NODE_ID/versions/$ACCEPT_VERSION_ID/thumbnail"
-REJECT_URL="$API/v2/files/$NODE_ID/versions/$REJECT_VERSION_ID/thumbnail"
-curl -si -X PUT -H 'Content-Type: image/jpeg' --data-binary @"$THUMB_OK" "$ACCEPT_URL"  # 401 auth_missing
-curl -si "$ACCEPT_URL"                                                                    # 401 auth_missing
+CONTENT_URL="$API/v2/files/$NODE_ID/thumbnails/$CONTENT_SHA256"
+VERSION_URL="$API/v2/files/$NODE_ID/versions/$VERSION_ID/thumbnail"
+UNREFERENCED_URL="$API/v2/files/$NODE_ID/thumbnails/$UNREFERENCED_SHA256"
+curl -si -X PUT -H 'Content-Type: image/jpeg' --data-binary @"$THUMB_OK" "$CONTENT_URL"  # 401 auth_missing
+curl -si "$CONTENT_URL"                                                                    # 401 auth_missing
+curl -si -X PUT -H 'Content-Type: image/jpeg' --data-binary @"$THUMB_OK" "$VERSION_URL"  # 401 auth_missing
+curl -si "$VERSION_URL"                                                                    # 401 auth_missing
 curl -si --config "$AUTH_CONFIG" -X PUT -H 'Content-Type: image/jpeg' \
-  --data-binary @"$THUMB_BIG" "$ACCEPT_URL"                                               # 413 payload_too_large; limit 49152
+  --data-binary @"$THUMB_BIG" "$CONTENT_URL"                                              # 413 payload_too_large; limit 49152
 curl -si --config "$AUTH_CONFIG" -X PUT -H 'Content-Type: image/jpeg' \
-  --data-binary @"$THUMB_BAD" "$REJECT_URL"                                               # 422 validation_failed
+  --data-binary @"$THUMB_BAD" "$CONTENT_URL"                                              # 422 validation_failed
 curl -si --config "$AUTH_CONFIG" -X PUT -H 'Content-Type: text/html' \
-  --data-binary @"$THUMB_OK" "$REJECT_URL"                                                # 422 validation_failed
+  --data-binary @"$THUMB_OK" "$CONTENT_URL"                                               # 422 validation_failed
 curl -si --config "$AUTH_CONFIG" -X PUT -H 'Content-Type: image/jpeg' \
-  --data-binary @"$THUMB_OK" "$ACCEPT_URL"                                                # 200, empty body
-curl -sS --config "$AUTH_CONFIG" -D - -o "$THUMB_GOT" "$ACCEPT_URL"                      # 200 + four download headers
-cmp "$THUMB_OK" "$THUMB_GOT"                                                             # exact stored bytes
-curl -si --config "$AUTH_CONFIG" "$REJECT_URL"                                           # 404
+  --data-binary @"$THUMB_OK" "$UNREFERENCED_URL"                                         # 404 concealed as not found
+curl -si --config "$AUTH_CONFIG" -X PUT -H 'Content-Type: image/jpeg' \
+  --data-binary @"$THUMB_OK" "$CONTENT_URL"                                               # 200, empty body
+curl -si --config "$AUTH_CONFIG" -X PUT -H 'Content-Type: image/jpeg' \
+  --data-binary @"$THUMB_OK" "$VERSION_URL"                                               # 200 idempotent alias
+curl -sS --config "$AUTH_CONFIG" -D - -o "$THUMB_GOT_CONTENT" "$CONTENT_URL"            # 200 + four download headers
+curl -sS --config "$AUTH_CONFIG" -D - -o "$THUMB_GOT_VERSION" "$VERSION_URL"            # same bytes and headers
+cmp "$THUMB_OK" "$THUMB_GOT_CONTENT"
+cmp "$THUMB_GOT_CONTENT" "$THUMB_GOT_VERSION"
 
-rm -f "$AUTH_CONFIG" "$THUMB_OK" "$THUMB_BIG" "$THUMB_BAD" "$THUMB_GOT"
-unset NODE_ID REJECT_VERSION_ID ACCEPT_VERSION_ID ACCEPT_URL REJECT_URL
+rm -f "$AUTH_CONFIG" "$THUMB_OK" "$THUMB_BIG" "$THUMB_BAD" \
+  "$THUMB_GOT_CONTENT" "$THUMB_GOT_VERSION"
+unset NODE_ID VERSION_ID CONTENT_SHA256 UNREFERENCED_SHA256 CONTENT_URL VERSION_URL UNREFERENCED_URL
 ```
 
 The accepted 49,152-byte body must reach the application through the unchanged 64 KB gateway handle; 49,153 bytes
 must reach the application and produce its JSON 413. The successful GET must return `application/octet-stream`,
 `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`. Around the valid
-PUT, record server-side counts showing that `content.seq`, feed rows, file versions and audit rows did not change,
-while quota use includes the distinct thumbnail blob. Put the sanitized results in [test-matrix.md](test-matrix.md)
-§7; never record the token, file names, paths or content.
+PUT, record server-side counts showing one ordinary `node.upsert` for thumbnail availability while `content.seq`,
+file-version count and audit-row count do not change; quota use includes the distinct thumbnail blob. Separately
+announce one disposable first-version upload while holding its pieces: the upload-start `node.upsert` must carry
+`incoming`, use no new feed kind, and leave `content.seq` unchanged until commit. Put the sanitized results in
+[test-matrix.md](test-matrix.md) §8; never record the token, file names, paths or content.
 
 After the approved sync rollout, run the controller's WebSocket S-checks through
 `wss://api.chronovortex.dev/akashic-records/sync`: an upgrade with a valid per-note pass must answer `101`, and an
@@ -510,6 +530,8 @@ scripts/release.sh --beta 0.3.0-beta.1
 scripts/release.sh --beta 0.4.0-beta.1
 # Milestone 2B.1 controller step only after merge, approved schema-5 rollout, and §7 public thumbnail checks:
 scripts/release.sh --beta 0.4.0-beta.2
+# Milestone 2B.2 controller step only after final review, merge, approved schema-6 rollout, and §8 deployment checks:
+scripts/release.sh --beta 0.4.0-beta.3
 ```
 
 The tag triggers `.github/workflows/release.yml`. It verifies the tag equals `manifest.json`'s version, runs lint

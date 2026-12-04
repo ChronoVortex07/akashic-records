@@ -2,7 +2,7 @@
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
 project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and the **Phase 1
-platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-015 is the latest), and evidence is in
+platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
 ## State (Phase 0, 2026-12-01)
@@ -147,10 +147,34 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-015 
   bytes); (3) an in-place edit made during the milliseconds of post-download verification is kept as a local-only copy
   beside the file instead of uploading; plus 2B's parked delegated-acknowledgement item.
 
+## Milestone 2B.2 (preview first) — built on branch, not merged or deployed
+
+- **Built on branch `m2b2-preview-first`; not merged or deployed.** New first-version uploads are announced before
+  their pieces finish. Other devices receive ordinary `node.upsert` events with `incoming` progress, create an
+  exactly 0-byte plugin-owned placeholder on desktop as well as mobile, and show uploading/waiting state in the
+  explorer, preview card and open view. At commit, desktop downloads immediately; Android and iPad retain the 20 MiB
+  threshold and pin/open behavior. No uncommitted attachment bytes are served.
+- Thumbnails are keyed by `(node, content SHA-256)` and can arrive before commit. The new content routes coexist with
+  the 2B.1 per-version aliases, and thumbnail availability is announced with the existing feed kind without changing
+  `content.seq`. A 0.4.0-beta.2 client ignores the additive fields and still sees the file at commit. Schema 6 re-keys
+  the existing thumbnail rows and adds progress-announcement state; the gateway remains unchanged because the
+  49,152-byte thumbnail limit fits its ordinary 64 KB handle.
+- The memory ruling deliberately delays a file over 20 MiB that is added while another transfer is active until that
+  transfer ends; files dropped together can all be announced before the first piece. This preserves the active
+  transfer's one-file memory boundary while allowing smaller interleaved work.
+- The live controller ledger, including rulings P1–P5 and task/review state, is
+  `.superpowers/sdd/2026-12-04-m2b2-preview-first/progress.md`. The approved design and plan are under
+  `docs/superpowers/specs/2026-12-04-m2b2-preview-first-design.md` and
+  `docs/superpowers/plans/2026-12-04-m2b2-preview-first.md`.
+- **Next:** final review, merge, owner-approved backup and schema-6 deployment, publish beta `0.4.0-beta.3`, then run
+  the Android + iPad deployment/device check in `docs/test-matrix.md` §8. Windows and iPhone remain skipped by owner
+  ruling.
+
 ## Next steps
 
-1. Complete the owner's Android + iPad matrix in test matrix §7 on beta `0.4.0-beta.2` (including the C4/C5/C7
-   re-runs). Then begin milestone 3 sharing; milestone 4 is hardening/go-live (incl. the parked 2B/2B.1 items).
+1. Complete the 2B.2 final review, merge, deploy schema 6 from one reviewed commit after the backup, publish beta
+   `0.4.0-beta.3`, and run test matrix §8 on Android and iPad. Then begin milestone 3 sharing; milestone 4 is
+   hardening/go-live (including the parked 2B/2B.1 items).
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 

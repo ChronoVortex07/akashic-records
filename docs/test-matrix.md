@@ -59,6 +59,18 @@ containing only `backend/`, `scripts/`, and `contracts/`; the working implementa
 | 49,152-byte service limit (`/tmp/akashic-task1-size.6gXIvQ`) | `test_thumbnail_with_html_bytes_is_refused` | 1 failed: the 49,153-byte JPEG was accepted (`DID NOT RAISE InvalidThumbnail`) |
 | READ permission on thumbnail GET (`/tmp/akashic-task1-read.U5Ylu5`) | `test_thumbnail_requires_write_and_read_permission` | 1 failed: another owner read the thumbnail (`DID NOT RAISE NotVisible`) |
 
+Milestone 2B.2 security controls (2026-12-04): Task 1's focused Docker suite passed the content-thumbnail
+eligibility regression `test_thumbnail_for_unreferenced_content_is_refused`; a PUT for a hash that is neither a
+version nor an open/committing first upload is concealed as `NotVisible` (HTTP 404). Its task report records
+RED/GREEN regression evidence but no control-removal mutation, so none is claimed here. Task 5 did record this
+mutation against the working implementation and restored the guard before its final green gate:
+
+| Control disabled for the mutation run | Test | Observed failure |
+|---|---|---|
+| S11 `mayUploadEmpty` check removed only from the early `announce` path (the sender guard remained) | `announcing is refused for a plugin-made empty placeholder` in `tests/syncFiles.test.ts` | 1 failed; the fake transport observed one forbidden start request with `size: 0` instead of no request |
+
+The Task 1–7 reports record no other security-control mutation runs for milestone 2B.2.
+
 | Suite | Command | Covers | Last result |
 |---|---|---|---|
 | Backend unit/API | `scripts/test-backend.sh` | auth ok / missing / malformed / unknown / wrong secret / revoked (no restart) / corrupt store fails closed; version header; schema + validation without input echo; 401-before-422; 413 (declared + streamed); 415; 404/405; request timeout 503; safe 500; docs off; access log fields with no secrets; token CLI; config validation; shared fixtures (strict); OpenAPI drift | ✅ 885 passed (2026-12-02) |
@@ -591,3 +603,33 @@ disposable owner-controlled file versions with no thumbnail so first-upload-wins
 | C4 | Edit the same `.canvas` attachment on both devices while offline, then reconnect → both versions are in history and the device that commits last shows a notice | skipped (owner) | not run | not run | skipped (owner) | The one node has two new file versions and two `file.committed` audits; current content identifies the last server arrival; no conflict-copy node |
 | C5 | Restore the older C4 version from the history modal → it reaches the other device and the pre-restore state remains in history | skipped (owner) | not run | not run | skipped (owner) | One `version.restored` audit; a new restored file version becomes current while both C4 versions remain; the other session requests the restored content |
 | C7 | With quota below usage, add a file → storage-full state while notes still sync; restore quota → the parked upload proceeds | skipped (owner) | not run | not run | skipped (owner) | 409 `quota_exceeded` plus `quota.refused`; a note-content event while blocked; quota-change audits; then one `file.committed` and one file version for the parked node after quota is restored |
+
+## 8. Preview first (milestone 2B.2)
+
+Run the deployment checks after the owner-approved schema-6 rollout and before beta `0.4.0-beta.3`; run the device
+rows only after that beta is published. The gateway is unchanged: both thumbnail route shapes remain in the ordinary
+64 KB handle, which already admits the 49,152-byte maximum body. Per the owner's standing ruling, hands-on coverage
+is Android and iPad only; Windows and iPhone are explicitly skipped. Record Obsidian/OS versions and only
+identifiers, counts, sizes, statuses, event kinds and audit actions—never file names, paths, content, credentials or
+passes. The Q1–Q6 expectations below come from the owner-approved design and implementation plan; all checks remain
+unrun until deployment/device evidence is added.
+
+Before giving the beta to the owner, the controller records these deployment checks through the public path. Use
+disposable owner-controlled files and capture the pre/post database counts before removing them.
+
+| Deployment check | Expected | Recorded result |
+|---|---|---|
+| Back up and roll both images from the same commit | SQLite-consistent backup of `akashic.db` and `blobs/` from one point has integrity `ok`; stack config is backed up; both image tags match; startup reports database schema version 6; both services are healthy | not run |
+| Migration 0006 thumbnail rows before/after | Record the schema-5 thumbnail count before the roll and the schema-6 count after it; every carried row resolves through its version to the same node, content SHA-256, blob SHA-256, size and creation time, with no unexplained row loss | not run |
+| Both thumbnail route shapes | Authenticated PUT/GET on `/v2/files/<node>/thumbnails/<sha256>` succeeds; `/v2/files/<node>/versions/<version>/thumbnail` aliases the same bytes and headers for 0.4.0-beta.2 compatibility; an unreferenced content hash returns concealed 404 | not run |
+| Exact PUT boundary through the unchanged gateway | On the new content route, an authenticated 49,152-byte JPEG-magic body returns 200; 49,153 bytes returns 413 `payload_too_large` naming the 49,152-byte application limit; no gateway configuration changes | not run |
+| Announcement ordering | Starting a disposable first-version upload writes an ordinary `node.upsert` whose node has `incoming`, while the node's `content.seq` is unchanged; no new feed kind, file version or audit row appears before commit | not run |
+
+| Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
+|---|---|---|---|---|---|---|
+| Q1 | Add a ~70 MB video: the other device shows an uploading explorer row and an embedded card with a still frame and rising percentage within a few seconds; at commit the card offers Download because the file is over 20 MiB | skipped (owner) | not run | not run | skipped (owner) | Sender upload-start and thumbnail-PUT timestamps; receiver's thumbnail GET within 2 s of the PUT; ordinary `node.upsert` progress events with rising verified-byte counts and unchanged `content.seq`; no receiver content GET before commit |
+| Q2 | Add a photo under 20 MiB: it appears and downloads automatically within about a second plus the upload time | skipped (owner) | not run | not run | skipped (owner) | Sender start, thumbnail PUT and single commit/version; receiver thumbnail GET within 2 s of the PUT and receiver content GET immediately after commit, without a manual-download interval |
+| Q3 | Tap an incoming file: it says it opens when the upload finishes, then downloads and opens after commit | skipped (owner) | not run | not run | skipped (owner) | No receiver content GET while the upload is open; after the same upload commits, a receiver content request for that node/hash, with no extra file version or receiver `file.committed` audit |
+| Q4 | Turn the sender's network off mid-upload: after 2 minutes the receiver says Waiting; restoring the network resumes and completes | skipped (owner) | not run | not run | skipped (owner) | A ≥120 s gap in piece/progress activity; resume on the same upload/intent with already accepted pieces not restarted; one final `file.committed`, one version and no duplicate upload |
+| Q5 | Delete the file on the sender mid-upload: it disappears from the receiver | skipped (owner) | not run | not run | skipped (owner) | Sender tree deletion/cancel, followed by `node.removed` or an incoming-disappearance `node.upsert`; no committed version or receiver content GET for the abandoned hash; any unreferenced thumbnail is swept |
+| Q6 | Re-add a file whose bytes the server already holds: its preview appears at once, without the earlier thumbnail-404 race | skipped (owner) | not run | not run | skipped (owner) | Start resolves from held bytes with no piece PUTs; thumbnail PUT and receiver GET succeed with no intervening 404, and the receiver GET occurs within 2 s of the PUT; only the expected committed version/event is present |
