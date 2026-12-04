@@ -5,6 +5,15 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 2B.1 residual round (2026-12-04): all N1–N8 probes have RED/GREEN regression evidence in
+[the residual report](../.superpowers/sdd/2026-12-04-m2b1-attachments-in-place/final-residual-report.md).
+The focused Docker suite passed **355 tests**. The single final `scripts/check.sh` run passed: backend **1,355**,
+sync-shared **55**, sync-server **60**, plugin **955**, and all **33 live e2e** tests (contract 9, note sync 9,
+attachments 15). Lint: **0 errors, 0 warnings**; typechecks, build/package/release checks and both compose safety
+validators passed. Existing log security mutation controls rejected injected email codes, sync passes, internal
+bearers, and all **15 fixed-string canaries**; real API/sync logs contained no token material.
+Full gate evidence: `/tmp/m2b1-residual-check.log`. No executable source or test changed after that gate.
+
 Milestone 2B Task 4 (2026-12-03): `scripts/test-backend.sh tests/test_sync_files.py -o addopts= --strict-markers -q`
 passed **49 tests** covering resumable attachment uploads, immutable pieces, whole-file verification,
 session and node permissions, owner-scoped deduplication, quota reservations, concurrent starts/commits,

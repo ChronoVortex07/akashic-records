@@ -14,6 +14,11 @@ const VIDEO_EXTENSIONS = new Set([
   'm4v', 'mkv', 'mov', 'mp4', 'ogv', 'webm',
 ]);
 
+export function supportsThumbnail(extension: string): boolean {
+  const normalized = extension.toLocaleLowerCase('en-US').replace(/^\./, '');
+  return IMAGE_EXTENSIONS.has(normalized) || VIDEO_EXTENSIONS.has(normalized) || normalized === 'pdf';
+}
+
 export interface ThumbnailResult {
   data: Uint8Array;
   type: ThumbnailType;

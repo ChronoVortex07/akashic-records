@@ -12,7 +12,7 @@ import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
-import { FileManager, resolvePlaceholdersBeforeUnbind, type FileNotice, type FilesApi, type FilesStatus } from './files';
+import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
 import { PathIndex } from './paths';
 import type { Binding, LocalStore } from './store';
@@ -118,6 +118,7 @@ export class SyncEngine {
   private docs: DocManager | null = null;
   private tree: TreeSync | null = null;
   private files: FileManager | null = null;
+  private readonly retiredFiles = new Set<FileManager>();
   private localFilesStatus: FilesStatus | null = null;
   private readonly pendingDownloads = new Set<string>();
   private readonly pendingDownloadRuns = new Map<string, FileManager>();
@@ -205,15 +206,15 @@ export class SyncEngine {
   }
 
   async clearBinding(): Promise<void> {
-    const files = this.files;
     const stopping = this.stop();
     const generation = this.generation;
     await stopping;
-    await files?.settled();
     await this.enqueueLifecycle(async () => {
       const check = () => {
         if (generation !== this.generation) throw new Error('Sync binding changed during turn-off');
       };
+      check();
+      await this.drainRetiredFiles(check);
       check();
       await resolvePlaceholdersBeforeUnbind(this.store, this.adapter, check);
       check();
@@ -310,8 +311,25 @@ export class SyncEngine {
     return () => this.nodeListeners.delete(fn);
   }
 
+  isPlaceholder(path: string): boolean {
+    return this.files?.isPlaceholder(path) === true && (this.localFilesStatus === null ||
+      this.localFilesStatus.placeholders.some((entry) => entry.path === path));
+  }
+
+  private async refreshLocalFiles(): Promise<void> {
+    const files = this.files;
+    if (this.localFilesStatus === null || files === null) return;
+    const snapshot = await files.hydrateStatus();
+    if (this.files !== files || this.localFilesStatus === null) return;
+    this.localFilesStatus = snapshot;
+    for (const id of this.pendingDownloads) {
+      if (!snapshot.placeholders.some((entry) => entry.nodeId === id)) this.pendingDownloads.delete(id);
+    }
+  }
+
   async nodeIdForPath(path: string): Promise<string | null> {
     if (!this.acceptingWork || this.docs === null) {
+      await this.refreshLocalFiles();
       return this.localFilesStatus?.placeholders.find((entry) => entry.path === path)?.nodeId ?? null;
     }
     const nodes = await this.store.nodes();
@@ -349,6 +367,7 @@ export class SyncEngine {
   }
 
   async downloadFile(nodeId: string): Promise<void> {
+    await this.refreshLocalFiles();
     const files = this.files;
     if (!this.acceptingWork && this.localFilesStatus?.placeholders.some((entry) => entry.nodeId === nodeId)) {
       this.pendingDownloads.add(nodeId);
@@ -374,6 +393,7 @@ export class SyncEngine {
   }
 
   async openPlaceholder(path: string): Promise<'downloaded' | 'offline' | 'failed' | null> {
+    await this.refreshLocalFiles();
     const files = this.files;
     const local = this.localFilesStatus?.placeholders.find((entry) => entry.path === path);
     if (!this.acceptingWork && local !== undefined) {
@@ -403,6 +423,13 @@ export class SyncEngine {
     }
   }
 
+  private async drainRetiredFiles(check: () => void = () => undefined): Promise<void> {
+    for (const files of this.retiredFiles) {
+      await persistStoppedOwnership(this.store, files, check);
+      this.retiredFiles.delete(files);
+    }
+  }
+
   private async startNow(
     binding: Binding,
     generation: number,
@@ -410,6 +437,7 @@ export class SyncEngine {
   ): Promise<InitialBindResult> {
     let committed = initial === undefined;
     await this.stopComponents();
+    await this.drainRetiredFiles();
     if (generation !== this.generation) return { committed, connected: false };
     this.filesSummary = null;
     this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
@@ -433,8 +461,9 @@ export class SyncEngine {
         mobileDownloadBytes: DEFAULT_MOBILE_DOWNLOAD_BYTES,
       };
       let tree!: TreeSync;
+      let treeReady = false;
       let files!: FileManager;
-      const nodes = () => tree?.trackedNodes() ?? cachedNodes;
+      const nodes = () => treeReady ? tree.trackedNodes() : cachedNodes;
       const thumbnails = new ThumbnailService({
         api: this.api,
         store: this.store,
@@ -611,6 +640,8 @@ export class SyncEngine {
       await refreshStorage();
       if (generation !== this.generation) return { committed, connected: false };
       await tree.start();
+      treeReady = true;
+      await files.recoverPlaceholderRenames((change) => tree.onLocalChange(change));
       if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined) {
         for await (const progress of applyBinding(initial.plan, {
@@ -846,7 +877,10 @@ export class SyncEngine {
     this.feed?.stop();
     this.tree?.dispose();
     if (!keepLocalAttachments) {
-      this.files?.dispose();
+      if (this.files !== null) {
+        this.retiredFiles.add(this.files);
+        this.files.dispose();
+      }
       this.thumbnails?.dispose();
       this.thumbnails = null;
       this.localFilesStatus = null;
@@ -956,6 +990,7 @@ export class SyncEngine {
     const statusError = lastError ?? documentError ?? this.filesStartError ?? this.storageError ?? undefined;
     const requestedState = state ?? this.status.state;
     const initializationFailed = this.filesStartError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
+    await this.refreshLocalFiles();
     const managerFiles = this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus();
     const tooLarge = new Set(managerFiles.tooLarge);
     for (const record of unsyncable) {

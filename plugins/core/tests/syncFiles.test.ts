@@ -244,6 +244,39 @@ async function placeholderTree() {
 }
 
 describe('FileManager', () => {
+  it('N1 unbind preserves a confirmed user empty file with a failed upload', async () => {
+    const f = await fixture({ local: '' });
+    f.api.startUpload.mockRejectedValue(networkError());
+    await f.manager.start();
+    f.manager.dispose();
+    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
+    expect(await f.vault.readBinary('asset.bin')).toEqual(bytes(''));
+  });
+
+  it('N1 upload entry rejects a queued empty artifact under a new node identity', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    await f.vault.rename('asset.bin', 'renamed.bin');
+    await idle(f.manager);
+    f.manager.dispose();
+    const node = { ...f.nodes.get(FILE)!, id: OTHER, path: 'renamed.bin', name: 'renamed.bin',
+      contentVersionId: null, syncedSha256: null, contentSize: undefined };
+    f.nodes.set(OTHER, node);
+    await f.store.mutate({ putTreeNodes: [node] });
+    await f.store.putTransfer({ nodeId: OTHER, uploadId: null, intentId: '9'.repeat(32),
+      sha256: await sha256Bytes(bytes('')), size: 0, baseVersionId: null, queuedAt: 1 });
+    const manager = f.makeManager();
+    await manager.start();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(await f.store.transfers()).toEqual([]);
+    expect(f.vault.binary('renamed.bin')).toEqual(bytes(''));
+    manager.dispose();
+    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
+    await f.store.clear();
+    expect(await f.vault.stat('renamed.bin')).toBeNull();
+    expect(await f.vault.stat('asset.bin')).toBeNull();
+  });
+
   it.each([true, false])('a large remote file becomes a placeholder on mobile only (mobile=%s)', async (mobile) => {
     const f = await fixture({ remote: 'large', mobile, threshold: 4 });
     await f.manager.start();
@@ -273,7 +306,7 @@ describe('FileManager', () => {
     expect(f.splitOccupied).not.toHaveBeenCalled();
   });
 
-  it('unbind preserves an ambiguous creation artifact in the excluded backup area', async () => {
+  it('S11 unbind deletes a still-empty interrupted creation artifact', async () => {
     const f = await fixture({ local: '', remote: 'large', mobile: true, threshold: 0 });
     await f.baseline('large', { status: 'placeholder-pending' });
     f.manager.dispose();
@@ -281,10 +314,8 @@ describe('FileManager', () => {
     await f.store.clear();
     expect(await f.vault.stat('asset.bin')).toBeNull();
     const saved = (await f.vault.list()).filter((entry) => entry.kind === 'file');
-    expect(saved).toHaveLength(1);
-    expect(saved[0]!.path).toMatch(/^Akashic Records backups\/placeholder-[0-9a-f]{32}\/asset.bin$/);
-    expect(await f.vault.readBinary(saved[0]!.path)).toEqual(bytes(''));
-    expect(f.vault.calls.some((call) => call.method === 'deleteFile')).toBe(false);
+    expect(saved).toEqual([]);
+    expect(f.vault.calls.some((call) => call.method === 'deleteFile')).toBe(true);
   });
 
   it('failed unbind cleanup retains the ownership receipt for retry', async () => {
@@ -684,10 +715,12 @@ describe('FileManager', () => {
       expect(f.api.committed).toEqual([]);
       expect(f.recordCommitted).not.toHaveBeenCalled();
       expect(baselineBeforeNewerDownload).toEqual([{
+        placeholderHistory: ['asset.bin'],
         nodeId: FILE, status: 'synced', pinned: true, versionId: VERSION, sha256: olderHash, seq: 1, ...writtenStat,
       }]);
       expect(await f.store.fileStates()).toEqual([{
         nodeId: FILE, status: 'synced', pinned: true, versionId: OTHER, sha256: content.sha256,
+        placeholderHistory: ['asset.bin'],
         seq: content.seq, ...await f.vault.stat(path),
       }]);
       expect(f.tree.trackedNodes().get(FILE)).toMatchObject({ path, contentVersionId: OTHER, syncedSha256: content.sha256 });
@@ -758,6 +791,7 @@ describe('FileManager', () => {
       expect(f.recordCommitted).not.toHaveBeenCalled();
       expect(await f.store.fileStates()).toEqual([{
         nodeId: FILE, status: 'synced', pinned: true, versionId: OTHER, sha256: content.sha256,
+        placeholderHistory: ['asset.bin'],
         seq: content.seq, ...await f.vault.stat(path),
       }]);
       expect(f.tree.trackedNodes().get(FILE)).toMatchObject({ path, contentVersionId: OTHER });

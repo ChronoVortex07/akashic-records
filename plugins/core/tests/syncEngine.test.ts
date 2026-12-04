@@ -42,6 +42,180 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  async function offlinePlaceholderFixture() {
+    const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 };
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      isMobile: true, mobileDownloadMb: () => 0,
+    });
+    await fixture.vault.writeBinary('scan.pdf', new Uint8Array());
+    await fixture.store.mutate({ putNodes: [{
+      id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
+      path: 'scan.pdf', syncedSha256: content.sha256, contentVersionId: THUMBNAIL_VERSION,
+      contentSeq: 1, contentSize: 6, size: 0, mtime: 0,
+    }] });
+    await fixture.store.putFileState({
+      nodeId: FILE_ID, versionId: THUMBNAIL_VERSION, sha256: content.sha256,
+      size: 6, mtime: 0, pinned: false, status: 'placeholder', placeholderPath: 'scan.pdf',
+    } as Parameters<LocalStore['putFileState']>[0]);
+    const capabilities = fixture.api.capabilities;
+    fixture.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
+    await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
+    return { ...fixture, capabilities };
+  }
+
+  it.each(['rename', 'empty replacement'] as const)(
+    'N2 unbind uses current ownership when %s persistence is still queued', async (change) => {
+      const f = await offlinePlaceholderFixture();
+      if (change === 'rename') {
+        await MemoryVault.prototype.rename.call(f.vault, 'scan.pdf', 'renamed.pdf');
+        f.vault.emit({ type: 'rename', oldPath: 'scan.pdf', path: 'renamed.pdf', kind: 'file' });
+      } else {
+        await f.vault.deleteFile('scan.pdf');
+        await f.vault.writeBinary('scan.pdf', new Uint8Array());
+      }
+      await f.engine.clearBinding();
+      expect(await f.store.fileStates()).toEqual([]);
+      if (change === 'rename') expect(await f.vault.stat('renamed.pdf')).toBeNull();
+      else expect(f.vault.binary('scan.pdf')).toEqual(new Uint8Array());
+    },
+  );
+
+  it('N2 unbind captures an adapter rename that completes after disposal', async () => {
+    const f = await offlinePlaceholderFixture();
+    await f.engine.stop();
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const rename = f.vault.rename.bind(f.vault);
+    vi.spyOn(f.vault, 'rename').mockImplementation(async (from, to) => {
+      entered.resolve();
+      await release.promise;
+      await rename(from, to);
+    });
+    await f.engine.start(binding(f.server)).catch(() => undefined);
+    const moved = f.vault.rename('scan.pdf', 'renamed.pdf').catch(() => undefined);
+    await entered.promise;
+    const clearing = f.engine.clearBinding();
+    release.resolve();
+    await Promise.all([moved, clearing]);
+    expect(await f.vault.stat('renamed.pdf')).toBeNull();
+    expect(await f.store.fileStates()).toEqual([]);
+  });
+
+  it('N3 unbind drains creation initiated by an already-stopped manager', async () => {
+    const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 };
+    const f = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      isMobile: true, mobileDownloadMb: () => 0,
+    });
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const create = f.vault.createEmptyFile.bind(f.vault);
+    vi.spyOn(f.vault, 'createEmptyFile').mockImplementation(async (path) => {
+      entered.resolve();
+      await release.promise;
+      return create(path);
+    });
+    await f.engine.start(binding(f.server));
+    await entered.promise;
+    await f.engine.stop();
+    const cleared = f.engine.clearBinding();
+    // Observe whether clear overtakes the outstanding filesystem operation.
+    const clearStore = vi.spyOn(f.store, 'clear');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const clearedEarly = clearStore.mock.calls.length > 0;
+    release.resolve();
+    await cleared;
+    expect(clearedEarly).toBe(false);
+    expect(await f.vault.stat('scan.pdf')).toBeNull();
+    expect(await f.store.fileStates()).toEqual([]);
+  });
+
+  it('N4 recovered crash artifacts are deleted before unbind drops their exclusion', async () => {
+    const f = await offlinePlaceholderFixture();
+    await f.engine.stop();
+    const [state] = await f.store.fileStates();
+    await f.store.putFileState({ ...state!, status: 'placeholder-pending' });
+    f.api.capabilities = f.capabilities;
+    await f.engine.start(binding(f.server));
+    await waitForAsync(async () => (await f.store.unsyncable()).some((row) => row.reason === 'preserved-local'), 'crash artifact was not recovered');
+    await f.engine.clearBinding();
+    expect((await f.vault.list()).filter((entry) => entry.kind === 'file' && entry.path.endsWith('.pdf'))).toEqual([]);
+    await f.engine.start(binding(f.server));
+    await waitForAsync(async () => (await f.store.fileStates()).some((row) => row.status === 'placeholder'), 'rebind incomplete');
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it('N6 authoritative membership includes a placeholder during an existing download', async () => {
+    const f = await offlinePlaceholderFixture();
+    f.api.capabilities = f.capabilities;
+    await f.engine.onResume();
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    f.api.downloadRange = vi.fn(async () => {
+      entered.resolve();
+      await release.promise;
+      return new TextEncoder().encode('remote');
+    });
+    const downloading = f.engine.downloadFile(FILE_ID);
+    await entered.promise;
+    await waitFor(() => f.engine.badgeFor('scan.pdf')?.badge === 'transferring', 'download did not start');
+    const placeholderDuringTransfer = f.engine.isPlaceholder('scan.pdf');
+    const opening = f.engine.openPlaceholder('scan.pdf');
+    release.resolve();
+    await downloading;
+    expect(placeholderDuringTransfer).toBe(true);
+    expect(await opening).toBe('downloaded');
+    expect(f.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('remote'));
+  });
+
+  it.each(['replace', 'fill'] as const)('N7 offline ownership changes invalidate snapshot and open intent (%s)', async (change) => {
+    const f = await offlinePlaceholderFixture();
+    expect(await f.engine.openPlaceholder('scan.pdf')).toBe('offline');
+    if (change === 'replace') await f.vault.deleteFile('scan.pdf');
+    await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('user bytes'));
+    expect(await f.engine.openPlaceholder('scan.pdf')).toBeNull();
+    await waitFor(() => f.engine.getStatus().files.placeholders.length === 0, 'stale offline placeholder');
+    expect(f.engine.badgeFor('scan.pdf')?.badge).not.toBe('not-downloaded');
+    expect(await f.engine.nodeIdForPath('scan.pdf')).toBeNull();
+    expect((f.engine as unknown as { pendingDownloads: Set<string> }).pendingDownloads.size).toBe(0);
+  });
+
+  it.each([false, true])('N8 a cold offline placeholder rename reconnects as the same node without an empty upload (hold=%s)', async (hold) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await offlinePlaceholderFixture();
+    await MemoryVault.prototype.rename.call(f.vault, 'scan.pdf', 'renamed.pdf');
+    f.vault.emit({ type: 'rename', oldPath: 'scan.pdf', path: 'renamed.pdf', kind: 'file' });
+    await waitForAsync(async () => (await f.store.fileStates()).some((row) =>
+      (row as { placeholderPath?: string }).placeholderPath === 'renamed.pdf'), 'rename receipt missing');
+    let remote = { ...fileNodeView(), content: { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 } };
+    const applyOps = vi.fn<SyncEngineApi['applyOps']>(async (_vaultId, operations) => {
+      if (hold) throw new SyncApiError('network', 'hold queued ops');
+      return { results: operations.map((op) => {
+        const node = op.type === 'create'
+          ? { ...fileNodeView(), id: op.node_id, name: op.name!, content: null }
+          : { ...remote, name: op.name!, revision: remote.revision + 1 };
+        if (op.node_id === FILE_ID) remote = { ...remote, name: node.name, revision: node.revision };
+        return { op_id: op.op_id, status: 'ok', node };
+      }) };
+    });
+    f.api.getTree = async () => ({ seq: 1, nodes: [nodeView(), remote] });
+    f.api.applyOps = applyOps;
+    f.api.capabilities = f.capabilities;
+    await f.engine.onResume();
+    await waitFor(() => applyOps.mock.calls.length > 0, 'rename was not sent');
+    expect(applyOps.mock.calls.flatMap(([, ops]) => ops).every((op) => op.type === 'rename' && op.node_id === FILE_ID)).toBe(true);
+    if (hold) expect((await f.store.queued()).map((op) => ({ type: op.type, node_id: op.node_id })))
+      .toEqual([{ type: 'rename', node_id: FILE_ID }]);
+    else {
+      await waitForAsync(async () => (await f.store.fileStates()).some((row) => row.status === 'placeholder'), 'reconnect reconciliation incomplete');
+      await (f.engine as unknown as { files: FileManager }).files.settled();
+      expect(await f.store.queued()).toEqual([]);
+    }
+    expect((await f.store.nodes()).filter((node) => node.kind === 'file')).toMatchObject([{ id: FILE_ID, path: 'renamed.pdf' }]);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
   it.each(['pending', 'missing', 'filled', 'other-path', 'unowned'] as const)(
     'offline hydration does not expose an invalid placeholder (%s) or mutate its ownership', async (kind) => {
       const fixture = await makeFixture({ isMobile: true, mobileDownloadMb: () => 0 });

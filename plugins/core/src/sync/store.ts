@@ -68,6 +68,7 @@ export interface DeferredRemote {
 }
 
 export interface UnsyncableRecord {
+  placeholderArtifact?: boolean;
   path: string;
   reason: string;
   nodeId: string;

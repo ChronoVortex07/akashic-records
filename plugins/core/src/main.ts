@@ -439,11 +439,11 @@ export default class AkashicRecordsPlugin extends Plugin {
   private routePlaceholderOpen(file: TFile): void {
     const engine = this.syncEngine;
     if (engine === null) return;
-    const leaf = this.app.workspace.activeLeaf;
+    const leaf = this.app.workspace.getMostRecentLeaf();
     if (leaf == null || !this.leafStillShows(leaf, file)) return;
     const previous = this.placeholderOpenViews.get(leaf);
     if (previous !== undefined && previous.file !== file) this.clearPlaceholderOpenView(leaf);
-    if (engine.badgeFor(file.path)?.badge !== 'not-downloaded') return;
+    if (!engine.isPlaceholder(file.path)) return;
     this.pendingPlaceholderOpens.delete(leaf);
     void this.openPlaceholderInLeaf(engine, file, leaf, false).catch(() => undefined);
   }
@@ -456,7 +456,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   ): Promise<void> {
     if (this.syncEngine !== engine || !this.leafStillShows(leaf, file)) return;
     this.pendingPlaceholderOpens.delete(leaf);
-    if (engine.badgeFor?.(file.path)?.badge === 'not-downloaded') {
+    if (engine.isPlaceholder(file.path)) {
       this.renderPlaceholderOpenCard(file, leaf, 'downloading', () => {
         void this.openPlaceholderInLeaf(engine, file, leaf, true).catch(() => undefined);
       });
@@ -470,7 +470,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     }
     if (result === null) {
       this.pendingPlaceholderOpens.delete(leaf);
-      if (reopenIfAlreadyDownloaded && engine.badgeFor?.(file.path)?.badge !== 'not-downloaded') {
+      if (reopenIfAlreadyDownloaded && !engine.isPlaceholder(file.path)) {
         await this.reloadPlaceholderViewer(engine, leaf, file);
       }
       return;

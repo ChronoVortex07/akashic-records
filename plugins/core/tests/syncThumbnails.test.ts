@@ -136,6 +136,20 @@ async function commitThumbnail(
 }
 
 describe('ThumbnailService', () => {
+  it.each(['archive.zip', 'audio.MP3', 'extensionless'])(
+    'N5 unsupported %s avoids source reads and rendering on commit and backfill', async (path) => {
+      const f = await fixture({ nodes: [node(FILE, path, VERSION)], states: [state(FILE, VERSION)] });
+      await commitThumbnail(f, FILE, OTHER_VERSION, path);
+      expect(f.readBinary).not.toHaveBeenCalled();
+      f.service.startBackfill();
+      await vi.waitFor(() => { f.clock.advance(0); expect(f.fileStates).toHaveBeenCalled(); });
+      // A supported sentinel queued after backfill proves the scheduler has drained it.
+      await commitThumbnail(f, OTHER, THIRD_VERSION, 'sentinel.png');
+      expect(f.readBinary.mock.calls).toEqual([['sentinel.png']]);
+      expect(f.renderer.render).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('post-commit rendering uses a verified snapshot even if the path is replaced during rendering', async () => {
     let disk = JPEG.slice();
     const entered = deferred<void>();

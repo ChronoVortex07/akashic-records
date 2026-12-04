@@ -2,7 +2,7 @@ import type { Clock } from '../client/connection';
 import type { SyncApi } from './api';
 import { sha256Bytes } from './hash';
 import { thumbnailType, type ThumbnailType } from './imageType';
-import type { ThumbnailRenderer, ThumbnailResult } from './thumbnailRenderer';
+import { supportsThumbnail, type ThumbnailRenderer, type ThumbnailResult } from './thumbnailRenderer';
 import type { FileState, LocalNode, LocalStore, ThumbnailRecord } from './store';
 
 const MAX_THUMBNAIL_BYTES = 49_152;
@@ -149,7 +149,7 @@ export class ThumbnailService {
   }
 
   private async renderVersion(nodeId: string, versionId: string, path: string, sha256: string): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || !supportsThumbnail(extensionOf(path))) return;
     // Read only inside the serial job; queued commits retain descriptors, never source buffers.
     const bytes = await this.deps.readBinary(path);
     if (this.disposed || await sha256Bytes(bytes) !== sha256 || this.disposed) return;
@@ -268,14 +268,14 @@ export class ThumbnailService {
   }
 }
 
-function renderInput(path: string, bytes: Uint8Array): Parameters<ThumbnailRenderer['render']>[0] {
+function extensionOf(path: string): string {
   const name = path.split('/').at(-1) ?? path;
   const dot = name.lastIndexOf('.');
-  return {
-    path,
-    bytes,
-    extension: dot < 0 ? '' : name.slice(dot + 1).toLocaleLowerCase('en-US'),
-  };
+  return dot < 0 ? '' : name.slice(dot + 1).toLocaleLowerCase('en-US');
+}
+
+function renderInput(path: string, bytes: Uint8Array): Parameters<ThumbnailRenderer['render']>[0] {
+  return { path, bytes, extension: extensionOf(path) };
 }
 
 function validRenderedThumbnail(thumbnail: ThumbnailResult | null): thumbnail is ThumbnailResult {
