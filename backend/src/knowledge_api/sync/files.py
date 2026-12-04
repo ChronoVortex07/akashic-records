@@ -406,49 +406,85 @@ class FileService:
         data: bytes,
         content_type: str,
     ) -> bool:
-        del session_id  # Thumbnails are intentionally not audited or announced.
+        with self._db.connect() as conn:
+            conn.execute("BEGIN")
+            sha256 = self._version(conn, node_id, version_id)["sha256"]
+        return self.put_content_thumbnail(
+            user_id, session_id, node_id, sha256, data, content_type
+        )
+
+    def put_content_thumbnail(
+        self,
+        user_id: str,
+        session_id: str,
+        node_id: str,
+        sha256: str,
+        data: bytes,
+        content_type: str,
+    ) -> bool:
+        del session_id  # Thumbnails are intentionally not audited.
         stored_sha256: str | None = None
+        sequence: int | None = None
+        vault_id: str | None = None
         try:
             with self._db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 node = self._require_file(conn, user_id, node_id, Permission.WRITE)
-                self._version(conn, node_id, version_id)
+                referenced = conn.execute(
+                    """SELECT 1 FROM versions
+                       WHERE node_id = ? AND kind = 'file' AND sha256 = ?
+                       UNION ALL
+                       SELECT 1 FROM uploads
+                       WHERE node_id = ? AND sha256 = ?
+                         AND status IN ('open', 'committing')
+                       LIMIT 1""",
+                    (node_id, sha256, node_id, sha256),
+                ).fetchone()
+                if referenced is None:
+                    raise NotVisible()
                 if conn.execute(
-                    "SELECT 1 FROM thumbnails WHERE version_id = ?",
-                    (version_id,),
+                    """SELECT 1 FROM thumbnails
+                       WHERE node_id = ? AND content_sha256 = ?""",
+                    (node_id, sha256),
                 ).fetchone() is not None:
                     return False
                 if not self._valid_thumbnail(data, content_type):
                     raise InvalidThumbnail()
 
                 owner = quota.vault_owner(conn, node["vault_id"])
-                sha256 = hashlib.sha256(data).hexdigest()
-                already_held = quota.holds_blob(conn, owner, sha256)
+                thumbnail_sha256 = hashlib.sha256(data).hexdigest()
+                already_held = quota.holds_blob(conn, owner, thumbnail_sha256)
                 quota.recompute(conn, owner)
                 if not already_held:
                     quota.require_room(conn, owner, len(data))
 
                 stored_sha256 = self._blobs.put(data)
-                if stored_sha256 != sha256:
+                if stored_sha256 != thumbnail_sha256:
                     raise RuntimeError("blob store returned the wrong content address")
                 now = format_utc(self._clock.now())
                 conn.execute(
                     "INSERT OR IGNORE INTO blobs(sha256, size, created_at) VALUES (?, ?, ?)",
-                    (sha256, len(data), now),
+                    (thumbnail_sha256, len(data), now),
                 )
                 conn.execute(
-                    """INSERT INTO thumbnails(version_id, sha256, size, created_at)
-                       VALUES (?, ?, ?, ?)""",
-                    (version_id, sha256, len(data), now),
+                    """INSERT INTO thumbnails
+                       (node_id, content_sha256, sha256, size, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (node_id, sha256, stored_sha256, len(data), now),
                 )
                 quota.recompute(conn, owner)
-            return True
+                sequence = self._publish_if_visible(conn, node, sha256)
+                vault_id = node["vault_id"]
         except BaseException:
             if stored_sha256 is not None:
                 with self._db.connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     self._delete_untracked_blob(conn, stored_sha256)
             raise
+        if sequence is not None:
+            assert vault_id is not None
+            self._notifier.publish(vault_id, sequence)
+        return True
 
     def get_thumbnail(
         self,
@@ -458,11 +494,22 @@ class FileService:
     ) -> bytes:
         with self._db.connect() as conn:
             conn.execute("BEGIN")
+            sha256 = self._version(conn, node_id, version_id)["sha256"]
+        return self.get_content_thumbnail(user_id, node_id, sha256)
+
+    def get_content_thumbnail(
+        self,
+        user_id: str,
+        node_id: str,
+        sha256: str,
+    ) -> bytes:
+        with self._db.connect() as conn:
+            conn.execute("BEGIN")
             self._require_file(conn, user_id, node_id, Permission.READ)
-            self._version(conn, node_id, version_id)
             thumbnail = conn.execute(
-                "SELECT sha256 FROM thumbnails WHERE version_id = ?",
-                (version_id,),
+                """SELECT sha256 FROM thumbnails
+                   WHERE node_id = ? AND content_sha256 = ?""",
+                (node_id, sha256),
             ).fetchone()
             if thumbnail is None:
                 raise NotVisible()
@@ -697,6 +744,36 @@ class FileService:
                 target_id=node["id"], details={"size": size},
             )
         return self._result(conn, node, version_id, replaced_id), sequence
+
+    def _publish_if_visible(
+        self,
+        conn: sqlite3.Connection,
+        node: sqlite3.Row,
+        sha256: str,
+    ) -> int | None:
+        current = conn.execute(
+            """SELECT 1 FROM versions
+               WHERE id = ? AND node_id = ? AND kind = 'file' AND sha256 = ?""",
+            (node["current_version_id"], node["id"], sha256),
+        ).fetchone()
+        incoming = None
+        if node["current_version_id"] is None:
+            incoming = conn.execute(
+                """SELECT 1 FROM uploads
+                   WHERE node_id = ? AND sha256 = ?
+                     AND status IN ('open', 'committing')
+                   LIMIT 1""",
+                (node["id"], sha256),
+            ).fetchone()
+        if current is None and incoming is None:
+            return None
+        return write_event(
+            conn,
+            node["vault_id"],
+            node["id"],
+            "node.upsert",
+            format_utc(self._clock.now()),
+        )
 
     @staticmethod
     def _mark_committed(conn: sqlite3.Connection, upload_id: str, result: CommitResult, now: str) -> None:

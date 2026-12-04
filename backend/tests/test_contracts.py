@@ -188,6 +188,8 @@ def test_attachment_openapi_exposes_all_public_routes_and_raw_binary_bodies() ->
         ("post", "/v2/files/{node_id}/versions/{version_id}/restore"),
         ("put", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
         ("get", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
+        ("put", "/v2/files/{node_id}/thumbnails/{sha256}"),
+        ("get", "/v2/files/{node_id}/thumbnails/{sha256}"),
     }
     assert {
         (method, path)
@@ -222,6 +224,9 @@ def test_attachment_openapi_exposes_all_public_routes_and_raw_binary_bodies() ->
             "image/webp": {"schema": {"type": "string", "format": "binary"}},
         },
     }
+    assert document["paths"][
+        "/v2/files/{node_id}/thumbnails/{sha256}"
+    ]["put"]["requestBody"] == thumbnail["requestBody"]
 
 
 def test_tree_op_conditionals_make_operation_fields_non_null() -> None:

@@ -120,6 +120,24 @@ def run_maintenance(
             quota.recompute(conn, row["owner_id"])
 
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """DELETE FROM thumbnails
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM versions AS v
+                   WHERE v.node_id = thumbnails.node_id
+                     AND v.kind = 'file'
+                     AND v.sha256 = thumbnails.content_sha256
+               )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM uploads AS u
+                   WHERE u.node_id = thumbnails.node_id
+                     AND u.sha256 = thumbnails.content_sha256
+                     AND u.status IN ('open', 'committing')
+               )"""
+        )
+
+    with db.connect() as conn:
         rows = conn.execute(
             """SELECT b.sha256 FROM blobs AS b
                WHERE NOT EXISTS (

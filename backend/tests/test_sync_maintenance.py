@@ -31,6 +31,7 @@ VAULT_ID = "10" * 16
 NOTE_ID = "30" * 16
 SECOND_NOTE_ID = "31" * 16
 FILE_ID = "32" * 16
+SECOND_FILE_ID = "33" * 16
 SESSION_ID = "40" * 16
 
 
@@ -281,16 +282,18 @@ def _insert_version(
 
 def _insert_thumbnail(
     database: Database,
-    version_id: str,
+    node_id: str,
+    content_sha256: str,
     sha256: str,
     size: int,
     created_at: str,
 ) -> None:
     with database.connect() as conn:
         conn.execute(
-            """INSERT INTO thumbnails(version_id, sha256, size, created_at)
-               VALUES (?, ?, ?, ?)""",
-            (version_id, sha256, size, created_at),
+            """INSERT INTO thumbnails
+               (node_id, content_sha256, sha256, size, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (node_id, content_sha256, sha256, size, created_at),
         )
 
 
@@ -572,7 +575,8 @@ def test_blob_referenced_only_by_a_thumbnail_survives_gc(
     )
     _insert_thumbnail(
         database,
-        "thumbnail-version",
+        FILE_ID,
+        file_sha256,
         thumbnail_sha256,
         len(thumbnail),
         created_at,
@@ -618,7 +622,8 @@ def test_thumbnail_deleted_with_its_version(
     )
     _insert_thumbnail(
         database,
-        "purged-thumbnail-version",
+        FILE_ID,
+        file_sha256,
         thumbnail_sha256,
         len(thumbnail),
         created_at,
@@ -662,7 +667,8 @@ def test_physical_orphan_discovery_treats_thumbnail_reference_as_live(
     )
     _insert_thumbnail(
         database,
-        "physical-thumbnail-version",
+        FILE_ID,
+        file_sha256,
         thumbnail_sha256,
         len(thumbnail),
         created_at,
@@ -714,6 +720,83 @@ def test_expired_upload_deletes_staging_and_releases_reservation(
         ).fetchone()[0] == 0
     assert staging.ids() == set()
     assert report.uploads_expired == 1
+
+
+def test_unreferenced_thumbnail_rows_and_blobs_are_collected(
+    database: Database,
+    tmp_path: Path,
+    clock: FakeClock,
+    settings: Settings,
+) -> None:
+    _setup_account(database, clock)
+    _insert_file(database, clock, FILE_ID)
+    _insert_file(database, clock, SECOND_FILE_ID)
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    staging = StagingStore(tmp_path / "staging")
+    files = _file_service(database, blobs, staging, clock, settings)
+    cancelled_data = b"cancelled upload"
+    expired_data = b"expired upload"
+    cancelled = files.start_upload(
+        OWNER_ID,
+        SESSION_ID,
+        VAULT_ID,
+        FILE_ID,
+        hashlib.sha256(cancelled_data).hexdigest(),
+        len(cancelled_data),
+        None,
+        "aa" * 16,
+    )
+    expired = files.start_upload(
+        OWNER_ID,
+        SESSION_ID,
+        VAULT_ID,
+        SECOND_FILE_ID,
+        hashlib.sha256(expired_data).hexdigest(),
+        len(expired_data),
+        None,
+        "bb" * 16,
+    )
+    cancelled_thumbnail = b"\xff\xd8\xffcancelled"
+    expired_thumbnail = b"\xff\xd8\xffexpired"
+    assert files.put_content_thumbnail(
+        OWNER_ID,
+        SESSION_ID,
+        FILE_ID,
+        hashlib.sha256(cancelled_data).hexdigest(),
+        cancelled_thumbnail,
+        "image/jpeg",
+    )
+    assert files.put_content_thumbnail(
+        OWNER_ID,
+        SESSION_ID,
+        SECOND_FILE_ID,
+        hashlib.sha256(expired_data).hexdigest(),
+        expired_thumbnail,
+        "image/jpeg",
+    )
+
+    assert cancelled.upload_id is not None
+    assert expired.upload_id is not None
+    files.cancel_upload(OWNER_ID, SESSION_ID, cancelled.upload_id)
+    clock.advance(24 * 60 * 60 + 1)
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM thumbnails").fetchone()[0] == 2
+
+    report = run_maintenance(database, blobs, clock, files=files)
+
+    thumbnail_sha256s = (
+        hashlib.sha256(cancelled_thumbnail).hexdigest(),
+        hashlib.sha256(expired_thumbnail).hexdigest(),
+    )
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM thumbnails").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM blobs WHERE sha256 IN (?, ?)",
+            thumbnail_sha256s,
+        ).fetchone()[0] == 0
+    assert all(not blobs._path(sha256).exists() for sha256 in thumbnail_sha256s)
+    assert report.uploads_expired == 1
+    assert report.blobs_deleted == 2
 
 
 def test_orphan_staging_files_are_deleted(

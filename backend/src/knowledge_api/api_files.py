@@ -558,6 +558,63 @@ def build_file_router(
         )
 
     @router.put(
+        "/files/{node_id}/thumbnails/{sha256}",
+        response_class=Response,
+        tags=["v2-files"],
+        dependencies=[*authenticated, Depends(thumbnail_put_rate_limit)],
+        openapi_extra=_thumbnail_request_body(),
+    )
+    async def put_content_thumbnail(
+        node_id: str,
+        sha256: str,
+        request: Request,
+    ) -> Response:
+        content_type = request.headers.get("content-type", "")
+        content_type = content_type.split(";", 1)[0].strip().lower()
+        data = await request.body()
+        await _service_call(
+            request,
+            request.app.state.files.put_content_thumbnail,
+            request.state.user.id,
+            request.state.device_session.id,
+            node_id,
+            sha256,
+            data,
+            content_type,
+        )
+        return Response(status_code=200)
+
+    @router.get(
+        "/files/{node_id}/thumbnails/{sha256}",
+        response_class=Response,
+        responses={
+            200: {
+                "description": "Opaque thumbnail bytes",
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                },
+            }
+        },
+        tags=["v2-files"],
+        dependencies=[*authenticated, Depends(thumbnail_get_rate_limit)],
+    )
+    async def get_content_thumbnail(
+        node_id: str,
+        sha256: str,
+        request: Request,
+    ) -> Response:
+        data = await _service_call(
+            request,
+            request.app.state.files.get_content_thumbnail,
+            request.state.user.id,
+            node_id,
+            sha256,
+        )
+        return Response(content=data, status_code=200, headers=_DOWNLOAD_HEADERS)
+
+    @router.put(
         "/files/{node_id}/versions/{version_id}/thumbnail",
         response_class=Response,
         tags=["v2-files"],

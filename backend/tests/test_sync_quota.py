@@ -164,18 +164,17 @@ def test_thumbnail_counts_in_quota_once(quota_database: Database) -> None:
         _insert_node(conn, _id(5), VAULT_ID)
         _insert_version(conn, _id(104), _id(4), file_sha256, 41)
         _insert_version(conn, _id(105), _id(5), file_sha256, 41)
-        _insert_version(conn, _id(106), _id(5), file_sha256, 41)
         conn.execute(
             "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 7, ?)",
             (thumbnail_sha256, NOW),
         )
         conn.executemany(
-            """INSERT INTO thumbnails(version_id, sha256, size, created_at)
-               VALUES (?, ?, ?, ?)""",
+            """INSERT INTO thumbnails
+               (node_id, content_sha256, sha256, size, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
             (
-                (_id(104), file_sha256, 41, NOW),
-                (_id(105), thumbnail_sha256, 7, NOW),
-                (_id(106), thumbnail_sha256, 7, NOW),
+                (_id(4), file_sha256, thumbnail_sha256, 7, NOW),
+                (_id(5), file_sha256, thumbnail_sha256, 7, NOW),
             ),
         )
 

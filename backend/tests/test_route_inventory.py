@@ -33,6 +33,8 @@ FILE_ROUTES = {
     ("POST", "/v2/files/{node_id}/versions/{version_id}/restore"),
     ("PUT", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
     ("GET", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
+    ("PUT", "/v2/files/{node_id}/thumbnails/{sha256}"),
+    ("GET", "/v2/files/{node_id}/thumbnails/{sha256}"),
 }
 
 

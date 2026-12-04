@@ -48,8 +48,7 @@ def holds_blob(conn: sqlite3.Connection, owner_id: str, sha256: str) -> bool:
                UNION ALL
                SELECT thumbnail.sha256
                FROM thumbnails AS thumbnail
-               JOIN versions AS version ON version.id = thumbnail.version_id
-               JOIN nodes AS node ON node.id = version.node_id
+               JOIN nodes AS node ON node.id = thumbnail.node_id
                JOIN vaults AS vault ON vault.id = node.vault_id
                WHERE vault.owner_id = ?
            ) AS reference
@@ -75,8 +74,7 @@ def recompute(conn: sqlite3.Connection, owner_id: str) -> int:
                UNION
                SELECT thumbnail.sha256
                FROM thumbnails AS thumbnail
-               JOIN versions AS version ON version.id = thumbnail.version_id
-               JOIN nodes AS node ON node.id = version.node_id
+               JOIN nodes AS node ON node.id = thumbnail.node_id
                JOIN vaults AS vault ON vault.id = node.vault_id
                WHERE vault.owner_id = ?
            )""",

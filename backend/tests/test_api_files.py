@@ -353,9 +353,16 @@ def test_piece_route_gets_60_second_timeout(file_case: FileCase) -> None:
     assert middleware._timeout_for("/v2/storage") == 5.0
 
 
-def test_thumbnail_put_body_limit_is_exact(file_case: FileCase) -> None:
+@pytest.mark.parametrize("route_shape", ["content", "version"])
+def test_thumbnail_put_body_limit_is_exact(
+    file_case: FileCase, route_shape: str
+) -> None:
     version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
-    path = f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    path = (
+        f"/v2/files/{FILE_ID}/thumbnails/{version.node.content.sha256}"
+        if route_shape == "content"
+        else f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    )
     accepted_body = b"\xff\xd8\xff" + b"x" * (THUMBNAIL_BODY_LIMIT - 3)
 
     accepted = file_case.client.put(
@@ -374,9 +381,16 @@ def test_thumbnail_put_body_limit_is_exact(file_case: FileCase) -> None:
     assert str(THUMBNAIL_BODY_LIMIT) in error["message"]
 
 
-def test_thumbnail_get_has_download_headers(file_case: FileCase) -> None:
+@pytest.mark.parametrize("route_shape", ["content", "version"])
+def test_thumbnail_get_has_download_headers(
+    file_case: FileCase, route_shape: str
+) -> None:
     version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
-    path = f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    path = (
+        f"/v2/files/{FILE_ID}/thumbnails/{version.node.content.sha256}"
+        if route_shape == "content"
+        else f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    )
 
     uploaded = file_case.client.put(
         path,
@@ -410,14 +424,21 @@ def test_thumbnail_get_has_download_headers(file_case: FileCase) -> None:
         ("image/jpeg", b"<html>active content</html>"),
     ],
 )
+@pytest.mark.parametrize("route_shape", ["content", "version"])
 def test_thumbnail_invalid_type_and_bytes_map_to_validation_failed(
     file_case: FileCase,
     content_type: str,
     data: bytes,
+    route_shape: str,
 ) -> None:
     version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
+    path = (
+        f"/v2/files/{FILE_ID}/thumbnails/{version.node.content.sha256}"
+        if route_shape == "content"
+        else f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    )
     response = file_case.client.put(
-        f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail",
+        path,
         headers={**file_case.headers, "Content-Type": content_type},
         content=data,
     )
@@ -425,9 +446,16 @@ def test_thumbnail_invalid_type_and_bytes_map_to_validation_failed(
     _error(response, 422, "validation_failed")
 
 
-def test_thumbnail_routes_rate_limited_and_guarded(file_case: FileCase) -> None:
+@pytest.mark.parametrize("route_shape", ["content", "version"])
+def test_thumbnail_routes_rate_limited_and_guarded(
+    file_case: FileCase, route_shape: str
+) -> None:
     version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
-    path = f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    path = (
+        f"/v2/files/{FILE_ID}/thumbnails/{version.node.content.sha256}"
+        if route_shape == "content"
+        else f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+    )
     owner_headers = {**file_case.headers, "Content-Type": "image/jpeg"}
     other_headers = {
         **_auth(file_case.other_token),
@@ -461,6 +489,29 @@ def test_thumbnail_routes_rate_limited_and_guarded(file_case: FileCase) -> None:
         (f"sync-thumbnail-put:{sid}", 120, 60),
         (f"sync-thumbnail-get:{sid}", 600, 60),
     ]
+
+
+def test_version_thumbnail_routes_alias_content(file_case: FileCase) -> None:
+    version = _direct_upload(file_case, FILE_ID, b"thumbnail source")
+    content_path = f"/v2/files/{FILE_ID}/thumbnails/{version.node.content.sha256}"
+    version_path = f"/v2/files/{FILE_ID}/versions/{version.version_id}/thumbnail"
+
+    stored = file_case.client.put(
+        content_path,
+        headers={**file_case.headers, "Content-Type": "image/jpeg"},
+        content=JPEG,
+    )
+    downloaded = file_case.client.get(version_path, headers=file_case.headers)
+    repeated = file_case.client.put(
+        version_path,
+        headers={**file_case.headers, "Content-Type": "image/webp"},
+        content=b"RIFF\x0f\x00\x00\x00WEBPthumbnail-webp",
+    )
+
+    assert stored.status_code == 200
+    assert downloaded.status_code == 200 and downloaded.content == JPEG
+    assert repeated.status_code == 200
+    assert file_case.client.get(content_path, headers=file_case.headers).content == JPEG
 
 
 def test_piece_client_disconnect_is_not_an_error(
@@ -849,6 +900,12 @@ def test_download_checks_read_permission(file_case: FileCase) -> None:
             {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
         ),
         ("GET", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail", {}),
+        (
+            "PUT",
+            f"/v2/files/{UNKNOWN_ID}/thumbnails/{'a' * 64}",
+            {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
+        ),
+        ("GET", f"/v2/files/{UNKNOWN_ID}/thumbnails/{'a' * 64}", {}),
     ],
 )
 def test_every_file_route_requires_authentication(
@@ -886,6 +943,12 @@ def test_every_file_route_requires_authentication(
             {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
         ),
         ("GET", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail", {}),
+        (
+            "PUT",
+            f"/v2/files/{UNKNOWN_ID}/thumbnails/{'a' * 64}",
+            {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
+        ),
+        ("GET", f"/v2/files/{UNKNOWN_ID}/thumbnails/{'a' * 64}", {}),
     ],
 )
 def test_file_route_rate_limits_return_429(
@@ -942,6 +1005,12 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
             {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
         ),
         ("GET", f"/v2/files/{UNKNOWN_ID}/versions/{UNKNOWN_ID}/thumbnail", {}),
+        (
+            "PUT",
+            f"/v2/files/{UNKNOWN_ID}/thumbnails/{'a' * 64}",
+            {"headers": {"Content-Type": "image/jpeg"}, "content": JPEG},
+        ),
+        ("GET", f"/v2/files/{UNKNOWN_ID}/thumbnails/{'a' * 64}", {}),
     ]
     for method, path, kwargs in requests:
         headers = {**file_case.headers, **kwargs.pop("headers", {})}
@@ -957,6 +1026,8 @@ def test_file_rate_limit_policies_use_exact_per_session_values(
         (f"sync-commit:{sid}", 120, 60),
         (f"sync-content:{sid}", 600, 60),
         (f"sync-file-restore:{sid}", 30, 60),
+        (f"sync-thumbnail-put:{sid}", 120, 60),
+        (f"sync-thumbnail-get:{sid}", 600, 60),
         (f"sync-thumbnail-put:{sid}", 120, 60),
         (f"sync-thumbnail-get:{sid}", 600, 60),
     ]

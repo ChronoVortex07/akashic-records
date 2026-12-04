@@ -408,29 +408,141 @@ def test_read_range_checks_permission_and_version(h):
         h.files.list_versions(OTHER, NODE)
 
 
-def test_thumbnail_round_trip_jpeg_and_webp(h):
+def test_content_thumbnail_round_trip(h):
     jpeg_version = h.commit(b"jpeg source", node=NODE)
     webp_version = h.commit(b"webp source", node=SECOND)
-    published_before = list(h.notifier.published)
     content_sequences = (
         h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,)),
         h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (SECOND,)),
     )
 
-    assert h.files.put_thumbnail(
-        OWNER, SESSION, NODE, jpeg_version.version_id, JPEG, "image/jpeg"
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, jpeg_version.node.content.sha256, JPEG, "image/jpeg"
     ) is True
-    assert h.files.put_thumbnail(
-        OWNER, SESSION, SECOND, webp_version.version_id, WEBP, "image/webp"
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, SECOND, webp_version.node.content.sha256, WEBP, "image/webp"
     ) is True
 
-    assert h.files.get_thumbnail(OWNER, NODE, jpeg_version.version_id) == JPEG
-    assert h.files.get_thumbnail(OWNER, SECOND, webp_version.version_id) == WEBP
-    assert h.notifier.published == published_before
+    assert h.files.get_content_thumbnail(
+        OWNER, NODE, jpeg_version.node.content.sha256
+    ) == JPEG
+    assert h.files.get_content_thumbnail(
+        OWNER, SECOND, webp_version.node.content.sha256
+    ) == WEBP
     assert (
         h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,)),
         h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (SECOND,)),
     ) == content_sequences
+
+
+def test_thumbnail_accepted_for_open_upload_before_commit(h):
+    data = b"incoming content"
+    started = h.start(data)
+
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, digest(data), JPEG, "image/jpeg"
+    ) is True
+    assert h.files.get_content_thumbnail(OWNER, NODE, digest(data)) == JPEG
+    assert h.scalar("SELECT status FROM uploads WHERE id = ?", (started.upload_id,)) == "open"
+
+
+def test_thumbnail_for_unreferenced_content_is_refused(h):
+    sha256 = digest(b"not a version or upload")
+
+    with pytest.raises(NotVisible):
+        h.files.put_content_thumbnail(
+            OWNER, SESSION, NODE, sha256, JPEG, "image/jpeg"
+        )
+
+    assert h.scalar("SELECT count(*) FROM thumbnails") == 0
+    assert h.scalar("SELECT count(*) FROM blobs") == 0
+
+
+def test_upload_thumbnail_becomes_the_version_thumbnail(h):
+    data = b"preview first"
+    h.start(data)
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, digest(data), JPEG, "image/jpeg"
+    ) is True
+
+    result = h.files.commit_upload(OWNER, SESSION, h.stage(data))
+
+    assert h.files.get_thumbnail(OWNER, NODE, result.version_id) == JPEG
+    assert h.files.get_content_thumbnail(OWNER, NODE, digest(data)) == JPEG
+    assert h.scalar("SELECT count(*) FROM thumbnails") == 1
+
+
+def test_restored_version_keeps_its_thumbnail(h):
+    first = h.commit(b"first")
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, first.node.content.sha256, JPEG, "image/jpeg"
+    ) is True
+    h.commit(b"second", base=first.version_id)
+
+    restored = h.files.restore_version(OWNER, SESSION, NODE, first.version_id)
+
+    assert restored.content.sha256 == first.node.content.sha256
+    assert h.files.get_thumbnail(OWNER, NODE, restored.content.version_id) == JPEG
+    assert h.scalar("SELECT count(*) FROM thumbnails") == 1
+
+
+def test_version_thumbnail_methods_alias_content(h):
+    version = h.commit(b"aliased content")
+    sha256 = version.node.content.sha256
+
+    assert h.files.put_thumbnail(
+        OWNER, SESSION, NODE, version.version_id, JPEG, "image/jpeg"
+    ) is True
+    assert h.files.get_content_thumbnail(OWNER, NODE, sha256) == JPEG
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, sha256, WEBP, "image/webp"
+    ) is False
+    assert h.files.get_thumbnail(OWNER, NODE, version.version_id) == JPEG
+
+
+def test_thumbnail_store_announces_current_and_incoming_only(h):
+    older = h.commit(b"older")
+    current = h.commit(b"current", base=older.version_id)
+    incoming_data = b"incoming"
+    h.start(incoming_data, node=SECOND)
+    before_sequence = h.scalar(
+        "SELECT sequence FROM vault_feed_state WHERE vault_id = ?", (VAULT,)
+    )
+    published_before = len(h.notifier.published)
+    content_sequences = {
+        NODE: h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,)),
+        SECOND: h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (SECOND,)),
+    }
+
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, current.node.content.sha256, JPEG, "image/jpeg"
+    ) is True
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, SECOND, digest(incoming_data), WEBP, "image/webp"
+    ) is True
+    assert h.files.put_content_thumbnail(
+        OWNER, SESSION, NODE, older.node.content.sha256, WEBP, "image/webp"
+    ) is True
+
+    with h.db.connect() as conn:
+        events = conn.execute(
+            """SELECT seq, node_id, kind FROM feed_events
+               WHERE vault_id = ? AND seq > ? ORDER BY seq""",
+            (VAULT, before_sequence),
+        ).fetchall()
+    assert [tuple(row) for row in events] == [
+        (before_sequence + 1, NODE, "node.upsert"),
+        (before_sequence + 2, SECOND, "node.upsert"),
+    ]
+    assert h.notifier.published[published_before:] == [
+        (VAULT, before_sequence + 1),
+        (VAULT, before_sequence + 2),
+    ]
+    assert h.notifier.rows_were_committed[published_before:] == [True, True]
+    assert {
+        NODE: h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (NODE,)),
+        SECOND: h.scalar("SELECT content_seq FROM nodes WHERE id = ?", (SECOND,)),
+    } == content_sequences
 
 
 @pytest.mark.parametrize(
