@@ -147,13 +147,21 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
   bytes); (3) an in-place edit made during the milliseconds of post-download verification is kept as a local-only copy
   beside the file instead of uploading; plus 2B's parked delegated-acknowledgement item.
 
-## Milestone 2B.2 (preview first) — built on branch, not merged or deployed
+## Milestone 2B.2 (preview first) — implementation in progress on branch, not merged or deployed
 
-- **Built on branch `m2b2-preview-first`; not merged or deployed.** New first-version uploads are announced before
-  their pieces finish. Other devices receive ordinary `node.upsert` events with `incoming` progress, create an
-  exactly 0-byte plugin-owned placeholder on desktop as well as mobile, and show uploading/waiting state in the
-  explorer, preview card and open view. At commit, desktop downloads immediately; Android and iPad retain the 20 MiB
-  threshold and pin/open behavior. No uncommitted attachment bytes are served.
+- **Tasks 1–7 and 10 are committed and reviewed on branch `m2b2-preview-first`; Task 8 (incoming UI) and Task 9
+  (two-device e2e) are in progress.** The milestone is not yet complete, merged or deployed.
+- The committed Tasks 1–7 provide the server and plugin foundations: new first-version uploads are announced before
+  their pieces finish; other devices receive ordinary `node.upsert` events with `incoming` progress and create an
+  exactly 0-byte plugin-owned placeholder on desktop as well as mobile. At commit, desktop downloads immediately;
+  Android and iPad retain the 20 MiB threshold and pin/open behavior. No uncommitted attachment bytes are served.
+- Task 8 is planned to add the incoming-file UI in the explorer, preview card and open view: uploading/waiting status,
+  progress and thumbnail updates, the "Opens when the upload finishes" state, transition to the committed file, and
+  cleanup when an incoming file disappears. This UI must not be treated as implemented until Task 8 is complete and
+  reviewed.
+- Task 9 is planned to validate the preview-first flow across two devices, including pre-piece placeholders and
+  thumbnails, desktop and mobile commit behavior, mid-upload deletion, server-held bytes, and the 0.4.0-beta.2
+  version-route compatibility case.
 - Thumbnails are keyed by `(node, content SHA-256)` and can arrive before commit. The new content routes coexist with
   the 2B.1 per-version aliases, and thumbnail availability is announced with the existing feed kind without changing
   `content.seq`. A 0.4.0-beta.2 client ignores the additive fields and still sees the file at commit. Schema 6 re-keys
@@ -166,9 +174,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
   `.superpowers/sdd/2026-12-04-m2b2-preview-first/progress.md`. The approved design and plan are under
   `docs/superpowers/specs/2026-12-04-m2b2-preview-first-design.md` and
   `docs/superpowers/plans/2026-12-04-m2b2-preview-first.md`.
-- **Next:** final review, merge, owner-approved backup and schema-6 deployment, publish beta `0.4.0-beta.3`, then run
-  the Android + iPad deployment/device check in `docs/test-matrix.md` §8. Windows and iPhone remain skipped by owner
-  ruling.
+- **Next, in order:** Task 8 → Task 9 → `scripts/check.sh` → final review → merge → owner-approved backup-first deploy
+  (schema 6) → publish beta `0.4.0-beta.3` → owner device check in `docs/test-matrix.md` §8. Windows and iPhone remain
+  skipped by owner ruling. Track the live state in
+  `.superpowers/sdd/2026-12-04-m2b2-preview-first/progress.md`.
 
 ## Next steps
 
