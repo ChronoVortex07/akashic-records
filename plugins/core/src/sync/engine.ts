@@ -10,6 +10,7 @@ import { formatBytes } from '../ui/format';
 import type { VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
+import { ByteBudget } from './byteBudget';
 import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
 import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileNotice, type FilesApi, type FilesStatus } from './files';
@@ -62,7 +63,7 @@ export interface InitialBindResult {
 }
 
 export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi,
-  Pick<SyncApi, 'putContentThumbnail' | 'getContentThumbnail'> {
+  Pick<SyncApi, 'putContentThumbnail' | 'getContentThumbnail' | 'putVersionThumbnail' | 'getVersionThumbnail'> {
   capabilities(): Promise<CapabilitiesV2>;
 }
 
@@ -332,6 +333,10 @@ export class SyncEngine {
     return () => this.nodeListeners.delete(fn);
   }
 
+  isDownloaded(path: string, nodeId: string): boolean {
+    return this.files?.isDownloaded(path, nodeId) === true;
+  }
+
   isPlaceholder(path: string): boolean {
     return this.files?.isPlaceholder(path) === true && (this.localFilesStatus === null ||
       [...this.localFilesStatus.placeholders, ...this.localFilesStatus.incoming].some((entry) => entry.path === path));
@@ -487,8 +492,13 @@ export class SyncEngine {
       let tree!: TreeSync;
       let treeReady = false;
       let files!: FileManager;
+      let pendingCreates = 0;
+      let createsSettled: Promise<void> | null = null;
+      let finishCreates: () => void = () => undefined;
       const nodes = () => treeReady ? tree.trackedNodes() : cachedNodes;
+      const byteBudget = new ByteBudget();
       const thumbnails = new ThumbnailService({
+        byteBudget,
         api: this.api,
         store: this.store,
         renderer: this.createThumbnailRenderer(),
@@ -598,6 +608,8 @@ export class SyncEngine {
           this.api.downloadRange(nodeId, versionId, start, end),
       };
       files = new FileManager({
+        byteBudget,
+        localCreatesPending: () => createsSettled,
         api: filesApi,
         store: this.store,
         adapter: this.adapter,
@@ -687,7 +699,11 @@ export class SyncEngine {
 
       this.offVault = this.adapter.onChange((change) => {
         if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return;
-        void this.queueChange(async () => {
+        const creating = change.type === 'create';
+        if (creating && pendingCreates++ === 0) {
+          createsSettled = new Promise<void>((resolve) => { finishCreates = resolve; });
+        }
+        const changing = this.queueChange(async () => {
           const activeTree = this.tree;
           const activeDocs = this.docs;
           const activeFiles = this.files;
@@ -713,6 +729,12 @@ export class SyncEngine {
           await this.reconcileOpenNotes();
           await this.refreshStatus();
         });
+        if (creating) {
+          const finished = () => {
+            if (--pendingCreates === 0) { createsSettled = null; finishCreates(); }
+          };
+          void changing.then(finished, finished);
+        }
       });
       if (this.openNotes !== undefined) {
         this.offOpenNotes = this.openNotes.onChange(() => {

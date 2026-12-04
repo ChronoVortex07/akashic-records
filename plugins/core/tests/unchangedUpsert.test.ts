@@ -2,6 +2,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { StorageInfo } from '../src/sync/contract';
+import { ByteBudget } from '../src/sync/byteBudget';
 import { FileManager, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
 import { openLocalStore, type LocalNode } from '../src/sync/store';
@@ -62,6 +63,7 @@ describe('unchanged node upserts', () => {
       downloadRange: vi.fn<FilesApi['downloadRange']>(),
     } satisfies FilesApi;
     const manager = new FileManager({
+      byteBudget: new ByteBudget(),
       api,
       store,
       adapter: vault,

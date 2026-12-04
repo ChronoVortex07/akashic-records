@@ -380,6 +380,8 @@ function apiFor(server: TestServer): SyncEngineApi {
     downloadRange: async () => new Uint8Array(),
     putContentThumbnail: async () => undefined,
     getContentThumbnail: async () => null,
+    putVersionThumbnail: async () => undefined,
+    getVersionThumbnail: async () => null,
   };
 }
 

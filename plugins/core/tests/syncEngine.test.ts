@@ -1157,6 +1157,50 @@ describe('SyncEngine lifecycle', () => {
     expect(storage.mock.calls.length).toBeLessThanOrEqual(3);
   });
 
+  it('live creates announce the whole admitted batch before pieces despite a delayed tree acknowledgement', async () => {
+    const acknowledged = deferred<void>();
+    const releaseAck = deferred<void>();
+    const releasePiece = deferred<void>();
+    const clock = new FakeClock();
+    const announced: string[] = [];
+    const fixture = await makeFixture({ clock,
+      applyOps: async (_server, _vault, operations) => {
+        const results = operations.map((operation) => {
+          if (operation.type !== 'create') throw new Error('expected create');
+          return { op_id: operation.op_id, status: 'ok' as const, node: {
+            id: operation.node_id, name: operation.name!, parent_id: operation.parent_id ?? null, kind: operation.kind!,
+            revision: 1, text_sha256: null, content: null,
+          } };
+        });
+        if (results[0]?.node.name === 'first.bin') { acknowledged.resolve(); await releaseAck.promise; }
+        return { results };
+      },
+      startUpload: async (_vault, request) => {
+        if (!announced.includes(request.node_id)) announced.push(request.node_id);
+        return { status: 'open', upload_id: request.node_id, missing: [0], piece_bytes: 32 * 1024 * 1024, result: null };
+      },
+    });
+    fixture.api.putPiece = vi.fn(async () => { await releasePiece.promise; throw new SyncApiError('network', 'held'); });
+    await fixture.engine.start(binding(fixture.server));
+    await fixture.vault.writeBinary('first.bin', new Uint8Array(4));
+    await fixture.vault.writeBinary('second.bin', new Uint8Array(21 * 1024 * 1024));
+    fixture.vault.emit({ type: 'create', path: 'first.bin', kind: 'file' });
+    fixture.vault.emit({ type: 'create', path: 'second.bin', kind: 'file' });
+    try {
+      await acknowledged.promise;
+      await waitFor(() => announced.length === 1, 'first file was not announced');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(fixture.api.putPiece).not.toHaveBeenCalled();
+      releaseAck.resolve();
+      await waitFor(() => vi.mocked(fixture.api.putPiece).mock.calls.length === 1, 'batch never started sending');
+      expect(announced).toHaveLength(2);
+      expect(await fixture.store.transfers()).toHaveLength(2);
+    } finally {
+      releaseAck.resolve(); releasePiece.resolve(); clock.advance(1_000);
+      await fixture.engine.stop();
+    }
+  });
+
   it('wires afterAnnounce to render and upload by content while an attachment waits to send', async () => {
     const release = deferred<void>();
     const clock = new FakeClock();
@@ -1862,6 +1906,8 @@ function apiFor(server: TestServer): SyncEngineApi {
     downloadRange: vi.fn(async () => new Uint8Array()),
     putContentThumbnail: vi.fn(async () => undefined),
     getContentThumbnail: vi.fn(async () => null),
+    putVersionThumbnail: vi.fn(async () => undefined),
+    getVersionThumbnail: vi.fn(async () => null),
   };
 }
 

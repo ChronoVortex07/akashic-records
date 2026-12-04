@@ -7,6 +7,10 @@ import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { SyncEngine } from '../src/sync/engine';
+import { FileManager, type FilesApi } from '../src/sync/files';
+import { ByteBudget } from '../src/sync/byteBudget';
+import { sha256Bytes } from '../src/sync/hash';
+import { MemoryVault } from './memoryVault';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
@@ -360,6 +364,70 @@ describe('plugin account wiring', () => {
     plugin.syncEngine = null;
   });
 
+  it('real FileManager automatic incoming download reloads the native viewer without a committed placeholder entry', async () => {
+    const { Window } = await import('happy-dom');
+    const { app, plugin, workspaceHandlers, setActiveFile } = setup();
+    await plugin.onload();
+    const browser = new Window();
+    const file = { path: 'manual.pdf', name: 'manual.pdf', stat: { size: 0 } };
+    const contentEl = browser.document.createElement('div') as unknown as HTMLElement;
+    const onLoadFile = vi.fn(async () => undefined);
+    const leaf = { view: { file, contentEl, onLoadFile } };
+    Object.assign(app.workspace, { getMostRecentLeaf: () => leaf });
+    setActiveFile(file);
+    const id = '3'.repeat(32);
+    const data = new Uint8Array([1, 2, 3, 4]);
+    const sha256 = await sha256Bytes(data);
+    const nodes = new Map<string, LocalNode>([[id, {
+      id, path: file.path, name: file.name, parentId: null, kind: 'file', revision: 1,
+      syncedSha256: null, contentVersionId: null, size: 0, mtime: 0,
+      incoming: { sha256, size: data.length, received: 0, deviceName: 'Phone', thumbnail: false },
+    }]]);
+    const store = await syncStore.openLocalStore('viewer-incoming', new IDBFactory());
+    const adapter = new MemoryVault();
+    const api: FilesApi = {
+      storage: async () => ({ used_bytes: 0, quota_bytes: 1000, max_file_bytes: 1000, piece_bytes: 4, mobile_download_bytes: 20 }),
+      startUpload: async () => { throw new Error('unexpected upload'); },
+      putPiece: async () => { throw new Error('unexpected upload'); },
+      commitUpload: async () => { throw new Error('unexpected upload'); },
+      cancelUpload: async () => undefined, cancelUploadIntent: async () => undefined,
+      downloadRange: async () => data,
+    };
+    const ui = plugin as unknown as { notDownloadedIndex: { update(entries: unknown[]): void }; refreshPlaceholderOpenViews(): void };
+    const manager = new FileManager({
+      api, store, adapter, nodes: () => nodes, byteBudget: new ByteBudget(),
+      splitOccupied: async () => { throw new Error('unexpected split'); }, recordCommitted: async () => undefined,
+      afterAnnounce: () => undefined, afterCommit: () => undefined, prefetchThumbnail: () => undefined, thumbnailSignal: () => undefined,
+      vaultId: '5'.repeat(32), isMobile: false, downloadThreshold: () => 20, maxFileBytes: () => 1000, pieceBytes: () => 4,
+      onNotice: () => undefined, clock: new FakeClock(), onStatus: () => {
+        const status = manager.status();
+        expect(status.placeholders).toEqual([]);
+        ui.notDownloadedIndex.update(status.incoming.map((entry) => ({ ...entry, versionId: null,
+          incoming: { deviceName: entry.deviceName, percent: 0, waiting: false } })));
+        ui.refreshPlaceholderOpenViews();
+      },
+    });
+    plugin.syncEngine = {
+      openPlaceholder: () => manager.openPlaceholder(id), isPlaceholder: (path: string) => manager.isPlaceholder(path),
+      isDownloaded: (path: string, nodeId: string) => manager.isDownloaded(path, nodeId),
+      thumbnailFor: async () => null,
+    } as unknown as SyncEngine;
+    try {
+      await manager.start();
+      workspaceHandlers.get('file-open')?.(file);
+      await flush();
+      expect(contentEl.textContent).toContain('Opens when the upload finishes');
+      nodes.set(id, { ...nodes.get(id)!, incoming: null, contentVersionId: '4'.repeat(32),
+        syncedSha256: sha256, contentSize: data.length, contentSeq: 1 });
+      await manager.fileContentChanged(id);
+      await manager.settled();
+      await flush();
+      expect(await store.fileStates()).toMatchObject([{ status: 'synced' }]);
+      expect(onLoadFile).toHaveBeenCalledExactlyOnceWith(file);
+      expect(contentEl.querySelector('.akashic-preview-card')).toBeNull();
+    } finally { manager.dispose(); store.close(); plugin.syncEngine = null; }
+  });
+
   it('open view of an incoming file that disappears', async () => {
     const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
@@ -384,6 +452,7 @@ describe('plugin account wiring', () => {
     plugin.syncEngine = {
       openPlaceholder,
       isPlaceholder: () => placeholder,
+      isDownloaded: () => false,
       thumbnailFor: async () => null,
     } as unknown as SyncEngine;
 

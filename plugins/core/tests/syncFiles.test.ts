@@ -2,6 +2,8 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SyncApiError } from '../src/sync/api';
+import { ByteBudget } from '../src/sync/byteBudget';
+import { ThumbnailService } from '../src/sync/thumbnails';
 import type { CommitResponse, FileContent, StartUploadRequest, StartUploadResponse, StorageInfo } from '../src/sync/contract';
 import { FileManager, resolvePlaceholdersBeforeUnbind, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
@@ -164,6 +166,8 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   const thumbnailSignal = vi.fn((_node: LocalNode) => undefined);
   const onStatus = vi.fn();
   const deps = {
+    byteBudget: new ByteBudget(),
+    localCreatesPending: (): Promise<void> | null => null,
     api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
     afterCommit, afterAnnounce, prefetchThumbnail, thumbnailSignal,
     isMobile: options.mobile ?? false, downloadThreshold: () => options.threshold ?? 20_971_520,
@@ -343,7 +347,7 @@ describe('FileManager', () => {
           await idle(f.manager);
         }
         const attempts = f.api.startUpload.mock.calls.filter(([, request]) => request.node_id === OTHER);
-        expect(attempts).toHaveLength(2);
+        expect(attempts).toHaveLength(3); // Retried at the freed slot, then resumed by the sender.
         expect(attempts[1]![1].intent_id).toBe(attempts[0]![1].intent_id);
         expect(f.api.committed.map(({ request }) => request.node_id)).toEqual([FILE, OTHER]);
       },
@@ -353,19 +357,84 @@ describe('FileManager', () => {
       const f = await fixture({ local: 'first' });
       for (let i = 2; i <= 10; i++) await addLocal(f, i.toString(16).repeat(32), `${i}.bin`, `file-${i}`);
       const gates = holdUploadPieces(f.api);
+      const secondFile = deferred<void>();
+      const resumeSecond = deferred<void>();
+      const put = f.api.putPiece.getMockImplementation()!;
+      f.api.putPiece.mockImplementation(async (...args) => {
+        if (f.api.uploads.get(args[0])?.request.node_id === OTHER) {
+          secondFile.resolve();
+          await resumeSecond.promise;
+        }
+        return put(...args);
+      });
       const starting = f.manager.start();
       try {
         await waitFor(() => f.api.putPiece.mock.calls.length === 1);
         expect(f.api.uploads.size).toBe(8);
         expect(await f.store.transfers()).toHaveLength(10);
         expect(f.afterAnnounce).toHaveBeenCalledTimes(8);
+        gates.first.resolve();
+        gates.second.resolve();
+        await secondFile.promise;
+        expect(f.api.uploads.size).toBe(8);
+        expect(f.afterAnnounce.mock.calls.map(([id]) => id)).toContain('9'.repeat(32));
       } finally {
+        resumeSecond.resolve();
         gates.first.resolve();
         gates.second.resolve();
         await starting;
       }
       expect(f.api.committed).toHaveLength(10);
       expect(f.afterAnnounce).toHaveBeenCalledTimes(10);
+      expect(await f.store.transfers()).toEqual([]);
+    });
+
+    it('a transient first announcement failure cannot strand eight later reservations', async () => {
+      const f = await fixture({ local: 'first' });
+      for (let i = 2; i <= 9; i++) await addLocal(f, i.toString(16).repeat(32), `${i}.bin`, `file-${i}`);
+      f.api.startUpload.mockRejectedValueOnce(networkError());
+      await f.manager.start();
+      f.clock.advance(60_000);
+      await idle(f.manager);
+      expect(f.api.committed.map(({ request }) => request.node_id)).toEqual(
+        Array.from({ length: 9 }, (_, i) => (i + 1).toString(16).repeat(32)),
+      );
+      expect(f.api.uploads.size).toBe(0);
+      expect(await f.store.transfers()).toEqual([]);
+    });
+
+    it.each(['cancel', 'checkpoint'] as const)('recovered reservations release a later slot durably across a failed %s', async (boundary) => {
+      const f = await fixture({ local: 'first' });
+      for (let i = 1; i <= 9; i++) {
+        const id = i.toString(16).repeat(32);
+        const path = i === 1 ? 'asset.bin' : `${i}.bin`;
+        if (i > 1) await addLocal(f, id, path, `file-${i}`);
+        const data = await f.vault.readBinary(path);
+        const request = { node_id: id, intent_id: (i + 10).toString(16).padStart(32, '0'),
+          sha256: await sha256Bytes(data), size: data.length, base_version_id: null };
+        const uploadId = i === 1 ? null : (await f.api.startUpload(VAULT, request)).upload_id;
+        await f.store.putTransfer({ nodeId: id, uploadId, intentId: request.intent_id, sha256: request.sha256,
+          size: data.length, baseVersionId: null, queuedAt: i });
+      }
+      const last = (await f.store.transfers()).find((entry) => entry.nodeId === '9'.repeat(32))!;
+      if (boundary === 'cancel') f.api.cancelUploadIntent.mockRejectedValueOnce(networkError());
+      else {
+        const put = f.store.putTransfer.bind(f.store);
+        vi.spyOn(f.store, 'putTransfer').mockImplementationOnce(async (transfer) => {
+          if (transfer.nodeId === last.nodeId && transfer.uploadId === null) throw networkError();
+          await put(transfer);
+        });
+      }
+      await f.manager.start();
+      expect((await f.store.transfers()).find((entry) => entry.nodeId === last.nodeId)).toEqual(last);
+      f.manager.dispose();
+      const restarted = f.makeManager();
+      await restarted.start();
+      expect(f.api.cancelUploadIntent).toHaveBeenCalledWith(last.intentId);
+      expect(f.api.committed.map(({ request }) => request.node_id)).toEqual(
+        Array.from({ length: 9 }, (_, i) => (i + 1).toString(16).repeat(32)),
+      );
+      expect(f.api.committed.at(-1)?.request.intent_id).not.toBe(last.intentId);
       expect(await f.store.transfers()).toEqual([]);
     });
 
@@ -596,6 +665,27 @@ describe('FileManager', () => {
       expect(f.vault.binary('asset.bin')).toEqual(bytes('sender'));
       expect(f.api.committed.map((entry) => entry.data)).toEqual([bytes('receiver'), bytes('sender')]);
     }
+  });
+
+  it('recovery never acknowledges receiver bytes against an abandoned incoming hash', async () => {
+    const f = await fixture();
+    await f.incoming('receiver');
+    vi.spyOn(f.vault, 'createEmptyFile').mockRejectedValueOnce(new Error('interrupted create'));
+    await expect(f.manager.start()).rejects.toThrow('interrupted create');
+    expect(await f.store.fileStates()).toMatchObject([{
+      status: 'placeholder-pending', versionId: null, incoming: true,
+    }]);
+    f.manager.dispose();
+    await f.vault.writeBinary('asset.bin', bytes('receiver'));
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, incoming: null });
+    const restarted = f.makeManager();
+    await restarted.start();
+    expect(f.api.committed.map((entry) => entry.data)).toEqual([bytes('receiver')]);
+    await f.remote('later remote');
+    await restarted.fileContentChanged(FILE);
+    await idle(restarted);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('later remote'));
+    expect(f.api.committed[0]?.data).toEqual(bytes('receiver'));
   });
 
   it('a commit during incoming cleanup keeps the open pin and downloads', async () => {
@@ -2562,12 +2652,127 @@ describe('FileManager', () => {
     expect(f.api.committed.map((entry) => entry.request.node_id)).toEqual([FILE, OTHER]);
   });
 
+  it('thumbnail rendering retains the shared twenty MiB source budget between upload pieces', async () => {
+    const f = await fixture({ local: 'abcdefgh' });
+    const size = 20 * 1024 * 1024;
+    await f.vault.writeBinary('thumb.png', new Uint8Array(size));
+    const rendering = deferred<void>();
+    const rendered = deferred<void>();
+    const service = new ThumbnailService({
+      ...f.deps, fileStates: () => f.store.fileStates(),
+      api: { putContentThumbnail: async () => undefined, getContentThumbnail: async () => null,
+        putVersionThumbnail: async () => undefined, getVersionThumbnail: async () => null },
+      readBinary: (path) => f.vault.readBinary(path), stat: (path) => f.vault.stat(path),
+      renderer: { render: async () => { rendering.resolve(); await rendered.promise; return null; } },
+    });
+    const gates = holdUploadPieces(f.api);
+    const read = vi.spyOn(f.vault, 'readBinary');
+    await f.manager.fileCreatedLocally(FILE);
+    await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+    const thumbnail = service.afterAnnounce('5'.repeat(32), 'a'.repeat(64), 'thumb.png', (await f.vault.stat('thumb.png'))!);
+    f.clock.advance(0);
+    await rendering.promise;
+    try {
+      f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'other.bin' });
+      await f.vault.writeBinary('other.bin', new Uint8Array(size));
+      await f.manager.fileCreatedLocally(OTHER);
+      gates.first.resolve();
+      await waitFor(() => f.api.putPiece.mock.calls.length === 2);
+      expect(read).not.toHaveBeenCalledWith('other.bin');
+    } finally {
+      rendered.resolve();
+      await thumbnail;
+      service.dispose();
+      const commit = f.api.commitUpload.getMockImplementation()!;
+      f.api.commitUpload.mockImplementationOnce(async (...args) => {
+        const result = await commit(...args); f.api.info.piece_bytes = size; return result;
+      });
+      gates.first.resolve(); gates.second.resolve();
+      await idle(f.manager);
+    }
+    expect(f.api.committed.map((entry) => entry.request.node_id)).toEqual([FILE, OTHER]);
+  });
+
+  it.each(['fallback', 'backfill'] as const)('oversized thumbnail %s waits for the active download buffer', async (mode) => {
+    const f = await fixture({ remote: 'x' });
+    const size = 40 * 1024 * 1024;
+    const payload = new Uint8Array(size);
+    f.api.contents.set(VERSION, payload);
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, contentSize: size, syncedSha256: await sha256Bytes(payload) });
+    f.api.info.piece_bytes = size;
+    const source = new Uint8Array(21 * 1024 * 1024);
+    const hash = await sha256Bytes(source);
+    await f.vault.writeBinary('thumb.png', source);
+    f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'thumb.png', syncedSha256: hash,
+      contentSize: source.length, contentThumbnail: false });
+    await f.store.putFileState({ nodeId: OTHER, versionId: VERSION, sha256: hash,
+      ...(await f.vault.stat('thumb.png'))!, pinned: false, status: 'synced' });
+    const hold = deferred<void>();
+    const download = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementation(async (...args) => { await hold.promise; return download(...args); });
+    const rendered = vi.fn(async () => null);
+    const read = vi.spyOn(f.vault, 'readBinary');
+    const service = new ThumbnailService({
+      ...f.deps, fileStates: () => f.store.fileStates(),
+      api: { putContentThumbnail: async () => undefined, getContentThumbnail: async () => null,
+        putVersionThumbnail: async () => undefined, getVersionThumbnail: async () => null },
+      readBinary: (path) => f.vault.readBinary(path), stat: (path) => f.vault.stat(path), renderer: { render: rendered },
+    });
+    await f.manager.fileContentChanged(FILE);
+    await waitFor(() => f.api.downloadRange.mock.calls.length === 1);
+    if (mode === 'fallback') void service.afterCommit(OTHER, hash, 'thumb.png');
+    else service.startBackfill();
+    try {
+      for (let i = 0; i < 10; i++) { f.clock.advance(0); await new Promise((resolve) => setTimeout(resolve, 5)); }
+      expect(read).not.toHaveBeenCalledWith('thumb.png');
+    } finally { hold.resolve(); await idle(f.manager); }
+    await waitFor(() => { f.clock.advance(0); return rendered.mock.calls.length === 1; });
+    service.dispose();
+  });
+
+  it('a grown destination releases the download buffer before reading and preserving its bytes', async () => {
+    const f = await fixture({ local: 'old', remote: 'remote' });
+    await f.baseline('old', { versionId: 'b'.repeat(32) });
+    const size = 21 * 1024 * 1024;
+    f.api.info.piece_bytes = size;
+    const hold = deferred<void>();
+    const get = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementationOnce(async (...args) => { await hold.promise; return get(...args); });
+    const read = f.vault.readBinary.bind(f.vault);
+    const held: boolean[] = [];
+    vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path) => {
+      if ((await f.vault.stat(path))?.size === size) held.push(
+        (f.manager as unknown as { downloadBufferHeld: boolean }).downloadBufferHeld,
+      );
+      return read(path);
+    });
+    await f.manager.fileContentChanged(FILE);
+    await waitFor(() => f.api.downloadRange.mock.calls.length === 1);
+    await f.vault.writeBinary('asset.bin', new Uint8Array(size));
+    hold.resolve();
+    await idle(f.manager);
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.every((value) => value === false)).toBe(true);
+    expect(f.api.committed.at(-1)?.data.length).toBe(size);
+    expect(f.vault.binary('asset.bin')?.length).toBe(size);
+  });
+
   it('a large local file created during an upload waits for it', async () => {
     const f = await fixture({ local: 'abcdefgh' });
     const gates = holdUploadPieces(f.api);
     const read = vi.spyOn(f.vault, 'readBinary');
     const large = '5'.repeat(32);
     const later = '6'.repeat(32);
+    const nextStarted = deferred<void>();
+    const resumeNext = deferred<void>();
+    const put = f.api.putPiece.getMockImplementation()!;
+    f.api.putPiece.mockImplementation(async (...args) => {
+      if (f.api.uploads.get(args[0])?.request.node_id === OTHER) {
+        nextStarted.resolve();
+        await resumeNext.promise;
+      }
+      return put(...args);
+    });
     await f.manager.fileCreatedLocally(FILE);
     try {
       await waitFor(() => f.api.putPiece.mock.calls.length === 1);
@@ -2594,6 +2799,12 @@ describe('FileManager', () => {
       });
       gates.first.resolve();
       gates.second.resolve();
+      await nextStarted.promise;
+      try {
+        expect(read).toHaveBeenCalledWith('large.bin');
+        expect(read).toHaveBeenCalledWith('later.bin');
+        expect(f.afterAnnounce.mock.calls.map(([id]) => id)).toEqual([FILE, OTHER, large, later]);
+      } finally { resumeNext.resolve(); }
       await idle(f.manager);
     }
     expect(f.api.committed.map((entry) => entry.request.node_id)).toEqual([FILE, OTHER, large, later]);
@@ -2756,6 +2967,60 @@ describe('FileManager', () => {
       gates.second.resolve();
       await idle(f.manager);
     }
+  });
+
+  it.each([
+    ['up', 'edit'], ['up', 'rename'], ['down', 'edit'], ['down', 'rename'],
+  ] as const)('active %s replays an independent %s while its node survives', async (direction, change) => {
+    const f = await fixture({ local: direction === 'up' ? 'abcdefgh' : 'baseline',
+      ...(direction === 'down' ? { remote: 'abcdefgh' } : {}) });
+    if (direction === 'down') await f.baseline('baseline', { versionId: 'b'.repeat(32) });
+    const release = deferred<void>();
+    if (direction === 'up') {
+      const put = f.api.putPiece.getMockImplementation()!;
+      f.api.putPiece.mockImplementationOnce(async (...args) => { await release.promise; return put(...args); });
+      await f.manager.fileCreatedLocally(FILE);
+    } else {
+      const get = f.api.downloadRange.getMockImplementation()!;
+      f.api.downloadRange.mockImplementationOnce(async (...args) => { await release.promise; return get(...args); });
+      await f.manager.fileContentChanged(FILE);
+    }
+    const queue = f.manager as unknown as { hooks: Array<{ nodeId: string; kind: string }> };
+    try {
+      await waitFor(() => (direction === 'up' ? f.api.putPiece : f.api.downloadRange).mock.calls.length === 1);
+      if (change === 'edit') await f.vault.writeBinary('asset.bin', bytes('edited!!'));
+      else {
+        await f.vault.rename('asset.bin', 'renamed.bin');
+        f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path: 'renamed.bin' });
+      }
+      await f.manager.localChanged(FILE);
+      expect(queue.hooks).toContainEqual({ nodeId: FILE, kind: 'local' });
+      expect(f.nodes.has(FILE)).toBe(true);
+    } finally { release.resolve(); await idle(f.manager); }
+    const path = change === 'rename' ? 'renamed.bin' : 'asset.bin';
+    expect(queue.hooks).toEqual([]);
+    expect(f.nodes.get(FILE)?.path).toBe(path);
+    expect(await f.vault.readBinary(path)).toEqual(bytes(change === 'edit' ? 'edited!!' : 'abcdefgh'));
+    expect(await f.store.fileStates()).toMatchObject([{ nodeId: FILE, status: 'synced' }]);
+    if (change === 'edit' || direction === 'up') expect(f.api.committed.at(-1)?.data)
+      .toEqual(bytes(change === 'edit' ? 'edited!!' : 'abcdefgh'));
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+  });
+
+  it('local batch admission times out when its completion awaits remote removal', async () => {
+    const f = await fixture({ local: 'abcdefgh' });
+    const batch = deferred<void>();
+    f.deps.localCreatesPending = () => batch.promise;
+    await f.manager.fileCreatedLocally(FILE);
+    await waitFor(() => f.api.startUpload.mock.calls.length === 1);
+    const removing = f.manager.beforeRemoteRemoval(FILE).then(() => batch.resolve());
+    f.clock.advance(999);
+    expect(f.api.putPiece).not.toHaveBeenCalled();
+    f.clock.advance(1);
+    await removing;
+    await idle(f.manager);
+    expect(f.api.committed).toHaveLength(1);
+    expect(f.clock.timers.size).toBe(0);
   });
 
   it('no nested drain while interleaving', async () => {

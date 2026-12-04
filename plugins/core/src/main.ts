@@ -88,6 +88,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private filesSummaryNoticeShown = false;
   private readonly pendingPlaceholderOpens = new Map<WorkspaceLeaf, { engine: SyncEngine; file: TFile }>();
   private readonly placeholderOpenViews = new Map<WorkspaceLeaf, {
+    reloading?: boolean;
     file: TFile;
     nodeId: string | null;
     sha256: string | null;
@@ -468,8 +469,12 @@ export default class AkashicRecordsPlugin extends Plugin {
         void this.openPlaceholderInLeaf(engine, file, leaf, true).catch(() => undefined);
       });
     }
+    const openedCard = this.placeholderOpenViews.get(leaf);
     const result = await engine.openPlaceholder(file.path);
     if (this.syncEngine !== engine || !this.leafStillShows(leaf, file)) return;
+    // Automatic completion can reload and clear this card while pinning/opening
+    // is still awaiting FileManager's serial queue.
+    if (openedCard !== undefined && this.placeholderOpenViews.get(leaf) !== openedCard) return;
     if (result === 'downloaded') {
       this.pendingPlaceholderOpens.delete(leaf);
       await this.reloadPlaceholderViewer(engine, leaf, file);
@@ -546,12 +551,18 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.clearPlaceholderOpenView(leaf);
         continue;
       }
+      if (owned.reloading) continue;
       const match = this.notDownloadedIndex.atPath(owned.file.path);
       if (owned.state === 'incoming' && match?.state !== 'incoming') {
         if (match === null) {
           // Tree state can lose `incoming` one refresh before FileManager exposes
           // either the committed placeholder or the completed removal.
           if (this.syncEngine?.isPlaceholder(owned.file.path) === true) continue;
+          if (owned.nodeId !== null && this.syncEngine?.isDownloaded(owned.file.path, owned.nodeId)) {
+            owned.state = 'downloading';
+            void this.reloadPlaceholderViewer(this.syncEngine, leaf, owned.file).catch(() => undefined);
+            continue;
+          }
           this.clearPlaceholderOpenView(leaf);
           continue;
         }
@@ -575,10 +586,14 @@ export default class AkashicRecordsPlugin extends Plugin {
   private async reloadPlaceholderViewer(engine: SyncEngine, leaf: WorkspaceLeaf, file: TFile): Promise<void> {
     const view = leaf.view as FileView;
     if (this.syncEngine !== engine || !this.leafStillShows(leaf, file)) return;
+    const owned = this.placeholderOpenViews.get(leaf);
+    if (owned?.reloading) return;
+    if (owned) owned.reloading = true;
     // openFile/loadFile skips the same TFile. The public onLoadFile hook is also
     // the native PDF view's modify handler; it reloads without navigating.
     this.placeholderOpenViews.get(leaf)?.card.showNative();
-    await view.onLoadFile(file);
+    try { await view.onLoadFile(file); }
+    finally { if (owned) owned.reloading = false; }
     if (this.syncEngine === engine && leaf.view === view && this.leafStillShows(leaf, file)) {
       this.clearPlaceholderOpenView(leaf);
     }

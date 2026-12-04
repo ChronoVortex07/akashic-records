@@ -184,8 +184,16 @@ export class SyncApi {
     data: Uint8Array,
     type: ThumbnailType,
   ): Promise<void> {
+    return this.putThumbnailAt(`/v2/files/${segment(nodeId)}/thumbnails/${segment(sha256)}`, data, type);
+  }
+
+  putVersionThumbnail(nodeId: string, versionId: string, data: Uint8Array, type: ThumbnailType): Promise<void> {
+    return this.putThumbnailAt(`/v2/files/${segment(nodeId)}/versions/${segment(versionId)}/thumbnail`, data, type);
+  }
+
+  private async putThumbnailAt(path: string, data: Uint8Array, type: ThumbnailType): Promise<void> {
     const response = await this.authenticatedResponse(
-      `/v2/files/${segment(nodeId)}/thumbnails/${segment(sha256)}`,
+      path,
       'PUT',
       {
         body: Uint8Array.from(data).buffer,
@@ -197,8 +205,16 @@ export class SyncApi {
   }
 
   async getContentThumbnail(nodeId: string, sha256: string): Promise<Uint8Array | null> {
+    return this.getThumbnailAt(`/v2/files/${segment(nodeId)}/thumbnails/${segment(sha256)}`);
+  }
+
+  getVersionThumbnail(nodeId: string, versionId: string): Promise<Uint8Array | null> {
+    return this.getThumbnailAt(`/v2/files/${segment(nodeId)}/versions/${segment(versionId)}/thumbnail`);
+  }
+
+  private async getThumbnailAt(path: string): Promise<Uint8Array | null> {
     const response = await this.authenticatedResponse(
-      `/v2/files/${segment(nodeId)}/thumbnails/${segment(sha256)}`,
+      path,
       'GET',
       {
         accept: 'application/octet-stream',
