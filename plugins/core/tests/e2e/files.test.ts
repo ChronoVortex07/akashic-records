@@ -12,7 +12,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { SignInFlow } from '../../src/account/signin';
 import { SessionManager, type SecretStore } from '../../src/account/session';
 import type { Clock } from '../../src/client/connection';
-import { safeJson, type CapabilitiesV2 } from '../../src/client/contract';
+import {
+  API_VERSION_HEADER,
+  CLIENT_API_VERSION,
+  safeJson,
+  type CapabilitiesV2,
+} from '../../src/client/contract';
 import { NetworkError, type HttpTransport } from '../../src/client/transport';
 import { inventoryLocalNotes, planBinding } from '../../src/sync/binding';
 import { SyncApi } from '../../src/sync/api';
@@ -119,6 +124,7 @@ class BrowserSession {
 interface SignedInDevice {
   sessions: SessionManager;
   api: SyncApi;
+  transport: HttpTransport;
   capabilities: CapabilitiesV2;
   uploadStartResponses: Array<{ status: number; text: string }>;
 }
@@ -248,7 +254,7 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
 
     const openStarts = starts.filter((start) => start.status === 'open');
     expect(openStarts[0]?.missing).toEqual([0, 1, 2]);
-    expect(openStarts[1]?.missing).toEqual([1, 2]);
+    expect(openStarts.at(-1)?.missing).toEqual([1, 2]);
     expect(attempts).toEqual([0, 1, 1, 2]);
     expect(attempts.filter((index) => index === 0)).toHaveLength(1);
   }, TEST_TIMEOUT);
@@ -506,6 +512,267 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     }
   }, TEST_TIMEOUT);
 
+  it("B (desktop) shows an incoming placeholder and thumbnail before A's first piece, then downloads at commit", async () => {
+    const path = 'preview-desktop-before-piece.png';
+    const data = patternedBytes(2 * 1024 * 1024, 79);
+    const firstPiece = deferred<void>();
+    const render = vi.fn(async () => ({
+      data: FAKE_THUMBNAIL_JPEG,
+      type: 'image/jpeg' as const,
+    }));
+    const fixture = await createFixture({
+      a: { createThumbnailRenderer: () => ({ render }) },
+      b: { isMobile: false },
+    });
+    const originalPutPiece = fixture.a.auth.api.putPiece.bind(fixture.a.auth.api);
+    const putPiece = vi.spyOn(fixture.a.auth.api, 'putPiece').mockImplementation(
+      async (uploadId, index, piece, sha256) => {
+        await firstPiece.promise;
+        return originalPutPiece(uploadId, index, piece, sha256);
+      },
+    );
+    const getContentThumbnail = vi.spyOn(fixture.b.auth.api, 'getContentThumbnail');
+    try {
+      await fixture.a.vault.writeBinary(path, data);
+      await waitFor(() => putPiece.mock.calls.length === 1, "A did not reach the held first piece");
+      const node = await waitForIncomingFile(fixture.a, path);
+      const incoming = node.incoming;
+      if (incoming === null || incoming === undefined) throw new Error('server omitted incoming content');
+      await waitForIncomingPlaceholder(fixture.b, node.id);
+      await waitFor(
+        async () => equalOptionalBytes(
+          (await fixture.b.store.contentThumbnail(node.id, incoming.sha256))?.data ?? null,
+          FAKE_THUMBNAIL_JPEG,
+        ),
+        'device B did not fetch the incoming thumbnail before the first piece',
+      );
+
+      expect((await fileNode(fixture.a, path))?.incoming).toMatchObject({
+        sha256: incoming.sha256,
+        size: data.byteLength,
+        received: 0,
+        thumbnail: true,
+      });
+      expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
+      expect(fixture.b.vault.binary(path)).toEqual(new Uint8Array());
+      expect((await fixture.b.store.fileStates()).find((state) => state.nodeId === node.id))
+        .toMatchObject({ status: 'placeholder', incoming: true, size: data.byteLength });
+      expect(getContentThumbnail).toHaveBeenCalledWith(node.id, incoming.sha256);
+
+      firstPiece.resolve();
+      await waitForFile(fixture.b, path, data, 30_000);
+      await waitFor(
+        () => !fixture.b.engine.getStatus().files.incoming.some((file) => file.nodeId === node.id),
+        'desktop device retained incoming state after commit',
+      );
+      expect((await fixture.b.store.fileStates()).find((state) => state.nodeId === node.id))
+        .toMatchObject({ status: 'synced', sha256: incoming.sha256 });
+    } finally {
+      firstPiece.resolve();
+      putPiece.mockRestore();
+      getContentThumbnail.mockRestore();
+    }
+  }, TEST_TIMEOUT);
+
+  it('B (mobile) keeps a large incoming file as a placeholder at commit', async () => {
+    const path = 'preview-mobile-at-commit.bin';
+    const data = patternedBytes(2 * 1024 * 1024, 83);
+    const firstPiece = deferred<void>();
+    const fixture = await createFixture({
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const originalPutPiece = fixture.a.auth.api.putPiece.bind(fixture.a.auth.api);
+    const putPiece = vi.spyOn(fixture.a.auth.api, 'putPiece').mockImplementation(
+      async (uploadId, index, piece, sha256) => {
+        await firstPiece.promise;
+        return originalPutPiece(uploadId, index, piece, sha256);
+      },
+    );
+    const startUpload = vi.spyOn(fixture.b.auth.api, 'startUpload');
+    try {
+      await fixture.a.vault.writeBinary(path, data);
+      await waitFor(() => putPiece.mock.calls.length === 1, "A did not reach the held first piece");
+      const node = await waitForIncomingFile(fixture.a, path);
+      await waitForIncomingPlaceholder(fixture.b, node.id);
+      expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
+
+      firstPiece.resolve();
+      const committed = await waitForCommittedFile(fixture.a, path);
+      await waitForPlaceholder(fixture.b, committed.id);
+      await waitFor(
+        () => !fixture.b.engine.getStatus().files.incoming.some((file) => file.nodeId === committed.id),
+        'mobile device retained incoming state after commit',
+      );
+      await (fixture.b.engine as unknown as { changeTail: Promise<void> }).changeTail;
+
+      expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
+      expect(fixture.b.vault.binary(path)).toEqual(new Uint8Array());
+      const state = (await fixture.b.store.fileStates()).find((entry) => entry.nodeId === committed.id);
+      expect(state).toMatchObject({ status: 'placeholder', size: data.byteLength });
+      expect(state?.incoming).toBeUndefined();
+      expect(startUpload).not.toHaveBeenCalled();
+    } finally {
+      firstPiece.resolve();
+      putPiece.mockRestore();
+      startUpload.mockRestore();
+    }
+  }, TEST_TIMEOUT);
+
+  it("deleting the file on A mid-upload removes B's placeholder", async () => {
+    const path = 'preview-delete-mid-upload.bin';
+    const data = patternedBytes(2 * 1024 * 1024, 89);
+    const firstPiece = deferred<void>();
+    const fixture = await createFixture({ b: { isMobile: false } });
+    const originalPutPiece = fixture.a.auth.api.putPiece.bind(fixture.a.auth.api);
+    const putPiece = vi.spyOn(fixture.a.auth.api, 'putPiece').mockImplementation(
+      async (uploadId, index, piece, sha256) => {
+        await firstPiece.promise;
+        return originalPutPiece(uploadId, index, piece, sha256);
+      },
+    );
+    const applyOps = vi.spyOn(fixture.b.auth.api, 'applyOps');
+    try {
+      await fixture.a.vault.writeBinary(path, data);
+      await waitFor(() => putPiece.mock.calls.length === 1, "A did not reach the held first piece");
+      const node = await waitForIncomingFile(fixture.a, path);
+      await waitForIncomingPlaceholder(fixture.b, node.id);
+      expect(await fixture.b.vault.stat(path)).toMatchObject({ size: 0 });
+
+      await fixture.a.vault.trash(path);
+      fixture.a.vault.emit({ type: 'delete', path, kind: 'file' });
+      firstPiece.resolve();
+      await waitFor(
+        async () => await fixture.b.vault.stat(path) === null,
+        'device B retained the placeholder after A deleted the active upload',
+      );
+      await waitFor(
+        async () => (await fixture.a.auth.api.listTrash(fixture.a.binding.vaultId)).entries
+          .some((entry) => entry.node_id === node.id),
+        'mid-upload delete did not reach server trash',
+      );
+      await (fixture.b.engine as unknown as { changeTail: Promise<void> }).changeTail;
+
+      expect((await fixture.b.store.fileStates()).some((state) => state.nodeId === node.id)).toBe(false);
+      expect(fixture.b.engine.getStatus().files.incoming.some((file) => file.nodeId === node.id)).toBe(false);
+      expect(applyOps.mock.calls.flatMap(([, ops]) => ops)
+        .some((operation) => operation.type === 'delete' && operation.node_id === node.id)).toBe(false);
+    } finally {
+      firstPiece.resolve();
+      putPiece.mockRestore();
+      applyOps.mockRestore();
+    }
+  }, TEST_TIMEOUT);
+
+  it('a file whose bytes the server holds shows its thumbnail on B with no 404', async () => {
+    const seedPath = 'preview-dedup-seed.bin';
+    const path = 'preview-deduplicated-thumbnail.png';
+    const data = patternedBytes(2 * 1024 * 1024, 97);
+    const render = vi.fn(async ({ path: renderedPath }: { path: string }) => renderedPath === path
+      ? { data: FAKE_THUMBNAIL_JPEG, type: 'image/jpeg' as const }
+      : null);
+    const fixture = await createFixture({
+      a: { createThumbnailRenderer: () => ({ render }) },
+      b: { isMobile: true, mobileDownloadMb: () => 1 },
+    });
+    const originalStartUpload = fixture.a.auth.api.startUpload.bind(fixture.a.auth.api);
+    const targetStarts: StartUploadResponse[] = [];
+    let targetPhase = false;
+    const startUpload = vi.spyOn(fixture.a.auth.api, 'startUpload').mockImplementation(
+      async (vaultId, request) => {
+        const response = await originalStartUpload(vaultId, request);
+        if (targetPhase) targetStarts.push(response);
+        return response;
+      },
+    );
+    const putPiece = vi.spyOn(fixture.a.auth.api, 'putPiece');
+    const originalGetThumbnail = fixture.b.auth.api.getContentThumbnail.bind(fixture.b.auth.api);
+    const targetThumbnailResponses: Array<Uint8Array | null> = [];
+    const getContentThumbnail = vi.spyOn(fixture.b.auth.api, 'getContentThumbnail').mockImplementation(
+      async (nodeId, sha256) => {
+        const response = await originalGetThumbnail(nodeId, sha256);
+        if (targetPhase) targetThumbnailResponses.push(response);
+        return response;
+      },
+    );
+    try {
+      await fixture.a.vault.writeBinary(seedPath, data);
+      await waitForCommittedFile(fixture.a, seedPath);
+      await waitFor(
+        () => fixture.a.engine.getStatus().files.transfer === null &&
+          fixture.a.engine.getStatus().files.queued === 0,
+        'seed upload did not settle',
+      );
+      targetPhase = true;
+      putPiece.mockClear();
+
+      await fixture.a.vault.writeBinary(path, data);
+      const node = await waitForCommittedFile(fixture.a, path);
+      const sha256 = node.content?.sha256;
+      if (sha256 === undefined) throw new Error('deduplicated file did not commit content');
+      await waitForPlaceholder(fixture.b, node.id);
+      await waitFor(
+        async () => equalOptionalBytes(
+          (await fixture.b.store.contentThumbnail(node.id, sha256))?.data ?? null,
+          FAKE_THUMBNAIL_JPEG,
+        ),
+        'device B did not fetch the deduplicated file thumbnail',
+      );
+
+      expect(targetStarts.length).toBeGreaterThan(0);
+      expect(targetStarts.every((response) => response.status === 'committed')).toBe(true);
+      expect(putPiece).not.toHaveBeenCalled();
+      expect(targetThumbnailResponses.length).toBeGreaterThan(0);
+      expect(targetThumbnailResponses.every((response) => response !== null)).toBe(true);
+      expect(getContentThumbnail).toHaveBeenCalledWith(node.id, sha256);
+    } finally {
+      startUpload.mockRestore();
+      putPiece.mockRestore();
+      getContentThumbnail.mockRestore();
+    }
+  }, TEST_TIMEOUT);
+
+  it('a 0.4.0-beta.2-shaped client (version routes only) still gets thumbnails', async () => {
+    const path = 'preview-beta2-thumbnail.png';
+    const data = patternedBytes(32 * 1024, 101);
+    const fixture = await createFixture();
+    await fixture.b.engine.stop();
+    await fixture.a.vault.writeBinary(path, data);
+    const node = await waitForCommittedFile(fixture.a, path);
+    const versionId = node.content?.version_id;
+    if (versionId === undefined) throw new Error('compatibility file did not commit a version');
+    const token = await fixture.b.auth.api.getAccessToken();
+    if (token === null) throw new Error('compatibility client has no access token');
+    const route = `/v2/files/${node.id}/versions/${versionId}/thumbnail`;
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      [API_VERSION_HEADER]: String(CLIENT_API_VERSION),
+    };
+
+    const put = await fixture.b.auth.transport({
+      url: new URL(route, URL_).toString(),
+      method: 'PUT',
+      headers: { ...headers, 'Content-Type': 'image/jpeg' },
+      body: Uint8Array.from(FAKE_THUMBNAIL_JPEG).buffer,
+    });
+    expect(put.status).toBe(200);
+
+    const get = await fixture.b.auth.transport({
+      url: new URL(route, URL_).toString(),
+      method: 'GET',
+      headers: { ...headers, Accept: 'application/octet-stream' },
+      responseType: 'bytes',
+    });
+    expect(get.status).toBe(200);
+    expect(get.headers).toMatchObject({
+      'cache-control': 'no-store',
+      'content-disposition': 'attachment',
+      'content-type': 'application/octet-stream',
+      'x-content-type-options': 'nosniff',
+    });
+    expect(get.bytes).toBeDefined();
+    expect(new Uint8Array(get.bytes!)).toEqual(FAKE_THUMBNAIL_JPEG);
+  }, TEST_TIMEOUT);
+
   it('deleting a file trashes it on the other device and restoring brings it back', async () => {
     const fixture = await createFixture();
     const path = 'trash-and-restore.pdf';
@@ -747,7 +1014,7 @@ async function signIn(deviceName: string): Promise<SignedInDevice> {
   await flow.completeFromTypedCode(code);
   flow.dispose();
   const api = new SyncApi(transport, sessions, URL_, 5_000);
-  return { sessions, api, capabilities: await api.capabilities(), uploadStartResponses };
+  return { sessions, api, transport, capabilities: await api.capabilities(), uploadStartResponses };
 }
 
 async function signInAdminBrowser(): Promise<BrowserSession> {
@@ -864,6 +1131,24 @@ async function waitForPlaceholder(runtime: Runtime, nodeId: string): Promise<voi
   await waitFor(
     () => runtime.engine.getStatus().files.placeholders.some((file) => file.nodeId === nodeId),
     `mobile device did not create a placeholder for ${nodeId}`,
+  );
+}
+
+async function waitForIncomingFile(runtime: Runtime, path: string): Promise<NodeView> {
+  let node: NodeView | undefined;
+  await waitFor(async () => {
+    const current = await fileNode(runtime, path);
+    if (current?.incoming === null || current?.incoming === undefined) return false;
+    node = current;
+    return true;
+  }, `file ${path} did not become incoming`);
+  return node!;
+}
+
+async function waitForIncomingPlaceholder(runtime: Runtime, nodeId: string): Promise<void> {
+  await waitFor(
+    () => runtime.engine.getStatus().files.incoming.some((file) => file.nodeId === nodeId),
+    `device did not create an incoming placeholder for ${nodeId}`,
   );
 }
 

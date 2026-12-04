@@ -133,6 +133,12 @@ LOG_CANARIES=(
   'filled-placeholder.bin'
   'thumbnail-prefetch.png'
   'remote-placeholder-delete.bin'
+  'preview-desktop-before-piece.png'
+  'preview-mobile-at-commit.bin'
+  'preview-delete-mid-upload.bin'
+  'preview-dedup-seed.bin'
+  'preview-deduplicated-thumbnail.png'
+  'preview-beta2-thumbnail.png'
 )
 scan_log() {
   if grep -qiE "$LOG_PATTERN" "$1" || grep -qF "$INTERNAL_BEARER_HEX" "$1"; then
