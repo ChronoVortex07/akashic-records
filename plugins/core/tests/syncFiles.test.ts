@@ -621,6 +621,59 @@ describe('FileManager', () => {
     expect(f.vault.calls.some((call) => call.method === 'deleteFile')).toBe(false);
   });
 
+  it.each([
+    ['deleteFile', 'commit'], ['deleteTransfer', 'commit'], ['deleteFileState', 'commit'],
+    ['deleteFile', 'incoming'], ['deleteTransfer', 'incoming'], ['deleteFileState', 'incoming'],
+  ] as const)('a descriptor arriving during incoming cleanup %s retains the open pin (%s)', async (boundary, descriptor) => {
+    const f = await fixture({ mobile: true, threshold: 4 });
+    await f.incoming();
+    await f.manager.start();
+    expect(await f.manager.openPlaceholder(FILE)).toBe('incoming');
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', incoming: true, pinned: true }]);
+    const paused = deferred<void>();
+    const resume = deferred<void>();
+    const pause = (operation: (target: string) => Promise<void>) => async (target: string) => {
+      paused.resolve();
+      await resume.promise;
+      await operation(target);
+    };
+    if (boundary === 'deleteFile') {
+      vi.spyOn(f.vault, boundary).mockImplementationOnce(pause(f.vault.deleteFile.bind(f.vault)));
+    } else {
+      vi.spyOn(f.store, boundary).mockImplementationOnce(pause(f.store[boundary].bind(f.store)));
+    }
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, incoming: null });
+    await f.manager.fileContentChanged(FILE);
+    await paused.promise;
+    const text = 'new arriving bytes';
+    expect(bytes(text).length).toBeGreaterThan(f.deps.downloadThreshold());
+    try {
+      if (descriptor === 'commit') await f.remote(text);
+      else await f.incoming(text);
+      await f.manager.fileContentChanged(FILE);
+    } finally {
+      resume.resolve();
+    }
+    await idle(f.manager);
+    expect(f.vault.calls.filter((call) => call.method === 'deleteFile')).toHaveLength(1);
+    expect(f.manager.consumePlaceholderDelete('asset.bin')).toBe(true);
+    if (descriptor === 'incoming') {
+      expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+      expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', incoming: true, pinned: true }]);
+      expect(f.manager.status().incoming).toMatchObject([{ nodeId: FILE, size: bytes(text).length }]);
+      expect(f.api.downloadRange).not.toHaveBeenCalled();
+      await f.remote(text);
+      await f.manager.fileContentChanged(FILE);
+      await idle(f.manager);
+    }
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(text));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', versionId: VERSION, pinned: true }]);
+    expect(f.manager.status().incoming).toEqual([]);
+    expect(f.manager.status().placeholders).toEqual([]);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.splitOccupied).not.toHaveBeenCalled();
+  });
+
   it('progress-only updates do not rewrite the placeholder', async () => {
     const f = await fixture();
     const incoming = await f.incoming();
@@ -2331,6 +2384,9 @@ describe('FileManager', () => {
     await f.vault.writeBinary('asset.bin', bytes('unsent'));
     await f.manager.beforeRemoteRemoval(FILE);
     expect(f.api.committed[0]!.data).toEqual(bytes('unsent'));
+    // TreeSync removes the durable node and its in-memory descriptor before the hook.
+    await f.store.mutate({ deleteNodeIds: [FILE] });
+    f.nodes.delete(FILE);
     await f.manager.fileRemoved(FILE);
     await idle(f.manager);
     await f.manager.fileRemoved(FILE);

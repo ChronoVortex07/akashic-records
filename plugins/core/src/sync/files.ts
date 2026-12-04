@@ -457,9 +457,24 @@ export class FileManager implements FileHooks {
   }
 
   private async forget(nodeId: string): Promise<void> {
-    await this.preserveDetachedPlaceholder(nodeId);
-    await this.deleteUpload(nodeId);
-    await this.mutate(() => this.deps.store.deleteFileState(nodeId));
+    const cleanup = [
+      () => this.preserveDetachedPlaceholder(nodeId),
+      () => this.deleteUpload(nodeId),
+      () => this.mutate(() => this.deps.store.deleteFileState(nodeId)),
+    ];
+    for (const step of cleanup) {
+      await step();
+      // Disk deletion or any cleanup await can be superseded by a commit or
+      // announcement. Keep the pin and restore a possibly deleted durable row
+      // before reconciliation, which may itself fail and need a restart.
+      const node = this.node(nodeId);
+      if (node && (contentOf(node) !== null || node.incoming)) {
+        const state = this.states.get(nodeId);
+        if (state) await this.saveState(state);
+        await this.reconcile(nodeId, true);
+        return;
+      }
+    }
     this.states.delete(nodeId);
     this.placeholderOwners.delete(nodeId);
     this.removeJobs(nodeId);
