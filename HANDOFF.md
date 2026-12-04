@@ -147,37 +147,35 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
   bytes); (3) an in-place edit made during the milliseconds of post-download verification is kept as a local-only copy
   beside the file instead of uploading; plus 2B's parked delegated-acknowledgement item.
 
-## Milestone 2B.2 (preview first) — implementation in progress on branch, not merged or deployed
+## Milestone 2B.2 (preview first) — DEPLOYED 2026-12-05 (`9588fcd89586`, schema 6, beta `0.4.0-beta.3`); device check pending
 
-- **Tasks 1–7 and 10 are committed and reviewed on branch `m2b2-preview-first`; Task 8 (incoming UI) and Task 9
-  (two-device e2e) are in progress.** The milestone is not yet complete, merged or deployed.
-- The committed Tasks 1–7 provide the server and plugin foundations: new first-version uploads are announced before
-  their pieces finish; other devices receive ordinary `node.upsert` events with `incoming` progress and create an
-  exactly 0-byte plugin-owned placeholder on desktop as well as mobile. At commit, desktop downloads immediately;
-  Android and iPad retain the 20 MiB threshold and pin/open behavior. No uncommitted attachment bytes are served.
-- Task 8 is planned to add the incoming-file UI in the explorer, preview card and open view: uploading/waiting status,
-  progress and thumbnail updates, the "Opens when the upload finishes" state, transition to the committed file, and
-  cleanup when an incoming file disappears. This UI must not be treated as implemented until Task 8 is complete and
-  reviewed.
-- Task 9 is planned to validate the preview-first flow across two devices, including pre-piece placeholders and
-  thumbnails, desktop and mobile commit behavior, mid-upload deletion, server-held bytes, and the 0.4.0-beta.2
-  version-route compatibility case.
-- Thumbnails are keyed by `(node, content SHA-256)` and can arrive before commit. The new content routes coexist with
-  the 2B.1 per-version aliases, and thumbnail availability is announced with the existing feed kind without changing
-  `content.seq`. A 0.4.0-beta.2 client ignores the additive fields and still sees the file at commit. Schema 6 re-keys
-  the existing thumbnail rows and adds progress-announcement state; the gateway remains unchanged because the
-  49,152-byte thumbnail limit fits its ordinary 64 KB handle.
-- The memory ruling deliberately delays a file over 20 MiB that is added while another transfer is active until that
-  transfer ends; files dropped together can all be announced before the first piece. This preserves the active
-  transfer's one-file memory boundary while allowing smaller interleaved work.
-- The live controller ledger, including rulings P1–P5 and task/review state, is
-  `.superpowers/sdd/2026-12-04-m2b2-preview-first/progress.md`. The approved design and plan are under
-  `docs/superpowers/specs/2026-12-04-m2b2-preview-first-design.md` and
-  `docs/superpowers/plans/2026-12-04-m2b2-preview-first.md`.
-- **Next, in order:** Task 8 → Task 9 → `scripts/check.sh` → final review → merge → owner-approved backup-first deploy
-  (schema 6) → publish beta `0.4.0-beta.3` → owner device check in `docs/test-matrix.md` §8. Windows and iPhone remain
-  skipped by owner ruling. Track the live state in
-  `.superpowers/sdd/2026-12-04-m2b2-preview-first/progress.md`.
+- **Owner request (2026-12-04, after the 2B.1 check — "other parts look right"):** files should reach other devices
+  almost as fast as text. Measured cause: a file existed for other devices only after its last byte was committed (a
+  70 MB Android video took 90 s to appear on Windows, all of it the phone's ~0.8 MB/s uplink). Owner chose "preview
+  first" over relaying unfinished bytes.
+- **What shipped:** the sender announces every queued upload (and posts its thumbnail) before sending pieces; node
+  views carry `incoming {sha256, size, received, device_name, thumbnail}` with throttled `node.upsert` events (no new
+  feed kind, `content.seq` unchanged); thumbnails belong to (node, content SHA-256) with the 2B.1 version routes kept as
+  aliases; receivers show an incoming placeholder on every platform (desktop only while incoming), explorer badge and
+  card "Uploading from {device} — {n}%" / "Waiting for {device} — {n}%" after 2 min, and an open view that opens the
+  file when the upload finishes. Long transfers yield between pieces/ranges under one shared 20 MiB byte budget
+  (FileManager + thumbnail reads); batch admission waits at most 1 s so files dropped together are announced first.
+  See ADR-016 and test-matrix §8.
+- **Deploy (2026-12-05):** main `9588fcd` (fast-forward), backup `/srv/dev/archives/akashic-records-pre-m2b2-20261205`
+  (integrity ok, 33 thumbnails, 36 file versions, blobs and stack config), both images `9588fcd89586`, schema 6, all 33
+  thumbnail rows carried identically, gateway unchanged. Public-path checks: both thumbnail route shapes 401 without
+  a session; 49,152 bytes admitted by the gateway, 49,153 → 413. Authenticated production checks need an owner session
+  and were not run (covered by the e2e suite at the deployed commit).
+- **Review history:** 10 tasks, each reviewed; the four-area final review found 1 Critical (an advertised incoming hash
+  could become a false synced baseline → later remote version overwrote unsent bytes) and ~13 Important, all fixed and
+  re-reviewed in one wave. Ledger with every ruling archived at
+  `/srv/dev/archives/akashic-records-m2b2-sdd-ledger-20261205.md`.
+- **Parked for M4:** (1) a thumbnail whose source exceeds 20 MiB can wait behind a continuously replenished download
+  queue (renders when it drains); (2) disposal between a rejected byte reservation and its catch leaves one deferred
+  thumbnail job unsettled; (3) explorer badges attach only to the main window (pre-existing); (4) the plugin parser
+  accepts `received > size` (server never sends it; display clamps).
+- **Next:** owner device check §8 (Q1–Q6, Android + iPad; Windows and iPhone skipped by ruling) on beta `0.4.0-beta.3`,
+  then collect the server-side evidence per row (receiver thumbnail GET within 2 s of the sender's PUT).
 
 ## Next steps
 
