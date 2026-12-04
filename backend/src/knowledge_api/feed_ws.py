@@ -220,7 +220,10 @@ async def _cancel(*tasks: asyncio.Task[object] | None) -> None:
         if not task.done():
             task.cancel()
     if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+        # asyncio.wait, not gather: if *this* task is cancelled while waiting, gather re-raises a
+        # child's message-less CancelledError, which an enclosing AnyIO cancel scope no longer
+        # recognises as its own (the CI flake). wait() never alters the caller's cancellation.
+        await asyncio.wait(pending)
 
 
 async def _close_accepted(websocket: WebSocket, code: int) -> None:

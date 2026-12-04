@@ -112,8 +112,11 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-015 
   edited in place (piece route first with 5 MB, 64 KB on every other handle; backup `Caddyfile.bak-20261204-000646`),
   public-path checks recorded in test matrix §6, BRAT beta `0.4.0-beta.1` published. The Android + iPad findings in
   §6 led to 2B.1; its C4/C5/C7 evidence gaps are carried into §7. Windows and iPhone are skipped by owner ruling.
-- CI note: the 2A docs commit's CI run failed on two `test_feed_ws.py` WebSocket tests (CancelledError on the GitHub
-  runner); they passed locally and on the next run. Watch for that flake.
+- CI flake FIXED 2026-12-04: `test_feed_ws.py` tests intermittently failed on GitHub runners with `CancelledError`
+  (3/64 locally under 4-way CPU contention). Root cause: `feed_ws._cancel()` awaited `asyncio.gather` on helper
+  tasks; when the handler was cancelled during that wait, gather re-raised a child's message-less `CancelledError`,
+  which AnyIO's cancel scope (Starlette's test client teardown) no longer recognised as its own. Now `asyncio.wait`;
+  deterministic regression test; 0/128 loaded runs after the fix.
 
 ## Milestone 2B.1 (attachments in place) — DEPLOYED 2026-12-04 (`c3713c16353e`, schema 5, beta `0.4.0-beta.2`); device check pending
 

@@ -597,3 +597,22 @@ def test_websocket_access_log_has_session_id_without_token(feed_case: FeedCase) 
     assert payload["status"] == 101
     assert case.owner_token not in emitted[0]
     assert "akashic.bearer" not in emitted[0]
+
+
+def test_cancel_keeps_an_enclosing_cancel_scope_cancellation_recognisable() -> None:
+    """CI flake root cause: gather() re-raised a child's message-less CancelledError, so the
+    test client's AnyIO scope did not recognise its own cancellation and the portal future
+    ended cancelled. Waiting for already-cancelled helpers must not rewrite the caller's
+    cancellation."""
+    import anyio
+
+    async def scenario() -> bool:
+        with anyio.CancelScope() as scope:
+            child = asyncio.create_task(asyncio.sleep(60))
+            await asyncio.sleep(0)  # let the child start waiting
+            asyncio.get_running_loop().call_soon(scope.cancel)
+            await feed_ws._cancel(child)
+            await asyncio.sleep(60)  # unreachable when the scope's cancellation is absorbed
+        return scope.cancelled_caught
+
+    assert asyncio.run(scenario()) is True
