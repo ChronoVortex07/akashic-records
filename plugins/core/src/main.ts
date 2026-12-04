@@ -112,9 +112,9 @@ export default class AkashicRecordsPlugin extends Plugin {
       this,
       this.notDownloadedIndex,
       (nodeId) => this.downloadPreviewFile(nodeId),
-      Object.assign((nodeId: string, versionId: string) => this.thumbnailFor(nodeId, versionId), {
-        subscribe: (nodeId: string, versionId: string, listener: () => void) =>
-          this.syncEngine?.subscribeThumbnail(nodeId, versionId, listener) ?? (() => undefined),
+      Object.assign((nodeId: string, sha256: string) => this.thumbnailFor(nodeId, sha256), {
+        subscribe: (nodeId: string, sha256: string, listener: () => void) =>
+          this.syncEngine?.subscribeThumbnail(nodeId, sha256, listener) ?? (() => undefined),
       }),
     );
     this.explorerDecorations = new ExplorerDecorations(activeDocument);
@@ -509,7 +509,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       state,
       ...(match?.progress === undefined ? {} : { progress: match.progress }),
       onDownload: retry,
-    }, match === null ? undefined : () => this.thumbnailFor(match.nodeId, match.versionId));
+    }, match === null ? undefined : () => this.thumbnailFor(match.nodeId, match.sha256));
   }
 
   private leafStillShows(leaf: WorkspaceLeaf, file: TFile): boolean {
@@ -554,9 +554,9 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   private thumbnailFor(
     nodeId: string,
-    versionId: string,
+    sha256: string,
   ): Promise<{ url: string; revoke(): void } | null> {
-    return this.syncEngine?.thumbnailFor(nodeId, versionId) ?? Promise.resolve(null);
+    return this.syncEngine?.thumbnailFor(nodeId, sha256) ?? Promise.resolve(null);
   }
 
   async downloadAllFiles(): Promise<void> {

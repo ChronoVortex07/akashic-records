@@ -187,7 +187,10 @@ describe('SyncEngine.badgeFor', () => {
       files: {
         transfer: { path: 'moving.pdf', doneBytes: 42, totalBytes: 100, direction: 'down' },
         queued: 1,
-        placeholders: [{ nodeId: '2'.repeat(32), path: 'manual.pdf', size: 10, versionId: '3'.repeat(32) }],
+        placeholders: [{
+          nodeId: '2'.repeat(32), path: 'manual.pdf', size: 10,
+          versionId: '3'.repeat(32), sha256: 'a'.repeat(64),
+        }],
         tooLarge: ['huge.pdf'],
         storage: null,
         quotaBlocked: { nodeId: '4'.repeat(32), path: 'waiting.pdf', owner: 'you' },

@@ -91,7 +91,8 @@ describe('plugin account wiring', () => {
     setActiveFile(file);
     const revoke = vi.fn();
     (plugin as unknown as { notDownloadedIndex: { update(entries: unknown[]): void } }).notDownloadedIndex.update([{
-      nodeId: '3'.repeat(32), path: file.path, size: 1_024, versionId: '4'.repeat(32),
+      nodeId: '3'.repeat(32), path: file.path, size: 1_024,
+      versionId: '4'.repeat(32), sha256: 'a'.repeat(64),
     }]);
     const thumbnailFor = vi.fn(async () => ({ url: 'blob:cached', revoke }));
     plugin.syncEngine = {
@@ -102,7 +103,7 @@ describe('plugin account wiring', () => {
     workspaceHandlers.get('file-open')?.(file);
     await flush();
     expect(contentEl.querySelector('img')?.src).toBe('blob:cached');
-    expect(thumbnailFor).toHaveBeenCalledExactlyOnceWith('3'.repeat(32), '4'.repeat(32));
+    expect(thumbnailFor).toHaveBeenCalledExactlyOnceWith('3'.repeat(32), 'a'.repeat(64));
     if (action === 'navigation') {
       const note = { path: 'Ordinary.md' };
       leaf.view.file = note;
@@ -279,7 +280,8 @@ describe('plugin account wiring', () => {
     (plugin as unknown as {
       notDownloadedIndex: { update(entries: unknown[]): void };
     }).notDownloadedIndex.update([{
-      nodeId: '3'.repeat(32), path: file.path, size: 1_024, versionId: '4'.repeat(32),
+      nodeId: '3'.repeat(32), path: file.path, size: 1_024,
+      versionId: '4'.repeat(32), sha256: 'a'.repeat(64),
     }]);
     const openPlaceholder = vi.fn()
       .mockResolvedValueOnce('offline')

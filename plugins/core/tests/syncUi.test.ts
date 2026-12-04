@@ -533,6 +533,7 @@ describe('sync settings details', () => {
           path: `Media/file-${index}.bin`,
           size: 25,
           versionId: 'b'.repeat(32),
+          sha256: 'a'.repeat(64),
         })),
         tooLarge: ['huge.bin'],
         storage: { usedBytes: 2.1 * 1024 ** 3, quotaBytes: 10 * 1024 ** 3 },
@@ -582,7 +583,10 @@ describe('sync settings details', () => {
     (Notice as unknown as { messages: string[] }).messages.length = 0;
     const failure = async () => { throw new Error('private path'); };
     const fixture = syncHost(boundState(syncStatus({
-      placeholders: [{ nodeId: NODE_ID, path: 'private.bin', size: 25, versionId: 'b'.repeat(32) }],
+      placeholders: [{
+        nodeId: NODE_ID, path: 'private.bin', size: 25,
+        versionId: 'b'.repeat(32), sha256: 'a'.repeat(64),
+      }],
     })));
     fixture.host.downloadAllFiles = vi.fn(failure);
     const row = renderSyncRows(fixture.host).find((setting) => setting.nameEl.text === 'Attachments')!;
@@ -598,7 +602,10 @@ describe('sync settings details', () => {
   it('downloads all not-downloaded attachments from settings', async () => {
     const downloadAllFiles = vi.fn(async () => undefined);
     const fixture = syncHost(boundState(syncStatus({
-      placeholders: [{ nodeId: NODE_ID, path: 'Media/photo.png', size: 25 * 1024 * 1024, versionId: 'b'.repeat(32) }],
+      placeholders: [{
+        nodeId: NODE_ID, path: 'Media/photo.png', size: 25 * 1024 * 1024,
+        versionId: 'b'.repeat(32), sha256: 'a'.repeat(64),
+      }],
     })));
     fixture.host.downloadAllFiles = downloadAllFiles;
     const row = renderSyncRows(fixture.host).find((setting) => setting.nameEl.text === 'Attachments')!;

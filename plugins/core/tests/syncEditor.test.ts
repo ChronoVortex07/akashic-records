@@ -378,8 +378,8 @@ function apiFor(server: TestServer): SyncEngineApi {
     cancelUpload: async () => undefined,
     cancelUploadIntent: async () => undefined,
     downloadRange: async () => new Uint8Array(),
-    putThumbnail: async () => undefined,
-    getThumbnail: async () => null,
+    putContentThumbnail: async () => undefined,
+    getContentThumbnail: async () => null,
   };
 }
 

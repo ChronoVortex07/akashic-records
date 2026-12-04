@@ -26,7 +26,7 @@ export interface ThumbnailResult {
 
 export interface ThumbnailRenderInput {
   path: string;
-  bytes: Uint8Array;
+  bytes: Uint8Array | null;
   extension: string;
 }
 
@@ -89,7 +89,7 @@ export function createBrowserThumbnailRenderer(app: App): ThumbnailRenderer {
       const controller = new AbortController();
       try {
         return await withTimeout(
-          renderInBrowser(document, input, controller.signal),
+          renderInBrowser(document, input, controller.signal, (path) => app.vault.adapter.getResourcePath(path)),
           RENDER_TIMEOUT_MS,
           view,
           controller,
@@ -105,10 +105,11 @@ async function renderInBrowser(
   document: Document,
   input: ThumbnailRenderInput,
   signal: AbortSignal,
+  resourcePath: (path: string) => string,
 ): Promise<ThumbnailResult | null> {
   const extension = input.extension.toLocaleLowerCase('en-US').replace(/^\./, '');
   if (IMAGE_EXTENSIONS.has(extension)) return renderImage(document, input, signal);
-  if (VIDEO_EXTENSIONS.has(extension)) return renderVideo(document, input, signal);
+  if (VIDEO_EXTENSIONS.has(extension)) return renderVideo(document, signal, resourcePath(input.path));
   if (extension === 'pdf') return renderPdf(document, input, signal);
   return null;
 }
@@ -119,6 +120,7 @@ async function renderImage(
   signal: AbortSignal,
 ): Promise<ThumbnailResult | null> {
   const bytes = input.bytes;
+  if (bytes === null) return null;
   throwIfAborted(signal);
   const view = requiredView(document);
   const copy = Uint8Array.from(bytes);
@@ -134,16 +136,14 @@ async function renderImage(
 
 async function renderVideo(
   document: Document,
-  input: ThumbnailRenderInput,
   signal: AbortSignal,
+  resourcePath: string,
 ): Promise<ThumbnailResult | null> {
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
-  const urls = requiredView(document).URL;
-  const url = urls.createObjectURL(new Blob([Uint8Array.from(input.bytes).buffer]));
-  video.src = url;
+  video.src = resourcePath;
   try {
     await mediaEvent(video, 'loadeddata', signal);
     const target = Number.isFinite(video.duration) && video.duration > 0
@@ -159,7 +159,6 @@ async function renderVideo(
   } finally {
     video.removeAttribute('src');
     video.load();
-    urls.revokeObjectURL(url);
   }
 }
 
@@ -169,6 +168,7 @@ async function renderPdf(
   signal: AbortSignal,
 ): Promise<ThumbnailResult | null> {
   const bytes = input.bytes;
+  if (bytes === null) return null;
   throwIfAborted(signal);
   const { loadPdfJs } = await import('obsidian');
   const pdfJs = await loadPdfJs() as unknown as PdfJs;

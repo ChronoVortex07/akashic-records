@@ -264,7 +264,14 @@ describe('SyncEngine lifecycle', () => {
       size: 6, mtime: 0, pinned: false, status: 'placeholder' as const, placeholderPath: 'scan.pdf',
     };
     await fixture.store.putFileState(state);
-    await fixture.store.putThumbnail({ versionId: THUMBNAIL_VERSION, data: JPEG, type: 'image/jpeg', fetchedAt: 0 });
+    await fixture.store.putContentThumbnail({
+      key: `${FILE_ID}:${content.sha256}`,
+      nodeId: FILE_ID,
+      sha256: content.sha256,
+      data: JPEG,
+      type: 'image/jpeg',
+      fetchedAt: 0,
+    });
     const capabilities = fixture.api.capabilities;
     fixture.api.capabilities = vi.fn(async () => { throw new SyncApiError('network', 'offline'); });
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:offline-preview');
@@ -272,16 +279,16 @@ describe('SyncEngine lifecycle', () => {
     await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
     expect(fixture.engine.getStatus().state).toBe('offline');
     expect(fixture.engine.getStatus().files.placeholders).toEqual([{
-      nodeId: FILE_ID, path: 'scan.pdf', size: 6, versionId: THUMBNAIL_VERSION,
+      nodeId: FILE_ID, path: 'scan.pdf', size: 6, versionId: THUMBNAIL_VERSION, sha256: content.sha256,
     }]);
     expect(fixture.engine.badgeFor('scan.pdf')?.badge).toBe('not-downloaded');
     expect(await fixture.engine.nodeIdForPath('scan.pdf')).toBe(FILE_ID);
-    const thumbnail = await fixture.engine.thumbnailFor(FILE_ID, THUMBNAIL_VERSION);
+    const thumbnail = await fixture.engine.thumbnailFor(FILE_ID, content.sha256);
     expect(thumbnail?.url).toBe('blob:offline-preview');
     expect(createObjectURL).toHaveBeenCalledOnce();
     thumbnail?.revoke();
     expect(revokeObjectURL).toHaveBeenCalledOnce();
-    expect(fixture.api.getThumbnail).not.toHaveBeenCalled();
+    expect(fixture.api.getContentThumbnail).not.toHaveBeenCalled();
     expect(await fixture.engine.openPlaceholder('scan.pdf')).toBe('offline');
     await expect(fixture.engine.downloadFile(FILE_ID)).rejects.toMatchObject({ kind: 'network' });
     expect(fixture.api.downloadRange).not.toHaveBeenCalled();
@@ -293,7 +300,7 @@ describe('SyncEngine lifecycle', () => {
     expect(await fixture.store.fileStates()).toMatchObject([{ pinned: true }]);
     expect(fixture.api.startUpload).not.toHaveBeenCalled();
     await fixture.engine.stop();
-    expect(await fixture.engine.thumbnailFor(FILE_ID, THUMBNAIL_VERSION)).toBeNull();
+    expect(await fixture.engine.thumbnailFor(FILE_ID, content.sha256)).toBeNull();
     expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
   });
 
@@ -328,23 +335,29 @@ describe('SyncEngine lifecycle', () => {
   });
 
   it('thumbnailFor delegates to the active generation and returns null after disposal', async () => {
-    const getThumbnail = vi.fn(async () => JPEG);
-    const fixture = await makeFixture({ getThumbnail });
+    const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: 'a'.repeat(64), size: 6, thumbnail: true };
+    const getContentThumbnail = vi.fn(async () => JPEG);
+    const fixture = await makeFixture({
+      getContentThumbnail,
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      isMobile: true,
+      mobileDownloadMb: () => 0,
+    });
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:engine-thumbnail');
     const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     await fixture.engine.start(binding(fixture.server));
 
-    const thumbnail = await fixture.engine.thumbnailFor(FILE_ID, THUMBNAIL_VERSION);
+    const thumbnail = await fixture.engine.thumbnailFor(FILE_ID, content.sha256);
 
-    expect(getThumbnail).toHaveBeenCalledExactlyOnceWith(FILE_ID, THUMBNAIL_VERSION);
+    expect(getContentThumbnail).toHaveBeenCalledExactlyOnceWith(FILE_ID, content.sha256);
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(thumbnail?.url).toBe('blob:engine-thumbnail');
     thumbnail?.revoke();
     expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:engine-thumbnail');
 
     await fixture.engine.stop();
-    await expect(fixture.engine.thumbnailFor(FILE_ID, '6'.repeat(32))).resolves.toBeNull();
-    expect(getThumbnail).toHaveBeenCalledTimes(1);
+    await expect(fixture.engine.thumbnailFor(FILE_ID, '6'.repeat(64))).resolves.toBeNull();
+    expect(getContentThumbnail).toHaveBeenCalledTimes(1);
   });
 
   it.each([false, true])('turn-off and rebind never upload a placeholder and preserve user content (filled=%s)', async (filled) => {
@@ -950,16 +963,18 @@ describe('SyncEngine lifecycle', () => {
     expect(storage.mock.calls.length).toBeLessThanOrEqual(3);
   });
 
-  it('wires afterAnnounce as a no-op while an announced attachment waits to send', async () => {
+  it('wires afterAnnounce to render and upload by content while an attachment waits to send', async () => {
     const release = deferred<void>();
+    const clock = new FakeClock();
     const startUpload = vi.fn<SyncEngineApi['startUpload']>(async () => ({
       status: 'open', upload_id: 'b'.repeat(32), piece_bytes: 4_194_304, missing: [0], result: null,
     }));
-    const render = vi.fn(async () => null);
+    const render = vi.fn(async () => ({ data: JPEG, type: 'image/jpeg' as const }));
     const fixture = await makeFixture({
       startUpload,
       getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
       createThumbnailRenderer: () => ({ render }),
+      clock,
     });
     await putFile(fixture.store, fixture.vault);
     fixture.api.putPiece = vi.fn(async () => { await release.promise; throw new SyncApiError('network', 'offline'); });
@@ -968,11 +983,20 @@ describe('SyncEngine lifecycle', () => {
       await waitFor(() => vi.mocked(fixture.api.putPiece).mock.calls.length === 1, 'attachment did not send');
       const files = (fixture.engine as unknown as { files: { deps: FileManagerDeps } }).files;
       expect(files.deps.afterAnnounce).toBeTypeOf('function');
-      expect(() => files.deps.afterAnnounce(FILE_ID, 'a'.repeat(64), 'scan.pdf', { size: 16, mtime: 1 })).not.toThrow();
+      await waitFor(() => {
+        clock.advance(0);
+        return render.mock.calls.length === 1;
+      }, 'announced thumbnail did not render');
+      const announcedSha256 = startUpload.mock.calls[0]![1].sha256;
+      expect(render).toHaveBeenCalledExactlyOnceWith({
+        path: 'scan.pdf', bytes: new TextEncoder().encode('local attachment'), extension: 'pdf',
+      });
+      expect(fixture.api.putContentThumbnail).toHaveBeenCalledExactlyOnceWith(
+        FILE_ID, announcedSha256, JPEG, 'image/jpeg',
+      );
       expect(startUpload).toHaveBeenCalledTimes(2);
       expect(startUpload.mock.calls[1]![1].intent_id).toBe(startUpload.mock.calls[0]![1].intent_id);
       expect(await fixture.store.transfers()).toMatchObject([{ nodeId: FILE_ID, uploadId: 'b'.repeat(32) }]);
-      expect(render).not.toHaveBeenCalled();
     } finally {
       release.resolve();
       await fixture.engine.stop();
@@ -1523,7 +1547,7 @@ interface FixtureOptions {
   createDocSocket?: (url: string) => HocuspocusProviderWebsocket;
   storage?: SyncEngineApi['storage'];
   startUpload?: SyncEngineApi['startUpload'];
-  getThumbnail?: SyncEngineApi['getThumbnail'];
+  getContentThumbnail?: SyncEngineApi['getContentThumbnail'];
   createThumbnailRenderer?: () => ThumbnailRenderer;
   clock?: Clock;
   mobileDownloadMb?: () => number | null;
@@ -1555,7 +1579,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   if (options.onUnauthorized !== undefined) api.onUnauthorized = options.onUnauthorized;
   if (options.storage !== undefined) api.storage = options.storage;
   if (options.startUpload !== undefined) api.startUpload = options.startUpload;
-  if (options.getThumbnail !== undefined) api.getThumbnail = options.getThumbnail;
+  if (options.getContentThumbnail !== undefined) api.getContentThumbnail = options.getContentThumbnail;
   if (options.applyOps !== undefined) {
     api.applyOps = (vaultId, operations) => options.applyOps!(server, vaultId, operations);
   }
@@ -1642,8 +1666,8 @@ function apiFor(server: TestServer): SyncEngineApi {
     cancelUpload: vi.fn(async () => undefined),
     cancelUploadIntent: vi.fn(async () => undefined),
     downloadRange: vi.fn(async () => new Uint8Array()),
-    putThumbnail: vi.fn(async () => undefined),
-    getThumbnail: vi.fn(async () => null),
+    putContentThumbnail: vi.fn(async () => undefined),
+    getContentThumbnail: vi.fn(async () => null),
   };
 }
 

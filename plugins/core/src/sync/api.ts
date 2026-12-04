@@ -178,40 +178,6 @@ export class SyncApi {
     return new Uint8Array(response.bytes);
   }
 
-  async putThumbnail(
-    nodeId: string,
-    versionId: string,
-    data: Uint8Array,
-    type: ThumbnailType,
-  ): Promise<void> {
-    const response = await this.authenticatedResponse(
-      `/v2/files/${segment(nodeId)}/versions/${segment(versionId)}/thumbnail`,
-      'PUT',
-      {
-        body: Uint8Array.from(data).buffer,
-        headers: { 'Content-Type': type },
-        timeoutMs: this.timeoutMs,
-      },
-    );
-    if (response.status < 200 || response.status >= 300) throw responseError(response);
-  }
-
-  async getThumbnail(nodeId: string, versionId: string): Promise<Uint8Array | null> {
-    const response = await this.authenticatedResponse(
-      `/v2/files/${segment(nodeId)}/versions/${segment(versionId)}/thumbnail`,
-      'GET',
-      {
-        accept: 'application/octet-stream',
-        responseType: 'bytes',
-        timeoutMs: this.timeoutMs,
-      },
-    );
-    if (response.status === 404) return null;
-    if (response.status < 200 || response.status >= 300) throw responseError(response);
-    if (response.bytes === undefined) throw apiError('invalid_response');
-    return new Uint8Array(response.bytes);
-  }
-
   async putContentThumbnail(
     nodeId: string,
     sha256: string,

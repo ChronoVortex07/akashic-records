@@ -103,13 +103,6 @@ export interface FileState {
   pinned: boolean;
 }
 
-export interface ThumbnailRecord {
-  versionId: string;
-  data: Uint8Array | null;
-  type: string | null;
-  fetchedAt: number;
-}
-
 export interface ContentThumbnailRecord {
   key: string;
   nodeId: string;
@@ -206,9 +199,6 @@ export interface LocalStore {
   fileStates(): Promise<FileState[]>;
   putFileState(state: FileState): Promise<void>;
   deleteFileState(nodeId: string): Promise<void>;
-  thumbnail(versionId: string): Promise<ThumbnailRecord | null>;
-  putThumbnail(record: ThumbnailRecord): Promise<void>;
-  deleteThumbnailsExcept(versionIds: Set<string>): Promise<void>;
   contentThumbnail(nodeId: string, sha256: string): Promise<ContentThumbnailRecord | null>;
   putContentThumbnail(record: ContentThumbnailRecord): Promise<void>;
   transfers(): Promise<Transfer[]>;
@@ -418,27 +408,6 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
-  async thumbnail(versionId: string): Promise<ThumbnailRecord | null> {
-    const transaction = this.database.transaction(THUMBNAILS, 'readonly');
-    const stored = await requestResult(transaction.objectStore(THUMBNAILS).get(versionId));
-    await transactionDone(transaction);
-    if (stored === undefined) return null;
-    if (!isThumbnailRecord(stored)) throw invalidStoredValue('thumbnail');
-    return stored;
-  }
-
-  async putThumbnail(record: ThumbnailRecord): Promise<void> {
-    const transaction = this.database.transaction(THUMBNAILS, 'readwrite');
-    transaction.objectStore(THUMBNAILS).put(record);
-    await transactionDone(transaction);
-  }
-
-  async deleteThumbnailsExcept(versionIds: Set<string>): Promise<void> {
-    const transaction = this.database.transaction(THUMBNAILS, 'readwrite');
-    deleteExcept(transaction.objectStore(THUMBNAILS), versionIds);
-    await transactionDone(transaction);
-  }
-
   async contentThumbnail(nodeId: string, sha256: string): Promise<ContentThumbnailRecord | null> {
     const transaction = this.database.transaction(CONTENT_THUMBNAILS, 'readonly');
     const stored = await requestResult(
@@ -584,23 +553,21 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   async clear(): Promise<void> {
-    const transaction = this.database.transaction(
-      [
-        META,
-        NODES,
-        QUEUE,
-        DEFERRED,
-        UNSYNCABLE,
-        PENDING_HOOKS,
-        BINDING_JOURNAL,
-        UPDATES,
-        FILE_STATES,
-        THUMBNAILS,
-        CONTENT_THUMBNAILS,
-        TRANSFERS,
-      ],
-      'readwrite',
-    );
+    const stores = [
+      META,
+      NODES,
+      QUEUE,
+      DEFERRED,
+      UNSYNCABLE,
+      PENDING_HOOKS,
+      BINDING_JOURNAL,
+      UPDATES,
+      FILE_STATES,
+      CONTENT_THUMBNAILS,
+      TRANSFERS,
+    ];
+    if (this.database.objectStoreNames.contains(THUMBNAILS)) stores.push(THUMBNAILS);
+    const transaction = this.database.transaction(stores, 'readwrite');
     transaction.objectStore(META).clear();
     transaction.objectStore(NODES).clear();
     transaction.objectStore(QUEUE).clear();
@@ -610,9 +577,9 @@ class IndexedDbLocalStore implements LocalStore {
     transaction.objectStore(BINDING_JOURNAL).clear();
     transaction.objectStore(UPDATES).clear();
     transaction.objectStore(FILE_STATES).clear();
-    transaction.objectStore(THUMBNAILS).clear();
     transaction.objectStore(CONTENT_THUMBNAILS).clear();
     transaction.objectStore(TRANSFERS).clear();
+    if (this.database.objectStoreNames.contains(THUMBNAILS)) transaction.objectStore(THUMBNAILS).clear();
     await transactionDone(transaction);
   }
 
@@ -659,9 +626,6 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
       }
       if (event.oldVersion < 8 && database.objectStoreNames.contains(THUMBNAILS)) {
         database.deleteObjectStore(THUMBNAILS);
-      }
-      if (!database.objectStoreNames.contains(THUMBNAILS)) {
-        database.createObjectStore(THUMBNAILS, { keyPath: 'versionId' });
       }
       if (!database.objectStoreNames.contains(CONTENT_THUMBNAILS)) {
         database.createObjectStore(CONTENT_THUMBNAILS, { keyPath: 'key' });
@@ -742,16 +706,6 @@ function migrateLegacyFileStates(store: IDBObjectStore): void {
     if (isObject(value) && value.status === 'not-downloaded') {
       cursor.update({ ...value, status: 'placeholder-pending' });
     }
-    cursor.continue();
-  };
-}
-
-function deleteExcept(store: IDBObjectStore, retained: Set<string>): void {
-  const request = store.openCursor();
-  request.onsuccess = () => {
-    const cursor = request.result;
-    if (cursor === null) return;
-    if (typeof cursor.key !== 'string' || !retained.has(cursor.key)) cursor.delete();
     cursor.continue();
   };
 }
@@ -845,14 +799,6 @@ function isFileState(value: unknown): value is FileState {
     (value.status === 'synced' || value.status === 'placeholder-pending' ||
       value.status === 'placeholder' || value.status === 'too-large') &&
     typeof value.pinned === 'boolean';
-}
-
-function isThumbnailRecord(value: unknown): value is ThumbnailRecord {
-  return isObject(value) &&
-    typeof value.versionId === 'string' &&
-    (value.data === null || value.data instanceof Uint8Array) &&
-    (value.type === null || typeof value.type === 'string') &&
-    isTimestamp(value.fetchedAt);
 }
 
 function isContentThumbnailRecord(value: unknown): value is ContentThumbnailRecord {

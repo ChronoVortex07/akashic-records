@@ -61,7 +61,7 @@ export interface InitialBindResult {
 }
 
 export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi,
-  Pick<SyncApi, 'putThumbnail' | 'getThumbnail'> {
+  Pick<SyncApi, 'putContentThumbnail' | 'getContentThumbnail'> {
   capabilities(): Promise<CapabilitiesV2>;
 }
 
@@ -378,18 +378,18 @@ export class SyncEngine {
     if (this.files === files) this.pendingDownloads.delete(nodeId);
   }
 
-  subscribeThumbnail(nodeId: string, versionId: string, listener: () => void): () => void {
-    return this.thumbnails?.subscribe(nodeId, versionId, listener) ?? (() => undefined);
+  subscribeThumbnail(nodeId: string, sha256: string, listener: () => void): () => void {
+    return this.thumbnails?.subscribe(nodeId, sha256, listener) ?? (() => undefined);
   }
 
   async thumbnailFor(
     nodeId: string,
-    versionId: string,
+    sha256: string,
   ): Promise<{ url: string; revoke(): void } | null> {
     const thumbnails = this.thumbnails;
     return thumbnails === null || !this.acceptingWork && this.localFilesStatus === null
       ? null
-      : thumbnails.thumbnailFor(nodeId, versionId);
+      : thumbnails.thumbnailFor(nodeId, sha256);
   }
 
   async openPlaceholder(path: string): Promise<'downloaded' | 'offline' | 'failed' | null> {
@@ -472,6 +472,7 @@ export class SyncEngine {
         nodes,
         fileStates: () => this.store.fileStates(),
         readBinary: (path) => this.adapter.readBinary(path),
+        stat: (path) => this.adapter.stat(path),
       });
       this.thumbnails = thumbnails;
       type StorageInfo = Awaited<ReturnType<SyncEngineApi['storage']>>;
@@ -579,9 +580,12 @@ export class SyncEngine {
         nodes,
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
-        afterAnnounce: () => undefined,
-        afterCommit: (nodeId, versionId, path, sha256) => { void thumbnails.afterCommit(nodeId, versionId, path, sha256); },
-        prefetchThumbnail: (nodeId, versionId) => thumbnails.prefetch(nodeId, versionId),
+        afterAnnounce: (nodeId, sha256, path, stat) => {
+          void thumbnails.afterAnnounce(nodeId, sha256, path, stat);
+        },
+        afterCommit: (nodeId, sha256, path) => { void thumbnails.afterCommit(nodeId, sha256, path); },
+        prefetchThumbnail: (nodeId, sha256) => thumbnails.prefetch(nodeId, sha256),
+        thumbnailSignal: (node) => thumbnails.notifyNode(node),
         vaultId: binding.vaultId,
         isMobile: this.isMobile,
         downloadThreshold: () => effectiveMobileDownloadBytes(

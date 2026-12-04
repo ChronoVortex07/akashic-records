@@ -158,13 +158,14 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     await store.mutate({ putTreeNodes: [node] });
     nodes.set(id, node);
   });
-  const afterCommit = vi.fn((_nodeId: string, _versionId: string, _path: string, _sha256: string) => undefined);
+  const afterCommit = vi.fn((_nodeId: string, _sha256: string, _path: string) => undefined);
   const afterAnnounce = vi.fn((_nodeId: string, _sha256: string, _path: string, _stat: { size: number; mtime: number }) => undefined);
-  const prefetchThumbnail = vi.fn((_nodeId: string, _versionId: string) => undefined);
+  const prefetchThumbnail = vi.fn((_nodeId: string, _sha256: string) => undefined);
+  const thumbnailSignal = vi.fn((_node: LocalNode) => undefined);
   const onStatus = vi.fn();
   const deps = {
     api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
-    afterCommit, afterAnnounce, prefetchThumbnail,
+    afterCommit, afterAnnounce, prefetchThumbnail, thumbnailSignal,
     isMobile: options.mobile ?? false, downloadThreshold: () => options.threshold ?? 20_971_520,
     maxFileBytes: () => options.max ?? 268_435_456, pieceBytes: () => api.info.piece_bytes,
     onNotice: (notice: FileNotice) => notices.push(notice), onStatus, clock,
@@ -192,7 +193,8 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     });
   };
   return {
-    api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, afterCommit, afterAnnounce, prefetchThumbnail,
+    api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, afterCommit, afterAnnounce,
+    prefetchThumbnail, thumbnailSignal,
     onStatus, deps, makeManager, remote, baseline, manager: makeManager(),
   };
 }
@@ -1107,7 +1109,10 @@ describe('FileManager', () => {
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
     expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
-    expect(f.manager.status().placeholders).toEqual([{ nodeId: FILE, path: 'asset.bin', size: 9, versionId: OTHER }]);
+    expect(f.manager.status().placeholders).toEqual([{
+      nodeId: FILE, path: 'asset.bin', size: 9, versionId: OTHER,
+      sha256: await sha256Bytes(bytes('new large')),
+    }]);
     expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', versionId: OTHER }]);
     expect(f.api.downloadRange).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
@@ -1117,14 +1122,32 @@ describe('FileManager', () => {
     const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
 
     await f.manager.start();
-    expect(f.prefetchThumbnail).toHaveBeenCalledExactlyOnceWith(FILE, VERSION);
+    expect(f.prefetchThumbnail).toHaveBeenCalledExactlyOnceWith(FILE, await sha256Bytes(bytes('large')));
 
     await f.remote('new large', OTHER);
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
 
     expect(f.prefetchThumbnail).toHaveBeenCalledTimes(2);
-    expect(f.prefetchThumbnail).toHaveBeenLastCalledWith(FILE, OTHER);
+    expect(f.prefetchThumbnail).toHaveBeenLastCalledWith(FILE, await sha256Bytes(bytes('new large')));
+  });
+
+  it('every remote hook signals the latest node thumbnail metadata', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    const missing = { ...f.nodes.get(FILE)!, contentThumbnail: false };
+    f.nodes.set(FILE, missing);
+
+    await f.manager.fileContentChanged(FILE);
+    await idle(f.manager);
+    expect(f.thumbnailSignal).toHaveBeenCalledExactlyOnceWith(missing);
+
+    const available = { ...missing, contentThumbnail: true };
+    f.nodes.set(FILE, available);
+    await f.manager.fileContentChanged(FILE);
+    await idle(f.manager);
+
+    expect(f.thumbnailSignal).toHaveBeenCalledTimes(2);
+    expect(f.thumbnailSignal).toHaveBeenLastCalledWith(available);
   });
 
   it('content written into a placeholder uploads as a new version of the same node', async () => {
@@ -1182,7 +1205,10 @@ describe('FileManager', () => {
     await idle(f.manager);
     expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
     expect(f.api.downloadRange).toHaveBeenCalledTimes(1);
-    expect(f.manager.status().placeholders).toEqual([{ nodeId: FILE, path: 'asset.bin', size: 9, versionId: '5'.repeat(32) }]);
+    expect(f.manager.status().placeholders).toEqual([{
+      nodeId: FILE, path: 'asset.bin', size: 9, versionId: '5'.repeat(32),
+      sha256: await sha256Bytes(bytes('new large')),
+    }]);
   });
 
   it('a replacement upload intent for a filled placeholder uses the current server base', async () => {
@@ -1981,7 +2007,10 @@ describe('FileManager', () => {
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
     expect(f.api.downloadRange).not.toHaveBeenCalled();
-    expect(f.manager.status().placeholders).toEqual([{ nodeId: FILE, path: 'asset.bin', size: 5, versionId: VERSION }]);
+    expect(f.manager.status().placeholders).toEqual([{
+      nodeId: FILE, path: 'asset.bin', size: 5, versionId: VERSION,
+      sha256: await sha256Bytes(bytes('large')),
+    }]);
     await f.manager.download(FILE);
     expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
     expect(await f.store.fileStates()).toMatchObject([{ pinned: true, status: 'synced' }]);
@@ -2235,7 +2264,7 @@ describe('FileManager', () => {
       expect(reconcile).toHaveBeenCalledWith(incoming, true);
       expect(await f.store.fileStates()).toMatchObject([{ nodeId: OTHER, status: 'placeholder' }]);
       expect(f.vault.binary('other.bin')).toEqual(bytes(''));
-      expect(f.prefetchThumbnail).toHaveBeenCalledWith(OTHER, VERSION);
+      expect(f.prefetchThumbnail).toHaveBeenCalledWith(OTHER, await sha256Bytes(bytes('remote')));
       expect(f.api.commitUpload).not.toHaveBeenCalled();
       expect(f.api.downloadRange).not.toHaveBeenCalled();
     } finally {
@@ -2527,7 +2556,7 @@ describe('FileManager', () => {
       first.resolve();
       await waitFor(() => f.api.downloadRange.mock.calls.length === 2);
       expect(f.vault.binary('other.bin')).toEqual(bytes(''));
-      expect(f.prefetchThumbnail).toHaveBeenCalledWith(OTHER, '5'.repeat(32));
+      expect(f.prefetchThumbnail).toHaveBeenCalledWith(OTHER, await sha256Bytes(bytes('large remote')));
       expect(await f.vault.stat('asset.bin')).toBeNull();
       expect(f.manager.status().transfer).toEqual({ path: 'asset.bin', direction: 'down', doneBytes: 4, totalBytes: 8 });
     } finally {
@@ -2647,9 +2676,8 @@ describe('FileManager', () => {
     expect(f.recordCommitted).toHaveBeenCalledTimes(1);
     expect(f.afterCommit).toHaveBeenCalledExactlyOnceWith(
       FILE,
-      f.api.committed[0]!.result.version_id,
-      'asset.bin',
       f.api.committed[0]!.request.sha256,
+      'asset.bin',
     );
     expect(order).toEqual(['recordCommitted', 'putFileState', 'afterCommit']);
     expect(await f.store.transfers()).toEqual([]);

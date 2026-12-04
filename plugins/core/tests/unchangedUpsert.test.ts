@@ -71,6 +71,7 @@ describe('unchanged node upserts', () => {
       afterCommit: vi.fn(),
       afterAnnounce: vi.fn(),
       prefetchThumbnail: vi.fn(),
+      thumbnailSignal: vi.fn(),
       vaultId: VAULT,
       isMobile: false,
       downloadThreshold: () => storage.mobile_download_bytes,

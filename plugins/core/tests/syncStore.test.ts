@@ -13,7 +13,6 @@ import {
   type LocalNode,
   type PendingHook,
   type QueuedOp,
-  type ThumbnailRecord,
   type Transfer,
   type UnsyncableRecord,
 } from '../src/sync/store';
@@ -159,13 +158,12 @@ describe('LocalStore', () => {
     expect(await store.updates(node.id)).toEqual([new Uint8Array([1, 2, 3])]);
     expect(await store.fileStates()).toEqual([{ ...fileState, status: 'placeholder-pending' }]);
     expect(await store.transfers()).toEqual([transfer]);
-    expect(await store.thumbnail(fileState.versionId!)).toBeNull();
   });
 
   it('upgrades v7 to v8, clears the legacy thumbnail cache and preserves durable file data', async () => {
     const idb = new IDBFactory();
     const name = 'akashic-records-sync:v7-content-thumbnails';
-    const legacyThumbnail: ThumbnailRecord = {
+    const legacyThumbnail = {
       versionId: fileState.versionId!,
       data: Uint8Array.from([0xff, 0xd8, 0xff]),
       type: 'image/jpeg',
@@ -189,7 +187,6 @@ describe('LocalStore', () => {
     expect(await store.nodes()).toEqual([node]);
     expect(await store.fileStates()).toEqual([fileState]);
     expect(await store.transfers()).toEqual([transfer]);
-    expect(await store.thumbnail(legacyThumbnail.versionId)).toBeNull();
     expect(await store.contentThumbnail(node.id, 'b'.repeat(64))).toBeNull();
     store.close();
 
@@ -461,35 +458,6 @@ describe('LocalStore', () => {
     expect(await store.fileStates()).toEqual([]);
     expect(await store.transfers()).toEqual([]);
     expect(await store.filesReconciledAt()).toBeNull();
-  });
-
-  it('round trips thumbnail bytes and remembered 404s and deletes all but retained versions', async () => {
-    const store = await openLocalStore('akashic-records-sync:thumbnails', new IDBFactory());
-    const found: ThumbnailRecord = {
-      versionId: '70707070707070707070707070707070',
-      data: Uint8Array.from([0xff, 0xd8, 0xff]),
-      type: 'image/jpeg',
-      fetchedAt: 1_700_000_000_003,
-    };
-    const missing: ThumbnailRecord = {
-      versionId: '80808080808080808080808080808080',
-      data: null,
-      type: null,
-      fetchedAt: 1_700_000_000_004,
-    };
-
-    await store.putThumbnail(found);
-    await store.putThumbnail(missing);
-
-    expect(await store.thumbnail(found.versionId)).toEqual(found);
-    expect(await store.thumbnail(missing.versionId)).toEqual(missing);
-
-    await store.deleteThumbnailsExcept(new Set([found.versionId]));
-
-    expect(await store.thumbnail(found.versionId)).toEqual(found);
-    expect(await store.thumbnail(missing.versionId)).toBeNull();
-    await store.clear();
-    expect(await store.thumbnail(found.versionId)).toBeNull();
   });
 
   it('round trips content thumbnail bytes by node and sha256', async () => {

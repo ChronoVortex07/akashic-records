@@ -20,6 +20,7 @@ import { renderPreviewCard, type PreviewCardInput } from '../ui/PreviewCard';
 interface NotDownloadedEntry {
   nodeId: string;
   path: string;
+  sha256: string;
   size: number;
   versionId: string;
 }
@@ -36,8 +37,8 @@ type Download = (nodeId: string) => Promise<DownloadResult>;
 type ResolveFile = (linkpath: string, sourcePath: string) => { path: string } | null;
 type Thumbnail = { url: string; revoke(): void };
 type ThumbnailFor = {
-  (nodeId: string, versionId: string): Promise<Thumbnail | null>;
-  subscribe?(nodeId: string, versionId: string, listener: () => void): () => void;
+  (nodeId: string, sha256: string): Promise<Thumbnail | null>;
+  subscribe?(nodeId: string, sha256: string, listener: () => void): () => void;
 };
 type DownloadTransfer = {
   path: string;
@@ -408,7 +409,7 @@ class PreviewCardController {
   }
 
   mount(): void {
-    this.offThumbnail = this.thumbnailFor.subscribe?.(this.match.nodeId, this.match.versionId, () => {
+    this.offThumbnail = this.thumbnailFor.subscribe?.(this.match.nodeId, this.match.sha256, () => {
       void this.loadThumbnail();
     }) ?? null;
     this.render();
@@ -429,7 +430,7 @@ class PreviewCardController {
     if (this.loadingThumbnail) { this.reloadThumbnail = true; return; }
     this.loadingThumbnail = true;
     this.reloadThumbnail = false;
-    const thumbnail = await this.thumbnailFor(this.match.nodeId, this.match.versionId).catch(() => null);
+    const thumbnail = await this.thumbnailFor(this.match.nodeId, this.match.sha256).catch(() => null);
     this.loadingThumbnail = false;
     if (thumbnail === null) {
       if (this.reloadThumbnail) void this.loadThumbnail();

@@ -2,7 +2,6 @@ import { IDBFactory } from 'fake-indexeddb';
 import type { App } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { sha256Bytes } from '../src/sync/hash';
 import type { SyncApi } from '../src/sync/api';
 import {
   createBrowserThumbnailRenderer,
@@ -13,10 +12,10 @@ import {
 import { ThumbnailService } from '../src/sync/thumbnails';
 import {
   openLocalStore,
+  type ContentThumbnailRecord,
   type FileState,
   type LocalNode,
   type LocalStore,
-  type ThumbnailRecord,
 } from '../src/sync/store';
 import { deferred, FakeClock, flush } from './helpers';
 
@@ -28,11 +27,8 @@ vi.mock('obsidian', async (importOriginal) => ({
 }));
 
 const FILE = '1'.repeat(32);
-const OTHER = '2'.repeat(32);
-const THIRD = '3'.repeat(32);
 const VERSION = '4'.repeat(32);
-const OTHER_VERSION = '5'.repeat(32);
-const THIRD_VERSION = '6'.repeat(32);
+const SOURCE_SHA256 = '2501302c0464719ae433103d7f70c01350d8dceee909f52197fe284905e20a96';
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0x01]);
 const WEBP = new Uint8Array([
   0x52, 0x49, 0x46, 0x46, 0x04, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
@@ -48,9 +44,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-interface FakeApi extends Pick<SyncApi, 'putThumbnail' | 'getThumbnail'> {
-  putThumbnail: ReturnType<typeof vi.fn<SyncApi['putThumbnail']>>;
-  getThumbnail: ReturnType<typeof vi.fn<SyncApi['getThumbnail']>>;
+interface FakeApi extends Pick<SyncApi, 'putContentThumbnail' | 'getContentThumbnail'> {
+  putContentThumbnail: ReturnType<typeof vi.fn<SyncApi['putContentThumbnail']>>;
+  getContentThumbnail: ReturnType<typeof vi.fn<SyncApi['getContentThumbnail']>>;
 }
 
 function node(
@@ -66,7 +62,7 @@ function node(
     kind: 'file',
     revision: 1,
     path,
-    syncedSha256: 'a'.repeat(64),
+    syncedSha256: SOURCE_SHA256,
     contentVersionId: versionId,
     contentSize: 4,
     contentSeq: 1,
@@ -83,7 +79,7 @@ function state(
   return {
     nodeId,
     versionId,
-    sha256: 'a'.repeat(64),
+    sha256: SOURCE_SHA256,
     size: 4,
     mtime: 1,
     status,
@@ -93,27 +89,28 @@ function state(
 
 async function fixture(options: {
   render?: (input: Parameters<ThumbnailRenderer['render']>[0]) => Promise<ThumbnailResult | null>;
-  get?: SyncApi['getThumbnail'];
+  get?: SyncApi['getContentThumbnail'];
   states?: FileState[];
   nodes?: LocalNode[];
   readBinary?: (path: string) => Promise<Uint8Array>;
+  stat?: (path: string) => Promise<{ size: number; mtime: number } | null>;
 } = {}) {
   const store = await openLocalStore(`thumbnails-${stores.length}`, new IDBFactory());
   stores.push(store);
   const api: FakeApi = {
-    putThumbnail: vi.fn(async () => undefined),
-    getThumbnail: vi.fn(options.get ?? (async () => null)),
+    putContentThumbnail: vi.fn(async () => undefined),
+    getContentThumbnail: vi.fn(options.get ?? (async () => null)),
   };
   const renderer: ThumbnailRenderer = {
     render: vi.fn(options.render ?? (async () => ({ data: JPEG, type: 'image/jpeg' as const }))),
   };
   const clock = new FakeClock();
   const nodes = new Map((options.nodes ?? [node(FILE, 'photo.png', VERSION)]).map((item) => [item.id, item]));
-  const hash = await sha256Bytes(JPEG);
-  for (const node of nodes.values()) node.syncedSha256 = hash;
+  for (const node of nodes.values()) node.syncedSha256 = SOURCE_SHA256;
   const fileStates = vi.fn(async () => options.states ?? []);
   const readBinary = vi.fn(options.readBinary ?? (async () => JPEG.slice()));
-  const service = new ThumbnailService({
+  const stat = vi.fn(options.stat ?? (async () => ({ size: JPEG.byteLength, mtime: 1 })));
+  const deps = {
     api,
     store,
     renderer,
@@ -121,331 +118,229 @@ async function fixture(options: {
     nodes: () => nodes,
     fileStates,
     readBinary,
-  });
+    stat,
+  };
+  const service = new ThumbnailService(deps);
   services.push(service);
-  return { api, clock, fileStates, nodes, renderer, service, store, readBinary };
-}
-
-async function commitThumbnail(
-  f: Awaited<ReturnType<typeof fixture>>, nodeId: string, versionId: string, path: string,
-): Promise<void> {
-  let done = false;
-  const committing = f.service.afterCommit(nodeId, versionId, path, await sha256Bytes(JPEG)).then(() => { done = true; });
-  await vi.waitFor(() => { f.clock.advance(0); expect(done).toBe(true); });
-  await committing;
+  return { api, clock, fileStates, hash: SOURCE_SHA256, nodes, renderer, service, stat, store, readBinary };
 }
 
 describe('ThumbnailService', () => {
-  it.each(['archive.zip', 'audio.MP3', 'extensionless'])(
-    'N5 unsupported %s avoids source reads and rendering on commit and backfill', async (path) => {
-      const f = await fixture({ nodes: [node(FILE, path, VERSION)], states: [state(FILE, VERSION)] });
-      await commitThumbnail(f, FILE, OTHER_VERSION, path);
-      expect(f.readBinary).not.toHaveBeenCalled();
-      f.service.startBackfill();
-      await vi.waitFor(() => { f.clock.advance(0); expect(f.fileStates).toHaveBeenCalled(); });
-      // A supported sentinel queued after backfill proves the scheduler has drained it.
-      await commitThumbnail(f, OTHER, THIRD_VERSION, 'sentinel.png');
-      expect(f.readBinary.mock.calls).toEqual([['sentinel.png']]);
-      expect(f.renderer.render).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it('post-commit rendering uses a verified snapshot even if the path is replaced during rendering', async () => {
-    let disk = JPEG.slice();
-    const entered = deferred<void>();
-    const release = deferred<void>();
-    const f = await fixture({
-      readBinary: async () => disk.slice(),
-      render: async (input) => {
-        entered.resolve();
-        await release.promise;
-        return { data: input.bytes ?? disk, type: 'image/jpeg' };
-      },
-    });
-    const commit = f.service.afterCommit(FILE, VERSION, 'photo.png', await sha256Bytes(JPEG));
+  it('announce renders from the local file and posts by content hash', async () => {
+    const f = await fixture();
+    const rendering = f.service.afterAnnounce(FILE, f.hash, 'photo.png', { size: JPEG.byteLength, mtime: 1 });
     f.clock.advance(0);
-    await entered.promise;
-    disk = new Uint8Array([0xff, 0xd8, 0xff, 2]);
-    release.resolve();
-    await commit;
-    expect(f.api.putThumbnail).toHaveBeenCalledWith(FILE, VERSION, JPEG, 'image/jpeg');
+    await rendering;
+
+    expect(f.readBinary).toHaveBeenCalledExactlyOnceWith('photo.png');
+    expect(f.renderer.render).toHaveBeenCalledExactlyOnceWith({ path: 'photo.png', bytes: JPEG, extension: 'png' });
+    expect(f.api.putContentThumbnail).toHaveBeenCalledExactlyOnceWith(FILE, f.hash, JPEG, 'image/jpeg');
+    expect(await f.store.contentThumbnail(FILE, f.hash)).toMatchObject({
+      key: `${FILE}:${f.hash}`, nodeId: FILE, sha256: f.hash, data: JPEG, type: 'image/jpeg',
+    });
   });
 
-  it('post-commit skips a path replaced before its source can be verified', async () => {
+  it('video renders without reading bytes', async () => {
+    const size = 70 * 1024 * 1024;
+    const f = await fixture({
+      readBinary: async () => { throw new Error('video bytes must not be read'); },
+      stat: async () => ({ size, mtime: 1 }),
+    });
+    const rendering = f.service.afterAnnounce(FILE, f.hash, 'clip.mp4', { size, mtime: 1 });
+    f.clock.advance(0);
+    await rendering;
+
+    expect(f.readBinary).not.toHaveBeenCalled();
+    expect(f.renderer.render).toHaveBeenCalledExactlyOnceWith({ path: 'clip.mp4', bytes: null, extension: 'mp4' });
+    expect(f.api.putContentThumbnail).toHaveBeenCalledExactlyOnceWith(FILE, f.hash, JPEG, 'image/jpeg');
+  });
+
+  it('images and PDFs over the interleaved read limit are skipped at announce time', async () => {
+    const size = 20 * 1024 * 1024 + 1;
+    const f = await fixture({ stat: async () => ({ size, mtime: 1 }) });
+    const rendering = f.service.afterAnnounce(FILE, f.hash, 'scan.pdf', { size, mtime: 1 });
+    f.clock.advance(0);
+    await rendering;
+    expect(f.stat).not.toHaveBeenCalled();
+    expect(f.readBinary).not.toHaveBeenCalled();
+    expect(f.renderer.render).not.toHaveBeenCalled();
+  });
+
+  it('a changed file is not thumbnailed with the announced hash', async () => {
+    const f = await fixture({
+      stat: vi.fn()
+        .mockResolvedValueOnce({ size: JPEG.byteLength, mtime: 1 })
+        .mockResolvedValueOnce({ size: JPEG.byteLength, mtime: 2 }),
+    });
+    const rendering = f.service.afterAnnounce(FILE, f.hash, 'photo.png', { size: JPEG.byteLength, mtime: 1 });
+    f.clock.advance(0);
+    await rendering;
+
+    expect(f.renderer.render).toHaveBeenCalledOnce();
+    expect(f.api.putContentThumbnail).not.toHaveBeenCalled();
+    expect(await f.store.contentThumbnail(FILE, f.hash)).toBeNull();
+  });
+
+  it('no fetch while the flag is false', async () => {
+    const current = { ...node(FILE, 'photo.png', VERSION), contentThumbnail: false };
+    const f = await fixture({ nodes: [current] });
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+    f.service.prefetch(FILE, f.hash);
+    f.clock.advance(0);
+    expect(f.api.getContentThumbnail).not.toHaveBeenCalled();
+  });
+
+  it('a flag turning true fetches and notifies once', async () => {
+    const current = { ...node(FILE, 'photo.png', VERSION), contentThumbnail: false };
+    const f = await fixture({ nodes: [current] });
+    f.api.getContentThumbnail.mockResolvedValue(JPEG);
+    const listener = vi.fn();
+    f.service.subscribe(FILE, f.hash, listener);
+
+    f.service.notifyNode(current);
+    f.clock.advance(0);
+    expect(f.api.getContentThumbnail).not.toHaveBeenCalled();
+    const available = { ...current, contentThumbnail: true };
+    f.nodes.set(FILE, available);
+    f.service.notifyNode(available);
+    await vi.waitFor(() => { f.clock.advance(0); expect(listener).toHaveBeenCalledOnce(); });
+    f.service.notifyNode(available);
+    f.clock.advance(0);
+
+    expect(f.api.getContentThumbnail).toHaveBeenCalledExactlyOnceWith(FILE, f.hash);
+    expect(listener).toHaveBeenCalledOnce();
+  });
+
+  it('an incoming flag turning true fetches by its incoming content hash', async () => {
+    const incomingSha256 = 'b'.repeat(64);
+    const current = {
+      ...node(FILE, 'photo.png', VERSION),
+      syncedSha256: null,
+      contentVersionId: null,
+      incoming: { sha256: incomingSha256, size: 12, received: 0, deviceName: null, thumbnail: false },
+    };
+    const f = await fixture({ nodes: [current] });
+    const available = { ...current, incoming: { ...current.incoming, thumbnail: true } };
+    f.nodes.set(FILE, available);
+    f.api.getContentThumbnail.mockResolvedValue(JPEG);
+    f.service.notifyNode(available);
+    await vi.waitFor(() => { f.clock.advance(0); expect(f.api.getContentThumbnail).toHaveBeenCalledOnce(); });
+    expect(f.api.getContentThumbnail).toHaveBeenCalledWith(FILE, incomingSha256);
+  });
+
+  it('thumbnail follows the content hash, not the node', async () => {
+    const oldSha256 = 'b'.repeat(64);
+    const current = { ...node(FILE, 'photo.png', VERSION), contentThumbnail: false };
+    const f = await fixture({ nodes: [current] });
+    await f.store.putContentThumbnail({
+      key: `${FILE}:${oldSha256}`, nodeId: FILE, sha256: oldSha256,
+      data: JPEG, type: 'image/jpeg', fetchedAt: f.clock.now(),
+    });
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+    expect(f.api.getContentThumbnail).not.toHaveBeenCalled();
+  });
+
+  it('older server without flags keeps the 10-minute memory', async () => {
+    const f = await fixture();
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+    f.clock.advance(599_999);
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+    expect(f.api.getContentThumbnail).toHaveBeenCalledTimes(1);
+    f.clock.advance(1);
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+    expect(f.api.getContentThumbnail).toHaveBeenCalledTimes(2);
+  });
+
+  it('a true flag does not remember a missing response', async () => {
+    const current = { ...node(FILE, 'photo.png', VERSION), contentThumbnail: true };
+    const f = await fixture({ nodes: [current] });
+
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+    await expect(f.service.thumbnailFor(FILE, f.hash)).resolves.toBeNull();
+
+    expect(f.api.getContentThumbnail).toHaveBeenCalledTimes(2);
+    expect(await f.store.contentThumbnail(FILE, f.hash)).toBeNull();
+  });
+
+  it('a retained legacy placeholder retries an early 404', async () => {
+    const f = await fixture({ states: [state(FILE, VERSION, 'placeholder')] });
+    f.service.prefetch(FILE, f.hash);
+    await vi.waitFor(async () => {
+      f.clock.advance(0);
+      expect(await f.store.contentThumbnail(FILE, f.hash)).toMatchObject({ data: null });
+    });
+    f.api.getContentThumbnail.mockResolvedValue(JPEG);
+    f.clock.advance(600_001);
+    await vi.waitFor(async () => {
+      f.clock.advance(0);
+      expect(await f.store.contentThumbnail(FILE, f.hash)).toMatchObject({ data: JPEG });
+    });
+    expect(f.api.getContentThumbnail).toHaveBeenCalledTimes(2);
+  });
+
+  it('commit fallback skips content that already has a thumbnail', async () => {
+    const f = await fixture();
+    await f.store.putContentThumbnail({
+      key: `${FILE}:${f.hash}`, nodeId: FILE, sha256: f.hash,
+      data: JPEG, type: 'image/jpeg', fetchedAt: f.clock.now(),
+    });
+    const fallback = f.service.afterCommit(FILE, f.hash, 'photo.png');
+    f.clock.advance(0);
+    await fallback;
+    expect(f.readBinary).not.toHaveBeenCalled();
+    expect(f.renderer.render).not.toHaveBeenCalled();
+    expect(f.api.putContentThumbnail).not.toHaveBeenCalled();
+  });
+
+  it('commit fallback keeps the content hash check', async () => {
     const replacement = new Uint8Array([0xff, 0xd8, 0xff, 2]);
     const f = await fixture({ readBinary: async () => replacement });
-    const commit = f.service.afterCommit(FILE, VERSION, 'photo.png', await sha256Bytes(JPEG));
+    const fallback = f.service.afterCommit(FILE, f.hash, 'photo.png');
     f.clock.advance(0);
-    await commit;
+    await fallback;
     expect(f.renderer.render).not.toHaveBeenCalled();
-    expect(f.api.putThumbnail).not.toHaveBeenCalled();
+    expect(f.api.putContentThumbnail).not.toHaveBeenCalled();
   });
 
-  it('backfill revalidates the version after an awaited missing-thumbnail GET', async () => {
-    const missing = deferred<Uint8Array | null>();
-    const f = await fixture({ states: [state(FILE, VERSION)], get: () => missing.promise });
+  it('backfill keys downloaded content by node and sha256', async () => {
+    const current = { ...node(FILE, 'photo.png', VERSION), contentThumbnail: false };
+    const f = await fixture({ nodes: [current], states: [state(FILE, VERSION)] });
     f.service.startBackfill();
-    await vi.waitFor(() => { f.clock.advance(0); expect(f.api.getThumbnail).toHaveBeenCalledOnce(); });
-    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, contentVersionId: OTHER_VERSION });
-    missing.resolve(null);
-    // A sentinel prefetch observes completion of the preceding backfill job.
-    f.service.prefetch(OTHER, OTHER_VERSION);
-    await vi.waitFor(() => { f.clock.advance(0); expect(f.api.getThumbnail).toHaveBeenCalledTimes(2); });
-    expect(f.renderer.render).not.toHaveBeenCalled();
-    expect(f.api.putThumbnail).not.toHaveBeenCalled();
-  });
-
-  it('post-commit and backfill share one rendering slot', async () => {
-    const release = deferred<ThumbnailResult | null>();
-    const f = await fixture({ states: [state(FILE, VERSION)], render: () => release.promise });
-    f.service.startBackfill();
-    await vi.waitFor(() => { f.clock.advance(0); expect(f.renderer.render).toHaveBeenCalledOnce(); });
-    const commits = Array.from({ length: 12 }, (_, i) =>
-      f.service.afterCommit(OTHER, i.toString(16).padStart(32, '0'), 'photo.png', 'a'.repeat(64)));
-    expect(f.renderer.render).toHaveBeenCalledTimes(1);
-    f.service.dispose();
-    release.resolve(null);
-    await Promise.all(commits);
-  });
-
-  it('a retained placeholder retries an early 404 and becomes available offline without another event', async () => {
-    const f = await fixture({ states: [state(FILE, VERSION, 'placeholder')] });
-    f.service.prefetch(FILE, VERSION);
     await vi.waitFor(async () => {
       f.clock.advance(0);
-      expect(await f.store.thumbnail(VERSION)).toMatchObject({ data: null });
+      expect(await f.store.contentThumbnail(FILE, f.hash)).toMatchObject({ data: JPEG });
     });
-    f.api.getThumbnail.mockResolvedValue(JPEG);
-    f.clock.advance(600_001);
-    await vi.waitFor(async () => {
-      f.clock.advance(0);
-      expect(await f.store.thumbnail(VERSION)).toMatchObject({ data: JPEG });
-    });
-    f.api.getThumbnail.mockRejectedValue(new Error('offline'));
-    const thumbnail = await f.service.thumbnailFor(FILE, VERSION);
-    expect(thumbnail).not.toBeNull();
-    thumbnail?.revoke();
-    expect(f.api.getThumbnail).toHaveBeenCalledTimes(2);
+    expect(f.api.putContentThumbnail).toHaveBeenCalledExactlyOnceWith(FILE, f.hash, JPEG, 'image/jpeg');
   });
 
-  it('queued commits read and render one snapshot at a time', async () => {
-    const release = deferred<ThumbnailResult | null>();
-    const f = await fixture({ render: () => release.promise });
-    const hash = await sha256Bytes(JPEG);
-    const commits = Array.from({ length: 12 }, (_, i) =>
-      f.service.afterCommit(FILE, i.toString(16).padStart(32, '0'), 'photo.png', hash));
-    f.clock.advance(0);
-    await vi.waitFor(() => expect(f.renderer.render).toHaveBeenCalledOnce());
-    expect(f.readBinary).toHaveBeenCalledOnce();
-    release.resolve({ data: JPEG, type: 'image/jpeg' });
-    await vi.waitFor(() => { f.clock.advance(0); expect(f.api.putThumbnail).toHaveBeenCalledTimes(12); });
-    await Promise.all(commits);
-    expect(f.readBinary).toHaveBeenCalledTimes(12);
-  });
-
-  it('late-thumbnail notifications are scoped to the version and stop after unsubscribe', async () => {
-    const f = await fixture({ states: [state(FILE, VERSION, 'placeholder')] });
-    const available = vi.fn();
-    const unrelated = vi.fn();
-    const removed = vi.fn();
-    f.service.subscribe(FILE, VERSION, available);
-    f.service.subscribe(FILE, OTHER_VERSION, unrelated);
-    f.service.subscribe(FILE, VERSION, removed)();
-    f.service.prefetch(FILE, VERSION);
-    await vi.waitFor(async () => {
-      f.clock.advance(0);
-      expect(await f.store.thumbnail(VERSION)).toMatchObject({ data: null });
-    });
-    expect(available).not.toHaveBeenCalled();
-    f.api.getThumbnail.mockResolvedValue(JPEG);
-    f.clock.advance(600_001);
-    await vi.waitFor(() => { f.clock.advance(0); expect(available).toHaveBeenCalledOnce(); });
-    expect(unrelated).not.toHaveBeenCalled();
-    expect(removed).not.toHaveBeenCalled();
-  });
-
-  it.each(['downloaded', 'new version', 'deleted', 'disposed'])('missing-thumbnail retry stops for a %s placeholder', async (change) => {
-    const f = await fixture({ states: [state(FILE, VERSION, 'placeholder')] });
-    f.service.prefetch(FILE, VERSION);
-    await vi.waitFor(async () => {
-      f.clock.advance(0);
-      expect(await f.store.thumbnail(VERSION)).toMatchObject({ data: null });
-    });
-    if (change === 'downloaded') f.fileStates.mockResolvedValue([state(FILE, VERSION)]);
-    if (change === 'new version') f.nodes.set(FILE, { ...f.nodes.get(FILE)!, contentVersionId: OTHER_VERSION });
-    if (change === 'deleted') f.nodes.delete(FILE);
-    if (change === 'disposed') f.service.dispose();
-    f.clock.advance(600_001);
-    await vi.waitFor(() => { f.clock.advance(0); expect(f.clock.timers.size).toBe(0); });
-    expect(f.api.getThumbnail).toHaveBeenCalledOnce();
-  });
-
-  it('a commit uploads a thumbnail once', async () => {
-    const f = await fixture();
-
-    await commitThumbnail(f, FILE, VERSION, 'photo.png');
-    await commitThumbnail(f, FILE, VERSION, 'photo.png');
-
-    expect(f.renderer.render).toHaveBeenCalledTimes(1);
-    expect(f.renderer.render).toHaveBeenCalledWith({ path: 'photo.png', bytes: JPEG, extension: 'png' });
-    expect(f.api.putThumbnail).toHaveBeenCalledTimes(1);
-    expect(f.api.putThumbnail).toHaveBeenCalledWith(FILE, VERSION, JPEG, 'image/jpeg');
-    expect(await f.store.thumbnail(VERSION)).toMatchObject({
-      versionId: VERSION,
-      data: JPEG,
-      type: 'image/jpeg',
-    });
-  });
-
-  it('a renderer failure uploads nothing and does not retry for that version', async () => {
-    const f = await fixture({ render: async () => null });
-
-    await commitThumbnail(f, FILE, VERSION, 'broken.png');
-    await commitThumbnail(f, FILE, VERSION, 'broken.png');
-
-    expect(f.renderer.render).toHaveBeenCalledTimes(1);
-    expect(f.api.putThumbnail).not.toHaveBeenCalled();
-  });
-
-  it('a thumbnail over the limit from the renderer is not uploaded', async () => {
-    const oversized = new Uint8Array(49_153);
-    oversized.set(JPEG);
-    const f = await fixture({
-      render: async () => ({ data: oversized, type: 'image/jpeg' }),
-    });
-
-    await commitThumbnail(f, FILE, VERSION, 'large.jpg');
-
-    expect(f.api.putThumbnail).not.toHaveBeenCalled();
-    expect(await f.store.thumbnail(VERSION)).toBeNull();
-  });
-
-  it('thumbnailFor uses the cache offline', async () => {
+  it('thumbnailFor uses the content cache offline and revokes its URL once', async () => {
     const f = await fixture({ get: async () => { throw new Error('offline'); } });
-    await f.store.putThumbnail({
-      versionId: VERSION,
-      data: WEBP,
-      type: 'image/webp',
-      fetchedAt: f.clock.now(),
-    });
+    const record: ContentThumbnailRecord = {
+      key: `${FILE}:${f.hash}`, nodeId: FILE, sha256: f.hash,
+      data: WEBP, type: 'image/webp', fetchedAt: f.clock.now(),
+    };
+    await f.store.putContentThumbnail(record);
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:cached');
     const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
-
-    const thumbnail = await f.service.thumbnailFor(FILE, VERSION);
-
+    const thumbnail = await f.service.thumbnailFor(FILE, f.hash);
     expect(thumbnail?.url).toBe('blob:cached');
-    expect(f.api.getThumbnail).not.toHaveBeenCalled();
-    const blob = createObjectURL.mock.calls[0]?.[0] as Blob | undefined;
-    expect(blob).toBeInstanceOf(Blob);
-    expect(blob?.type).toBe('image/webp');
+    expect(f.api.getContentThumbnail).not.toHaveBeenCalled();
     thumbnail?.revoke();
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:cached');
+    thumbnail?.revoke();
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:cached');
+    expect((createObjectURL.mock.calls[0]?.[0] as Blob).type).toBe('image/webp');
   });
 
-  it('a 404 is remembered for ten minutes', async () => {
-    const f = await fixture();
-
-    await expect(f.service.thumbnailFor(FILE, VERSION)).resolves.toBeNull();
-    await expect(f.service.thumbnailFor(FILE, VERSION)).resolves.toBeNull();
-    f.clock.advance(599_999);
-    await expect(f.service.thumbnailFor(FILE, VERSION)).resolves.toBeNull();
-    expect(f.api.getThumbnail).toHaveBeenCalledTimes(1);
-
-    f.clock.advance(1);
-    await expect(f.service.thumbnailFor(FILE, VERSION)).resolves.toBeNull();
-    expect(f.api.getThumbnail).toHaveBeenCalledTimes(2);
-  });
-
-  it('placeholders prefetch their thumbnails one at a time', async () => {
-    const first = deferred<Uint8Array | null>();
-    const f = await fixture({
-      get: vi.fn()
-        .mockImplementationOnce(() => first.promise)
-        .mockResolvedValueOnce(WEBP),
-    });
-
-    f.service.prefetch(FILE, VERSION);
-    f.service.prefetch(OTHER, OTHER_VERSION);
-    f.clock.advance(0);
-    await vi.waitFor(() => expect(f.api.getThumbnail).toHaveBeenCalledTimes(1));
-
-    expect(f.api.getThumbnail).toHaveBeenCalledTimes(1);
-    expect(f.api.getThumbnail).toHaveBeenLastCalledWith(FILE, VERSION);
-
-    first.resolve(JPEG);
-    await vi.waitFor(async () => {
-      f.clock.advance(0);
-      expect(await f.store.thumbnail(OTHER_VERSION)).toMatchObject({ data: WEBP });
-    });
-
-    expect(f.api.getThumbnail).toHaveBeenCalledTimes(2);
-    expect(f.api.getThumbnail).toHaveBeenLastCalledWith(OTHER, OTHER_VERSION);
-    expect(await f.store.thumbnail(VERSION)).toMatchObject({ data: JPEG, type: 'image/jpeg' });
-    expect(await f.store.thumbnail(OTHER_VERSION)).toMatchObject({ data: WEBP, type: 'image/webp' });
-  });
-
-  it('backfill renders only downloaded files missing a thumbnail', async () => {
-    const staleVersion = '7'.repeat(32);
-    const missingNode = '8'.repeat(32);
-    const f = await fixture({
-      nodes: [
-        node(FILE, 'photo.png', VERSION),
-        node(OTHER, 'waiting.pdf', OTHER_VERSION),
-        node(THIRD, 'ready.mp4', THIRD_VERSION),
-        node(missingNode, 'changed.jpg', VERSION),
-      ],
-      states: [
-        state(FILE, VERSION),
-        state(OTHER, OTHER_VERSION, 'placeholder'),
-        state(THIRD, THIRD_VERSION),
-        state(missingNode, staleVersion),
-      ],
-      get: async (_nodeId, versionId) => versionId === THIRD_VERSION ? WEBP : null,
-    });
-
-    f.service.startBackfill();
-    await vi.waitFor(() => {
-      f.clock.advance(0);
-      expect(f.api.getThumbnail).toHaveBeenCalledWith(THIRD, THIRD_VERSION);
-    });
-
-    expect(f.api.getThumbnail).toHaveBeenCalledTimes(3);
-    expect(f.api.getThumbnail).toHaveBeenCalledWith(FILE, VERSION);
-    expect(f.api.getThumbnail).toHaveBeenCalledWith(THIRD, THIRD_VERSION);
-    expect(f.renderer.render).toHaveBeenCalledTimes(1);
-    expect(f.renderer.render).toHaveBeenCalledWith({ path: 'photo.png', bytes: JPEG, extension: 'png' });
-    expect(f.api.putThumbnail).toHaveBeenCalledTimes(1);
-    expect(f.api.putThumbnail).toHaveBeenCalledWith(FILE, VERSION, JPEG, 'image/jpeg');
-  });
-
-  it('dispose stops prefetch and backfill', async () => {
+  it('dispose stops queued preview work', async () => {
     const f = await fixture({ states: [state(FILE, VERSION)] });
-
-    f.service.prefetch(FILE, VERSION);
     f.service.startBackfill();
     f.service.dispose();
     f.clock.advance(0);
-
-    expect(f.api.getThumbnail).not.toHaveBeenCalled();
+    await flush();
     expect(f.fileStates).not.toHaveBeenCalled();
     expect(f.renderer.render).not.toHaveBeenCalled();
-    expect(f.api.putThumbnail).not.toHaveBeenCalled();
-  });
-
-  it('dispose while a prefetch awaits the cache prevents a network fetch', async () => {
-    const cached = deferred<ThumbnailRecord | null>();
-    const f = await fixture();
-    const cacheLookup = vi.spyOn(f.store, 'thumbnail').mockReturnValue(cached.promise);
-
-    f.service.prefetch(FILE, VERSION);
-    f.clock.advance(0);
-    await vi.waitFor(() => expect(cacheLookup).toHaveBeenCalledWith(VERSION));
-
-    f.service.dispose();
-    cached.resolve(null);
-    await flush();
-
-    expect(f.api.getThumbnail).not.toHaveBeenCalled();
+    expect(f.api.getContentThumbnail).not.toHaveBeenCalled();
   });
 });
 
@@ -543,26 +438,22 @@ describe('createBrowserThumbnailRenderer', () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it('video decoding uses the verified snapshot URL and revokes it', async () => {
+  it('video decoding uses the vault resource path and ignores bytes', async () => {
     const video = Object.assign(new EventTarget(), {
       muted: false, playsInline: false, preload: '', src: '', duration: 0, videoWidth: 100, videoHeight: 100,
       removeAttribute: vi.fn(), load: vi.fn(),
     });
-    const createObjectURL = vi.fn((_blob: Blob) => 'blob:verified-video');
-    const revokeObjectURL = vi.fn();
-    const getResourcePath = vi.fn(() => 'mutable-path');
-    const view = { setTimeout, clearTimeout, URL: { createObjectURL, revokeObjectURL } };
+    const getResourcePath = vi.fn(() => 'app://vault/replaced.mp4');
+    const view = { setTimeout, clearTimeout };
     const canvas = { getContext: () => ({ drawImage: vi.fn() }), toBlob: (callback: BlobCallback) => callback(new Blob([JPEG])) };
     const document = { defaultView: view, createElement: (tag: string) => tag === 'video' ? video : canvas };
     const app = { workspace: { containerEl: { ownerDocument: document } }, vault: { adapter: { getResourcePath } } } as unknown as App;
     const renderer = createBrowserThumbnailRenderer(app);
-    const rendering = renderer.render({ path: 'replaced.mp4', bytes: JPEG, extension: 'mp4' });
+    const rendering = renderer.render({ path: 'replaced.mp4', bytes: null, extension: 'mp4' });
     video.dispatchEvent(new Event('loadeddata'));
     await rendering;
-    expect(video.src).toBe('blob:verified-video');
-    expect(getResourcePath).not.toHaveBeenCalled();
-    expect(new Uint8Array(await (createObjectURL.mock.calls[0]![0] as Blob).arrayBuffer())).toEqual(JPEG);
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:verified-video');
+    expect(video.src).toBe('app://vault/replaced.mp4');
+    expect(getResourcePath).toHaveBeenCalledExactlyOnceWith('replaced.mp4');
   });
 
   it('destroys a stalled PDF loading task on timeout and handles destroy rejection', async () => {

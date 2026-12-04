@@ -44,7 +44,7 @@ export type FileNotice =
 export interface FilesStatus {
   transfer: { path: string; doneBytes: number; totalBytes: number; direction: 'up' | 'down' } | null;
   queued: number;
-  placeholders: Array<{ nodeId: string; path: string; size: number; versionId: string }>;
+  placeholders: Array<{ nodeId: string; path: string; size: number; versionId: string; sha256: string }>;
   tooLarge: string[];
   storage: { usedBytes: number; quotaBytes: number } | null;
   quotaBlocked: { nodeId?: string; path: string; owner: string } | null;
@@ -61,8 +61,9 @@ export interface FileManagerDeps {
   recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
   /** Requests optional preview work without waiting for it to finish. */
   afterAnnounce(nodeId: string, sha256: string, path: string, stat: { size: number; mtime: number }): void;
-  afterCommit(nodeId: string, versionId: string, path: string, sha256: string): void;
-  prefetchThumbnail(nodeId: string, versionId: string): void;
+  afterCommit(nodeId: string, sha256: string, path: string): void;
+  prefetchThumbnail(nodeId: string, sha256: string): void;
+  thumbnailSignal(node: LocalNode): void;
   vaultId: string;
   isMobile: boolean;
   downloadThreshold: () => number;
@@ -405,6 +406,14 @@ export class FileManager implements FileHooks {
   private async handleHook(hook: HookJob): Promise<void> {
     if (hook.kind === 'removed') await this.forget(hook.nodeId);
     else {
+      if (hook.kind === 'remote') {
+        const node = this.node(hook.nodeId);
+        if (node !== null) {
+          try { this.deps.thumbnailSignal(node); } catch {
+            // Thumbnail signals are optional and cannot prevent file reconciliation.
+          }
+        }
+      }
       await this.reconcile(hook.nodeId, hook.kind === 'remote');
       // A deferred reconciliation must not partially apply the local hook.
       if (hook.kind === 'local') this.unparkQuota();
@@ -577,8 +586,14 @@ export class FileManager implements FileHooks {
     for (const state of this.states.values()) {
       const node = this.node(state.nodeId);
       if (!node) continue;
-      if (this.ownsPlaceholder(node) && state.versionId !== null) {
-        placeholders.push({ nodeId: node.id, path: node.path, size: state.size, versionId: state.versionId });
+      if (this.ownsPlaceholder(node) && state.versionId !== null && node.syncedSha256 !== null) {
+        placeholders.push({
+          nodeId: node.id,
+          path: node.path,
+          size: state.size,
+          versionId: state.versionId,
+          sha256: node.syncedSha256,
+        });
       }
       if (state.status === 'too-large') tooLarge.add(node.path);
     }
@@ -993,8 +1008,9 @@ export class FileManager implements FileHooks {
     if (stat !== null) {
       if (this.ownsPlaceholder(node) && stat.size === 0) {
         await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder', mtime: stat.mtime });
-        if (typeof node.contentVersionId === 'string' && node.contentVersionId !== previousVersionId) {
-          this.prefetchThumbnail(node.id, node.contentVersionId);
+        if (typeof node.contentVersionId === 'string' && node.contentVersionId !== previousVersionId &&
+            node.syncedSha256 !== null) {
+          this.prefetchThumbnail(node.id, node.syncedSha256);
         }
       } else {
         // A pending row (including a migrated v6 row) proves intent, not ownership.
@@ -1014,7 +1030,9 @@ export class FileManager implements FileHooks {
     catch (error: unknown) { this.placeholderOwners.delete(node.id); throw error; }
     if (created) {
       await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder' });
-      if (typeof node.contentVersionId === 'string') this.prefetchThumbnail(node.id, node.contentVersionId);
+      if (typeof node.contentVersionId === 'string' && node.syncedSha256 !== null) {
+        this.prefetchThumbnail(node.id, node.syncedSha256);
+      }
       // A writer may have filled it during creation; handle those bytes as a same-node edit.
       await this.reconcile(node.id, false);
     } else {
@@ -1225,7 +1243,7 @@ export class FileManager implements FileHooks {
     }
     await this.mutate(() => this.deps.recordCommitted(nodeId, content));
     await this.recordSynced(nodeId, content, disk);
-    this.afterCommit(nodeId, content.version_id, disk.path, content.sha256);
+    this.afterCommit(nodeId, content.sha256, disk.path);
     await this.deleteUpload(nodeId, false, true);
     this.unparkQuota();
     this.quotaNotified = false;
@@ -1234,16 +1252,16 @@ export class FileManager implements FileHooks {
     });
   }
 
-  private afterCommit(nodeId: string, versionId: string, path: string, sha256: string): void {
+  private afterCommit(nodeId: string, sha256: string, path: string): void {
     if (this.disposed) return;
-    try { this.deps.afterCommit(nodeId, versionId, path, sha256); } catch {
+    try { this.deps.afterCommit(nodeId, sha256, path); } catch {
       // Thumbnail work is optional and must never roll back an acknowledged commit.
     }
   }
 
-  private prefetchThumbnail(nodeId: string, versionId: string): void {
+  private prefetchThumbnail(nodeId: string, sha256: string): void {
     if (this.disposed) return;
-    try { this.deps.prefetchThumbnail(nodeId, versionId); } catch {
+    try { this.deps.prefetchThumbnail(nodeId, sha256); } catch {
       // Placeholder state is authoritative even when its optional preview cannot be queued.
     }
   }

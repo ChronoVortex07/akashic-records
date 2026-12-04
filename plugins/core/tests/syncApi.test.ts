@@ -544,52 +544,6 @@ describe('SyncApi', () => {
     });
   });
 
-  it('puts and gets thumbnails with their exact binary wire contract and maps 404 to null', async () => {
-    const requests: Parameters<HttpTransport>[0][] = [];
-    const thumbnail = Uint8Array.from([0xff, 0xd8, 0xff, 0x01]);
-    const replies: HttpResponse[] = [
-      { status: 200, headers: {}, text: '' },
-      { status: 200, headers: {}, text: '', bytes: thumbnail.buffer },
-      response(404, { error: { code: 'not_found', message: 'missing', request_id: 'req_1' } }),
-    ];
-    const api = new SyncApi(async (request) => {
-      requests.push(request);
-      return replies.shift()!;
-    }, authSource(), 'https://service.test/base', 1_000);
-    const source = Uint8Array.from([0, ...thumbnail, 0]);
-
-    await expect(api.putThumbnail(nodeId, versionId, source.subarray(1, 5), 'image/jpeg'))
-      .resolves.toBeUndefined();
-    await expect(api.getThumbnail(nodeId, versionId)).resolves.toEqual(thumbnail);
-    await expect(api.getThumbnail(nodeId, '5'.repeat(32))).resolves.toBeNull();
-
-    expect(requests[0]).toEqual({
-      url: `https://service.test/base/v2/files/${nodeId}/versions/${versionId}/thumbnail`,
-      method: 'PUT',
-      headers: {
-        Authorization: 'Bearer access-token-1',
-        Accept: 'application/json',
-        'X-Knowledge-Api-Version': '2',
-        'Content-Type': 'image/jpeg',
-      },
-      body: expect.any(ArrayBuffer),
-    });
-    expect(new Uint8Array(requests[0]!.body as ArrayBuffer)).toEqual(thumbnail);
-    expect(requests[1]).toEqual({
-      url: `https://service.test/base/v2/files/${nodeId}/versions/${versionId}/thumbnail`,
-      method: 'GET',
-      headers: {
-        Authorization: 'Bearer access-token-1',
-        Accept: 'application/octet-stream',
-        'X-Knowledge-Api-Version': '2',
-      },
-      responseType: 'bytes',
-    });
-    expect(requests[2]?.url).toBe(
-      `https://service.test/base/v2/files/${nodeId}/versions/${'5'.repeat(32)}/thumbnail`,
-    );
-  });
-
   it('puts and gets content thumbnails by sha256 and maps 404 to null', async () => {
     const requests: Parameters<HttpTransport>[0][] = [];
     const thumbnail = Uint8Array.from([0xff, 0xd8, 0xff, 0x01]);

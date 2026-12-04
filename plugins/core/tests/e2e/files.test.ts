@@ -413,7 +413,7 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
       .filter((candidate) => candidate.kind === 'file' && candidate.name === path)).toHaveLength(1);
   }, TEST_TIMEOUT);
 
-  it("A's commit uploads a thumbnail that B can fetch while offline after prefetch", async () => {
+  it("A's thumbnail signal lets B fetch by content and use the cache offline", async () => {
     const rendering = deferred<void>();
     const clock = new FakeClock();
     const render = vi.fn(async () => { await rendering.promise; return { data: FAKE_THUMBNAIL_JPEG, type: 'image/jpeg' as const }; });
@@ -427,48 +427,48 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     await fixture.a.vault.writeBinary(path, data);
     const node = await waitForCommittedFile(fixture.a, path);
     const versionId = node.content?.version_id;
-    if (versionId === undefined) throw new Error('thumbnail fixture did not commit a version');
+    const sha256 = node.content?.sha256;
+    if (versionId === undefined || sha256 === undefined) throw new Error('thumbnail fixture did not commit content');
     await waitForPlaceholder(fixture.b, node.id);
-    await waitFor(async () => {
-      clock.advance(0);
-      return (await fixture.b.store.thumbnail(versionId))?.data === null;
-    }, 'device B did not observe the early thumbnail 404');
+    expect(await fixture.b.store.contentThumbnail(node.id, sha256)).toBeNull();
     rendering.resolve();
     await waitFor(
       async () => equalOptionalBytes(
-        await fixture.a.auth.api.getThumbnail(node.id, versionId),
+        await fixture.a.auth.api.getContentThumbnail(node.id, sha256),
         FAKE_THUMBNAIL_JPEG,
       ),
       'device A did not upload its rendered thumbnail',
     );
     expect(render).toHaveBeenCalledWith({ path, bytes: data, extension: 'png' });
 
-    const getThumbnail = vi.spyOn(fixture.b.auth.api, 'getThumbnail');
+    const getContentThumbnail = vi.spyOn(fixture.b.auth.api, 'getContentThumbnail');
     try {
-      clock.advance(600_001);
       await waitFor(
         async () => {
           clock.advance(0);
-          return equalOptionalBytes((await fixture.b.store.thumbnail(versionId))?.data ?? null, FAKE_THUMBNAIL_JPEG);
+          return equalOptionalBytes(
+            (await fixture.b.store.contentThumbnail(node.id, sha256))?.data ?? null,
+            FAKE_THUMBNAIL_JPEG,
+          );
         },
         'device B did not prefetch the thumbnail',
       );
-      expect(getThumbnail).toHaveBeenCalledWith(node.id, versionId);
+      expect(getContentThumbnail).toHaveBeenCalledWith(node.id, sha256);
 
-      getThumbnail.mockClear();
-      getThumbnail.mockRejectedValue(new NetworkError('injected offline thumbnail request'));
-      const thumbnail = await fixture.b.engine.thumbnailFor(node.id, versionId);
+      getContentThumbnail.mockClear();
+      getContentThumbnail.mockRejectedValue(new NetworkError('injected offline thumbnail request'));
+      const thumbnail = await fixture.b.engine.thumbnailFor(node.id, sha256);
       if (thumbnail === null) throw new Error('prefetched thumbnail was unavailable offline');
       try {
         const response = await fetch(thumbnail.url);
         expect(response.headers.get('content-type')).toBe('image/jpeg');
         expect(new Uint8Array(await response.arrayBuffer())).toEqual(FAKE_THUMBNAIL_JPEG);
-        expect(getThumbnail).not.toHaveBeenCalled();
+        expect(getContentThumbnail).not.toHaveBeenCalled();
       } finally {
         thumbnail.revoke();
       }
     } finally {
-      getThumbnail.mockRestore();
+      getContentThumbnail.mockRestore();
     }
   }, TEST_TIMEOUT);
 

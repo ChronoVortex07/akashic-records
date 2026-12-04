@@ -19,6 +19,9 @@ const MANUAL_ID = '30303030303030303030303030303030';
 const VIDEO_VERSION = '40404040404040404040404040404040';
 const PHOTO_VERSION = '50505050505050505050505050505050';
 const MANUAL_VERSION = '60606060606060606060606060606060';
+const VIDEO_SHA256 = 'b'.repeat(64);
+const PHOTO_SHA256 = 'a'.repeat(64);
+const MANUAL_SHA256 = 'c'.repeat(64);
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -29,9 +32,10 @@ describe('NotDownloadedIndex', () => {
   it('resolve uses the metadata result for exact, relative and basename links', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: PHOTO_ID, path: 'photo.png', size: 1_024, versionId: PHOTO_VERSION },
-      { nodeId: MANUAL_ID, path: 'Notes/manual.pdf', size: 2_048, versionId: MANUAL_VERSION },
-      { nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION },
+      { nodeId: PHOTO_ID, path: 'photo.png', size: 1_024, versionId: PHOTO_VERSION, sha256: PHOTO_SHA256 },
+      { nodeId: MANUAL_ID, path: 'Notes/manual.pdf', size: 2_048, versionId: MANUAL_VERSION, sha256: MANUAL_SHA256 },
+      { nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION,
+        sha256: VIDEO_SHA256 },
     ]);
 
     const resolve = vi.fn((link: string) => ({ path: {
@@ -48,8 +52,8 @@ describe('NotDownloadedIndex', () => {
   it('an unresolved basename is never matched against just the placeholders', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: PHOTO_ID, path: 'First/photo.png', size: 1_024, versionId: PHOTO_VERSION },
-      { nodeId: VIDEO_ID, path: 'Second/PHOTO.PNG', size: 2_048, versionId: VIDEO_VERSION },
+      { nodeId: PHOTO_ID, path: 'First/photo.png', size: 1_024, versionId: PHOTO_VERSION, sha256: PHOTO_SHA256 },
+      { nodeId: VIDEO_ID, path: 'Second/PHOTO.PNG', size: 2_048, versionId: VIDEO_VERSION, sha256: VIDEO_SHA256 },
     ]);
 
     expect(index.resolve('photo.png', 'Notes/Page.md', () => null)).toBeNull();
@@ -57,7 +61,8 @@ describe('NotDownloadedIndex', () => {
 
   it('headings and aliases are ignored', () => {
     const index = new NotDownloadedIndex();
-    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION }]);
+    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25 * 1_024 * 1_024,
+      versionId: VIDEO_VERSION, sha256: VIDEO_SHA256 }]);
 
     const resolve = vi.fn((path: string) => ({ path }));
     expect(index.resolve('Media/video.mp4#t=30|Watch this', 'Notes/Page.md', resolve)).toMatchObject({
@@ -87,7 +92,8 @@ describe('registerDownloadButtons', () => {
   it.each(['Local/photo.png', 'photo.png', '../Local/photo.png']) (
     'both renderers leave the resolved downloaded attachment untouched: %s', (link) => {
       const index = new NotDownloadedIndex();
-      index.update([{ nodeId: PHOTO_ID, path: 'Remote/photo.png', size: 25, versionId: PHOTO_VERSION }]);
+      index.update([{ nodeId: PHOTO_ID, path: 'Remote/photo.png', size: 25,
+        versionId: PHOTO_VERSION, sha256: PHOTO_SHA256 }]);
       const resolve = vi.fn(() => ({ path: 'Local/photo.png' }));
       const fixture = pluginFixture(index, resolve);
       const root = document.createElement('div');
@@ -113,7 +119,8 @@ describe('registerDownloadButtons', () => {
     });
     root.innerHTML = markup;
     fixture.processor(root, context('Notes/Page.md'));
-    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25, versionId: VIDEO_VERSION }]);
+    index.update([{ nodeId: VIDEO_ID, path: 'Media/video.mp4', size: 25,
+      versionId: VIDEO_VERSION, sha256: VIDEO_SHA256 }]);
     expect(fixture.rerender).toHaveBeenCalledWith(true);
     const button = root.querySelector<HTMLButtonElement>('.akashic-preview-card button');
     expect(button).not.toBeNull();
@@ -130,7 +137,13 @@ describe('registerDownloadButtons', () => {
 
   it('an image embed of a placeholder renders the thumbnail card', async () => {
     const index = new NotDownloadedIndex();
-    index.update([{ nodeId: PHOTO_ID, path: 'Media/photo.png', size: 1_024, versionId: PHOTO_VERSION }]);
+    index.update([{
+      nodeId: PHOTO_ID,
+      path: 'Media/photo.png',
+      size: 1_024,
+      versionId: PHOTO_VERSION,
+      sha256: PHOTO_SHA256,
+    }]);
     const fixture = pluginFixture(index);
     fixture.thumbnailFor.mockResolvedValue({ url: 'blob:photo', revoke: vi.fn() });
     const root = document.createElement('div');
@@ -143,7 +156,7 @@ describe('registerDownloadButtons', () => {
       alt: 'photo.png',
     });
     expect(root.querySelector<HTMLImageElement>('.akashic-preview-card img')?.src).toBe('blob:photo');
-    expect(fixture.thumbnailFor).toHaveBeenCalledWith(PHOTO_ID, PHOTO_VERSION);
+    expect(fixture.thumbnailFor).toHaveBeenCalledWith(PHOTO_ID, PHOTO_SHA256);
   });
 
   it('a placeholder without a thumbnail renders the info card', async () => {
@@ -174,8 +187,10 @@ describe('registerDownloadButtons', () => {
   it('resolves ordinary Markdown links and encoded destinations while keeping wiki filenames literal', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: VIDEO_ID, path: 'Media/my video(1).mp4', size: 25, versionId: VIDEO_VERSION },
-      { nodeId: PHOTO_ID, path: 'literal%20name.png', size: 25, versionId: PHOTO_VERSION },
+      { nodeId: VIDEO_ID, path: 'Media/my video(1).mp4', size: 25,
+        versionId: VIDEO_VERSION, sha256: VIDEO_SHA256 },
+      { nodeId: PHOTO_ID, path: 'literal%20name.png', size: 25,
+        versionId: PHOTO_VERSION, sha256: PHOTO_SHA256 },
     ]);
     const fixture = pluginFixture(index);
     const view = editorView([
@@ -279,8 +294,10 @@ describe('registerDownloadButtons', () => {
   it('the live-preview scanner supports CommonMark image destinations and titles', () => {
     const index = new NotDownloadedIndex();
     index.update([
-      { nodeId: VIDEO_ID, path: 'Media/video(1).mp4', size: 25 * 1_024 * 1_024, versionId: VIDEO_VERSION },
-      { nodeId: PHOTO_ID, path: 'Media/my photo.png', size: 1_024, versionId: PHOTO_VERSION },
+      { nodeId: VIDEO_ID, path: 'Media/video(1).mp4', size: 25 * 1_024 * 1_024,
+        versionId: VIDEO_VERSION, sha256: VIDEO_SHA256 },
+      { nodeId: PHOTO_ID, path: 'Media/my photo.png', size: 1_024,
+        versionId: PHOTO_VERSION, sha256: PHOTO_SHA256 },
     ]);
     const fixture = pluginFixture(index);
     const view = editorView([
@@ -407,6 +424,7 @@ describe('registerDownloadButtons', () => {
       [{
         nodeId: VIDEO_ID,
         path: 'Media/video.mp4',
+        sha256: VIDEO_SHA256,
         size: 25 * 1_024 * 1_024,
         versionId: VIDEO_VERSION,
       }],
@@ -535,6 +553,7 @@ function videoIndex(): NotDownloadedIndex {
   index.update([{
     nodeId: VIDEO_ID,
     path: 'Media/video.mp4',
+    sha256: VIDEO_SHA256,
     size: 25 * 1_024 * 1_024,
     versionId: VIDEO_VERSION,
   }]);
