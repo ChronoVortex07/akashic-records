@@ -159,11 +159,12 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     nodes.set(id, node);
   });
   const afterCommit = vi.fn((_nodeId: string, _versionId: string, _path: string, _sha256: string) => undefined);
+  const afterAnnounce = vi.fn((_nodeId: string, _sha256: string, _path: string, _stat: { size: number; mtime: number }) => undefined);
   const prefetchThumbnail = vi.fn((_nodeId: string, _versionId: string) => undefined);
   const onStatus = vi.fn();
   const deps = {
     api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
-    afterCommit, prefetchThumbnail,
+    afterCommit, afterAnnounce, prefetchThumbnail,
     isMobile: options.mobile ?? false, downloadThreshold: () => options.threshold ?? 20_971_520,
     maxFileBytes: () => options.max ?? 268_435_456, pieceBytes: () => api.info.piece_bytes,
     onNotice: (notice: FileNotice) => notices.push(notice), onStatus, clock,
@@ -191,7 +192,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     });
   };
   return {
-    api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, afterCommit, prefetchThumbnail,
+    api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, afterCommit, afterAnnounce, prefetchThumbnail,
     onStatus, deps, makeManager, remote, baseline, manager: makeManager(),
   };
 }
@@ -254,6 +255,201 @@ async function placeholderTree() {
 }
 
 describe('FileManager', () => {
+  describe('preview-first announcements', () => {
+    async function addLocal(f: Awaited<ReturnType<typeof fixture>>, id: string, path: string, text: string) {
+      f.nodes.set(id, { ...f.nodes.get(FILE)!, id, path, name: path,
+        contentVersionId: null, syncedSha256: null, contentSize: undefined, contentSeq: undefined });
+      await f.vault.writeBinary(path, bytes(text));
+    }
+
+    it('three files dropped together are all announced before the first piece', async () => {
+      const f = await fixture({ local: 'abcdefgh' });
+      const third = '5'.repeat(32);
+      await addLocal(f, OTHER, 'other.bin', 'second');
+      await addLocal(f, third, 'third.bin', 'third');
+      const gates = holdUploadPieces(f.api);
+      const starting = f.manager.start();
+      try {
+        await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+        expect([...f.api.uploads.values()].map(({ request }) => request.node_id)).toEqual([FILE, OTHER, third]);
+        expect(await f.store.transfers()).toMatchObject([
+          { nodeId: FILE, uploadId: expect.any(String) },
+          { nodeId: OTHER, uploadId: expect.any(String) },
+          { nodeId: third, uploadId: expect.any(String) },
+        ]);
+        expect(f.afterAnnounce.mock.calls.map(([id]) => id)).toEqual([FILE, OTHER, third]);
+      } finally {
+        gates.first.resolve();
+        gates.second.resolve();
+        await starting;
+      }
+      expect(f.api.committed.map(({ request }) => request.node_id)).toEqual([FILE, OTHER, third]);
+      expect(f.afterAnnounce).toHaveBeenCalledTimes(3);
+    });
+
+    it('announcing is refused for a plugin-made empty placeholder', async () => {
+      const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+      await f.manager.start();
+      // Exercise the early queue entry itself; the sender separately deletes refused transfers.
+      const entry = f.manager as unknown as {
+        queueUpload(nodeId: string, disk: { data: null; sha256: string; size: number; mtime: number; path: string }): Promise<unknown>;
+        mayUploadEmpty: (...args: unknown[]) => Promise<boolean>;
+      };
+      const guard = vi.spyOn(entry, 'mayUploadEmpty');
+      await entry.queueUpload(FILE, { data: null, sha256: await sha256Bytes(bytes('')),
+        ...(await f.vault.stat('asset.bin'))!, path: 'asset.bin' });
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(f.afterAnnounce).not.toHaveBeenCalled();
+      expect(guard).toHaveBeenCalledOnce();
+      await changed(f.manager, FILE);
+      expect(await f.store.transfers()).toEqual([]);
+      expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    });
+
+    it.each(['quota', '8-upload cap', 'network'] as const)(
+      'announce failure leaves the transfer for the sender (%s)', async (failure) => {
+        const f = await fixture({ local: 'abcdefgh' });
+        const gates = holdUploadPieces(f.api);
+        const start = f.api.startUpload.getMockImplementation()!;
+        await f.manager.fileCreatedLocally(FILE);
+        try {
+          await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+          f.api.startUpload.mockRejectedValueOnce(failure === 'quota' ? quotaError()
+            : failure === 'network' ? networkError() : new SyncApiError('conflict', 'full'));
+          await addLocal(f, OTHER, 'other.bin', 'second');
+          await f.manager.fileCreatedLocally(OTHER);
+          gates.first.resolve();
+          await waitFor(() => f.api.putPiece.mock.calls.length === 2);
+          const attempts = f.api.startUpload.mock.calls.filter(([, request]) => request.node_id === OTHER);
+          expect(attempts).toHaveLength(1);
+          expect(await f.store.transfers()).toContainEqual(expect.objectContaining({
+            nodeId: OTHER, uploadId: null, intentId: attempts[0]![1].intent_id,
+          }));
+          expect(f.afterAnnounce.mock.calls.map(([id]) => id)).toEqual([FILE]);
+          expect(f.manager.status().quotaBlocked).toBeNull();
+        } finally {
+          f.api.startUpload.mockImplementation(start);
+          gates.first.resolve();
+          gates.second.resolve();
+          await idle(f.manager);
+        }
+        const attempts = f.api.startUpload.mock.calls.filter(([, request]) => request.node_id === OTHER);
+        expect(attempts).toHaveLength(2);
+        expect(attempts[1]![1].intent_id).toBe(attempts[0]![1].intent_id);
+        expect(f.api.committed.map(({ request }) => request.node_id)).toEqual([FILE, OTHER]);
+      },
+    );
+
+    it('files beyond the eight open uploads are announced as slots free up', async () => {
+      const f = await fixture({ local: 'first' });
+      for (let i = 2; i <= 10; i++) await addLocal(f, i.toString(16).repeat(32), `${i}.bin`, `file-${i}`);
+      const gates = holdUploadPieces(f.api);
+      const starting = f.manager.start();
+      try {
+        await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+        expect(f.api.uploads.size).toBe(8);
+        expect(await f.store.transfers()).toHaveLength(10);
+        expect(f.afterAnnounce).toHaveBeenCalledTimes(8);
+      } finally {
+        gates.first.resolve();
+        gates.second.resolve();
+        await starting;
+      }
+      expect(f.api.committed).toHaveLength(10);
+      expect(f.afterAnnounce).toHaveBeenCalledTimes(10);
+      expect(await f.store.transfers()).toEqual([]);
+    });
+
+    it('an announced file edited before its turn is re-announced', async () => {
+      const f = await fixture({ local: 'abcdefgh' });
+      await addLocal(f, OTHER, 'other.bin', 'before');
+      const gates = holdUploadPieces(f.api);
+      const starting = f.manager.start();
+      let originalIntent: string | undefined;
+      try {
+        await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+        const transfer = (await f.store.transfers()).find((item) => item.nodeId === OTHER)!;
+        originalIntent = transfer.intentId;
+        expect(transfer.uploadId).not.toBeNull();
+      } finally {
+        await f.vault.writeBinary('other.bin', bytes('after'));
+        gates.first.resolve();
+        gates.second.resolve();
+        await starting;
+      }
+      expect(f.api.cancelUploadIntent).toHaveBeenCalledWith(originalIntent);
+      expect(f.api.committed.at(-1)?.data).toEqual(bytes('after'));
+      expect(f.api.committed.at(-1)?.request.intent_id).not.toBe(originalIntent);
+      expect(f.afterAnnounce.mock.calls.filter(([id]) => id === OTHER).map(([, sha]) => sha))
+        .toEqual([await sha256Bytes(bytes('before')), await sha256Bytes(bytes('after'))]);
+    });
+
+    it('announcing keeps at most one extra file\'s bytes', async () => {
+      const f = await fixture({ local: 'abcdefgh' });
+      const reader = f.manager as unknown as {
+        readDisk(nodeId: string, limit?: number, retainData?: boolean): Promise<{ data: Uint8Array | null } | null>;
+      };
+      const snapshots: Array<{ data: Uint8Array | null }> = [];
+      const readDisk = reader.readDisk.bind(reader);
+      vi.spyOn(reader, 'readDisk').mockImplementation(async (...args) => {
+        const snapshot = await readDisk(...args);
+        if (snapshot) snapshots.push(snapshot);
+        return snapshot;
+      });
+      const read = f.vault.readBinary.bind(f.vault);
+      const reads: Array<{ path: string; held: number }> = [];
+      vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path) => {
+        reads.push({ path, held: snapshots.filter((snapshot) => snapshot.data !== null).length });
+        return read(path);
+      });
+      const gates = holdUploadPieces(f.api);
+      const third = '5'.repeat(32);
+      await f.manager.fileCreatedLocally(FILE);
+      try {
+        await waitFor(() => f.api.putPiece.mock.calls.length === 1);
+        await addLocal(f, OTHER, 'other.bin', 'second');
+        await addLocal(f, third, 'third.bin', 'third');
+        await f.manager.fileCreatedLocally(OTHER);
+        await f.manager.fileCreatedLocally(third);
+        gates.first.resolve();
+        await waitFor(() => f.api.putPiece.mock.calls.length === 2);
+        expect(f.afterAnnounce.mock.calls.map(([id]) => id)).toEqual([FILE, OTHER, third]);
+        expect(reads.filter(({ path }) => path !== 'asset.bin')).toEqual([
+          { path: 'other.bin', held: 1 }, { path: 'third.bin', held: 1 },
+        ]);
+        expect(snapshots.filter((snapshot) => snapshot.data !== null)).toHaveLength(1);
+      } finally {
+        gates.first.resolve();
+        gates.second.resolve();
+        await idle(f.manager);
+      }
+      expect(snapshots.every((snapshot) => snapshot.data === null)).toBe(true);
+    });
+
+    it.each([false, true])('afterAnnounce runs once before the first piece and cannot block it (throws=%s)', async (throws) => {
+      const f = await fixture({ local: 'abcdefgh' });
+      if (throws) f.afterAnnounce.mockImplementation(() => { throw new Error('optional preview failed'); });
+      await f.manager.start();
+      expect(f.afterAnnounce).toHaveBeenCalledExactlyOnceWith(FILE, await sha256Bytes(bytes('abcdefgh')),
+        'asset.bin', await f.vault.stat('asset.bin'));
+      expect(f.afterAnnounce.mock.invocationCallOrder[0]).toBeLessThan(f.api.putPiece.mock.invocationCallOrder[0]!);
+      expect(f.api.committed).toHaveLength(1);
+    });
+
+    it('afterAnnounce also runs for an immediately committed start', async () => {
+      const f = await fixture({ local: 'same' });
+      await f.manager.start();
+      await addLocal(f, OTHER, 'other.bin', 'same');
+      f.api.putPiece.mockClear();
+      await changed(f.manager, OTHER);
+      expect(f.afterAnnounce.mock.calls.filter(([id]) => id === OTHER)).toEqual([
+        [OTHER, await sha256Bytes(bytes('same')), 'other.bin', await f.vault.stat('other.bin')],
+      ]);
+      expect(f.api.putPiece).not.toHaveBeenCalled();
+      expect(f.api.committed).toHaveLength(2);
+    });
+  });
+
   it('N1 unbind preserves a confirmed user empty file with a failed upload', async () => {
     const f = await fixture({ local: '' });
     f.api.startUpload.mockRejectedValue(networkError());
@@ -996,7 +1192,7 @@ describe('FileManager', () => {
     f.api.startUpload.mockImplementationOnce(async () => {
       await f.remote('new large', OTHER);
       throw new SyncApiError('upload_mismatch', 'expired intent');
-    });
+    }).mockRejectedValueOnce(new SyncApiError('upload_mismatch', 'expired intent'));
     await changed(f.manager, FILE);
     f.clock.advance(1000);
     await idle(f.manager);
@@ -1271,7 +1467,7 @@ describe('FileManager', () => {
     await f.vault.writeBinary('asset.bin', bytes('B'));
     await changed(f.manager, FILE);
     await f.vault.writeBinary('asset.bin', bytes('A'));
-    f.api.startUpload.mockRejectedValueOnce(networkError());
+    f.api.startUpload.mockRejectedValueOnce(networkError()).mockRejectedValueOnce(networkError());
     await changed(f.manager, FILE);
     const abandoned = (await f.store.transfers())[0]!;
     f.manager.dispose();
@@ -1296,7 +1492,7 @@ describe('FileManager', () => {
     await idle(f.manager);
     f.clock.advance(2_000);
     await idle(f.manager);
-    expect(f.api.startUpload.mock.calls.map(([, request]) => request.base_version_id)).toEqual([null, null]);
+    expect(f.api.startUpload.mock.calls.map(([, request]) => request.base_version_id)).toEqual([null, null, null]);
     expect(f.api.committed.at(-1)?.request.intent_id).toBe(intent);
     expect(f.api.committed.at(-1)?.data).toEqual(bytes('A'));
     expect(await f.store.transfers()).toEqual([]);
@@ -1341,7 +1537,7 @@ describe('FileManager', () => {
     });
     try {
       await tree.applyRemotePage([{ seq: 1, kind: 'node.removed', node_id: FILE, node: null }], false, 1);
-      expect(f.api.startUpload).toHaveBeenCalledOnce();
+      expect(f.api.startUpload).toHaveBeenCalledTimes(2);
       expect(f.api.commitUpload).not.toHaveBeenCalled();
       expect(f.vault.binary('asset (from iPad).bin')).toEqual(bytes('now too large'));
       expect(f.splitOccupied).toHaveBeenCalledWith(FILE, true);
@@ -1365,9 +1561,9 @@ describe('FileManager', () => {
     await changed(f.manager, FILE);
     f.clock.advance(1_000);
     await idle(f.manager);
-    expect(f.api.startUpload).toHaveBeenCalledTimes(2);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(3); // Early announce plus two sender attempts.
     await f.manager.beforeRemoteRemoval(FILE);
-    expect(f.api.startUpload).toHaveBeenCalledTimes(3);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(4);
     expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
   });
 
@@ -1394,7 +1590,7 @@ describe('FileManager', () => {
     try {
       await waitFor(() => docs.noteChangedRemotely.mock.calls.length === 1);
       await applying;
-      expect(f.api.startUpload).toHaveBeenCalledTimes(failure === 'quota' ? 1 : 3);
+      expect(f.api.startUpload).toHaveBeenCalledTimes(failure === 'quota' ? 2 : 4);
       expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
       expect(await f.vault.stat('asset.bin')).toBeNull();
       expect(await f.store.unsyncable()).toMatchObject([{ path: 'asset (from iPad).bin', reason: 'preserved-local' }]);
@@ -1491,7 +1687,8 @@ describe('FileManager', () => {
     await f.api.putPiece(seed.upload_id!, 0, bytes('A'), await sha256Bytes(bytes('A')));
     await f.api.commitUpload(seed.upload_id!);
     const start = f.api.startUpload.getMockImplementation()!;
-    f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); });
+    f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); })
+      .mockRejectedValueOnce(networkError());
     await changed(f.manager, FILE);
     const saved = (await f.store.transfers())[0]!;
     expect(saved.uploadId).toBeNull();
@@ -1511,7 +1708,8 @@ describe('FileManager', () => {
   it('supersession cancels a lost start by intent and retains cleanup intent until cancellation succeeds', async () => {
     const f = await fixture({ local: 'A' });
     const start = f.api.startUpload.getMockImplementation()!;
-    f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); });
+    f.api.startUpload.mockImplementationOnce(async (...args) => { await start(...args); throw networkError(); })
+      .mockRejectedValueOnce(networkError());
     await changed(f.manager, FILE);
     const original = (await f.store.transfers())[0]!;
     f.manager.dispose();
@@ -1544,7 +1742,7 @@ describe('FileManager', () => {
   it('a new local file uploads in pieces and records its version', async () => {
     const f = await fixture({ local: 'abcdefghij' });
     const start = f.api.startUpload.getMockImplementation()!;
-    f.api.startUpload.mockImplementation(async (...args) => {
+    f.api.startUpload.mockImplementationOnce(async (...args) => {
       expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE, uploadId: null, size: 10 }]);
       return start(...args);
     });
@@ -1564,12 +1762,13 @@ describe('FileManager', () => {
     const f = await fixture({ local: 'abc' });
     await f.manager.fileCreatedLocally(FILE);
     await idle(f.manager);
+    const starts = f.api.startUpload.mock.calls.length;
     await f.manager.fileCreatedLocally(FILE);
     await idle(f.manager);
     await changed(f.manager, FILE);
     await f.vault.writeBinary('asset.bin', bytes('abc'));
     await changed(f.manager, FILE);
-    expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(starts);
   });
 
   it('a restarted manager resumes from the missing pieces', async () => {
@@ -1605,7 +1804,7 @@ describe('FileManager', () => {
     await idle(f.manager);
     f.clock.advance(1000);
     await waitFor(() => f.api.committed.length === 1);
-    expect(f.api.startUpload.mock.results.length).toBe(2);
+    expect(f.api.startUpload.mock.results.length).toBe(3);
     expect(f.api.committed[0]!.data).toEqual(bytes('abcdefgh'));
   });
 
@@ -1620,7 +1819,8 @@ describe('FileManager', () => {
     await f.manager.fileCreatedLocally(FILE);
     await idle(f.manager);
     expect(f.api.startUpload.mock.calls.map((call) => call[1].sha256)).toEqual([
-      await sha256Bytes(bytes('abcdefgh')), await sha256Bytes(bytes('new contents')),
+      await sha256Bytes(bytes('abcdefgh')), await sha256Bytes(bytes('abcdefgh')),
+      await sha256Bytes(bytes('new contents')), await sha256Bytes(bytes('new contents')),
     ]);
     expect(f.api.committed).toHaveLength(1);
     expect(f.api.committed[0]!.data).toEqual(bytes('new contents'));
@@ -1849,9 +2049,9 @@ describe('FileManager', () => {
     expect(f.manager.status().quotaBlocked).toEqual({ nodeId: FILE, path: 'asset.bin', owner: 'you' });
     expect(f.manager.status().queued).toBe(1);
     await f.manager.refreshStorage();
-    expect(f.api.startUpload).toHaveBeenCalledTimes(1);
-    await changed(f.manager, FILE);
     expect(f.api.startUpload).toHaveBeenCalledTimes(2);
+    await changed(f.manager, FILE);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(3);
     expect(f.notices.filter((notice) => notice.kind === 'quota')).toEqual([
       { kind: 'quota', path: 'asset.bin', owner: 'you', usedBytes: 100, quotaBytes: 100 },
     ]);
@@ -1873,9 +2073,9 @@ describe('FileManager', () => {
     await idle(f.manager);
     expect(f.vault.binary('other.bin')).toEqual(bytes('download'));
     f.clock.advance(899_999);
-    expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(2);
     f.clock.advance(1);
-    await waitFor(() => f.api.startUpload.mock.calls.length === 2);
+    await waitFor(() => f.api.startUpload.mock.calls.length === 3);
     expect(f.notices.filter((notice) => notice.kind === 'quota')).toHaveLength(1);
   });
 
@@ -2045,7 +2245,7 @@ describe('FileManager', () => {
     }
   });
 
-  it.each([6, 20 * 1024 * 1024])('a small local file created during an upload is queued before the upload ends (size=%s)', async (size) => {
+  it.each([6, 20 * 1024 * 1024])('a file queued during an upload is announced between that upload\'s pieces (size=%s)', async (size) => {
     const f = await fixture({ local: 'abcdefgh' });
     const gates = holdUploadPieces(f.api);
     const read = vi.spyOn(f.vault, 'readBinary');
@@ -2058,9 +2258,11 @@ describe('FileManager', () => {
       expect(read).not.toHaveBeenCalledWith('other.bin');
       gates.first.resolve();
       await waitFor(() => f.api.putPiece.mock.calls.length === 2);
-      expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE }, { nodeId: OTHER, size }]);
+      expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE }, { nodeId: OTHER, size, uploadId: expect.any(String) }]);
       expect(read.mock.calls.filter(([path]) => path === 'other.bin')).toHaveLength(1);
-      expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+      expect(f.afterAnnounce).toHaveBeenCalledWith(OTHER, expect.any(String), 'other.bin', await f.vault.stat('other.bin'));
+      expect(f.afterAnnounce.mock.invocationCallOrder[1]).toBeGreaterThan(f.api.putPiece.mock.invocationCallOrder[0]!);
+      expect(f.afterAnnounce.mock.invocationCallOrder[1]).toBeLessThan(f.api.putPiece.mock.invocationCallOrder[1]!);
       expect(f.api.commitUpload).not.toHaveBeenCalled();
     } finally {
       // Keep the boundary-sized fixture to one piece when its own turn arrives.
@@ -2143,7 +2345,7 @@ describe('FileManager', () => {
       expect(queue.hooks).toEqual([{ nodeId: OTHER, kind: 'local' }, { nodeId: OTHER, kind: 'remote' }]);
       expect(await f.store.fileStates()).toEqual([baseline]);
       expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE }]);
-      expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+      expect(f.api.startUpload.mock.calls.map(([, request]) => request.node_id)).toEqual([FILE, FILE]);
       expect(f.api.commitUpload).not.toHaveBeenCalled();
       expect(f.splitOccupied).not.toHaveBeenCalled();
       expect(f.notices).toEqual([]);
@@ -2193,7 +2395,7 @@ describe('FileManager', () => {
       expect(queue.hooks).toEqual([{ nodeId: OTHER, kind: 'local' }]);
       expect(await f.store.fileStates()).toEqual([]);
       expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE }]);
-      expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+      expect(f.api.startUpload.mock.calls.map(([, request]) => request.node_id)).toEqual([FILE, FILE]);
       expect(f.api.commitUpload).not.toHaveBeenCalled();
       expect(f.splitOccupied).not.toHaveBeenCalled();
       expect(f.notices).toEqual([]);
@@ -2295,7 +2497,7 @@ describe('FileManager', () => {
         { nodeId: FILE, direction: 'up' }, { nodeId: OTHER, direction: 'up' }, { nodeId: download, direction: 'down' },
       ]);
       expect(drain).toHaveBeenCalledTimes(1);
-      expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+      expect(f.api.startUpload.mock.calls.map(([, request]) => request.node_id)).toEqual([FILE, FILE, OTHER]);
       expect(f.api.downloadRange).not.toHaveBeenCalled();
       expect(f.manager.status().transfer).toEqual({ path: 'asset.bin', direction: 'up', doneBytes: 4, totalBytes: 8 });
     } finally {
@@ -2348,7 +2550,7 @@ describe('FileManager', () => {
     await waitFor(() => f.api.putPiece.mock.calls.length === 1);
     const second = changed(f.manager, OTHER);
     expect(f.manager.status().transfer).toEqual({ path: 'asset.bin', direction: 'up', doneBytes: 0, totalBytes: 8 });
-    expect(f.api.startUpload).toHaveBeenCalledTimes(1);
+    expect(f.api.startUpload.mock.calls.map(([, request]) => request.node_id)).toEqual([FILE, FILE]);
     release();
     await Promise.all([first, second]);
     expect(f.api.committed.map((entry) => entry.request.node_id)).toEqual([FILE, OTHER]);
@@ -2662,7 +2864,7 @@ describe('FileManager', () => {
 
   it('remote removal immediately preserves a quota-parked upload beside', async () => {
     const f = await fixture({ local: 'fits', max: 4 });
-    f.api.startUpload.mockRejectedValueOnce(quotaError());
+    f.api.startUpload.mockRejectedValue(quotaError());
     await f.manager.beforeRemoteRemoval(FILE);
     expect(await f.vault.stat('asset.bin')).toBeNull();
     expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('fits'));
@@ -2699,7 +2901,7 @@ describe('FileManager', () => {
     const f = await fixture({ local: 'old', max: serverRefusal ? 100 : 4 });
     await f.baseline('old');
     await f.vault.writeBinary('asset.bin', bytes('oversized local'));
-    if (serverRefusal) f.api.startUpload.mockRejectedValueOnce(new SyncApiError('file_too_large', 'limit', { maxFileBytes: 4 }));
+    if (serverRefusal) f.api.startUpload.mockRejectedValue(new SyncApiError('file_too_large', 'limit', { maxFileBytes: 4 }));
     await f.manager.beforeRemoteRemoval(FILE);
     expect(await f.vault.stat('asset.bin')).toBeNull();
     expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('oversized local'));

@@ -69,6 +69,7 @@ describe('unchanged node upserts', () => {
       splitOccupied: vi.fn(async () => null),
       recordCommitted: vi.fn(async () => undefined),
       afterCommit: vi.fn(),
+      afterAnnounce: vi.fn(),
       prefetchThumbnail: vi.fn(),
       vaultId: VAULT,
       isMobile: false,

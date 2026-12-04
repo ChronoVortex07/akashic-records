@@ -579,6 +579,7 @@ export class SyncEngine {
         nodes,
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
+        afterAnnounce: () => undefined,
         afterCommit: (nodeId, versionId, path, sha256) => { void thumbnails.afterCommit(nodeId, versionId, path, sha256); },
         prefetchThumbnail: (nodeId, versionId) => thumbnails.prefetch(nodeId, versionId),
         vaultId: binding.vaultId,

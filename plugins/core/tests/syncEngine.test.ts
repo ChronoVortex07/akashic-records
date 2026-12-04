@@ -12,7 +12,7 @@ import type { BindingPlan } from '../src/sync/binding';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
-import { FileManager } from '../src/sync/files';
+import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
 import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
@@ -528,7 +528,7 @@ describe('SyncEngine lifecycle', () => {
     }
     await waitFor(() => started.mock.calls.length === 1, 'FileManager did not recover');
     await waitForAsync(async () => await fixture.store.filesReconciledAt() !== null, 'reconciliation marker missing');
-    await waitFor(() => startUpload.mock.calls.length === 1, 'local attachment did not upload');
+    await waitFor(() => startUpload.mock.calls.length === 2, 'local attachment did not upload');
     await waitFor(() => fixture.engine.getStatus().lastError === undefined, 'relist error did not clear');
     expect(fixture.engine.getStatus().state).toBe('live');
   });
@@ -943,8 +943,40 @@ describe('SyncEngine lifecycle', () => {
 
     await fixture.engine.start(binding(fixture.server));
     await waitFor(() => storage.mock.calls.length >= 2, 'storage was not refreshed after commit');
+    await waitForAsync(async () => (await fixture.store.fileStates()).some((state) => state.status === 'synced'),
+      'committed attachment was not acknowledged');
+    // Announce and send can both replay a committed start; their refreshes may coalesce.
+    expect(storage.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(storage.mock.calls.length).toBeLessThanOrEqual(3);
+  });
 
-    expect(storage).toHaveBeenCalledTimes(2);
+  it('wires afterAnnounce as a no-op while an announced attachment waits to send', async () => {
+    const release = deferred<void>();
+    const startUpload = vi.fn<SyncEngineApi['startUpload']>(async () => ({
+      status: 'open', upload_id: 'b'.repeat(32), piece_bytes: 4_194_304, missing: [0], result: null,
+    }));
+    const render = vi.fn(async () => null);
+    const fixture = await makeFixture({
+      startUpload,
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+      createThumbnailRenderer: () => ({ render }),
+    });
+    await putFile(fixture.store, fixture.vault);
+    fixture.api.putPiece = vi.fn(async () => { await release.promise; throw new SyncApiError('network', 'offline'); });
+    try {
+      await fixture.engine.start(binding(fixture.server));
+      await waitFor(() => vi.mocked(fixture.api.putPiece).mock.calls.length === 1, 'attachment did not send');
+      const files = (fixture.engine as unknown as { files: { deps: FileManagerDeps } }).files;
+      expect(files.deps.afterAnnounce).toBeTypeOf('function');
+      expect(() => files.deps.afterAnnounce(FILE_ID, 'a'.repeat(64), 'scan.pdf', { size: 16, mtime: 1 })).not.toThrow();
+      expect(startUpload).toHaveBeenCalledTimes(2);
+      expect(startUpload.mock.calls[1]![1].intent_id).toBe(startUpload.mock.calls[0]![1].intent_id);
+      expect(await fixture.store.transfers()).toMatchObject([{ nodeId: FILE_ID, uploadId: 'b'.repeat(32) }]);
+      expect(render).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await fixture.engine.stop();
+    }
   });
 
   it('coalesces attachment commits into a trailing storage refresh during an active refresh', async () => {

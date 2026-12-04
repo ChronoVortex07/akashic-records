@@ -3,7 +3,7 @@ import { newId } from '@akashic-records/sync-shared';
 import type { Clock } from '../client/connection';
 import type { LocalChange, VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
-import type { CommitResponse, FileContent } from './contract';
+import type { CommitResponse, FileContent, StartUploadResponse } from './contract';
 import { sha256Bytes } from './hash';
 import type { FileState, LocalNode, LocalStore, Transfer } from './store';
 
@@ -59,6 +59,8 @@ export interface FileManagerDeps {
   splitOccupied: (nodeId: string, localOnly?: boolean) => Promise<string | null>;
   /** Durably updates TreeSync's content fields before FileState/Transfer acknowledge a commit. */
   recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
+  /** Requests optional preview work without waiting for it to finish. */
+  afterAnnounce(nodeId: string, sha256: string, path: string, stat: { size: number; mtime: number }): void;
   afterCommit(nodeId: string, versionId: string, path: string, sha256: string): void;
   prefetchThumbnail(nodeId: string, versionId: string): void;
   vaultId: string;
@@ -111,6 +113,7 @@ export class FileManager implements FileHooks {
   private readonly initialDeletes: Array<Pick<LocalChange, 'path' | 'kind'>> = [];
   private readonly stopOwnershipTracking: () => void;
   private readonly uploads = new Map<string, Transfer>();
+  private readonly announced = new Set<string>();
   private readonly jobs: Job[] = [];
   private readonly uploadFailures = new Map<string, number>();
   private readonly hooks: HookJob[] = [];
@@ -883,7 +886,7 @@ export class FileManager implements FileHooks {
     }
   }
 
-  private async queueUpload(nodeId: string, disk: DiskSnapshot): Promise<Transfer & { intentId: string }> {
+  private async queueUpload(nodeId: string, disk: DiskSnapshot): Promise<void> {
     const existing = this.uploads.get(nodeId);
     const same = existing?.sha256 === disk.sha256;
     if (existing && !same) await this.cancelTransfer(existing);
@@ -901,7 +904,41 @@ export class FileManager implements FileHooks {
     this.uploads.set(nodeId, transfer);
     this.queuedAt = Math.max(this.queuedAt, transfer.queuedAt);
     this.addJob(nodeId, 'up');
-    return transfer;
+    try { await this.announce(nodeId, disk); } catch {
+      // The durable intent remains queued. The sender repeats the idempotent start
+      // and owns quota, capacity, network and mismatch recovery in its turn.
+    }
+  }
+
+  /** Single upload entry, including early announcements and resumed intents. */
+  private async announce(nodeId: string, disk: DiskSnapshot): Promise<StartUploadResponse | null> {
+    const node = this.node(nodeId);
+    if (!node || this.disposed || !await this.mayUploadEmpty(node, disk)) return null;
+    const transfer = this.uploads.get(nodeId);
+    const intentId = transfer?.intentId;
+    if (!intentId || transfer.sha256 !== disk.sha256) throw invalidResponse();
+    const started = await this.mutate(() => this.deps.api.startUpload(this.deps.vaultId, {
+      intent_id: intentId,
+      node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
+    }));
+    if (started.status === 'committed') {
+      if (started.result === null) throw invalidResponse();
+    } else {
+      if (started.upload_id === null || !Number.isSafeInteger(started.piece_bytes) || started.piece_bytes <= 0) {
+        throw invalidResponse();
+      }
+      const checkpoint = { ...transfer, uploadId: started.upload_id };
+      await this.mutate(() => this.deps.store.putTransfer(checkpoint));
+      this.uploads.set(nodeId, checkpoint);
+    }
+    const key = `${nodeId}:${disk.sha256}`;
+    if (!this.announced.has(key)) {
+      this.announced.add(key);
+      try { this.deps.afterAnnounce(nodeId, disk.sha256, disk.path, { size: disk.size, mtime: disk.mtime }); } catch {
+        // Optional preview work cannot delay or fail piece sending.
+      }
+    }
+    return started;
   }
 
   private uploadBase(nodeId: string): string | null {
@@ -1135,14 +1172,12 @@ export class FileManager implements FileHooks {
   private async sendUpload(nodeId: string, disk: DiskSnapshot): Promise<string | CommitResponse | null> {
     try {
       if (disk.data === null) throw invalidResponse();
-      const transfer = await this.queueUpload(nodeId, disk);
+      const transfer = this.uploads.get(nodeId);
+      if (transfer?.sha256 !== disk.sha256 || !transfer.intentId) await this.queueUpload(nodeId, disk);
       if (this.disposed) return null;
       this.setProgress(disk.path, 'up', 0, disk.size);
-      const started = await this.mutate(() => this.deps.api.startUpload(this.deps.vaultId, {
-        intent_id: transfer.intentId,
-        node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
-      }));
-      if (this.disposed) return null;
+      const started = await this.announce(nodeId, disk);
+      if (started === null || this.disposed) return null;
       if (started.status === 'committed') {
         if (started.result === null) throw invalidResponse();
         return started.result;
@@ -1150,9 +1185,7 @@ export class FileManager implements FileHooks {
       const uploadId = started.upload_id;
       const pieceBytes = started.piece_bytes;
       if (uploadId === null || !Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
-      const checkpoint = { ...transfer, uploadId };
-      await this.mutate(() => this.deps.store.putTransfer(checkpoint));
-      this.uploads.set(nodeId, checkpoint);
+      const checkpoint = this.uploads.get(nodeId);
       const missing = [...new Set(started.missing)].sort((a, b) => a - b);
       if (missing.some((index) => !Number.isSafeInteger(index) || index < 0 || index >= Math.ceil(disk.size / pieceBytes))) {
         throw invalidResponse();
