@@ -634,6 +634,7 @@ function emptyFilesStatus(): EngineFilesStatus {
     transfer: null,
     queued: 0,
     placeholders: [],
+    incoming: [],
     tooLarge: [],
     storage: null,
     quotaBlocked: null,

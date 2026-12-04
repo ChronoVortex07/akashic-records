@@ -485,7 +485,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const retry = () => {
       void this.openPlaceholderInLeaf(engine, file, leaf, true).catch(() => undefined);
     };
-    this.renderPlaceholderOpenCard(file, leaf, result, retry);
+    this.renderPlaceholderOpenCard(file, leaf, result === 'incoming' ? 'downloading' : result, retry);
     if (result === 'offline') this.pendingPlaceholderOpens.set(leaf, { engine, file });
     else this.pendingPlaceholderOpens.delete(leaf);
   }
@@ -1118,6 +1118,7 @@ function emptySyncStatus(): SyncStatus {
       transfer: null,
       queued: 0,
       placeholders: [],
+      incoming: [],
       tooLarge: [],
       storage: null,
       quotaBlocked: null,

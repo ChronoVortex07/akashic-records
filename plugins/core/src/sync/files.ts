@@ -45,6 +45,8 @@ export interface FilesStatus {
   transfer: { path: string; doneBytes: number; totalBytes: number; direction: 'up' | 'down' } | null;
   queued: number;
   placeholders: Array<{ nodeId: string; path: string; size: number; versionId: string; sha256: string }>;
+  incoming: Array<{ nodeId: string; path: string; sha256: string; size: number; received: number;
+    deviceName: string | null; thumbnail: boolean }>;
   tooLarge: string[];
   storage: { usedBytes: number; quotaBytes: number } | null;
   quotaBlocked: { nodeId?: string; path: string; owner: string } | null;
@@ -318,12 +320,18 @@ export class FileManager implements FileHooks {
     await this.run(async () => {
       const loaded = this.status();
       const placeholders: FilesStatus['placeholders'] = [];
+      const incoming: FilesStatus['incoming'] = [];
       for (const entry of loaded.placeholders) {
         const stat = await this.deps.adapter.stat(entry.path);
         if (this.disposed) return;
         if (stat?.size === 0 && this.isPlaceholder(entry.path)) placeholders.push(entry);
       }
-      status = { ...loaded, placeholders };
+      for (const entry of loaded.incoming) {
+        const stat = await this.deps.adapter.stat(entry.path);
+        if (this.disposed) return;
+        if (stat?.size === 0 && this.isPlaceholder(entry.path)) incoming.push(entry);
+      }
+      status = { ...loaded, placeholders, incoming };
     });
     return status;
   }
@@ -464,24 +472,7 @@ export class FileManager implements FileHooks {
     await this.run(async () => {
       const node = this.node(nodeId);
       if (!node) return;
-      if (this.ownsPlaceholder(node)) {
-        const stat = await this.deps.adapter.stat(node.path);
-        if (stat?.size === 0 && this.node(nodeId)?.path === node.path && this.ownsPlaceholder(node)) {
-          // No awaited operation between the empty-file guard and permanent deletion.
-          // Any abandoned transfer is cancelled by the durable removal hook afterward.
-          this.placeholderDeletes.add(node.path);
-          try {
-            await this.mutate(() => this.deps.adapter.deleteFile(node.path));
-          } catch (error: unknown) {
-            // A failed deletion must not swallow a later user delete. If the call
-            // did reach disk, retain its receipt for a delayed vault event.
-            if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
-            throw error;
-          }
-          this.removeJobs(nodeId);
-          return;
-        }
-      }
+      if (await this.deleteEmptyPlaceholder(node)) return;
       for (let attempt = this.uploadFailures.get(nodeId) ?? 0; attempt < 3 && !this.disposed; attempt++) {
         try {
           await this.reconcile(nodeId, false);
@@ -525,20 +516,54 @@ export class FileManager implements FileHooks {
     return disk !== null && disk.sha256 === state.sha256;
   }
 
+  private async deleteEmptyPlaceholder(node: LocalNode, abandonedIncoming = false): Promise<boolean> {
+    if (!this.ownsPlaceholder(node)) return false;
+    const stat = await this.deps.adapter.stat(node.path);
+    const current = this.node(node.id);
+    if (stat?.size !== 0 || current?.path !== node.path || !this.ownsPlaceholder(node)) return false;
+    // A commit or a new announcement can supersede incoming cleanup during stat.
+    if (abandonedIncoming && (contentOf(current) !== null || current.incoming)) return false;
+    // No awaited operation between the empty-file guard and permanent deletion.
+    // Any abandoned transfer is cancelled by the durable removal hook afterward.
+    this.placeholderDeletes.add(node.path);
+    try {
+      await this.mutate(() => this.deps.adapter.deleteFile(node.path));
+    } catch (error: unknown) {
+      // A failed deletion must not swallow a later user delete. If the call
+      // did reach disk, retain its receipt for a delayed vault event.
+      if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
+      throw error;
+    }
+    this.removeJobs(node.id);
+    return true;
+  }
+
   download(nodeId: string): Promise<void> {
-    return this.run(async () => {
+    return this.downloadOrWait(nodeId, false).then(() => undefined);
+  }
+
+  private async downloadOrWait(nodeId: string, allowIncoming: boolean): Promise<'downloaded' | 'incoming'> {
+    let result: 'downloaded' | 'incoming' = 'downloaded';
+    await this.run(async () => {
       this.clearRetry();
       await this.pin(nodeId);
       await this.reconcile(nodeId, true);
+      const node = this.node(nodeId);
+      if (allowIncoming && node && contentOf(node) === null && node.incoming &&
+          this.ownsPlaceholder(node) && !this.uploads.has(nodeId)) {
+        result = 'incoming';
+        return;
+      }
       await this.drain(new Set([nodeId]));
       this.requireDownloaded(nodeId);
     });
+    return result;
   }
 
-  async openPlaceholder(nodeId: string): Promise<'downloaded' | 'offline' | 'failed'> {
+  async openPlaceholder(nodeId: string): Promise<'downloaded' | 'incoming' | 'offline' | 'failed'> {
     try {
-      await this.download(nodeId);
-      return this.disposed ? 'failed' : 'downloaded';
+      const result = await this.downloadOrWait(nodeId, true);
+      return this.disposed ? 'failed' : result;
     } catch (error: unknown) {
       return error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
         ? 'offline' : 'failed';
@@ -581,11 +606,15 @@ export class FileManager implements FileHooks {
 
   status(): FilesStatus {
     const placeholders: FilesStatus['placeholders'] = [];
+    const incoming: FilesStatus['incoming'] = [];
     // Local-only conflict copies are reported by TreeSync's durable UnsyncableRecord.
     const tooLarge = new Set<string>();
     for (const state of this.states.values()) {
       const node = this.node(state.nodeId);
       if (!node) continue;
+      if (this.ownsPlaceholder(node) && state.incoming && contentOf(node) === null && node.incoming) {
+        incoming.push({ nodeId: node.id, path: node.path, ...node.incoming });
+      }
       if (this.ownsPlaceholder(node) && state.versionId !== null && node.syncedSha256 !== null) {
         placeholders.push({
           nodeId: node.id,
@@ -600,7 +629,7 @@ export class FileManager implements FileHooks {
     return {
       transfer: this.progress === null ? null : { ...this.progress },
       queued: this.jobs.filter((job) => job !== this.activeJob).length,
-      placeholders, tooLarge: [...tooLarge],
+      placeholders, incoming, tooLarge: [...tooLarge],
       storage: this.storageInfo === null ? null : { ...this.storageInfo },
       quotaBlocked: this.quotaBlocked === null ? null : { ...this.quotaBlocked },
     };
@@ -747,13 +776,14 @@ export class FileManager implements FileHooks {
     if (stat === null) {
       await this.preserveDetachedPlaceholder(nodeId);
       this.placeholderOwners.delete(nodeId);
+      if (state?.incoming && content === null && !node.incoming) { await this.forget(nodeId); return; }
       if (remote) await this.queueDownload(node, true);
       return;
     }
     if (!state || state.status === 'placeholder-pending') {
-      if (content !== null) {
+      if (content !== null || state?.status === 'placeholder-pending' && node.incoming) {
         // Do not allocate an oversized, untracked local file just to resolve an occupied path.
-        if (stat.size <= this.maxBytes()) {
+        if (content !== null && stat.size <= this.maxBytes()) {
           const disk = await this.readDisk(nodeId);
           if (!disk) return;
           if (disk.sha256 === content.sha256) {
@@ -768,6 +798,11 @@ export class FileManager implements FileHooks {
     } else if (state.status === 'placeholder') {
       // The server descriptor in this state is not a baseline for the local empty file.
       if (stat.size === 0) {
+        if (state.incoming && content === null && !node.incoming) {
+          if (await this.deleteEmptyPlaceholder(node, true)) await this.forget(nodeId);
+          else await this.reconcile(nodeId, remote);
+          return;
+        }
         if (remote) await this.queueDownload(node);
         return;
       }
@@ -983,7 +1018,11 @@ export class FileManager implements FileHooks {
 
   private async queueDownload(node: LocalNode, missing = false): Promise<void> {
     const content = contentOf(node);
-    if (content === null || this.uploads.has(node.id) || this.disposed) return;
+    if (this.uploads.has(node.id) || this.disposed) return;
+    if (content === null) {
+      if (node.incoming) await this.materializePlaceholder(node);
+      return;
+    }
     const state = this.stateFor(node);
     if (!missing && state?.versionId === content.version_id && state.sha256 === content.sha256 &&
         (state.status === 'synced' || state.status === 'too-large')) return;
@@ -1002,15 +1041,20 @@ export class FileManager implements FileHooks {
   private async materializePlaceholder(node: LocalNode): Promise<void> {
     const state = this.stateFor(node);
     const previousVersionId = state?.status === 'placeholder' ? state.versionId : null;
+    const descriptor = remoteState(node, state?.pinned ?? false);
     const stat = await this.deps.adapter.stat(node.path);
     if (this.disposed) return;
     if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
     if (stat !== null) {
       if (this.ownsPlaceholder(node) && stat.size === 0) {
-        await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder', mtime: stat.mtime });
-        if (typeof node.contentVersionId === 'string' && node.contentVersionId !== previousVersionId &&
-            node.syncedSha256 !== null) {
-          this.prefetchThumbnail(node.id, node.syncedSha256);
+        // Progress and thumbnail signals live on LocalNode, not on the durable receipt.
+        if (state?.versionId !== descriptor.versionId || state.sha256 !== descriptor.sha256 ||
+            state.size !== descriptor.size || state.incoming !== descriptor.incoming) {
+          await this.saveState({ ...descriptor, status: 'placeholder', mtime: stat.mtime });
+        }
+        if (descriptor.sha256 !== null && (descriptor.sha256 !== state?.sha256 ||
+            descriptor.versionId !== previousVersionId)) {
+          this.prefetchThumbnail(node.id, descriptor.sha256);
         }
       } else {
         // A pending row (including a migrated v6 row) proves intent, not ownership.
@@ -1021,7 +1065,7 @@ export class FileManager implements FileHooks {
     }
     this.placeholderLocations.add(node.path);
     this.revokedOwners.delete(node.id);
-    await this.saveState({ ...remoteState(node, state?.pinned ?? false), placeholderHistory: [node.path] } as OwnedFileState);
+    await this.saveState({ ...descriptor, placeholderHistory: [node.path] } as OwnedFileState);
     if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
     const owner = { path: node.path };
     this.placeholderOwners.set(node.id, owner);
@@ -1029,9 +1073,9 @@ export class FileManager implements FileHooks {
     try { created = await this.mutate(() => this.deps.adapter.createEmptyFile(node.path)); }
     catch (error: unknown) { this.placeholderOwners.delete(node.id); throw error; }
     if (created) {
-      await this.saveState({ ...remoteState(node, state?.pinned ?? false), status: 'placeholder' });
-      if (typeof node.contentVersionId === 'string' && node.syncedSha256 !== null) {
-        this.prefetchThumbnail(node.id, node.syncedSha256);
+      await this.saveState({ ...descriptor, status: 'placeholder' });
+      if (descriptor.sha256 !== null) {
+        this.prefetchThumbnail(node.id, descriptor.sha256);
       }
       // A writer may have filled it during creation; handle those bytes as a same-node edit.
       await this.reconcile(node.id, false);
@@ -1521,9 +1565,11 @@ function contentOf(node: LocalNode): FileContent | null {
 
 function remoteState(node: LocalNode, pinned: boolean): FileState {
   const content = contentOf(node);
+  const incoming = content === null ? node.incoming : null;
   return {
-    nodeId: node.id, versionId: content?.version_id ?? null, sha256: content?.sha256 ?? null,
-    size: content?.size ?? 0, mtime: 0, status: 'placeholder-pending', pinned,
+    nodeId: node.id, versionId: content?.version_id ?? null, sha256: content?.sha256 ?? incoming?.sha256 ?? null,
+    size: content?.size ?? incoming?.size ?? 0, mtime: 0, status: 'placeholder-pending', pinned,
+    ...(incoming ? { incoming: true } : {}),
     ...(content === null ? {} : { seq: content.seq }),
   };
 }

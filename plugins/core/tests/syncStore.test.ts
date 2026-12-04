@@ -78,6 +78,16 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it.each([undefined, true, false, 'true'])('validates the optional incoming FileState marker (%s)', async (incoming) => {
+    const store = await openLocalStore('incoming-state', new IDBFactory());
+    const state = { ...fileState, versionId: null, status: 'placeholder',
+      ...(incoming === undefined ? {} : { incoming }) };
+    await store.putFileState(state as FileState);
+    if (incoming === undefined || incoming === true) expect(await store.fileStates()).toEqual([state]);
+    else await expect(store.fileStates()).rejects.toThrow('file states');
+    store.close();
+  });
+
   it('keeps optional intent and sequence fields across a v8 reopen while reading older rows', async () => {
     const idb = new IDBFactory();
     const name = 'file-contract-v6';

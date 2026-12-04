@@ -439,6 +439,7 @@ describe('plugin account wiring', () => {
         transfer: null,
         queued: 0,
         placeholders: [],
+        incoming: [],
         tooLarge: [],
         storage: null,
         quotaBlocked: null,
@@ -913,7 +914,7 @@ describe('plugin account wiring', () => {
       status: {
         state: 'live', queued: 0, notSynced: [], pendingDocumentUpdates: 0, documentFailures: [],
         files: {
-          transfer: null, queued: 0, placeholders: [], tooLarge: [], storage: null,
+          transfer: null, queued: 0, placeholders: [], incoming: [], tooLarge: [], storage: null,
           quotaBlocked: null, maxFileBytes: 268_435_456,
         },
         filesSummary: null,

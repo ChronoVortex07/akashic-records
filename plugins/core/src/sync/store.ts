@@ -93,6 +93,7 @@ export interface PendingHook {
 }
 
 export interface FileState {
+  incoming?: true;
   seq?: number;
   nodeId: string;
   versionId: string | null;
@@ -790,6 +791,7 @@ function isPendingHook(value: unknown): value is PendingHookRecord {
 
 function isFileState(value: unknown): value is FileState {
   return isObject(value) &&
+    (value.incoming === undefined || value.incoming === true) &&
     (value.seq === undefined || isContentSeq(value.seq)) &&
     typeof value.nodeId === 'string' &&
     (value.versionId === null || typeof value.versionId === 'string') &&

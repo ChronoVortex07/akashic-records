@@ -187,6 +187,7 @@ describe('SyncEngine.badgeFor', () => {
       files: {
         transfer: { path: 'moving.pdf', doneBytes: 42, totalBytes: 100, direction: 'down' },
         queued: 1,
+        incoming: [],
         placeholders: [{
           nodeId: '2'.repeat(32), path: 'manual.pdf', size: 10,
           versionId: '3'.repeat(32), sha256: 'a'.repeat(64),

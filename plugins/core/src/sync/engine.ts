@@ -313,7 +313,7 @@ export class SyncEngine {
 
   isPlaceholder(path: string): boolean {
     return this.files?.isPlaceholder(path) === true && (this.localFilesStatus === null ||
-      this.localFilesStatus.placeholders.some((entry) => entry.path === path));
+      [...this.localFilesStatus.placeholders, ...this.localFilesStatus.incoming].some((entry) => entry.path === path));
   }
 
   private async refreshLocalFiles(): Promise<void> {
@@ -323,14 +323,15 @@ export class SyncEngine {
     if (this.files !== files || this.localFilesStatus === null) return;
     this.localFilesStatus = snapshot;
     for (const id of this.pendingDownloads) {
-      if (!snapshot.placeholders.some((entry) => entry.nodeId === id)) this.pendingDownloads.delete(id);
+      if (![...snapshot.placeholders, ...snapshot.incoming].some((entry) => entry.nodeId === id)) this.pendingDownloads.delete(id);
     }
   }
 
   async nodeIdForPath(path: string): Promise<string | null> {
     if (!this.acceptingWork || this.docs === null) {
       await this.refreshLocalFiles();
-      return this.localFilesStatus?.placeholders.find((entry) => entry.path === path)?.nodeId ?? null;
+      const status = this.localFilesStatus;
+      return status === null ? null : [...status.placeholders, ...status.incoming].find((entry) => entry.path === path)?.nodeId ?? null;
     }
     const nodes = await this.store.nodes();
     return new PathIndex(nodes.map((node) => [node.id, node.path] as const)).byPath(path);
@@ -369,7 +370,8 @@ export class SyncEngine {
   async downloadFile(nodeId: string): Promise<void> {
     await this.refreshLocalFiles();
     const files = this.files;
-    if (!this.acceptingWork && this.localFilesStatus?.placeholders.some((entry) => entry.nodeId === nodeId)) {
+    const local = this.localFilesStatus;
+    if (!this.acceptingWork && local && [...local.placeholders, ...local.incoming].some((entry) => entry.nodeId === nodeId)) {
       this.pendingDownloads.add(nodeId);
       throw new SyncApiError('network', 'Attachment download is waiting for a connection');
     }
@@ -392,10 +394,11 @@ export class SyncEngine {
       : thumbnails.thumbnailFor(nodeId, sha256);
   }
 
-  async openPlaceholder(path: string): Promise<'downloaded' | 'offline' | 'failed' | null> {
+  async openPlaceholder(path: string): Promise<'downloaded' | 'incoming' | 'offline' | 'failed' | null> {
     await this.refreshLocalFiles();
     const files = this.files;
-    const local = this.localFilesStatus?.placeholders.find((entry) => entry.path === path);
+    const status = this.localFilesStatus;
+    const local = status === null ? undefined : [...status.placeholders, ...status.incoming].find((entry) => entry.path === path);
     if (!this.acceptingWork && local !== undefined) {
       this.pendingDownloads.add(local.nodeId);
       return 'offline';
@@ -1070,6 +1073,7 @@ function emptyFilesStatus(): EngineFilesStatus {
     transfer: null,
     queued: 0,
     placeholders: [],
+    incoming: [],
     tooLarge: [],
     storage: null,
     quotaBlocked: null,
@@ -1082,6 +1086,7 @@ function cloneFilesStatus(status: EngineFilesStatus): EngineFilesStatus {
     ...status,
     transfer: status.transfer === null ? null : { ...status.transfer },
     placeholders: status.placeholders.map((file) => ({ ...file })),
+    incoming: status.incoming.map((file) => ({ ...file })),
     tooLarge: [...status.tooLarge],
     storage: status.storage === null ? null : { ...status.storage },
     quotaBlocked: status.quotaBlocked === null ? null : { ...status.quotaBlocked },

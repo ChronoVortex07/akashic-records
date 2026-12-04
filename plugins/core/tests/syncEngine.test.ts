@@ -42,27 +42,65 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
-  async function offlinePlaceholderFixture() {
+  async function offlinePlaceholderFixture(incoming = false) {
     const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 };
+    const announcement = { sha256: content.sha256, size: 6, received: 3, device_name: 'iPad', thumbnail: false };
     const fixture = await makeFixture({
-      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(),
+        content: incoming ? null : content, incoming: incoming ? announcement : null }] }),
       isMobile: true, mobileDownloadMb: () => 0,
     });
     await fixture.vault.writeBinary('scan.pdf', new Uint8Array());
     await fixture.store.mutate({ putNodes: [{
       id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
-      path: 'scan.pdf', syncedSha256: content.sha256, contentVersionId: THUMBNAIL_VERSION,
+      path: 'scan.pdf', syncedSha256: incoming ? null : content.sha256, contentVersionId: incoming ? null : THUMBNAIL_VERSION,
       contentSeq: 1, contentSize: 6, size: 0, mtime: 0,
+      ...(incoming ? { incoming: { sha256: content.sha256, size: 6, received: 3, deviceName: 'iPad', thumbnail: false } } : {}),
     }] });
     await fixture.store.putFileState({
-      nodeId: FILE_ID, versionId: THUMBNAIL_VERSION, sha256: content.sha256,
+      nodeId: FILE_ID, versionId: incoming ? null : THUMBNAIL_VERSION, sha256: content.sha256,
       size: 6, mtime: 0, pinned: false, status: 'placeholder', placeholderPath: 'scan.pdf',
+      ...(incoming ? { incoming: true } : {}),
     } as Parameters<LocalStore['putFileState']>[0]);
     const capabilities = fixture.api.capabilities;
     fixture.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
     await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
     return { ...fixture, capabilities };
   }
+
+  it('a cold offline incoming placeholder retains its open intent through reconnect and commit', async () => {
+    const f = await offlinePlaceholderFixture(true);
+    expect(f.engine.isPlaceholder('scan.pdf')).toBe(true);
+    expect(await f.engine.nodeIdForPath('scan.pdf')).toBe(FILE_ID);
+    expect(f.engine.getStatus().files.incoming).toMatchObject([{ nodeId: FILE_ID, received: 3 }]);
+    const saved = vi.spyOn(f.store, 'putFileState');
+    expect(await f.engine.openPlaceholder('scan.pdf')).toBe('offline');
+    expect(saved).not.toHaveBeenCalled();
+    f.api.capabilities = f.capabilities;
+    await f.engine.onResume();
+    await waitForAsync(async () => (await f.store.fileStates())[0]?.pinned === true, 'offline incoming open was lost');
+    expect(await f.engine.openPlaceholder('scan.pdf')).toBe('incoming');
+    const content = { seq: 2, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 };
+    f.api.getFeed = async (_vault, after) => ({ events: after < 2
+      ? [{ seq: 2, kind: 'node.upsert', node_id: FILE_ID, node: { ...fileNodeView(), content, incoming: null } }] : [],
+    last_seq: Math.max(2, after), reset: false });
+    f.api.downloadRange = vi.fn(async () => new TextEncoder().encode('remote'));
+    await f.engine.onResume();
+    await waitForAsync(async () => (await f.store.fileStates())[0]?.status === 'synced', 'incoming commit did not download');
+    expect(f.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('remote'));
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it.each(['fill', 'delete'] as const)('a cold offline incoming snapshot excludes a placeholder after %s', async (change) => {
+    const f = await offlinePlaceholderFixture(true);
+    if (change === 'fill') await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('user bytes'));
+    else await f.vault.deleteFile('scan.pdf');
+    expect(await f.engine.openPlaceholder('scan.pdf')).toBeNull();
+    expect(await f.engine.nodeIdForPath('scan.pdf')).toBeNull();
+    await waitFor(() => f.engine.getStatus().files.incoming.length === 0, 'stale incoming snapshot');
+    expect(f.engine.isPlaceholder('scan.pdf')).toBe(false);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
 
   it.each(['rename', 'empty replacement'] as const)(
     'N2 unbind uses current ownership when %s persistence is still queued', async (change) => {
@@ -400,6 +438,74 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('remote'));
     expect(await fixture.store.fileStates()).toMatchObject([{ status: 'synced', pinned: true }]);
     expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
+  });
+
+  it('incoming status and open intent follow feed progress through commit', async () => {
+    const incoming = { sha256: await sha256('remote'), size: 6, received: 0, device_name: 'iPad', thumbnail: false };
+    let remote = { ...fileNodeView(), content: null, incoming } as NodeView;
+    let events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), remote] }),
+      getFeed: async (_vault, after) => ({ events: events.filter((event) => event.seq > after), last_seq: events.at(-1)?.seq ?? after, reset: false }),
+      isMobile: true, mobileDownloadMb: () => 0,
+    });
+    fixture.api.downloadRange = vi.fn(async () => new TextEncoder().encode('remote'));
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => fixture.engine.isPlaceholder('scan.pdf'), 'incoming placeholder missing');
+    const status = fixture.engine.getStatus();
+    expect(status.files.incoming).toEqual([{ nodeId: FILE_ID, path: 'scan.pdf', sha256: incoming.sha256,
+      size: 6, received: 0, deviceName: 'iPad', thumbnail: false }]);
+    status.files.incoming[0]!.received = 6;
+    expect(fixture.engine.getStatus().files.incoming[0]?.received).toBe(0);
+    expect(await fixture.engine.openPlaceholder('scan.pdf')).toBe('incoming');
+    remote = { ...remote, incoming: { ...incoming, received: 3 } };
+    events = [{ seq: 2, kind: 'node.upsert', node_id: FILE_ID, node: remote }];
+    await fixture.engine.onResume();
+    await waitFor(() => fixture.engine.getStatus().files.incoming[0]?.received === 3, 'incoming progress missing');
+    expect(fixture.api.downloadRange).not.toHaveBeenCalled();
+    remote = { ...remote, incoming: null, content: {
+      seq: 1, version_id: THUMBNAIL_VERSION, sha256: incoming.sha256, size: 6,
+    } };
+    events.push({ seq: 3, kind: 'node.upsert', node_id: FILE_ID, node: remote });
+    await fixture.engine.onResume();
+    await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'synced', 'pinned incoming did not download');
+    expect(fixture.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('remote'));
+    expect(fixture.engine.getStatus().files.incoming).toEqual([]);
+    expect(fixture.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('incoming placeholder removed when the upload goes away queues no tree op (delayed echo=%s)', async (delayed) => {
+    const remote: NodeView = { ...fileNodeView(), content: null, incoming: {
+      sha256: await sha256('remote'), size: 6, received: 3, device_name: null, thumbnail: false,
+    } };
+    let events: FeedPage['events'] = [];
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), remote] }),
+      getFeed: async (_vault, after) => ({ events: events.filter((event) => event.seq > after), last_seq: events.at(-1)?.seq ?? after, reset: false }),
+    });
+    const echoes: Array<() => void> = [];
+    const onChange = fixture.vault.onChange.bind(fixture.vault);
+    vi.spyOn(fixture.vault, 'onChange').mockImplementation((callback) => onChange((change) => {
+      if (delayed && change.type === 'delete') echoes.push(() => callback(change));
+      else callback(change);
+    }));
+    const enqueue = vi.spyOn(fixture.store, 'mutate');
+    const applyOps = vi.spyOn(fixture.api, 'applyOps');
+    await fixture.engine.start(binding(fixture.server));
+    await waitFor(() => fixture.engine.isPlaceholder('scan.pdf'), 'incoming placeholder missing');
+    expect(await fixture.engine.openPlaceholder('scan.pdf')).toBe('incoming');
+    events = [{ seq: 2, kind: 'node.upsert', node_id: FILE_ID, node: { ...remote, incoming: null } }];
+    await fixture.engine.onResume();
+    await waitForAsync(async () => (await fixture.store.fileStates()).length === 0, 'incoming removal did not finish');
+    for (const echo of echoes) echo();
+    await (fixture.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    expect(await fixture.vault.stat('scan.pdf')).toBeNull();
+    expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
+    expect(fixture.engine.getStatus().files.incoming).toEqual([]);
+    expect((await fixture.store.nodes()).some((node) => node.id === FILE_ID)).toBe(true);
+    expect(applyOps).not.toHaveBeenCalled();
+    expect(enqueue.mock.calls.flatMap(([mutation]) => mutation.enqueueOps ?? [])).toEqual([]);
+    expect(fixture.api.startUpload).not.toHaveBeenCalled();
   });
 
   it.each([false, true])('deleting a placeholder for a remote removal queues no op (delayed echo=%s)', async (delayed) => {
