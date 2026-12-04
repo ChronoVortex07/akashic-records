@@ -1075,6 +1075,8 @@ function storeWithOverrides(
     deleteFileState: (nodeId) => store.deleteFileState(nodeId),
     thumbnail: (versionId) => store.thumbnail(versionId),
     putThumbnail: (record) => store.putThumbnail(record),
+    contentThumbnail: (nodeId, sha256) => store.contentThumbnail(nodeId, sha256),
+    putContentThumbnail: (record) => store.putContentThumbnail(record),
     deleteThumbnailsExcept: (versionIds) => store.deleteThumbnailsExcept(versionIds),
     transfers: () => store.transfers(),
     putTransfer: (transfer) => store.putTransfer(transfer),

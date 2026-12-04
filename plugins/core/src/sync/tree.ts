@@ -5,6 +5,7 @@ import type {
   ApplyOpsResponse,
   FeedEvent,
   FileContent,
+  IncomingContent,
   NodeKind,
   NodeView,
   OpResult,
@@ -19,6 +20,7 @@ import type {
   BindingConflictRetry,
   BindingJournalEntry,
   DeferredRemote,
+  LocalIncoming,
   LocalNode,
   LocalStore,
   PendingNameTakenRecovery,
@@ -128,12 +130,15 @@ export class TreeSync {
       contentVersionId: content.version_id,
       contentSize: content.size,
       contentSeq: content.seq,
+      contentThumbnail: content.thumbnail,
+      incoming: null,
     };
     await this.store.mutate({ putTreeNodes: [updated] });
     const current = this.localNodes.get(nodeId);
     if (current) this.applyNode(withNewestFileContent({ ...current,
       syncedSha256: content.sha256, contentVersionId: content.version_id,
-      contentSize: content.size, contentSeq: content.seq,
+      contentSize: content.size, contentSeq: content.seq, contentThumbnail: content.thumbnail,
+      incoming: null,
     }, current));
   }
 
@@ -1254,7 +1259,9 @@ export class TreeSync {
   ): Promise<void> {
     const existing = this.localNodes.get(node.id);
     const fileContentChanged = node.kind === 'file' &&
-      (node.content?.version_id ?? null) !== (existing?.contentVersionId ?? null);
+      ((node.content?.version_id ?? null) !== (existing?.contentVersionId ?? null) ||
+        node.content?.thumbnail !== existing?.contentThumbnail ||
+        !incomingMatches(node.incoming, existing?.incoming));
     if (!force && existing !== undefined &&
         (node.revision < existing.revision || node.revision === existing.revision && !fileContentChanged)) {
       if (deferredKey !== undefined) await this.store.mutate({ deleteDeferredKeys: [deferredKey] });
@@ -1681,7 +1688,12 @@ export class TreeSync {
       syncedSha256: node.kind === 'file' ? node.content?.sha256 ?? null : node.text_sha256,
       ...(node.kind === 'file' ? {
         contentVersionId: node.content?.version_id ?? null,
-        ...(node.content === null ? {} : { contentSize: node.content.size, contentSeq: node.content.seq }),
+        ...(node.content === null ? {} : {
+          contentSize: node.content.size,
+          contentSeq: node.content.seq,
+          ...(node.content.thumbnail === undefined ? {} : { contentThumbnail: node.content.thumbnail }),
+        }),
+        ...(node.incoming === undefined ? {} : { incoming: localIncoming(node.incoming) }),
       } : {}),
       mtime: stats?.mtime ?? current?.mtime ?? 0,
       size: stats?.size ?? current?.size ?? 0,
@@ -1777,6 +1789,29 @@ export class TreeSync {
     this.retryTimer = null;
     this.retryMs = INITIAL_RETRY_MS;
   }
+}
+
+function localIncoming(incoming: IncomingContent | null): LocalIncoming | null {
+  return incoming === null ? null : {
+    sha256: incoming.sha256,
+    size: incoming.size,
+    received: incoming.received,
+    deviceName: incoming.device_name,
+    thumbnail: incoming.thumbnail,
+  };
+}
+
+function incomingMatches(
+  incoming: IncomingContent | null | undefined,
+  local: LocalIncoming | null | undefined,
+): boolean {
+  if (incoming === null || incoming === undefined) return incoming === local;
+  return local !== null && local !== undefined &&
+    incoming.sha256 === local.sha256 &&
+    incoming.size === local.size &&
+    incoming.received === local.received &&
+    incoming.device_name === local.deviceName &&
+    incoming.thumbnail === local.thumbnail;
 }
 
 function wireOperation(operation: QueuedOp): TreeOp {

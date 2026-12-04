@@ -29,10 +29,21 @@ export interface LocalNode {
   /** Current server file size; absent on legacy rows and files without content. */
   contentSize?: number;
   contentSeq?: number;
+  /** Whether the server says the current content has a thumbnail; absent on older servers. */
+  contentThumbnail?: boolean;
+  incoming?: LocalIncoming | null;
   mtime: number;
   size: number;
   /** Exact Yjs state corresponding to the last disk ingest/write-back. Absent on legacy rows. */
   diskBaseline?: Uint8Array;
+}
+
+export interface LocalIncoming {
+  sha256: string;
+  size: number;
+  received: number;
+  deviceName: string | null;
+  thumbnail: boolean;
 }
 
 export interface BindingConflictRetry {
@@ -94,6 +105,15 @@ export interface FileState {
 
 export interface ThumbnailRecord {
   versionId: string;
+  data: Uint8Array | null;
+  type: string | null;
+  fetchedAt: number;
+}
+
+export interface ContentThumbnailRecord {
+  key: string;
+  nodeId: string;
+  sha256: string;
   data: Uint8Array | null;
   type: string | null;
   fetchedAt: number;
@@ -189,6 +209,8 @@ export interface LocalStore {
   thumbnail(versionId: string): Promise<ThumbnailRecord | null>;
   putThumbnail(record: ThumbnailRecord): Promise<void>;
   deleteThumbnailsExcept(versionIds: Set<string>): Promise<void>;
+  contentThumbnail(nodeId: string, sha256: string): Promise<ContentThumbnailRecord | null>;
+  putContentThumbnail(record: ContentThumbnailRecord): Promise<void>;
   transfers(): Promise<Transfer[]>;
   putTransfer(transfer: Transfer): Promise<void>;
   deleteTransfer(nodeId: string): Promise<void>;
@@ -203,7 +225,7 @@ export interface LocalStore {
   clear(): Promise<void>;
 }
 
-const DATABASE_VERSION = 7;
+const DATABASE_VERSION = 8;
 const META = 'meta';
 const NODES = 'nodes';
 const QUEUE = 'queue';
@@ -214,6 +236,7 @@ const BINDING_JOURNAL = 'bindingJournal';
 const UPDATES = 'updates';
 const FILE_STATES = 'fileStates';
 const THUMBNAILS = 'thumbnails';
+const CONTENT_THUMBNAILS = 'contentThumbnails';
 const TRANSFERS = 'transfers';
 const OP_ID = 'op_id';
 const NODE_ID = 'node_id';
@@ -416,6 +439,23 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
+  async contentThumbnail(nodeId: string, sha256: string): Promise<ContentThumbnailRecord | null> {
+    const transaction = this.database.transaction(CONTENT_THUMBNAILS, 'readonly');
+    const stored = await requestResult(
+      transaction.objectStore(CONTENT_THUMBNAILS).get(contentThumbnailKey(nodeId, sha256)),
+    );
+    await transactionDone(transaction);
+    if (stored === undefined) return null;
+    if (!isContentThumbnailRecord(stored)) throw invalidStoredValue('content thumbnail');
+    return stored;
+  }
+
+  async putContentThumbnail(record: ContentThumbnailRecord): Promise<void> {
+    const transaction = this.database.transaction(CONTENT_THUMBNAILS, 'readwrite');
+    transaction.objectStore(CONTENT_THUMBNAILS).put(record);
+    await transactionDone(transaction);
+  }
+
   async transfers(): Promise<Transfer[]> {
     const transaction = this.database.transaction(TRANSFERS, 'readonly');
     const stored = await requestResult(transaction.objectStore(TRANSFERS).getAll());
@@ -556,6 +596,7 @@ class IndexedDbLocalStore implements LocalStore {
         UPDATES,
         FILE_STATES,
         THUMBNAILS,
+        CONTENT_THUMBNAILS,
         TRANSFERS,
       ],
       'readwrite',
@@ -570,6 +611,7 @@ class IndexedDbLocalStore implements LocalStore {
     transaction.objectStore(UPDATES).clear();
     transaction.objectStore(FILE_STATES).clear();
     transaction.objectStore(THUMBNAILS).clear();
+    transaction.objectStore(CONTENT_THUMBNAILS).clear();
     transaction.objectStore(TRANSFERS).clear();
     await transactionDone(transaction);
   }
@@ -615,8 +657,14 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
       if (!database.objectStoreNames.contains(FILE_STATES)) {
         database.createObjectStore(FILE_STATES, { keyPath: 'nodeId' });
       }
+      if (event.oldVersion < 8 && database.objectStoreNames.contains(THUMBNAILS)) {
+        database.deleteObjectStore(THUMBNAILS);
+      }
       if (!database.objectStoreNames.contains(THUMBNAILS)) {
         database.createObjectStore(THUMBNAILS, { keyPath: 'versionId' });
+      }
+      if (!database.objectStoreNames.contains(CONTENT_THUMBNAILS)) {
+        database.createObjectStore(CONTENT_THUMBNAILS, { keyPath: 'key' });
       }
       if (!database.objectStoreNames.contains(TRANSFERS)) {
         database.createObjectStore(TRANSFERS, { keyPath: 'nodeId' });
@@ -740,9 +788,20 @@ function isLocalNode(value: unknown): value is LocalNode {
       typeof value.contentVersionId === 'string') &&
     (value.contentSize === undefined || isNonNegativeNumber(value.contentSize)) &&
     (value.contentSeq === undefined || isContentSeq(value.contentSeq)) &&
+    (value.contentThumbnail === undefined || typeof value.contentThumbnail === 'boolean') &&
+    (value.incoming === undefined || value.incoming === null || isLocalIncoming(value.incoming)) &&
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array);
+}
+
+function isLocalIncoming(value: unknown): value is LocalIncoming {
+  return isObject(value) &&
+    typeof value.sha256 === 'string' &&
+    isNonNegativeNumber(value.size) &&
+    isNonNegativeNumber(value.received) &&
+    (value.deviceName === null || typeof value.deviceName === 'string') &&
+    typeof value.thumbnail === 'boolean';
 }
 
 function isUpdateRecord(value: unknown): value is UpdateRecord {
@@ -796,6 +855,21 @@ function isThumbnailRecord(value: unknown): value is ThumbnailRecord {
     isTimestamp(value.fetchedAt);
 }
 
+function isContentThumbnailRecord(value: unknown): value is ContentThumbnailRecord {
+  return isObject(value) &&
+    typeof value.key === 'string' &&
+    typeof value.nodeId === 'string' &&
+    typeof value.sha256 === 'string' &&
+    value.key === contentThumbnailKey(value.nodeId, value.sha256) &&
+    (value.data === null || value.data instanceof Uint8Array) &&
+    (value.type === null || typeof value.type === 'string') &&
+    isTimestamp(value.fetchedAt);
+}
+
+function contentThumbnailKey(nodeId: string, sha256: string): string {
+  return `${nodeId}:${sha256}`;
+}
+
 function isTransfer(value: unknown): value is Transfer {
   return isObject(value) &&
     (value.intentId === undefined || typeof value.intentId === 'string' && /^[0-9a-f]{32}$/.test(value.intentId)) &&
@@ -815,8 +889,11 @@ function isContentSeq(value: unknown): value is number {
 /** Tree mutations and HTTP acknowledgements can overlap; content only moves forward. */
 export function withNewestFileContent(next: LocalNode, current: LocalNode | undefined): LocalNode {
   if (next.kind !== 'file' || current?.kind !== 'file' || (current.contentSeq ?? 0) <= (next.contentSeq ?? 0)) return next;
-  return { ...next, syncedSha256: current.syncedSha256, contentVersionId: current.contentVersionId,
+  const result = { ...next, syncedSha256: current.syncedSha256, contentVersionId: current.contentVersionId,
     contentSize: current.contentSize, contentSeq: current.contentSeq };
+  if (current.contentThumbnail === undefined) delete result.contentThumbnail;
+  else result.contentThumbnail = current.contentThumbnail;
+  return result;
 }
 
 function isBindingConflictRetry(value: unknown): value is BindingConflictRetry {

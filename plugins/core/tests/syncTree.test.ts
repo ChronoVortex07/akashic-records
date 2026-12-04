@@ -1217,6 +1217,13 @@ describe('TreeSync remote reconciliation', () => {
 
 const FILE_VERSION = '70707070707070707070707070707070';
 const fileContent = { version_id: FILE_VERSION, sha256: 'a'.repeat(64), size: 4, seq: 1 };
+const incomingContent = {
+  sha256: 'b'.repeat(64),
+  size: 100,
+  received: 25,
+  device_name: 'Android phone',
+  thumbnail: false,
+};
 const fileView = (overrides: Partial<NodeView> = {}): NodeView => view({
   name: 'scan.pdf', kind: 'file', content: fileContent, ...overrides,
 });
@@ -1287,6 +1294,77 @@ describe('TreeSync file nodes', () => {
     expect(files.changed).toEqual([NOTE_ID]);
     expect(docs.changed).toEqual([]);
     expect(await store.deferred()).toEqual([]);
+  });
+
+  it('stores incoming metadata and fires a file hook when only incoming changes', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [fileNode({
+      syncedSha256: null,
+      contentVersionId: null,
+      contentSize: undefined,
+      contentSeq: undefined,
+      incoming: null,
+    })] });
+    const { tree, files } = makeTree(fileApi(), store, new MemoryVault());
+
+    await tree.applyRemotePage([
+      upsertFile(fileView({ content: null, incoming: incomingContent })),
+    ], false, 1);
+
+    const expected = {
+      sha256: incomingContent.sha256,
+      size: 100,
+      received: 25,
+      deviceName: 'Android phone',
+      thumbnail: false,
+    };
+    expect(tree.trackedNodes().get(NOTE_ID)?.incoming).toEqual(expected);
+    expect((await store.nodes())[0]?.incoming).toEqual(expected);
+    expect(files.changed).toEqual([NOTE_ID]);
+  });
+
+  it('fires a file hook when only the current content thumbnail flag changes', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [fileNode({ contentThumbnail: false })] });
+    const { tree, files } = makeTree(fileApi(), store, new MemoryVault());
+
+    await tree.applyRemotePage([
+      upsertFile(fileView({ content: { ...fileContent, thumbnail: true } })),
+    ], false, 1);
+
+    expect(tree.trackedNodes().get(NOTE_ID)?.contentThumbnail).toBe(true);
+    expect((await store.nodes())[0]?.contentThumbnail).toBe(true);
+    expect(files.changed).toEqual([NOTE_ID]);
+  });
+
+  it('ignores an older revision even when its incoming metadata differs', async () => {
+    const store = await makeStore();
+    const currentIncoming = {
+      sha256: incomingContent.sha256,
+      size: incomingContent.size,
+      received: 50,
+      deviceName: 'Android phone',
+      thumbnail: false,
+    };
+    await store.mutate({ putNodes: [fileNode({
+      revision: 2,
+      syncedSha256: null,
+      contentVersionId: null,
+      contentSize: undefined,
+      contentSeq: undefined,
+      incoming: currentIncoming,
+    })] });
+    const { tree, files } = makeTree(fileApi(), store, new MemoryVault());
+
+    await tree.applyRemotePage([upsertFile(fileView({
+      revision: 1,
+      content: null,
+      incoming: { ...incomingContent, received: 75 },
+    }))], false, 1);
+
+    expect(tree.trackedNodes().get(NOTE_ID)?.incoming).toEqual(currentIncoming);
+    expect((await store.nodes())[0]?.incoming).toEqual(currentIncoming);
+    expect(files.changed).toEqual([]);
   });
 
   it.each(['relist', 'feed'] as const)('records file content metadata through %s', async (route) => {

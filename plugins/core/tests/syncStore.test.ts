@@ -4,8 +4,10 @@ import { describe, expect, it } from 'vitest';
 import {
   LocalStoreError,
   openLocalStore,
+  withNewestFileContent,
   type Binding,
   type BindingJournalEntry,
+  type ContentThumbnailRecord,
   type DeferredRemote,
   type FileState,
   type LocalNode,
@@ -77,7 +79,7 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
-  it('keeps optional intent and sequence fields across a v7 reopen while reading older rows', async () => {
+  it('keeps optional intent and sequence fields across a v8 reopen while reading older rows', async () => {
     const idb = new IDBFactory();
     const name = 'file-contract-v6';
     const store = await openLocalStore(name, idb);
@@ -97,11 +99,11 @@ describe('LocalStore', () => {
       const request = idb.open(name);
       request.onsuccess = () => resolve(request.result);
     });
-    expect(raw.version).toBe(7);
+    expect(raw.version).toBe(8);
     raw.close();
   });
 
-  it('upgrades v6 to v7 without losing records and rewrites not-downloaded file states', async () => {
+  it('upgrades v6 to v8 without losing records and rewrites not-downloaded file states', async () => {
     const idb = new IDBFactory();
     const name = 'akashic-records-sync:v6-placeholder-migration';
     const deferred: DeferredRemote = {
@@ -160,14 +162,58 @@ describe('LocalStore', () => {
     expect(await store.thumbnail(fileState.versionId!)).toBeNull();
   });
 
+  it('upgrades v7 to v8, clears the legacy thumbnail cache and preserves durable file data', async () => {
+    const idb = new IDBFactory();
+    const name = 'akashic-records-sync:v7-content-thumbnails';
+    const legacyThumbnail: ThumbnailRecord = {
+      versionId: fileState.versionId!,
+      data: Uint8Array.from([0xff, 0xd8, 0xff]),
+      type: 'image/jpeg',
+      fetchedAt: 1_700_000_000_003,
+    };
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(name, 7);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore('nodes', { keyPath: 'id' }).put(node);
+        request.result.createObjectStore('fileStates', { keyPath: 'nodeId' }).put(fileState);
+        request.result.createObjectStore('transfers', { keyPath: 'nodeId' }).put(transfer);
+        request.result.createObjectStore('thumbnails', { keyPath: 'versionId' }).put(legacyThumbnail);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+
+    const store = await openLocalStore(name, idb);
+
+    expect(await store.nodes()).toEqual([node]);
+    expect(await store.fileStates()).toEqual([fileState]);
+    expect(await store.transfers()).toEqual([transfer]);
+    expect(await store.thumbnail(legacyThumbnail.versionId)).toBeNull();
+    expect(await store.contentThumbnail(node.id, 'b'.repeat(64))).toBeNull();
+    store.close();
+
+    const upgraded = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(name);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    expect(upgraded.version).toBe(8);
+    expect([...upgraded.objectStoreNames]).toContain('contentThumbnails');
+    upgraded.close();
+  });
+
   it('a stale tree write cannot overwrite a newer durable file descriptor', async () => {
     const store = await openLocalStore('file-content-order', new IDBFactory());
     const newer: LocalNode = { ...node, kind: 'file', contentSeq: 2, contentVersionId: 'b'.repeat(32),
-      contentSize: 2, syncedSha256: 'b'.repeat(64) };
+      contentSize: 2, contentThumbnail: true, syncedSha256: 'b'.repeat(64) };
     await store.mutate({ putTreeNodes: [newer] });
     await store.mutate({ putTreeNodes: [{ ...newer, contentSeq: 1,
-      contentVersionId: 'a'.repeat(32), syncedSha256: 'a'.repeat(64), contentSize: 1 }] });
+      contentVersionId: 'a'.repeat(32), syncedSha256: 'a'.repeat(64), contentSize: 1,
+      contentThumbnail: false }] });
     expect(await store.nodes()).toEqual([newer]);
+    expect(withNewestFileContent({ ...newer, contentSeq: 1, contentThumbnail: false }, newer))
+      .toEqual(newer);
     store.close();
   });
   it('close releases the IndexedDB connection so deletion is not blocked', async () => {
@@ -444,6 +490,26 @@ describe('LocalStore', () => {
     expect(await store.thumbnail(missing.versionId)).toBeNull();
     await store.clear();
     expect(await store.thumbnail(found.versionId)).toBeNull();
+  });
+
+  it('round trips content thumbnail bytes by node and sha256', async () => {
+    const store = await openLocalStore('akashic-records-sync:content-thumbnails', new IDBFactory());
+    const sha256 = 'b'.repeat(64);
+    const record: ContentThumbnailRecord = {
+      key: `${node.id}:${sha256}`,
+      nodeId: node.id,
+      sha256,
+      data: Uint8Array.from([0xff, 0xd8, 0xff]),
+      type: 'image/jpeg',
+      fetchedAt: 1_700_000_000_005,
+    };
+
+    await store.putContentThumbnail(record);
+
+    expect(await store.contentThumbnail(node.id, sha256)).toEqual(record);
+    expect(await store.contentThumbnail(node.id, 'c'.repeat(64))).toBeNull();
+    await store.clear();
+    expect(await store.contentThumbnail(node.id, sha256)).toBeNull();
   });
 
   it('updates tree-owned file content metadata without absorbing FileManager state', async () => {

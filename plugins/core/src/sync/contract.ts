@@ -41,6 +41,15 @@ export interface FileContent {
   sha256: string;
   size: number;
   seq: number;
+  thumbnail?: boolean;
+}
+
+export interface IncomingContent {
+  sha256: string;
+  size: number;
+  received: number;
+  device_name: string | null;
+  thumbnail: boolean;
 }
 
 export interface NodeView {
@@ -51,6 +60,7 @@ export interface NodeView {
   revision: number;
   text_sha256: string | null;
   content: FileContent | null;
+  incoming?: IncomingContent | null;
 }
 
 export interface StorageInfo {
@@ -283,13 +293,41 @@ export function parseCreateVaultResponse(value: unknown): Parsed<CreateVaultResp
 function parseFileContent(value: unknown): Parsed<FileContent> {
   if (
     !isObj(value) || !isId(value.version_id) || !isSha256(value.sha256) ||
-    !isIntAtLeast(value.size, 0) || !isIntAtLeast(value.seq, 1)
+    !isIntAtLeast(value.size, 0) || !isIntAtLeast(value.seq, 1) ||
+    (value.thumbnail !== undefined && typeof value.thumbnail !== 'boolean')
   ) {
     return fail('file content: missing or malformed fields');
   }
   return {
     ok: true,
-    value: { version_id: value.version_id, sha256: value.sha256, size: value.size, seq: value.seq },
+    value: {
+      version_id: value.version_id,
+      sha256: value.sha256,
+      size: value.size,
+      seq: value.seq,
+      ...(value.thumbnail === undefined ? {} : { thumbnail: value.thumbnail }),
+    },
+  };
+}
+
+function parseIncomingContent(value: unknown): Parsed<IncomingContent> {
+  if (
+    !isObj(value) || !isSha256(value.sha256) || !isIntAtLeast(value.size, 0) ||
+    !isIntAtLeast(value.received, 0) ||
+    (value.device_name !== null && !isString(value.device_name)) ||
+    typeof value.thumbnail !== 'boolean'
+  ) {
+    return fail('incoming content: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: {
+      sha256: value.sha256,
+      size: value.size,
+      received: value.received,
+      device_name: value.device_name,
+      thumbnail: value.thumbnail,
+    },
   };
 }
 
@@ -306,6 +344,12 @@ export function parseNodeView(value: unknown): Parsed<NodeView> {
     ? { ok: true, value: null } as const
     : parseFileContent(value.content);
   if (!content.ok) return fail(`node: ${content.reason}`);
+  const incoming = value.incoming === undefined
+    ? { ok: true, value: undefined } as const
+    : value.incoming === null
+      ? { ok: true, value: null } as const
+      : parseIncomingContent(value.incoming);
+  if (!incoming.ok) return fail(`node: ${incoming.reason}`);
   return {
     ok: true,
     value: {
@@ -316,6 +360,7 @@ export function parseNodeView(value: unknown): Parsed<NodeView> {
       revision: value.revision,
       text_sha256: value.text_sha256,
       content: content.value,
+      ...(incoming.value === undefined ? {} : { incoming: incoming.value }),
     },
   };
 }

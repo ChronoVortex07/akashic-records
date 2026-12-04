@@ -53,6 +53,86 @@ it('requires ordered file content but accepts contentless 2A nodes', () => {
   expect(parseNodeView({ ...node, content: { ...content, seq: 0 } }).ok).toBe(false);
 });
 
+it('parses incoming uploads and optional content thumbnail flags', () => {
+  const node = {
+    id: 'a'.repeat(32),
+    parent_id: null,
+    name: 'asset.bin',
+    kind: 'file',
+    revision: 1,
+    text_sha256: null,
+    content: null,
+    incoming: {
+      sha256: 'b'.repeat(64),
+      size: 100,
+      received: 25,
+      device_name: 'Android phone',
+      thumbnail: true,
+    },
+  };
+  expect(parseNodeView(node)).toEqual({ ok: true, value: node });
+  expect(parseNodeView({
+    ...node,
+    incoming: null,
+    content: {
+      version_id: 'c'.repeat(32),
+      sha256: 'd'.repeat(64),
+      size: 100,
+      seq: 2,
+      thumbnail: false,
+    },
+  })).toEqual({
+    ok: true,
+    value: {
+      ...node,
+      incoming: null,
+      content: {
+        version_id: 'c'.repeat(32),
+        sha256: 'd'.repeat(64),
+        size: 100,
+        seq: 2,
+        thumbnail: false,
+      },
+    },
+  });
+});
+
+it.each([
+  {},
+  { sha256: 'b'.repeat(64), size: 100, received: -1, device_name: null, thumbnail: false },
+  { sha256: 'b'.repeat(64), size: 100, received: 25, device_name: 7, thumbnail: false },
+  { sha256: 'b'.repeat(64), size: 100, received: 25, device_name: null, thumbnail: 'yes' },
+])('rejects a present malformed incoming upload: %j', (incoming) => {
+  expect(parseNodeView({
+    id: 'a'.repeat(32),
+    parent_id: null,
+    name: 'asset.bin',
+    kind: 'file',
+    revision: 1,
+    text_sha256: null,
+    content: null,
+    incoming,
+  }).ok).toBe(false);
+});
+
+it('rejects a malformed optional content thumbnail flag', () => {
+  expect(parseNodeView({
+    id: 'a'.repeat(32),
+    parent_id: null,
+    name: 'asset.bin',
+    kind: 'file',
+    revision: 1,
+    text_sha256: null,
+    content: {
+      version_id: 'c'.repeat(32),
+      sha256: 'd'.repeat(64),
+      size: 100,
+      seq: 2,
+      thumbnail: 'yes',
+    },
+  }).ok).toBe(false);
+});
+
 it('requires a 32 hex upload intent', () => {
   const request = { node_id: 'a'.repeat(32), sha256: 'c'.repeat(64), size: 1, base_version_id: null };
   expect(parseStartUploadRequest(request).ok).toBe(false);
@@ -507,6 +587,52 @@ describe('SyncApi', () => {
     });
     expect(requests[2]?.url).toBe(
       `https://service.test/base/v2/files/${nodeId}/versions/${'5'.repeat(32)}/thumbnail`,
+    );
+  });
+
+  it('puts and gets content thumbnails by sha256 and maps 404 to null', async () => {
+    const requests: Parameters<HttpTransport>[0][] = [];
+    const thumbnail = Uint8Array.from([0xff, 0xd8, 0xff, 0x01]);
+    const replies: HttpResponse[] = [
+      { status: 200, headers: {}, text: '' },
+      { status: 200, headers: {}, text: '', bytes: thumbnail.buffer },
+      response(404, { error: { code: 'not_found', message: 'missing', request_id: 'req_1' } }),
+    ];
+    const api = new SyncApi(async (request) => {
+      requests.push(request);
+      return replies.shift()!;
+    }, authSource(), 'https://service.test/base', 1_000);
+    const source = Uint8Array.from([0, ...thumbnail, 0]);
+
+    await expect(api.putContentThumbnail(nodeId, fileSha256, source.subarray(1, 5), 'image/jpeg'))
+      .resolves.toBeUndefined();
+    await expect(api.getContentThumbnail(nodeId, fileSha256)).resolves.toEqual(thumbnail);
+    await expect(api.getContentThumbnail(nodeId, 'e'.repeat(64))).resolves.toBeNull();
+
+    expect(requests[0]).toEqual({
+      url: `https://service.test/base/v2/files/${nodeId}/thumbnails/${fileSha256}`,
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer access-token-1',
+        Accept: 'application/json',
+        'X-Knowledge-Api-Version': '2',
+        'Content-Type': 'image/jpeg',
+      },
+      body: expect.any(ArrayBuffer),
+    });
+    expect(new Uint8Array(requests[0]!.body as ArrayBuffer)).toEqual(thumbnail);
+    expect(requests[1]).toEqual({
+      url: `https://service.test/base/v2/files/${nodeId}/thumbnails/${fileSha256}`,
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer access-token-1',
+        Accept: 'application/octet-stream',
+        'X-Knowledge-Api-Version': '2',
+      },
+      responseType: 'bytes',
+    });
+    expect(requests[2]?.url).toBe(
+      `https://service.test/base/v2/files/${nodeId}/thumbnails/${'e'.repeat(64)}`,
     );
   });
 
