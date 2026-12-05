@@ -55,6 +55,23 @@ class ShareService:
             policy.require(conn, actor_id, vault_id, Permission.SHARE)
             # A fixed query path for every recipient, including existing members.
             # Waiting rows never bind an account or reveal its existence/status.
+            # Audit and expire a stale blocker before inserting its replacement.
+            # INSERT ... SELECT executes even when no row expires, and writes the
+            # same ids/role-only system event as maintenance without branching.
+            conn.execute(
+                """INSERT INTO audit_events
+                   (at, actor_user_id, device_session_id, action, target_type, target_id, details_json)
+                   SELECT ?, NULL, NULL, 'share.expired', 'share', id,
+                          json_object('role', role, 'vault_id', vault_id)
+                   FROM vault_shares
+                   WHERE vault_id = ? AND email = ? AND status = 'waiting' AND expires_at <= ?""",
+                (now, vault_id, normalized, now),
+            )
+            conn.execute(
+                """UPDATE vault_shares SET status = 'expired', updated_at = ?
+                   WHERE vault_id = ? AND email = ? AND status = 'waiting' AND expires_at <= ?""",
+                (now, vault_id, normalized, now),
+            )
             conn.execute(
                 """INSERT INTO vault_shares
                    (id, vault_id, email, role, status, invited_by, created_at, updated_at, expires_at)

@@ -5,6 +5,21 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 2, fix round 1 (2026-12-05): the sharing service/API suite passed **68 tests**;
+the full backend suite ran once and passed **1,789 tests** (0 failed, 0 skipped).
+The reinvitation regression failed before the fix at and after the 30-day boundary, and now verifies an
+actionable replacement before maintenance, unchanged unexpired invitations, expiry audit parity with
+maintenance, and no duplicate expiry event. Rollback covers inline expiry plus replacement, and the
+identical-response/SQL tests now cover eight recipient cases, including waiting and expired invitations.
+The three required mutations were rerun in `/tmp/akashic-m3a-task2-fix1.OCaXHE` and restored exactly;
+commands, counts, and logs are appended to [the Task 2 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-2-report.md).
+
+| Fix round 1 control disabled in scratch copy | Failing test | Observed failure |
+|---|---|---|
+| Match `identities.email` instead of `users.email` | `tests/test_sync_shares.py::test_invitation_visible_only_to_matching_primary_email` | 1 failed; a secondary-identity holder saw the invitation |
+| Skip explicit owner protection | `tests/test_sync_shares.py::test_nobody_changes_or_removes_the_owner` | 4 failed; owner/manager × set_role/remove did not raise `NotVisible` |
+| Return an id only for newly inserted invitations | `tests/test_api_shares.py::test_invite_response_is_identical_for_every_recipient` | 1 failed; a response body contained an invitation id instead of `{}` |
+
 Milestone 3A Task 2 (2026-12-05): the focused sharing/API/inventory/contract suite passed **255 tests**;
 the full backend suite passed **1,785 tests** (0 failed, 0 skipped). Commands used the Docker wrapper with
 `-o addopts= --strict-markers -q` to retain explicit counts. The live Docker e2e suite passed **38 tests**

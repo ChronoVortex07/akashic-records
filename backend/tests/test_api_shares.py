@@ -29,15 +29,20 @@ def share_api(settings, tmp_path, clock, mailer):
 
 
 def test_invite_response_is_identical_for_every_recipient(share_api, clock):
-    app, client, _, pairs = share_api
+    app, client, users, pairs = share_api
+    app.share_service.invite(OWNER, pairs[OWNER].device_session_id, VAULT, "expired@example.com", "viewer")
+    clock.advance(30 * 86400 + 1)
+    owner = _auth(_exchange(client, app, users[OWNER]).access_token)
+    app.share_service.invite(OWNER, pairs[OWNER].device_session_id, VAULT, "waiting@example.com", "viewer")
     insert_user(app.database, clock, "04" * 16, email="pending@example.com", status=UserStatus.PENDING)
     insert_user(app.database, clock, "05" * 16, email="suspended@example.com", status=UserStatus.SUSPENDED)
     make_share(app.database, VAULT, OTHER, "viewer")
     responses = [client.post(
-        f"/v2/vaults/{VAULT}/invitations", headers=_auth(pairs[OWNER].access_token),
+        f"/v2/vaults/{VAULT}/invitations", headers=owner,
         json={"email": email, "role": "editor"},
-    ) for email in ("unknown@example.com", "pending@example.com", "suspended@example.com", "friend@example.com", "other@example.com")]
-    assert [(r.status_code, r.content) for r in responses] == [(202, b"{}")] * 5
+    ) for email in ("unknown@example.com", "pending@example.com", "suspended@example.com", "friend@example.com",
+                   "other@example.com", "owner@example.com", "waiting@example.com", "expired@example.com")]
+    assert [(r.status_code, r.content) for r in responses] == [(202, b"{}")] * 8
 
 
 def test_accept_makes_vault_listed_with_include_shared(share_api):
