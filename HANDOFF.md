@@ -188,7 +188,9 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
 1. **Milestone 3 (sharing) DESIGN APPROVED 2026-12-05**: `docs/superpowers/specs/2026-12-05-m3-sharing-design.md` on local
    branch `m3a-sharing` (not pushed). Owner rulings: three stages — **3A** whole-vault sharing by invite/accept (no
    account probing), **3B** web makeover + read-only anonymous browser links + reader (mockups and rendering approach
-   at 3B start), **3C** folder/file shares in `Shared with me` + per-person filtered feed. Next: the 3A plan.
+   at 3B start), **3C** folder/file shares in `Shared with me` + per-person filtered feed. **3A plan written**:
+   `docs/superpowers/plans/2026-12-05-m3a-whole-vault-sharing.md` (10 tasks). Plan-time finding: a sync-server `user`
+   kick denies that user for 300 s, so role changes use a new `user_vault` kick with no denial window.
    Milestone 4 is hardening/go-live, including the parked 2B/2B.1/2B.2 items.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
