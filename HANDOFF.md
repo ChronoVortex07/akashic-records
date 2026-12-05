@@ -147,7 +147,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
   bytes); (3) an in-place edit made during the milliseconds of post-download verification is kept as a local-only copy
   beside the file instead of uploading; plus 2B's parked delegated-acknowledgement item.
 
-## Milestone 2B.2 (preview first) — DEPLOYED 2026-12-05 (`9588fcd89586`, schema 6, beta `0.4.0-beta.4`); Q2 re-check pending
+## Milestone 2B.2 (preview first) — COMPLETE 2026-12-05 (`9588fcd89586`, schema 6, beta `0.4.0-beta.4`)
 
 - **Owner request (2026-12-04, after the 2B.1 check — "other parts look right"):** files should reach other devices
   almost as fast as text. Measured cause: a file existed for other devices only after its last byte was committed (a
@@ -180,13 +180,12 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
   so the photo stayed broken after the download. Fixed in beta `0.4.0-beta.4` (`reloadStaleEmbeds`: reload failed
   image/video/audio embeds once the file has bytes, on a card stepping aside and on viewport changes). Verified in
   headless Obsidian 1.15.1 (released build reproduces, fixed build renders; recipe in the project memory).
-- **Next:** owner re-checks Q2 (and Q1's Download step) on beta `0.4.0-beta.4`; the iPad column of §8 is still unrun.
+- **Complete:** Q2 passed its re-check on beta `0.4.0-beta.4` and the owner marked 2B.2 complete (2026-12-05). The
+  iPad column of §8 was not run.
 
 ## Next steps
 
-1. Complete the 2B.2 final review, merge, deploy schema 6 from one reviewed commit after the backup, publish beta
-   `0.4.0-beta.3`, and run test matrix §8 on Android and iPad. Then begin milestone 3 sharing; milestone 4 is
-   hardening/go-live (including the parked 2B/2B.1 items).
+1. Begin milestone 3 (sharing). Milestone 4 is hardening/go-live, including the parked 2B/2B.1/2B.2 items.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 
