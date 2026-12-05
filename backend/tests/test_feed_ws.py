@@ -19,12 +19,15 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 import knowledge_api.feed_ws as feed_ws
 from knowledge_api.app import create_app
+from knowledge_api.audit import AuditLog
 from knowledge_api.clock import SystemClock, format_utc
 from knowledge_api.db import Database
 from knowledge_api.guards import GUARDS
 from knowledge_api.logs import JsonFormatter
 from knowledge_api.sync.models import TreeOp
-from tests.conftest import FakeClock
+from knowledge_api.sync.kicks import drain_kicks
+from knowledge_api.sync.shares import ShareService
+from tests.conftest import FakeClock, make_share
 from tests.test_api_sync import FakeSyncClient, _sync_settings
 from tests.test_api_v2 import _auth, _exchange, _user
 from tests.test_route_inventory import walk_dependants, walk_routes
@@ -333,10 +336,10 @@ def test_sign_out_during_registration_closes_before_any_sequence(
     allow_registration = threading.Event()
     original_register = case.app.feed_sockets.register
 
-    async def paused_register(websocket):
+    async def paused_register(websocket, vault_id):
         registration_started.set()
         assert await asyncio.to_thread(allow_registration.wait, 2)
-        return await original_register(websocket)
+        return await original_register(websocket, vault_id)
 
     monkeypatch.setattr(case.app.feed_sockets, "register", paused_register)
 
@@ -357,6 +360,36 @@ def test_sign_out_during_registration_closes_before_any_sequence(
             websocket.receive_json()
 
     assert caught.value.code == 4401
+
+
+def test_share_removal_during_registration_closes_before_any_sequence(
+    feed_case: FeedCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = feed_case
+    member = _exchange(case.client, case.app, _user(case.app, "14" * 16))
+    make_share(case.app.database, VAULT_ID, member.user.id, "editor")
+    registration_started = threading.Event()
+    allow_registration = threading.Event()
+    original_register = case.app.feed_sockets.register
+
+    async def paused_register(websocket, vault_id):
+        registration_started.set()
+        assert await asyncio.to_thread(allow_registration.wait, 2)
+        return await original_register(websocket, vault_id)
+
+    monkeypatch.setattr(case.app.feed_sockets, "register", paused_register)
+    with case.client.websocket_connect(_url(), subprotocols=_protocols(member.access_token)) as websocket:
+        assert registration_started.wait(2)
+        try:
+            shares = ShareService(case.app.database, AuditLog(case.app.database, case.app.clock), case.app.clock)
+            shares.remove(case.owner_id, case.owner_session_id, VAULT_ID, member.user.id)
+            assert drain_kicks(case.app.database, case.sync, case.app.clock, case.app.feed_sockets) == 1
+        finally:
+            allow_registration.set()
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websocket.receive_json()
+        assert caught.value.code == 4401
 
 
 def test_fifth_session_socket_evicts_oldest_with_4409(
@@ -407,6 +440,43 @@ def test_global_socket_saturation_closes_1013_and_recovers(
         _url(), subprotocols=_protocols(case.owner_token)
     ) as recovered:
         assert recovered.receive_json()["type"] == "seq"
+
+
+def test_user_vault_kick_closes_only_that_vault_feed(feed_case: FeedCase, clock: FakeClock) -> None:
+    case = feed_case
+    member = _exchange(case.client, case.app, _user(case.app, "13" * 16))
+    own_vault = "12" * 16
+    case.app.tree_service.create_vault(member.user.id, member.device_session_id, own_vault, "Own")
+    make_share(case.app.database, VAULT_ID, member.user.id, "editor")
+    shares = ShareService(case.app.database, AuditLog(case.app.database, clock), clock)
+    with ExitStack() as stack:
+        sockets = []
+        for token, vault in [
+            (member.access_token, VAULT_ID),
+            (member.access_token, VAULT_ID),
+            (member.access_token, own_vault),
+            (case.owner_token, VAULT_ID),
+        ]:
+            socket = stack.enter_context(case.client.websocket_connect(_url(vault), subprotocols=_protocols(token)))
+            assert socket.receive_json()["type"] == "seq"
+            sockets.append(socket)
+        shares.set_role(case.owner_id, case.owner_session_id, VAULT_ID, member.user.id, "viewer")
+        committed = clock.now()
+        clock.advance(4.9)
+        assert drain_kicks(case.app.database, case.sync, clock, case.app.feed_sockets) == 1
+        assert (clock.now() - committed).total_seconds() <= 5
+        # Assert registration state first so a missing kick fails without blocking receive.
+        assert case.app.feed_sockets.admitted == 2
+        for socket in sockets[:2]:
+            with pytest.raises(WebSocketDisconnect) as caught:
+                socket.receive_json()
+            assert caught.value.code == 4401
+        moved = _create_folder(case, "5")
+        assert sockets[3].receive_json() == {"type": "seq", "seq": moved}
+        case.app.tree_service.apply_ops(member.user.id, member.device_session_id, own_vault, [
+            TreeOp(op_id="a" * 32, type="create", node_id="b" * 32, name="Own folder", kind="folder"),
+        ])
+        assert sockets[2].receive_json()["type"] == "seq"
 
 
 def test_user_kicks_close_feed_sockets_and_node_kicks_are_ignored(
@@ -476,8 +546,8 @@ def test_unexpected_failure_with_pending_close_logs_type_only_and_closes_1011(
     sockets = case.app.feed_sockets
     original_register = sockets.register
 
-    async def register_with_pending_close(websocket):
-        connection = await original_register(websocket)
+    async def register_with_pending_close(websocket, vault_id):
+        connection = await original_register(websocket, vault_id)
         sockets.close_matching("session", case.owner_session_id)
         return connection
 

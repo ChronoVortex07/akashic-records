@@ -20,6 +20,10 @@ import { KapiError } from '../src/kapi.js';
 const DOC_A = 'a'.repeat(32);
 const DOC_B = 'b'.repeat(32);
 const DOC_C = 'c'.repeat(32);
+const VAULT_A = '1'.repeat(32);
+const VAULT_B = '2'.repeat(32);
+const USER_A = '3'.repeat(32);
+const USER_B = '4'.repeat(32);
 
 interface Client {
   doc: Y.Doc;
@@ -629,7 +633,10 @@ describe('sync server', () => {
     expect(kapi.stores).toHaveLength(0);
   });
 
-  it('kicks an authenticated connection while its document is still loading', async () => {
+  it.each([
+    ['session', 'pending-session', 'kicks an authenticated connection while its document is still loading'],
+    ['user_vault', `${USER_A}:${VAULT_A}`, 'pending admission in the kicked vault is revoked'],
+  ] as const)('%s: %s — %s', async (kind, target, _description) => {
     const keys = testKeys();
     let releaseLoad!: () => void;
     let loadStarted!: () => void;
@@ -654,7 +661,7 @@ describe('sync server', () => {
     const provider = new HocuspocusProvider({
       url: server.url,
       name: DOC_A,
-      token: pass(keys, DOC_A, { sub: 'pending-user', sid: 'pending-session' }),
+      token: pass(keys, DOC_A, { sub: USER_A, sid: 'pending-session' }),
       document: queued,
       awareness: null,
       WebSocketPolyfill: WebSocket,
@@ -665,8 +672,11 @@ describe('sync server', () => {
     } as HocuspocusProviderConfiguration);
 
     await loadObserved;
-    await expect(server.kick('session', 'pending-session')).resolves.toEqual({ closed: 1 });
-    releaseLoad();
+    try {
+      await expect(server.kick(kind, target)).resolves.toEqual({ closed: 1 });
+    } finally {
+      releaseLoad();
+    }
     await waitFor(() => closeEvents.includes(4403), 'pending connection was not closed');
 
     expect(stateless).toContainEqual({
@@ -791,6 +801,109 @@ describe('sync server', () => {
       'revoked renewal was not closed',
     );
     client.provider.destroy();
+  });
+
+  it("user_vault kick closes the user's connections in that vault only", async () => {
+    const { keys, kapi, server } = await setup([DOC_A, DOC_B, DOC_C]);
+    kapi.vaults.set(DOC_C, VAULT_B);
+    const clients = await Promise.all([
+      openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, sid: 's1' })),
+      openClient(server.url, DOC_B, pass(keys, DOC_B, { sub: USER_A, sid: 's2' })),
+      openClient(server.url, DOC_C, pass(keys, DOC_C, { sub: USER_A, sid: 's3' })),
+      openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B, sid: 's4' })),
+    ]);
+    await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 2 });
+    await waitFor(() => clients.slice(0, 2).every((client) => client.closeEvents.includes(4403)), 'vault kick did not close');
+    for (const client of clients.slice(0, 2)) {
+      expect(client.stateless).toContainEqual({ type: 'akashic-close', code: 4403, reason: 'access-revoked' });
+    }
+    for (const client of clients.slice(2)) {
+      expect(client.closeEvents).toEqual([]);
+      expect(client.stateless).toEqual([]);
+    }
+    for (const client of clients) client.provider.destroy();
+  });
+
+  it("user_vault kick leaves the user's other vault connected and admissible", async () => {
+    const { keys, kapi, server } = await setup([DOC_A, DOC_B]);
+    kapi.vaults.set(DOC_B, VAULT_B);
+    const websocketProvider = new HocuspocusProviderWebsocket({ url: server.url, WebSocketPolyfill: WebSocket, maxAttempts: 1 });
+    const kicked = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }), { websocketProvider });
+    const survivor = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sub: USER_A }), { websocketProvider });
+    kapi.validatePassImpl = async (validation) => validation.doc === DOC_A ? 'read' : validation.mode;
+    await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 1 });
+    await waitFor(() => kicked.stateless.length === 1, 'multiplexed vault kick did not close');
+    const freshOther = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sub: USER_A }));
+    const freshRead = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode: 'read' }));
+    survivor.doc.getText('content').insert(0, 'other vault still editable');
+    await waitFor(() => freshOther.doc.getText('content').toString() === 'other vault still editable', 'other vault stopped syncing');
+    expect(survivor.closeEvents).toEqual([]);
+    expect(survivor.stateless).toEqual([]);
+    expect(freshRead.provider.isAuthenticated).toBe(true);
+    for (const client of [kicked, survivor, freshOther, freshRead]) client.provider.destroy();
+    websocketProvider.destroy();
+  });
+
+  it('downgraded edit pass reconnects read-only', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    const oldEditPass = pass(keys, DOC_A, { sub: USER_A });
+    const editor = await openClient(server.url, DOC_A, oldEditPass);
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    kapi.validatePassImpl = async (validation) => validation.sub === USER_A ? 'read' : validation.mode;
+    await server.kick('user_vault', `${USER_A}:${VAULT_A}`);
+    await waitFor(() => editor.closeEvents.includes(4403), 'downgrade did not close');
+    editor.provider.destroy();
+    const reader = await openClient(server.url, DOC_A, oldEditPass);
+    reader.doc.getText('content').insert(0, 'forbidden after downgrade');
+    reader.provider.awareness?.setLocalStateField('syncBarrier', 'downgraded');
+    await waitFor(() => Array.from(observer.provider.awareness?.getStates().values() ?? [])
+      .some((state) => state.syncBarrier === 'downgraded'), 'read-only barrier was not relayed');
+    expect(observer.doc.getText('content').toString()).toBe('');
+    expect(kapi.stores).toHaveLength(0);
+    reader.provider.destroy();
+    observer.provider.destroy();
+  });
+
+  it('upgraded read-only connection reconnects with an editable pass', async () => {
+    const { keys, server } = await setup([DOC_A]);
+    const reader = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode: 'read' }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    await server.kick('user_vault', `${USER_A}:${VAULT_A}`);
+    await waitFor(() => reader.closeEvents.includes(4403), 'upgrade did not close');
+    reader.provider.destroy();
+    const editor = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
+    editor.doc.getText('content').insert(0, 'allowed after upgrade');
+    await waitFor(() => observer.doc.getText('content').toString() === 'allowed after upgrade', 'upgraded edit was not relayed');
+    editor.provider.destroy();
+    observer.provider.destroy();
+  });
+
+  it.each([DOC_A, DOC_B])('user_vault kick handles in-flight validation for %s without denying fresh passes', async (doc) => {
+    const { keys, kapi, server } = await setup([DOC_A, DOC_B]);
+    kapi.vaults.set(DOC_B, VAULT_B);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const validate = kapi.validatePass.bind(kapi);
+    let waiting = false;
+    kapi.validatePass = async (validation) => {
+      const result = await validate(validation);
+      waiting = true;
+      await gate;
+      return result;
+    };
+    const pending = doc === DOC_A
+      ? expectRejected(server.url, doc, pass(keys, doc, { sub: USER_A }))
+      : openClient(server.url, doc, pass(keys, doc, { sub: USER_A }));
+    try {
+      await waitFor(() => waiting, 'validation did not start');
+      await server.kick('user_vault', `${USER_A}:${VAULT_A}`);
+    } finally {
+      release();
+    }
+    const client = await pending;
+    client?.provider.destroy();
+    const fresh = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode: 'read' }));
+    fresh.provider.destroy();
   });
 
   it('kick by session, user and node closes exactly the matching connections with 4403', async () => {
@@ -1009,7 +1122,10 @@ describe('sync server', () => {
     websocketProvider.destroy();
   });
 
-  it('does not re-arm expiry after a kicked renewal finishes', async () => {
+  it.each([
+    ['session', 'renewing'],
+    ['user_vault', `${USER_A}:${VAULT_A}`],
+  ] as const)('does not re-arm expiry after a %s kick during renewal', async (kind, target) => {
     const firstKeys = testKeys();
     const renewedKeys = testKeys();
     const clock = new ManualClock(40_000);
@@ -1036,6 +1152,7 @@ describe('sync server', () => {
     const kapi = new WaitingKeysKapi([firstKeys.jwk]);
     kapi.documents.set(DOC_A, new Uint8Array());
     kapi.documents.set(DOC_B, new Uint8Array());
+    kapi.vaults.set(DOC_B, VAULT_B);
     const server = await startTestServer({
       kapi,
       keys: firstKeys,
@@ -1048,20 +1165,20 @@ describe('sync server', () => {
       WebSocketPolyfill: WebSocket,
       maxAttempts: 1,
     });
-    let renewed = pass(firstKeys, DOC_A, { sid: 'renewing', iat: now, exp: now + 60 });
+    let renewed = pass(firstKeys, DOC_A, { sub: USER_A, sid: 'renewing', iat: now, exp: now + 60 });
     const renewing = await openClient(server.url, DOC_A, () => renewed, { websocketProvider });
     const survivor = await openClient(
       server.url,
       DOC_B,
-      pass(firstKeys, DOC_B, { sid: 'survivor', iat: now, exp: now + 60 }),
+      pass(firstKeys, DOC_B, { sub: USER_A, sid: 'survivor', iat: now, exp: now + 60 }),
       { websocketProvider },
     );
     kapi.keys = [renewedKeys.jwk];
-    renewed = pass(renewedKeys, DOC_A, { sid: 'renewing', iat: now, exp: now + 30 });
+    renewed = pass(renewedKeys, DOC_A, { sub: USER_A, sid: 'renewing', iat: now, exp: now + 30 });
     void renewing.provider.sendToken();
     await refreshObserved;
 
-    await expect(server.kick('session', 'renewing')).resolves.toEqual({ closed: 1 });
+    await expect(server.kick(kind, target)).resolves.toEqual({ closed: 1 });
     await waitFor(() => renewing.stateless.length === 1, 'kick close was not delivered');
     expect(clock.pendingTimers).toBe(1);
     releaseRefresh();

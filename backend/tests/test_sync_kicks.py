@@ -24,15 +24,41 @@ from knowledge_api.credentials import hash_credential, new_credential
 from knowledge_api.db import Database
 from knowledge_api.guards import WEB_SESSION_COOKIE
 from knowledge_api.sync.kicks import drain_kicks
+from knowledge_api.sync.shares import ShareService
 from knowledge_api.sync.sync_client import SyncUnavailable, UnixSyncClient
 from knowledge_api.web.security import csrf_token
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, make_share
 from tests.test_accounts import insert_user
 
 
 USER_ID = "01" * 16
 SESSION_ID = "02" * 16
 NODE_ID = "03" * 16
+VAULT_ID = "10" * 16
+
+
+@pytest.mark.parametrize("role", ["viewer", "manager"])
+def test_user_vault_drained_to_sync_server(database: Database, clock: FakeClock, role: str) -> None:
+    owner = insert_user(database, clock, "04" * 16, email="owner@example.com")
+    member = insert_user(database, clock, USER_ID, email="member@example.com")
+    now = format_utc(clock.now())
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO vaults(id, owner_id, name, created_at, updated_at) VALUES (?, ?, 'Shared', ?, ?)",
+            (VAULT_ID, owner.id, now, now),
+        )
+    make_share(database, VAULT_ID, member.id, "editor")
+    shares = ShareService(database, AuditLog(database, clock), clock)
+    shares.set_role(owner.id, SESSION_ID, VAULT_ID, member.id, role)
+    committed = clock.now()
+    client = FakeSyncClient()
+    local = FakeLocalTarget()
+
+    clock.advance(4.9)
+    assert drain_kicks(database, client, clock, local) == 1
+    assert client.calls == local.calls == [("user_vault", f"{member.id}:{VAULT_ID}")]
+    assert (clock.now() - committed).total_seconds() <= 5
+    assert drain_kicks(database, client, clock, local) == 0
 
 
 @dataclass
@@ -508,6 +534,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
 
     client.kick("session", SESSION_ID)
     client.kick("user", USER_ID, timeout=1.25)
+    client.kick("user_vault", f"{USER_ID}:{VAULT_ID}")
     assert client.flush(NODE_ID) == "previous value"
     assert client.replace_text(NODE_ID, "replacement") == "previous value"
 
@@ -521,6 +548,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
             "/kick",
             {"json": {"kind": "user", "id": USER_ID}, "timeout": 1.25},
         ),
+        ("/kick", {"json": {"kind": "user_vault", "id": f"{USER_ID}:{VAULT_ID}"}}),
         (
             f"/documents/{NODE_ID}/flush",
             {},

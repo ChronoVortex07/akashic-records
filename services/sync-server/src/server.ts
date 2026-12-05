@@ -19,12 +19,14 @@ import {
   type Editor,
   type Kapi,
   type StoreSnapshot,
+  type ValidatedPass,
 } from './kapi.js';
 import { log } from './logger.js';
 import type { PassClaims, PassVerifier } from './passes.js';
 
 interface SyncContext {
   userId?: string;
+  vaultId?: string;
   sessionId?: string;
   mode?: 'read' | 'edit';
   exp?: number;
@@ -62,6 +64,7 @@ interface PendingAdmission {
   id: string;
   nodeId: string;
   userId: string;
+  vaultId: string;
   sessionId: string;
   revoked: boolean;
   cleanup: ReturnType<typeof setTimeout>;
@@ -102,6 +105,7 @@ export function createSyncServer(
   const connectionTimers = new Map<Connection<SyncContext>, ConnectionTimers>();
   const closedConnections = new WeakSet<Connection<SyncContext>>();
   const pendingAdmissions = new Map<string, PendingAdmission>();
+  const validatingAdmissions = new Set<{ userId: string; kickedVaults: Set<string> }>();
   const revokedAdmissions = new Set<string>();
   const pendingStores = new Map<string, PendingStore>();
   const denied = {
@@ -129,21 +133,31 @@ export function createSyncServer(
     onAuthenticate: async ({ documentName, token, connectionConfig }) => {
       if (destroyed || !ID_PATTERN.test(documentName)) throw null;
       let claims: PassClaims;
+      let validated: ValidatedPass;
       try {
         claims = await deps.verifier.verify(token, documentName);
         if (destroyed) throw null;
         const priorNodeDenial = nodeDenialGeneration(claims.doc);
-        const validatedMode = await deps.kapi.validatePass({
-          sid: claims.sid,
-          sub: claims.sub,
-          doc: claims.doc,
-          mode: claims.mode,
-        });
+        // Vault identity arrives from Python. Retain kicks only for this in-flight
+        // validation so a stale response cannot admit it after a role change.
+        const validation = { userId: claims.sub, kickedVaults: new Set<string>() };
+        validatingAdmissions.add(validation);
+        try {
+          validated = await deps.kapi.validatePass({
+            sid: claims.sid,
+            sub: claims.sub,
+            doc: claims.doc,
+            mode: claims.mode,
+          });
+          if (validation.kickedVaults.has(validated.vaultId)) throw null;
+        } finally {
+          validatingAdmissions.delete(validation);
+        }
         retirePriorNodeDenial(claims.doc, priorNodeDenial);
         if (destroyed || isDenied(claims)) throw null;
         claims = {
           ...claims,
-          mode: claims.mode === 'read' || validatedMode === 'read' ? 'read' : 'edit',
+          mode: claims.mode === 'read' || validated.mode === 'read' ? 'read' : 'edit',
         };
       } catch {
         throw null;
@@ -158,11 +172,12 @@ export function createSyncServer(
         id: admissionId,
         nodeId: documentName,
         userId: claims.sub,
+        vaultId: validated.vaultId,
         sessionId: claims.sid,
         revoked: false,
         cleanup,
       });
-      return contextFromClaims(claims, admissionId);
+      return contextFromClaims(claims, admissionId, validated.vaultId);
     },
     connected: async ({ connection, context }) => {
       connection.onClose(() => {
@@ -196,10 +211,10 @@ export function createSyncServer(
         if (connectionIsActive(connection, context)) terminate(connection, EXPIRED);
         return;
       }
-      let validatedMode: 'read' | 'edit';
+      let validated: ValidatedPass;
       const priorNodeDenial = nodeDenialGeneration(claims.doc);
       try {
-        validatedMode = await deps.kapi.validatePass({
+        validated = await deps.kapi.validatePass({
           sid: claims.sid,
           sub: claims.sub,
           doc: claims.doc,
@@ -223,14 +238,18 @@ export function createSyncServer(
         terminate(connection, KICKED);
         return;
       }
-      if (claims.sub !== context.userId || claims.sid !== context.sessionId) {
+      if (
+        claims.sub !== context.userId
+        || claims.sid !== context.sessionId
+        || validated.vaultId !== context.vaultId
+      ) {
         terminate(connection, EXPIRED);
         return;
       }
 
       const readOnly = connection.readOnly
         || claims.mode === 'read'
-        || validatedMode === 'read';
+        || validated.mode === 'read';
       connection.readOnly = readOnly;
       connectionConfig.readOnly = readOnly;
       connection.context = {
@@ -553,17 +572,22 @@ export function createSyncServer(
   }
 
   function kick(kind: KickKind, id: string): number {
-    rememberDenied(kind, id);
+    if (kind === 'user_vault') {
+      const [userId, vaultId] = id.split(':');
+      for (const validation of validatingAdmissions) {
+        if (validation.userId === userId && vaultId !== undefined) {
+          validation.kickedVaults.add(vaultId);
+        }
+      }
+    } else {
+      rememberDenied(kind, id);
+    }
     const matches: Connection<SyncContext>[] = [];
     const matchedAdmissions = new Set<string>();
     for (const document of publicServer.hocuspocus.documents.values()) {
       for (const connection of document.getConnections() as Connection<SyncContext>[]) {
         const context = connection.context;
-        const matched = kind === 'node'
-          ? document.name === id
-          : kind === 'user'
-            ? context.userId === id
-            : context.sessionId === id;
+        const matched = matchesKick(kind, id, document.name, context);
         if (matched) {
           matches.push(connection);
           if (context.admissionId !== undefined) matchedAdmissions.add(context.admissionId);
@@ -575,11 +599,7 @@ export function createSyncServer(
     }
     let closed = matches.length;
     for (const admission of pendingAdmissions.values()) {
-      const matched = kind === 'node'
-        ? admission.nodeId === id
-        : kind === 'user'
-          ? admission.userId === id
-          : admission.sessionId === id;
+      const matched = matchesKick(kind, id, admission.nodeId, admission);
       if (!matched || matchedAdmissions.has(admission.id) || admission.revoked) continue;
       admission.revoked = true;
       revokedAdmissions.add(admission.id);
@@ -589,7 +609,7 @@ export function createSyncServer(
     return closed;
   }
 
-  function rememberDenied(kind: KickKind, id: string): void {
+  function rememberDenied(kind: Exclude<KickKind, 'user_vault'>, id: string): void {
     pruneDenied();
     denied[kind].set(id, {
       expiresAt: deps.now() + KICK_DENY_SECONDS,
@@ -806,9 +826,19 @@ export function createSyncServer(
   return result;
 }
 
-function contextFromClaims(claims: PassClaims, admissionId: string): SyncContext {
+function matchesKick(kind: KickKind, id: string, nodeId: string, context: SyncContext): boolean {
+  switch (kind) {
+    case 'node': return nodeId === id;
+    case 'user': return context.userId === id;
+    case 'session': return context.sessionId === id;
+    case 'user_vault': return `${context.userId}:${context.vaultId}` === id;
+  }
+}
+
+function contextFromClaims(claims: PassClaims, admissionId: string, vaultId: string): SyncContext {
   return {
     userId: claims.sub,
+    vaultId,
     sessionId: claims.sid,
     mode: claims.mode,
     exp: claims.exp,
@@ -821,10 +851,12 @@ function completeContext(
 ): context is SyncContext & {
   userId: string;
   sessionId: string;
+  vaultId: string;
   mode: 'read' | 'edit';
   exp: number;
 } {
   return completeEditorContext(context)
+    && typeof context.vaultId === 'string'
     && (context.mode === 'read' || context.mode === 'edit')
     && typeof context.exp === 'number';
 }

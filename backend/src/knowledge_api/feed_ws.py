@@ -19,6 +19,7 @@ from .accounts.models import UserStatus
 from .accounts.sessions import SessionError
 from .guards import FEED_SUBPROTOCOL, device_session_ws
 from .sync.feed_store import current_sequence
+from .sync.policy import NotVisible, Permission, require
 
 HEARTBEAT_SECONDS = 25.0
 PER_SESSION_SOCKET_LIMIT = 4
@@ -40,6 +41,7 @@ class _FeedConnection:
     websocket: WebSocket
     session_id: str
     user_id: str
+    vault_id: str
     loop: asyncio.AbstractEventLoop
     order: int
     closed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -66,7 +68,7 @@ class FeedSockets:
         self._next_order = 0
         self._lock = threading.Lock()
 
-    async def register(self, websocket: WebSocket) -> _FeedConnection:
+    async def register(self, websocket: WebSocket, vault_id: str) -> _FeedConnection:
         evicted: _FeedConnection | None = None
         with self._lock:
             session_connections = [
@@ -95,6 +97,7 @@ class FeedSockets:
                 websocket=websocket,
                 session_id=websocket.state.device_session.id,
                 user_id=websocket.state.user.id,
+                vault_id=vault_id,
                 loop=asyncio.get_running_loop(),
                 order=self._next_order,
             )
@@ -141,9 +144,9 @@ class FeedSockets:
             connection.close_sent.set()
 
     def close_matching(self, kind: str, target_id: str) -> None:
-        """Close session/user matches; content-node kicks do not affect feeds."""
+        """Close session, user or user/vault matches; node kicks do not affect feeds."""
 
-        if kind not in {"session", "user"}:
+        if kind not in {"session", "user", "user_vault"}:
             return
         with self._lock:
             connections = [
@@ -153,6 +156,10 @@ class FeedSockets:
                 and (
                     (kind == "session" and connection.session_id == target_id)
                     or (kind == "user" and connection.user_id == target_id)
+                    or (
+                        kind == "user_vault"
+                        and f"{connection.user_id}:{connection.vault_id}" == target_id
+                    )
                 )
             ]
             for connection in connections:
@@ -178,7 +185,7 @@ async def _discard_client_messages(websocket: WebSocket) -> None:
             return
 
 
-def _authentication_is_live(websocket: WebSocket) -> bool:
+def _authentication_is_live(websocket: WebSocket, vault_id: str) -> bool:
     try:
         authentication = (
             websocket.app.state.session_service.authenticate_access_token_with_expiry(
@@ -194,6 +201,13 @@ def _authentication_is_live(websocket: WebSocket) -> bool:
     if user is None or user.status is not UserStatus.ACTIVE:
         return False
     if user.id != websocket.state.user.id:
+        return False
+    # A share can be removed after the route guard but before registration,
+    # when the committed kick has no local connection to match yet.
+    try:
+        with websocket.app.state.database.connect() as connection:
+            require(connection, user.id, vault_id, Permission.READ)
+    except NotVisible:
         return False
     websocket.state.access_token_expires_at = authentication.expires_at
     websocket.state.device_session = session
@@ -271,7 +285,7 @@ def build_feed_ws_router() -> APIRouter:
         sockets: FeedSockets = websocket.app.state.feed_sockets
         await websocket.accept(subprotocol=FEED_SUBPROTOCOL)
         try:
-            connection = await sockets.register(websocket)
+            connection = await sockets.register(websocket, vault_id)
         except _FeedCapacityExceeded:
             await _close_accepted(websocket, _TRY_AGAIN_CLOSE)
             return
@@ -299,6 +313,7 @@ def build_feed_ws_router() -> APIRouter:
             if expiry.done() or not await run_in_threadpool(
                 _authentication_is_live,
                 websocket,
+                vault_id,
             ):
                 shutdown_code = _UNAUTHORIZED_CLOSE
             else:
@@ -334,6 +349,7 @@ def build_feed_ws_router() -> APIRouter:
                     if not await run_in_threadpool(
                         _authentication_is_live,
                         websocket,
+                        vault_id,
                     ):
                         shutdown_code = _UNAUTHORIZED_CLOSE
                         break

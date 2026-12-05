@@ -1,5 +1,7 @@
 import { request, type ClientRequest } from 'node:http';
 
+import { ID_PATTERN } from '@akashic-records/sync-shared';
+
 import type { Jwk } from './passes.js';
 
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -18,9 +20,14 @@ export interface PassValidation {
   mode: 'read' | 'edit';
 }
 
+export interface ValidatedPass {
+  mode: 'read' | 'edit';
+  vaultId: string;
+}
+
 export interface Kapi {
   passKeys(): Promise<Jwk[]>;
-  validatePass(pass: PassValidation): Promise<'read' | 'edit'>;
+  validatePass(pass: PassValidation): Promise<ValidatedPass>;
   load(nodeId: string): Promise<Uint8Array | null>;
   store(
     nodeId: string,
@@ -69,7 +76,7 @@ export class KapiClient implements Kapi {
     return body.keys as Jwk[];
   }
 
-  async validatePass(pass: PassValidation): Promise<'read' | 'edit'> {
+  async validatePass(pass: PassValidation): Promise<ValidatedPass> {
     const body = Buffer.from(JSON.stringify(pass), 'utf8');
     const response = await this.call(
       'POST',
@@ -88,12 +95,14 @@ export class KapiClient implements Kapi {
     }
     if (
       !isRecord(value)
-      || Object.keys(value).length !== 1
+      || Object.keys(value).length !== 2
       || (value.mode !== 'read' && value.mode !== 'edit')
+      || typeof value.vault_id !== 'string'
+      || !ID_PATTERN.test(value.vault_id)
     ) {
       throw new KapiError('pass validation response had the wrong shape');
     }
-    return value.mode;
+    return { mode: value.mode, vaultId: value.vault_id };
   }
 
   async load(nodeId: string): Promise<Uint8Array | null> {

@@ -14,6 +14,33 @@ afterEach(async () => {
 });
 
 describe('KapiClient', () => {
+  it.each(['read', 'edit'])('validates %s passes with the authoritative vault id', async (mode) => {
+    const directory = await mkdtemp(join(tmpdir(), 'akashic-kapi-validation-'));
+    const socketPath = join(directory, 'kapi.sock');
+    let payload: unknown = { mode, vault_id: 'a'.repeat(32) };
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(payload));
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    });
+    const client = new KapiClient(socketPath, Buffer.alloc(32, 1));
+    const validation = { sid: 's', sub: 'u', doc: 'b'.repeat(32), mode: 'edit' as const };
+    await expect(client.validatePass(validation)).resolves.toEqual({ mode, vaultId: 'a'.repeat(32) });
+    for (const invalid of [
+      { mode }, { mode, vault_id: null }, { mode, vault_id: 'a'.repeat(31) },
+      { mode, vault_id: 'A'.repeat(32) }, { mode, vault_id: 'z'.repeat(32) },
+      { mode: 'owner', vault_id: 'a'.repeat(32) },
+      { mode, vault_id: 'a'.repeat(32), extra: true },
+    ]) {
+      payload = invalid;
+      await expect(client.validatePass(validation)).rejects.toThrow('wrong shape');
+    }
+  });
+
   it('destroys and rejects a Python request at its overall deadline', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'akashic-kapi-timeout-'));
     const socketPath = join(directory, 'kapi.sock');

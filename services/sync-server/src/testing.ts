@@ -17,7 +17,7 @@ import {
   createSyncServer,
   type ConnectionTimerScheduler,
 } from './server.js';
-import type { Editor, Kapi, PassValidation, StoreSnapshot } from './kapi.js';
+import type { Editor, Kapi, PassValidation, StoreSnapshot, ValidatedPass } from './kapi.js';
 import { PassVerifier, type Jwk } from './passes.js';
 import type { KickKind } from './internal.js';
 
@@ -81,6 +81,7 @@ export class MemoryKapi implements Kapi {
   readonly loads: string[] = [];
   readonly validations: PassValidation[] = [];
   readonly trashedDocuments = new Set<string>();
+  readonly vaults = new Map<string, string>();
   validatePassImpl: (pass: PassValidation) => Promise<'read' | 'edit'> =
     async (pass) => pass.mode;
 
@@ -90,9 +91,9 @@ export class MemoryKapi implements Kapi {
     return this.keys.map((key) => ({ ...key }));
   }
 
-  async validatePass(pass: PassValidation): Promise<'read' | 'edit'> {
+  async validatePass(pass: PassValidation): Promise<ValidatedPass> {
     this.validations.push({ ...pass });
-    return this.validatePassImpl(pass);
+    return { mode: await this.validatePassImpl(pass), vaultId: this.vaults.get(pass.doc) ?? '1'.repeat(32) };
   }
 
   async load(nodeId: string): Promise<Uint8Array | null> {

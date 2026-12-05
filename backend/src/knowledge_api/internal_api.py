@@ -106,10 +106,11 @@ def build_internal_app(
         dependencies=[Depends(internal_service)],
     )
     def validate_pass(body: _ValidatePassBody) -> dict[str, str]:
-        mode = passes.validate(body.sid, body.sub, body.doc, body.mode)
-        if mode is None:
+        validated = passes.validate(body.sid, body.sub, body.doc, body.mode)
+        if validated is None:
             raise StarletteHTTPException(status_code=403)
-        return {"mode": mode}
+        mode, vault_id = validated
+        return {"mode": mode, "vault_id": vault_id}
 
     @app.post(
         "/internal/documents/{node_id}/load",

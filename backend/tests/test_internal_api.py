@@ -327,8 +327,8 @@ def test_pass_validation_recomputes_live_session_and_note_policy(
             json={**body, "doc": TRASHED_NOTE_ID},
         )
 
-    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit"}
-    assert read_only.status_code == 200 and read_only.json() == {"mode": "read"}
+    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit", "vault_id": VAULT_ID}
+    assert read_only.status_code == 200 and read_only.json() == {"mode": "read", "vault_id": VAULT_ID}
     assert trashed.status_code == 403 and trashed.content == b""
 
 

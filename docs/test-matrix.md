@@ -5,6 +5,29 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 3 (2026-12-05): the final focused kick/feed/private-API/pass suite passed **76 tests**;
+the final full backend suite passed **1,795 tests** (0 failed, 0 skipped), in 166.74 seconds.
+Coverage includes user-and-vault feed scoping, authoritative validation vault ids, downgrade and upgrade
+delivery through the outbox at 4.9 seconds on a fake clock, multiplexed sync connections, immediate fresh
+admissions without a user-wide denial, pending loads and validations, read-only downgrade reconnects,
+upgrade reconnects, and renewal races. A reproduced feed registration/removal race now closes with 4401
+before any sequence is sent; its regression passed after adding the existing policy's READ recheck.
+
+The workspace check passed lint and all typechecks, sync-shared **55 tests**, and sync-server **70 tests**.
+The plugin result is **1,073 passed, 23 failed, 38 skipped**; all failures are the expected Task 2 sharing
+fixtures awaiting Task 4 parsers (R7). Workspace builds/package checks and release tests passed separately,
+because those known test failures stop the combined gate before its build stage. Full commands, counts,
+and spool logs are in [the Task 3 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-3-report.md).
+
+Mutations ran only in `/tmp/akashic-m3a-task3-mutations.GZWZ9L`. Each was restored before the next;
+`cmp` confirmed all three mutated files match the working implementation. No mutation remains.
+
+| Task 3 control disabled in scratch copy | Failing test | Observed failure |
+|---|---|---|
+| Skip `user_vault` enqueue on downgrade to viewer | `tests/test_sync_kicks.py::test_user_vault_drained_to_sync_server[viewer]`; `tests/test_feed_ws.py::test_user_vault_kick_closes_only_that_vault_feed` | 2 failed; drain returned 0 instead of 1 |
+| Match sync kicks by user alone | `user_vault kick closes the user's connections in that vault only`; `user_vault kick leaves the user's other vault connected and admissible` | 2 failed; closed 3 instead of 2, and 2 instead of 1 |
+| Remove the post-registration READ policy recheck | `tests/test_feed_ws.py::test_share_removal_during_registration_closes_before_any_sequence` | 1 failed; a removed member received a sequence instead of a 4401 close |
+
 Milestone 3A Task 2, fix round 1 (2026-12-05): the sharing service/API suite passed **68 tests**;
 the full backend suite ran once and passed **1,789 tests** (0 failed, 0 skipped).
 The reinvitation regression failed before the fix at and after the 30-day boundary, and now verifies an

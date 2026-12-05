@@ -5,7 +5,7 @@ import { connect } from 'node:net';
 
 import { log } from './logger.js';
 
-export type KickKind = 'session' | 'user' | 'node';
+export type KickKind = 'session' | 'user' | 'node' | 'user_vault';
 
 export interface InternalHandlers {
   kick(kind: KickKind, id: string): number;
@@ -42,9 +42,10 @@ export function createInternalServer(
         if (
           !isRecord(body)
           || Object.keys(body).length !== 2
-          || (body.kind !== 'session' && body.kind !== 'user' && body.kind !== 'node')
+          || (body.kind !== 'session' && body.kind !== 'user' && body.kind !== 'node' && body.kind !== 'user_vault')
           || typeof body.id !== 'string'
           || body.id.length === 0
+          || (body.kind === 'user_vault' && !/^[0-9a-f]{32}:[0-9a-f]{32}$/.test(body.id))
         ) {
           bare(response, 422);
           return;

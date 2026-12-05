@@ -220,7 +220,7 @@ def test_sharing_matrix(sharing_case: SharingCase, state: str, operation: str):
         if not allowed:
             assert result == case.invoke(operation, user, session, missing=True) is None
         else:
-            assert result == ("read" if operation == "validate_read" or state == "viewer" else "edit")
+            assert result == ("read" if operation == "validate_read" or state == "viewer" else "edit", VAULT)
     elif allowed:
         case.invoke(operation, user, session)
     else:

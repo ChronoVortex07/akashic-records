@@ -18,7 +18,7 @@ from knowledge_api import cli
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
 from knowledge_api.sync.passes import PassIssuer, PassService, load_pass_keys
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, make_share
 
 
 OWNER_ID = "01" * 16
@@ -261,6 +261,34 @@ def _insert_node(
                 now if deleted else None,
             ),
         )
+
+
+@pytest.mark.parametrize("mode", ["read", "edit"])
+def test_validate_returns_vault_id(database: Database, clock: FakeClock, issuer: PassIssuer, mode) -> None:
+    _insert_user(database, clock, OWNER_ID, "owner@example.com", "owner")
+    _insert_user(database, clock, OTHER_USER_ID, "other@example.com", "member")
+    _insert_vault(database, clock, VAULT_ID, OWNER_ID)
+    _insert_vault(database, clock, OTHER_VAULT_ID, OTHER_USER_ID)
+    _insert_node(database, clock, NOTE_ID, VAULT_ID, kind="note")
+    _insert_node(database, clock, OTHER_NOTE_ID, OTHER_VAULT_ID, kind="note")
+    now = format_utc(clock.now())
+    with database.connect() as conn:
+        conn.execute(
+            """INSERT INTO device_sessions
+               (id, user_id, created_at, last_seen_at, expires_at)
+               VALUES (?, ?, ?, ?, '2030-01-01T00:00:00Z')""",
+            (SESSION_ID, OTHER_USER_ID, now, now),
+        )
+    make_share(database, VAULT_ID, OTHER_USER_ID, "editor")
+    service = PassService(database, issuer)
+    assert service.validate(SESSION_ID, OTHER_USER_ID, NOTE_ID, mode) == (mode, VAULT_ID)
+    assert service.validate(SESSION_ID, OTHER_USER_ID, OTHER_NOTE_ID, mode) == (mode, OTHER_VAULT_ID)
+    with database.connect() as conn:
+        conn.execute("UPDATE vault_shares SET role = 'viewer'")
+    assert service.validate(SESSION_ID, OTHER_USER_ID, NOTE_ID, mode) == ("read", VAULT_ID)
+    with database.connect() as conn:
+        conn.execute("UPDATE vault_shares SET status = 'removed'")
+    assert service.validate(SESSION_ID, OTHER_USER_ID, NOTE_ID, mode) is None
 
 
 def test_issue_batch_only_returns_visible_live_notes(

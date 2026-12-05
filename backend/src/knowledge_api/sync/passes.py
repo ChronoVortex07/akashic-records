@@ -147,8 +147,8 @@ class PassService:
         user_id: str,
         node_id: str,
         mode: PassMode,
-    ) -> PassMode | None:
-        """Recompute whether a signed pass is still admissible.
+    ) -> tuple[PassMode, str] | None:
+        """Recompute admissibility and return the allowed mode and authoritative vault.
 
         ``None`` deliberately collapses revoked/expired sessions, inactive users,
         and absent, trashed, foreign, or non-note nodes into one denial.
@@ -176,12 +176,12 @@ class PassService:
                 return None
 
             if mode == "read":
-                return "read"
+                return "read", node["vault_id"]
             try:
                 require_node(conn, user_id, node_id, Permission.WRITE)
             except NotVisible:
-                return "read"
-            return "edit"
+                return "read", node["vault_id"]
+            return "edit", node["vault_id"]
 
     def issue_batch(
         self,
