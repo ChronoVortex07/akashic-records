@@ -5,6 +5,31 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 2 (2026-12-05): the focused sharing/API/inventory/contract suite passed **255 tests**;
+the full backend suite passed **1,785 tests** (0 failed, 0 skipped). Commands used the Docker wrapper with
+`-o addopts= --strict-markers -q` to retain explicit counts. The live Docker e2e suite passed **38 tests**
+(contract 9, notes 9, attachments 20), with clean API/sync logs and all injected log canaries rejected.
+Coverage includes primary-email-only invitation matching, later account activation, the 30-day expiry boundary
+and maintenance integration, identical 202 `{}` responses and SQL query sequences for all five recipient cases,
+the account-wide 20/hour limit across sessions, owner protection, manager permissions, reader privacy,
+transactional audit/kick rollback, and owned-only versus explicitly shared listings.
+
+`scripts/plugin.sh check` passed lint and typechecking, sync-shared **55 tests**, and sync-server **60 tests**.
+The plugin suite had **1,073 passed, 23 failed, 38 skipped**: all failures are the new sharing fixture inventory
+and missing sharing validators assigned to Task 4. Its build/release stages were not reached. Existing-client
+live e2e tests passed. This is an outstanding Task 4 dependency, not a green plugin gate.
+
+The three required security mutations ran in `/tmp/akashic-m3a-task2-mutations.nficAg`. Each was reverted before
+the next; both scratch source files were byte-compared against the working implementation afterward.
+No mutation touched the working implementation. Full commands and logs are in
+[the Task 2 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-2-report.md).
+
+| Control disabled in scratch copy | Failing test | Observed failure |
+|---|---|---|
+| Match `identities.email` instead of `users.email` | `tests/test_sync_shares.py::test_invitation_visible_only_to_matching_primary_email` | 1 failed; secondary-identity holder saw another account's invitation |
+| Skip explicit owner protection in membership changes | `tests/test_sync_shares.py::test_nobody_changes_or_removes_the_owner` | 4 failed; owner/manager changes or removal of a redundant owner share did not raise `NotVisible` |
+| Return an invitation id only when a new invitation is inserted | `tests/test_api_shares.py::test_invite_response_is_identical_for_every_recipient` | 1 failed; new invitations returned an id body while existing access returned `{}` |
+
 Milestone 3A Task 1 (2026-12-05): the focused policy/schema/sharing command
 `ch run "scripts/test-backend.sh tests/test_sync_policy.py tests/test_sync_schema.py tests/test_sharing_matrix.py -q"`
 passed **340 tests**; `ch run "scripts/test-backend.sh -q"` passed the full backend suite,

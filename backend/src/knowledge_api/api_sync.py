@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import TypeAdapter
@@ -218,8 +218,12 @@ def build_sync_router(
         tags=["v2-sync"],
         dependencies=authenticated,
     )
-    def list_vaults(request: Request) -> VaultsResponse:
-        vaults = request.app.state.tree_service.list_vaults(request.state.user.id)
+    def list_vaults(
+        request: Request, include: Annotated[Literal["shared"] | None, Query()] = None,
+    ) -> VaultsResponse:
+        vaults = request.app.state.tree_service.list_vaults(
+            request.state.user.id, include_shared=include == "shared"
+        )
         return VaultsResponse(vaults=[_vault(item) for item in vaults])
 
     @router.post(

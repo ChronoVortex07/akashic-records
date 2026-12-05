@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from datetime import timedelta
+
+import pytest
+
+from knowledge_api.accounts.models import UserStatus
+from knowledge_api.audit import AuditLog
+from knowledge_api.sync.blobs import LocalBlobStore
+from knowledge_api.sync.feed_notify import FeedNotifier
+from knowledge_api.sync.maintenance import run_maintenance
+from knowledge_api.sync.policy import NotVisible, VaultRole
+from knowledge_api.sync.shares import INVITATION_TTL, ShareService
+from knowledge_api.sync.tree import TreeService
+from tests.conftest import make_share
+from tests.test_accounts import identity, insert_identity, insert_user
+
+OWNER = "01" * 16
+FRIEND = "02" * 16
+OTHER = "03" * 16
+VAULT = "10" * 16
+SESSION = "20" * 16
+
+
+@pytest.fixture
+def sharing(database, clock):
+    for user_id, name in [(OWNER, "Owner"), (FRIEND, "Friend"), (OTHER, "Other")]:
+        insert_user(database, clock, user_id, email=f"{name.lower()}@example.com", display_name=name)
+    tree = TreeService(database, AuditLog(database, clock), clock, FeedNotifier())
+    tree.create_vault(OWNER, SESSION, VAULT, "Personal")
+    return ShareService(database, AuditLog(database, clock), clock)
+
+
+def invite(sharing, email="friend@example.com", role="editor"):
+    sharing.invite(OWNER, SESSION, VAULT, email, role)
+
+
+def waiting_id(database):
+    with database.connect() as conn:
+        return conn.execute("SELECT id FROM vault_shares WHERE status = 'waiting'").fetchone()[0]
+
+
+def test_invitation_visible_only_to_matching_primary_email(sharing, database, clock):
+    insert_identity(database, clock, OTHER, identity("secondary", email="friend@example.com"))
+    invite(sharing, " Friend@EXAMPLE.com ")
+    invitation_id = waiting_id(database)
+    assert sharing.my_invitations(OTHER) == []
+    for method in (sharing.accept, sharing.decline):
+        with pytest.raises(NotVisible):
+            method(OTHER, SESSION, invitation_id)
+    invitation, = sharing.my_invitations(FRIEND)
+    assert (invitation.id, invitation.from_name, invitation.vault_name) == (invitation_id, "Owner", "Personal")
+    assert sharing.accept(FRIEND, SESSION, invitation_id).role == VaultRole.EDITOR
+
+
+def test_invitation_waits_for_a_later_account_and_appears_only_once_it_is_active(sharing, database, clock):
+    invite(sharing, "later@example.com")
+    invitation_id = waiting_id(database)
+    later = "04" * 16
+    assert sharing.my_invitations(later) == []
+    insert_user(database, clock, later, email="later@example.com", status=UserStatus.PENDING)
+    for status in ("pending", "suspended", "deleted"):
+        with database.connect() as conn:
+            conn.execute("UPDATE users SET status = ? WHERE id = ?", (status, later))
+        assert sharing.my_invitations(later) == []
+        for method in (sharing.accept, sharing.decline):
+            with pytest.raises(NotVisible):
+                method(later, SESSION, invitation_id)
+    with database.connect() as conn:
+        conn.execute("UPDATE users SET status = 'active' WHERE id = ?", (later,))
+    assert [i.id for i in sharing.my_invitations(later)] == [invitation_id]
+    sharing.accept(later, SESSION, invitation_id)
+
+
+def test_invitation_expires_after_30_days(sharing, database, clock, tmp_path):
+    assert INVITATION_TTL == timedelta(days=30)
+    invite(sharing)
+    invitation_id = waiting_id(database)
+    clock.advance(30 * 86400 - 1)
+    assert len(sharing.my_invitations(FRIEND)) == 1
+    clock.advance(1)
+    assert sharing.my_invitations(FRIEND) == []
+    assert sharing.people(OWNER, VAULT).invitations == []
+    for method in (sharing.accept, sharing.decline):
+        with pytest.raises(NotVisible):
+            method(FRIEND, SESSION, invitation_id)
+    report = run_maintenance(database, LocalBlobStore(tmp_path / "blobs"), clock)
+    assert report.invitations_expired == 1
+    assert sharing.expire(clock.now()) == 0
+    with database.connect() as conn:
+        assert conn.execute("SELECT status FROM vault_shares").fetchone()[0] == "expired"
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action = 'share.expired'").fetchone()[0] == 1
+
+
+def test_decline_shows_declined_to_sharer_only(sharing, database):
+    invite(sharing)
+    invitation_id = waiting_id(database)
+    sharing.decline(FRIEND, SESSION, invitation_id)
+    assert sharing.my_invitations(FRIEND) == []
+    assert sharing.people(OWNER, VAULT).invitations[0].status == "declined"
+    with pytest.raises(NotVisible):
+        sharing.accept(FRIEND, SESSION, invitation_id)
+    with pytest.raises(NotVisible):
+        sharing.people(FRIEND, VAULT)
+
+
+def test_reinvite_after_decline_creates_a_new_waiting_invitation(sharing, database):
+    invite(sharing)
+    old_id = waiting_id(database)
+    sharing.decline(FRIEND, SESSION, old_id)
+    invite(sharing, role="viewer")
+    new_id = waiting_id(database)
+    assert old_id != new_id
+    invite(sharing, role="manager")
+    invitation, = sharing.my_invitations(FRIEND)
+    assert (invitation.id, invitation.role) == (new_id, "viewer")
+
+
+def test_manager_can_grant_manager_and_remove_other_managers(sharing, database):
+    make_share(database, VAULT, FRIEND, "manager")
+    sharing.invite(FRIEND, SESSION, VAULT, "other@example.com", "manager")
+    sharing.accept(OTHER, SESSION, waiting_id(database))
+    assert sharing.set_role(FRIEND, SESSION, VAULT, OTHER, "editor").role == "editor"
+    assert sharing.set_role(FRIEND, SESSION, VAULT, OTHER, "manager").role == "manager"
+    sharing.remove(FRIEND, SESSION, VAULT, OTHER)
+    with pytest.raises(NotVisible):
+        sharing.people(OTHER, VAULT)
+
+
+@pytest.mark.parametrize("actor", [OWNER, FRIEND])
+@pytest.mark.parametrize("operation", ["set_role", "remove"])
+def test_nobody_changes_or_removes_the_owner(sharing, database, actor, operation):
+    make_share(database, VAULT, FRIEND, "manager")
+    # Even a redundant active owner row must not bypass owner protection.
+    make_share(database, VAULT, OWNER, "manager")
+    args = (actor, SESSION, VAULT, OWNER)
+    with pytest.raises(NotVisible):
+        getattr(sharing, operation)(*args, *(["viewer"] if operation == "set_role" else []))
+    with pytest.raises(NotVisible):
+        sharing.leave(OWNER, SESSION, VAULT)
+
+
+@pytest.mark.parametrize("role", ["editor", "viewer"])
+def test_editor_and_viewer_cannot_share(sharing, database, role):
+    make_share(database, VAULT, FRIEND, role)
+    make_share(database, VAULT, OTHER, "viewer")
+    invite(sharing, "waiting@example.com")
+    for method, args in [
+        (sharing.invite, ("new@example.com", "viewer")),
+        (sharing.withdraw, (waiting_id(database),)),
+        (sharing.set_role, (OTHER, "editor")),
+        (sharing.remove, (OTHER,)),
+    ]:
+        with pytest.raises(NotVisible):
+            method(FRIEND, SESSION, VAULT, *args)
+
+
+@pytest.mark.parametrize("role", ["manager", "editor", "viewer"])
+def test_people_shows_emails_and_invitations_to_owner_and_managers_only(sharing, database, role):
+    make_share(database, VAULT, FRIEND, role)
+    invite(sharing, "waiting@example.com")
+    for actor in (OWNER, FRIEND):
+        view = sharing.people(actor, VAULT)
+        assert {(p.display_name, p.role) for p in view.people} == {("Owner", "owner"), ("Friend", role)}
+        privileged = actor == OWNER or role == "manager"
+        assert all((p.email is not None) == privileged for p in view.people)
+        assert (view.invitations is not None) == privileged
+        if privileged:
+            assert view.invitations[0].email == "waiting@example.com"
+
+
+def test_people_lists_only_active_grantees_with_active_accounts(sharing, database, clock):
+    for number, status in enumerate(("pending", "suspended", "deleted", "active"), start=5):
+        user_id = f"{number:032x}"
+        insert_user(database, clock, user_id, status=UserStatus(status), email=f"{number}@example.com")
+        make_share(database, VAULT, user_id, "viewer")
+    for number, status in enumerate(("waiting", "declined", "withdrawn", "expired", "removed", "left"), start=10):
+        user_id = f"{number:032x}"
+        insert_user(database, clock, user_id, email=f"{number}@example.com")
+        make_share(database, VAULT, user_id, "editor", status)
+    assert {p.user_id for p in sharing.people(OWNER, VAULT).people} == {OWNER, f"{8:032x}"}
+
+
+def test_role_change_remove_and_leave_queue_user_vault_kick(sharing, database):
+    make_share(database, VAULT, FRIEND, "viewer")
+    sharing.set_role(OWNER, SESSION, VAULT, FRIEND, "editor")
+    sharing.set_role(OWNER, SESSION, VAULT, FRIEND, "viewer")
+    sharing.set_role(OWNER, SESSION, VAULT, FRIEND, "viewer")  # no change
+    sharing.remove(OWNER, SESSION, VAULT, FRIEND)
+    invite(sharing)
+    sharing.accept(FRIEND, SESSION, waiting_id(database))
+    sharing.leave(FRIEND, SESSION, VAULT)
+    invite(sharing)
+    sharing.withdraw(OWNER, SESSION, VAULT, waiting_id(database))
+    with database.connect() as conn:
+        kicks = conn.execute("SELECT kind, target_id, created_at, next_attempt_at FROM kick_outbox").fetchall()
+    assert len(kicks) == 4
+    assert all((r[0], r[1]) == ("user_vault", f"{FRIEND}:{VAULT}") and r[2] == r[3] for r in kicks)
+
+
+def test_withdraw_only_waiting_and_scoped_to_vault(sharing, database, clock):
+    invite(sharing)
+    invitation_id = waiting_id(database)
+    tree = TreeService(database, AuditLog(database, clock), clock, FeedNotifier())
+    tree.create_vault(OWNER, SESSION, "11" * 16, "Second")
+    with pytest.raises(NotVisible):
+        sharing.withdraw(OWNER, SESSION, "11" * 16, invitation_id)
+    sharing.withdraw(OWNER, SESSION, VAULT, invitation_id)
+    assert sharing.my_invitations(FRIEND) == []
+    with pytest.raises(NotVisible):
+        sharing.accept(FRIEND, SESSION, invitation_id)
+    invite(sharing)
+    invitation_id = waiting_id(database)
+    sharing.accept(FRIEND, SESSION, invitation_id)
+    with pytest.raises(NotVisible):
+        sharing.withdraw(OWNER, SESSION, VAULT, invitation_id)
+
+
+def test_share_audit_events_carry_no_email(sharing, database, clock):
+    invite(sharing)
+    sharing.accept(FRIEND, SESSION, waiting_id(database))
+    sharing.set_role(OWNER, SESSION, VAULT, FRIEND, "viewer")
+    sharing.remove(OWNER, SESSION, VAULT, FRIEND)
+    invite(sharing)
+    sharing.accept(FRIEND, SESSION, waiting_id(database))
+    sharing.leave(FRIEND, SESSION, VAULT)
+    invite(sharing)
+    sharing.decline(FRIEND, SESSION, waiting_id(database))
+    invite(sharing)
+    sharing.withdraw(OWNER, SESSION, VAULT, waiting_id(database))
+    invite(sharing)
+    clock.advance(30 * 86400)
+    sharing.expire(clock.now())
+    with database.connect() as conn:
+        events = conn.execute("SELECT * FROM audit_events WHERE action LIKE 'share.%'").fetchall()
+    assert {r["action"] for r in events} == {f"share.{a}" for a in (
+        "invited", "accepted", "declined", "withdrawn", "expired", "role_changed", "removed", "left"
+    )}
+    for row in events:
+        assert row["target_type"] in {"vault", "share"}
+        assert row["target_id"]
+        assert "@" not in json.dumps(dict(row))
+        assert row["device_session_id"] == (None if row["action"] == "share.expired" else SESSION)
+        assert all(key.endswith("id") or "role" in key for key in json.loads(row["details_json"]))
+
+
+@pytest.mark.parametrize("operation", ["invite", "accept", "decline", "withdraw", "set_role", "remove", "leave", "expire"])
+def test_change_audit_and_kick_are_atomic(sharing, database, clock, monkeypatch, operation):
+    invite(sharing)
+    invitation_id = waiting_id(database)
+    if operation in {"set_role", "remove", "leave"}:
+        sharing.accept(FRIEND, SESSION, invitation_id)
+    if operation == "expire":
+        clock.advance(30 * 86400)
+    def snapshot():
+        with database.connect() as conn:
+            return [list(map(tuple, conn.execute(f"SELECT * FROM {table}"))) for table in ("vault_shares", "audit_events", "kick_outbox")]
+    before = snapshot()
+    real_record = sharing._audit.record
+    def fail_after_record(*args, **kwargs):
+        real_record(*args, **kwargs)
+        raise RuntimeError("injected audit failure")
+    monkeypatch.setattr(sharing._audit, "record", fail_after_record)
+    args = {
+        "invite": (OWNER, SESSION, VAULT, "new@example.com", "viewer"),
+        "accept": (FRIEND, SESSION, invitation_id),
+        "decline": (FRIEND, SESSION, invitation_id),
+        "withdraw": (OWNER, SESSION, VAULT, invitation_id),
+        "set_role": (OWNER, SESSION, VAULT, FRIEND, "viewer"),
+        "remove": (OWNER, SESSION, VAULT, FRIEND),
+        "leave": (FRIEND, SESSION, VAULT),
+        "expire": (clock.now(),),
+    }[operation]
+    with pytest.raises(RuntimeError, match="injected audit failure"):
+        getattr(sharing, operation)(*args)
+    assert snapshot() == before
+
+
+def test_invite_runs_same_queries_for_every_recipient(sharing, database, clock, monkeypatch):
+    insert_user(database, clock, "04" * 16, email="pending@example.com", status=UserStatus.PENDING)
+    insert_user(database, clock, "05" * 16, email="suspended@example.com", status=UserStatus.SUSPENDED)
+    make_share(database, VAULT, OTHER, "viewer")
+    real_connect = database.connect
+    queries = []
+    class RecordingConnection:
+        def __init__(self, conn):
+            self.conn = conn
+        def execute(self, sql, parameters=()):
+            queries.append(sql)
+            return self.conn.execute(sql, parameters)
+    @contextmanager
+    def connect():
+        with real_connect() as conn:
+            yield RecordingConnection(conn)
+    monkeypatch.setattr(database, "connect", connect)
+    captured = []
+    for email in ("unknown@example.com", "pending@example.com", "suspended@example.com", "friend@example.com", "other@example.com"):
+        queries.clear()
+        assert sharing.invite(OWNER, SESSION, VAULT, email, "editor") is None
+        captured.append(list(queries))
+    assert all(sql == captured[0] for sql in captured)
+    with real_connect() as conn:
+        assert conn.execute("SELECT count(*) FROM vault_shares WHERE status = 'waiting'").fetchone()[0] == 4
+        assert conn.execute("SELECT role FROM vault_shares WHERE user_id = ?", (OTHER,)).fetchone()[0] == "viewer"
+
+
+@pytest.mark.parametrize("status", ["waiting", "declined", "withdrawn", "expired", "removed", "left"])
+def test_shared_listing_excludes_inactive_shares(sharing, database, clock, status):
+    make_share(database, VAULT, FRIEND, "viewer", status)
+    tree = TreeService(database, AuditLog(database, clock), clock, FeedNotifier())
+    assert tree.list_vaults(FRIEND, include_shared=True) == []
+
+
+@pytest.mark.parametrize("status", ["pending", "suspended", "deleted"])
+def test_shared_listing_excludes_inactive_accounts(sharing, database, clock, status):
+    make_share(database, VAULT, FRIEND, "viewer")
+    with database.connect() as conn:
+        conn.execute("UPDATE users SET status = ? WHERE id = ?", (status, FRIEND))
+    tree = TreeService(database, AuditLog(database, clock), clock, FeedNotifier())
+    assert tree.list_vaults(FRIEND, include_shared=True) == []
+
+
+def test_inviting_owner_is_a_noop(sharing, database):
+    invite(sharing, "owner@example.com")
+    assert sharing.my_invitations(OWNER) == []
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM vault_shares").fetchone()[0] == 0
+
+
+def test_concurrent_accepts_grant_exactly_one_share(sharing, database):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    invite(sharing)
+    invitation_id = waiting_id(database)
+    ready = Barrier(2)
+    def accept():
+        ready.wait(timeout=5)
+        try:
+            return sharing.accept(FRIEND, SESSION, invitation_id)
+        except NotVisible:
+            return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: accept(), range(2)))
+    assert sum(v is not None for v in results) == 1
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM vault_shares WHERE status = 'active'").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action = 'share.accepted'").fetchone()[0] == 1

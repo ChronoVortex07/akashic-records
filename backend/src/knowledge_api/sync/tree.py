@@ -66,13 +66,19 @@ class TreeService:
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT id, name FROM vaults WHERE id = ?",
+                """SELECT v.id, v.name, u.display_name AS owner_name
+                   FROM vaults AS v JOIN users AS u ON u.id = v.owner_id
+                   WHERE v.id = ?""",
                 (vault_id,),
             ).fetchone()
             if row is not None:
                 if policy.vault_role(conn, user_id, vault_id) is not VaultRole.OWNER:
                     raise policy.NotVisible()
-                return Vault(row["id"], row["name"], VaultRole.OWNER), False
+                return Vault(row["id"], row["name"], VaultRole.OWNER, row["owner_name"]), False
+
+            owner_name = conn.execute(
+                "SELECT display_name FROM users WHERE id = ?", (user_id,)
+            ).fetchone()["display_name"]
 
             conn.execute(
                 """INSERT INTO vaults(id, owner_id, name, created_at, updated_at)
@@ -87,18 +93,21 @@ class TreeService:
                 target_type="vault",
                 target_id=vault_id,
             )
-        return Vault(vault_id, name, VaultRole.OWNER), True
+        return Vault(vault_id, name, VaultRole.OWNER, owner_name), True
 
-    def list_vaults(self, user_id: str) -> list[Vault]:
+    def list_vaults(self, user_id: str, include_shared: bool = False) -> list[Vault]:
         with self._db.connect() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute(
-                "SELECT id, name FROM vaults ORDER BY name COLLATE NOCASE, id"
+                """SELECT v.id, v.name, u.display_name AS owner_name
+                   FROM vaults AS v JOIN users AS u ON u.id = v.owner_id
+                   ORDER BY v.name COLLATE NOCASE, v.id"""
             ).fetchall()
             visible: list[Vault] = []
             for row in rows:
                 role = policy.vault_role(conn, user_id, row["id"])
-                if role is VaultRole.OWNER:
-                    visible.append(Vault(row["id"], row["name"], role))
+                if role is VaultRole.OWNER or (include_shared and role is not None):
+                    visible.append(Vault(row["id"], row["name"], role, row["owner_name"]))
         return visible
 
     def get_tree(self, user_id: str, vault_id: str) -> TreeSnapshot:

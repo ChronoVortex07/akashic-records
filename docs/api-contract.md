@@ -100,7 +100,9 @@ All sync routes use the same device-session and API-version checks as the accoun
 configured, every route returns 404 `sync_disabled`. A vault or note belonging to another user is concealed with
 the same 404 `not_found` envelope as an unknown id.
 
-`GET /v2/vaults` returns `{"vaults":[{"id","name","role"}]}`. `POST /v2/vaults` accepts `{"id","name"}`
+`GET /v2/vaults` returns owned vaults as `{"vaults":[{"id","name","role","owner_name"}]}`.
+`GET /v2/vaults?include=shared` also includes active shared vaults; the owner's display name is included on
+both owned and shared vaults. `POST /v2/vaults` accepts `{"id","name"}`
 and returns `201 {"vault":...}` on creation or 200 with the original vault on an idempotent repeat. Tree snapshots
 contain `seq` and live nodes (`id`, `parent_id`, `name`, `kind`, `revision`, `text_sha256`). Operations accept
 `{"ops":[...]}` and return one stored `OpResult` per operation. The catch-up feed accepts non-negative `after`
@@ -137,6 +139,48 @@ snapshot; a replacement failure returns 503 while retaining the already committe
 
 Per device session, passes are limited to 600/minute, tree-operation batches to 120/minute, and restores to
 30/minute. A rejected request returns 429 `rate_limited` with `Retry-After: 60`.
+
+## API v2 whole-vault sharing (revision 5)
+
+All sharing routes require one device-session guard, API-version validation, and sync enabled. Access checks
+use the vault policy; inaccessible objects and unknown ids return the same 404 `not_found` envelope.
+Owners and managers may grant `viewer`, `editor`, or `manager`, change any non-owner's role, or remove any
+non-owner. Nobody can change or remove the owner, and the owner cannot leave.
+
+| Route | Request | Success response |
+|---|---|---|
+| `GET /v2/vaults/{vault_id}/people` | — | 200 `PeopleView` |
+| `POST /v2/vaults/{vault_id}/invitations` | `{"email","role"}` | 202 `{}` |
+| `DELETE /v2/vaults/{vault_id}/invitations/{invitation_id}` | — | 204, empty body |
+| `PUT /v2/vaults/{vault_id}/people/{user_id}` | `{"role"}` | 200 `Person` |
+| `DELETE /v2/vaults/{vault_id}/people/{user_id}` | — | 204, empty body |
+| `POST /v2/vaults/{vault_id}/leave` | — | 204, empty body |
+| `GET /v2/invitations` | — | 200 `{"invitations":[Invitation]}` |
+| `POST /v2/invitations/{id}/accept` | — | 200 `{"vault":VaultInfo}` |
+| `POST /v2/invitations/{id}/decline` | — | 204, empty body |
+
+`Person` contains `user_id`, `display_name`, `role`, and nullable `email`. `PeopleView` contains `people`
+(the owner and active shares of active accounts) and nullable `invitations`. Only owners and managers see
+emails and waiting/declined invitations; other readers receive null email fields and null invitations.
+Each sharer's invitation contains `id`, normalized `email`, `role`, `status`, and `created_at`.
+Each recipient's `Invitation` contains `id`, `vault_id`, `vault_name`, `from_name`, `role`, and `created_at`.
+
+Invitations match only the account's normalized primary `users.email`, never a secondary identity email.
+They wait for an unknown or pending account to become active, expire after 30 days, and do not bypass
+account approval. Only the matching active account can list, accept, or decline an unexpired waiting
+invitation. A sharer can withdraw waiting invitations and invite again after decline. Repeated invitations
+and invitations to someone who already has access change no membership or invitation state.
+
+Invitation requests run the same queries and return exactly status 202 and body `{}` for unknown, pending,
+suspended, active, and already-shared recipients. Authorized invite requests are audited uniformly, including
+no-ops, using only the vault id and requested role. Other share changes and their audit events commit together;
+any role change, removal, or leave also queues a `user_vault` kick in that transaction. Waiting-invitation
+withdrawal queues no kick. Periodic maintenance expires unanswered invitations and audits each expiry.
+
+The invitation limit is **20 per account per 3600 seconds**, shared by all device sessions; rejection is
+429 `rate_limited` with `Retry-After: 3600`. Existing address-based limits remain unchanged.
+The additive `VaultInfo.owner_name` field is also returned on vault creation, repeated creation, and acceptance.
+Existing clients ignore unknown response fields and continue to receive owned vaults by default.
 
 ## API v2 attachment sync
 
@@ -224,7 +268,8 @@ token returns `auth_invalid`; a token belonging to a revoked session or non-acti
 - **`api.revision`** = changes within v1 that don't break the endpoints listed here: new optional fields,
   capabilities added or withdrawn. Revision 1 added `plugin-updates`, and revision 2 withdrew it (plugin delivery moved
   to the Obsidian community directory, ADR-010). Clients **must ignore unknown fields** and check capabilities
-  rather than assume them. Revision 3 added personal notes sync; revision 4 added attachment sync. The plugin's
+  rather than assume them. Revision 3 added personal notes sync; revision 4 added attachment sync;
+  revision 5 adds whole-vault sharing routes and `VaultInfo.owner_name`. The plugin's
   validators are lenient by design, while the server validates requests strictly.
 - **Request header** `X-Knowledge-Api-Version: <int>` (optional; the plugin always sends it). An unsupported value
   gets 400 `unsupported_api_version` with `supported_versions`.
@@ -288,4 +333,5 @@ Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with
    API change. Additive → bump `API_REVISION`; breaking → new `/vN` prefix and `API_VERSION`.
    The unreleased 2B attachment contract remains revision 4: its required upload intent and content sequence
    are finalized in place along with migration 0004. Released 2A routes and feed kinds remain compatible.
+   Milestone 3A sharing is additive revision 5; shared listings require explicit `include=shared`.
 4. Run backend tests, plugin check, and the live e2e contract suite after both sides agree.

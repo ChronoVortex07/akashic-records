@@ -37,6 +37,15 @@ INVALID = sorted((CONTRACTS / "examples" / "invalid").glob("*.json"))
 SYNC_MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
+        "AcceptInvitationResponse",
+        "Invitation",
+        "InvitationsResponse",
+        "InviteRequest",
+        "InviteResponse",
+        "PendingInvitation",
+        "PeopleView",
+        "Person",
+        "SetRoleRequest",
         "ApplyOpsRequest",
         "ApplyOpsResponse",
         "CreateVaultRequest",
@@ -172,6 +181,29 @@ def test_committed_openapi_matches_code() -> None:
         "contracts/openapi.json is stale: regenerate with "
         "`python -m knowledge_api.cli openapi > contracts/openapi.json` and review the API diff"
     )
+
+
+def test_server_vault_responses_always_include_owner_name() -> None:
+    with pytest.raises(ValidationError):
+        schemas.VaultInfo.model_validate({"id": "10" * 16, "name": "Personal", "role": "owner"})
+
+
+def test_sharing_openapi_routes_and_empty_responses() -> None:
+    from tests.test_route_inventory import SHARING_ROUTES
+
+    settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
+    document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()
+    for method, path in SHARING_ROUTES:
+        assert method.lower() in document["paths"][path]
+    invite = document["paths"]["/v2/vaults/{vault_id}/invitations"]["post"]
+    assert invite["responses"]["202"]["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/InviteResponse"}
+    for path, method in [
+        ("/v2/vaults/{vault_id}/invitations/{invitation_id}", "delete"),
+        ("/v2/vaults/{vault_id}/people/{user_id}", "delete"),
+        ("/v2/vaults/{vault_id}/leave", "post"),
+        ("/v2/invitations/{id}/decline", "post"),
+    ]:
+        assert "content" not in document["paths"][path][method]["responses"]["204"]
 
 
 def test_attachment_openapi_exposes_all_public_routes_and_raw_binary_bodies() -> None:

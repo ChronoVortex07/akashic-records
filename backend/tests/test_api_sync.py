@@ -272,7 +272,7 @@ def test_vault_tree_ops_feed_passes_versions_and_trash_happy_paths(sync_case: Sy
     listed = case.client.get("/v2/vaults", headers=case.headers)
     assert listed.status_code == 200
     assert listed.json() == {
-        "vaults": [{"id": VAULT_ID, "name": "Personal", "role": "owner"}]
+        "vaults": [{"id": VAULT_ID, "name": "Personal", "role": "owner", "owner_name": "owner"}]
     }
 
     created = case.client.post(
@@ -287,7 +287,7 @@ def test_vault_tree_ops_feed_passes_versions_and_trash_happy_paths(sync_case: Sy
     )
     assert created.status_code == 201
     assert created.json() == {
-        "vault": {"id": NEW_VAULT_ID, "name": "New vault", "role": "owner"}
+        "vault": {"id": NEW_VAULT_ID, "name": "New vault", "role": "owner", "owner_name": "owner"}
     }
     assert repeated.status_code == 200 and repeated.json() == created.json()
 
@@ -414,7 +414,7 @@ def test_concurrent_vault_repeats_return_one_created_and_one_existing(
 
     assert sorted(response.status_code for response in responses) == [200, 201]
     assert responses[0].json() == responses[1].json() == {
-        "vault": {"id": NEW_VAULT_ID, "name": "Concurrent", "role": "owner"}
+        "vault": {"id": NEW_VAULT_ID, "name": "Concurrent", "role": "owner", "owner_name": "owner"}
     }
 
 
@@ -825,7 +825,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
 ) -> None:
     enabled = sync_case.client.get("/v2/capabilities", headers=sync_case.headers)
     assert enabled.status_code == 200
-    assert enabled.json()["api"]["revision"] == 4
+    assert enabled.json()["api"]["revision"] == 5
     assert {item["id"] for item in enabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",
@@ -836,7 +836,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
     pair = _exchange(client, app)
     disabled = client.get("/v2/capabilities", headers=_auth(pair.access_token))
     assert disabled.status_code == 200
-    assert disabled.json()["api"]["revision"] == 4
+    assert disabled.json()["api"]["revision"] == 5
     assert {item["id"] for item in disabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",

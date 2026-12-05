@@ -27,6 +27,7 @@ from .accounts.sessions import SessionService
 from .api_v2 import build_v2_router, register_v2_openapi_schemas
 from .api_files import build_file_router, register_file_openapi_schemas
 from .api_sync import build_sync_router, register_sync_openapi_schemas
+from .api_shares import build_shares_router, register_shares_openapi_schemas
 from .audit import AuditLog
 from .clock import Clock, SystemClock
 from .config import Settings
@@ -64,6 +65,7 @@ from .sync.passes import PassIssuer, PassService, load_pass_keys
 from .sync.sync_client import SyncClient, UnixSyncClient
 from .sync.staging import StagingStore
 from .sync.tree import TreeService
+from .sync.shares import ShareService
 from .web.account_pages import build_account_router
 from .web.admin_pages import build_admin_router
 from .web.auth_pages import build_auth_router
@@ -283,6 +285,7 @@ def build_fastapi(
     api.include_router(v1)
     api.include_router(build_v2_router(settings, require_api_version))
     api.include_router(build_sync_router(settings, require_api_version))
+    api.include_router(build_shares_router(settings, require_api_version))
     api.include_router(build_file_router(settings, require_api_version))
     api.include_router(build_feed_ws_router())
     api.include_router(build_auth_router(settings))
@@ -296,6 +299,7 @@ def build_fastapi(
         document = default_openapi()
         register_v2_openapi_schemas(document)
         register_sync_openapi_schemas(document)
+        register_shares_openapi_schemas(document)
         register_file_openapi_schemas(document)
         return document
 
@@ -340,6 +344,7 @@ def create_app(
     documents: DocumentService | None = None
     files: FileService | None = None
     tree_service: TreeService | None = None
+    share_service: ShareService | None = None
     pass_issuer: PassIssuer | None = None
     pass_service: PassService | None = None
     app_sync_client: SyncClient | None = None
@@ -380,6 +385,7 @@ def create_app(
             notifier,
         )
         pass_service = PassService(database, pass_issuer)
+        share_service = ShareService(database, audit_log, app_clock)
         app_sync_client = (
             sync_client
             if sync_client is not None
@@ -426,6 +432,7 @@ def create_app(
                         blob_store,
                         app_clock,
                         files,
+                        share_service,
                     )
                 ),
                 asyncio.create_task(
@@ -473,6 +480,7 @@ def create_app(
     api.state.documents = documents
     api.state.files = files
     api.state.tree_service = tree_service
+    api.state.share_service = share_service
     api.state.pass_service = pass_service
     api.state.sync_client = app_sync_client
     api.state.feed_notifier = notifier
@@ -542,6 +550,7 @@ def create_app(
     app.documents = documents  # type: ignore[attr-defined]
     app.files = files  # type: ignore[attr-defined]
     app.tree_service = tree_service  # type: ignore[attr-defined]
+    app.share_service = share_service  # type: ignore[attr-defined]
     app.pass_service = pass_service  # type: ignore[attr-defined]
     app.sync_client = app_sync_client  # type: ignore[attr-defined]
     app.feed_notifier = notifier  # type: ignore[attr-defined]

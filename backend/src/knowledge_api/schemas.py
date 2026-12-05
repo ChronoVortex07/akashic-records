@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .accounts.email import normalize_email
 
 
 class _Model(BaseModel):
@@ -153,6 +155,61 @@ class VaultInfo(_Model):
     id: str = Field(pattern=_ID_PATTERN)
     name: str
     role: Literal["owner", "manager", "editor", "viewer"]
+    owner_name: str
+
+
+class Person(_Model):
+    user_id: str = Field(pattern=_ID_PATTERN)
+    display_name: str
+    role: Literal["owner", "manager", "editor", "viewer"]
+    email: str | None
+
+
+class PendingInvitation(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    email: str
+    role: Literal["manager", "editor", "viewer"]
+    status: Literal["waiting", "declined"]
+    created_at: str
+
+
+class PeopleView(_Model):
+    people: list[Person]
+    invitations: list[PendingInvitation] | None
+
+
+class Invitation(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    vault_id: str = Field(pattern=_ID_PATTERN)
+    vault_name: str
+    from_name: str
+    role: Literal["manager", "editor", "viewer"]
+    created_at: str
+
+
+class InvitationsResponse(_Model):
+    invitations: list[Invitation]
+
+
+class InviteRequest(_Model):
+    email: str
+    role: Literal["manager", "editor", "viewer"]
+
+    @field_validator("email")
+    @classmethod
+    def normalized_email(cls, value: str) -> str:
+        normalized = normalize_email(value)
+        if normalized is None:
+            raise ValueError("Invalid email address")
+        return normalized
+
+
+class InviteResponse(_Model):
+    pass
+
+
+class SetRoleRequest(_Model):
+    role: Literal["manager", "editor", "viewer"]
 
 
 class VaultsResponse(_Model):
@@ -165,6 +222,10 @@ class CreateVaultRequest(_Model):
 
 
 class CreateVaultResponse(_Model):
+    vault: VaultInfo
+
+
+class AcceptInvitationResponse(_Model):
     vault: VaultInfo
 
 

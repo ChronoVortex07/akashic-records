@@ -25,6 +25,40 @@ class Vault:
     id: str
     name: str
     role: VaultRole
+    owner_name: str
+
+
+@dataclass(frozen=True)
+class Person:
+    user_id: str
+    display_name: str
+    role: VaultRole
+    email: str | None
+
+
+@dataclass(frozen=True)
+class PendingInvitation:
+    id: str
+    email: str
+    role: VaultRole
+    status: Literal["waiting", "declined"]
+    created_at: str
+
+
+@dataclass(frozen=True)
+class PeopleView:
+    people: list[Person]
+    invitations: list[PendingInvitation] | None
+
+
+@dataclass(frozen=True)
+class Invitation:
+    id: str
+    vault_id: str
+    vault_name: str
+    from_name: str
+    role: VaultRole
+    created_at: str
 
 
 @dataclass(frozen=True)

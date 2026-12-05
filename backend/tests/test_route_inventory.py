@@ -13,6 +13,7 @@ from knowledge_api.app import build_fastapi
 from knowledge_api.guards import (
     GUARDS,
     INTERNAL_GUARDS,
+    device_session,
     internal_service,
     web_admin,
     web_owner,
@@ -35,6 +36,18 @@ FILE_ROUTES = {
     ("GET", "/v2/files/{node_id}/versions/{version_id}/thumbnail"),
     ("PUT", "/v2/files/{node_id}/thumbnails/{sha256}"),
     ("GET", "/v2/files/{node_id}/thumbnails/{sha256}"),
+}
+SHARING_ROUTES = {
+    ("GET", "/v2/vaults"),
+    ("GET", "/v2/vaults/{vault_id}/people"),
+    ("POST", "/v2/vaults/{vault_id}/invitations"),
+    ("DELETE", "/v2/vaults/{vault_id}/invitations/{invitation_id}"),
+    ("PUT", "/v2/vaults/{vault_id}/people/{user_id}"),
+    ("DELETE", "/v2/vaults/{vault_id}/people/{user_id}"),
+    ("POST", "/v2/vaults/{vault_id}/leave"),
+    ("GET", "/v2/invitations"),
+    ("POST", "/v2/invitations/{id}/accept"),
+    ("POST", "/v2/invitations/{id}/decline"),
 }
 
 
@@ -159,6 +172,18 @@ def test_public_file_route_inventory_is_complete(app) -> None:
         if (method, route.path) in FILE_ROUTES
     }
     assert found == FILE_ROUTES
+
+
+def test_sharing_route_inventory_is_complete_and_device_guarded(app) -> None:
+    found = set()
+    for route in walk_routes(app.fastapi.routes):
+        if not isinstance(route, APIRoute):
+            continue
+        for method in route.methods:
+            if (method, route.path) in SHARING_ROUTES:
+                assert [d.call for d in walk_dependants(route.dependant) if d.call in GUARDS] == [device_session]
+                found.add((method, route.path))
+    assert found == SHARING_ROUTES
 
 
 def test_docs_routes_are_allowed_only_when_enabled(settings) -> None:

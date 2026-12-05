@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 
+from knowledge_api.audit import AuditLog
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
@@ -12,6 +13,7 @@ from . import quota
 from .blobs import BlobStore
 from .documents import DocumentService
 from .files import FileService
+from .shares import ShareService
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,7 @@ class MaintenanceReport:
     uploads_expired: int
     staging_orphans_deleted: int
     owners_recomputed: int
+    invitations_expired: int
 
 
 @dataclass(frozen=True)
@@ -38,12 +41,15 @@ def run_maintenance(
     blobs: BlobStore,
     clock: Clock,
     files: FileService | None = None,
+    shares: ShareService | None = None,
 ) -> MaintenanceReport:
     """Run every maintenance stage in order, one transaction per stage."""
 
     now_value = clock.now()
     now = format_utc(now_value)
     documents = DocumentService(db, blobs, clock, _NullNotifier())
+    shares = shares or ShareService(db, AuditLog(db, clock), clock)
+    invitations_expired = shares.expire(now_value)
 
     uploads_expired = 0
     staging_orphans_deleted = 0
@@ -254,4 +260,5 @@ def run_maintenance(
         uploads_expired=uploads_expired,
         staging_orphans_deleted=staging_orphans_deleted,
         owners_recomputed=owners_recomputed,
+        invitations_expired=invitations_expired,
     )
