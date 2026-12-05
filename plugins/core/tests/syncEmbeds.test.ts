@@ -11,7 +11,7 @@ import {
 } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { NotDownloadedIndex, registerDownloadButtons } from '../src/sync/embeds';
+import { NotDownloadedIndex, registerDownloadButtons, reloadStaleEmbeds } from '../src/sync/embeds';
 
 const VIDEO_ID = '10101010101010101010101010101010';
 const PHOTO_ID = '20202020202020202020202020202020';
@@ -612,6 +612,143 @@ describe('registerDownloadButtons', () => {
   });
 });
 
+describe('reloadStaleEmbeds', () => {
+  it('reloads Obsidian\'s embed that loaded the empty placeholder once the card steps aside', async () => {
+    // 2B.2 device check Q2: the note synced ahead of its photo, so Obsidian drew its
+    // embed while the file was missing, healed it into the 0-byte placeholder and
+    // kept that broken image after the download, until the note was reopened.
+    const index = new NotDownloadedIndex();
+    index.update([{ ...incomingEntry(), nodeId: PHOTO_ID, path: 'Media/photo.png', sha256: PHOTO_SHA256 }]);
+    const fixture = pluginFixture(index);
+    const text = 'X ![[Media/photo.png]]';
+    const native = new CachedNativeEmbed('Media/photo.png');
+    const nativeEmbed = EditorView.decorations.of(Decoration.set([
+      Decoration.replace({ widget: native }).range(text.indexOf('!'), text.length),
+    ]));
+    const view = editorView(text, [nativeEmbed, fixture.extension]);
+    expect(view.dom.querySelector('.akashic-preview-card')).not.toBeNull();
+
+    index.update([]);
+    await nextFrame();
+
+    expect(view.dom.querySelector('.akashic-preview-card')).toBeNull();
+    expect(view.dom.contains(native.image)).toBe(true);
+    expect(native.image.getAttribute('src')).toBe('app://local/Media/photo.png?7');
+    view.destroy();
+  });
+
+  it('reloads failed image, video and audio embeds once per file version', () => {
+    const root = document.createElement('div');
+    const image = failedMedia(root, 'img', 'photo.png');
+    const video = failedMedia(root, 'video', 'clip.mp4');
+    const audio = failedMedia(root, 'audio', 'memo.m4a|Memo');
+    // A freshly built live-preview image sits in Obsidian's image wrapper.
+    const wrapped = failedMedia(root, 'img', 'wrapped.png');
+    const wrapper = wrapped.parentElement!.appendChild(document.createElement('div'));
+    wrapper.className = 'image-wrapper';
+    wrapper.appendChild(wrapped);
+    let mtime = 7;
+    const resolve = vi.fn((path: string) => ({ url: `app://local/${path}?${mtime}`, size: 10, mtime }));
+
+    reloadStaleEmbeds(root, 'Notes/Page.md', resolve);
+    expect(image.getAttribute('src')).toBe('app://local/photo.png?7');
+    expect(video.getAttribute('src')).toBe('app://local/clip.mp4?7#t=0.001');
+    expect(audio.getAttribute('src')).toBe('app://local/memo.m4a?7');
+    expect(wrapped.getAttribute('src')).toBe('app://local/wrapped.png?7');
+    expect(resolve).toHaveBeenCalledWith('memo.m4a', 'Notes/Page.md');
+
+    image.setAttribute('src', 'still-broken');
+    reloadStaleEmbeds(root, 'Notes/Page.md', resolve);
+    expect(image.getAttribute('src')).toBe('still-broken');
+
+    mtime = 8;
+    reloadStaleEmbeds(root, 'Notes/Page.md', resolve);
+    expect(image.getAttribute('src')).toBe('app://local/photo.png?8');
+  });
+
+  it('leaves working, nested, empty and unresolved embeds alone', () => {
+    const root = document.createElement('div');
+    const loaded = failedMedia(root, 'img', 'loaded.png');
+    Object.defineProperty(loaded, 'naturalWidth', { value: 64 });
+    const loading = failedMedia(root, 'img', 'loading.png');
+    Object.defineProperty(loading, 'complete', { value: false });
+    const playing = failedMedia(root, 'video', 'playing.mp4');
+    Object.defineProperty(playing, 'error', { value: null });
+    Object.defineProperty(playing, 'networkState', { value: 1 });
+    const empty = failedMedia(root, 'img', 'empty.png');
+    const missing = failedMedia(root, 'img', 'missing.png');
+    const note = root.appendChild(document.createElement('div'));
+    note.className = 'internal-embed';
+    note.setAttribute('src', 'Note');
+    // A nested embed's media is never reloaded with the outer note's file.
+    const nested = failedMedia(note.appendChild(document.createElement('div')), 'img', 'inner.png');
+    // A note embed is never treated as media, even around a failed preview card image.
+    const card = note.appendChild(document.createElement('span'));
+    card.className = 'akashic-preview-card';
+    const cardImage = card.appendChild(document.createElement('img'));
+    cardImage.setAttribute('src', 'broken');
+    Object.defineProperty(cardImage, 'complete', { value: true });
+    Object.defineProperty(cardImage, 'naturalWidth', { value: 0 });
+    const resolve = vi.fn((path: string) => path === 'missing.png' || path === 'inner.png' ? null
+      : { url: `app://local/${path}`, size: path === 'empty.png' ? 0 : 10, mtime: 1 });
+
+    reloadStaleEmbeds(root, 'Notes/Page.md', resolve);
+
+    for (const media of [loaded, loading, playing, empty, missing, nested, cardImage]) {
+      expect(media.getAttribute('src')).toBe('broken');
+    }
+  });
+});
+
+class CachedNativeEmbed extends WidgetType {
+  readonly image: HTMLImageElement;
+  private readonly container: HTMLElement;
+
+  constructor(src: string) {
+    super();
+    // Obsidian builds an embed widget's DOM once and returns it from every toDOM.
+    this.container = document.createElement('div');
+    this.container.className = 'internal-embed media-embed image-embed is-loaded';
+    this.container.setAttribute('src', src);
+    this.image = this.container.appendChild(document.createElement('img'));
+    this.image.setAttribute('src', 'app://local/empty-placeholder');
+    Object.defineProperty(this.image, 'complete', { value: true });
+    Object.defineProperty(this.image, 'naturalWidth', { value: 0 });
+  }
+
+  override eq(other: CachedNativeEmbed): boolean {
+    return other === this;
+  }
+
+  override toDOM(): HTMLElement {
+    return this.container;
+  }
+}
+
+function failedMedia<T extends 'img' | 'video' | 'audio'>(
+  parent: HTMLElement,
+  tag: T,
+  src: string,
+): HTMLElementTagNameMap[T] {
+  const container = parent.appendChild(document.createElement('span'));
+  container.className = 'internal-embed media-embed';
+  container.setAttribute('src', src);
+  const media = container.appendChild(document.createElement(tag));
+  media.setAttribute('src', 'broken');
+  if (tag === 'img') {
+    Object.defineProperty(media, 'complete', { value: true, configurable: true });
+    Object.defineProperty(media, 'naturalWidth', { value: 0, configurable: true });
+  } else {
+    Object.defineProperty(media, 'error', { value: { code: 4 }, configurable: true });
+  }
+  return media;
+}
+
+async function nextFrame(): Promise<void> {
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+}
+
 function videoIndex(): NotDownloadedIndex {
   const index = new NotDownloadedIndex();
   index.update([{
@@ -653,8 +790,12 @@ class NativeEmbedWidget extends WidgetType {
   }
 }
 
-function pluginFixture(index: NotDownloadedIndex, resolve = vi.fn((path: string) => ({
+function pluginFixture(index: NotDownloadedIndex, resolve: (path: string) => {
+  path: string;
+  stat?: { size: number; mtime: number };
+} = vi.fn((path: string) => ({
   path: path === 'video.mp4' ? 'Media/video.mp4' : path.replace(/^\.\.\//, ''),
+  stat: { size: 2_048, mtime: 7 },
 }))): {
   processor: MarkdownPostProcessor;
   extension: Extension;
@@ -675,6 +816,10 @@ function pluginFixture(index: NotDownloadedIndex, resolve = vi.fn((path: string)
   const plugin = {
     app: {
       metadataCache: { getFirstLinkpathDest: resolve },
+      vault: {
+        getResourcePath: (file: { path: string; stat: { mtime: number } }) =>
+          `app://local/${file.path}?${file.stat.mtime}`,
+      },
       workspace: { updateOptions, getLeavesOfType: () => [{ view: { previewMode: { rerender } } }] },
     },
     register: vi.fn(),

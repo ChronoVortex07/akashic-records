@@ -5,6 +5,7 @@ import {
   ViewPlugin,
   WidgetType,
   type DecorationSet,
+  type ViewUpdate,
 } from '@codemirror/view';
 import {
   editorInfoField,
@@ -41,6 +42,8 @@ interface ResolvedDownload extends PreviewIndexEntry {
 type DownloadResult = 'downloaded' | 'offline' | 'failed';
 type Download = (nodeId: string) => Promise<DownloadResult>;
 type ResolveFile = (linkpath: string, sourcePath: string) => { path: string } | null;
+/** A vault file's current URL and stat, as Obsidian would load it into an embed. */
+type ResolveMedia = (linkpath: string, sourcePath: string) => { url: string; size: number; mtime: number } | null;
 type Thumbnail = { url: string; revoke(): void };
 type ThumbnailFor = {
   (nodeId: string, sha256: string): Promise<Thumbnail | null>;
@@ -164,6 +167,14 @@ export function registerDownloadButtons(
 ): void {
   const resolveFile: ResolveFile = (linkpath, sourcePath) =>
     plugin.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath);
+  const resolveMedia: ResolveMedia = (linkpath, sourcePath) => {
+    const file = plugin.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath);
+    return file === null ? null : {
+      url: plugin.app.vault.getResourcePath(file),
+      size: file.stat.size,
+      mtime: file.stat.mtime,
+    };
+  };
   const rerender = () => {
     plugin.app.workspace.updateOptions();
     for (const leaf of plugin.app.workspace.getLeavesOfType('markdown')) {
@@ -202,7 +213,7 @@ export function registerDownloadButtons(
     }
   });
   plugin.registerEditorExtension(Prec.highest(
-    livePreviewDownloads(index, download, thumbnailFor, rerender, resolveFile),
+    livePreviewDownloads(index, download, thumbnailFor, rerender, resolveFile, resolveMedia),
   ));
 }
 
@@ -212,6 +223,7 @@ function livePreviewDownloads(
   thumbnailFor: ThumbnailFor,
   rerender: () => void,
   resolveFile: ResolveFile,
+  resolveMedia: ResolveMedia,
 ) {
   // Direct state decorations may replace line breaks. View-plugin decorations
   // are computed after layout and cannot represent valid multiline embeds.
@@ -235,6 +247,23 @@ function livePreviewDownloads(
     constructor(private readonly view: EditorView) {
       this.unsubscribe = index.subscribe(() => {
         if (!this.destroyed) this.view.dispatch({ effects: refreshDownloads.of() });
+      });
+    }
+
+    update(update: ViewUpdate): void {
+      // Obsidian's widgets are redrawn after plugins update, so check them in the
+      // next measure cycle: after a card steps aside, and when scrolling draws more.
+      if (!update.viewportChanged && !update.transactions.some((transaction) =>
+        transaction.effects.some((effect) => effect.is(refreshDownloads)))) return;
+      this.view.requestMeasure({
+        key: this,
+        read: () => null,
+        write: () => {
+          const sourcePath = editorPath(this.view.state);
+          if (!this.destroyed && sourcePath !== null) {
+            reloadStaleEmbeds(this.view.contentDOM, sourcePath, resolveMedia);
+          }
+        },
       });
     }
 
@@ -498,6 +527,47 @@ class PreviewCardController {
     this.index.setDownloadState(this.match.nodeId, result);
     this.render();
   }
+}
+
+/**
+ * Reloads Obsidian's own image, video and audio embeds that failed to load a file
+ * which now has bytes. Live preview builds one embed widget per link target and
+ * reuses it, DOM included, until the note is reopened, and a media embed loads
+ * once. An embed drawn while its file was missing or a 0-byte placeholder (a note
+ * that synced ahead of its file) therefore stayed broken after the download. Only
+ * failed media is touched, once per file version, so working embeds keep playing.
+ */
+export function reloadStaleEmbeds(root: ParentNode, sourcePath: string, resolveMedia: ResolveMedia): void {
+  // Obsidian's own media embeds only: never a note embed, never a preview card.
+  for (const embed of Array.from(root.querySelectorAll<HTMLElement>('.internal-embed.media-embed[src]'))) {
+    // An image sits in the container or in its image wrapper; media inside a
+    // nested embed belongs to that embed's own container and link.
+    const failed = Array.from(embed.querySelectorAll<HTMLImageElement | HTMLMediaElement>('img, video, audio'))
+      .filter((media) => media.closest('.internal-embed') === embed && failedToLoad(media));
+    if (failed.length === 0) continue;
+    const linkpath = cleanLinkpath(embed.getAttribute('src') ?? '');
+    if (linkpath === '') continue;
+    const file = resolveMedia(linkpath, sourcePath);
+    if (file === null || file.size <= 0) continue;
+    const version = String(file.mtime);
+    for (const media of failed) {
+      if (media.dataset.akashicReloaded === version) continue;
+      media.dataset.akashicReloaded = version;
+      // Obsidian seeks videos to their first frame the same way.
+      media.src = media.tagName === 'VIDEO' ? `${file.url}#t=0.001` : file.url;
+    }
+  }
+}
+
+const NETWORK_NO_SOURCE = 3;
+
+function failedToLoad(media: HTMLImageElement | HTMLMediaElement): boolean {
+  if (media.tagName === 'IMG') {
+    const image = media as HTMLImageElement;
+    return image.complete && image.naturalWidth === 0;
+  }
+  const player = media as HTMLMediaElement;
+  return player.error !== null || player.networkState === NETWORK_NO_SOURCE;
 }
 
 function sameResolved(left: ResolvedDownload, right: ResolvedDownload): boolean {

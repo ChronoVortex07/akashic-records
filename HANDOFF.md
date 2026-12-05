@@ -147,7 +147,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
   bytes); (3) an in-place edit made during the milliseconds of post-download verification is kept as a local-only copy
   beside the file instead of uploading; plus 2B's parked delegated-acknowledgement item.
 
-## Milestone 2B.2 (preview first) — DEPLOYED 2026-12-05 (`9588fcd89586`, schema 6, beta `0.4.0-beta.3`); device check pending
+## Milestone 2B.2 (preview first) — DEPLOYED 2026-12-05 (`9588fcd89586`, schema 6, beta `0.4.0-beta.4`); Q2 re-check pending
 
 - **Owner request (2026-12-04, after the 2B.1 check — "other parts look right"):** files should reach other devices
   almost as fast as text. Measured cause: a file existed for other devices only after its last byte was committed (a
@@ -174,8 +174,13 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
   queue (renders when it drains); (2) disposal between a rejected byte reservation and its catch leaves one deferred
   thumbnail job unsettled; (3) explorer badges attach only to the main window (pre-existing); (4) the plugin parser
   accepts `received > size` (server never sends it; display clamps).
-- **Next:** owner device check §8 (Q1–Q6, Android + iPad; Windows and iPhone skipped by ruling) on beta `0.4.0-beta.3`,
-  then collect the server-side evidence per row (receiver thumbnail GET within 2 s of the sender's PUT).
+- **Device check (2026-12-05, beta.3, Windows → Android):** Q1 and Q3–Q6 pass. Q2 failed in live preview: the note
+  synced ahead of the photo, Obsidian drew its own embed while the file was missing, healed it into the 0-byte
+  placeholder and kept that widget (Obsidian reuses one per link target until the note is reopened; media loads once),
+  so the photo stayed broken after the download. Fixed in beta `0.4.0-beta.4` (`reloadStaleEmbeds`: reload failed
+  image/video/audio embeds once the file has bytes, on a card stepping aside and on viewport changes). Verified in
+  headless Obsidian 1.15.1 (released build reproduces, fixed build renders; recipe in the project memory).
+- **Next:** owner re-checks Q2 (and Q1's Download step) on beta `0.4.0-beta.4`; the iPad column of §8 is still unrun.
 
 ## Next steps
 
