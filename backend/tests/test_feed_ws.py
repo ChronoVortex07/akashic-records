@@ -31,6 +31,7 @@ from tests.conftest import FakeClock, make_share
 from tests.test_api_sync import FakeSyncClient, _sync_settings
 from tests.test_api_v2 import _auth, _exchange, _user
 from tests.test_route_inventory import walk_dependants, walk_routes
+from tests.test_sync_kicks import ControlledKickClock, RecordingSyncClient, kick_clock, record_share_commit
 
 
 FEED_PROTOCOL = "akashic.feed.v1"
@@ -43,7 +44,7 @@ UNKNOWN_VAULT_ID = "ff" * 16
 class FeedCase:
     app: Any
     client: TestClient
-    sync: FakeSyncClient
+    sync: FakeSyncClient | RecordingSyncClient
     owner_token: str
     owner_session_id: str
     owner_id: str
@@ -442,14 +443,51 @@ def test_global_socket_saturation_closes_1013_and_recovers(
         assert recovered.receive_json()["type"] == "seq"
 
 
-def test_user_vault_kick_closes_only_that_vault_feed(feed_case: FeedCase, clock: FakeClock) -> None:
-    case = feed_case
-    member = _exchange(case.client, case.app, _user(case.app, "13" * 16))
-    own_vault = "12" * 16
-    case.app.tree_service.create_vault(member.user.id, member.device_session_id, own_vault, "Own")
-    make_share(case.app.database, VAULT_ID, member.user.id, "editor")
-    shares = ShareService(case.app.database, AuditLog(case.app.database, clock), clock)
+@pytest.mark.parametrize("retry", [False, True], ids=["request-drain", "retry"])
+def test_user_vault_kick_closes_only_that_vault_feed(
+    settings, tmp_path, mailer, kick_clock: ControlledKickClock,
+    monkeypatch: pytest.MonkeyPatch, retry: bool,
+) -> None:
+    clock = kick_clock
+    configured = _sync_settings(settings, tmp_path)
+    Database(configured.data_dir / "akashic.db").migrate()
+    sync = RecordingSyncClient(clock, fail_first=retry)
+    app = create_app(configured, clock=clock, mailer=mailer, sync_client=sync)
+    committed = record_share_commit(app, clock, monkeypatch)
+    closed_at: list[float] = []
+    send = feed_ws.WebSocket.send
+
+    async def record_close(websocket, message):
+        closing = message["type"] == "websocket.close" and message.get("code") == 4401
+        if closing:
+            clock.advance(0.125)
+        await send(websocket, message)
+        if closing:
+            # Observe the close frame after the real ASGI send, not a close request
+            # or outbox done_at (which is stamped before delivery).
+            closed_at.append(clock.monotonic())
+
+    monkeypatch.setattr(feed_ws.WebSocket, "send", record_close)
+    close_matching = app.feed_sockets.close_matching
+    local_attempts = 0
+
+    def fail_first_close(kind, target_id):
+        nonlocal local_attempts
+        local_attempts += 1
+        if retry and local_attempts == 1:
+            raise TimeoutError("temporary feed close failure")
+        close_matching(kind, target_id)
+
+    monkeypatch.setattr(app.feed_sockets, "close_matching", fail_first_close)
     with ExitStack() as stack:
+        client = stack.enter_context(TestClient(app))
+        owner = _exchange(client, app, _user(app, "feed-owner"))
+        case = FeedCase(app, client, sync, owner.access_token, owner.device_session_id, owner.user.id)
+        app.tree_service.create_vault(case.owner_id, case.owner_session_id, VAULT_ID, "Shared")
+        member = _exchange(client, app, _user(app, "13" * 16))
+        own_vault = "12" * 16
+        app.tree_service.create_vault(member.user.id, member.device_session_id, own_vault, "Own")
+        make_share(app.database, VAULT_ID, member.user.id, "editor")
         sockets = []
         for token, vault in [
             (member.access_token, VAULT_ID),
@@ -460,11 +498,24 @@ def test_user_vault_kick_closes_only_that_vault_feed(feed_case: FeedCase, clock:
             socket = stack.enter_context(case.client.websocket_connect(_url(vault), subprotocols=_protocols(token)))
             assert socket.receive_json()["type"] == "seq"
             sockets.append(socket)
-        shares.set_role(case.owner_id, case.owner_session_id, VAULT_ID, member.user.id, "viewer")
-        committed = clock.now()
-        clock.advance(4.9)
-        assert drain_kicks(case.app.database, case.sync, clock, case.app.feed_sockets) == 1
-        assert (clock.now() - committed).total_seconds() <= 5
+        response = client.put(
+            f"/v2/vaults/{VAULT_ID}/people/{member.user.id}",
+            headers=_auth(case.owner_token), json={"role": "viewer"},
+        )
+        assert response.status_code == 200, response.text
+        assert len(committed) == 1
+        assert len(sync.calls) == local_attempts == 1
+        assert len(closed_at) == (0 if retry else 2)
+        assert bool(sync.delivered_at) is not retry
+        assert client.portal is not None
+        client.portal.call(clock.run_until, lambda: len(closed_at) == 2 and bool(sync.delivered_at))
+        assert len(closed_at) == 2, "the application's kick loop never closed the matching feeds"
+        assert all(0 < closed - committed[0] <= 5 for closed in closed_at), closed_at
+        assert sync.delivered_at and 0 < sync.delivered_at[0] - committed[0] <= 5
+        expected = [("user_vault", f"{member.user.id}:{VAULT_ID}")] * (2 if retry else 1)
+        assert sync.calls == expected
+        assert drain_kicks(app.database, sync, clock, app.feed_sockets) == 0
+        assert sync.calls == expected
         # Assert registration state first so a missing kick fails without blocking receive.
         assert case.app.feed_sockets.admitted == 2
         for socket in sockets[:2]:

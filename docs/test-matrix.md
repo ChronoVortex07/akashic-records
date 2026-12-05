@@ -5,10 +5,27 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 3, fix round 1 (2026-12-05): the final covering kick/feed suite passed **42 tests**
+(0 failed, 0 skipped). The full backend suite ran once and passed **1,798 tests** in 166.96 seconds
+(0 failed, 0 skipped). The role-change tests now issue API requests,
+observe sync receipt and actual feed close sends, and drive the application's request drain and periodic
+retry with one controlled elapsed-time source. Both immediate success and transient-failure retry are
+covered; the original 4.9-second fixed-clock assertion did not establish the security deadline and is replaced.
+Full commands and pass/fail output are appended to [the Task 3 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-3-report.md#fix-round-1).
+
+All three mutations ran in `/tmp/akashic-m3a-task3-fix1.Ig1UFF` and were restored exactly with `cmp`
+confirmation. The restored sync scoping cases passed **2 tests** (46 filtered/skipped).
+
+| Fix round 1 mutation | Failing tests | Observed failure |
+|---|---|---|
+| Delay the outbox retry by replacing `delay = min(2**attempts, 30)` with `delay = 6` | `test_user_vault_drained_to_sync_server[retry-viewer]`; `test_user_vault_drained_to_sync_server[retry-manager]`; `test_user_vault_kick_closes_only_that_vault_feed[retry]` | 3 failed, 3 passed; successful sync delivery at 6.125 s and feed close sends at 6.25 s fail the actual five-second assertions |
+| Skip the downgrade's `user_vault` enqueue | `test_user_vault_drained_to_sync_server[request-drain-viewer]`; `test_user_vault_kick_closes_only_that_vault_feed[request-drain]` | 2 failed; no request-drain delivery occurred (`0 == 1`) |
+| Match sync kicks by user alone | `user_vault kick closes the user's connections in that vault only`; `user_vault kick leaves the user's other vault connected and admissible` | 2 failed, 46 filtered/skipped; closed 3 instead of 2, and 2 instead of 1 |
+
 Milestone 3A Task 3 (2026-12-05): the final focused kick/feed/private-API/pass suite passed **76 tests**;
 the final full backend suite passed **1,795 tests** (0 failed, 0 skipped), in 166.74 seconds.
 Coverage includes user-and-vault feed scoping, authoritative validation vault ids, downgrade and upgrade
-delivery through the outbox at 4.9 seconds on a fake clock, multiplexed sync connections, immediate fresh
+delivery through the outbox (deadline coverage corrected in fix round 1 above), multiplexed sync connections, immediate fresh
 admissions without a user-wide denial, pending loads and validations, read-only downgrade reconnects,
 upgrade reconnects, and renewal races. A reproduced feed registration/removal race now closes with 4401
 before any sequence is sent; its regression passed after adding the existing policy's READ recheck.

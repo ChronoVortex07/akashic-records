@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -7,12 +8,15 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
+import knowledge_api.app as app_module
+import knowledge_api.sync.kicks as kicks_module
 from knowledge_api import cli
 from knowledge_api.accounts.models import Role
 from knowledge_api.accounts.sessions import SessionService
@@ -24,11 +28,11 @@ from knowledge_api.credentials import hash_credential, new_credential
 from knowledge_api.db import Database
 from knowledge_api.guards import WEB_SESSION_COOKIE
 from knowledge_api.sync.kicks import drain_kicks
-from knowledge_api.sync.shares import ShareService
 from knowledge_api.sync.sync_client import SyncUnavailable, UnixSyncClient
 from knowledge_api.web.security import csrf_token
 from tests.conftest import FakeClock, make_share
 from tests.test_accounts import insert_user
+from tests.test_api_v2 import _auth, _exchange, _user
 
 
 USER_ID = "01" * 16
@@ -38,27 +42,114 @@ VAULT_ID = "10" * 16
 
 
 @pytest.mark.parametrize("role", ["viewer", "manager"])
-def test_user_vault_drained_to_sync_server(database: Database, clock: FakeClock, role: str) -> None:
-    owner = insert_user(database, clock, "04" * 16, email="owner@example.com")
-    member = insert_user(database, clock, USER_ID, email="member@example.com")
-    now = format_utc(clock.now())
-    with database.connect() as conn:
-        conn.execute(
-            "INSERT INTO vaults(id, owner_id, name, created_at, updated_at) VALUES (?, ?, 'Shared', ?, ?)",
-            (VAULT_ID, owner.id, now, now),
-        )
-    make_share(database, VAULT_ID, member.id, "editor")
-    shares = ShareService(database, AuditLog(database, clock), clock)
-    shares.set_role(owner.id, SESSION_ID, VAULT_ID, member.id, role)
-    committed = clock.now()
-    client = FakeSyncClient()
+@pytest.mark.parametrize("retry", [False, True], ids=["request-drain", "retry"])
+def test_user_vault_drained_to_sync_server(
+    settings: Settings, tmp_path: Path, database: Database,
+    kick_clock: ControlledKickClock, monkeypatch: pytest.MonkeyPatch,
+    role: str, retry: bool,
+) -> None:
+    clock = kick_clock
+    sync = RecordingSyncClient(clock, fail_first=retry)
     local = FakeLocalTarget()
+    app = create_app(_sync_settings(settings, tmp_path), clock=clock, sync_client=sync, local=local)
+    committed = record_share_commit(app, clock, monkeypatch)
+    with TestClient(app) as client:
+        owner = _exchange(client, app, _user(app, "04" * 16))
+        member = _user(app, USER_ID)
+        app.tree_service.create_vault(owner.user.id, owner.device_session_id, VAULT_ID, "Shared")
+        make_share(database, VAULT_ID, member.id, "editor")
+        response = client.put(
+            f"/v2/vaults/{VAULT_ID}/people/{member.id}",
+            headers=_auth(owner.access_token), json={"role": role},
+        )
+        assert response.status_code == 200, response.text
+        assert len(committed) == 1
+        # The request must attempt delivery itself; only failures need the live retry loop.
+        assert len(sync.calls) == 1
+        assert bool(sync.delivered_at) is not retry
+        assert client.portal is not None
+        client.portal.call(clock.run_until, lambda: bool(sync.delivered_at))
+        assert sync.delivered_at, "the application's kick loop never delivered the share change"
+        assert 0 < sync.delivered_at[0] - committed[0] <= 5
+        expected = [("user_vault", f"{member.id}:{VAULT_ID}")] * (2 if retry else 1)
+        assert sync.calls == local.calls == expected
+        with database.connect() as conn:
+            row = conn.execute("SELECT attempts, done_at FROM kick_outbox").fetchone()
+        assert row["attempts"] == int(retry) and row["done_at"] is not None
+        assert drain_kicks(database, sync, clock, local) == 0
+        assert sync.calls == local.calls == expected
 
-    clock.advance(4.9)
-    assert drain_kicks(database, client, clock, local) == 1
-    assert client.calls == local.calls == [("user_vault", f"{member.id}:{VAULT_ID}")]
-    assert (clock.now() - committed).total_seconds() <= 5
-    assert drain_kicks(database, client, clock, local) == 0
+
+class ControlledKickClock(FakeClock):
+    """One elapsed-time source for outbox dates, drain deadlines, and app scheduling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = self.now()
+        self.sleepers: dict[asyncio.Task, tuple[float, asyncio.Future]] = {}
+        self.scheduled = asyncio.Event()
+
+    def monotonic(self) -> float:
+        return (self.now() - self.started).total_seconds()
+
+    async def sleep(self, seconds: float) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        future = asyncio.get_running_loop().create_future()
+        self.sleepers[task] = (self.monotonic() + seconds, future)
+        self.scheduled.set()
+        try:
+            await future
+        finally:
+            self.sleepers.pop(task)
+
+    async def run_until(self, observed: Callable[[], bool]) -> None:
+        # Run actual periodic tasks at their requested wakeups, including the DB
+        # next_attempt_at filter. Ten virtual seconds lets late delivery be observed
+        # and rejected by the five-second assertion instead of hanging on receive.
+        limit = self.monotonic() + 10
+        while not observed() and self.monotonic() < limit:
+            assert self.sleepers, "no application retry task is scheduled"
+            next_due = min(due for due, _ in self.sleepers.values())
+            self.advance(max(0, min(next_due, limit) - self.monotonic()))
+            ready = {
+                task: sleeper for task, sleeper in self.sleepers.items()
+                if sleeper[0] <= self.monotonic()
+            }
+            for _, future in ready.values():
+                future.set_result(None)
+            # A tick is complete only when the real threadpool drain has finished
+            # and its periodic task has scheduled its next sleep.
+            while any(
+                not task.done() and (task not in self.sleepers or self.sleepers[task] is sleeper)
+                for task, sleeper in ready.items()
+            ):
+                self.scheduled.clear()
+                await asyncio.wait_for(self.scheduled.wait(), timeout=2)
+
+
+@pytest.fixture
+def kick_clock(monkeypatch: pytest.MonkeyPatch) -> ControlledKickClock:
+    clock = ControlledKickClock()
+    # Patch only these module references, leaving the test client's event loop and
+    # cancellation/watchdog timers on real time. Production scheduling stays intact.
+    monkeypatch.setattr(app_module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": clock.sleep}))
+    monkeypatch.setattr(kicks_module, "time", SimpleNamespace(monotonic=clock.monotonic, sleep=clock.advance))
+    return clock
+
+
+def record_share_commit(app, clock: ControlledKickClock, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    committed: list[float] = []
+    set_role = app.share_service.set_role
+
+    def recorded(*args):
+        result = set_role(*args)
+        # set_role has exited Database.connect(), which commits the transaction.
+        committed.append(clock.monotonic())
+        return result
+
+    monkeypatch.setattr(app.share_service, "set_role", recorded)
+    return committed
 
 
 @dataclass
@@ -92,6 +183,22 @@ class FakeLocalTarget:
 
     def close_matching(self, kind: str, target_id: str) -> None:
         self.calls.append((kind, target_id))
+
+
+class RecordingSyncClient(FakeSyncClient):
+    def __init__(self, clock: ControlledKickClock, *, fail_first: bool) -> None:
+        super().__init__()
+        self.clock = clock
+        self.fail_first = fail_first
+        self.delivered_at: list[float] = []
+
+    def kick(self, kind: str, target_id: str, *, timeout: float | None = None) -> None:
+        super().kick(kind, target_id, timeout=timeout)
+        # Model transport elapsed time before observing successful receipt.
+        self.clock.advance(0.125)
+        if self.fail_first and len(self.calls) == 1:
+            raise SyncUnavailable
+        self.delivered_at.append(self.clock.monotonic())
 
 
 def _enqueue(
