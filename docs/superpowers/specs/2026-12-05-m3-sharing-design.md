@@ -1,6 +1,6 @@
 # Design: milestone 3 — sharing (3A whole vaults, 3B links and the browser reader, 3C folders and files)
 
-Status: **draft for owner approval, 2026-12-05.** This is an addendum to the platform design
+Status: **approved by the owner 2026-12-05** (three stages, invite/accept, read-only anonymous links, the approach in §3, then the whole design including every **(call)**). This is an addendum to the platform design
 [`2026-12-01-accounts-live-sync-sharing-design.md`](2026-12-01-accounts-live-sync-sharing-design.md) (ADR-011), §9
 "Sharing". Everything that design says about sharing still holds unless this document changes it. The parts milestone 2
 built (live notes, attachments, placeholders, preview first; ADR-013 to ADR-016) stay as they are unless named here.

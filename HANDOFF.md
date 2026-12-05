@@ -185,7 +185,11 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
 
 ## Next steps
 
-1. Begin milestone 3 (sharing). Milestone 4 is hardening/go-live, including the parked 2B/2B.1/2B.2 items.
+1. **Milestone 3 (sharing) DESIGN APPROVED 2026-12-05**: `docs/superpowers/specs/2026-12-05-m3-sharing-design.md` on local
+   branch `m3a-sharing` (not pushed). Owner rulings: three stages — **3A** whole-vault sharing by invite/accept (no
+   account probing), **3B** web makeover + read-only anonymous browser links + reader (mockups and rendering approach
+   at 3B start), **3C** folder/file shares in `Shared with me` + per-person filtered feed. Next: the 3A plan.
+   Milestone 4 is hardening/go-live, including the parked 2B/2B.1/2B.2 items.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 
