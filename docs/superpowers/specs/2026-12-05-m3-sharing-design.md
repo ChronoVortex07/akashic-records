@@ -83,9 +83,11 @@ is the largest single change in the milestone.
 - An owner or manager invites by **exact email address** and role. **The response is identical whether or not an
   account with that email exists, is pending, or is suspended** (same status, body shape and timing class), so
   sharing can never be used to probe which emails have accounts. **(owner)**
-- An invitation is a pending share tied to the casefolded email. **(call)** It becomes visible to the account that
-  holds a **verified** identity (`identities.email_verified = 1`) with that email, and only to that account. If no
-  such account exists yet, the invitation waits. It **never bypasses the join mode**: someone invited who has no
+- An invitation is a pending share tied to the casefolded email. **(call)** It becomes visible only to the account
+  whose **`users.email`** equals it. That column is unique and is set only from a verified identity of a provider
+  trusted for linking (`AccountService`), so at most one account can ever match. A verified email held only on an
+  identity (an untrusted provider, or a second identity) does not receive invitations. If no such account exists
+  yet, the invitation waits. It **never bypasses the join mode**: someone invited who has no
   account goes through the operator's normal approval or invite flow, and sees the invitation once they're active.
   **(owner: "works for friends who haven't joined")**
 - The invitee sees "*{display name}* wants to share *{vault name}* with you as *{role}*" in Obsidian and chooses
@@ -117,6 +119,9 @@ is the largest single change in the milestone.
   role. A downgrade from editor to viewer must reconnect existing edit connections as read-only. The kick mechanism is
   the builder's choice: a new `kick_outbox` kind scoped to (user, vault), or a user-wide kick followed by automatic
   re-issue. A user-wide kick must not lose or duplicate anything on the user's *other* vaults.
+- **Upgrades take effect the same way (call):** *any* role change, up or down, queues the same kick, so a read-only
+  connection reconnects as an edit connection within the same bound. The plugin re-reads its role for a binding on
+  every feed (re)connect and after any refusal, so the UI (read-only editor, share actions) follows the new role.
 - **Feed for grantees**: grantees use the existing per-vault feed unchanged. A whole-vault grantee may see every event
   in the vault, so the vault-wide sequence reveals nothing they can't already read.
 - **Listing**: `GET /v2/vaults` keeps its current answer for old clients. Shared vaults are included only when the
@@ -171,6 +176,12 @@ is the largest single change in the milestone.
 - **One local-only folder, `Unsynced changes/`, at the vault root (call, owner agreed 2026-12-05)**, is the only place
   local-only content lives in a shared binding. It **never syncs, under any role, including after an upgrade to
   editor**. This is the single choke point: the upload/create path refuses anything under it.
+- **Name collisions with the rescue folder (call):** the binding records which local folder is its rescue folder.
+  It is `Unsynced changes`, or `Unsynced changes (Akashic)`, `(2)`, … if the shared vault already has a root entry
+  with that name (casefolded), the same rule the platform design uses for `Shared with me`. If a shared node later
+  arrives at the rescue folder's path, the plugin renames its *local* rescue folder to the next free name, which
+  costs nothing because it never syncs, and records the new name. The shared content always gets its real path.
+  Rescued content never syncs and shared content is never hidden.
 - When a viewer's copy of a shared file changes on disk (external editor, another plugin) or a viewer creates a file,
   the plugin moves the changed or new content to `Unsynced changes/<name> (<date>)<ext>`, restores the shared file
   from the synced state, and tells the user. Nothing is pushed or silently discarded (platform design §9).
