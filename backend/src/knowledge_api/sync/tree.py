@@ -97,7 +97,7 @@ class TreeService:
             visible: list[Vault] = []
             for row in rows:
                 role = policy.vault_role(conn, user_id, row["id"])
-                if role is not None:
+                if role is VaultRole.OWNER:
                     visible.append(Vault(row["id"], row["name"], role))
         return visible
 

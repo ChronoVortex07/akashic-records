@@ -12,7 +12,7 @@ from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.policy import NotVisible, Permission, VaultRole
 from knowledge_api.sync.tree import TreeService
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, make_share
 
 
 OWNER_ID = "01" * 16
@@ -55,7 +55,9 @@ def test_require_follows_the_permission_matrix(
     allowed = {
         VaultRole.VIEWER: {Permission.READ},
         VaultRole.EDITOR: {Permission.READ, Permission.WRITE},
-        VaultRole.MANAGER: {Permission.READ, Permission.WRITE, Permission.RESTORE},
+        VaultRole.MANAGER: {
+            Permission.READ, Permission.WRITE, Permission.RESTORE, Permission.SHARE,
+        },
         VaultRole.OWNER: set(Permission),
     }
 
@@ -107,6 +109,39 @@ def test_create_vault_is_idempotent_for_owner_and_conceals_an_id_collision(
 def test_list_vaults_only_returns_visible_vaults(service: TreeService) -> None:
     assert [vault.id for vault in service.list_vaults(OWNER_ID)] == [VAULT_ID]
     assert service.list_vaults(OTHER_ID) == []
+
+
+@pytest.mark.parametrize("role", ["viewer", "editor", "manager"])
+def test_vault_role_from_active_share(service, database, role):
+    make_share(database, VAULT_ID, OTHER_ID, role)
+    with database.connect() as conn:
+        assert policy.vault_role(conn, OTHER_ID, VAULT_ID) == VaultRole(role)
+        assert policy.vault_role(conn, OTHER_ID, UNKNOWN_VAULT_ID) is None
+    # Shared listings are opt-in in the next task; legacy clients see owned vaults.
+    assert service.list_vaults(OTHER_ID) == []
+
+
+@pytest.mark.parametrize(
+    "status", ["waiting", "declined", "expired", "withdrawn", "removed", "left"],
+)
+def test_inactive_share_statuses_grant_nothing(service, database, status):
+    make_share(database, VAULT_ID, OTHER_ID, "editor", status)
+    with database.connect() as conn:
+        assert policy.vault_role(conn, OTHER_ID, VAULT_ID) is None
+
+
+@pytest.mark.parametrize("status", ["suspended", "deleted", "pending"])
+def test_suspended_grantee_gets_nothing(service, database, status):
+    make_share(database, VAULT_ID, OTHER_ID, "editor")
+    with database.connect() as conn:
+        conn.execute("UPDATE users SET status = ? WHERE id = ?", (status, OTHER_ID))
+        assert policy.vault_role(conn, OTHER_ID, VAULT_ID) is None
+
+
+def test_owner_role_takes_precedence_over_share(service, database):
+    make_share(database, VAULT_ID, OWNER_ID, "viewer")
+    with database.connect() as conn:
+        assert policy.vault_role(conn, OWNER_ID, VAULT_ID) == VaultRole.OWNER
 
 
 def test_require_node_conceals_foreign_unknown_and_live_access_to_trash(

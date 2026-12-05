@@ -22,13 +22,14 @@ class Permission(StrEnum):
     WRITE = "write"
     RESTORE = "restore"
     EMPTY_TRASH = "empty_trash"
+    SHARE = "share"
 
 
 _PERMISSIONS = {
     VaultRole.VIEWER: frozenset({Permission.READ}),
     VaultRole.EDITOR: frozenset({Permission.READ, Permission.WRITE}),
     VaultRole.MANAGER: frozenset(
-        {Permission.READ, Permission.WRITE, Permission.RESTORE}
+        {Permission.READ, Permission.WRITE, Permission.RESTORE, Permission.SHARE}
     ),
     VaultRole.OWNER: frozenset(Permission),
 }
@@ -45,7 +46,15 @@ def vault_role(
     ).fetchone()
     if row is not None and row["owner_id"] == user_id:
         return VaultRole.OWNER
-    return None
+    share = conn.execute(
+        """SELECT s.role
+           FROM vault_shares AS s
+           JOIN users AS u ON u.id = s.user_id
+           WHERE s.vault_id = ? AND s.user_id = ?
+             AND s.status = 'active' AND u.status = 'active'""",
+        (vault_id, user_id),
+    ).fetchone()
+    return None if share is None else VaultRole(share["role"])
 
 
 def require(

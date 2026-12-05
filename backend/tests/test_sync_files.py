@@ -795,14 +795,14 @@ def test_start_requires_matching_vault_and_file_node(h):
         h.start()
 
 
-def test_permission_is_rechecked_at_commit_and_restore_requires_restore(h, monkeypatch):
+def test_permission_is_rechecked_at_commit_and_restore_requires_write(h, monkeypatch):
     upload = h.stage()
     monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.VIEWER)
     with pytest.raises(NotVisible):
         h.files.commit_upload(OWNER, SESSION, upload)
     monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.OWNER)
     result = h.files.commit_upload(OWNER, SESSION, upload)
-    monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.EDITOR)
+    monkeypatch.setattr(policy, "vault_role", lambda *args: VaultRole.VIEWER)
     with pytest.raises(NotVisible):
         h.files.restore_version(OWNER, SESSION, NODE, result.version_id)
 

@@ -649,7 +649,7 @@ class FileService:
     ) -> NodeView:
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            node = self._require_file(conn, user_id, node_id, Permission.RESTORE)
+            node = self._require_file(conn, user_id, node_id, Permission.WRITE)
             version = self._version(conn, node_id, version_id)
             result, sequence = self._new_version(
                 conn, node, user_id, session_id, version["sha256"], version["size"],

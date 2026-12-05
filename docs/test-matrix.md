@@ -5,6 +5,27 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 1 (2026-12-05): the focused policy/schema/sharing command
+`ch run "scripts/test-backend.sh tests/test_sync_policy.py tests/test_sync_schema.py tests/test_sharing_matrix.py -q"`
+passed **340 tests**; `ch run "scripts/test-backend.sh -q"` passed the full backend suite,
+**1,695 tests** (0 failed, 0 skipped). Coverage includes schema 6 → 7 with kick rows, trigger definitions and
+AUTOINCREMENT high-water marks preserved; active-share roles; all six inactive share statuses; inactive
+grantees; editor version restores; owner-only default vault listings; and the 12-state × 23-operation service
+matrix with inaccessible/unknown-id equality and signed pass modes.
+
+The four required mutations ran in `/tmp/akashic-m3a-task1-mutations.982F4X`, using its Docker test wrapper
+with the selectors below and `-o addopts= --strict-markers -q`. Each mutation was reverted before the next;
+both scratch source files were byte-compared with the working implementation afterward. No mutation touched
+the working implementation. Full commands and spool logs are recorded in
+[the Task 1 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-1-report.md).
+
+| Control disabled in scratch copy | Test in `tests/test_sharing_matrix.py` | Observed failure |
+|---|---|---|
+| Share lookup removed from `vault_role` | `test_sharing_matrix[get_tree-editor]` | 1 failed; active editor received `NotVisible` |
+| `waiting` accepted alongside `active` | `test_sharing_matrix[get_tree-waiting]` | 1 failed; `DID NOT RAISE NotVisible` |
+| Grantee `users.status = 'active'` predicate removed | `test_sharing_matrix[get_tree-suspended-editor]` | 1 failed; `DID NOT RAISE NotVisible` |
+| `issue_batch` default mode changed from `read` to `edit` | `test_sharing_matrix[issue_batch-viewer]` | 1 failed; viewer grant mode was `edit` instead of `read` |
+
 Milestone 2B.1 residual round (2026-12-04): all N1–N8 probes have RED/GREEN regression evidence in
 [the residual report](../.superpowers/sdd/2026-12-04-m2b1-attachments-in-place/final-residual-report.md).
 The focused Docker suite passed **355 tests**. The single final `scripts/check.sh` run passed: backend **1,355**,

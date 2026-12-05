@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from secrets import token_hex
 
 import pytest
 from fastapi.testclient import TestClient
@@ -86,3 +87,22 @@ def client(app) -> Iterator[TestClient]:
 
 def auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def make_share(
+    db: Database, vault_id: str, user_id: str, role: str, status: str = "active",
+) -> str:
+    share_id = token_hex(16)
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO vault_shares
+               (id, vault_id, user_id, email, role, status, invited_by,
+                created_at, updated_at, expires_at)
+               SELECT ?, v.id, u.id, u.email, ?, ?, v.owner_id,
+                      v.created_at, v.created_at,
+                      strftime('%Y-%m-%dT%H:%M:%SZ', v.created_at, '+30 days')
+               FROM vaults AS v CROSS JOIN users AS u
+               WHERE v.id = ? AND u.id = ?""",
+            (share_id, role, status, vault_id, user_id),
+        )
+    return share_id

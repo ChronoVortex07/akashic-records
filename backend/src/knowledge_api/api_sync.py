@@ -115,7 +115,7 @@ def _restore_version(
     database = request.app.state.database
     documents = request.app.state.documents
     with database.connect() as connection:
-        require_node(connection, user_id, node_id, Permission.RESTORE)
+        require_node(connection, user_id, node_id, Permission.WRITE)
     version_text = documents.version_text(user_id, node_id, version_id)
 
     try:
