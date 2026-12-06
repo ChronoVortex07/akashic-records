@@ -5,6 +5,26 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 7, fix round 1 (2026-12-06): the final covering invitation,
+settings, sharing and access-monitor suites passed **37 tests** (0 failed, 0
+skipped). `ch run "scripts/plugin.sh check"` ran once and passed lint, all
+typechecks, builds, package/release checks and **1,320 tests** (0 failed, 38
+existing live-service tests skipped): shared 55, sync-server 70, plugin 1,195.
+Regressions cover service-scoped invitation state and immediate polling,
+successful Accept/Decline with a failed refresh, a fresh post-Leave access check,
+and distinct server-mutation versus local-cleanup failures. Exact commands and the
+full workspace gate are appended to
+[the Task 7 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-7-report.md#fix-round-1).
+
+Both security-control mutations were detected, restored with `apply_patch`, and
+verified byte-for-byte against `/tmp/akashic-task7-fix1-main.original`. No mutation
+remains.
+
+| Fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Remove the viewer gate from the plugin file-menu version-history action | `hides plugin write actions from a viewer file menu and commands` | 1 failed, 6 skipped; the viewer menu exposed `Show version history` |
+| Replace the owner/manager share gate with a bound-vault check | `registers Share this vault only for owner and manager bindings` | 1 failed, 6 skipped; the editor received the share command |
+
 Milestone 3A Task 6, fix round 1 (2026-12-06): covering access/engine suites passed
 **113 tests** (0 failed, 0 skipped). `ch run "scripts/plugin.sh check"` ran once and
 passed lint, all typechecks, builds, package/release checks and **1,305 tests**

@@ -21,13 +21,33 @@ interface AccessMonitorDeps {
 /** An authenticated listing distinguishes vault access from session authentication. */
 export class AccessMonitor {
   private flight: Promise<AccessResult> | null = null;
+  private leftFlight: Promise<AccessResult> | null = null;
   private lost = false;
   private left = false;
 
   constructor(private readonly deps: AccessMonitorDeps) {}
 
   check(reason: AccessReason): Promise<AccessResult> {
-    if (reason === 'left') this.left = true;
+    if (reason === 'left') {
+      this.left = true;
+      if (this.leftFlight !== null) return this.leftFlight;
+      const preceding = this.flight;
+      const run = preceding === null
+        ? this.startCheck()
+        : preceding.then(
+          () => this.startCheck(),
+          () => this.startCheck(),
+        );
+      const leftFlight = run.finally(() => {
+        if (this.leftFlight === leftFlight) this.leftFlight = null;
+      });
+      this.leftFlight = leftFlight;
+      return leftFlight;
+    }
+    return this.startCheck();
+  }
+
+  private startCheck(): Promise<AccessResult> {
     if (this.flight !== null) return this.flight;
     if (this.lost) return Promise.resolve('lost');
     if (!isSharedBinding(this.deps.binding) || !this.deps.active()) return Promise.resolve('unchanged');

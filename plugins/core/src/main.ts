@@ -345,11 +345,15 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed) return;
     const previousService = serviceUrlIdentity(this.settings.serviceUrl);
     this.settings = sanitizeSettings({ ...this.settings, ...patch });
-    if (serviceUrlIdentity(this.settings.serviceUrl) !== previousService) {
+    const serviceChanged = serviceUrlIdentity(this.settings.serviceUrl) !== previousService;
+    if (serviceChanged) {
       this.signInFlow.discardPrepared();
       this.closeBrowserContinuationModal();
+      this.invitationAccount = null;
+      this.invitationPoller?.reset();
     }
     this.applyConnectionConfig();
+    if (serviceChanged) this.restartInvitationPolling();
     await this.saveData(this.settings);
   }
 
@@ -474,11 +478,20 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (!confirmed || this.disposed || this.syncBinding !== binding || this.syncEngine !== engine) return;
     try {
       await this.createSyncApi().leave(binding.vaultId);
-      this.closeSyncModals();
+    } catch {
+      if (!this.disposed) new Notice(`Could not leave ${binding.vaultName}. Try again.`);
+      return;
+    }
+    this.closeSyncModals();
+    try {
       await monitor.check('left');
       await engine.accessSettled;
     } catch {
-      if (!this.disposed) new Notice(`Could not leave ${binding.vaultName}. Try again.`);
+      if (!this.disposed) {
+        new Notice(
+          `You left ${binding.vaultName}, but cleanup on this device did not finish. Restart Obsidian to try again.`,
+        );
+      }
     }
   }
 

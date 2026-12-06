@@ -135,6 +135,7 @@ function createPeopleRow(host: SyncSectionHost): SyncSettingRow {
 
 function createInvitationsRow(host: SyncSectionHost): SyncSettingRow {
   const accepted = new Map<string, VaultInfo>();
+  const answered = new Set<string>();
   const desc = 'Accept or decline vaults that other people want to share with you.';
   return {
     name: 'Invitations',
@@ -153,6 +154,10 @@ function createInvitationsRow(host: SyncSectionHost): SyncSettingRow {
           return;
         }
         const invitations = host.getInvitations();
+        const currentIds = new Set(invitations.map((invitation) => invitation.id));
+        for (const id of answered) {
+          if (!currentIds.has(id)) answered.delete(id);
+        }
         setting.setDesc(invitations.length === 0 && accepted.size === 0 ? 'No invitations.' : desc);
         for (const vault of accepted.values()) {
           new Setting(setting.descEl)
@@ -160,32 +165,54 @@ function createInvitationsRow(host: SyncSectionHost): SyncSettingRow {
             .setDesc('A shared vault opens only in an empty Obsidian vault. Create a new vault for it.');
         }
         for (const invitation of invitations) {
+          if (answered.has(invitation.id)) continue;
           const copy = `${invitation.fromName} wants to share ${invitation.vaultName} with you as ${invitation.role}`;
           const row = new Setting(setting.descEl).setName(copy).setDesc('Choose whether to accept this invitation.');
           row.addButton((button) => button.setButtonText('Accept').setCta().onClick(async () => {
             button.setDisabled(true);
+            let vault: VaultInfo;
             try {
-              const vault = await host.acceptInvitation(invitation.id);
-              if (!active) return;
-              accepted.set(invitation.id, vault);
-              await host.checkInvitations();
-              render();
+              vault = await host.acceptInvitation(invitation.id);
             } catch {
               if (active) new Notice('The invitation could not be accepted. Try again.');
               button.setDisabled(false);
+              return;
             }
+            if (!active) return;
+            answered.add(invitation.id);
+            accepted.set(invitation.id, vault);
+            render();
+            try {
+              await host.checkInvitations();
+            } catch {
+              if (active) {
+                new Notice('The invitation was accepted, but the invitations list could not be refreshed. Try again.');
+              }
+              return;
+            }
+            render();
           }));
           row.addButton((button) => button.setButtonText('Decline').setWarning().onClick(async () => {
             button.setDisabled(true);
             try {
               await host.declineInvitation(invitation.id);
-              if (!active) return;
-              await host.checkInvitations();
-              render();
             } catch {
               if (active) new Notice('The invitation could not be declined. Try again.');
               button.setDisabled(false);
+              return;
             }
+            if (!active) return;
+            answered.add(invitation.id);
+            render();
+            try {
+              await host.checkInvitations();
+            } catch {
+              if (active) {
+                new Notice('The invitation was declined, but the invitations list could not be refreshed. Try again.');
+              }
+              return;
+            }
+            render();
           }));
         }
       };

@@ -54,14 +54,26 @@ describe('AccessMonitor', () => {
     expect(f.listVaults).toHaveBeenCalledOnce();
   });
 
-  it('a Leave joining a feed check uses the left wording', async () => {
+  it('a Leave joining a feed check runs a fresh listing and uses the left wording', async () => {
     const f = fixture();
-    const listing = deferred<VaultsResponse>();
-    f.listVaults.mockReturnValue(listing.promise);
+    const beforeLeave = deferred<VaultsResponse>();
+    const afterLeave = deferred<VaultsResponse>();
+    f.listVaults.mockReturnValueOnce(beforeLeave.promise).mockReturnValueOnce(afterLeave.promise);
     const checking = f.monitor.check('feed');
-    expect(f.monitor.check('left')).toBe(checking);
-    listing.resolve({ vaults: [] });
-    await checking;
+    const leaving = f.monitor.check('left');
+    expect(leaving).not.toBe(checking);
+    await Promise.resolve();
+    expect(f.listVaults).toHaveBeenCalledOnce();
+
+    beforeLeave.resolve({ vaults: [{
+      id: f.binding.vaultId, name: 'Shared notes', role: 'editor', ownerName: 'Alex',
+    }] });
+    await expect(checking).resolves.toBe('unchanged');
+    await Promise.resolve();
+    expect(f.listVaults).toHaveBeenCalledTimes(2);
+
+    afterLeave.resolve({ vaults: [] });
+    await expect(leaving).resolves.toBe('lost');
     expect(f.lost).toHaveBeenCalledExactlyOnceWith('You left Shared notes');
   });
 

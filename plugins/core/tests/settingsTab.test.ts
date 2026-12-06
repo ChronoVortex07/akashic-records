@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { App, Setting as ObsidianSetting } from 'obsidian';
+import { Notice, type App, type Setting as ObsidianSetting } from 'obsidian';
 import type AkashicRecordsPlugin from '../src/main';
 import type { SessionState } from '../src/account/session';
 import type { ConnectionSnapshot } from '../src/client/connection';
@@ -370,4 +370,49 @@ describe('settings tab', () => {
     expect(plugin.declineInvitation).toHaveBeenCalledExactlyOnceWith('3'.repeat(32));
     expect(plugin.checkInvitations).toHaveBeenCalledTimes(3);
   });
+
+  it.each(['accepted', 'declined'] as const)(
+    'keeps a successfully %s invitation settled when refreshing fails',
+    async (answer) => {
+      (Notice as unknown as { messages: string[] }).messages.length = 0;
+      const session: SessionState = {
+        kind: 'signed_in',
+        user: { id: 'user-1', email: null, display_name: 'Alex', role: 'member' },
+        deviceSessionId: 'device-1', deviceName: 'Device',
+      };
+      const { tab, plugin, setInvitations } = setup({}, session);
+      const id = '1'.repeat(32);
+      const vault: VaultInfo = {
+        id: '2'.repeat(32), name: 'Shared research', role: 'editor', ownerName: 'Owner',
+      };
+      setInvitations([{
+        id, vaultId: vault.id, vaultName: vault.name, fromName: 'Owner',
+        role: 'editor', createdAt: '2026-12-05T00:00:00Z',
+      }]);
+      plugin.acceptInvitation.mockResolvedValueOnce(vault);
+      plugin.declineInvitation.mockResolvedValueOnce(undefined);
+      const invitationRow = renderDeclaratively(tab.getSettingDefinitions()).settings
+        .find((row) => row.nameEl.text === 'Invitations')!;
+      const invitation = invitationRow.descEl.settings.find((row) =>
+        row.nameEl.text === 'Owner wants to share Shared research with you as editor')!;
+      const control = answer === 'accepted' ? invitation.controls[0] : invitation.controls[1];
+      plugin.checkInvitations.mockRejectedValueOnce(new Error('offline'));
+
+      await (control as unknown as { handler: () => Promise<void> }).handler();
+
+      expect(control).toMatchObject({ disabled: true });
+      expect(invitationRow.descEl.settings).not.toContainEqual(expect.objectContaining({
+        nameEl: expect.objectContaining({ text: 'Owner wants to share Shared research with you as editor' }),
+      }));
+      if (answer === 'accepted') {
+        expect(invitationRow.descEl.settings.find((row) => row.nameEl.text === 'Shared research accepted')
+          ?.descEl.textContent).toContain(
+          'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.',
+        );
+      }
+      expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+        `The invitation was ${answer}, but the invitations list could not be refreshed. Try again.`,
+      ]);
+    },
+  );
 });
