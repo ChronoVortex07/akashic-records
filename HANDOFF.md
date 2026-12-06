@@ -213,8 +213,14 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    server-verified names, downgrade mid-edit → rescue, removal → every connection closed ≤ 5 s, owner's own vault
    unaffected), shared helpers in `tests/e2e/support.ts`; e2e 43/43. **Task 10 COMPLETE** (`8423e05`): ADR-017,
    test-matrix §9 (deployment checks + device rows S1–S7), runbook schema-7 roll, README sharing disclosure;
-   `scripts/check.sh` green (backend 1,798, plugin 1,341, e2e 43). **All 10 tasks done; final whole-branch review
-   (4 Astra area passes) in progress** — then one fix wave, then the owner decides push/deploy/beta 0.5.0-beta.1. **Resume at the next open task** in the SDD ledger
+   `scripts/check.sh` green (backend 1,798, plugin 1,341, e2e 43). **All 10 tasks done. Final whole-branch review
+   (4 Astra area passes, reports `final-{A,B,C,D}-review.md` in the SDD workspace) found 5 Critical + ~13 Important**,
+   mostly cross-task seams: upload dedupe can hand a shared editor the owner's PRIVATE blob by hash; an in-flight note
+   restore can write after losing access; a remote note create can overwrite a racing local note; shutdown loses
+   rescue provenance; an upgrade publishes viewer-era edits; legacy (0.4) cursors dropped; new collaborators shown as
+   "Someone". **Fix wave in progress** in three sequential parts (ruling R18): P1 server+sync server (Astra), P2a
+   plugin data safety, P2b plugin UI/presence/e2e — each with one scoped re-review. **Not mergeable until then.**
+   Then: owner decides push/deploy/beta 0.5.0-beta.1. Rulings R1–R21 are in the SDD ledger. **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
    Claude weekly budget is used up (2026-12-06), keeping this handoff current.
