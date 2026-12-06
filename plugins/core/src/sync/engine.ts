@@ -547,7 +547,12 @@ export class SyncEngine {
     });
   }
 
-  private async rescueAccessEdits(gate: RoleGate, snapshots = this.pendingAccessSnapshots): Promise<void> {
+  /** everyCache: false after a viewer era, whose caches hold no refused local edits (R10). */
+  private async rescueAccessEdits(
+    gate: RoleGate,
+    snapshots = this.pendingAccessSnapshots,
+    everyCache = true,
+  ): Promise<void> {
     const nodes = await this.store.nodes();
     const queued = await this.store.queued();
     const created = new Set(queued.filter((op) => op.type === 'create').map((op) => op.node_id));
@@ -562,7 +567,11 @@ export class SyncEngine {
       cached.destroy();
       // Legacy caches do not record server acknowledgements. Preserve their text
       // conservatively before discarding CRDT edits that a later upgrade could replay.
-      if (snapshots.has(node.id) || updates.length > 0) await gate.rescue(node.path, text);
+      if (!snapshots.has(node.id) && updates.length === 0) continue;
+      // A viewer's cache is server state; only text unlike sync's last disk write is unique.
+      if (!everyCache && node.syncedSha256 !== null
+        && await sha256Bytes(new TextEncoder().encode(text)) === node.syncedSha256) continue;
+      await gate.rescue(node.path, text);
     }
     for (const entry of await this.adapter.list()) {
       if (entry.kind !== 'file' || gate.isRescuePath(entry.path)) continue;
@@ -671,8 +680,10 @@ export class SyncEngine {
       const checkAccess = monitor === null ? {} : { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason) };
       await monitor?.check('feed');
       if (generation !== this.generation) return { committed, connected: false };
-      if (binding.accessReset) {
-        await this.rescueAccessEdits(roleGate);
+      // An initial bind has no viewer era to preserve: its plan runs under the current role.
+      if (initial !== undefined) delete binding.upgradeReset;
+      if (binding.accessReset === true || binding.upgradeReset === true) {
+        await this.rescueAccessEdits(roleGate, this.pendingAccessSnapshots, binding.accessReset === true);
         this.restoreAfterAccessChange = true;
         cachedNodes.clear();
         for (const node of await this.store.nodes()) cachedNodes.set(node.id, node);
@@ -889,6 +900,7 @@ export class SyncEngine {
         }
         this.restoreAfterAccessChange = false;
         delete binding.accessReset;
+        delete binding.upgradeReset;
         if (initial === undefined) await this.store.setBinding(binding);
       }
       await files.recoverPlaceholderRenames(async (change) => {
@@ -1131,6 +1143,9 @@ export class SyncEngine {
     await this.changeTail;
     this.docs = null;
     await disposing;
+    // Cancelled handlers never reached admission; preservation still runs. Provenance
+    // is durable, so a failed move is retried when the next gate initializes.
+    await this.roleGate?.drain().catch(() => undefined);
     this.roleGate?.dispose();
     this.workspaceLive.clear();
     this.explicitLive.clear();

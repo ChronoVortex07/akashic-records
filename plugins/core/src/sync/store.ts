@@ -25,6 +25,10 @@ export interface Binding {
   rescueFolder?: string;
   /** Durable relocation intent; both roots remain local-only until the rename is recorded. */
   rescueFolderMove?: { from: string; to: string };
+  /** Rescued content renamed out of the rescue folder: local-only until it is moved back. */
+  rescueRenames?: Array<{ path: string; original: string }>;
+  /** A viewer-era vault became writable: its disk changes are preserved before any work. */
+  upgradeReset?: boolean;
 }
 
 export function isSharedBinding(binding: Binding): boolean {
@@ -751,7 +755,10 @@ function isBinding(value: unknown): value is Binding {
     (value.accessLossNotified === undefined || typeof value.accessLossNotified === 'boolean') &&
     (value.rescueFolder === undefined || typeof value.rescueFolder === 'string') &&
     (value.rescueFolderMove === undefined || isObject(value.rescueFolderMove) &&
-      typeof value.rescueFolderMove.from === 'string' && typeof value.rescueFolderMove.to === 'string');
+      typeof value.rescueFolderMove.from === 'string' && typeof value.rescueFolderMove.to === 'string') &&
+    (value.rescueRenames === undefined || Array.isArray(value.rescueRenames) && value.rescueRenames.every((entry) =>
+      isObject(entry) && typeof entry.path === 'string' && typeof entry.original === 'string')) &&
+    (value.upgradeReset === undefined || typeof value.upgradeReset === 'boolean');
 }
 
 function isLocalNode(value: unknown): value is LocalNode {

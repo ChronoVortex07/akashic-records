@@ -1,4 +1,4 @@
-import { newId } from '@akashic-records/sync-shared';
+import { nameKey, newId } from '@akashic-records/sync-shared';
 import {
   MarkdownView,
   Notice,
@@ -30,6 +30,7 @@ import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { detectOtherSync } from './sync/otherSync';
 import { classify } from './sync/paths';
 import { InvitationPoller } from './sync/invitations';
+import { chooseRescueFolder } from './sync/roleGate';
 import { isSharedBinding, openLocalStore, type Binding, type LocalStore } from './sync/store';
 import { createBrowserThumbnailRenderer } from './sync/thumbnailRenderer';
 import { obsidianTransport } from './obsidianTransport';
@@ -775,22 +776,49 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   async previewBinding(target: BindTarget): Promise<BindingPreview> {
-    this.requireSignedIn();
+    const session = this.requireSignedIn();
     const adapter = new ObsidianVaultAdapter(this.app);
-    const shared = target.kind === 'existing' && target.vault.role !== 'owner';
+    const sharedVaultId = target.kind === 'existing' && target.vault.role !== 'owner' ? target.vault.id : null;
+    const resume = sharedVaultId === null ? null : await this.sharedSetupResume(sharedVaultId, session.user.id);
+    const resumable = resume === null ? null : resumableEntry(resume.placed, () => resume.pending);
     const [local, server, sharedVaultEmpty] = await Promise.all([
       inventoryLocalNotes(adapter),
       target.kind === 'existing'
         ? this.createSyncApi().getTree(target.vault.id)
         : Promise.resolve({ seq: 0, nodes: [] }),
-      shared ? isEmptyObsidianVault(adapter) : Promise.resolve(true),
+      sharedVaultId === null ? Promise.resolve(true)
+        : resumable === null ? isEmptyObsidianVault(adapter) : isResumableSharedVault(adapter, resumable),
     ]);
+    // A resumed setup's own entries are server entries already placed, never local content.
+    const comparable = resumable === null ? local
+      : local.filter((entry) => !resumable(entry.path, entry.kind ?? 'file'));
     return {
       target,
-      plan: planBinding(local, server, adapter.configDir),
-      localNotePaths: local.flatMap((entry) => entry.sha256 === undefined ? [] : [entry.path]),
-      ...(shared ? { sharedVaultEmpty } : {}),
+      plan: planBinding(comparable, server, adapter.configDir),
+      localNotePaths: comparable.flatMap((entry) => entry.sha256 === undefined ? [] : [entry.path]),
+      ...(sharedVaultId === null ? {} : { sharedVaultEmpty }),
     };
+  }
+
+  /**
+   * The same validated shared setup, interrupted after its durable journal placed server
+   * entries on disk. Its pending binding was written only after the empty-vault check passed.
+   */
+  private async sharedSetupResume(vaultId: string, userId: string): Promise<SharedSetupResume | null> {
+    const [persisted, pending] = await Promise.all([
+      this.syncStore.getBinding(),
+      this.syncStore.getPendingBinding(),
+    ]);
+    if (
+      persisted !== null || pending === null || !isSharedBinding(pending) || pending.vaultId !== vaultId
+      || pending.userId !== userId
+      || serviceUrlIdentity(pending.serviceUrl) !== serviceUrlIdentity(this.settings.serviceUrl)
+    ) return null;
+    const placedIds = new Set((await this.syncStore.bindingJournal()).flatMap((journal) =>
+      journal.vaultId === vaultId && (journal.action === 'server' || journal.action === 'folder')
+        && journal.nodeId !== undefined ? [journal.nodeId] : []));
+    const placed = (await this.syncStore.nodes()).filter((node) => placedIds.has(node.id)).map((node) => node.path);
+    return { pending, placed };
   }
 
   async startBinding(
@@ -811,8 +839,15 @@ export default class AkashicRecordsPlugin extends Plugin {
         ? preview.target.vault
         : null;
       let sharedVaultChanged = false;
+      // Resuming the same setup admits only what its journal placed and its local-only rescue
+      // roots, read from the live binding the engine's gate maintains. Nothing else imports.
+      const resume = sharedVault === null ? null : await this.sharedSetupResume(sharedVault.id, session.user.id);
+      let liveBinding: Binding | null = null;
+      const resumable = resume === null ? null : resumableEntry(resume.placed, () => liveBinding ?? resume.pending);
       const requireEmptySharedVault = async (): Promise<void> => {
-        const empty = await isEmptyObsidianVault(adapter);
+        const empty = resumable === null
+          ? await isEmptyObsidianVault(adapter)
+          : await isResumableSharedVault(adapter, resumable);
         if (!empty || sharedVaultChanged) throw new Error(SHARED_VAULT_EMPTY_REFUSAL);
       };
       if (sharedVault !== null) {
@@ -820,6 +855,7 @@ export default class AkashicRecordsPlugin extends Plugin {
           if (
             (change.type === 'create' || change.type === 'rename')
             && !isObsidianConfigEntry(adapter.configDir, change.path, change.kind)
+            && resumable?.(change.path, change.kind) !== true
           ) sharedVaultChanged = true;
         });
         await requireEmptySharedVault();
@@ -857,10 +893,17 @@ export default class AkashicRecordsPlugin extends Plugin {
         : sharedVault === null
           ? pending
           : { ...pending, role: sharedVault.role, ownerName: sharedVault.ownerName };
+      if (sharedVault !== null && binding.rescueFolder === undefined) {
+        // Durable from the first attempt, so a resumed setup recognizes its own rescue folder.
+        const root = await adapter.listPath('');
+        binding.rescueFolder = chooseRescueFolder([...root.files, ...root.folders]);
+      }
       if (pending === null || binding !== pending) {
         await this.syncStore.setPendingBinding(binding);
-        sharedPendingPersisted = sharedVault !== null;
+        // A refused resume keeps its progress: cancelling setup is how to discard it.
+        sharedPendingPersisted = sharedVault !== null && resume === null;
       }
+      liveBinding = binding;
       this.pendingSyncBinding = binding;
       this.restartInvitationPolling();
       this.notifySyncUi();
@@ -1310,6 +1353,40 @@ async function isEmptyObsidianVault(adapter: VaultAdapter): Promise<boolean> {
     parent = expected;
   }
   return true;
+}
+
+interface SharedSetupResume {
+  pending: Binding;
+  /** Current paths of the server entries this setup's journal placed before it stopped. */
+  placed: string[];
+}
+
+type EntryFilter = (path: string, kind: 'folder' | 'file') => boolean;
+
+/** A resumed shared setup's own entries: its placements, their folders and its rescue roots. */
+function resumableEntry(placed: readonly string[], binding: () => Binding): EntryFilter {
+  const keys = (path: string) => path.split('/').map(nameKey);
+  const within = (path: string[], root: string[]) =>
+    root.length <= path.length && root.every((part, index) => part === path[index]);
+  const placedKeys = placed.map(keys);
+  return (path, kind) => {
+    const key = keys(path);
+    // A placed entry itself, or (for folders) one of its ancestors.
+    if (placedKeys.some((entry) => within(entry, key) && (entry.length === key.length || kind === 'folder'))) return true;
+    const current = binding();
+    const roots = [current.rescueFolder, current.rescueFolderMove?.from, current.rescueFolderMove?.to,
+      ...(current.rescueRenames ?? []).map((entry) => entry.path)];
+    return roots.some((root) => root !== undefined && within(key, keys(root)));
+  };
+}
+
+async function isResumableSharedVault(adapter: VaultAdapter, resumable: EntryFilter): Promise<boolean> {
+  const allowed: EntryFilter = (path, kind) =>
+    isObsidianConfigEntry(adapter.configDir, path, kind) || resumable(path, kind);
+  if (!(await adapter.list()).every((entry) => allowed(entry.path, entry.kind))) return false;
+  // Root entries Obsidian does not index (dot files and folders) count as local content too.
+  const root = await adapter.listPath('');
+  return root.files.every((path) => allowed(path, 'file')) && root.folders.every((path) => allowed(path, 'folder'));
 }
 
 function isObsidianConfigEntry(

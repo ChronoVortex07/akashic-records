@@ -5,6 +5,35 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A final-review P2a (2026-12-06): C1, C2, C3, C-I1 and C-I2 regressions
+were reproduced before their fixes (all 10 initial regressions failed; a probe confirmed
+both C3 scenarios delivered the viewer-era text to the test sync server). The final
+`ch run "scripts/plugin.sh check"` passed lint, all typechecks, builds,
+package/release checks and **1,359 tests** (shared 55, sync-server 82, plugin 1,222;
+0 failed, 43 live-service tests skipped). No backend, e2e or device pass is claimed. Every
+command is recorded in the [P2a report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/fix-P2a-report.md).
+
+| P2a mutation | Failing regression(s) | Result |
+|---|---|---|
+| C1: create remote notes with `writeText(path, '')` again | `a remote create never overwrites a note that appeared after the relist inventory`; `viewer startup preserves a note created between the tree inventory and the remote create` | 2 failed; 198 skipped |
+| C1: ignore an occupied exclusive create instead of taking the occupied-path policy | the same two regressions | 2 failed; 198 skipped |
+| C2: never write rescue provenance to the committed binding | `rescue provenance survives a crash before its queued rename is admitted` | 1 failed, 1 passed; 135 skipped |
+| C2: do not reload persisted rescue renames when a gate initializes | `rescue provenance survives a crash before its queued rename is admitted` | 1 failed, 1 passed; 135 skipped |
+| C2: skip the rescue drain when the engine stops | `stopping before a queued rescue rename is admitted moves it back and keeps it local after restart` | 1 failed, 1 passed; 135 skipped |
+| C3: omit the viewer-era (`upgradeReset`) marker on an upgrade | `an upgrade while stopped preserves viewer-era note and attachment edits before going writable`; `a live upgrade preserves a viewer edit whose queued event the upgrade interrupted` | 2 failed; 108 skipped |
+| C3: ignore the marker at startup (preserve only on `accessReset`) | the same two regressions | 2 failed; 108 skipped |
+| C3 (clutter, not a control): copy every viewer cache on an upgrade | `an upgrade while stopped preserves viewer-era note and attachment edits before going writable` | 1 failed, 1 passed; 108 skipped; the cached server text was rescued again |
+| C-I1: no restore when a later event already moved the destination on | `viewer chained renames Note.md → Temp.md → Final.md restore the shared note without loss` | 1 failed, 1 passed; 25 skipped |
+| C-I1: judge a rename's destination by the source node | `viewer chained renames Note.md → Temp.md → Note.md restore the shared note without loss` | 1 failed, 1 passed; 25 skipped |
+| C-I2: a resumed setup admits any local entry | `a resumed shared setup still refuses unrelated local content and keeps its progress`; `… refuses content created during setup and keeps its progress`; `… refuses a root entry Obsidian does not index` | 3 failed, 2 passed; 56 skipped |
+| C-I2: skip the unindexed root-entry check on resume | `a resumed shared setup refuses a root entry Obsidian does not index` | 1 failed, 4 passed; 56 skipped |
+| C-I2: a refused resume clears its pending setup | `a resumed shared setup refuses content created during setup and keeps its progress` | 1 failed, 4 passed; 56 skipped |
+
+All **13 mutations were detected**. Each was applied to the working file, run through
+`ch run "scripts/plugin.sh --filter @akashic-records/obsidian-plugin exec vitest run …"`, and
+restored from a scratch copy; restoration was verified by SHA-256 against the pre-mutation
+tree. No mutation remains.
+
 Milestone 3A final-review P1 (2026-12-06): A1, A2, A3, B1 and B2/D2 regressions
 were reproduced before their fixes. The final backend gate passed **1,826 tests**;
 `ch run "scripts/plugin.sh check"` passed lint, all typechecks, builds,

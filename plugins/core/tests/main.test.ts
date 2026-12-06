@@ -827,6 +827,130 @@ describe('plugin account wiring', () => {
     store.close();
   });
 
+  // Final review C-I2: the empty-vault rule refused every retry once setup had downloaded a note.
+  async function interruptedSharedSetup(
+    name: string,
+    extraRootFiles: Record<string, string> = {},
+    duringSetup?: (app: ReturnType<typeof setup>['app']) => Promise<void>,
+  ) {
+    const { app, plugin } = setup();
+    const store = await syncStore.openLocalStore(name, new IDBFactory());
+    const vaultId = '5'.repeat(32);
+    const folderId = '6'.repeat(32);
+    const noteId = '7'.repeat(32);
+    const folder = { id: folderId, parent_id: null, name: 'Docs', kind: 'folder' as const, revision: 1,
+      text_sha256: null, content: null };
+    const note = { id: noteId, parent_id: folderId, name: 'Remote.md', kind: 'note' as const, revision: 1,
+      text_sha256: 'a'.repeat(64), content: null };
+    await store.setPendingBinding({ serviceUrl: BASE, vaultId, vaultName: 'Team', userId: USER.id, boundAt: 1,
+      role: 'editor', ownerName: 'Alex', rescueFolder: 'Unsynced changes' });
+    await store.mutate({
+      putNodes: [
+        { id: folderId, parentId: null, name: 'Docs', kind: 'folder', revision: 1, path: 'Docs',
+          syncedSha256: null, mtime: 0, size: 0 },
+        { id: noteId, parentId: folderId, name: 'Remote.md', kind: 'note', revision: 1, path: 'Docs/Remote.md',
+          syncedSha256: 'a'.repeat(64), mtime: 1, size: 11 },
+      ],
+      putBindingJournal: [
+        { id: `${vaultId}:server:${folderId}`, vaultId, action: 'folder', stage: 'done', path: 'Docs',
+          serverPath: 'Docs', nodeId: folderId, kind: 'folder', node: folder },
+        { id: `${vaultId}:server:${noteId}`, vaultId, action: 'server', stage: 'done', path: 'Docs/Remote.md',
+          serverPath: 'Docs/Remote.md', nodeId: noteId, kind: 'note', node: note },
+      ],
+    });
+    await app.vault.createFolder('Docs');
+    await app.vault.create('Docs/Remote.md', 'remote text edited during the interruption');
+    await app.vault.createFolder('Unsynced changes');
+    await app.vault.create('Unsynced changes/Remote (2026-12-06 14-05).md', 'rescued during the failed attempt');
+    for (const [path, text] of Object.entries(extraRootFiles)) await app.vault.create(path, text);
+    Object.assign(app.vault.adapter, {
+      list: vi.fn(async (path: string) => {
+        const children = app.vault.getAllLoadedFiles().filter((entry) => {
+          const parent = entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : '';
+          return parent === path;
+        });
+        return {
+          files: children.filter((entry) => !('children' in entry)).map((entry) => entry.path),
+          folders: children.filter((entry) => 'children' in entry).map((entry) => entry.path),
+        };
+      }),
+    });
+    const bind = vi.fn(async (
+      binding: Binding,
+      _plan: BindingPlan,
+      _onProgress: unknown,
+      beforeApply?: () => Promise<void>,
+    ) => {
+      await duringSetup?.(app);
+      await beforeApply?.();
+      await store.setBinding(binding);
+      return { committed: true, connected: true };
+    });
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      settings: { ...plugin.settings, serviceUrl: BASE },
+      sessions: { getState: () => ({ kind: 'signed_in' as const, user: USER,
+        deviceSessionId: '11111111111111111111111111111111', deviceName: 'Linux desktop' }) },
+      syncStore: store,
+      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
+      createSyncApi: () => ({ getTree: async () => ({ seq: 1, nodes: [folder, note] }) }),
+    });
+    const target = { kind: 'existing' as const,
+      vault: { id: vaultId, name: 'Team', role: 'editor' as const, ownerName: 'Alex' } };
+    return { app, plugin, store, bind, target, vaultId };
+  }
+
+  it('resumes an interrupted shared setup over the entries it already downloaded', async () => {
+    const f = await interruptedSharedSetup('shared-binding-resume');
+    const preview = await f.plugin.previewBinding(f.target);
+    expect(preview.sharedVaultEmpty).toBe(true);
+    expect(preview.plan).toMatchObject({ differ: [], localOnly: [], reservedLocalPaths: [] });
+    await f.plugin.startBinding(preview, false, vi.fn());
+    expect(f.bind).toHaveBeenCalledOnce();
+    expect(await f.store.getBinding()).toMatchObject({ vaultId: f.vaultId, role: 'editor', rescueFolder: 'Unsynced changes' });
+    expect(await f.store.getPendingBinding()).toBeNull();
+    f.store.close();
+  });
+
+  it('a resumed shared setup still refuses unrelated local content and keeps its progress', async () => {
+    const f = await interruptedSharedSetup('shared-binding-resume-refused', { 'Private.md': 'not from the shared vault' });
+    const preview = await f.plugin.previewBinding(f.target);
+    expect(preview.sharedVaultEmpty).toBe(false);
+    expect(preview.plan.reservedLocalPaths).toEqual(['Private.md']);
+    await expect(f.plugin.startBinding({ ...preview, plan: { ...preview.plan, localOnly: [], reservedLocalPaths: [] } },
+      false, vi.fn())).rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
+    expect(f.bind).not.toHaveBeenCalled();
+    expect(await f.store.getPendingBinding()).toMatchObject({ vaultId: f.vaultId });
+    expect(await f.store.bindingJournal()).toHaveLength(2);
+    f.store.close();
+  });
+
+  it('a resumed shared setup refuses content created during setup and keeps its progress', async () => {
+    const f = await interruptedSharedSetup('shared-binding-resume-late', {}, async (app) => {
+      await app.vault.createBinary('Late.md', new TextEncoder().encode('late').buffer);
+    });
+    await expect(f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn()))
+      .rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
+    expect(f.bind).toHaveBeenCalledOnce();
+    expect(await f.store.getBinding()).toBeNull();
+    expect(await f.store.getPendingBinding()).toMatchObject({ vaultId: f.vaultId, rescueFolder: 'Unsynced changes' });
+    expect(await f.store.bindingJournal()).toHaveLength(2);
+    f.store.close();
+  });
+
+  it('a resumed shared setup refuses a root entry Obsidian does not index', async () => {
+    const f = await interruptedSharedSetup('shared-binding-resume-hidden');
+    const list = (f.app.vault.adapter as unknown as { list(path: string): Promise<{ files: string[]; folders: string[] }> }).list;
+    Object.assign(f.app.vault.adapter, { list: vi.fn(async (path: string) => {
+      const listing = await list(path);
+      return path === '' ? { ...listing, files: [...listing.files, '.private-notes'] } : listing;
+    }) });
+    expect((await f.plugin.previewBinding(f.target)).sharedVaultEmpty).toBe(false);
+    await expect(f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn()))
+      .rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
+    expect(f.bind).not.toHaveBeenCalled();
+    f.store.close();
+  });
+
   it('allows only one host binding operation while the first is pending', async () => {
     const { plugin } = setup();
     const binding = deferred<{ committed: boolean; connected: boolean }>();

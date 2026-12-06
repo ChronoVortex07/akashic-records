@@ -1361,8 +1361,12 @@ export class TreeSync {
         uploadAdoptedFile = node.content === null;
       }
       if (!exists) {
+        if (!await this.createRemoteEntry(node.kind, desiredPath)) {
+          // An entry appeared after the inventory: the same preservation as an occupied path.
+          await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
+          return;
+        }
         contentMissing = node.kind === 'note';
-        await this.createRemoteEntry(node.kind, desiredPath);
         knownPaths?.add(desiredPath);
       }
     }
@@ -1694,9 +1698,17 @@ export class TreeSync {
     }
   }
 
-  private async createRemoteEntry(kind: NodeKind, path: string): Promise<void> {
-    if (kind === 'folder') await this.adapter.createFolder(path);
-    else if (kind === 'note') await this.adapter.writeText(path, '');
+  /**
+   * Every remote note reaches disk through exclusive creation, so an entry that appeared after
+   * the caller's inventory is never replaced; false reports it. A new node then takes the
+   * occupied-path policy; a tracked note's changed hook merges it, or rescues it for a viewer.
+   */
+  private async createRemoteEntry(kind: NodeKind, path: string): Promise<boolean> {
+    if (kind === 'folder') {
+      await this.adapter.createFolder(path);
+      return true;
+    }
+    return kind !== 'note' || await this.adapter.createEmptyFile(path);
   }
 
   private async localFromView(node: NodeView, path: string): Promise<LocalNode> {

@@ -754,6 +754,36 @@ describe('TreeSync remote reconciliation', () => {
     expect(await store.bindingJournal()).toEqual([]);
   });
 
+  // Final review C1: the create after the inventory used writeText, which replaced the racing note.
+  it('a remote create never overwrites a note that appeared after the relist inventory', async () => {
+    const store = await makeStore();
+    const adapter = new MemoryVault();
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 3, nodes: [view({ text_sha256: 'a'.repeat(64) })] })),
+      applyOps: vi.fn(async (_vaultId: string, operations: TreeOp[]) => ({
+        results: operations.map((operation) => okFor(operation)),
+      })),
+    };
+    const list = adapter.list.bind(adapter);
+    let raced = false;
+    vi.spyOn(adapter, 'list').mockImplementation(async () => {
+      const entries = await list();
+      if (!raced) {
+        raced = true;
+        await adapter.writeText('Note.md', 'racing local text');
+      }
+      return entries;
+    });
+    const { tree } = makeTree(api, store, adapter);
+
+    await tree.relist();
+
+    expect(raced).toBe(true);
+    expect(await adapter.readText('Note (from Phone).md')).toBe('racing local text');
+    expect(await adapter.readText('Note.md')).toBe('');
+    expect((await store.nodes()).map((stored) => stored.path).sort()).toEqual(['Note (from Phone).md', 'Note.md']);
+  });
+
   it('keeps a newly queued conflict copy protected through the rest of a relist', async () => {
     const store = await makeStore();
     const adapter = new MemoryVault({ 'Note.md': 'local-only text' });

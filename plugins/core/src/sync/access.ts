@@ -75,6 +75,9 @@ export class AccessMonitor {
     if (vault === undefined) return this.lose();
     if (vault.role === binding.role) return 'unchanged';
     if (vault.role === 'viewer') binding.accessReset = true;
+    // Disk changes from the viewer era were never admitted (including events the role change
+    // interrupts): they are preserved before the writable role reconciles anything.
+    else if (binding.role === 'viewer') binding.upgradeReset = true;
     this.deps.roleGate.setRole(vault.role);
     // Block old producers before persistence yields, including work on other nodes.
     this.deps.changed();

@@ -202,4 +202,43 @@ describe('RoleGate', () => {
     await f.gate.admit({ type: 'delete', path: 'folder', kind: 'folder' });
     expect(await f.vault.readText('folder/Note.md')).toBe('shared');
   });
+
+  // Final review C2: provenance lived only in the gate, so a crash before admission lost it.
+  it('rescue provenance survives a crash before its queued rename is admitted', async () => {
+    const f = await fixture('editor');
+    await f.vault.writeText('Unsynced changes/private.bin', 'private attachment');
+    await f.vault.rename('Unsynced changes', 'Published');
+    f.vault.emit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Published', kind: 'folder' });
+    await vi.waitFor(async () => {
+      expect((await f.store.getBinding())?.rescueRenames).toEqual([{ path: 'Published', original: 'Unsynced changes' }]);
+    });
+    f.gate.dispose(); // A crash: no admission and no drain.
+    const next = new RoleGate({ adapter: f.vault, store: f.store, clock: { now: () => 0 }, notice: f.notice,
+      tree: { trackedNodes: () => f.nodes, restore: f.restore } });
+    await next.initialize((await f.store.getBinding())!);
+    expect(await f.vault.pathExists('Published')).toBe(false);
+    expect(await f.vault.readText('Unsynced changes/private.bin')).toBe('private attachment');
+    expect(next.isRescuePath('Unsynced changes/private.bin')).toBe(true);
+    expect((await f.store.getBinding())?.rescueRenames).toBeUndefined();
+    next.dispose();
+  });
+
+  // Final review C-I1: the first handler found Temp.md gone and left the shared note missing.
+  it.each(['Final.md', 'Note.md'])('viewer chained renames Note.md → Temp.md → %s restore the shared note without loss', async (last) => {
+    const f = await fixture();
+    const queued: LocalChange[] = [];
+    f.gate.adapter.onChange((change) => queued.push(change));
+    for (const [oldPath, path] of [['Note.md', 'Temp.md'], ['Temp.md', last]] as const) {
+      await f.vault.rename(oldPath, path);
+      f.vault.emit({ type: 'rename', oldPath, path, kind: 'file' });
+    }
+    await f.vault.writeText(last, 'viewer edit');
+    for (const change of queued) expect(await f.gate.admit(change)).toBe('handled');
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    const files = (await f.vault.list()).filter((entry) => entry.kind === 'file');
+    expect(files.filter((entry) => !f.gate.isRescuePath(entry.path)).map((entry) => entry.path)).toEqual(['Note.md']);
+    const rescued = await Promise.all(files.filter((entry) => f.gate.isRescuePath(entry.path))
+      .map((entry) => f.vault.readText(entry.path)));
+    expect(rescued).toContain('viewer edit');
+  });
 });

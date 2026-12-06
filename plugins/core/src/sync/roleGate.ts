@@ -57,6 +57,8 @@ export class RoleGate {
   private readonly rescueEvents = new WeakMap<LocalChange, RescueEvent>();
   private readonly offVault: () => void;
   private rescueTail: Promise<unknown> = Promise.resolve();
+  private provenanceTail: Promise<void> = Promise.resolve();
+  private disposed = false;
 
   constructor(private readonly deps: RoleGateDeps) {
     const raw = deps.adapter;
@@ -129,15 +131,35 @@ export class RoleGate {
     this.binding = binding;
     this.shared = isSharedBinding(binding);
     if (binding.rescueFolderMove !== undefined) await this.finishRescueMove(persist);
-    if (!isSharedBinding(binding) || binding.rescueFolder !== undefined) return;
-    binding.rescueFolder = chooseRescueFolder(await this.rootNames());
-    if (persist) await this.deps.store.setBinding(binding);
+    if (!isSharedBinding(binding)) return;
+    if (binding.rescueFolder === undefined) {
+      binding.rescueFolder = chooseRescueFolder(await this.rootNames());
+      if (persist) await this.deps.store.setBinding(binding);
+    }
+    // An earlier gate stopped or crashed before admitting these renames. Exclude the
+    // content at once, then move it back before startup adoption can list it.
+    for (const entry of binding.rescueRenames ?? []) this.rescueEntries.add({ ...entry });
+    await this.drain();
   }
 
   role(): VaultRole { return this.binding?.role ?? 'owner'; }
   dispose(): void {
+    this.disposed = true;
     this.offVault(); this.receipts.length = 0; this.ownText.clear();
     this.vaultListeners.clear(); this.listeners.clear();
+  }
+
+  /**
+   * Moves every rescued entry renamed out of the rescue folder back, independent of the
+   * engine's (possibly cancelled) admission queue, then waits until provenance is durable.
+   */
+  async drain(): Promise<void> {
+    try {
+      for (const entry of [...this.rescueEntries]) await this.restoreRescueEntry(entry);
+    } finally {
+      // Even after a failed move, no provenance write may land after the caller proceeds.
+      await this.provenanceTail;
+    }
   }
   isOwnText(path: string, text: string): boolean {
     return this.ownText.get(path) === text;
@@ -170,23 +192,30 @@ export class RoleGate {
     const rescue = this.rescueEvents.get(change) ?? this.captureRescueEvent(change);
     for (const entry of rescue.moved) await this.restoreRescueEntry(entry);
     if (rescue.source) return 'handled';
-    const node = this.at(change.type === 'rename' ? change.oldPath : change.path);
-    if (this.role() === 'viewer' && change.type === 'rename' && node !== undefined) {
+    const source = this.at(change.type === 'rename' ? change.oldPath : change.path);
+    if (this.role() === 'viewer' && change.type === 'rename' && source !== undefined) {
+      // A viewer's move of a shared entry always ends with that entry at its own path.
       if (await this.adapter.pathExists(change.path)) {
         if (await this.adapter.pathExists(change.oldPath)) await this.preserve(change.oldPath);
         await this.adapter.rename(change.path, change.oldPath);
+      } else if (!await this.adapter.pathExists(change.oldPath)) {
+        // A later queued rename or delete already moved the destination on. Whatever is
+        // there now is admitted by its own event; the shared entry is restored here.
+        await this.restore(source);
       }
       return 'handled';
     }
     if (rescue.destination || this.isRescuePath(change.path)) {
       if (change.type === 'rename' && !this.isRescuePath(change.oldPath)) {
-        if (node !== undefined) await this.restore(node);
+        if (source !== undefined) await this.restore(source);
       }
       return 'handled';
     }
     if (this.role() !== 'viewer') return 'pass';
     const classification = classify(change.path, change.kind, this.adapter.configDir);
     if (classification === 'excluded' || classification === 'not-synced') return 'handled';
+    // The entry now at the event's path: a chained rename can land on a shared entry's path.
+    const node = change.type === 'rename' ? this.at(change.path) : source;
     if (change.type === 'delete') {
       if (node !== undefined) await this.restore(node);
     } else if (await this.adapter.pathExists(change.path)) {
@@ -219,7 +248,27 @@ export class RoleGate {
       }
     }
     this.rescueEvents.set(change, event);
+    if (event.moved.length > 0) this.persistProvenance();
     return event;
+  }
+
+  /**
+   * Provenance must outlive this gate: a stop cancels queued admission and a crash loses
+   * memory. The committed binding records it; an uncommitted bind saves it at its commit.
+   */
+  private persistProvenance(): void {
+    const binding = this.binding;
+    if (binding === null || !this.shared) return;
+    const renames = [...this.rescueEntries].map(({ path, original }) => ({ path, original }));
+    if (renames.length > 0) binding.rescueRenames = renames;
+    else delete binding.rescueRenames;
+    this.provenanceTail = this.provenanceTail.then(async () => {
+      if (this.disposed) return;
+      const stored = await this.deps.store.getBinding();
+      if (stored === null || stored.vaultId !== binding.vaultId || stored.userId !== binding.userId
+        || stored.serviceUrl !== binding.serviceUrl) return;
+      await this.deps.store.setBinding(binding);
+    }).catch(() => undefined);
   }
 
   private async restoreRescueEntry(entry: RescueEntry): Promise<void> {
@@ -237,6 +286,7 @@ export class RoleGate {
       }
     }
     this.rescueEntries.delete(entry);
+    this.persistProvenance();
   }
 
   rescue(path: string, bytes: Uint8Array | string): Promise<string> {
