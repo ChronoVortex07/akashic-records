@@ -252,18 +252,85 @@ describe('sync server', () => {
     }
   });
 
-  it('legacy awareness in an owned vault uses the roster label', async () => {
+  it('awareness in an owner-only vault keeps the device label and is still stamped', async () => {
+    // R23: no people-list label (null) means the roster is the owner alone.
+    const { keys, server } = await setup([DOC_A]);
+    const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, sid: 'tablet' }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, sid: 'laptop' }));
+    try {
+      let anchor = 0;
+      for (const [user, label] of [
+        [{ name: 'My tablet', color: '#123456' }, 'My tablet'],
+        [{ uid: USER_A, name: 'My renamed tablet', color: '#123456' }, 'My renamed tablet'],
+      ] as const) {
+        anchor++;
+        sender.provider.awareness!.setLocalState({ user, cursor: { anchor } });
+        await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.cursor?.anchor === anchor,
+          'owner device cursor was not relayed');
+        expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user).toEqual({
+          uid: USER_A, name: label, color: '#123456',
+        });
+      }
+    } finally {
+      sender.provider.destroy();
+      observer.provider.destroy();
+    }
+  });
+
+  it("awareness from the owner of a shared vault uses the owner's people-list name", async () => {
     const { keys, kapi, server } = await setup([DOC_A]);
     kapi.people.set(USER_A, 'Verified owner');
+    kapi.people.set(USER_B, 'Verified collaborator');
     const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
-    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
     try {
-      sender.provider.awareness!.setLocalState({ user: { name: 'My tablet', color: '#123456' } });
-      await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user?.name === 'Verified owner',
-        'legacy device cursor was not relayed');
-      expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user).toEqual({
-        uid: USER_A, name: 'Verified owner', color: '#123456',
-      });
+      let anchor = 0;
+      for (const user of [{ name: 'My tablet', color: '#123456' }, { uid: USER_A, name: 'My tablet', color: '#123456' }]) {
+        anchor++;
+        sender.provider.awareness!.setLocalState({ user, cursor: { anchor } });
+        await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.cursor?.anchor === anchor,
+          'shared-vault owner cursor was not relayed');
+        expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user).toEqual({
+          uid: USER_A, name: 'Verified owner', color: '#123456',
+        });
+      }
+    } finally {
+      sender.provider.destroy();
+      observer.provider.destroy();
+    }
+  });
+
+  it('awareness frames cost no Python call beyond admission and renewal, which refreshes the label', async () => {
+    // R24: the verified identity and label are cached per connection.
+    const { keys, kapi, server } = await setup([DOC_A]);
+    kapi.people.set(USER_A, 'Name at admission');
+    kapi.people.set(USER_B, 'Observer');
+    let token = pass(keys, DOC_A, { sub: USER_A });
+    const sender = await openClient(server.url, DOC_A, () => token);
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    const remote = () => observer.provider.awareness!.getStates().get(sender.doc.clientID);
+    const frames = 25;
+    const sendFrames = async (first: number) => {
+      for (let anchor = first; anchor < first + frames; anchor++) {
+        sender.provider.awareness!.setLocalState({ user: { uid: USER_A, name: 'Device' }, cursor: { anchor } });
+      }
+      await waitFor(() => remote()?.cursor?.anchor === first + frames - 1, 'awareness frames were not relayed');
+    };
+    try {
+      const admitted = kapi.validations.length;
+      expect(admitted).toBe(2);
+      await sendFrames(1);
+      expect(remote()?.user?.name).toBe('Name at admission');
+      expect(kapi.validations).toHaveLength(admitted);
+
+      kapi.people.set(USER_A, 'Name at renewal');
+      token = pass(keys, DOC_A, { sub: USER_A });
+      await sender.provider.sendToken();
+      await waitFor(() => kapi.validations.length === admitted + 1, 'renewal was not validated');
+      await sendFrames(1 + frames);
+      await waitFor(() => remote()?.user?.name === 'Name at renewal', 'renewal did not refresh the label');
+      expect(kapi.validations).toHaveLength(admitted + 1);
+      expect(sender.closeEvents).toEqual([]);
     } finally {
       sender.provider.destroy();
       observer.provider.destroy();
@@ -271,7 +338,8 @@ describe('sync server', () => {
   });
 
   it.each(['edit', 'read'] as const)('awareness with own uid is relayed (%s connection)', async (mode) => {
-    const { keys, server } = await setup([DOC_A]);
+    const { keys, kapi, server } = await setup([DOC_A]);
+    kapi.people.set(USER_A, 'Verified sender');
     const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode }));
     const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
     try {
@@ -280,7 +348,7 @@ describe('sync server', () => {
       await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.cursor?.anchor === 3,
         'own awareness was not relayed');
       expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)).toEqual({
-        ...state, user: { ...state.user, name: 'Someone' },
+        ...state, user: { ...state.user, name: 'Verified sender' },
       });
       sender.provider.awareness!.setLocalState(null);
       await waitFor(() => !observer.provider.awareness!.getStates().has(sender.doc.clientID),

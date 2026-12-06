@@ -21,7 +21,7 @@ from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.files import FileService
 from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.passes import PassIssuer, PassService, load_pass_keys
-from knowledge_api.sync.policy import NotVisible
+from knowledge_api.sync.policy import NotVisible, VaultRole, vault_role
 from knowledge_api.sync.staging import StagingStore
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock, make_share
@@ -56,7 +56,15 @@ ALLOWED = {
 STATES = [
     "none", "waiting", "declined", "expired", "withdrawn", "removed", "left",
     "viewer", "editor", "manager", "owner", "suspended-editor",
+    # R25: an active manager grant in a vault whose owner is no longer active.
+    "owner-suspended", "owner-deleted",
 ]
+# How each inactive-owner state changes the owner's account row (deletion mirrors the tombstone).
+INACTIVE_OWNER = {
+    "owner-suspended": "UPDATE users SET status = 'suspended' WHERE id = ?",
+    "owner-deleted": """UPDATE users SET status = 'deleted', email = NULL,
+                               display_name = 'Deleted user' WHERE id = ?""",
+}
 
 
 @dataclass
@@ -195,15 +203,20 @@ def sharing_case(database: Database, settings: Settings, clock: FakeClock, tmp_p
 def test_sharing_matrix(sharing_case: SharingCase, state: str, operation: str):
     case = sharing_case
     user, session = (OWNER, OWNER_SESSION) if state == "owner" else (GRANTEE, GRANTEE_SESSION)
+    # Fixture content is written while the owner is still active.
+    if operation in {"thumbnail_get", "version_thumbnail_get"}:
+        case.files.put_content_thumbnail(OWNER, OWNER_SESSION, FILE, CONTENT_SHA, JPEG, "image/jpeg")
     if state not in {"none", "owner"}:
         role = state if state in {"viewer", "editor", "manager"} else "editor"
+        role = "manager" if state in INACTIVE_OWNER else role
         status = state if state in {"waiting", "declined", "expired", "withdrawn", "removed", "left"} else "active"
         make_share(case.db, VAULT, user, role, status)
         if state == "suspended-editor":
             with case.db.connect() as conn:
                 conn.execute("UPDATE users SET status = 'suspended' WHERE id = ?", (user,))
-    if operation in {"thumbnail_get", "version_thumbnail_get"}:
-        case.files.put_content_thumbnail(OWNER, OWNER_SESSION, FILE, CONTENT_SHA, JPEG, "image/jpeg")
+        if state in INACTIVE_OWNER:
+            with case.db.connect() as conn:
+                conn.execute(INACTIVE_OWNER[state], (OWNER,))
 
     allowed = operation in ALLOWED.get(state, set())
     if operation == "issue_batch":
@@ -241,3 +254,16 @@ def test_editor_can_restore_a_version_but_not_from_trash(sharing_case: SharingCa
     with pytest.raises(NotVisible):
         case.invoke("restore_from_trash", GRANTEE, GRANTEE_SESSION)
     assert [entry.node_id for entry in case.tree.list_trash(GRANTEE, VAULT)] == [TRASH]
+
+
+@pytest.mark.parametrize("state", sorted(INACTIVE_OWNER))
+@pytest.mark.parametrize("actor", ["owner", "manager"])
+def test_inactive_owner_vault_grants_no_role(sharing_case: SharingCase, state: str, actor: str):
+    """R25: an inactive owner's vault grants nothing to anyone, the owner included."""
+    case = sharing_case
+    make_share(case.db, VAULT, GRANTEE, "manager")
+    user = OWNER if actor == "owner" else GRANTEE
+    with case.db.connect() as conn:
+        assert vault_role(conn, user, VAULT) is VaultRole(actor)
+        conn.execute(INACTIVE_OWNER[state], (OWNER,))
+        assert vault_role(conn, user, VAULT) is None

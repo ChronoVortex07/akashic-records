@@ -41,10 +41,15 @@ def vault_role(
     vault_id: str,
 ) -> VaultRole | None:
     row = conn.execute(
-        "SELECT owner_id FROM vaults WHERE id = ?",
+        """SELECT v.owner_id, u.status AS owner_status
+           FROM vaults AS v JOIN users AS u ON u.id = v.owner_id
+           WHERE v.id = ?""",
         (vault_id,),
     ).fetchone()
-    if row is not None and row["owner_id"] == user_id:
+    # A vault whose owner is suspended or deleted grants nothing to anyone.
+    if row is None or row["owner_status"] != "active":
+        return None
+    if row["owner_id"] == user_id:
         return VaultRole.OWNER
     share = conn.execute(
         """SELECT s.role

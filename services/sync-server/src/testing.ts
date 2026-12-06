@@ -82,6 +82,8 @@ export class MemoryKapi implements Kapi {
   readonly validations: PassValidation[] = [];
   readonly trashedDocuments = new Set<string>();
   readonly vaults = new Map<string, string>();
+  // People-list labels of a shared vault. A user absent from it validates with
+  // a null label, as Python reports for an owner-only roster.
   readonly people = new Map<string, string>();
   validatePassImpl: (pass: PassValidation) => Promise<'read' | 'edit'> =
     async (pass) => pass.mode;

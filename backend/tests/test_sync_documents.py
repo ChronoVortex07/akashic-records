@@ -18,7 +18,7 @@ from knowledge_api.sync.documents import (
     InvalidDocument,
 )
 from knowledge_api.sync.policy import NotVisible
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, make_share
 
 
 OWNER_ID = "01" * 16
@@ -568,11 +568,15 @@ def test_versions_return_text_author_and_newest_first(
 def test_deleted_or_absent_version_author_has_no_display_name(
     docs: DocumentService,
     database: Database,
+    clock: FakeClock,
     owner: str,
     note: str,
-    editor: Editor,
 ) -> None:
-    docs.store(note, client_doc(note, "hello"), [editor])
+    # The deleted author is a collaborator: a deleted owner's vault grants nothing (R25).
+    _insert_user(database, clock, OTHER_USER_ID, "other@example.com", "Other", role="member")
+    make_share(database, VAULT_ID, OTHER_USER_ID, "editor")
+    docs.store(note, client_doc(note, "hello"), [Editor(OTHER_USER_ID, SESSION_ID)])
+    assert [version.author_display_name for version in docs.list_versions(owner, note)] == ["Other"]
     with database.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
@@ -580,7 +584,7 @@ def test_deleted_or_absent_version_author_has_no_display_name(
             (client_doc(note, "no author"), note),
         )
         version_without_author = docs.snapshot(conn, note, "idle")
-        conn.execute("UPDATE users SET status = 'deleted' WHERE id = ?", (owner,))
+        conn.execute("UPDATE users SET status = 'deleted' WHERE id = ?", (OTHER_USER_ID,))
 
     assert version_without_author is not None
     versions = docs.list_versions(owner, note)

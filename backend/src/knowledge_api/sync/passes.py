@@ -141,11 +141,19 @@ class PassService:
         self._db = db
         self._issuer = issuer
 
-    def awareness_name(self, user_id: str, vault_id: str) -> str:
+    def awareness_name(self, user_id: str, vault_id: str) -> str | None:
+        """The relay's cursor label: the people-list name in a shared vault.
+
+        ``None`` when the roster is the owner alone, so the relay keeps the
+        sender's own device label (the owner's devices only see each other).
+        """
+
         from .shares import people_rows
 
         with self._db.connect() as conn:
             rows = people_rows(conn, vault_id)
+        if all(row["role"] == "owner" for row in rows):
+            return None
         return next((row["display_name"] for row in rows if row["user_id"] == user_id), "Someone")
 
     def validate(

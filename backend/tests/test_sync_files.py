@@ -66,24 +66,24 @@ class Harness:
     tree: TreeService
     settings: Settings
 
-    def start(self, data=b"hello", *, node=NODE, session=SESSION, base=None, intent=None):
+    def start(self, data=b"hello", *, node=NODE, session=SESSION, base=None, intent=None, user=OWNER):
         return self.files.start_upload(
-            OWNER, session, VAULT, node, digest(data), len(data), base,
+            user, session, VAULT, node, digest(data), len(data), base,
             intent or digest(f"{node}:{digest(data)}:{base}".encode())[:32]
         )
 
-    def stage(self, data=b"hello", *, node=NODE, session=SESSION, base=None):
-        upload = self.start(data, node=node, session=session, base=base)
+    def stage(self, data=b"hello", *, node=NODE, session=SESSION, base=None, user=OWNER):
+        upload = self.start(data, node=node, session=session, base=base, user=user)
         assert upload.status == "open"
         assert upload.upload_id is not None
         for index in upload.missing:
             piece = data[index * PIECE_BYTES : (index + 1) * PIECE_BYTES]
-            self.files.put_piece(OWNER, session, upload.upload_id, index, piece, digest(piece))
+            self.files.put_piece(user, session, upload.upload_id, index, piece, digest(piece))
         return upload.upload_id
 
-    def commit(self, data=b"hello", *, node=NODE, session=SESSION, base=None):
-        upload = self.stage(data, node=node, session=session, base=base)
-        return self.files.commit_upload(OWNER, session, upload)
+    def commit(self, data=b"hello", *, node=NODE, session=SESSION, base=None, user=OWNER):
+        upload = self.stage(data, node=node, session=session, base=base, user=user)
+        return self.files.commit_upload(user, session, upload)
 
     def scalar(self, sql, args=()):
         with self.db.connect() as conn:
@@ -1202,10 +1202,14 @@ def test_owner_scope_and_quota_follow_target_vault_not_uploading_user(h, monkeyp
 
 
 def test_deleted_and_absent_author_metadata_are_nullable(h):
-    h.commit()
+    # The deleted author is a collaborator: a deleted owner's vault grants nothing (R25).
+    make_share(h.db, VAULT, OTHER, "editor")
+    h.commit(user=OTHER)
+    before = h.files.list_versions(OWNER, NODE)[0]
+    assert (before.author_display_name, before.device_name) == ("Other", "iPad")
     with h.db.connect() as conn:
         conn.execute("DELETE FROM device_sessions WHERE id = ?", (SESSION,))
-        conn.execute("UPDATE users SET status = 'deleted' WHERE id = ?", (OWNER,))
+        conn.execute("UPDATE users SET status = 'deleted' WHERE id = ?", (OTHER,))
     version = h.files.list_versions(OWNER, NODE)[0]
     assert version.author_display_name is None and version.device_name is None
 

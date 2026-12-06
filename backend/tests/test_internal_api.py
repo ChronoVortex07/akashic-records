@@ -78,8 +78,9 @@ def test_awareness_name_uses_current_people_list(internal_app, database, clock):
     user_id = "02" * 16
     _insert_user(database, clock, user_id, "editor@example.com", "Verified collaborator", role="member")
     passes = internal_app.state.pass_service
-    assert passes.awareness_name(OWNER_ID, VAULT_ID) == "Owner"
-    make_share(database, VAULT_ID, user_id, "editor")
+    # R23: an owner-only roster has no people-list label; the relay keeps device labels.
+    assert passes.awareness_name(OWNER_ID, VAULT_ID) is None
+    share = make_share(database, VAULT_ID, user_id, "editor")
     assert passes.awareness_name(user_id, VAULT_ID) == "Verified collaborator"
     assert passes.awareness_name(OWNER_ID, VAULT_ID) == "Owner"
     with database.connect() as conn:
@@ -90,6 +91,9 @@ def test_awareness_name_uses_current_people_list(internal_app, database, clock):
         })
         assert response.json()["awareness_name"] == "Owner"
     assert passes.awareness_name(user_id, VAULT_ID) == "Renamed"
+    with database.connect() as conn:
+        conn.execute("UPDATE vault_shares SET status = 'removed' WHERE id = ?", (share,))
+    assert passes.awareness_name(OWNER_ID, VAULT_ID) is None
 
 
 @pytest.mark.parametrize("loss", ["downgrade", "remove", "session", "inactive", "expired"])
@@ -430,8 +434,9 @@ def test_pass_validation_recomputes_live_session_and_note_policy(
             json={**body, "doc": TRASHED_NOTE_ID},
         )
 
-    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit", "vault_id": VAULT_ID, "awareness_name": "Owner"}
-    assert read_only.status_code == 200 and read_only.json() == {"mode": "read", "vault_id": VAULT_ID, "awareness_name": "Owner"}
+    # R23: the owner-only roster carries no people-list label (null on the wire).
+    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit", "vault_id": VAULT_ID, "awareness_name": None}
+    assert read_only.status_code == 200 and read_only.json() == {"mode": "read", "vault_id": VAULT_ID, "awareness_name": None}
     assert trashed.status_code == 403 and trashed.content == b""
 
 

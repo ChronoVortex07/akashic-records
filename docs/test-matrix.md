@@ -5,6 +5,32 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A final-review P1b (2026-12-06): rulings R23, R24 and R25 were each
+reproduced before their fixes (R23: an owner-only vault's device label arrived as
+`Someone`; R24: 25 cursor frames made 25 extra Python validations; R25: 44 matrix
+cases and 4 direct role checks still granted access in a suspended or deleted owner's
+vault). R25 also legitimately broke two author-metadata tests that read versions as a
+deleted *owner*; their deleted author is now a collaborator, with a positive control.
+Gates: backend **1,876 passed**; sync server **84 passed**; the single `ch run scripts/e2e.sh`
+run gave **42 passed, 1 failed** (files 19/20: `B (desktop) shows an incoming placeholder and thumbnail before A's first
+piece, then downloads at commit` read B's stored state as `placeholder` right after the bytes landed, a
+plugin-side timing window this change does not touch; not yet re-run). Both log scans were clean and all 51 canaries were rejected. Every command is recorded in the
+[P1b report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/fix-P1b-report.md).
+
+| P1b mutation | Failing regression(s) | Result |
+|---|---|---|
+| R25: drop the owner-status condition from `policy.vault_role` | `test_sharing_matrix[*-owner-suspended/owner-deleted]` (every operation but `empty_trash`, which a manager never holds); `test_inactive_owner_vault_grants_no_role[owner/manager × suspended/deleted]` | 48 failed, 279 passed |
+| R23: the relay always stamps a name (`?? 'Someone'`) | `awareness in an owner-only vault keeps the device label and is still stamped` | 1 failed; 10 passed, 51 skipped |
+| R23: omit the uid stamp on the owner-only branch | the same test | 1 failed; 10 passed, 51 skipped |
+| R23: Python returns the owner's people-list name for an owner-only roster | `test_awareness_name_uses_current_people_list`; `test_pass_validation_recomputes_live_session_and_note_policy` | 2 failed, 31 passed |
+| R24: validate with Python on every awareness frame again | `awareness frames cost no Python call beyond admission and renewal, which refreshes the label` | 1 failed; 10 passed, 51 skipped |
+| R24: skip the cached label refresh at token renewal | the same test (`renewal did not refresh the label`) | 1 failed; 10 passed, 51 skipped |
+| R24 (defence in depth, not a control): keep the cached identity after a kick | — | survived (84 passed): a kicked connection is already refused by the active-connection check before the cache is read |
+
+All **six controlling mutations were detected**; the seventh row is recorded as
+unobservable by design. Each was applied to the working file and restored from a
+scratch copy; restoration was verified by SHA-256. No mutation remains.
+
 Milestone 3A final-review P2a (2026-12-06): C1, C2, C3, C-I1 and C-I2 regressions
 were reproduced before their fixes (all 10 initial regressions failed; a probe confirmed
 both C3 scenarios delivered the viewer-era text to the test sync server). The final

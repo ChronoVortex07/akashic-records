@@ -87,6 +87,16 @@ interface Denial {
   generation: number;
 }
 
+/**
+ * The identity Python verified for one admitted connection. `name` is the
+ * people-list label of a shared vault, or null on an owner-only roster, where
+ * the sender keeps its own device label.
+ */
+interface AwarenessIdentity {
+  userId: string;
+  name: string | null;
+}
+
 const EXPIRED = { code: 4408, reason: 'pass-expired' } as const;
 const KICKED = { code: 4403, reason: 'access-revoked' } as const;
 const MAX_TIMER_MS = 2_147_483_647;
@@ -110,6 +120,9 @@ export function createSyncServer(
   const pendingAdmissions = new Map<string, PendingAdmission>();
   const validatingAdmissions = new Set<{ userId: string; kickedVaults: Set<string> }>();
   const revokedAdmissions = new Set<string>();
+  // Keyed by admission id: queued awareness can be handled before `connected`.
+  // Set at admission, refreshed at renewal, dropped on kicks and closes.
+  const awarenessIdentities = new Map<string, AwarenessIdentity>();
   const pendingStores = new Map<string, PendingStore>();
   const denied = {
     session: new Map<string, Denial>(),
@@ -187,6 +200,10 @@ export function createSyncServer(
         revoked: false,
         route,
         cleanup,
+      });
+      awarenessIdentities.set(admissionId, {
+        userId: claims.sub,
+        name: validated.awarenessName ?? null,
       });
       return { ...contextFromClaims(claims, admissionId, validated.vaultId), admissionRoute: route };
     },
@@ -269,6 +286,14 @@ export function createSyncServer(
         mode: readOnly ? 'read' : 'edit',
         exp: claims.exp,
       };
+      // Refresh only a live entry: a kick's drop must stay final.
+      const admissionId = connection.context.admissionId;
+      if (admissionId !== undefined && awarenessIdentities.has(admissionId)) {
+        awarenessIdentities.set(admissionId, {
+          userId: claims.sub,
+          name: validated.awarenessName ?? null,
+        });
+      }
       schedule(connection, claims.exp);
       return { mode: connection.context.mode, exp: claims.exp };
     },
@@ -317,10 +342,19 @@ export function createSyncServer(
         throw EXPIRED;
       }
     },
-    beforeHandleAwareness: async ({ states, removedClients, context, documentName, connection }) => {
+    beforeHandleAwareness: async ({ states, removedClients, context, connection }) => {
       if (connection === undefined || context === undefined) return;
       const drop = () => { states.clear(); removedClients.clear(); };
-      if (!completeContext(context) || !connectionIsActive(connection, context)) {
+      // The identity verified at admission or the latest renewal: no Python
+      // round trip per frame, so cursor moves never queue behind Python.
+      const identity = context.admissionId === undefined
+        ? undefined
+        : awarenessIdentities.get(context.admissionId);
+      if (
+        !completeContext(context)
+        || !connectionIsActive(connection, context)
+        || identity?.userId !== context.userId
+      ) {
         drop();
         return;
       }
@@ -332,23 +366,10 @@ export function createSyncServer(
           return;
         }
       }
-      if (states.size === 0) return;
-      try {
-        // Fetch the same current roster identity as the people API, including
-        // for already-connected owners when a vault becomes shared.
-        const identity = await deps.kapi.validatePass({
-          sub: context.userId, sid: context.sessionId, doc: documentName, mode: context.mode,
-        });
-        if (!connectionIsActive(connection, context)) { drop(); return; }
-        for (const state of states.values()) {
-          state.user = {
-            ...state.user,
-            uid: context.userId,
-            name: identity.awarenessName ?? 'Someone',
-          };
-        }
-      } catch {
-        drop();
+      for (const state of states.values()) {
+        state.user = identity.name === null
+          ? { ...state.user, uid: context.userId }
+          : { ...state.user, uid: context.userId, name: identity.name };
       }
     },
     onChange: async ({ documentName, context }) => {
@@ -562,6 +583,7 @@ export function createSyncServer(
     if (admission !== undefined) clearTimeout(admission.cleanup);
     pendingAdmissions.delete(admissionId);
     revokedAdmissions.delete(admissionId);
+    awarenessIdentities.delete(admissionId);
   }
 
   function isRevoked(context: SyncContext): boolean {
@@ -651,6 +673,7 @@ export function createSyncServer(
       if (!matched || matchedAdmissions.has(admission.id) || admission.revoked) continue;
       admission.revoked = true;
       revokedAdmissions.add(admission.id);
+      awarenessIdentities.delete(admission.id);
       if (admission.route.close(KICKED)) closed += 1;
     }
     if (closed > 0) log('connections_kicked', { kind, id, closed });
@@ -701,6 +724,9 @@ export function createSyncServer(
     if (closedConnections.has(connection)) return;
     clearTimers(connection);
     closedConnections.add(connection);
+    if (connection.context.admissionId !== undefined) {
+      awarenessIdentities.delete(connection.context.admissionId);
+    }
     if (connection.context.admissionRoute !== undefined) {
       connection.context.admissionRoute.close(event, true);
       connection.close(event);
@@ -831,6 +857,7 @@ export function createSyncServer(
         for (const admission of pendingAdmissions.values()) clearTimeout(admission.cleanup);
         pendingAdmissions.clear();
         revokedAdmissions.clear();
+        awarenessIdentities.clear();
         const internalDestroy = internalServer.destroy();
         for (const [documentName, pending] of pendingStores) {
           if (pending.timer !== undefined) {
