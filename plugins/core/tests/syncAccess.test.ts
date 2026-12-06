@@ -7,6 +7,7 @@ import type { Binding } from '../src/sync/store';
 import { deferred } from './helpers';
 
 function fixture(role: Binding['role'] = 'editor') {
+  let active = true;
   const binding: Binding = { serviceUrl: 'https://sync.test', vaultId: 'a'.repeat(32),
     userId: 'b'.repeat(32), vaultName: 'Shared notes', ownerName: 'Alex', boundAt: 0, role };
   const listVaults = vi.fn(async (): Promise<VaultsResponse> => ({ vaults: [{
@@ -17,8 +18,9 @@ function fixture(role: Binding['role'] = 'editor') {
   const lost = vi.fn();
   const persist = vi.fn(async () => undefined);
   const monitor = new AccessMonitor({ binding, api: { listVaults }, roleGate: { setRole },
-    persist, changed, lost, active: () => true });
-  return { binding, listVaults, setRole, changed, lost, persist, monitor };
+    persist, changed, lost, active: () => active });
+  return { binding, listVaults, setRole, changed, lost, persist, monitor,
+    setActive: (next: boolean) => { active = next; } };
 }
 
 describe('AccessMonitor', () => {
@@ -75,6 +77,30 @@ describe('AccessMonitor', () => {
     afterLeave.resolve({ vaults: [] });
     await expect(leaving).resolves.toBe('lost');
     expect(f.lost).toHaveBeenCalledExactlyOnceWith('You left Shared notes');
+  });
+
+  it('a role change cannot retire a queued Leave before its access-loss path runs', async () => {
+    const f = fixture();
+    const beforeLeave = deferred<VaultsResponse>();
+    const afterLeave = deferred<VaultsResponse>();
+    f.listVaults.mockReturnValueOnce(beforeLeave.promise).mockReturnValueOnce(afterLeave.promise);
+    f.changed.mockImplementation(() => { f.setActive(false); });
+    const checking = f.monitor.check('feed');
+    const leaving = f.monitor.check('left');
+    await Promise.resolve();
+
+    beforeLeave.resolve({ vaults: [{
+      id: f.binding.vaultId, name: 'Shared notes', role: 'viewer', ownerName: 'Alex',
+    }] });
+    await expect(checking).resolves.toBe('changed');
+    expect(f.changed).toHaveBeenCalledOnce();
+    expect(f.listVaults).toHaveBeenCalledTimes(2);
+
+    afterLeave.resolve({ vaults: [] });
+    await expect(leaving).resolves.toBe('lost');
+    expect(f.listVaults).toHaveBeenCalledTimes(2);
+    expect(f.lost).toHaveBeenCalledExactlyOnceWith('You left Shared notes');
+    expect(f.binding.accessLost).toBe('left');
   });
 
   it.each(['removed', 'left'] as const)('persisted %s loss resumes cleanup without another listing', async (reason) => {

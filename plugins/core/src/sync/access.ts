@@ -33,10 +33,10 @@ export class AccessMonitor {
       if (this.leftFlight !== null) return this.leftFlight;
       const preceding = this.flight;
       const run = preceding === null
-        ? this.startCheck()
+        ? this.startCheck(true)
         : preceding.then(
-          () => this.startCheck(),
-          () => this.startCheck(),
+          () => this.startCheck(true),
+          () => this.startCheck(true),
         );
       const leftFlight = run.finally(() => {
         if (this.leftFlight === leftFlight) this.leftFlight = null;
@@ -47,15 +47,17 @@ export class AccessMonitor {
     return this.startCheck();
   }
 
-  private startCheck(): Promise<AccessResult> {
+  private startCheck(honourLeft = false): Promise<AccessResult> {
     if (this.flight !== null) return this.flight;
     if (this.lost) return Promise.resolve('lost');
-    if (!isSharedBinding(this.deps.binding) || !this.deps.active()) return Promise.resolve('unchanged');
-    this.flight = Promise.resolve().then(() => this.read()).finally(() => { this.flight = null; });
+    if (!isSharedBinding(this.deps.binding) || !honourLeft && !this.deps.active()) {
+      return Promise.resolve('unchanged');
+    }
+    this.flight = Promise.resolve().then(() => this.read(honourLeft)).finally(() => { this.flight = null; });
     return this.flight;
   }
 
-  private async read(): Promise<AccessResult> {
+  private async read(honourLeft: boolean): Promise<AccessResult> {
     // SyncApi refreshes a rejected session once. Only a successful response proves loss.
     const binding = this.deps.binding;
     if (binding.accessLost !== undefined) {
@@ -63,7 +65,9 @@ export class AccessMonitor {
       return this.lose();
     }
     const listing = await this.deps.api.listVaults({ includeShared: true });
-    if (!this.deps.active()) return 'unchanged';
+    // A successful server Leave belongs to this binding even if an earlier role
+    // change retired its engine generation while the Leave check was queued.
+    if (!honourLeft && !this.deps.active()) return 'unchanged';
     const vault = listing.vaults.find((entry) => entry.id === binding.vaultId);
     if (vault === undefined) return this.lose();
     if (vault.role === binding.role) return 'unchanged';

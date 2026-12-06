@@ -151,6 +151,12 @@ describe('share modal', () => {
   it('hides plugin write actions from a viewer file menu and commands', async () => {
     const { plugin, workspaceHandlers, setActiveFile } = setupPlugin();
     await plugin.onload();
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
+      kind: 'signed_in',
+      user: { id: USER_ID, email: 'alex@example.com', display_name: 'Alex', role: 'member' },
+      deviceSessionId: '3'.repeat(32),
+      deviceName: 'Linux desktop',
+    });
     const path = 'tracked.pdf';
     (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
       .set(path, '3'.repeat(32));
@@ -186,6 +192,7 @@ describe('share modal', () => {
     workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
     expect(titles).toContain('Show version history');
     expect(commands.find(({ id }) => id === 'show-version-history')?.checkCallback?.(true)).toBe(true);
+    expect(commands.find(({ id }) => id === 'open-trash')?.checkCallback?.(true)).toBe(true);
     plugin.syncEngine = null;
     plugin.onunload();
   });

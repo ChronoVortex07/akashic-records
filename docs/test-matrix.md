@@ -5,6 +5,28 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 7, fix round 2 (2026-12-06): the final covering invitation,
+settings, sharing and access-monitor suites passed **38 tests** (0 failed, 0
+skipped). `ch run "scripts/plugin.sh check"` ran once and passed lint, all
+typechecks, builds, package/release checks and **1,321 tests** (0 failed, 38
+existing live-service tests skipped): shared 55, sync-server 70, plugin 1,196.
+The new access regression deactivates the old monitor generation from an
+in-flight role change, then proves the queued Leave still makes a fresh listing
+and runs the left-worded loss path exactly once. Exact commands and output are appended to
+[the Task 7 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-7-report.md#fix-round-2).
+
+The two remaining command-role mutations were restored with `apply_patch`; the
+restored `plugins/core/src/main.ts` SHA-256 is
+`085f41012ac7c1c4b59a19c0e915be25fea96ee25936451d8ea7819f13b3acd2`.
+The first trash mutation run exposed a masked assertion because the fixture was
+signed out; after making it signed in, the restored test passed and the repeated
+mutation failed at the trash assertion. No mutation remains.
+
+| Fix round 2 mutation | Failing regression | Result |
+|---|---|---|
+| Remove the viewer gate from the version-history command | `hides plugin write actions from a viewer file menu and commands` | 1 failed, 7 skipped; the viewer received the command |
+| Remove the viewer gate from the trash command | `hides plugin write actions from a viewer file menu and commands` | 1 failed, 7 skipped; the viewer received the trash command |
+
 Milestone 3A Task 7, fix round 1 (2026-12-06): the final covering invitation,
 settings, sharing and access-monitor suites passed **37 tests** (0 failed, 0
 skipped). `ch run "scripts/plugin.sh check"` ran once and passed lint, all
