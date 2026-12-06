@@ -100,9 +100,8 @@ run_live_test() {
     node_modules/.bin/vitest run "$1" || status=$?
 }
 run_live_test tests/e2e/live.test.ts
-# The live account suite creates and approves the durable e2e-member account (then revokes
-# only its test device). Reset the in-memory limiter before that active member and the owner
-# sign in again for the whole-vault sharing proof.
+# Reset the in-memory limiter before the standalone sharing proof provisions or reuses its
+# active member and signs in both accounts.
 docker restart "$NAME" >/dev/null
 wait_healthy "$NAME" "API after limiter reset"
 docker restart "$SYNC_NAME" >/dev/null

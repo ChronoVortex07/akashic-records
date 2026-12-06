@@ -1,7 +1,5 @@
 // Two headless plugin devices exercising attachment sync through the real API and sync server.
 // Run only through scripts/e2e.sh; the ordinary unit suite has no KAPI_E2E_URL.
-import { readdirSync, readFileSync } from 'node:fs';
-
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { newId, TEXT_KEY } from '@akashic-records/sync-shared';
 import { IDBFactory } from 'fake-indexeddb';
@@ -10,7 +8,7 @@ import type * as Y from 'yjs';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { SignInFlow } from '../../src/account/signin';
-import { SessionManager, type SecretStore } from '../../src/account/session';
+import { SessionManager } from '../../src/account/session';
 import type { Clock } from '../../src/client/connection';
 import {
   API_VERSION_HEADER,
@@ -31,9 +29,19 @@ import { deferred, FakeClock } from '../helpers';
 import { seedLegacyStore } from '../legacyStore';
 import { TreeSync } from '../../src/sync/tree';
 import { MemoryVault } from '../memoryVault';
+import {
+  BrowserSession,
+  MemorySecrets,
+  csrfFrom,
+  emailCode,
+  extract,
+  fetchTransport,
+  locationOf,
+  mailFiles,
+  nodeClock,
+} from './support';
 
 const URL_ = process.env.KAPI_E2E_URL;
-const MAIL = process.env.KAPI_E2E_MAIL_DIR;
 const OWNER_EMAIL = 'e2e-owner@example.com';
 const TEST_TIMEOUT = 60_000;
 const PIECE_BYTES = 4_194_304;
@@ -47,79 +55,6 @@ const LOG_CANARY_BYTES = new TextEncoder().encode(
 const FAKE_THUMBNAIL_JPEG = new Uint8Array([
   0xff, 0xd8, 0xff, 0xe0, 0x41, 0x6b, 0x61, 0x73, 0x68, 0x69, 0x63,
 ]);
-
-const fetchTransport: HttpTransport = async (request) => {
-  try {
-    const response = await fetch(request.url, {
-      method: request.method,
-      headers: request.headers,
-      body: request.body,
-    });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => (headers[key] = value));
-    if (request.responseType === 'bytes') {
-      return { status: response.status, headers, text: '', bytes: await response.arrayBuffer() };
-    }
-    return { status: response.status, headers, text: await response.text() };
-  } catch (error) {
-    throw new NetworkError(error instanceof Error ? error.message : 'fetch failed');
-  }
-};
-
-const nodeClock: Clock = {
-  now: () => Date.now(),
-  monotonic: () => performance.now(),
-  setTimeout: (fn, ms) => setTimeout(fn, ms),
-  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-};
-
-class MemorySecrets implements SecretStore {
-  private readonly values = new Map<string, string>();
-
-  get(name: string): string | null {
-    return this.values.get(name) ?? null;
-  }
-
-  set(name: string, value: string): void {
-    this.values.set(name, value);
-  }
-}
-
-class BrowserSession {
-  private readonly cookies = new Map<string, string>();
-
-  get(path: string): Promise<Response> {
-    return this.request(path, { method: 'GET' });
-  }
-
-  postForm(path: string, fields: Record<string, string>): Promise<Response> {
-    return this.request(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(fields).toString(),
-    });
-  }
-
-  private async request(path: string, init: RequestInit): Promise<Response> {
-    const headers = new Headers(init.headers);
-    if (this.cookies.size > 0) {
-      headers.set('Cookie', [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '));
-    }
-    const response = await fetch(new URL(path, URL_).toString(), { ...init, headers, redirect: 'manual' });
-    const extended = response.headers as Headers & { getSetCookie?: () => string[] };
-    const combined = response.headers.get('set-cookie');
-    for (const header of extended.getSetCookie?.() ?? (combined === null ? [] : [combined])) {
-      for (const match of header.matchAll(/(?:^|,\s*)(__Host-[A-Za-z0-9_-]+)=([^;,\s]*)/g)) {
-        const name = match[1];
-        const value = match[2]?.replace(/^"|"$/g, '');
-        if (name === undefined || value === undefined) continue;
-        if (value === '') this.cookies.delete(name);
-        else this.cookies.set(name, value);
-      }
-    }
-    return response;
-  }
-}
 
 interface SignedInDevice {
   sessions: SessionManager;
@@ -1031,7 +966,7 @@ async function signIn(deviceName: string): Promise<SignedInDevice> {
   const form = await browser.get(locationOf(requested));
   const verified = await browser.postForm('/auth/email/verify', {
     csrf: csrfFrom(await form.text()),
-    code: await emailCode(before),
+    code: await emailCode(OWNER_EMAIL, before),
   });
   const done = await browser.get(locationOf(verified));
   const code = extract(await done.text(), /<p class="code">([0-9A-Z]{5}-[0-9A-Z]{5})<\/p>/, 'fallback code');
@@ -1052,7 +987,7 @@ async function signInAdminBrowser(): Promise<BrowserSession> {
   const form = await browser.get(locationOf(requested));
   const verified = await browser.postForm('/auth/email/verify', {
     csrf: csrfFrom(await form.text()),
-    code: await emailCode(before),
+    code: await emailCode(OWNER_EMAIL, before),
   });
   if (verified.status !== 303 || locationOf(verified) !== '/account') {
     throw new Error(`Web admin sign-in returned ${verified.status}`);
@@ -1255,43 +1190,6 @@ async function waitFor(
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function mailFiles(): Set<string> {
-  if (MAIL === undefined) throw new Error('KAPI_E2E_MAIL_DIR is required');
-  return new Set(readdirSync(MAIL));
-}
-
-async function emailCode(before: Set<string>): Promise<string> {
-  if (MAIL === undefined) throw new Error('KAPI_E2E_MAIL_DIR is required');
-  let code: string | undefined;
-  await waitFor(() => {
-    for (const name of readdirSync(MAIL)) {
-      if (before.has(name)) continue;
-      const message = readFileSync(`${MAIL}/${name}`, 'utf8');
-      if (!message.startsWith(`To: ${OWNER_EMAIL}\n`)) continue;
-      code = /sign-in code is ([0-9]{6})/.exec(message)?.[1];
-      if (code !== undefined) return true;
-    }
-    return false;
-  }, 'No owner sign-in email arrived', 2_000);
-  return code!;
-}
-
-function extract(input: string, pattern: RegExp, description: string): string {
-  const value = pattern.exec(input)?.[1];
-  if (value === undefined) throw new Error(`Could not find ${description}`);
-  return value;
-}
-
-function csrfFrom(html: string): string {
-  return extract(html, /<input type="hidden" name="csrf" value="([^"]+)">/, 'CSRF token');
-}
-
-function locationOf(response: Response): string {
-  const location = response.headers.get('location');
-  if (location === null) throw new Error('Expected a redirect Location header');
-  return location;
 }
 
 function legacyFileNode(node: NodeView, path: string): LocalNode {

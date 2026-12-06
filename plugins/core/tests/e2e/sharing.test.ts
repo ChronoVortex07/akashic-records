@@ -1,6 +1,6 @@
 // Whole-vault sharing against the real knowledge-api and sync-server containers.
-// scripts/e2e.sh runs this after live.test.ts has created and approved the member account.
-import { readdirSync, readFileSync } from 'node:fs';
+// The setup provisions and approves its member account when needed, so this file is standalone.
+import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
@@ -10,23 +10,31 @@ import * as Y from 'yjs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { SignInFlow } from '../../src/account/signin';
-import { SessionManager, type SecretStore } from '../../src/account/session';
-import type { Clock } from '../../src/client/connection';
+import { SessionManager } from '../../src/account/session';
 import {
   API_VERSION_HEADER,
   CLIENT_API_VERSION,
   type CapabilitiesV2,
 } from '../../src/client/contract';
-import { NetworkError, type HttpTransport } from '../../src/client/transport';
 import { inventoryLocalNotes, planBinding } from '../../src/sync/binding';
 import { SyncApi } from '../../src/sync/api';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
 import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
 import { MemoryVault } from '../memoryVault';
+import {
+  BrowserSession,
+  MemorySecrets,
+  csrfFrom,
+  emailCode,
+  extract,
+  fetchTransport,
+  locationOf,
+  mailFiles,
+  nodeClock,
+} from './support';
 
 const URL_ = process.env.KAPI_E2E_URL;
-const MAIL = process.env.KAPI_E2E_MAIL_DIR;
 const INTERNAL_SOCKET = process.env.KAPI_E2E_INTERNAL_SOCKET;
 const INTERNAL_SECRET_FILE = process.env.KAPI_E2E_INTERNAL_SECRET_FILE;
 const OWNER_EMAIL = 'e2e-owner@example.com';
@@ -54,79 +62,7 @@ const CONVERGENCE_SCENARIO = "concurrent edits converge and the owner's cursor l
 const DOWNGRADE_SCENARIO = 'downgrade mid-edit rejects the late edit, rescues it, and reconnects read-only';
 const REMOVAL_SCENARIO = "removal closes the friend's shared-vault connections within five seconds and trashes shared files";
 const OWN_VAULT_SCENARIO = "the friend's own vault keeps syncing throughout shared-vault kicks";
-
-const fetchTransport: HttpTransport = async (request) => {
-  try {
-    const response = await fetch(request.url, {
-      method: request.method,
-      headers: request.headers,
-      body: request.body,
-    });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => (headers[key] = value));
-    if (request.responseType === 'bytes') {
-      return { status: response.status, headers, text: '', bytes: await response.arrayBuffer() };
-    }
-    return { status: response.status, headers, text: await response.text() };
-  } catch (error) {
-    throw new NetworkError(error instanceof Error ? error.message : 'fetch failed');
-  }
-};
-
-const nodeClock: Clock = {
-  now: () => Date.now(),
-  monotonic: () => performance.now(),
-  setTimeout: (fn, ms) => setTimeout(fn, ms),
-  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-};
-
-class MemorySecrets implements SecretStore {
-  private readonly values = new Map<string, string>();
-
-  get(name: string): string | null {
-    return this.values.get(name) ?? null;
-  }
-
-  set(name: string, value: string): void {
-    this.values.set(name, value);
-  }
-}
-
-class BrowserSession {
-  private readonly cookies = new Map<string, string>();
-
-  get(path: string): Promise<Response> {
-    return this.request(path, { method: 'GET' });
-  }
-
-  postForm(path: string, fields: Record<string, string>): Promise<Response> {
-    return this.request(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(fields).toString(),
-    });
-  }
-
-  private async request(path: string, init: RequestInit): Promise<Response> {
-    const headers = new Headers(init.headers);
-    if (this.cookies.size > 0) {
-      headers.set('Cookie', [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '));
-    }
-    const response = await fetch(new URL(path, URL_).toString(), { ...init, headers, redirect: 'manual' });
-    const extended = response.headers as Headers & { getSetCookie?: () => string[] };
-    const combined = response.headers.get('set-cookie');
-    for (const header of extended.getSetCookie?.() ?? (combined === null ? [] : [combined])) {
-      for (const match of header.matchAll(/(?:^|,\s*)(__Host-[A-Za-z0-9_-]+)=([^;,\s]*)/g)) {
-        const name = match[1];
-        const value = match[2]?.replace(/^"|"$/g, '');
-        if (name === undefined || value === undefined) continue;
-        if (value === '') this.cookies.delete(name);
-        else this.cookies.set(name, value);
-      }
-    }
-    return response;
-  }
-}
+const KICK_BOUND_MS = 5_000;
 
 interface SignedInDevice {
   sessions: SessionManager;
@@ -170,6 +106,7 @@ let installSequence = 0x100;
 beforeAll(async () => {
   if (URL_ === undefined) return;
   Object.assign(globalThis, { window: globalThis });
+  await ensureActiveMember();
   owner = await signIn(OWNER_EMAIL, 'E2E Sharing Owner');
   friend = await signIn(FRIEND_EMAIL, 'E2E Sharing Friend');
 
@@ -282,9 +219,9 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
   }, TEST_TIMEOUT);
 
   it(DOWNGRADE_SCENARIO, async () => {
-    const beforeKick = openRawSockets(friendShared);
-    expect(beforeKick).toHaveLength(1);
-    const kickedSocket = beforeKick[0]!;
+    const kickedConnections = openConnections(friendShared);
+    expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
+    expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
     const accessStarted = deferred<void>();
     const releaseAccess = deferred<void>();
     const originalListVaults = friend.api.listVaults.bind(friend.api);
@@ -303,9 +240,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
       );
       const commitReturnedAt = performance.now();
       expect(changed.role).toBe('viewer');
-      await waitFor(() => kickedSocket.closedAt !== undefined,
-        'downgrade kick did not close the friend document socket', 5_000);
-      expect(Math.max(0, kickedSocket.closedAt! - commitReturnedAt)).toBeLessThanOrEqual(5_000);
+      await assertConnectionsClosedWithin(kickedConnections, commitReturnedAt, 'downgrade');
       await accessStarted.promise;
 
       const lateDoc = requireDoc(friendShared, sharedNoteId);
@@ -321,7 +256,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     }
 
     await waitFor(() => friendShared.engine.getStatus().state === 'live'
-      && openRawSockets(friendShared).some((record) => record !== kickedSocket),
+      && openRawSockets(friendShared).some((record) => !kickedConnections.includes(record)),
     'viewer did not reconnect its shared document read-only');
     const grants = await friend.api.issuePasses([sharedNoteId]);
     expect(grants.passes).toEqual([
@@ -340,23 +275,16 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
   }, TEST_TIMEOUT);
 
   it(REMOVAL_SCENARIO, async () => {
-    const sharedConnections = [
-      ...openRawSockets(friendShared),
-      ...friendShared.feedSockets.filter(({ socket }) => socket.readyState === WebSocket.OPEN),
-    ];
-    expect(openRawSockets(friendShared)).toHaveLength(1);
-    const kickedSocket = openRawSockets(friendShared)[0]!;
+    const kickedConnections = openConnections(friendShared);
+    expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
+    expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
 
     await owner.api.removePerson(sharedVaultId, friend.capabilities.auth.user.id);
     const commitReturnedAt = performance.now();
-    await waitFor(() => kickedSocket.closedAt !== undefined,
-      'removal kick did not close the friend document socket', 5_000);
-    expect(Math.max(0, kickedSocket.closedAt! - commitReturnedAt)).toBeLessThanOrEqual(5_000);
+    await assertConnectionsClosedWithin(kickedConnections, commitReturnedAt, 'removal');
     await waitFor(() => friendShared.engine.getStatus().state === 'off',
       'removed shared binding did not finish access-loss cleanup');
     await friendShared.engine.accessSettled;
-    await waitFor(() => sharedConnections.every(({ socket }) => socket.readyState === WebSocket.CLOSED),
-      'not every friend shared-vault connection closed');
 
     expect(await friendShared.vault.stat(SHARED_PATH)).toBeNull();
     expect(friendShared.vault.calls).toContainEqual({ method: 'trash', path: SHARED_PATH });
@@ -381,6 +309,59 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     ]));
   }, TEST_TIMEOUT);
 });
+
+async function ensureActiveMember(): Promise<void> {
+  const memberSignIn = await webEmailSignIn(FRIEND_EMAIL);
+  const memberDestination = locationOf(memberSignIn.response);
+  if (memberDestination === '/account') return;
+  if (memberDestination !== '/auth/waiting') {
+    throw new Error(`Member provisioning redirected to ${memberDestination}`);
+  }
+
+  const ownerSignIn = await webEmailSignIn(OWNER_EMAIL);
+  if (locationOf(ownerSignIn.response) !== '/account') {
+    throw new Error('Owner web sign-in did not reach the account page');
+  }
+  const admin = await ownerSignIn.browser.get('/admin');
+  if (admin.status !== 200) throw new Error(`Admin requests page returned ${admin.status}`);
+  const adminHtml = await admin.text();
+  const memberOffset = adminHtml.indexOf(FRIEND_EMAIL);
+  if (memberOffset < 0) throw new Error('Pending member was not listed for approval');
+  const memberBlockEnd = adminHtml.indexOf('</li>', memberOffset);
+  if (memberBlockEnd < 0) throw new Error('Pending member approval row was malformed');
+  const approvalPath = extract(
+    adminHtml.slice(memberOffset, memberBlockEnd),
+    /action="(\/admin\/requests\/[A-Za-z0-9_-]+\/approve)"/,
+    'member approval action',
+  );
+  const approved = await ownerSignIn.browser.postForm(approvalPath, { csrf: csrfFrom(adminHtml) });
+  if (approved.status !== 303 || locationOf(approved) !== '/admin') {
+    throw new Error(`Member approval returned ${approved.status}`);
+  }
+}
+
+async function webEmailSignIn(address: string): Promise<{
+  browser: BrowserSession;
+  response: Response;
+}> {
+  const browser = new BrowserSession();
+  const start = await browser.get('/auth/start?client=web');
+  if (start.status !== 200) throw new Error(`Web sign-in start returned ${start.status}`);
+  const before = mailFiles();
+  const requested = await browser.postForm('/auth/email', {
+    csrf: csrfFrom(await start.text()),
+    email: address,
+  });
+  if (requested.status !== 303) throw new Error(`Web email request returned ${requested.status}`);
+  const form = await browser.get(locationOf(requested));
+  if (form.status !== 200) throw new Error(`Web email form returned ${form.status}`);
+  const response = await browser.postForm('/auth/email/verify', {
+    csrf: csrfFrom(await form.text()),
+    code: await emailCode(address, before),
+  });
+  if (response.status !== 303) throw new Error(`Web email verification returned ${response.status}`);
+  return { browser, response };
+}
 
 async function signIn(address: string, deviceName: string): Promise<SignedInDevice> {
   if (URL_ === undefined) throw new Error('KAPI_E2E_URL is required');
@@ -520,6 +501,30 @@ function openRawSockets(runtime: Runtime): Array<SocketRecord<WebSocket>> {
   return runtime.rawDocSockets.filter(({ socket }) => socket.readyState === WebSocket.OPEN);
 }
 
+function openConnections(runtime: Runtime): Array<SocketRecord<WebSocket>> {
+  return [...runtime.rawDocSockets, ...runtime.feedSockets]
+    .filter(({ socket }) => socket.readyState === WebSocket.OPEN);
+}
+
+async function assertConnectionsClosedWithin(
+  connections: Array<SocketRecord<WebSocket>>,
+  commitReturnedAt: number,
+  action: string,
+): Promise<void> {
+  await waitFor(
+    () => connections.every(({ closedAt }) => closedAt !== undefined),
+    `${action} kick did not close every captured shared-vault connection within five seconds`,
+    KICK_BOUND_MS,
+  );
+  for (const connection of connections) {
+    if (connection.closedAt === undefined) {
+      throw new Error(`${action} connection ${connection.path} has no closure timestamp`);
+    }
+    expect(connection.closedAt).toBeLessThanOrEqual(commitReturnedAt + KICK_BOUND_MS);
+    expect(connection.socket.readyState).toBe(WebSocket.CLOSED);
+  }
+}
+
 async function appendOwn(marker: string): Promise<void> {
   const document = requireDoc(friendOwn, ownNoteId);
   document.getText(TEXT_KEY).insert(document.getText(TEXT_KEY).length, ` ${marker}`);
@@ -583,41 +588,4 @@ function deferred<T>() {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function mailFiles(): Set<string> {
-  if (MAIL === undefined) throw new Error('KAPI_E2E_MAIL_DIR is required');
-  return new Set(readdirSync(MAIL));
-}
-
-async function emailCode(address: string, before: Set<string>): Promise<string> {
-  if (MAIL === undefined) throw new Error('KAPI_E2E_MAIL_DIR is required');
-  let code: string | undefined;
-  await waitFor(() => {
-    for (const name of readdirSync(MAIL)) {
-      if (before.has(name)) continue;
-      const message = readFileSync(`${MAIL}/${name}`, 'utf8');
-      if (!message.startsWith(`To: ${address}\n`)) continue;
-      code = /sign-in code is ([0-9]{6})/.exec(message)?.[1];
-      if (code !== undefined) return true;
-    }
-    return false;
-  }, `No sign-in email arrived for ${address}`, 2_000);
-  return code!;
-}
-
-function extract(input: string, pattern: RegExp, description: string): string {
-  const value = pattern.exec(input)?.[1];
-  if (value === undefined) throw new Error(`Could not find ${description}`);
-  return value;
-}
-
-function csrfFrom(html: string): string {
-  return extract(html, /<input type="hidden" name="csrf" value="([^"]+)">/, 'CSRF token');
-}
-
-function locationOf(response: Response): string {
-  const location = response.headers.get('location');
-  if (location === null) throw new Error('Expected a redirect Location header');
-  return location;
 }
