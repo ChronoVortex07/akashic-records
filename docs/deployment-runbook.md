@@ -170,6 +170,29 @@ owner-gated step in section C.
    `ok` before proceeding to the public-path checks in section D. Do not roll back to an image pair that is not
    schema-6-compatible.
 
+   **Milestone 3A roll:** back up before changing either image tag. Follow section F's backup rule: take a
+   SQLite-consistent copy of `akashic.db` and `blobs/` from the same point, exclude disposable `staging/`, back up
+   the stack configuration, and confirm the backup database's integrity check is `ok`. Before the roll, record
+   schema version 6 and the `kick_outbox` total, pending/done counts by kind, maximum id and `sqlite_sequence`
+   high-water mark; retain a private comparison of the rows, without putting target ids in public evidence. Also
+   record the ordered owned-vault ids returned to the owner and second test account by authenticated
+   `GET /v2/vaults` without a query.
+
+   Roll `knowledge-api` and `sync-server` from the same reviewed commit. API startup applies migration 0007: it
+   creates `vault_shares`, rebuilds `kick_outbox` to admit `user_vault`, carries every existing row and preserves
+   its AUTOINCREMENT high-water mark. After startup, confirm `database schema version 7`, `PRAGMA integrity_check`
+   and `PRAGMA foreign_key_check`, record the empty pre-sharing `vault_shares` count by status, and confirm every
+   pre-roll kick id is still present with the same kind and target. Pending kicks may acquire expected delivery
+   metadata after the services start; account for those updates rather than treating them as migration loss.
+   Confirm both services are healthy and both image tags match before the public-path checks in section D. Do not
+   roll back to an image pair that is not schema-7-compatible.
+
+   Milestone 3A requires **no gateway edit**: all sharing requests remain in the ordinary 64 KB handle. After the
+   roll, compare authenticated `GET /v2/vaults` without a query against the recorded owned-vault ids for both test
+   accounts; the owned set and order must be unchanged, and a shared vault must appear only with
+   `?include=shared`. Verify all nine new sharing routes return 401 `auth_missing` without a session as shown in
+   section D.
+
 5. Roll both images. Build and verify them from the worktree, update both staged tags to the same commit, validate
    all configuration before starting, then recreate the services. Python startup applies database migrations
    before accepting traffic and logs only the schema version. (If step 2 already built the images and set both
@@ -398,6 +421,9 @@ Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $S
    **Milestone 2B.2 requires no gateway edit:** both the new content-thumbnail route and the retained 2B.1 alias stay
    in the ordinary handle because the 49,152-byte PUT fits the existing 64 KB limit. Do not add a thumbnail matcher
    or change the existing piece-route exception.
+
+   **Milestone 3A also requires no gateway edit:** every sharing route stays in the ordinary 64 KB handle. Do not
+   add a sharing matcher or change either existing request-body limit.
    ```bash
    cd /srv/infra/gateway
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
@@ -451,6 +477,34 @@ curl -si "$LEGACY/healthz"                  # 200 while the Phase 0 compatibilit
 curl -s "$LEGACY/v1/capabilities"           # 401 auth_missing envelope
 read -rs T; curl -s -H "Authorization: Bearer $T" "$API/v1/capabilities"; unset T  # 200, your token_name
 ```
+
+After the owner-approved milestone 3A roll, and before publishing the beta, verify that the sharing routes reach
+the application and authenticate before parsing ids or bodies. Each request below must return the normal 401
+`auth_missing` envelope with `WWW-Authenticate: Bearer`; a gateway 404/413 or an application 404/422 is a failure.
+
+```bash
+API=https://api.chronovortex.dev/akashic-records
+ZERO_ID=00000000000000000000000000000000
+
+curl -si "$API/v2/vaults/$ZERO_ID/people"
+curl -si -X POST "$API/v2/vaults/$ZERO_ID/invitations"
+curl -si -X DELETE "$API/v2/vaults/$ZERO_ID/invitations/$ZERO_ID"
+curl -si -X PUT "$API/v2/vaults/$ZERO_ID/people/$ZERO_ID"
+curl -si -X DELETE "$API/v2/vaults/$ZERO_ID/people/$ZERO_ID"
+curl -si -X POST "$API/v2/vaults/$ZERO_ID/leave"
+curl -si "$API/v2/invitations"
+curl -si -X POST "$API/v2/invitations/$ZERO_ID/accept"
+curl -si -X POST "$API/v2/invitations/$ZERO_ID/decline"
+
+unset ZERO_ID
+```
+
+Using short-lived sessions for the owner and second test account, compare each account's ordered vault ids from
+authenticated `GET /v2/vaults` with its pre-roll record. Only owned vaults may be present. After the device check
+accepts a share, repeat the request for the second account: the default result must still contain only its owned
+vaults, while `GET /v2/vaults?include=shared` must add the active shared vault. Record only ids, counts, statuses and
+response sizes, never access tokens, email addresses, names or content. Put the sanitized schema, route and listing
+results in [test-matrix.md](test-matrix.md) §9.
 
 After the owner-approved 2B.2 roll, and before publishing the beta, verify the new content-thumbnail route and the
 retained 2B.1 version alias through the public path. Use a disposable owner-controlled file version that does not
@@ -532,6 +586,8 @@ scripts/release.sh --beta 0.4.0-beta.1
 scripts/release.sh --beta 0.4.0-beta.2
 # Milestone 2B.2 controller step only after final review, merge, approved schema-6 rollout, and §8 deployment checks:
 scripts/release.sh --beta 0.4.0-beta.3
+# Milestone 3A controller step only after final review, merge, approved schema-7 rollout, and §9 device checks:
+scripts/release.sh --beta 0.5.0-beta.1
 ```
 
 The tag triggers `.github/workflows/release.yml`. It verifies the tag equals `manifest.json`'s version, runs lint

@@ -277,3 +277,29 @@ another file is already transferring waits until that transfer ends before it is
 are queued before transfer begins and can all be announced first. This is the deliberate exception to "announce as
 soon as queued" and preserves the design's memory anti-goal.
 
+## ADR-017 — Milestone 3A whole-vault sharing (2026-12-06)
+
+Whole vaults are shared through invitations and durable `vault_shares` rows. Invitations match only the normalized
+primary `users.email`, never an email on `identities`; an invitation does not bypass account activation. Owners and
+managers can grant viewer, editor or manager access, while the owner cannot be changed or removed. Existing clients
+remain compatible: API v2 revision 5 is additive, `VaultInfo` gains `owner_name`, and `GET /v2/vaults` continues to
+list only owned vaults unless the caller explicitly requests `include=shared`.
+
+Every active-share role change, removal or leave queues a `user_vault` kick for that user and vault in the same
+transaction. Unlike session, user and node kicks, a `user_vault` kick installs no denial window: admission and
+renewal immediately re-check Python's authoritative policy, so an upgrade can reconnect without waiting. A feed
+close with 4401 on a shared binding goes through the binding's access monitor before session sign-out is considered;
+owned bindings retain the existing sign-out behaviour.
+
+Viewer protection is one policy across every disk-to-Yjs path, including vault events, startup reconciliation,
+creation replay and atomic write-back races. A viewer's local changes never enter Yjs or upload. They are moved to a
+binding-specific, local-only `Unsynced changes` folder and the synced version is restored. Nothing under that folder
+is created on the server. Plugin file menus and commands hide write actions for viewers, and the same policy still
+undoes and rescues writes initiated through Obsidian core actions or outside Obsidian.
+
+On downgrade or access loss, preserving data wins over avoiding harmless duplicates: recovery may leave an extra
+rescue copy of content that was already synced. The access-loss notice is persisted and is **at most once per
+binding**; a crash between recording and displaying it may omit the notice, but cleanup resumes and the unbound
+state remains visible. Removal or leave trashes synced local files, retains rescue copies, and unbinds. Copies
+already present on another person's device cannot be recalled.
+

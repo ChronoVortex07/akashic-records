@@ -20,6 +20,9 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
   In 2B.1, it also stores device-made attachment thumbnails as opaque blobs.
 - **The operator can read server-side notes and attachments.** Akashic Records is not end-to-end encrypted.
   Whoever operates the server can read every note and attachment version stored there.
+- **Whole-vault sharing uses the owner's storage.** Notes, attachments and thumbnails added to a shared vault count
+  against that vault owner's storage quota, including bytes added by another member. Copies already on someone's
+  device can't be recalled.
 - **What syncs in milestone 2B.** Markdown (`.md`) notes sync live; every other vault file syncs as a whole-file
   attachment up to the operator's limit (256 MiB by default). On phones and tablets, attachments above 20 MiB by
   default download only when requested. In 2B.1, those not-yet-downloaded attachments occupy their real paths as
