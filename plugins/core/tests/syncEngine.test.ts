@@ -111,6 +111,50 @@ describe('SyncEngine lifecycle', () => {
       .toEqual(['private modification', 'private recreation']);
   });
 
+  it('queued rescue renames remain excluded from startup adoption after restart', async () => {
+    const f = await makeFixture();
+    const shared = { ...binding(f.server), role: 'editor' as const, rescueFolder: 'Unsynced changes' };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Unsynced changes/private.bin', 'private attachment');
+    await f.engine.start(shared);
+    const operations = vi.spyOn(f.api, 'applyOps');
+    const release = deferred<void>();
+    const admit = f.engine.roleGate!.admit.bind(f.engine.roleGate!);
+    vi.spyOn(f.engine.roleGate!, 'admit').mockImplementationOnce(async (change) => {
+      await release.promise;
+      return admit(change);
+    });
+    await f.vault.rename('Unsynced changes', 'Temp');
+    f.vault.emit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Temp', kind: 'folder' });
+    await f.vault.rename('Temp', 'Published');
+    f.vault.emit({ type: 'rename', oldPath: 'Temp', path: 'Published', kind: 'folder' });
+    release.resolve();
+    await f.engine.onResume();
+    await f.engine.stop();
+    await f.engine.start((await f.store.getBinding())!);
+    expect(operations).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect((await f.store.nodes()).map((node) => node.path)).toEqual(['Note.md']);
+    expect(await f.vault.readText('Unsynced changes/private.bin')).toBe('private attachment');
+    expect(await f.vault.pathExists('Published')).toBe(false);
+  });
+
+  it('viewer startup replays pending local creation without ingesting private text', async () => {
+    const f = await makeFixture();
+    await f.vault.writeText('Note.md', 'private creation');
+    await putNote(f.store, f.vault); // Matching metadata makes the durable hook the only ingestion path.
+    await f.store.mutate({ putPendingHooks: [{ kind: 'noteCreatedLocally', nodeId: NOTE_ID }] });
+    expect(await f.store.updates(NOTE_ID)).toEqual([]);
+    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    expect(await f.store.pendingHooks()).toEqual([]);
+    expect(f.engine.ydoc(NOTE_ID)!.getText('content').toString()).toBe('hello');
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('private creation');
+  });
+
   it('viewer thumbnail posting is refused even for previously queued preview work', async () => {
     const f = await makeFixture();
     await f.engine.start({ ...binding(f.server), role: 'editor' });

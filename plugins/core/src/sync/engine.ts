@@ -171,7 +171,7 @@ export class SyncEngine {
   }
 
   isReadOnly(path: string): boolean {
-    return (this.roleGate?.role() ?? this.binding?.role) === 'viewer'
+    return this.binding !== null && (this.roleGate?.role() ?? this.binding.role) === 'viewer'
       && !this.roleGate?.isRescuePath(path);
   }
 
@@ -215,6 +215,7 @@ export class SyncEngine {
     this.quiesceComponents();
     return this.enqueueLifecycle(async () => {
       await this.stopComponents();
+      this.roleGate = null;
       this.storageError = null;
       this.filesStartError = null;
       await this.refreshStatus('signed-out');

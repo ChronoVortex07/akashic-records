@@ -267,7 +267,9 @@ export class DocManager implements DocHooks {
       if ((await this.store.updates(nodeId)).length > 0) return;
       const current = await this.note(nodeId);
       if (current === null || await this.adapter.stat(current.path) === null) return;
-      this.applyDiskText(state, await this.adapter.readText(current.path));
+      const text = await this.adapter.readText(current.path);
+      if (await this.preserveViewerText(state, current, text)) return;
+      this.applyDiskText(state, text);
       await this.awaitDurable(state);
       await this.compactStable(state);
       const latest = await this.note(nodeId);
@@ -426,21 +428,7 @@ export class DocManager implements DocHooks {
       let recoveredRevocation = false;
       const currentNode = await this.note(nodeId);
       if (currentNode === null || currentNode.syncedSha256 === hash) return;
-      if (this.roleGate?.role() === 'viewer') {
-        let rescued: string | undefined;
-        if (state.needsServerDiskBaseline || text !== state.document.getText(TEXT_KEY).toJSON()
-          && text !== state.diskDocument.getText(TEXT_KEY).toJSON()) {
-          await this.roleGate.rescue(currentNode.path, text);
-          rescued = text;
-        }
-        if (state.needsServerDiskBaseline) {
-          await this.connect(state);
-          await this.awaitDurable(state);
-          await this.alignDiskBaseline(state);
-        }
-        await this.performWriteBack(state, rescued);
-        return;
-      }
+      if (await this.preserveViewerText(state, currentNode, text)) return;
       if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash)) return;
       if (this.isRevoked(nodeId)) {
         if (!await this.refreshRevocation(nodeId)) {
@@ -548,6 +536,24 @@ export class DocManager implements DocHooks {
         this.setStatus(state, 'live');
       }
     }
+  }
+
+  /** All asynchronous disk ingestion, including durable creation-hook replay, uses this policy. */
+  private async preserveViewerText(state: ManagedDoc, node: LocalNode, text: string): Promise<boolean> {
+    if (this.roleGate?.role() !== 'viewer') return false;
+    let rescued: string | undefined;
+    if (state.needsServerDiskBaseline || text !== state.document.getText(TEXT_KEY).toJSON()
+      && text !== state.diskDocument.getText(TEXT_KEY).toJSON()) {
+      await this.roleGate.rescue(node.path, text);
+      rescued = text;
+    }
+    if (state.needsServerDiskBaseline) {
+      await this.connect(state);
+      await this.awaitDurable(state);
+      await this.alignDiskBaseline(state);
+    }
+    await this.performWriteBack(state, rescued);
+    return true;
   }
 
   private async performWriteBack(state: ManagedDoc, rescued?: string, restoring = false): Promise<void> {

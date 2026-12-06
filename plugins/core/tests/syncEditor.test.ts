@@ -80,6 +80,30 @@ describe('syncEditorExtension', () => {
     expect(f.engine.attach).toHaveBeenCalledOnce();
     view.destroy();
   });
+
+  it.each(['stop', 'clearBinding'] as const)('viewer editor becomes editable in place after %s', async (action) => {
+    const server = await makeServer('hello');
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault);
+    const engine = makeEngine(server, store, vault);
+    runningEngines.push(engine);
+    await engine.start({ ...binding(server), role: 'viewer' });
+    const view = editorView('hello', engine);
+    try {
+      await waitFor(() => engine.awareness(NOTE_ID)?.getLocalState()?.user !== undefined, 'viewer did not bind');
+      expect(view.state.readOnly).toBe(true);
+      expect(view.state.facet(EditorView.editable)).toBe(false);
+      await engine[action]();
+      expect(view.state.readOnly).toBe(false);
+      expect(view.state.facet(EditorView.editable)).toBe(true);
+      expect(engine.isReadOnly('Note.md')).toBe(false);
+      expect(engine.roleGate).toBeNull();
+      view.dispatch({ changes: { from: 5, insert: ' local' }, userEvent: 'input.type' });
+      expect(view.state.doc.toString()).toBe('hello local');
+      expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello');
+    } finally { view.destroy(); }
+  });
   it('binding an editor whose text differs from Y applies one minimal change, not a full replace', async () => {
     const fixture = fakeEditorEngine('hello brave world');
     const changes: Array<{ from: number; to: number; insert: string }> = [];

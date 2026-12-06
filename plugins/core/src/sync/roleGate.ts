@@ -23,6 +23,17 @@ interface Receipt {
   stat?: Promise<{ mtime: number; size: number } | null>;
 }
 
+interface RescueEntry {
+  path: string;
+  original: string;
+}
+
+interface RescueEvent {
+  source: boolean;
+  destination: boolean;
+  moved: RescueEntry[];
+}
+
 export function chooseRescueFolder(rootNames: string[]): string {
   const occupied = new Set(rootNames.map(nameKey));
   for (let ordinal = 0; ; ordinal++) {
@@ -42,6 +53,8 @@ export class RoleGate {
   private readonly vaultListeners = new Set<(change: LocalChange) => void>();
   private readonly ownEvents = new WeakMap<LocalChange, Receipt | null>();
   private readonly ownText = new Map<string, string>();
+  private readonly rescueEntries = new Set<RescueEntry>();
+  private readonly rescueEvents = new WeakMap<LocalChange, RescueEvent>();
   private readonly offVault: () => void;
   private rescueTail: Promise<unknown> = Promise.resolve();
 
@@ -52,6 +65,9 @@ export class RoleGate {
       if (receipt !== undefined) this.forget(receipt);
       else this.ownText.delete(change.path);
       this.ownEvents.set(change, receipt ?? null);
+      // Capture provenance synchronously, before the engine queues admission. Later
+      // renames update these same entries even when the intermediate paths are gone.
+      if (receipt === undefined) this.captureRescueEvent(change);
       for (const listener of this.vaultListeners) listener(change);
     });
     const overrides: Partial<VaultAdapter> = {
@@ -137,6 +153,11 @@ export class RoleGate {
   }
   rescueFolder(): string { return this.binding?.rescueFolder ?? 'Unsynced changes'; }
   isRescuePath(path: string): boolean {
+    return this.shared && (this.isRecordedRescuePath(path)
+      || [...this.rescueEntries].some((entry) => within(path, entry.path)));
+  }
+
+  private isRecordedRescuePath(path: string): boolean {
     const root = nameKey(path.split('/')[0] ?? '');
     const move = this.binding?.rescueFolderMove;
     return this.shared && [this.rescueFolder(), ...(move === undefined ? [] : [move.from, move.to])]
@@ -146,13 +167,9 @@ export class RoleGate {
   async admit(change: LocalChange): Promise<'pass' | 'handled'> {
     if (!this.shared) return 'pass';
     if (await this.consumeOwnChange(change)) return 'handled';
-    if (change.type === 'rename' && this.isRescuePath(change.oldPath)) {
-      if (await this.adapter.pathExists(change.path)) {
-        if (await this.adapter.pathExists(change.oldPath)) await this.preserve(change.path);
-        else await this.adapter.rename(change.path, change.oldPath);
-      }
-      return 'handled';
-    }
+    const rescue = this.rescueEvents.get(change) ?? this.captureRescueEvent(change);
+    for (const entry of rescue.moved) await this.restoreRescueEntry(entry);
+    if (rescue.source) return 'handled';
     const node = this.at(change.type === 'rename' ? change.oldPath : change.path);
     if (this.role() === 'viewer' && change.type === 'rename' && node !== undefined) {
       if (await this.adapter.pathExists(change.path)) {
@@ -161,7 +178,7 @@ export class RoleGate {
       }
       return 'handled';
     }
-    if (this.isRescuePath(change.path)) {
+    if (rescue.destination || this.isRescuePath(change.path)) {
       if (change.type === 'rename' && !this.isRescuePath(change.oldPath)) {
         if (node !== undefined) await this.restore(node);
       }
@@ -180,6 +197,46 @@ export class RoleGate {
       if (node !== undefined) await this.restore(node);
     }
     return 'handled';
+  }
+
+  private captureRescueEvent(change: LocalChange): RescueEvent {
+    const event: RescueEvent = { source: false, destination: this.isRescuePath(change.path), moved: [] };
+    if (this.shared && change.type === 'rename') {
+      event.source = this.isRescuePath(change.oldPath);
+      const parent = [...this.rescueEntries].find((entry) => within(change.oldPath, entry.path));
+      const original = parent === undefined ? change.oldPath
+        : parent.original + change.oldPath.slice(parent.path.length);
+      const wholeEntry = [...this.rescueEntries].some((entry) => nameKey(entry.path) === nameKey(change.oldPath));
+      for (const entry of this.rescueEntries) {
+        if (!within(entry.path, change.oldPath)) continue;
+        entry.path = change.path + entry.path.slice(change.oldPath.length);
+        event.moved.push(entry);
+      }
+      if (event.source && !wholeEntry) {
+        const entry = { path: change.path, original };
+        this.rescueEntries.add(entry);
+        event.moved.push(entry);
+      }
+    }
+    this.rescueEvents.set(change, event);
+    return event;
+  }
+
+  private async restoreRescueEntry(entry: RescueEntry): Promise<void> {
+    if (!this.rescueEntries.has(entry)) return;
+    if (!this.isRecordedRescuePath(entry.path) && await this.adapter.pathExists(entry.path)) {
+      const from = entry.path;
+      // A remote collision may have relocated the canonical rescue root meanwhile.
+      const originalRoot = entry.original.split('/')[0]!;
+      const to = this.rescueFolder() + entry.original.slice(originalRoot.length);
+      let destination = to;
+      if (await this.adapter.pathExists(to)) destination = await this.preserve(from);
+      else await this.adapter.rename(from, to);
+      for (const child of this.rescueEntries) {
+        if (within(child.path, from)) child.path = destination + child.path.slice(from.length);
+      }
+    }
+    this.rescueEntries.delete(entry);
   }
 
   rescue(path: string, bytes: Uint8Array | string): Promise<string> {
@@ -323,4 +380,10 @@ export class RoleGate {
       || entry.type === 'delete' && change.type === 'delete'
       || entry.type === 'rename' && change.type === 'rename' && entry.oldPath === change.oldPath);
   }
+}
+
+function within(path: string, parent: string): boolean {
+  const key = nameKey(path);
+  const root = nameKey(parent);
+  return key === root || key.startsWith(`${root}/`);
 }

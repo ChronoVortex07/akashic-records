@@ -1,6 +1,7 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { LocalChange } from '../src/sync/adapter';
 import { RoleGate, chooseRescueFolder } from '../src/sync/roleGate';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
@@ -138,6 +139,56 @@ describe('RoleGate', () => {
     await f.gate.admit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Publish', kind: 'folder' });
     expect(await f.vault.pathExists('Publish')).toBe(false);
     expect(await f.vault.pathExists('Unsynced changes')).toBe(true);
+  });
+
+  it.each<{ name: string; moves: Array<[string, string]> }>([
+    { name: 'root chain', moves: [['Unsynced changes', 'Temp'], ['Temp', 'Published']] },
+    { name: 'ancestor move', moves: [['Unsynced changes/private.bin', 'Temp/private.bin'], ['Temp', 'Published'],
+      ['Published/private.bin', 'Public.bin']] },
+    { name: 'split child', moves: [['Unsynced changes', 'Temp'], ['Temp/private.bin', 'Private.bin'],
+      ['Private.bin', 'Public.bin'], ['Temp', 'Published']] },
+    { name: 'return and leave', moves: [['Unsynced changes', 'Temp'], ['Temp', 'Unsynced changes'],
+      ['Unsynced changes', 'Published']] },
+    { name: 'nested return and split', moves: [['Unsynced changes', 'Temp'], ['Temp/private.bin', 'Private.bin'],
+      ['Private.bin', 'Temp/dir/renamed.bin'], ['Temp/other.bin', 'Temp/dir/other.bin'],
+      ['Temp/dir', 'Published']] },
+  ])('keeps rescue provenance through queued rename sequence: $name', async ({ moves }) => {
+    const f = await fixture('editor');
+    await f.vault.writeText('Unsynced changes/private.bin', 'private attachment');
+    await f.vault.writeText('Unsynced changes/other.bin', 'another private attachment');
+    const queued: LocalChange[] = [];
+    f.gate.adapter.onChange((change) => queued.push(change));
+    for (const [oldPath, path] of moves) {
+      await f.vault.rename(oldPath, path);
+      f.vault.emit({ type: 'rename', oldPath, path,
+        kind: oldPath.endsWith('.bin') ? 'file' : 'folder' });
+    }
+    for (const entry of (await f.vault.list()).filter((entry) => entry.path.endsWith('.bin'))) {
+      expect(f.gate.isRescuePath(entry.path)).toBe(true);
+    }
+    for (const change of queued) await f.gate.admit(change);
+    const files = (await f.vault.list()).filter((entry) => entry.path.endsWith('.bin'));
+    expect(files).toHaveLength(2);
+    expect(files.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
+    expect((await Promise.all(files.map((entry) => f.vault.readText(entry.path)))).sort())
+      .toEqual(['another private attachment', 'private attachment']);
+  });
+
+  it('queued rescue renames do not capture an unrelated entry reusing an intermediate path', async () => {
+    const f = await fixture('editor');
+    await f.vault.writeText('Unsynced changes/private.bin', 'private');
+    const queued: LocalChange[] = [];
+    f.gate.adapter.onChange((change) => queued.push(change));
+    await f.vault.rename('Unsynced changes', 'Temp');
+    f.vault.emit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Temp', kind: 'folder' });
+    await f.vault.rename('Temp', 'Published');
+    f.vault.emit({ type: 'rename', oldPath: 'Temp', path: 'Published', kind: 'folder' });
+    await f.vault.writeText('Temp/public.bin', 'public');
+    expect(f.gate.isRescuePath('Temp/public.bin')).toBe(false);
+    for (const change of queued) expect(await f.gate.admit(change)).toBe('handled');
+    expect(await f.vault.readText('Temp/public.bin')).toBe('public');
+    expect(await f.gate.admit({ type: 'create', path: 'Temp/public.bin', kind: 'file' })).toBe('pass');
+    expect(await f.vault.readText('Unsynced changes/private.bin')).toBe('private');
   });
 
   it('viewer deletion of a folder restores its descendants', async () => {

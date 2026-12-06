@@ -64,6 +64,23 @@ describe('DocManager', () => {
     expect(await f.vault.readText(copies[0]!.path)).toBe('private startup');
   });
 
+  it('viewer local creation replay with no stored updates preserves text and leaves Yjs unchanged', async () => {
+    const f = await viewerFixture();
+    f.server.kapi.documents.set(NOTE_ID, encodedText(''));
+    await f.vault.writeText('Note.md', 'private creation');
+    await putNote(f.store, f.vault, NOTE_ID, 'Note.md');
+    expect(await f.store.updates(NOTE_ID)).toEqual([]);
+    const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
+    await manager.noteCreatedLocally(NOTE_ID);
+    expect(Y.encodeStateAsUpdate(manager.ydoc(NOTE_ID)!)).toEqual(encodedText(''));
+    expect(await f.store.updates(NOTE_ID)).toEqual([]);
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('');
+    expect(await f.vault.readText('Note.md')).toBe('');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('private creation');
+  });
+
   it('viewer write-back rescues racing disk text before restoring synced Yjs text', async () => {
     const f = await viewerFixture();
     const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);

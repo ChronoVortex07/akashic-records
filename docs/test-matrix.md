@@ -5,6 +5,28 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 5, fix round 1 (2026-12-06): all three review findings are fixed.
+The final covering plugin suites passed **391 tests** (0 failed, 0 skipped).
+`ch run "scripts/plugin.sh check"` ran once and passed lint, all typechecks,
+build/package/release checks and **1,274 tests** (0 failed, 38 existing live-service
+tests skipped): shared 55, sync-server 70, plugin 1,149. Coverage includes rescue
+provenance captured before queued rename admission, startup adoption after restart,
+durable creation-hook replay with no stored updates, and existing viewer editors
+becoming editable after both stop and turn-off (`clearBinding`). Exact commands,
+pass/fail output and the unchanged UI scope concern are appended to
+[the Task 5 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-5-report.md#fix-round-1).
+
+All four mutations below were detected. Each source file was restored from
+`/tmp/akashic-task5-fix1-originals` and verified byte-for-byte with `cmp` before
+the final covering suites and full check. No mutation remains.
+
+| Fix round 1 control disabled | Failing regression | Mutation result |
+|---|---|---|
+| Rescue provenance capture when an event arrives | `queued rescue renames remain excluded from startup adoption after restart` | 1 failed; startup submitted creates for `Published` and its rescued attachment |
+| Viewer policy in `noteCreatedLocally` | `viewer local creation replay with no stored updates preserves text and leaves Yjs unchanged`; `viewer startup replays pending local creation without ingesting private text` | 2 failed; private disk text changed Yjs |
+| Reset of viewer policy on unbinding | `viewer editor becomes editable in place after stop`; `viewer editor becomes editable in place after clearBinding` | 2 failed; the existing CodeMirror editor remained read-only |
+| S11 rescue-path upload refusal (brief-required repeat) | `the single upload entry refuses rescue paths including resumed transfers after upgrade` | 1 failed; two forbidden upload starts |
+
 Milestone 3A Task 5 (2026-12-06): `ch run "scripts/plugin.sh check"` passed lint,
 all typechecks, builds, package/release checks and **1,263 tests** (0 failed,
 38 existing live-service tests skipped): shared 55, sync-server 70, plugin 1,138.
