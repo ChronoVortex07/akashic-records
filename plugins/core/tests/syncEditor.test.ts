@@ -379,7 +379,8 @@ class FeedSocket implements WebSocketLike {
 
 function makeEngine(server: TestServer, store: LocalStore, vault: MemoryVault): SyncEngine {
   return new SyncEngine({
-    api: apiFor(server),
+    api: { ...apiFor(server), listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault',
+      role: (await store.getBinding())?.role ?? 'owner', ownerName: 'Alex' }] }) },
     store,
     adapter: vault,
     deviceName: 'Laptop',
@@ -401,6 +402,7 @@ function makeEngine(server: TestServer, store: LocalStore, vault: MemoryVault): 
 function apiFor(server: TestServer): SyncEngineApi {
   const treeNode = nodeView();
   return {
+    listVaults: async () => ({ vaults: [] }),
     capabilities: async () => capabilities(server.url),
     getTree: async () => ({ seq: 0, nodes: [treeNode] }),
     applyOps: async (_vaultId: string, operations: TreeOp[]) => ({

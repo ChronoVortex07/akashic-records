@@ -1,7 +1,7 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { startTestServer, type TestServer } from '@akashic-records/sync-server/testing';
 import { IDBFactory } from 'fake-indexeddb';
-import { Platform } from 'obsidian';
+import { Notice, Platform } from 'obsidian';
 import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,6 +14,7 @@ import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engi
 import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
+import { RoleGate } from '../src/sync/roleGate';
 import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
 import { TreeSync } from '../src/sync/tree';
@@ -42,6 +43,293 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('shared feed 4401 role changes reconnect without spending the signed-out allowance', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const refresh = vi.spyOn(f.api, 'onUnauthorized');
+    const list = vi.spyOn(f.api, 'listVaults');
+    for (const role of ['manager', 'editor', 'manager'] as const) {
+      list.mockResolvedValue({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex' }] });
+      const count = f.feedSockets.length;
+      f.feedSockets.at(-1)!.serverClose(4401);
+      await waitFor(() => f.feedSockets.length > count, 'shared feed did not reconnect');
+      await f.engine.accessSettled;
+      expect((await f.store.getBinding())?.role).toBe(role);
+      expect(f.engine.getStatus().state).not.toBe('signed-out');
+    }
+    expect(refresh).not.toHaveBeenCalled();
+    expect(list.mock.calls.every(([options]) => options?.includeShared === true)).toBe(true);
+  });
+
+  it('upgrade switches editors to editable and reconnects edit passes', async () => {
+    const f = await makeFixture({ openPaths: ['Note.md'] });
+    await f.engine.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+    await f.engine.attach(NOTE_ID, 'live');
+    const passes = vi.spyOn(f.api, 'issuePasses');
+    const sockets = f.docSockets.length;
+    expect(f.engine.isReadOnly('Note.md')).toBe(true);
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    await f.engine.accessMonitor!.check('kick');
+    await f.engine.accessSettled;
+    expect(f.engine.isReadOnly('Note.md')).toBe(false);
+    expect(f.docSockets.length).toBeGreaterThan(sockets);
+    expect(passes).toHaveBeenCalledWith([NOTE_ID]);
+    const doc = await f.engine.attach(NOTE_ID, 'live');
+    doc.getText('content').insert(5, ' editable');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'hello editable', 'upgraded edit did not sync');
+  });
+
+  it('downgrade with queued edits on several nodes rescues each one', async () => {
+    const f = await makeFixture();
+    const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Note.md', 'offline note');
+    await putFile(f.store, f.vault);
+    await f.vault.writeText('New.md', 'offline creation');
+    const id = 'c'.repeat(32);
+    await f.store.mutate({ putNodes: [{ id, name: 'New.md', path: 'New.md', parentId: null,
+      kind: 'note', revision: 1, syncedSha256: null, mtime: 0, size: 16 }],
+      enqueueOps: [{ op_id: 'd'.repeat(32), type: 'create', node_id: id, parent_id: null,
+        name: 'New.md', kind: 'note' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    const apply = vi.spyOn(f.api, 'applyOps');
+    await f.engine.start(shared);
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const texts = await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))));
+    expect(texts).toEqual(expect.arrayContaining(['offline note', 'offline creation', 'local attachment']));
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    expect(await f.store.queued()).toEqual([]);
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.engine.isReadOnly('Note.md')).toBe(true);
+  });
+
+  it.each(['kick', 'left'] as const)('removal trashes synced files, keeps the rescue folder and unbinds (%s)', async (reason) => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.vault.writeText('Unsynced changes/keep.md', 'private');
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const noticeStart = messages.length;
+    f.api.listVaults = async () => ({ vaults: [] });
+    const monitor = f.engine.accessMonitor!;
+    await monitor.check(reason);
+    await f.engine.accessSettled;
+    await monitor.check('refusal');
+    expect(await f.store.getBinding()).toBeNull();
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect(f.vault.calls).toContainEqual({ method: 'trash', path: 'Note.md' });
+    expect(await f.vault.readText('Unsynced changes/keep.md')).toBe('private');
+    expect(f.engine.getStatus().state).toBe('off');
+    expect(messages.slice(noticeStart).filter((message) => message === (reason === 'left'
+      ? 'You left Test vault' : 'Alex stopped sharing Test vault with you'))).toHaveLength(1);
+  });
+
+  it('an offline device takes the access-lost path on its next contact without a refusal loop', async () => {
+    const f = await makeFixture();
+    const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Note.md', 'offline private edit');
+    const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
+    const feed = vi.spyOn(f.api, 'getFeed');
+    const operations = vi.spyOn(f.api, 'applyOps');
+    await f.engine.start(shared);
+    await f.engine.accessSettled;
+    expect(await f.store.getBinding()).toBeNull();
+    expect(listing).toHaveBeenCalledOnce();
+    expect(feed).not.toHaveBeenCalled();
+    expect(operations).not.toHaveBeenCalled();
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file');
+    expect(copies.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('offline private edit');
+    expect(f.engine.getStatus().state).toBe('off');
+  });
+
+  it('shared 4401 with an invalid session signs out without trashing or unbinding', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor' });
+    f.api.listVaults = async () => { throw new SyncApiError('auth', 'invalid session'); };
+    f.feedSockets.at(-1)!.serverClose(4401);
+    await waitFor(() => f.engine.getStatus().state === 'signed-out', 'session did not sign out');
+    expect(await f.store.getBinding()).not.toBeNull();
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    expect(f.vault.calls.some((call) => call.method === 'trash')).toBe(false);
+  });
+
+  it('live downgrade rescues every disconnected editor and never replays refused text after upgrade', async () => {
+    const second = 'e'.repeat(32);
+    const f = await makeFixture({ openPaths: ['Note.md', 'Second.md'] });
+    const initial = new Y.Doc();
+    initial.getText('content').insert(0, 'second');
+    f.server.kapi.documents.set(second, Y.encodeStateAsUpdate(initial));
+    initial.destroy();
+    await f.vault.writeText('Second.md', 'second');
+    await f.store.mutate({ putNodes: [{ ...(await f.store.nodes())[0]!, id: second,
+      path: 'Second.md', name: 'Second.md', syncedSha256: await sha256('second'), size: 6 }] });
+    f.api.getTree = async () => ({ seq: 0, nodes: [{ ...nodeView(), text_sha256: await sha256('hello') },
+      { ...nodeView(), id: second, name: 'Second.md', text_sha256: await sha256('second') }] });
+    let role: 'editor' | 'viewer' = 'editor';
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex' }] });
+    f.api.issuePasses = async (ids) => ({ passes: ids.map((id) => {
+      const mode = role === 'viewer' ? 'read' as const : 'edit' as const;
+      const now = Math.floor(Date.now() / 1000);
+      return { node_id: id, mode, expires_in: 300, pass: f.server.keys.mintPass({ sub: USER_ID,
+        sid: SESSION_ID, doc: id, mode, iat: now, exp: now + 300 }) };
+    }) });
+    await f.engine.start({ ...binding(f.server), role, ownerName: 'Alex' });
+    const firstDoc = await f.engine.attach(NOTE_ID, 'live');
+    const secondDoc = await f.engine.attach(second, 'live');
+    for (const socket of f.docSockets) socket.disconnect();
+    firstDoc.getText('content').insert(5, ' private first');
+    secondDoc.getText('content').insert(6, ' private second');
+    role = 'viewer';
+    f.feedSockets.at(-1)!.serverClose(4401);
+    await waitFor(() => f.engine.roleGate?.role() === 'viewer', 'downgrade was not read');
+    await f.engine.accessSettled;
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const texts = await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))));
+    expect(texts).toContain('hello private first');
+    expect(texts).toContain('second private second');
+    expect(f.engine.isReadOnly('Note.md')).toBe(true);
+    expect(f.server.liveText(NOTE_ID)).toBe('hello');
+    expect(f.server.liveText(second)).toBe('second');
+    expect(f.server.kapi.validations.slice(-2).every((pass) => pass.mode === 'read')).toBe(true);
+    role = 'editor';
+    await f.engine.accessMonitor!.check('kick');
+    await f.engine.accessSettled;
+    expect(f.server.liveText(NOTE_ID)).toBe('hello');
+    expect(f.server.liveText(second)).toBe('second');
+  });
+
+  it('a shared document user_vault 4403 renews access without a permanent revoked error', async () => {
+    const f = await makeFixture({ openPaths: ['Note.md'] });
+    f.server.kapi.vaults.set(NOTE_ID, VAULT_ID);
+    await f.engine.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+    await f.engine.attach(NOTE_ID, 'live');
+    const passes = vi.spyOn(f.api, 'issuePasses');
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    await f.server.kick('user_vault', `${USER_ID}:${VAULT_ID}`);
+    await waitFor(() => f.engine.roleGate?.role() === 'editor', 'document kick did not check access');
+    await f.engine.accessSettled;
+    expect(f.engine.getStatus().documentFailures).toEqual([]);
+    expect(passes).toHaveBeenCalledWith([NOTE_ID]);
+    const doc = await f.engine.attach(NOTE_ID, 'live');
+    doc.getText('content').insert(5, ' after kick');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'hello after kick', 'document did not reconnect');
+  });
+
+  it('tree not_found refusal checks access before recreating a renamed shared node', async () => {
+    const f = await makeFixture({ applyOps: async (_server, _vault, ops) => ({
+      results: ops.map((op) => ({ op_id: op.op_id, status: 'not_found', node: null })) }) });
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
+    const operations = vi.spyOn(f.api, 'applyOps');
+    await f.vault.rename('Note.md', 'Renamed.md');
+    f.vault.emit({ type: 'rename', oldPath: 'Note.md', path: 'Renamed.md', kind: 'file' });
+    await waitForAsync(async () => await f.store.getBinding() === null, 'refusal did not unbind');
+    await f.engine.accessSettled;
+    expect(listing).toHaveBeenCalledOnce();
+    expect(operations).toHaveBeenCalledOnce();
+    expect(f.engine.getStatus().state).toBe('off');
+  });
+
+  it('attachment not_found refusal stops retries and takes the access-lost path', async () => {
+    const f = await makeFixture({ getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }) });
+    await putFile(f.store, f.vault);
+    f.api.startUpload = vi.fn(async () => {
+      f.api.listVaults = async () => ({ vaults: [] });
+      throw new SyncApiError('not_found', 'not found');
+    });
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await waitForAsync(async () => await f.store.getBinding() === null, 'upload refusal did not unbind');
+    await f.engine.accessSettled;
+    expect(f.api.startUpload).toHaveBeenCalledOnce();
+    expect(f.engine.getStatus().state).toBe('off');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && entry.path.startsWith('Unsynced changes/'));
+    expect(await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))))).toContain('local attachment');
+  });
+
+  it('an interrupted downgrade resumes rescue before any queued edits can replay', async () => {
+    const f = await makeFixture();
+    const shared = { ...binding(f.server), role: 'editor' as const };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Note.md', 'interrupted private edit');
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    const preserve = vi.spyOn(RoleGate.prototype, 'preserve').mockRejectedValueOnce(new Error('disk unavailable'));
+    await expect(f.engine.start(shared)).rejects.toThrow('disk unavailable');
+    expect((await f.store.getBinding())?.accessReset).toBe(true);
+    expect(await f.vault.readText('Note.md')).toBe('interrupted private edit');
+    preserve.mockRestore();
+    await f.engine.start((await f.store.getBinding())!);
+    expect((await f.store.getBinding())?.accessReset).toBeUndefined();
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('interrupted private edit');
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+  });
+
+  it('interrupted access loss resumes trash and unbinding without a second loss notice', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+    const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
+    const trash = vi.spyOn(f.vault, 'trash').mockRejectedValueOnce(new Error('trash unavailable'));
+    await f.engine.accessMonitor!.check('kick');
+    await expect(f.engine.accessSettled).rejects.toThrow('trash unavailable');
+    expect((await f.store.getBinding())?.accessLost).toBe('removed');
+    trash.mockRestore();
+    await f.engine.onResume();
+    await f.engine.accessSettled;
+    expect(await f.store.getBinding()).toBeNull();
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect(listing).toHaveBeenCalledOnce();
+    expect(messages.slice(before).filter((message) => message === 'Alex stopped sharing Test vault with you')).toHaveLength(1);
+  });
+
+  it('a startup tree refusal rechecks a removal that raced the initial listing', async () => {
+    const f = await makeFixture();
+    f.api.getTree = async () => {
+      f.api.listVaults = async () => ({ vaults: [] });
+      throw new SyncApiError('not_found', 'not found');
+    };
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.engine.accessSettled;
+    expect(await f.store.getBinding()).toBeNull();
+    expect(f.engine.getStatus().state).toBe('off');
+  });
+
+  it('an in-memory edit survives both append failure and a failed first rescue', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval });
+    let failAppend = false;
+    const f = await makeFixture({ wrapStore: (durable) => new Proxy(durable, {
+      get(target, property, receiver) {
+        if (property === 'appendUpdate') return async (id: string, update: Uint8Array) => {
+          if (failAppend) throw new Error('append failed');
+          await durable.appendUpdate(id, update);
+        };
+        const value: unknown = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) });
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const doc = await f.engine.attach(NOTE_ID, 'live');
+    failAppend = true;
+    doc.getText('content').insert(5, ' memory only');
+    await waitFor(() => f.engine.getStatus().pendingDocumentUpdates > 0, 'pending edit was not retained');
+    f.api.listVaults = async () => ({ vaults: [] });
+    const rescue = vi.spyOn(RoleGate.prototype, 'rescue').mockRejectedValueOnce(new Error('rescue unavailable'));
+    await f.engine.accessMonitor!.check('kick');
+    await expect(f.engine.accessSettled).rejects.toThrow('rescue unavailable');
+    failAppend = false;
+    rescue.mockRestore();
+    await f.engine.onResume();
+    await f.engine.accessSettled;
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file');
+    expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('hello memory only');
+    expect(await f.store.getBinding()).toBeNull();
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+  });
+
   it('viewer vault events are gated before note ingestion, file changes and tree operations', async () => {
     const f = await makeFixture();
     const operations = vi.spyOn(f.api, 'applyOps');
@@ -1998,6 +2286,8 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   if (options.applyOps !== undefined) {
     api.applyOps = (vaultId, operations) => options.applyOps!(server, vaultId, operations);
   }
+  api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault',
+    role: (await store.getBinding())?.role ?? 'editor', ownerName: 'Alex' }] });
   const engine = new SyncEngine({
     api,
     store,
@@ -2040,6 +2330,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
 function apiFor(server: TestServer): SyncEngineApi {
   const treeNode = nodeView();
   return {
+    listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] }),
     capabilities: async () => capabilities(server.url),
     getTree: async () => ({ seq: 0, nodes: [{ ...treeNode, text_sha256: await sha256('hello') }] }),
     applyOps: async (_vaultId: string, operations: TreeOp[]) => ({

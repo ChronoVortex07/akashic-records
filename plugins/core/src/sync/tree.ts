@@ -1,3 +1,5 @@
+import type { CheckAccess } from './access';
+import { SyncApiError } from './api';
 import { nameKey, newId } from '@akashic-records/sync-shared';
 
 import type { LocalChange, VaultAdapter } from './adapter';
@@ -58,6 +60,7 @@ export interface TreeApi {
 }
 
 interface TreeSyncDeps {
+  checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   api: TreeApi;
   store: LocalStore;
@@ -80,6 +83,7 @@ type AwaitCheckpoint = (completed: string) => void;
 
 /** Reconciles vault paths with one durable tree-state mutation boundary. */
 export class TreeSync {
+  private readonly checkAccess?: CheckAccess;
   private readonly roleGate: RoleGate | undefined;
   private readonly api: TreeApi;
   private readonly store: LocalStore;
@@ -104,6 +108,7 @@ export class TreeSync {
   private disposed = false;
 
   constructor(deps: TreeSyncDeps) {
+    this.checkAccess = deps.checkAccess;
     this.roleGate = deps.roleGate;
     this.api = deps.api;
     this.store = deps.store;
@@ -342,7 +347,15 @@ export class TreeSync {
   async relist(): Promise<void> {
     await this.ensureReady();
     await this.flush();
-    const snapshot = await this.api.getTree(this.vaultId);
+    let snapshot: TreeSnapshot;
+    try { snapshot = await this.api.getTree(this.vaultId); }
+    catch (error) {
+      if (error instanceof SyncApiError && error.kind === 'not_found' && this.checkAccess !== undefined) {
+        await this.checkAccess('refusal');
+      }
+      throw error;
+    }
+    if (this.disposed) return;
     const entries = await this.adapter.list();
     const entryPaths = new Set(entries.map((entry) => entry.path));
     const queued = await this.store.queued();
@@ -585,7 +598,7 @@ export class TreeSync {
     await this.ensureReady();
     while (true) {
       const queued = await this.store.queued();
-      if (this.roleGate?.role() === 'viewer' && queued.length > 0) return;
+      if (this.disposed || this.roleGate?.role() === 'viewer' && queued.length > 0) return;
       if (queued.length === 0) {
         this.clearRetry();
         await this.drainDeferred();
@@ -606,7 +619,11 @@ export class TreeSync {
       let response: ApplyOpsResponse;
       try {
         response = await this.api.applyOps(this.vaultId, batch.map(wireOperation));
-      } catch {
+      } catch (error) {
+        if (error instanceof SyncApiError && error.kind === 'not_found') {
+          await this.checkAccess?.('refusal');
+          if (this.disposed) return;
+        }
         this.scheduleRetry();
         return;
       }
@@ -632,6 +649,10 @@ export class TreeSync {
     result: OpResult,
     afterAwait?: AwaitCheckpoint,
   ): Promise<boolean> {
+    if (result.status !== 'ok' && this.checkAccess !== undefined) {
+      const access = await this.checkAccess('refusal');
+      if (access !== 'unchanged' || this.disposed) return false;
+    }
     if (result.status === 'ok') {
       await this.acceptSuccess(operation, result.node);
       return true;
@@ -1519,25 +1540,7 @@ export class TreeSync {
     const nodes = [...ids]
       .map((id) => this.localNodes.get(id))
       .filter((node): node is LocalNode => node !== undefined);
-    const files = nodes.filter((node) => node.kind !== 'folder')
-      .sort((left, right) => right.path.length - left.path.length);
-    for (const file of files) {
-      if (file.kind === 'file') await this.files.beforeRemoteRemoval(file.id);
-      if (await this.adapter.stat(file.path) !== null) await this.adapter.trash(file.path);
-    }
-    const folders = nodes.filter((node) => node.kind === 'folder')
-      .sort((left, right) => right.path.length - left.path.length);
-    for (const folder of folders) {
-      if (await this.adapter.stat(folder.path) === null) continue;
-      let empty = false;
-      try {
-        const listing = await this.adapter.listPath(folder.path);
-        empty = listing.files.length === 0 && listing.folders.length === 0;
-      } catch {
-        empty = false;
-      }
-      if (empty) await this.adapter.trash(folder.path);
-    }
+    await trashSyncedEntries(this.adapter, nodes, (id) => this.files.beforeRemoteRemoval(id));
     return ids;
   }
 
@@ -1935,4 +1938,29 @@ function orderParentsFirst(nodes: NodeView[]): NodeView[] {
     return result;
   };
   return [...nodes].sort((left, right) => depth(left) - depth(right));
+}
+
+/** Shared by remote deletion and whole-binding access loss; only empty folders are trashed. */
+export async function trashSyncedEntries(
+  adapter: VaultAdapter, nodes: LocalNode[], beforeRemoval?: (id: string) => Promise<void>,
+): Promise<void> {
+  const files = nodes.filter((node) => node.kind !== 'folder')
+    .sort((left, right) => right.path.length - left.path.length);
+  for (const file of files) {
+    if (file.kind === 'file') await beforeRemoval?.(file.id);
+    if (await adapter.stat(file.path) !== null) await adapter.trash(file.path);
+  }
+  const folders = nodes.filter((node) => node.kind === 'folder')
+    .sort((left, right) => right.path.length - left.path.length);
+  for (const folder of folders) {
+    if (await adapter.stat(folder.path) === null) continue;
+    let empty = false;
+    try {
+      const listing = await adapter.listPath(folder.path);
+      empty = listing.files.length === 0 && listing.folders.length === 0;
+    } catch {
+      empty = false;
+    }
+    if (empty) await adapter.trash(folder.path);
+  }
 }

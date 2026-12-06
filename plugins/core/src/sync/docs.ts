@@ -1,3 +1,4 @@
+import type { CheckAccess } from './access';
 import { applyTextDiff, TEXT_KEY } from '@akashic-records/sync-shared';
 import {
   HocuspocusProvider,
@@ -98,6 +99,7 @@ interface ManagedDoc {
 }
 
 export interface DocManagerDeps {
+  checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   api: PassApi;
   store: LocalStore;
@@ -114,6 +116,7 @@ export interface DocManagerDeps {
 
 /** Owns local Yjs state and multiplexes live documents over one provider socket. */
 export class DocManager implements DocHooks {
+  private readonly checkAccess?: CheckAccess;
   private readonly roleGate: RoleGate | undefined;
   private readonly store: LocalStore;
   private readonly adapter: VaultAdapter;
@@ -134,6 +137,7 @@ export class DocManager implements DocHooks {
   isOpenInEditor: (nodeId: string) => boolean = () => false;
 
   constructor(deps: DocManagerDeps) {
+    this.checkAccess = deps.checkAccess;
     this.roleGate = deps.roleGate;
     this.store = deps.store;
     this.adapter = deps.adapter;
@@ -366,6 +370,11 @@ export class DocManager implements DocHooks {
       await this.store.deleteDoc(nodeId);
       this.unloadState(state);
     });
+  }
+
+  /** Capture editor memory before teardown; persistence may still be retrying. */
+  accessSnapshots(): Map<string, string> {
+    return new Map([...this.states].map(([id, state]) => [id, state.document.getText(TEXT_KEY).toJSON()]));
   }
 
   dispose(): Promise<void> {
@@ -817,6 +826,8 @@ export class DocManager implements DocHooks {
     }
     const grants = await this.passes.get([state.nodeId]);
     if (!grants.has(state.nodeId)) {
+      if (this.checkAccess !== undefined) await this.checkAccess('refusal');
+      if (this.disposed) return;
       this.revokeState(state);
       return;
     }
@@ -902,6 +913,15 @@ export class DocManager implements DocHooks {
 
   private queueRevocation(state: ManagedDoc, provider: HocuspocusProvider): void {
     if (state.provider !== provider) return;
+    if (this.checkAccess !== undefined) {
+      this.cancelRenewal(state);
+      this.rejectSyncWaiters(state, new Error('Document access is being checked'));
+      this.destroyProvider(state, provider);
+      void this.checkAccess('kick').then((result) => {
+        if (result === 'unchanged' && !this.disposed) this.queueRenewal(state, null);
+      }).catch((error: unknown) => this.renewalFailed(state, asError(error)));
+      return;
+    }
     this.revokedNodeIds.add(state.nodeId);
     this.setStatus(state, 'revoked', new Error('Document access was revoked'));
     this.cancelRenewal(state);
@@ -945,6 +965,8 @@ export class DocManager implements DocHooks {
     try {
       const grants = await this.passes.get([state.nodeId]);
       if (!grants.has(state.nodeId)) {
+        if (this.checkAccess !== undefined) await this.checkAccess('refusal');
+        if (this.disposed) return;
         this.revokeState(state);
         return;
       }

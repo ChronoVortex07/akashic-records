@@ -1,0 +1,67 @@
+import type { SyncApi } from './api';
+import type { RoleGate } from './roleGate';
+import { isSharedBinding, type Binding } from './store';
+
+export type AccessReason = 'feed' | 'refusal' | 'kick' | 'left';
+export type AccessResult = 'unchanged' | 'changed' | 'lost';
+export type CheckAccess = (reason: AccessReason) => Promise<AccessResult>;
+
+interface AccessMonitorDeps {
+  binding: Binding;
+  api: Pick<SyncApi, 'listVaults'>;
+  roleGate: Pick<RoleGate, 'setRole'>;
+  active(): boolean;
+  persist(): Promise<void>;
+  /** Stop producers synchronously; drain them outside the caller's work queue. */
+  changed(): void;
+  lost(message: string): void;
+}
+
+/** An authenticated listing distinguishes vault access from session authentication. */
+export class AccessMonitor {
+  private flight: Promise<AccessResult> | null = null;
+  private lost = false;
+  private left = false;
+
+  constructor(private readonly deps: AccessMonitorDeps) {}
+
+  check(reason: AccessReason): Promise<AccessResult> {
+    if (reason === 'left') this.left = true;
+    if (this.flight !== null) return this.flight;
+    if (this.lost) return Promise.resolve('lost');
+    if (!isSharedBinding(this.deps.binding) || !this.deps.active()) return Promise.resolve('unchanged');
+    this.flight = Promise.resolve().then(() => this.read()).finally(() => { this.flight = null; });
+    return this.flight;
+  }
+
+  private async read(): Promise<AccessResult> {
+    // SyncApi refreshes a rejected session once. Only a successful response proves loss.
+    const binding = this.deps.binding;
+    if (binding.accessLost !== undefined) {
+      this.left ||= binding.accessLost === 'left';
+      return this.lose();
+    }
+    const listing = await this.deps.api.listVaults({ includeShared: true });
+    if (!this.deps.active()) return 'unchanged';
+    const vault = listing.vaults.find((entry) => entry.id === binding.vaultId);
+    if (vault === undefined) return this.lose();
+    if (vault.role === binding.role) return 'unchanged';
+    if (vault.role === 'viewer') binding.accessReset = true;
+    this.deps.roleGate.setRole(vault.role);
+    // Block old producers before persistence yields, including work on other nodes.
+    this.deps.changed();
+    await this.deps.persist();
+    return 'changed';
+  }
+
+  private async lose(): Promise<AccessResult> {
+    this.lost = true;
+    const binding = this.deps.binding;
+    binding.accessLost = this.left ? 'left' : 'removed';
+    // Stop producers even if durable storage is temporarily unavailable.
+    this.deps.lost(this.left ? `You left ${binding.vaultName}`
+      : `${binding.ownerName ?? 'The owner'} stopped sharing ${binding.vaultName} with you`);
+    await this.deps.persist();
+    return 'lost';
+  }
+}

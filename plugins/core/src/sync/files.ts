@@ -1,3 +1,4 @@
+import type { CheckAccess } from './access';
 import { newId } from '@akashic-records/sync-shared';
 
 import type { Clock } from '../client/connection';
@@ -55,6 +56,7 @@ export interface FilesStatus {
 }
 
 export interface FileManagerDeps {
+  checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   byteBudget: ByteBudget;
   /** Live create admission only; bounded here because remote removal can await us. */
@@ -702,7 +704,12 @@ export class FileManager implements FileHooks {
    */
   private async mutate<T>(write: () => Promise<T>): Promise<T> {
     if (this.disposed) throw new Error('File synchronization was disposed');
-    const result = await write();
+    let result: T;
+    try { result = await write(); }
+    catch (error) {
+      if (error instanceof SyncApiError && error.kind === 'not_found') await this.deps.checkAccess?.('refusal');
+      throw error;
+    }
     if (this.disposed) throw new Error('File synchronization was disposed');
     return result;
   }
@@ -1217,6 +1224,11 @@ export class FileManager implements FileHooks {
         this.retryMs = INITIAL_RETRY_MS;
         this.uploadFailures.delete(job.nodeId);
       } catch (error: unknown) {
+        if (this.disposed) break;
+        if (error instanceof SyncApiError && error.kind === 'not_found') {
+          const access = await this.deps.checkAccess?.('refusal');
+          if (access === 'changed' || access === 'lost') break;
+        }
         if (this.disposed) break;
         if (job.direction === 'up') this.uploadFailures.set(job.nodeId, (this.uploadFailures.get(job.nodeId) ?? 0) + 1);
         if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'quota_exceeded') {

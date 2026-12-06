@@ -1,13 +1,15 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { Notice, Platform } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
-import type * as Y from 'yjs';
+import * as Y from 'yjs';
 
 import type { CapabilitiesV2 } from '../client/contract';
 import { defaultClock, type Clock } from '../client/connection';
 import { effectiveMobileDownloadBytes } from '../settings';
 import { formatBytes } from '../ui/format';
 import type { VaultAdapter } from './adapter';
+import { AccessMonitor } from './access';
+import { sha256Bytes } from './hash';
 import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
@@ -15,12 +17,12 @@ import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
 import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
-import { PathIndex } from './paths';
+import { classify, PathIndex } from './paths';
 import { isSharedBinding, type Binding, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
 import { RoleGate } from './roleGate';
-import { TreeSync, type TreeApi } from './tree';
+import { TreeSync, trashSyncedEntries, type TreeApi } from './tree';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
 const DEFAULT_PIECE_BYTES = 4_194_304;
@@ -64,7 +66,7 @@ export interface InitialBindResult {
 }
 
 export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi,
-  Pick<SyncApi, 'putContentThumbnail' | 'getContentThumbnail' | 'putVersionThumbnail' | 'getVersionThumbnail'> {
+  Pick<SyncApi, 'listVaults' | 'putContentThumbnail' | 'getContentThumbnail' | 'putVersionThumbnail' | 'getVersionThumbnail'> {
   capabilities(): Promise<CapabilitiesV2>;
 }
 
@@ -75,6 +77,7 @@ export interface OpenNotesSource {
 }
 
 export interface SyncEngineDeps {
+  onAccessLost?: () => void;
   api: SyncEngineApi;
   store: LocalStore;
   adapter: VaultAdapter;
@@ -94,6 +97,13 @@ export interface SyncEngineDeps {
 /** Composes tree, feed, document and editor lifecycles around one durable local store. */
 export class SyncEngine {
   roleGate: RoleGate | null = null;
+  accessMonitor: AccessMonitor | null = null;
+  /** Completion of rescue/reconnect/unbinding, separate from the monitor's decision. */
+  accessSettled: Promise<void> = Promise.resolve();
+  private readonly onAccessLost: () => void;
+  private restoreAfterAccessChange = false;
+  private readonly lossNotices = new Set<string>();
+  private readonly pendingAccessSnapshots = new Map<string, string>();
   readonly deviceName: string;
   readonly deviceSessionId: string;
   private readonly api: SyncEngineApi;
@@ -154,6 +164,7 @@ export class SyncEngine {
   private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: SyncEngineDeps) {
+    this.onAccessLost = deps.onAccessLost ?? (() => undefined);
     this.api = deps.api;
     this.store = deps.store;
     this.adapter = deps.adapter;
@@ -253,6 +264,8 @@ export class SyncEngine {
         return;
       }
       const generation = this.generation;
+      await this.accessMonitor?.check('feed');
+      if (generation !== this.generation) return;
       const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
       await this.refreshStatus('starting');
       feed.stop();
@@ -468,6 +481,110 @@ export class SyncEngine {
     }
   }
 
+  private changeAccess(binding: Binding, gate: RoleGate, message?: string): void {
+    if (message !== undefined) gate.setRole('viewer');
+    this.binding = { ...binding };
+    const monitor = this.accessMonitor;
+    for (const [id, text] of this.docs?.accessSnapshots() ?? []) this.pendingAccessSnapshots.set(id, text);
+    const snapshots = new Map(this.pendingAccessSnapshots);
+    const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
+    const generation = ++this.generation;
+    this.acceptingWork = false;
+    this.editorBindingToken = {};
+    this.quiesceComponents();
+    this.setState('starting');
+    const lossKey = JSON.stringify([binding.serviceUrl, binding.userId, binding.vaultId, binding.boundAt]);
+    if (message !== undefined && !this.lossNotices.has(lossKey)) {
+      this.lossNotices.add(lossKey);
+      new Notice(message);
+    }
+    this.accessSettled = this.enqueueLifecycle(async () => {
+      await monitor?.check('feed');
+      await this.stopComponents();
+      await this.drainRetiredFiles();
+      if (generation !== this.generation) return;
+      if (message !== undefined || gate.role() === 'viewer') {
+        await this.rescueAccessEdits(gate, snapshots);
+      }
+      if (generation !== this.generation) return;
+      if (message !== undefined) {
+        // The same trash routine as remote deletion; no permanent deletion or session change.
+        await trashSyncedEntries(gate.adapter, (await this.store.nodes())
+          .filter((node) => !gate.isRescuePath(node.path)));
+        if (generation !== this.generation) return;
+        await this.store.clear();
+        this.binding = null;
+        this.roleGate = null;
+        this.pendingDownloads.clear();
+        await this.refreshStatus('off');
+        this.onAccessLost();
+        return;
+      }
+      this.binding = { ...binding };
+      this.restoreAfterAccessChange = gate.role() === 'viewer';
+      await this.startNow(binding, generation);
+      if (generation !== this.generation || this.docs === null) return;
+      await Promise.all([...live].map(async (id) => {
+        if ((await this.store.nodes()).some((node) => node.id === id && node.kind === 'note')) {
+          await this.docs?.attach(id, 'live');
+        }
+      }));
+    });
+    void this.accessSettled.catch((error: unknown) => {
+      if (generation === this.generation) {
+        this.setState('error');
+        void this.refreshStatus('error', error instanceof Error ? error.message : 'Could not preserve shared vault changes');
+      }
+    });
+  }
+
+  private async rescueAccessEdits(gate: RoleGate, snapshots = this.pendingAccessSnapshots): Promise<void> {
+    const nodes = await this.store.nodes();
+    const queued = await this.store.queued();
+    const created = new Set(queued.filter((op) => op.type === 'create').map((op) => op.node_id));
+    const files = new Map((await this.store.fileStates()).map((file) => [file.nodeId, file]));
+    const byPath = new Map(nodes.map((node) => [node.path, node]));
+    for (const node of nodes) {
+      if (node.kind !== 'note' || gate.isRescuePath(node.path)) continue;
+      const cached = new Y.Doc();
+      const updates = await this.store.updates(node.id);
+      for (const update of updates) Y.applyUpdate(cached, update);
+      const text = snapshots.get(node.id) ?? cached.getText('content').toJSON();
+      cached.destroy();
+      // Legacy caches do not record server acknowledgements. Preserve their text
+      // conservatively before discarding CRDT edits that a later upgrade could replay.
+      if (snapshots.has(node.id) || updates.length > 0) await gate.rescue(node.path, text);
+    }
+    for (const entry of await this.adapter.list()) {
+      if (entry.kind !== 'file' || gate.isRescuePath(entry.path)) continue;
+      const classification = classify(entry.path, entry.kind, this.adapter.configDir);
+      if (classification === 'excluded' || classification === 'not-synced') continue;
+      const node = byPath.get(entry.path);
+      const file = node === undefined ? undefined : files.get(node.id);
+      if (entry.size === 0 && (file?.status === 'placeholder' || file?.status === 'placeholder-pending')) continue;
+      const unchanged = node !== undefined && !created.has(node.id) && node.syncedSha256 !== null
+        && (node.kind === 'file'
+          ? file?.status === 'synced' && file.sha256 === node.syncedSha256
+            && file.mtime === entry.mtime && file.size === entry.size
+          : await sha256Bytes(await this.adapter.readBinary(entry.path)) === node.syncedSha256);
+      if (!unchanged) {
+        await gate.preserve(entry.path);
+      }
+    }
+    // Rescue is durable before any queue/cache is discarded. A clean read pass
+    // restores server text without merging previously refused local Yjs updates.
+    for (const node of nodes) if (node.kind === 'note') await this.store.deleteDoc(node.id);
+    await this.store.mutate({ dequeueOpIds: queued.map((op) => op.op_id),
+      deleteNodeIds: [...created], deletePendingHooks: await this.store.pendingHooks(),
+      putNodes: nodes.filter((node) => !created.has(node.id)).map((node) => {
+        const copy = { ...node, mtime: 0 };
+        delete copy.diskBaseline;
+        return copy;
+      }) });
+    for (const transfer of await this.store.transfers()) await this.store.deleteTransfer(transfer.nodeId);
+    for (const node of nodes) this.pendingAccessSnapshots.delete(node.id);
+  }
+
   private async startNow(
     binding: Binding,
     generation: number,
@@ -519,7 +636,26 @@ export class SyncEngine {
       });
       await roleGate.initialize(binding, initial === undefined);
       this.roleGate = roleGate;
+      this.binding = binding;
       roleGate.subscribe(() => { for (const listener of this.listeners) listener(); });
+      let accessReady = false;
+      const monitor = isSharedBinding(binding) ? new AccessMonitor({ binding, roleGate, api: this.api,
+        active: () => generation === this.generation,
+        persist: async () => { if (initial === undefined) await this.store.setBinding(binding); },
+        changed: () => { if (accessReady) this.changeAccess(binding, roleGate); },
+        lost: (message) => this.changeAccess(binding, roleGate, message),
+      }) : null;
+      this.accessMonitor = monitor;
+      const checkAccess = monitor === null ? {} : { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason) };
+      await monitor?.check('feed');
+      if (generation !== this.generation) return { committed, connected: false };
+      if (binding.accessReset) {
+        await this.rescueAccessEdits(roleGate);
+        this.restoreAfterAccessChange = true;
+        cachedNodes.clear();
+        for (const node of await this.store.nodes()) cachedNodes.set(node.id, node);
+      }
+      accessReady = true;
       const adapter = isSharedBinding(binding) ? roleGate.adapter : this.adapter;
       const byteBudget = new ByteBudget();
       const thumbnails = new ThumbnailService({
@@ -642,6 +778,7 @@ export class SyncEngine {
           this.api.downloadRange(nodeId, versionId, start, end),
       };
       files = new FileManager({
+        ...checkAccess,
         roleGate,
         byteBudget,
         localCreatesPending: () => roleGate.role() === 'viewer' ? null : createsSettled,
@@ -686,6 +823,7 @@ export class SyncEngine {
       if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
       if (generation !== this.generation) return { committed, connected: false };
       const docs = new DocManager({
+        ...checkAccess,
         roleGate,
         api: this.api,
         store: this.store,
@@ -702,6 +840,7 @@ export class SyncEngine {
       // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       tree = new TreeSync({
+        ...checkAccess,
         roleGate,
         api: this.api,
         store: this.store,
@@ -718,7 +857,18 @@ export class SyncEngine {
       await refreshStorage();
       if (generation !== this.generation) return { committed, connected: false };
       await tree.start();
+      if (generation !== this.generation) return { committed, connected: false };
       treeReady = true;
+      if (this.restoreAfterAccessChange) {
+        await tree.relist();
+        for (const node of tree.trackedNodes().values()) {
+          if (node.kind === 'note') await docs.restoreSynced(node.id);
+          else if (node.kind === 'file' && !await adapter.pathExists(node.path)) await files.download(node.id);
+        }
+        this.restoreAfterAccessChange = false;
+        delete binding.accessReset;
+        if (initial === undefined) await this.store.setBinding(binding);
+      }
       await files.recoverPlaceholderRenames(async (change) => {
         if (await roleGate.admit(change) === 'pass') await tree.onLocalChange(change);
       });
@@ -869,6 +1019,7 @@ export class SyncEngine {
         clearFilesStartRetry();
       };
       const feed = new FeedClient({
+        ...checkAccess,
         api: this.api,
         store: this.store,
         vaultId: binding.vaultId,

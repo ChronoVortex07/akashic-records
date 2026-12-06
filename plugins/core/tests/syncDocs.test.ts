@@ -8,6 +8,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { CheckAccess } from '../src/sync/access';
 import { DocManager } from '../src/sync/docs';
 import { RoleGate } from '../src/sync/roleGate';
 import { PassCache, type PassApi } from '../src/sync/passes';
@@ -50,6 +51,19 @@ describe('DocManager', () => {
       vaultName: 'Shared', boundAt: 0, role: 'viewer' });
     return { server, store, vault, gate };
   }
+
+  it('shared 4403 defers to the monitor and reconnects when access is unchanged', async () => {
+    const f = await viewerFixture();
+    const check = vi.fn<CheckAccess>(async () => 'unchanged');
+    const { manager, api } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate, check);
+    await manager.attach(NOTE_ID, 'live');
+    const before = vi.mocked(api.issuePasses).mock.calls.length;
+    await f.server.kick('user_vault', `${'b'.repeat(32)}:${'1'.repeat(32)}`);
+    await waitFor(() => check.mock.calls.length > 0 && vi.mocked(api.issuePasses).mock.calls.length > before,
+      'shared kick did not recheck access and renew');
+    expect(check).toHaveBeenCalledWith('kick');
+    expect(manager.getStatusSummary().failures).toEqual([]);
+  });
 
   it('viewer startup rescues changed disk text without applying it to Yjs', async () => {
     const f = await viewerFixture();
@@ -1045,6 +1059,7 @@ function makeManager(
   lifetimeSeconds = 300,
   onProviderAttached?: (provider: HocuspocusProvider) => void,
   roleGate?: RoleGate,
+  checkAccess?: CheckAccess,
 ): ManagerFixture {
   const sockets: HocuspocusProviderWebsocket[] = [];
   const api: PassApi = {
@@ -1054,8 +1069,8 @@ function makeManager(
         passes: requested.map((nodeId) => ({
           node_id: nodeId,
           pass: server.keys.mintPass({
-            sub: 'user-1',
-            sid: 'device-1',
+            sub: 'b'.repeat(32),
+            sid: 'c'.repeat(32),
             doc: nodeId,
             mode: 'edit',
             iat: now,
@@ -1068,6 +1083,7 @@ function makeManager(
     }),
   };
   const manager = new DocManager({
+    ...(checkAccess === undefined ? {} : { checkAccess }),
     ...(roleGate === undefined ? {} : { roleGate }),
     api,
     store,

@@ -945,6 +945,17 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed || generation !== this.syncGeneration || state.kind !== 'signed_in') return;
 
     const engine = new SyncEngine({
+      onAccessLost: () => {
+        if (this.syncEngine !== engine) return;
+        this.closeSyncModals();
+        this.filesSummaryNoticeShown = false;
+        this.syncCacheGeneration++;
+        this.syncBinding = null;
+        this.bindingNotSynced = [];
+        this.syncNoteIdsByPath.clear();
+        this.syncFilePaths.clear();
+        this.notifySyncUi();
+      },
       api: new SyncApi(
         obsidianTransport,
         this.sessions,

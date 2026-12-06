@@ -1,3 +1,5 @@
+import type { CheckAccess } from './access';
+import { SyncApiError } from './api';
 import type { FeedEvent, FeedPage } from './contract';
 import type { LocalStore } from './store';
 
@@ -39,6 +41,7 @@ export interface WebSocketLike {
 export type FeedClientStatus = 'stopped' | 'connecting' | 'connected' | 'offline' | 'signed-out';
 
 interface FeedClientDeps {
+  checkAccess?: CheckAccess;
   api: FeedApi;
   store: LocalStore;
   vaultId: string;
@@ -63,6 +66,7 @@ export class FeedClient {
   private readonly random: () => number;
   private readonly onStatus?: (status: FeedClientStatus) => void;
   private readonly onCaughtUp?: () => void;
+  private readonly checkAccess?: CheckAccess;
   private running = false;
   private socket: WebSocketLike | null = null;
   private token: string | null = null;
@@ -76,6 +80,7 @@ export class FeedClient {
   private targetSequence: number | null = null;
 
   constructor(deps: FeedClientDeps) {
+    this.checkAccess = deps.checkAccess;
     this.api = deps.api;
     this.store = deps.store;
     this.vaultId = deps.vaultId;
@@ -127,6 +132,15 @@ export class FeedClient {
   private async connect(): Promise<void> {
     if (!this.running) return;
     this.setStatus('connecting');
+    if (this.checkAccess !== undefined) {
+      try {
+        if (await this.checkAccess('feed') === 'lost' || !this.running) return;
+      } catch (error) {
+        if (error instanceof SyncApiError && error.kind === 'auth') this.signedOut();
+        else this.connectionFailed();
+        return;
+      }
+    }
     try {
       this.token ??= await this.api.getAccessToken();
     } catch {
@@ -177,6 +191,22 @@ export class FeedClient {
 
   private async handleUnauthorized(): Promise<void> {
     if (!this.running) return;
+    if (this.checkAccess !== undefined) {
+      try {
+        const result = await this.checkAccess('kick');
+        if (result === 'lost' || !this.running) return;
+        this.token = await this.api.getAccessToken();
+        this.unauthorizedCloses = 0;
+        await this.connect();
+        return;
+      } catch (error) {
+        if (!(error instanceof SyncApiError) || error.kind !== 'auth') {
+          this.connectionFailed();
+          return;
+        }
+        // Invalid sessions retain the existing one-refresh/sign-out path.
+      }
+    }
     if (this.unauthorizedCloses >= 1 || this.token === null) {
       this.signedOut();
       return;
@@ -211,10 +241,18 @@ export class FeedClient {
   }
 
   private async runCatchUp(): Promise<boolean> {
+    if (this.checkAccess !== undefined && (await this.checkAccess('feed') === 'lost' || !this.running)) return false;
     let cursor = await this.store.cursor();
     while (true) {
       const previousCursor = cursor;
-      const page = await this.api.getFeed(this.vaultId, cursor);
+      let page: FeedPage;
+      try { page = await this.api.getFeed(this.vaultId, cursor); }
+      catch (error) {
+        if (error instanceof SyncApiError && error.kind === 'not_found'
+          && await this.checkAccess?.('refusal') === 'lost') return false;
+        throw error;
+      }
+      if (this.checkAccess !== undefined && !this.running) return false;
       if (page.reset || page.events.length > 0 || page.last_seq > cursor) {
         await this.onEvents(page.events, page.reset, page.last_seq);
       }

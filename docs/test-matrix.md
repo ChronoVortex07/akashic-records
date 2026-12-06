@@ -5,6 +5,34 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 6 (2026-12-06): `ch run "scripts/plugin.sh check"` passed lint,
+all typechecks, builds, package/release checks and **1,298 tests** (0 failed,
+38 existing live-service tests skipped): shared 55, sync-server 70, plugin 1,173.
+The new regressions cover shared-feed 4401 versus session invalidation, actual
+user_vault document kicks, upgrades, several nodes' queued and in-memory edits,
+offline removal, Leave wording, tree/attachment refusals, and interrupted rescue/trash.
+Full commands, intermediate failures, scope accounting and the conservative-cache
+rescue concern are in [the Task 6 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-6-report.md).
+No device or live-service e2e pass is claimed.
+
+All ten mutations were detected. Each ran through the Docker wrapper, then its
+source was restored byte-for-byte from `/tmp/akashic-task6-mutations/*.original`.
+The final full check ran after all restorations. No mutation remains.
+
+| Mutation | Failing test(s) | Result |
+|---|---|---|
+| Treat an absent shared vault as unchanged | `an offline device takes the access-lost path on its next contact without a refusal loop` | 1 failed | 96 skipped (97) |
+| Convert failed authenticated listings into an empty listing | `auth failure is not access loss`; `network failure is not access loss` | 2 failed | 6 skipped (8) |
+| Bypass the shared 4401 monitor branch | `shared feed 4401 role changes reconnect without spending the signed-out allowance` | 1 failed | 96 skipped (97) |
+| Bypass the shared 4403 monitor branch | `a shared document user_vault 4403 renews access without a permanent revoked error` | 1 failed | 96 skipped (97) |
+| Preserve cached edits for only the first node | `live downgrade rescues every disconnected editor and never replays refused text after upgrade` | 1 failed | 96 skipped (97) |
+| Skip the monitor on non-ok tree results | `tree not_found refusal checks access before recreating a renamed shared node` | 1 failed | 96 skipped (97) |
+| Skip not_found access checks for attachment announcements/transfers | `attachment not_found refusal stops retries and takes the access-lost path` | 1 failed | 96 skipped (97) |
+| Omit the durable downgrade preservation marker | `an interrupted downgrade resumes rescue before any queued edits can replay` | 1 failed | 96 skipped (97) |
+| Remove the once-per-binding loss latch | `loss is handled once per binding after kick`; `loss is handled once per binding after left` | 2 failed | 6 skipped (8) |
+| Discard in-memory snapshots before their rescue is durable | `an in-memory edit survives both append failure and a failed first rescue` | 1 failed | 97 skipped (98) |
+
+
 Milestone 3A Task 5, fix round 1 (2026-12-06): all three review findings are fixed.
 The final covering plugin suites passed **391 tests** (0 failed, 0 skipped).
 `ch run "scripts/plugin.sh check"` ran once and passed lint, all typechecks,

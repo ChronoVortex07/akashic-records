@@ -17,6 +17,9 @@ export interface Binding {
   boundAt: number;
   role?: VaultRole;
   ownerName?: string;
+  /** Resume preservation before admitting any work after an interrupted access transition. */
+  accessReset?: boolean;
+  accessLost?: 'removed' | 'left';
   rescueFolder?: string;
   /** Durable relocation intent; both roots remain local-only until the rename is recorded. */
   rescueFolderMove?: { from: string; to: string };
@@ -741,6 +744,8 @@ function isBinding(value: unknown): value is Binding {
     (value.role === undefined || value.role === 'owner' || value.role === 'manager' ||
       value.role === 'editor' || value.role === 'viewer') &&
     (value.ownerName === undefined || typeof value.ownerName === 'string') &&
+    (value.accessReset === undefined || typeof value.accessReset === 'boolean') &&
+    (value.accessLost === undefined || value.accessLost === 'removed' || value.accessLost === 'left') &&
     (value.rescueFolder === undefined || typeof value.rescueFolder === 'string') &&
     (value.rescueFolderMove === undefined || isObject(value.rescueFolderMove) &&
       typeof value.rescueFolderMove.from === 'string' && typeof value.rescueFolderMove.to === 'string');
