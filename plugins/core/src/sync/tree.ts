@@ -16,6 +16,7 @@ import type { FileHooks } from './files';
 import { withNewestFileContent } from './store';
 import { sha256Bytes } from './hash';
 import { childPath, classify, conflictCopyPath, pathKey, PathIndex } from './paths';
+import type { RoleGate } from './roleGate';
 import type {
   BindingConflictRetry,
   BindingJournalEntry,
@@ -57,6 +58,7 @@ export interface TreeApi {
 }
 
 interface TreeSyncDeps {
+  roleGate?: RoleGate;
   api: TreeApi;
   store: LocalStore;
   adapter: VaultAdapter;
@@ -78,6 +80,7 @@ type AwaitCheckpoint = (completed: string) => void;
 
 /** Reconciles vault paths with one durable tree-state mutation boundary. */
 export class TreeSync {
+  private readonly roleGate: RoleGate | undefined;
   private readonly api: TreeApi;
   private readonly store: LocalStore;
   private readonly adapter: VaultAdapter;
@@ -101,6 +104,7 @@ export class TreeSync {
   private disposed = false;
 
   constructor(deps: TreeSyncDeps) {
+    this.roleGate = deps.roleGate;
     this.api = deps.api;
     this.store = deps.store;
     this.adapter = deps.adapter;
@@ -408,6 +412,11 @@ export class TreeSync {
     kind: NodeKind,
     options?: LocalCreateOptions,
   ): Promise<string | null> {
+    if (this.roleGate?.isRescuePath(path)) return null;
+    if (this.roleGate?.role() === 'viewer') {
+      await this.roleGate.admit({ type: 'create', path, kind: kind === 'folder' ? 'folder' : 'file' });
+      return null;
+    }
     const existing = this.index.byPath(path);
     if (existing !== null) return existing;
     const replacing = options?.replacing;
@@ -576,6 +585,7 @@ export class TreeSync {
     await this.ensureReady();
     while (true) {
       const queued = await this.store.queued();
+      if (this.roleGate?.role() === 'viewer' && queued.length > 0) return;
       if (queued.length === 0) {
         this.clearRetry();
         await this.drainDeferred();
@@ -1269,6 +1279,12 @@ export class TreeSync {
     }
     const desiredPath = this.pathForNode(node);
     if (desiredPath === null) return;
+    if (await this.roleGate?.prepareRemotePath(desiredPath)) {
+      // The snapshot of occupied paths predates the local rescue-folder move.
+      for (const path of [...(knownPaths ?? [])]) {
+        if (nameKey(path.split('/')[0]!) === nameKey(desiredPath.split('/')[0]!)) knownPaths?.delete(path);
+      }
+    }
     let repathed: LocalNode[] = [];
     let contentMissing = false;
     let linkedFile = false;
@@ -1359,6 +1375,11 @@ export class TreeSync {
     deferredKey?: string,
     localOnly = false,
   ): Promise<string> {
+    if (this.roleGate?.role() === 'viewer') {
+      const rescued = await this.roleGate.preserve(path);
+      await this.applyUpsert(node, deferredKey, true);
+      return rescued;
+    }
     const reservedPaths = [...this.localNodes.values()].map((local) => local.path);
     const reserved = new Set(reservedPaths.map(pathKey));
     let ordinal = 1;

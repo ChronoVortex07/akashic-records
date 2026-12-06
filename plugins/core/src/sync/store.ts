@@ -18,6 +18,8 @@ export interface Binding {
   role?: VaultRole;
   ownerName?: string;
   rescueFolder?: string;
+  /** Durable relocation intent; both roots remain local-only until the rename is recorded. */
+  rescueFolderMove?: { from: string; to: string };
 }
 
 export function isSharedBinding(binding: Binding): boolean {
@@ -739,7 +741,9 @@ function isBinding(value: unknown): value is Binding {
     (value.role === undefined || value.role === 'owner' || value.role === 'manager' ||
       value.role === 'editor' || value.role === 'viewer') &&
     (value.ownerName === undefined || typeof value.ownerName === 'string') &&
-    (value.rescueFolder === undefined || typeof value.rescueFolder === 'string');
+    (value.rescueFolder === undefined || typeof value.rescueFolder === 'string') &&
+    (value.rescueFolderMove === undefined || isObject(value.rescueFolderMove) &&
+      typeof value.rescueFolderMove.from === 'string' && typeof value.rescueFolderMove.to === 'string');
 }
 
 function isLocalNode(value: unknown): value is LocalNode {

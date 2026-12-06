@@ -11,6 +11,7 @@ import type { VaultAdapter } from './adapter';
 import { PassCache, type PassApi } from './passes';
 import type { LocalNode, LocalStore } from './store';
 import type { DocHooks } from './tree';
+import type { RoleGate } from './roleGate';
 
 const LOCAL_RELAY = Symbol('akashic-local-relay');
 const REMOTE_RELAY = Symbol('akashic-remote-relay');
@@ -97,6 +98,7 @@ interface ManagedDoc {
 }
 
 export interface DocManagerDeps {
+  roleGate?: RoleGate;
   api: PassApi;
   store: LocalStore;
   adapter: VaultAdapter;
@@ -112,6 +114,7 @@ export interface DocManagerDeps {
 
 /** Owns local Yjs state and multiplexes live documents over one provider socket. */
 export class DocManager implements DocHooks {
+  private readonly roleGate: RoleGate | undefined;
   private readonly store: LocalStore;
   private readonly adapter: VaultAdapter;
   private readonly syncUrl: string;
@@ -131,6 +134,7 @@ export class DocManager implements DocHooks {
   isOpenInEditor: (nodeId: string) => boolean = () => false;
 
   constructor(deps: DocManagerDeps) {
+    this.roleGate = deps.roleGate;
     this.store = deps.store;
     this.adapter = deps.adapter;
     this.syncUrl = deps.syncUrl;
@@ -234,6 +238,21 @@ export class DocManager implements DocHooks {
     const state = await this.state(nodeId);
     this.ensureActive();
     await this.enqueueLifecycle(state, () => this.performWriteBack(state));
+  }
+
+  /** Viewer restores can use the last durable server state while the transport is offline. */
+  async restoreSynced(nodeId: string): Promise<void> {
+    this.ensureActive();
+    await this.startup;
+    const state = await this.state(nodeId);
+    await this.enqueueLifecycle(state, async () => {
+      if (state.needsServerDiskBaseline) {
+        await this.connect(state);
+        await this.awaitDurable(state);
+        await this.alignDiskBaseline(state);
+      }
+      await this.performWriteBack(state, undefined, true);
+    });
   }
 
   async noteCreatedLocally(nodeId: string): Promise<void> {
@@ -407,6 +426,21 @@ export class DocManager implements DocHooks {
       let recoveredRevocation = false;
       const currentNode = await this.note(nodeId);
       if (currentNode === null || currentNode.syncedSha256 === hash) return;
+      if (this.roleGate?.role() === 'viewer') {
+        let rescued: string | undefined;
+        if (state.needsServerDiskBaseline || text !== state.document.getText(TEXT_KEY).toJSON()
+          && text !== state.diskDocument.getText(TEXT_KEY).toJSON()) {
+          await this.roleGate.rescue(currentNode.path, text);
+          rescued = text;
+        }
+        if (state.needsServerDiskBaseline) {
+          await this.connect(state);
+          await this.awaitDurable(state);
+          await this.alignDiskBaseline(state);
+        }
+        await this.performWriteBack(state, rescued);
+        return;
+      }
       if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash)) return;
       if (this.isRevoked(nodeId)) {
         if (!await this.refreshRevocation(nodeId)) {
@@ -516,22 +550,37 @@ export class DocManager implements DocHooks {
     }
   }
 
-  private async performWriteBack(state: ManagedDoc): Promise<void> {
-    if (this.isOpenInEditor(state.nodeId)) return;
+  private async performWriteBack(state: ManagedDoc, rescued?: string, restoring = false): Promise<void> {
+    const editorOwnsDisk = () => !restoring && this.roleGate?.role() !== 'viewer' && this.isOpenInEditor(state.nodeId);
+    if (editorOwnsDisk()) return;
     await this.awaitDurable(state);
 
     while (true) {
       const startedNode = await this.note(state.nodeId);
-      if (startedNode === null || this.isOpenInEditor(state.nodeId)) return;
+      if (startedNode === null || editorOwnsDisk()) return;
       const writes: Array<{ output: string; state: Uint8Array }> = [];
       let skipped = false;
+      let preserve: string | undefined;
       try {
+        if ((restoring || this.roleGate?.role() === 'viewer') && !await this.adapter.pathExists(startedNode.path)) {
+          // Exclusive creation prevents a racing new file from being overwritten.
+          await this.adapter.createEmptyFile(startedNode.path);
+          rescued = '';
+        }
         await this.adapter.processText(startedNode.path, (current) => {
-          if (this.isOpenInEditor(state.nodeId)) {
+          if (editorOwnsDisk()) {
             skipped = true;
             return current;
           }
-          this.applyDiskText(state, current);
+          if (restoring || this.roleGate?.role() === 'viewer') {
+            if (current !== rescued && current !== state.diskDocument.getText(TEXT_KEY).toJSON()
+              && current !== state.document.getText(TEXT_KEY).toJSON()
+              && !this.roleGate?.isOwnText(startedNode.path, current)) {
+              // processText is synchronous: keep the racing text on disk until its rescue is durable.
+              preserve = current;
+              return current;
+            }
+          } else this.applyDiskText(state, current);
           const output = state.document.getText(TEXT_KEY).toJSON();
           writes.push({ output, state: Y.encodeStateAsUpdate(state.document) });
           return output;
@@ -542,6 +591,11 @@ export class DocManager implements DocHooks {
         throw error;
       }
       if (skipped) return;
+      if (preserve !== undefined) {
+        await this.roleGate!.rescue(startedNode.path, preserve);
+        rescued = preserve;
+        continue;
+      }
       const written = writes[0];
       if (written === undefined) throw new Error('Atomic note write did not process the note text');
 

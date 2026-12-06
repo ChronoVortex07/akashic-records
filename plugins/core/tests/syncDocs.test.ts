@@ -9,6 +9,7 @@ import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DocManager } from '../src/sync/docs';
+import { RoleGate } from '../src/sync/roleGate';
 import { PassCache, type PassApi } from '../src/sync/passes';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
@@ -37,6 +38,81 @@ afterEach(async () => {
 });
 
 describe('DocManager', () => {
+  async function viewerFixture() {
+    const server = await serverWith([[NOTE_ID, 'shared']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'shared' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const nodes = new Map((await store.nodes()).map((node) => [node.id, node]));
+    const gate = new RoleGate({ adapter: vault, store, notice: () => undefined,
+      clock: { now: () => 0 }, tree: { trackedNodes: () => nodes, restore: async () => undefined } });
+    await gate.initialize({ serviceUrl: server.url, vaultId: 'a'.repeat(32), userId: 'b'.repeat(32),
+      vaultName: 'Shared', boundAt: 0, role: 'viewer' });
+    return { server, store, vault, gate };
+  }
+
+  it('viewer startup rescues changed disk text without applying it to Yjs', async () => {
+    const f = await viewerFixture();
+    await f.vault.writeText('Note.md', 'private startup');
+    const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
+    const document = await manager.attach(NOTE_ID, 'live');
+    expect(document.getText('content').toString()).toBe('shared');
+    expect(f.server.liveText(NOTE_ID)).toBe('shared');
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('private startup');
+  });
+
+  it('viewer write-back rescues racing disk text before restoring synced Yjs text', async () => {
+    const f = await viewerFixture();
+    const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
+    const document = await manager.attach(NOTE_ID, 'live');
+    const updates = vi.fn();
+    document.on('update', updates);
+    const process = f.vault.processText.bind(f.vault);
+    vi.spyOn(f.vault, 'processText').mockImplementationOnce(async (path, fn) => {
+      await f.vault.writeText(path, 'racing private text');
+      await process(path, fn);
+      expect(await f.vault.readText(path)).toBe('racing private text');
+    });
+    await manager.writeBack(NOTE_ID);
+    expect(document.getText('content').toString()).toBe('shared');
+    expect(updates).not.toHaveBeenCalled();
+    expect(f.server.liveText(NOTE_ID)).toBe('shared');
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('racing private text');
+  });
+
+  it('viewer rescue failure leaves racing disk content intact', async () => {
+    const f = await viewerFixture();
+    const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
+    const document = await manager.attach(NOTE_ID, 'live');
+    await f.vault.writeText('Note.md', 'must survive');
+    vi.spyOn(f.gate, 'rescue').mockRejectedValueOnce(new Error('disk full'));
+    await expect(manager.writeBack(NOTE_ID)).rejects.toThrow('disk full');
+    expect(await f.vault.readText('Note.md')).toBe('must survive');
+    expect(document.getText('content').toString()).toBe('shared');
+  });
+
+  it('viewer startup and deletion restore durable synced text without a network connection', async () => {
+    const f = await viewerFixture();
+    await f.store.appendUpdate(NOTE_ID, encodedText('shared'));
+    await f.vault.writeText('Note.md', 'private offline');
+    const { manager, api } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
+    vi.mocked(api.issuePasses).mockRejectedValue(new Error('offline'));
+    await manager.restoreSynced(NOTE_ID);
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    await f.vault.trash('Note.md');
+    await manager.restoreSynced(NOTE_ID);
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    expect(api.issuePasses).not.toHaveBeenCalled();
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('private offline');
+  });
   it('adopting server state for an identical file leaves the text unchanged', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();
@@ -951,6 +1027,7 @@ function makeManager(
   nodeIds: string[],
   lifetimeSeconds = 300,
   onProviderAttached?: (provider: HocuspocusProvider) => void,
+  roleGate?: RoleGate,
 ): ManagerFixture {
   const sockets: HocuspocusProviderWebsocket[] = [];
   const api: PassApi = {
@@ -974,9 +1051,10 @@ function makeManager(
     }),
   };
   const manager = new DocManager({
+    ...(roleGate === undefined ? {} : { roleGate }),
     api,
     store,
-    adapter,
+    adapter: roleGate?.adapter ?? adapter,
     syncUrl: server.url,
     createSocket: (url) => {
       const socket = new HocuspocusProviderWebsocket({

@@ -10,6 +10,7 @@ import { sha256Bytes } from '../src/sync/hash';
 import * as hashing from '../src/sync/hash';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync } from '../src/sync/tree';
+import { RoleGate } from '../src/sync/roleGate';
 import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
@@ -166,6 +167,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   const thumbnailSignal = vi.fn((_node: LocalNode) => undefined);
   const onStatus = vi.fn();
   const deps = {
+    roleGate: undefined as RoleGate | undefined,
     byteBudget: new ByteBudget(),
     localCreatesPending: (): Promise<void> | null => null,
     api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
@@ -268,6 +270,45 @@ async function placeholderTree() {
 }
 
 describe('FileManager', () => {
+  async function gateFor(f: Awaited<ReturnType<typeof fixture>>, role: 'viewer' | 'editor') {
+    const gate = new RoleGate({ adapter: f.vault, store: f.store, clock: f.clock, notice: () => undefined,
+      tree: { trackedNodes: () => f.nodes, restore: async () => undefined } });
+    await gate.initialize({ serviceUrl: 'https://example.test', vaultId: VAULT, userId: OTHER,
+      vaultName: 'Shared', boundAt: 0, role });
+    f.deps.roleGate = gate;
+    return gate;
+  }
+
+  it('the single upload entry refuses rescue paths including resumed transfers after upgrade', async () => {
+    const f = await fixture({ local: 'private' });
+    const gate = await gateFor(f, 'editor');
+    const path = `${gate.rescueFolder()}/private.bin`;
+    await f.vault.rename('asset.bin', path);
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path, name: 'private.bin' });
+    await f.store.putTransfer({ nodeId: FILE, uploadId: null, intentId: OTHER,
+      sha256: await sha256Bytes(bytes('private')), size: 7, baseVersionId: null, queuedAt: 0 });
+    await f.manager.start();
+    await changed(f.manager, FILE);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.putPiece).not.toHaveBeenCalled();
+    expect(f.afterAnnounce).not.toHaveBeenCalled();
+    expect(await f.vault.readText(path)).toBe('private');
+  });
+
+  it('viewer binding sends no thumbnails or announcements and restores changed files', async () => {
+    const f = await fixture({ local: 'shared', remote: 'shared' });
+    const gate = await gateFor(f, 'viewer');
+    await f.baseline('shared');
+    await f.vault.writeText('asset.bin', 'private');
+    await changed(f.manager, FILE);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.afterAnnounce).not.toHaveBeenCalled();
+    expect(f.afterCommit).not.toHaveBeenCalled();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('shared'));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && gate.isRescuePath(entry.path));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('private');
+  });
   describe('preview-first announcements', () => {
     async function addLocal(f: Awaited<ReturnType<typeof fixture>>, id: string, path: string, text: string) {
       f.nodes.set(id, { ...f.nodes.get(FILE)!, id, path, name: path,

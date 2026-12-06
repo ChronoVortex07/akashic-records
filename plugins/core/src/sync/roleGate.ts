@@ -1,0 +1,326 @@
+import { nameKey } from '@akashic-records/sync-shared';
+
+import type { LocalChange, VaultAdapter } from './adapter';
+import type { VaultRole } from './contract';
+import { sha256Bytes } from './hash';
+import { classify } from './paths';
+import { isSharedBinding, type Binding, type LocalNode, type LocalStore } from './store';
+
+interface RoleGateDeps {
+  adapter: VaultAdapter;
+  tree: { trackedNodes(): ReadonlyMap<string, LocalNode>; restore(node: LocalNode): Promise<void> };
+  store: LocalStore;
+  notice(message: string): void;
+  clock: { now(): number };
+}
+
+interface Receipt {
+  path: string;
+  type: 'write' | 'rename' | 'delete' | 'folder';
+  oldPath?: string;
+  hash?: Promise<string>;
+  text?: string;
+  stat?: Promise<{ mtime: number; size: number } | null>;
+}
+
+export function chooseRescueFolder(rootNames: string[]): string {
+  const occupied = new Set(rootNames.map(nameKey));
+  for (let ordinal = 0; ; ordinal++) {
+    const name = ordinal === 0 ? 'Unsynced changes'
+      : ordinal === 1 ? 'Unsynced changes (Akashic)' : `Unsynced changes (${ordinal})`;
+    if (!occupied.has(nameKey(name))) return name;
+  }
+}
+
+/** One binding's local-write policy, shared by events, startup and transfer admission. */
+export class RoleGate {
+  readonly adapter: VaultAdapter;
+  private binding: Binding | null = null;
+  private shared = false;
+  private readonly receipts: Receipt[] = [];
+  private readonly listeners = new Set<() => void>();
+  private readonly vaultListeners = new Set<(change: LocalChange) => void>();
+  private readonly ownEvents = new WeakMap<LocalChange, Receipt | null>();
+  private readonly ownText = new Map<string, string>();
+  private readonly offVault: () => void;
+  private rescueTail: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly deps: RoleGateDeps) {
+    const raw = deps.adapter;
+    this.offVault = raw.onChange((change) => {
+      const receipt = this.receipts.find((entry) => this.matches(entry, change));
+      if (receipt !== undefined) this.forget(receipt);
+      else this.ownText.delete(change.path);
+      this.ownEvents.set(change, receipt ?? null);
+      for (const listener of this.vaultListeners) listener(change);
+    });
+    const overrides: Partial<VaultAdapter> = {
+      writeText: (path, text) => this.record({ path, type: 'write', text,
+        hash: sha256Bytes(new TextEncoder().encode(text)) }, () => raw.writeText(path, text)),
+      writeBinary: async (path, bytes) => {
+        // FileManager verifies downloaded bytes using its existing byte budget. Echo handling
+        // must not allocate a second attachment buffer beside an active transfer.
+        let finished!: () => void;
+        const done = new Promise<void>((resolve) => { finished = resolve; });
+        const receipt: Receipt = { path, type: 'write', stat: done.then(() => raw.stat(path)) };
+        this.remember(receipt);
+        try {
+          await raw.writeBinary(path, bytes);
+          finished();
+          await receipt.stat;
+        } catch (error) { finished(); this.forget(receipt); throw error; }
+      },
+      processText: async (path, fn) => {
+        await raw.processText(path, (current) => {
+          const output = fn(current);
+          this.remember({ path, type: 'write', ...(output === current ? {} : { text: output }),
+            hash: sha256Bytes(new TextEncoder().encode(output)) });
+          return output;
+        });
+      },
+      createEmptyFile: async (path) => {
+        const receipt: Receipt = { path, type: 'write', text: '', hash: sha256Bytes(new Uint8Array()) };
+        this.remember(receipt);
+        try {
+          const created = await raw.createEmptyFile(path);
+          if (!created) this.forget(receipt);
+          return created;
+        } catch (error) { this.forget(receipt); throw error; }
+      },
+      createFolder: async (path) => {
+        if (await raw.pathExists(path)) await raw.createFolder(path);
+        else await this.record({ path, type: 'folder' }, () => raw.createFolder(path));
+      },
+      rename: (from, to) => this.record({ path: to, oldPath: from, type: 'rename' }, () => raw.rename(from, to)),
+      trash: (path) => this.record({ path, type: 'delete' }, () => raw.trash(path)),
+      deleteFile: (path) => this.record({ path, type: 'delete' }, () => raw.deleteFile(path)),
+      onChange: (listener) => {
+        this.vaultListeners.add(listener);
+        return () => this.vaultListeners.delete(listener);
+      },
+    };
+    this.adapter = new Proxy(raw, { get: (target, key: keyof VaultAdapter) => {
+      const override = overrides[key];
+      if (override !== undefined) return override;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- rebound to the original adapter below
+      const value = target[key];
+      return typeof value === 'function' ? value.bind(target) : value;
+    }, set: (_target, key, value: unknown) => Reflect.set(overrides, key, value) });
+  }
+
+  /** Initial binds persist the mutated binding at their existing commit boundary. */
+  async initialize(binding: Binding, persist = true): Promise<void> {
+    this.binding = binding;
+    this.shared = isSharedBinding(binding);
+    if (binding.rescueFolderMove !== undefined) await this.finishRescueMove(persist);
+    if (!isSharedBinding(binding) || binding.rescueFolder !== undefined) return;
+    binding.rescueFolder = chooseRescueFolder(await this.rootNames());
+    if (persist) await this.deps.store.setBinding(binding);
+  }
+
+  role(): VaultRole { return this.binding?.role ?? 'owner'; }
+  dispose(): void {
+    this.offVault(); this.receipts.length = 0; this.ownText.clear();
+    this.vaultListeners.clear(); this.listeners.clear();
+  }
+  isOwnText(path: string, text: string): boolean {
+    return this.ownText.get(path) === text;
+  }
+  setRole(role: VaultRole): void {
+    if (this.binding === null) return;
+    this.binding.role = role;
+    for (const listener of this.listeners) listener();
+  }
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  rescueFolder(): string { return this.binding?.rescueFolder ?? 'Unsynced changes'; }
+  isRescuePath(path: string): boolean {
+    const root = nameKey(path.split('/')[0] ?? '');
+    const move = this.binding?.rescueFolderMove;
+    return this.shared && [this.rescueFolder(), ...(move === undefined ? [] : [move.from, move.to])]
+      .some((folder) => root === nameKey(folder));
+  }
+
+  async admit(change: LocalChange): Promise<'pass' | 'handled'> {
+    if (!this.shared) return 'pass';
+    if (await this.consumeOwnChange(change)) return 'handled';
+    if (change.type === 'rename' && this.isRescuePath(change.oldPath)) {
+      if (await this.adapter.pathExists(change.path)) {
+        if (await this.adapter.pathExists(change.oldPath)) await this.preserve(change.path);
+        else await this.adapter.rename(change.path, change.oldPath);
+      }
+      return 'handled';
+    }
+    const node = this.at(change.type === 'rename' ? change.oldPath : change.path);
+    if (this.role() === 'viewer' && change.type === 'rename' && node !== undefined) {
+      if (await this.adapter.pathExists(change.path)) {
+        if (await this.adapter.pathExists(change.oldPath)) await this.preserve(change.oldPath);
+        await this.adapter.rename(change.path, change.oldPath);
+      }
+      return 'handled';
+    }
+    if (this.isRescuePath(change.path)) {
+      if (change.type === 'rename' && !this.isRescuePath(change.oldPath)) {
+        if (node !== undefined) await this.restore(node);
+      }
+      return 'handled';
+    }
+    if (this.role() !== 'viewer') return 'pass';
+    const classification = classify(change.path, change.kind, this.adapter.configDir);
+    if (classification === 'excluded' || classification === 'not-synced') return 'handled';
+    if (change.type === 'delete') {
+      if (node !== undefined) await this.restore(node);
+    } else if (await this.adapter.pathExists(change.path)) {
+      if (node?.kind === 'note' && node.syncedSha256 != null
+        && await sha256Bytes(await this.adapter.readBinary(change.path)) === node.syncedSha256) return 'handled';
+      // Preserve by rename, so a writer racing the read cannot be silently overwritten.
+      if (node?.kind !== 'folder') await this.preserve(change.path);
+      if (node !== undefined) await this.restore(node);
+    }
+    return 'handled';
+  }
+
+  rescue(path: string, bytes: Uint8Array | string): Promise<string> {
+    return this.serializeRescue(async () => {
+      const destination = await this.destination(path);
+      if (typeof bytes === 'string') await this.adapter.writeText(destination, bytes);
+      else await this.adapter.writeBinary(destination, bytes);
+      this.notify(path);
+      return destination;
+    });
+  }
+
+  /** Moves whole files/folders without imposing an attachment-size limit on preservation. */
+  preserve(path: string): Promise<string> {
+    return this.serializeRescue(async () => {
+      const destination = await this.destination(path);
+      await this.adapter.rename(path, destination);
+      this.notify(path);
+      return destination;
+    });
+  }
+
+  async prepareRemotePath(path: string): Promise<boolean> {
+    if (!this.isRescuePath(path)) return false;
+    return this.serializeRescue(async () => {
+      const persist = await this.deps.store.getBinding() !== null;
+      if (this.binding?.rescueFolderMove !== undefined) {
+        await this.finishRescueMove(persist);
+        if (!this.isRescuePath(path)) return true;
+      }
+      const previous = this.rescueFolder();
+      const next = chooseRescueFolder([...await this.rootNames(), previous, path.split('/')[0]!]);
+      if (this.binding !== null) {
+        const pending = { ...this.binding, rescueFolderMove: { from: previous, to: next } };
+        // Persist exclusion of both roots before touching disk; a crash cannot expose rescued content.
+        if (persist) await this.deps.store.setBinding(pending);
+        this.binding.rescueFolderMove = pending.rescueFolderMove;
+        await this.finishRescueMove(persist);
+      }
+      return true;
+    });
+  }
+
+  private async finishRescueMove(persist: boolean): Promise<void> {
+    const binding = this.binding;
+    const move = binding?.rescueFolderMove;
+    if (binding === null || move === undefined) return;
+    if (await this.adapter.pathExists(move.from)) {
+      if (await this.adapter.pathExists(move.to)) throw new Error('Rescue relocation destination is occupied');
+      await this.adapter.rename(move.from, move.to);
+    }
+    const completed = { ...binding, rescueFolder: move.to };
+    delete completed.rescueFolderMove;
+    if (persist) await this.deps.store.setBinding(completed);
+    binding.rescueFolder = move.to;
+    delete binding.rescueFolderMove;
+  }
+
+  private at(path: string): LocalNode | undefined {
+    return [...this.deps.tree.trackedNodes().values()].find((node) => nameKey(node.path) === nameKey(path));
+  }
+  private async restore(node: LocalNode): Promise<void> {
+    const nodes = [...this.deps.tree.trackedNodes().values()]
+      .filter((entry) => entry.id === node.id || entry.path.startsWith(`${node.path}/`))
+      .sort((a, b) => a.path.length - b.path.length);
+    for (const entry of nodes) {
+      if (entry.kind === 'folder') await this.adapter.createFolder(entry.path);
+      else await this.deps.tree.restore(entry);
+    }
+  }
+  private async rootNames(): Promise<string[]> {
+    const listing = await this.adapter.listPath('');
+    return [...listing.files, ...listing.folders,
+      ...[...this.deps.tree.trackedNodes().values()].map((node) => node.path.split('/')[0]!)];
+  }
+  private async destination(path: string): Promise<string> {
+    const folder = this.rescueFolder();
+    await this.adapter.createFolder(folder);
+    const name = path.split('/').at(-1)!;
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    const date = new Date(this.deps.clock.now());
+    const pad = (value: number) => String(value).padStart(2, '0');
+    const stamp = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}-${pad(date.getMinutes())}`;
+    const listing = await this.adapter.listPath(folder);
+    const occupied = new Set([...listing.files, ...listing.folders].map(nameKey));
+    for (let ordinal = 1; ; ordinal++) {
+      const candidate = `${folder}/${base} (${stamp})${ordinal === 1 ? '' : ` ${ordinal}`}${ext}`;
+      if (!occupied.has(nameKey(candidate)) && !await this.adapter.pathExists(candidate)) return candidate;
+    }
+  }
+  private notify(path: string): void {
+    this.deps.notice(`${path.split('/').at(-1)!} can't be synced (view only). Your version is in ${this.rescueFolder()}.`);
+  }
+  private serializeRescue<T>(action: () => Promise<T>): Promise<T> {
+    const next = this.rescueTail.then(action);
+    this.rescueTail = next.catch(() => undefined);
+    return next;
+  }
+  private remember(receipt: Receipt): void {
+    if (receipt.text !== undefined) this.ownText.set(receipt.path, receipt.text);
+    this.receipts.push(receipt);
+    if (this.receipts.length > 1024) this.receipts.shift();
+  }
+  private forget(receipt: Receipt): void {
+    const index = this.receipts.indexOf(receipt);
+    if (index >= 0) this.receipts.splice(index, 1);
+  }
+  private async record(receipt: Receipt, action: () => Promise<void>): Promise<void> {
+    this.remember(receipt);
+    try { await action(); } catch (error) { this.forget(receipt); throw error; }
+  }
+  private async consumeOwnChange(change: LocalChange): Promise<boolean> {
+    const captured = this.ownEvents.get(change);
+    this.ownEvents.delete(change);
+    const receipts = captured === null ? [] : captured === undefined
+      ? this.receipts.filter((entry) => this.matches(entry, change)) : [captured];
+    if (receipts.length === 0) return false;
+    for (const receipt of receipts) this.forget(receipt);
+    if (receipts[0]!.stat !== undefined) {
+      const expected = await receipts[0]!.stat;
+      const current = await this.adapter.stat(change.path);
+      return current === null || expected !== null && expected !== undefined
+        && current.mtime === expected.mtime && current.size === expected.size;
+    }
+    if (receipts[0]!.hash !== undefined) {
+      if (!await this.adapter.pathExists(change.path)) return true;
+      const hash = await sha256Bytes(await this.adapter.readBinary(change.path));
+      const expected = await Promise.all([...receipts,
+        ...this.receipts.filter((entry) => entry.path === change.path && entry.type === 'write')]
+        .flatMap((receipt) => receipt.hash === undefined ? [] : [receipt.hash]));
+      return expected.includes(hash);
+    }
+    return true;
+  }
+  private matches(entry: Receipt, change: LocalChange): boolean {
+    return entry.path === change.path && (
+      entry.type === 'write' && (change.type === 'create' || change.type === 'modify')
+      || entry.type === 'folder' && change.type === 'create' && change.kind === 'folder'
+      || entry.type === 'delete' && change.type === 'delete'
+      || entry.type === 'rename' && change.type === 'rename' && entry.oldPath === change.oldPath);
+  }
+}

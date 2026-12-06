@@ -16,9 +16,10 @@ import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } f
 import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
 import { PathIndex } from './paths';
-import type { Binding, LocalStore } from './store';
+import { isSharedBinding, type Binding, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
+import { RoleGate } from './roleGate';
 import { TreeSync, type TreeApi } from './tree';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
@@ -92,6 +93,7 @@ export interface SyncEngineDeps {
 
 /** Composes tree, feed, document and editor lifecycles around one durable local store. */
 export class SyncEngine {
+  roleGate: RoleGate | null = null;
   readonly deviceName: string;
   readonly deviceSessionId: string;
   private readonly api: SyncEngineApi;
@@ -166,6 +168,11 @@ export class SyncEngine {
     this.createThumbnailRenderer = deps.createThumbnailRenderer;
     this.isMobile = deps.isMobile ?? Platform.isMobile;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
+  }
+
+  isReadOnly(path: string): boolean {
+    return (this.roleGate?.role() ?? this.binding?.role) === 'viewer'
+      && !this.roleGate?.isRescuePath(path);
   }
 
   get bindingToken(): object {
@@ -501,17 +508,38 @@ export class SyncEngine {
       let createsSettled: Promise<void> | null = null;
       let finishCreates: () => void = () => undefined;
       const nodes = () => treeReady ? tree.trackedNodes() : cachedNodes;
+      const roleGate = new RoleGate({
+        adapter: this.adapter, store: this.store, clock: this.clock,
+        notice: (message) => { new Notice(message); },
+        tree: { trackedNodes: nodes, restore: async (node) => {
+          if (node.kind === 'note') await this.docs!.restoreSynced(node.id);
+          else await files.download(node.id);
+        } },
+      });
+      await roleGate.initialize(binding, initial === undefined);
+      this.roleGate = roleGate;
+      roleGate.subscribe(() => { for (const listener of this.listeners) listener(); });
+      const adapter = isSharedBinding(binding) ? roleGate.adapter : this.adapter;
       const byteBudget = new ByteBudget();
       const thumbnails = new ThumbnailService({
         byteBudget,
-        api: this.api,
+        api: {
+          getContentThumbnail: (...args) => this.api.getContentThumbnail(...args),
+          getVersionThumbnail: (...args) => this.api.getVersionThumbnail(...args),
+          putContentThumbnail: async (...args) => {
+            if (roleGate.role() !== 'viewer') await this.api.putContentThumbnail(...args);
+          },
+          putVersionThumbnail: async (...args) => {
+            if (roleGate.role() !== 'viewer') await this.api.putVersionThumbnail(...args);
+          },
+        },
         store: this.store,
         renderer: this.createThumbnailRenderer(),
         clock: this.clock,
         nodes,
         fileStates: () => this.store.fileStates(),
-        readBinary: (path) => this.adapter.readBinary(path),
-        stat: (path) => this.adapter.stat(path),
+        readBinary: (path) => adapter.readBinary(path),
+        stat: (path) => adapter.stat(path),
       });
       this.thumbnails = thumbnails;
       type StorageInfo = Awaited<ReturnType<SyncEngineApi['storage']>>;
@@ -613,11 +641,12 @@ export class SyncEngine {
           this.api.downloadRange(nodeId, versionId, start, end),
       };
       files = new FileManager({
+        roleGate,
         byteBudget,
-        localCreatesPending: () => createsSettled,
+        localCreatesPending: () => roleGate.role() === 'viewer' ? null : createsSettled,
         api: filesApi,
         store: this.store,
-        adapter: this.adapter,
+        adapter,
         nodes,
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
@@ -656,9 +685,10 @@ export class SyncEngine {
       if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
       if (generation !== this.generation) return { committed, connected: false };
       const docs = new DocManager({
+        roleGate,
         api: this.api,
         store: this.store,
-        adapter: this.adapter,
+        adapter,
         syncUrl: capabilities.sync.url,
         createSocket: this.createDocSocket,
         now: this.now,
@@ -671,9 +701,10 @@ export class SyncEngine {
       // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       tree = new TreeSync({
+        roleGate,
         api: this.api,
         store: this.store,
-        adapter: this.adapter,
+        adapter,
         vaultId: binding.vaultId,
         deviceName: this.deviceName,
         docs,
@@ -687,13 +718,15 @@ export class SyncEngine {
       if (generation !== this.generation) return { committed, connected: false };
       await tree.start();
       treeReady = true;
-      await files.recoverPlaceholderRenames((change) => tree.onLocalChange(change));
+      await files.recoverPlaceholderRenames(async (change) => {
+        if (await roleGate.admit(change) === 'pass') await tree.onLocalChange(change);
+      });
       if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined) {
         for await (const progress of applyBinding(initial.plan, {
           tree,
           docs,
-          adapter: this.adapter,
+          adapter,
           store: this.store,
           deviceName: this.deviceName,
           ...(initial.beforeApply === undefined ? {} : { beforeApply: initial.beforeApply }),
@@ -703,7 +736,7 @@ export class SyncEngine {
         }
       }
 
-      this.offVault = this.adapter.onChange((change) => {
+      this.offVault = adapter.onChange((change) => {
         if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return;
         const creating = change.type === 'create';
         if (creating && pendingCreates++ === 0) {
@@ -714,12 +747,13 @@ export class SyncEngine {
           const activeDocs = this.docs;
           const activeFiles = this.files;
           if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
+          if (await roleGate.admit(change) === 'handled') return;
           const trackedFile = [...activeTree.trackedNodes().values()]
             .find((node) => node.kind === 'file' && node.path === change.path);
           let treeChanged = false;
           if (change.type === 'modify') {
             const nodeId = await this.noteIdAtPath(change.path);
-            if (nodeId !== null) await activeDocs.ingestDisk(nodeId, await this.adapter.readText(change.path));
+            if (nodeId !== null) await activeDocs.ingestDisk(nodeId, await adapter.readText(change.path));
             else if (trackedFile !== undefined) await activeFiles.localChanged(trackedFile.id);
             else {
               await activeTree.onLocalChange(change);
@@ -777,6 +811,14 @@ export class SyncEngine {
               if (!filesStartActive()) return;
               this.notifyNodes();
             }
+            if (roleGate.role() === 'viewer') {
+              const tracked = new Set([...tree.trackedNodes().values()].map((node) => node.path));
+              for (const entry of await adapter.list()) {
+                if (entry.kind === 'file' && !tracked.has(entry.path)) {
+                  await roleGate.admit({ type: 'create', path: entry.path, kind: 'file' });
+                }
+              }
+            }
             const adopted = await tree.adoptUntrackedFiles();
             if (!filesStartActive()) return;
             if (cachedStorage !== null) await files.refreshStorage();
@@ -791,7 +833,7 @@ export class SyncEngine {
             this.localFilesStatus = null;
             void files.start().then(() => {
               if (filesStartActive() && this.thumbnails === thumbnails) {
-                thumbnails.startBackfill();
+                if (roleGate.role() !== 'viewer') thumbnails.startBackfill();
                 this.retryPendingDownloads();
               }
             }).catch(() => undefined);
@@ -915,6 +957,7 @@ export class SyncEngine {
     await this.changeTail;
     this.docs = null;
     await disposing;
+    this.roleGate?.dispose();
     this.workspaceLive.clear();
     this.explicitLive.clear();
   }

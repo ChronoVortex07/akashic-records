@@ -1,0 +1,154 @@
+import { IDBFactory } from 'fake-indexeddb';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { RoleGate, chooseRescueFolder } from '../src/sync/roleGate';
+import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
+import { MemoryVault } from './memoryVault';
+
+const stores: LocalStore[] = [];
+afterEach(() => { for (const store of stores.splice(0)) store.close(); });
+
+async function fixture(role: Binding['role'] = 'viewer') {
+  const store = await openLocalStore('gate', new IDBFactory());
+  stores.push(store);
+  const binding: Binding = { serviceUrl: 'https://example.test', vaultId: '1'.repeat(32),
+    userId: '2'.repeat(32), vaultName: 'Shared', boundAt: 0, ...(role ? { role } : {}) };
+  await store.setBinding(binding);
+  const vault = new MemoryVault({ 'Note.md': 'shared' });
+  const node: LocalNode = { id: '3'.repeat(32), name: 'Note.md', path: 'Note.md', parentId: null,
+    kind: 'note', revision: 1, syncedSha256: null, mtime: 1, size: 6 };
+  const nodes = new Map([[node.id, node]]);
+  const restore = vi.fn(async (entry: LocalNode) => { await gate.adapter.writeText(entry.path, 'shared'); });
+  const notice = vi.fn();
+  const gate = new RoleGate({ adapter: vault, store, tree: { trackedNodes: () => nodes, restore }, notice,
+    clock: { now: () => new Date(2026, 11, 6, 14, 5).getTime() } });
+  await gate.initialize(binding);
+  return { gate, vault, store, restore, notice, nodes };
+}
+
+describe('RoleGate', () => {
+  it('viewer edit is rescued and the shared note restored', async () => {
+    const f = await fixture();
+    await f.vault.writeText('Note.md', 'private');
+    expect(await f.gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' })).toBe('handled');
+    expect(await f.vault.readBinary('Unsynced changes/Note (2026-12-06 14-05).md'))
+      .toEqual(new TextEncoder().encode('private'));
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    expect(f.notice).toHaveBeenCalledWith("Note.md can't be synced (view only). Your version is in Unsynced changes.");
+  });
+
+  it('viewer-created file moves to the rescue folder', async () => {
+    const f = await fixture();
+    await f.vault.writeText('new.bin', 'private');
+    await f.gate.admit({ type: 'create', path: 'new.bin', kind: 'file' });
+    expect(await f.vault.stat('new.bin')).toBeNull();
+    expect(await f.vault.readText('Unsynced changes/new (2026-12-06 14-05).bin')).toBe('private');
+  });
+
+  it.each(['rename', 'move', 'delete', 'config move', 'rescue move'] as const)('viewer %s of a shared file is undone locally', async (type) => {
+    const f = await fixture();
+    if (type === 'delete') {
+      await f.vault.trash('Note.md');
+      await f.gate.admit({ type, path: 'Note.md', kind: 'file' });
+    } else {
+      const path = type === 'rename' ? 'Renamed.md' : type === 'config move' ? '.obsidian/Note.md'
+        : type === 'rescue move' ? 'Unsynced changes/Note.md' : 'folder/Note.md';
+      await f.vault.rename('Note.md', path);
+      await f.gate.admit({ type: 'rename', path, oldPath: 'Note.md', kind: 'file' });
+      expect(await f.vault.stat(path)).toBeNull();
+    }
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+  });
+
+  it.each(['editor', 'manager', 'owner'] as const)('rescue folder never syncs, even after an upgrade to %s', async (role) => {
+    const f = await fixture();
+    f.gate.setRole(role);
+    expect(await f.gate.admit({ type: 'create', path: 'Unsynced changes/a.md', kind: 'file' })).toBe('handled');
+    expect(f.gate.isRescuePath('UNSYNCED CHANGES/a.md')).toBe(true);
+    expect(f.gate.isRescuePath('Unsynced changes elsewhere/a.md')).toBe(false);
+  });
+
+  it('rescue folder name avoids a shared root entry', () => {
+    expect(chooseRescueFolder([])).toBe('Unsynced changes');
+    expect(chooseRescueFolder(['UNSYNCED CHANGES'])).toBe('Unsynced changes (Akashic)');
+    expect(chooseRescueFolder(['Unsynced changes', 'unsynced changes (akashic)', 'Unsynced changes (2)']))
+      .toBe('Unsynced changes (3)');
+  });
+
+  it('a remote node at the rescue path renames the local rescue folder', async () => {
+    const f = await fixture();
+    await f.gate.rescue('Note.md', 'private');
+    await f.gate.prepareRemotePath('UNSYNCED CHANGES');
+    expect(f.gate.rescueFolder()).toBe('Unsynced changes (Akashic)');
+    expect((await f.store.getBinding())?.rescueFolder).toBe('Unsynced changes (Akashic)');
+    expect(await f.vault.readText('Unsynced changes (Akashic)/Note (2026-12-06 14-05).md')).toBe('private');
+  });
+
+  it('serializes colliding rescue names and preserves every copy', async () => {
+    const f = await fixture();
+    const paths = await Promise.all([f.gate.rescue('Note.md', 'one'), f.gate.rescue('Note.md', 'two')]);
+    expect(paths).toEqual(['Unsynced changes/Note (2026-12-06 14-05).md', 'Unsynced changes/Note (2026-12-06 14-05) 2.md']);
+  });
+
+  it('a rescue-folder relocation interrupted after rename recovers before syncing', async () => {
+    const f = await fixture('editor');
+    await f.gate.rescue('Note.md', 'private');
+    const save = f.store.setBinding.bind(f.store);
+    vi.spyOn(f.store, 'setBinding').mockImplementation(async (binding) => {
+      if (binding?.rescueFolder === 'Unsynced changes (Akashic)') throw new Error('storage unavailable');
+      await save(binding);
+    });
+    await expect(f.gate.prepareRemotePath('Unsynced changes')).rejects.toThrow('storage unavailable');
+    expect(f.gate.isRescuePath('Unsynced changes (Akashic)/Note.md')).toBe(true);
+    const pending = await f.store.getBinding();
+    expect(pending?.rescueFolderMove).toEqual({ from: 'Unsynced changes', to: 'Unsynced changes (Akashic)' });
+    vi.restoreAllMocks();
+    f.gate.dispose();
+    const next = new RoleGate({ adapter: f.vault, store: f.store, clock: { now: () => 0 }, notice: f.notice,
+      tree: { trackedNodes: () => f.nodes, restore: f.restore } });
+    await next.initialize(pending!);
+    expect(next.rescueFolder()).toBe('Unsynced changes (Akashic)');
+    expect((await f.store.getBinding())?.rescueFolderMove).toBeUndefined();
+    expect(await f.vault.readText('Unsynced changes (Akashic)/Note (2026-12-06 14-05).md')).toBe('private');
+    expect(next.isRescuePath('Unsynced changes')).toBe(false);
+    next.dispose();
+  });
+
+  it('consumes plugin writes but rescues an external edit racing their delayed event', async () => {
+    const f = await fixture();
+    await f.gate.adapter.writeText('Note.md', 'remote');
+    await f.gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
+    expect(f.restore).not.toHaveBeenCalled();
+    await f.gate.adapter.writeText('Note.md', 'remote next');
+    await f.vault.writeText('Note.md', 'external race');
+    await f.gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
+    expect(f.restore).toHaveBeenCalledOnce();
+  });
+
+  it('owned bindings are unaffected', async () => {
+    const f = await fixture('owner');
+    expect(await f.gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' })).toBe('pass');
+    expect(await f.gate.admit({ type: 'create', path: 'Unsynced changes/a.md', kind: 'file' })).toBe('pass');
+  });
+
+  it('rescue-folder renames cannot publish rescued content after an upgrade', async () => {
+    const f = await fixture('editor');
+    await f.gate.rescue('Note.md', 'private');
+    await f.vault.rename('Unsynced changes', 'Publish');
+    await f.gate.admit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Publish', kind: 'folder' });
+    expect(await f.vault.pathExists('Publish')).toBe(false);
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(true);
+  });
+
+  it('viewer deletion of a folder restores its descendants', async () => {
+    const f = await fixture();
+    const note = [...f.nodes.values()][0]!;
+    const folder = { ...note, id: '4'.repeat(32), kind: 'folder' as const, path: 'folder', name: 'folder' };
+    f.nodes.set(folder.id, folder);
+    f.nodes.set(note.id, { ...note, path: 'folder/Note.md', parentId: folder.id });
+    await f.vault.rename('Note.md', 'folder/Note.md');
+    await f.vault.trash('folder');
+    await f.gate.admit({ type: 'delete', path: 'folder', kind: 'folder' });
+    expect(await f.vault.readText('folder/Note.md')).toBe('shared');
+  });
+});

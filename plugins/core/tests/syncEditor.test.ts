@@ -41,6 +41,45 @@ afterEach(async () => {
 });
 
 describe('syncEditorExtension', () => {
+  it('viewer is read-only before attachment and local transactions never reach Yjs', async () => {
+    const f = fakeEditorEngine('shared');
+    f.engine.isReadOnly = () => true;
+    const pending = deferred<Y.Doc>();
+    f.engine.attach.mockImplementation(() => pending.promise);
+    const view = editorView('shared', f.engine);
+    expect(view.state.readOnly).toBe(true);
+    expect(view.state.facet(EditorView.editable)).toBe(false);
+    view.dispatch({ changes: { from: 0, insert: 'private' } });
+    expect(view.state.doc.toString()).toBe('shared');
+    pending.resolve(f.document);
+    await waitFor(() => f.engine.ingestDisk.mock.calls.length > 0, 'viewer did not bind');
+    view.dispatch({ changes: { from: 0, insert: 'private' } });
+    expect(f.document.getText('content').toString()).toBe('shared');
+    view.destroy();
+  });
+
+  it('editor becomes read-only in place when the role drops to viewer', async () => {
+    const f = fakeEditorEngine('shared');
+    let viewer = false;
+    f.engine.isReadOnly = () => viewer;
+    const view = editorView('shared', f.engine);
+    await waitFor(() => f.engine.ingestDisk.mock.calls.length > 0, 'editor did not bind');
+    viewer = true;
+    f.notify();
+    expect(view.state.readOnly).toBe(true);
+    expect(view.state.facet(EditorView.editable)).toBe(false);
+    view.dispatch({ changes: { from: 0, insert: 'private' } });
+    expect(f.document.getText('content').toString()).toBe('shared');
+    f.document.getText('content').insert(6, ' remote');
+    expect(view.state.doc.toString()).toBe('shared remote');
+    viewer = false;
+    f.notify();
+    expect(view.state.readOnly).toBe(false);
+    view.dispatch({ changes: { from: 0, insert: 'edit ' } });
+    expect(f.document.getText('content').toString()).toBe('edit shared remote');
+    expect(f.engine.attach).toHaveBeenCalledOnce();
+    view.destroy();
+  });
   it('binding an editor whose text differs from Y applies one minimal change, not a full replace', async () => {
     const fixture = fakeEditorEngine('hello brave world');
     const changes: Array<{ from: number; to: number; insert: string }> = [];
@@ -274,6 +313,7 @@ function fakeEditorEngine(text: string): {
   const awareness = new Awareness(ydoc);
   const listeners = new Set<() => void>();
   const engine = {
+    isReadOnly: (_path: string) => false,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
     bindingToken: {},

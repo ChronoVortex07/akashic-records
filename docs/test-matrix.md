@@ -5,6 +5,31 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 5 (2026-12-06): `ch run "scripts/plugin.sh check"` passed lint,
+all typechecks, builds, package/release checks and **1,263 tests** (0 failed,
+38 existing live-service tests skipped): shared 55, sync-server 70, plugin 1,138.
+Viewer tests cover all vault-event entry points, read-only editors before binding
+and in-place role changes, startup/atomic-write-back disk races, offline note
+restoration, attachment downloads, own-write events, rescue root collisions and
+interrupted relocation recovery. Native write-menu visibility remains a UI scope
+concern; see [the Task 5 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-5-report.md)
+for exact commands, intermediate failures and scope notes. No device/e2e pass is claimed.
+
+All eight mutations ran in `/tmp/akashic-task5-mutations.xGV2hL` and were restored
+exactly after each run. Byte comparisons confirmed the seven scratch source files
+match the final working tree. No mutation remains.
+
+| Task 5 control disabled | Failing regression | Final mutation result |
+|---|---|---|
+| S11 rescue-path upload refusal | `the single upload entry refuses rescue paths including resumed transfers after upgrade` | 1 failed; two forbidden upload starts |
+| Rescue-path tree creation refusal | `shared editor tree create and startup adoption refuse the rescue folder` | 1 failed; rescue entries produced tree creates |
+| Engine admission before all queued local change branches | `viewer vault events are gated before note ingestion, file changes and tree operations` | 1 failed; viewer move was not undone |
+| Viewer startup disk-ingestion policy | `viewer startup rescues changed disk text without applying it to Yjs` | 1 failed; local text reached Yjs |
+| Viewer atomic write-back policy | `viewer write-back rescues racing disk text before restoring synced Yjs text` | 1 failed; racing local text reached Yjs |
+| Editor transaction boundary | `viewer is read-only before attachment and local transactions never reach Yjs`; `editor becomes read-only in place when the role drops to viewer` | 2 failed; local editor changes were accepted |
+| Viewer thumbnail posting refusal | `viewer thumbnail posting is refused even for previously queued preview work` | 1 failed; forbidden thumbnail posting occurred |
+| Durable rescue-folder relocation intent | `a rescue-folder relocation interrupted after rename recovers before syncing` | 1 failed; recovery/exclusion intent was absent |
+
 Milestone 3A Task 3, fix round 1 (2026-12-05): the final covering kick/feed suite passed **42 tests**
 (0 failed, 0 skipped). The full backend suite ran once and passed **1,798 tests** in 166.96 seconds
 (0 failed, 0 skipped). The role-change tests now issue API requests,

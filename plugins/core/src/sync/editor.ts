@@ -1,4 +1,4 @@
-import { Compartment, EditorState, Prec, Transaction, type Extension } from '@codemirror/state';
+import { Annotation, Compartment, EditorState, Prec, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, keymap, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import { editorInfoField } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
@@ -22,6 +22,7 @@ const MAX_BIND_RETRY_MS = 5_000;
 
 /** The editor-facing subset implemented by SyncEngine and by the plugin's mutable engine host. */
 export interface EditorSyncEngine {
+  isReadOnly(path: string): boolean;
   readonly deviceName: string;
   readonly deviceSessionId: string;
   readonly bindingToken: object;
@@ -36,6 +37,19 @@ export interface EditorSyncEngine {
 /** Binds Obsidian source editors to their note document without replacing the whole editor value. */
 export function syncEditorExtension(engine: EditorSyncEngine): Extension {
   const collaboration = new Compartment();
+  const permission = new Compartment();
+  const alignment = Annotation.define<boolean>();
+  const readOnly = (path: string | null) => path !== null && engine.isReadOnly(path);
+  const permissions = () => [
+    EditorState.readOnly.compute([editorInfoField], (state) => readOnly(editorPath(state))),
+    EditorView.editable.compute([editorInfoField], (state) => !readOnly(editorPath(state))),
+  ];
+  const viewerBoundary = Prec.highest(EditorState.transactionFilter.of((transaction) => {
+    if (transaction.docChanged && readOnly(editorPath(transaction.startState))
+      && editorPath(transaction.startState) === editorPath(transaction.state)
+      && transaction.annotation(ySyncAnnotation) === undefined && !transaction.annotation(alignment)) return [];
+    return transaction;
+  }));
   const fileIdentityBoundary = Prec.highest(EditorState.transactionFilter.of((transaction) => {
     if (editorPath(transaction.startState) === editorPath(transaction.state)) return transaction;
     return [transaction, { effects: collaboration.reconfigure([]) }];
@@ -57,6 +71,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     constructor(private readonly view: EditorView) {
       this.path = editorPath(view.state);
       this.unsubscribe = engine.subscribe(() => {
+        this.view.dispatch({ effects: permission.reconfigure(permissions()) });
         if (
           this.nodeId !== null
           && (this.sessionId !== engine.deviceSessionId || this.bindingToken !== engine.bindingToken)
@@ -155,7 +170,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
           this.view.dispatch({
             ...(change === null ? {} : { changes: change }),
             effects: collaboration.reconfigure(extension),
-            annotations: Transaction.addToHistory.of(false),
+            annotations: [Transaction.addToHistory.of(false), alignment.of(true)],
           });
           this.nodeId = nodeId;
           this.sessionId = engine.deviceSessionId;
@@ -211,7 +226,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       this.bindingToken = null;
     }
   });
-  return [collaboration.of([]), fileIdentityBoundary, plugin];
+  return [collaboration.of([]), permission.of(permissions()), viewerBoundary, fileIdentityBoundary, plugin];
 }
 
 function editorPath(state: EditorState): string | null {

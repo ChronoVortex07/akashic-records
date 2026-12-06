@@ -6,6 +6,7 @@ import { SyncApiError, type SyncApi } from './api';
 import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { CommitResponse, FileContent, StartUploadResponse } from './contract';
 import { sha256Bytes } from './hash';
+import type { RoleGate } from './roleGate';
 import type { FileState, LocalNode, LocalStore, Transfer } from './store';
 
 const INITIAL_RETRY_MS = 1_000;
@@ -54,6 +55,7 @@ export interface FilesStatus {
 }
 
 export interface FileManagerDeps {
+  roleGate?: RoleGate;
   byteBudget: ByteBudget;
   /** Live create admission only; bounded here because remote removal can await us. */
   localCreatesPending?: () => Promise<void> | null;
@@ -795,6 +797,12 @@ export class FileManager implements FileHooks {
     await this.flushOwnership();
     const node = this.node(nodeId);
     if (!node || this.disposed) return;
+    if (this.deps.roleGate?.role() === 'viewer' && this.uploads.has(nodeId)) {
+      if (await this.deps.adapter.pathExists(node.path)) await this.deps.roleGate.preserve(node.path);
+      await this.deleteUpload(nodeId);
+      await this.queueDownload(node, true);
+      return;
+    }
     // The durable queue proves ownership of an unsent local file even before its first FileState.
     if (this.uploads.has(nodeId)) { this.addJob(nodeId, 'up'); return; }
     const state = this.stateFor(node);
@@ -844,6 +852,11 @@ export class FileManager implements FileHooks {
       return;
     }
     if (stat.size > this.maxBytes()) {
+      if (this.deps.roleGate?.role() === 'viewer') {
+        await this.deps.roleGate.preserve(node.path);
+        await this.queueDownload(node, true);
+        return;
+      }
       await this.markTooLarge(node, stat);
       if (remote) await this.queueDownload(node);
       return;
@@ -956,6 +969,10 @@ export class FileManager implements FileHooks {
   }
 
   private async split(node: LocalNode, localOnly?: boolean): Promise<void> {
+    if (this.deps.roleGate?.role() === 'viewer') {
+      await this.deps.roleGate.preserve(node.path);
+      return;
+    }
     // Pending creation proves intent, not ownership. An empty occupant may be our
     // interrupted create; preserve it locally through every occupied-path caller.
     const crashArtifact = localOnly === undefined && this.stateFor(node)?.status === 'placeholder-pending' &&
@@ -977,6 +994,15 @@ export class FileManager implements FileHooks {
   }
 
   private async queueUpload(nodeId: string, disk: DiskSnapshot): Promise<void> {
+    if (this.deps.roleGate?.role() === 'viewer') {
+      const node = this.node(nodeId);
+      if (node) {
+        await this.deps.roleGate.preserve(node.path);
+        await this.deleteUpload(nodeId);
+        await this.queueDownload(node, true);
+      }
+      return;
+    }
     const existing = this.uploads.get(nodeId);
     const same = existing?.sha256 === disk.sha256;
     if (existing && !same) await this.cancelTransfer(existing);
@@ -1066,6 +1092,7 @@ export class FileManager implements FileHooks {
   }
 
   private async cancelTransfer(transfer: Transfer): Promise<void> {
+    if (this.deps.roleGate?.role() === 'viewer') return;
     const { intentId, uploadId } = transfer;
     if (intentId) await this.mutate(() => this.deps.api.cancelUploadIntent(intentId));
     // Pre-intent v6 rows can only cancel a known upload; never start work for cleanup.
@@ -1319,6 +1346,8 @@ export class FileManager implements FileHooks {
   /** S11: the single upload entry checks provenance across node identities, including
    * resumed transfers. A queued intent alone is never evidence of user content. */
   private async mayUploadEmpty(node: LocalNode, disk: DiskSnapshot): Promise<boolean> {
+    if (this.deps.roleGate?.isRescuePath(disk.path)) return false;
+    if (this.deps.roleGate?.role() === 'viewer') return false;
     if (disk.size !== 0 || contentOf(node)?.size === 0) return true;
     const state = this.states.get(node.id);
     if (state?.status === 'synced' || state?.status === 'too-large' || state?.userContent) return true;
@@ -1536,6 +1565,10 @@ export class FileManager implements FileHooks {
           check(false);
         } else {
           // Another writer finished after us: never persist a synced state for its bytes.
+          if (this.deps.roleGate?.role() === 'viewer') {
+            await this.split(node);
+            throw new DownloadChanged();
+          }
           if (disk.size > this.maxBytes()) await finish(() => this.markTooLarge(node, disk));
           else await step(() => this.queueUpload(nodeId, disk));
         }
@@ -1558,6 +1591,7 @@ export class FileManager implements FileHooks {
     if (disk.sha256 === content.sha256) return { kind: 'synced', disk };
     if (!state || state.status === 'placeholder-pending' || state.status === 'too-large') return { kind: 'split', stat };
     if (state.versionId !== null && state.status !== 'placeholder' && disk.sha256 === state.sha256) return { kind: 'write' };
+    if (this.deps.roleGate?.role() === 'viewer') return { kind: 'split', stat };
     return { kind: 'upload', disk };
   }
 

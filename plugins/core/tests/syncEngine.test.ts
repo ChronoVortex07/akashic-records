@@ -42,6 +42,115 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('viewer vault events are gated before note ingestion, file changes and tree operations', async () => {
+    const f = await makeFixture();
+    const operations = vi.spyOn(f.api, 'applyOps');
+    const ingest = vi.spyOn(DocManager.prototype, 'ingestDisk');
+    const changed = vi.spyOn(FileManager.prototype, 'localChanged');
+    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await f.vault.writeText('Note.md', 'private note');
+    f.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
+    await waitForAsync(async () => await f.vault.stat('Note.md') !== null
+      && await f.vault.readText('Note.md') === 'hello', 'viewer note was not restored');
+    await f.vault.writeBinary('private.bin', new TextEncoder().encode('private bytes'));
+    await waitForAsync(async () => await f.vault.stat('private.bin') === null, 'viewer file was not rescued');
+    await f.vault.rename('Note.md', 'Moved.md');
+    f.vault.emit({ type: 'rename', oldPath: 'Note.md', path: 'Moved.md', kind: 'file' });
+    await waitForAsync(async () => await f.vault.stat('Note.md') !== null, 'viewer move was not undone');
+    await f.vault.trash('Note.md');
+    f.vault.emit({ type: 'delete', path: 'Note.md', kind: 'file' });
+    await waitForAsync(async () => await f.vault.stat('Note.md') !== null, 'viewer delete was not undone');
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+    expect(operations).not.toHaveBeenCalled();
+    expect(ingest).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.putContentThumbnail).not.toHaveBeenCalled();
+    expect(f.api.putVersionThumbnail).not.toHaveBeenCalled();
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    expect(copies).toHaveLength(2);
+    expect((await f.store.getBinding())?.rescueFolder).toBe('Unsynced changes');
+  });
+
+  it('shared editor tree create and startup adoption refuse the rescue folder', async () => {
+    const f = await makeFixture();
+    const operations = vi.spyOn(f.api, 'applyOps');
+    const shared = { ...binding(f.server), role: 'editor' as const, rescueFolder: 'Unsynced changes' };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Unsynced changes/private.bin', 'private');
+    await f.vault.writeText('Unsynced changes/private.md', 'private note');
+    await f.engine.start(shared);
+    // Direct tree entry bypasses the event gate and exercises create admission itself.
+    const tree = (f.engine as unknown as { tree: TreeSync }).tree;
+    await tree.onLocalChange({ type: 'create', path: 'Unsynced changes/private.md', kind: 'file' });
+    expect(operations).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect((await f.store.nodes()).some((node) => node.path.startsWith('Unsynced changes/'))).toBe(false);
+  });
+
+  it('viewer tracked attachment modify and create events rescue bytes and reuse downloads', async () => {
+    const data = new TextEncoder().encode('shared file');
+    const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('shared file'), size: data.length };
+    const f = await makeFixture({ getTree: async () => ({ seq: 1,
+      nodes: [nodeView(), { ...fileNodeView(), content }] }) });
+    f.api.downloadRange = vi.fn(async () => data);
+    const changed = vi.spyOn(FileManager.prototype, 'localChanged');
+    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await waitForAsync(async () => f.vault.binary('scan.pdf')?.length === data.length, 'initial download missing');
+    await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('private modification'));
+    await waitForAsync(async () => f.vault.binary('scan.pdf')?.length === data.length, 'modified file not restored');
+    await f.vault.trash('scan.pdf');
+    await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('private recreation'));
+    await waitForAsync(async () => f.vault.binary('scan.pdf')?.length === data.length, 'recreated file not restored');
+    expect(changed).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.api.downloadRange).toHaveBeenCalledTimes(3);
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    expect((await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))))).sort())
+      .toEqual(['private modification', 'private recreation']);
+  });
+
+  it('viewer thumbnail posting is refused even for previously queued preview work', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor' });
+    const service = (f.engine as unknown as { thumbnails: ThumbnailService }).thumbnails;
+    const api = (service as unknown as { deps: { api: Pick<SyncEngineApi, 'putContentThumbnail' | 'putVersionThumbnail'> } }).deps.api;
+    f.engine.roleGate!.setRole('viewer');
+    await api.putContentThumbnail(FILE_ID, 'a'.repeat(64), JPEG, 'image/jpeg');
+    await api.putVersionThumbnail(FILE_ID, THUMBNAIL_VERSION, JPEG, 'image/jpeg');
+    expect(f.api.putContentThumbnail).not.toHaveBeenCalled();
+    expect(f.api.putVersionThumbnail).not.toHaveBeenCalled();
+    f.engine.roleGate!.setRole('editor');
+    await api.putContentThumbnail(FILE_ID, 'a'.repeat(64), JPEG, 'image/jpeg');
+    expect(f.api.putContentThumbnail).toHaveBeenCalledOnce();
+  });
+
+  it('viewer startup rescues untracked notes created while stopped', async () => {
+    const f = await makeFixture();
+    await f.vault.writeText('Offline.md', 'private offline note');
+    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    expect(await f.vault.pathExists('Offline.md')).toBe(false);
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('private offline note');
+  });
+
+  it('a remote rescue-path collision keeps both local rescued and shared content visible', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await f.engine.roleGate!.rescue('Note.md', 'private');
+    const tree = (f.engine as unknown as { tree: TreeSync }).tree;
+    await tree.applyRemote([{ kind: 'node.upsert', seq: 1, node_id: FILE_ID, node: {
+      id: FILE_ID, parent_id: null, name: 'Unsynced changes', kind: 'folder', revision: 1,
+      text_sha256: null, content: null,
+    } }]);
+    expect(f.engine.roleGate!.rescueFolder()).toBe('Unsynced changes (Akashic)');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(true);
+    expect((await f.store.nodes()).find((node) => node.id === FILE_ID)?.path).toBe('Unsynced changes');
+    expect((await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path)))
+      .toHaveLength(1);
+  });
   async function offlinePlaceholderFixture(incoming = false) {
     const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 };
     const announcement = { sha256: content.sha256, size: 6, received: 3, device_name: 'iPad', thumbnail: false };

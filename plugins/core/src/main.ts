@@ -1158,6 +1158,7 @@ function isObsidianConfigEntry(
 
 /** Keeps the registered CodeMirror extension stable while signed-in engines are replaced. */
 class EditorEngineHost implements EditorSyncEngine {
+  isReadOnly(path: string): boolean { return this.engine?.isReadOnly(path) ?? false; }
   private engine: SyncEngine | null = null;
   private emptyBindingToken: object = {};
   private offEngine: (() => void) | null = null;
