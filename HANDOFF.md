@@ -197,7 +197,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    denial). Each reviewed clean by Codex Astra (T2/T3 after one fix round). Backend 1,798, sync server 70, live e2e pass.
    **Plugin task 4 COMPLETE** (`b50efd3`+`219d6dc`, Sol, one fix round): sharing contract/API, `Binding.role/ownerName/
    rescueFolder`, opening a shared vault only into an empty Obsidian vault (re-checked right before commit);
-   `scripts/plugin.sh check` fully green again (1,106 passed). **Resume at the next open task** in the SDD ledger
+   `scripts/plugin.sh check` fully green again (1,106 passed). **Task 5 COMPLETE** (`7136ff3`+`33427ff`, Astra, one fix
+   round): viewer mode — `RoleGate` on every disk→Yjs path (engine handler, `docs.ts` startup/write-back/creation
+   replay), read-only editors, local-only rescue folder whose provenance survives rename chains (plugin 1,274 passed).
+   Carried to Task 7: hiding write actions in Obsidian's file menus for viewers (R11). **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
    Claude weekly budget is used up (2026-12-06), keeping this handoff current.
