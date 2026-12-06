@@ -200,7 +200,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    `scripts/plugin.sh check` fully green again (1,106 passed). **Task 5 COMPLETE** (`7136ff3`+`33427ff`, Astra, one fix
    round): viewer mode — `RoleGate` on every disk→Yjs path (engine handler, `docs.ts` startup/write-back/creation
    replay), read-only editors, local-only rescue folder whose provenance survives rename chains (plugin 1,274 passed).
-   Carried to Task 7: hiding write actions in Obsidian's file menus for viewers (R11). **Resume at the next open task** in the SDD ledger
+   Carried to Task 7: hiding write actions in Obsidian's file menus for viewers (R11). **Task 6 COMPLETE** (`abad7c8`+`14dd547`, Astra, one
+   fix round): `AccessMonitor` follows role changes (editors flip read-only/editable in place, edits refused after a
+   downgrade are rescued) and losing access (one persisted notice, shared files to Obsidian's trash, rescue folder
+   kept, unbound); a feed 4401 on a shared binding goes through the monitor before any sign-out (plugin 1,305 passed). **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
    Claude weekly budget is used up (2026-12-06), keeping this handoff current.
