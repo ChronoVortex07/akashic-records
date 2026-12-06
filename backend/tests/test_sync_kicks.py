@@ -170,7 +170,7 @@ class FakeSyncClient:
         if self.fail:
             raise SyncUnavailable
 
-    def replace_text(self, node_id: str, text: str) -> str:
+    def replace_text(self, node_id: str, text: str, *, user_id: str, session_id: str) -> str:
         raise AssertionError("replace_text was not expected")
 
     def flush(self, node_id: str) -> str:
@@ -605,6 +605,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
     observed: dict[str, object] = {}
 
     class Response:
+        status_code = 200
         def raise_for_status(self) -> None:
             if observed.get("fail"):
                 raise RuntimeError("request body must never escape")
@@ -643,7 +644,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
     client.kick("user", USER_ID, timeout=1.25)
     client.kick("user_vault", f"{USER_ID}:{VAULT_ID}")
     assert client.flush(NODE_ID) == "previous value"
-    assert client.replace_text(NODE_ID, "replacement") == "previous value"
+    assert client.replace_text(NODE_ID, "replacement", user_id=USER_ID, session_id=SESSION_ID) == "previous value"
 
     kwargs = observed["client_kwargs"]
     assert kwargs["timeout"] == 3.0
@@ -662,7 +663,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
         ),
         (
             f"/documents/{NODE_ID}/replace-text",
-            {"json": {"text": "replacement"}},
+            {"json": {"text": "replacement", "user_id": USER_ID, "session_id": SESSION_ID}},
         ),
     ]
 
@@ -681,4 +682,4 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
     ):
         observed["response_json"] = invalid
         with pytest.raises(SyncUnavailable):
-            client.replace_text(NODE_ID, "replacement")
+            client.replace_text(NODE_ID, "replacement", user_id=USER_ID, session_id=SESSION_ID)

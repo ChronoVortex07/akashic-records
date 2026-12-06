@@ -22,7 +22,7 @@ from knowledge_api.config import Settings
 from knowledge_api.db import Database
 from knowledge_api.sync.documents import Editor
 from knowledge_api.sync.models import TreeOp
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, make_share
 from tests.test_api_v2 import _auth, _error, _exchange, _user
 from tests.test_route_inventory import assert_route_inventory, walk_routes
 
@@ -91,7 +91,7 @@ class FakeSyncClient:
     ) -> None:
         del kind, target_id, timeout
 
-    def replace_text(self, node_id: str, text: str) -> str:
+    def replace_text(self, node_id: str, text: str, *, user_id: str, session_id: str) -> str:
         self.calls.append((node_id, text))
         if self.failure is not None:
             raise self.failure
@@ -122,6 +122,35 @@ class SyncCase:
     @property
     def headers(self) -> dict[str, str]:
         return _auth(self.owner_token)
+
+
+@pytest.mark.parametrize("loss", ["downgrade", "remove", "revoke_session"])
+def test_restore_revalidates_after_flush(sync_case, monkeypatch, loss):
+    case = sync_case
+    db = case.app.database
+    share = make_share(db, VAULT_ID, case.other_id, "editor")
+    original_flush = case.sync.flush
+
+    def lose_access(node_id):
+        with db.connect() as conn:
+            if loss == "downgrade":
+                conn.execute("UPDATE vault_shares SET role = 'viewer' WHERE id = ?", (share,))
+            elif loss == "remove":
+                conn.execute("UPDATE vault_shares SET status = 'removed' WHERE id = ?", (share,))
+            else:
+                conn.execute("UPDATE device_sessions SET revoked_at = created_at WHERE user_id = ?", (case.other_id,))
+        return original_flush(node_id)
+
+    monkeypatch.setattr(case.sync, "flush", lose_access)
+    response = case.client.post(
+        f"/v2/notes/{NOTE_ID}/versions/{case.version_id}/restore",
+        headers=_auth(case.other_token), json={},
+    )
+    assert response.status_code == 404
+    assert case.sync.calls == []
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM versions WHERE reason IN ('before-restore', 'restored')").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action = 'version.restored'").fetchone()[0] == 0
 
 
 @pytest.fixture

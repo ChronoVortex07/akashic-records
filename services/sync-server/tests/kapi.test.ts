@@ -17,7 +17,7 @@ describe('KapiClient', () => {
   it.each(['read', 'edit'])('validates %s passes with the authoritative vault id', async (mode) => {
     const directory = await mkdtemp(join(tmpdir(), 'akashic-kapi-validation-'));
     const socketPath = join(directory, 'kapi.sock');
-    let payload: unknown = { mode, vault_id: 'a'.repeat(32) };
+    let payload: unknown = { mode, vault_id: 'a'.repeat(32), awareness_name: null };
     const server = createServer((_request, response) => {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify(payload));
@@ -29,7 +29,7 @@ describe('KapiClient', () => {
     });
     const client = new KapiClient(socketPath, Buffer.alloc(32, 1));
     const validation = { sid: 's', sub: 'u', doc: 'b'.repeat(32), mode: 'edit' as const };
-    await expect(client.validatePass(validation)).resolves.toEqual({ mode, vaultId: 'a'.repeat(32) });
+    await expect(client.validatePass(validation)).resolves.toEqual({ mode, vaultId: 'a'.repeat(32), awarenessName: null });
     for (const invalid of [
       { mode }, { mode, vault_id: null }, { mode, vault_id: 'a'.repeat(31) },
       { mode, vault_id: 'A'.repeat(32) }, { mode, vault_id: 'z'.repeat(32) },

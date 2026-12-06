@@ -30,6 +30,22 @@ _INVITATIONS = """SELECT s.*, v.name AS vault_name, owner.display_name AS owner_
                     AND s.status = 'waiting' AND s.expires_at > ?"""
 
 
+def people_rows(conn: sqlite3.Connection, vault_id: str) -> list[sqlite3.Row]:
+    """The authoritative roster shared by the people API and relay labels."""
+
+    return conn.execute(
+        """SELECT u.id AS user_id, u.display_name, u.email, 'owner' AS role
+           FROM vaults AS v JOIN users AS u ON u.id = v.owner_id WHERE v.id = ?
+           UNION ALL
+           SELECT u.id, u.display_name, u.email, s.role
+           FROM vault_shares AS s JOIN users AS u ON u.id = s.user_id
+           JOIN vaults AS v ON v.id = s.vault_id
+           WHERE s.vault_id = ? AND s.status = 'active' AND u.status = 'active'
+             AND u.id <> v.owner_id
+           ORDER BY display_name COLLATE NOCASE, user_id""", (vault_id, vault_id),
+    ).fetchall()
+
+
 class ShareService:
     def __init__(self, db: Database, audit: AuditLog, clock: Clock) -> None:
         self._db = db
@@ -182,17 +198,7 @@ class ShareService:
             conn.execute("BEGIN")
             policy.require(conn, user_id, vault_id, Permission.READ)
             privileged = policy.vault_role(conn, user_id, vault_id) in {VaultRole.OWNER, VaultRole.MANAGER}
-            rows = conn.execute(
-                """SELECT u.id AS user_id, u.display_name, u.email, 'owner' AS role
-                   FROM vaults AS v JOIN users AS u ON u.id = v.owner_id WHERE v.id = ?
-                   UNION ALL
-                   SELECT u.id, u.display_name, u.email, s.role
-                   FROM vault_shares AS s JOIN users AS u ON u.id = s.user_id
-                   JOIN vaults AS v ON v.id = s.vault_id
-                   WHERE s.vault_id = ? AND s.status = 'active' AND u.status = 'active'
-                     AND u.id <> v.owner_id
-                   ORDER BY display_name COLLATE NOCASE, user_id""", (vault_id, vault_id),
-            ).fetchall()
+            rows = people_rows(conn, vault_id)
             people = [Person(r["user_id"], r["display_name"], VaultRole(r["role"]), r["email"] if privileged else None) for r in rows]
             invitations = None
             if privileged:

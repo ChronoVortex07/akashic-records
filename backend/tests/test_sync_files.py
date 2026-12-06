@@ -34,7 +34,7 @@ from knowledge_api.sync.policy import NotVisible, Permission, VaultRole
 from knowledge_api.sync.quota import QuotaExceeded
 from knowledge_api.sync.staging import StagingStore
 from knowledge_api.sync.tree import TreeService
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, make_share
 from tests.test_sync_documents import RecordingNotifier, _insert_node, _insert_user, _insert_vault
 
 
@@ -149,6 +149,63 @@ def test_start_never_skips_for_blob_held_by_another_owner(h):
     assert start.status == "open" and start.missing == [0]
     assert start.result is None
     assert h.files.storage(OTHER).used_bytes == 5
+
+
+@pytest.mark.parametrize("reference", ["file", "note", "thumbnail"])
+def test_shared_editor_cannot_dedupe_owners_private_blob(h, reference):
+    from knowledge_api.sync.documents import DocumentService
+    from tests.test_api_sync import _document_state
+
+    # Both vaults belong to OWNER, but OTHER can read only the shared one.
+    with h.db.connect() as conn:
+        conn.execute("UPDATE vaults SET owner_id = ? WHERE id = ?", (OWNER, OTHER_VAULT))
+    make_share(h.db, OTHER_VAULT, OTHER, "editor")
+    data = b"private content"
+    if reference == "note":
+        note = "33" * 16
+        _insert_node(h.db, h.clock, note, VAULT, kind="note")
+        documents = DocumentService(h.db, h.blobs, h.clock, h.notifier)
+        documents.store(note, _document_state(data.decode()), [])
+        version = documents.list_versions(OWNER, note)[0]
+        with pytest.raises(NotVisible):
+            documents.version_text(OTHER, note, version.id)
+    else:
+        version = h.commit(data)
+        if reference == "thumbnail":
+            h.files.put_thumbnail(OWNER, SESSION, NODE, version.version_id, JPEG, "image/jpeg")
+            data = JPEG
+            with pytest.raises(NotVisible):
+                h.files.get_thumbnail(OTHER, NODE, version.version_id)
+        else:
+            with pytest.raises(NotVisible):
+                h.files.read_range(OTHER, NODE, version.version_id, 0, None)
+
+    start = h.files.start_upload(OTHER, PHONE, OTHER_VAULT, FOREIGN,
+                                 digest(data), len(data), None, "ab" * 16)
+    assert start.status == "open" and start.result is None
+    assert h.scalar("SELECT count(*) FROM versions WHERE node_id = ?", (FOREIGN,)) == 0
+    unknown = h.files.start_upload(OTHER, PHONE, OTHER_VAULT, FOREIGN,
+                                   digest(b"unknown content"), len(data), None, "ac" * 16)
+    assert (start.status, start.missing) == (unknown.status, unknown.missing)
+    # Supplying the actual bytes remains legitimate and deduplicates storage.
+    h.files.put_piece(OTHER, PHONE, start.upload_id, 0, data, digest(data))
+    result = h.files.commit_upload(OTHER, PHONE, start.upload_id)
+    assert h.files.read_range(OTHER, FOREIGN, result.version_id, 0, None)[0] == data
+
+
+def test_readable_shared_blob_deduplication_charges_the_destination_owner(h):
+    h.commit()
+    make_share(h.db, VAULT, OTHER, "viewer")
+    with h.db.connect() as conn:
+        conn.execute("UPDATE users SET quota_bytes = 4 WHERE id = ?", (OTHER,))
+    with pytest.raises(QuotaExceeded):
+        h.files.start_upload(OTHER, PHONE, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None, "ad" * 16)
+    with h.db.connect() as conn:
+        conn.execute("UPDATE users SET quota_bytes = 5 WHERE id = ?", (OTHER,))
+    result = h.files.start_upload(OTHER, PHONE, OTHER_VAULT, FOREIGN, digest(b"hello"), 5, None, "ad" * 16)
+    assert result.status == "committed"
+    assert h.files.storage(OTHER).used_bytes == 5
+    assert h.files.read_range(OTHER, FOREIGN, result.result.version_id, 0, None)[0] == b"hello"
 
 
 def test_resume_returns_missing_pieces(h):

@@ -19,7 +19,7 @@ from .blobs import BlobStore
 from . import quota
 from .feed_notify import FeedNotifier
 from .feed_store import write_event
-from .policy import NotVisible, Permission, require_node
+from .policy import NotVisible, Permission, require_node, require_write_session
 
 SnapshotReason: TypeAlias = Literal[
     "idle",
@@ -88,12 +88,17 @@ class DocumentService:
         state: bytes,
         editors: list[Editor],
         snapshot: Literal["before-restore"] | None = None,
+        *,
+        restore: Editor | None = None,
     ) -> bool:
         """Merge relay state, optionally forcing a live-note snapshot atomically."""
 
         publish: tuple[str, int] | None = None
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if restore is not None:
+                require_write_session(conn, restore.user_id, restore.session_id,
+                                      node_id, format_utc(self._clock.now()))
             row = conn.execute(
                 """SELECT d.*, n.vault_id, n.deleted_at
                    FROM documents AS d

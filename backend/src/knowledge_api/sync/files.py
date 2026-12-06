@@ -221,11 +221,13 @@ class FileService:
                             (node["current_version_id"], node_id),
                         ).fetchone()
                         unchanged = current is not None and current["sha256"] == sha256
-                        held = quota.holds_blob(conn, owner, sha256)
+                        held = policy.can_read_blob(conn, user_id, sha256)
                         now = format_utc(self._clock.now())
                         if unchanged or held:
                             if self._blobs.size(sha256) != size:
                                 raise UploadMismatch()
+                            quota.recompute(conn, owner)
+                            quota.require_room(conn, owner, 0 if quota.holds_blob(conn, owner, sha256) else size)
                             if unchanged:
                                 result = self._result(conn, node, current["id"], None)
                             else:

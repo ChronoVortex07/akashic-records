@@ -141,6 +141,13 @@ class PassService:
         self._db = db
         self._issuer = issuer
 
+    def awareness_name(self, user_id: str, vault_id: str) -> str:
+        from .shares import people_rows
+
+        with self._db.connect() as conn:
+            rows = people_rows(conn, vault_id)
+        return next((row["display_name"] for row in rows if row["user_id"] == user_id), "Someone")
+
     def validate(
         self,
         session_id: str,

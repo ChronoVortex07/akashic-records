@@ -5,6 +5,40 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A final-review P1 (2026-12-06): A1, A2, A3, B1 and B2/D2 regressions
+were reproduced before their fixes. The final backend gate passed **1,826 tests**;
+`ch run "scripts/plugin.sh check"` passed lint, all typechecks, builds,
+package/release checks and **1,346 tests** (shared 55, sync-server 82, plugin 1,209;
+0 failed, 43 live-service tests skipped). R20 supplies roster-derived names in
+owned vaults too. The single `ch run scripts/e2e.sh` invocation passed **43 tests** and both
+service log scans; all 51 injected log canaries were rejected. Every command is
+recorded in the [P1 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/fix-P1-report.md).
+
+| P1 mutation | Failing regression(s) | Result |
+|---|---|---|
+| A1: use the destination owner's references instead of the caller's readable references | `test_shared_editor_cannot_dedupe_owners_private_blob[file/note/thumbnail]` | 3 failed; 98 deselected |
+| A1: skip quota admission for a readable blob first charged to another owner | `test_readable_shared_blob_deduplication_charges_the_destination_owner` | 1 failed; 100 deselected |
+| A2: remove the post-flush authorization check | `test_restore_revalidates_after_flush[downgrade/remove/revoke_session]` | 3 failed; 43 deselected |
+| A2: bypass active/unexpired matching-session enforcement at the durable restore boundary | `test_restore_store_rechecks_actor_under_write_lock[session/expired]` | 2 failed, 3 passed; 28 deselected |
+| A2: require READ instead of WRITE at the durable restore boundary | `test_restore_store_rechecks_actor_under_write_lock[downgrade]` | 1 failed, 4 passed; 28 deselected |
+| A2: remove the write transaction enclosing authorization and persistence | `test_restore_commit_serializes_membership_change` | 1 failed; 32 deselected; membership committed between authorization and replacement |
+| A2: omit the restore actor from the candidate-store RPC | `restore is denied at replacement commit after downgrade/remove/session` | 3 failed; 57 filtered |
+| A2: apply/broadcast the replacement before its guarded commit succeeds | `restore is denied at replacement commit after downgrade/remove/session` | 3 failed; 57 filtered; live text changed despite denial |
+| A3: omit share cleanup from account tombstoning | `test_delete_grantee_removes_shares_and_copied_email` (all seven statuses, user-id and email-only references) | 14 failed; 58 deselected |
+| B1: count pending admissions without closing their routes | `kicks an authenticated connection while its document is still loading`; `pending admission in the kicked vault is revoked`; `cancels a pending multiplexed admission without closing other vaults or load waiters` | 3 failed; 57 filtered; closure absent while load remained blocked |
+| B2: accept mismatched awareness UIDs | `awareness with another user's uid is dropped without interrupting document sync`; `drops the entire awareness message when a later state has a forged uid` | 2 failed; 58 filtered |
+| B2: omit the verified UID stamp | `legacy awareness is stamped and labels come from people` (read/edit); `legacy awareness in an owned vault uses the roster label` | 3 failed; 57 filtered |
+| D2: retain caller-supplied shared-vault names | `legacy awareness is stamped and labels come from people` (read/edit) | 2 failed; 58 filtered; raw legacy observer received `Forged owner` |
+| D2: omit the authoritative roster name in Python | `test_awareness_name_uses_current_people_list` | 1 failed; 32 deselected |
+
+All **14 mutations were detected in both rounds**, including the final R20
+implementation, then restored byte-for-byte in a `finally`
+block and checked against their original SHA-256 values. Mutation commands,
+full log locations and restoration hashes are in the P1 report. No mutation
+remains. The changes use the existing private service routes; public schemas and
+API revision 5 remain unchanged.
+
+
 Milestone 3A Task 8 (2026-12-06): `ch run "scripts/plugin.sh check"` passed
 lint, all typechecks, builds, package/release checks and **1,340 tests**
 (0 failed, 38 existing live-service tests skipped): shared 55, sync-server 77,

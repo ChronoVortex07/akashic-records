@@ -1,7 +1,5 @@
 import { ID_PATTERN, TEXT_KEY, applyTextDiff } from '@akashic-records/sync-shared';
 import {
-  IncomingMessage,
-  MessageType,
   Server,
   type Connection,
   type Document,
@@ -10,10 +8,12 @@ import {
 import * as Y from 'yjs';
 
 import type { SyncConfig } from './config.js';
+import { claimAdmission, installAdmissionCancellation, type AdmissionContext, type AdmissionRoute } from './admissions.js';
 import {
   createInternalServer,
   InternalNotFoundError,
   InternalUnavailableError,
+  InternalForbiddenError,
   type KickKind,
 } from './internal.js';
 import {
@@ -26,7 +26,7 @@ import {
 import { log } from './logger.js';
 import type { PassClaims, PassVerifier } from './passes.js';
 
-interface SyncContext {
+interface SyncContext extends AdmissionContext {
   userId?: string;
   vaultId?: string;
   sessionId?: string;
@@ -69,6 +69,7 @@ interface PendingAdmission {
   vaultId: string;
   sessionId: string;
   revoked: boolean;
+  route: AdmissionRoute;
   cleanup: ReturnType<typeof setTimeout>;
 }
 
@@ -132,8 +133,10 @@ export function createSyncServer(
     stopOnSignals: false,
     debounce: 1_000,
     maxDebounce: 3_000,
-    onAuthenticate: async ({ documentName, token, connectionConfig }) => {
+    onAuthenticate: async ({ documentName, token, connectionConfig, context }) => {
       if (destroyed || !ID_PATTERN.test(documentName)) throw null;
+      const route = claimAdmission(context, token, documentName);
+      if (route === undefined) throw null;
       let claims: PassClaims;
       let validated: ValidatedPass;
       try {
@@ -162,11 +165,16 @@ export function createSyncServer(
           mode: claims.mode === 'read' || validated.mode === 'read' ? 'read' : 'edit',
         };
       } catch {
+        route.release();
         throw null;
       }
+      if (route.closed) throw null;
       connectionConfig.readOnly = claims.mode === 'read';
       const admissionId = `${++admissionVersion}`;
-      const cleanup = setTimeout(() => forgetAdmission(admissionId), Math.min(
+      const cleanup = setTimeout(() => {
+        route.close(EXPIRED);
+        forgetAdmission(admissionId);
+      }, Math.min(
         Math.max(0, claims.exp - deps.now()) * 1_000,
         MAX_TIMER_MS,
       ));
@@ -177,13 +185,15 @@ export function createSyncServer(
         vaultId: validated.vaultId,
         sessionId: claims.sid,
         revoked: false,
+        route,
         cleanup,
       });
-      return contextFromClaims(claims, admissionId, validated.vaultId);
+      return { ...contextFromClaims(claims, admissionId, validated.vaultId), admissionRoute: route };
     },
     connected: async ({ connection, context }) => {
       connection.onClose(() => {
         clearTimers(connection);
+        context.admissionRoute?.release();
         forgetAdmission(context.admissionId);
       });
       const admission = takeAdmission(context.admissionId);
@@ -296,7 +306,7 @@ export function createSyncServer(
       }
       return state.length === 0 ? undefined : state;
     },
-    beforeHandleMessage: async ({ connection, context, update }) => {
+    beforeHandleMessage: async ({ connection, context }) => {
       if (destroyed) throw EXPIRED;
       if (!connectionIsActive(connection, context)) {
         if (isRevoked(context)) terminate(connection, KICKED);
@@ -306,7 +316,40 @@ export function createSyncServer(
         terminate(connection, EXPIRED);
         throw EXPIRED;
       }
-      dropUnverifiedAwareness(update, context.userId);
+    },
+    beforeHandleAwareness: async ({ states, removedClients, context, documentName, connection }) => {
+      if (connection === undefined || context === undefined) return;
+      const drop = () => { states.clear(); removedClients.clear(); };
+      if (!completeContext(context) || !connectionIsActive(connection, context)) {
+        drop();
+        return;
+      }
+      for (const state of states.values()) {
+        const user: unknown = state.user;
+        if (user !== undefined && (typeof user !== 'object' || user === null
+          || ('uid' in user && user.uid !== context.userId))) {
+          drop();
+          return;
+        }
+      }
+      if (states.size === 0) return;
+      try {
+        // Fetch the same current roster identity as the people API, including
+        // for already-connected owners when a vault becomes shared.
+        const identity = await deps.kapi.validatePass({
+          sub: context.userId, sid: context.sessionId, doc: documentName, mode: context.mode,
+        });
+        if (!connectionIsActive(connection, context)) { drop(); return; }
+        for (const state of states.values()) {
+          state.user = {
+            ...state.user,
+            uid: context.userId,
+            name: identity.awarenessName ?? 'Someone',
+          };
+        }
+      } catch {
+        drop();
+      }
     },
     onChange: async ({ documentName, context }) => {
       if (!completeEditorContext(context)) return;
@@ -343,6 +386,8 @@ export function createSyncServer(
       throw null;
     },
   });
+
+  installAdmissionCancellation(publicServer.hocuspocus);
 
   async function persistDocument(
     documentName: string,
@@ -591,7 +636,7 @@ export function createSyncServer(
       for (const connection of document.getConnections() as Connection<SyncContext>[]) {
         const context = connection.context;
         const matched = matchesKick(kind, id, document.name, context);
-        if (matched) {
+        if (matched && !closedConnections.has(connection)) {
           matches.push(connection);
           if (context.admissionId !== undefined) matchedAdmissions.add(context.admissionId);
         }
@@ -606,7 +651,7 @@ export function createSyncServer(
       if (!matched || matchedAdmissions.has(admission.id) || admission.revoked) continue;
       admission.revoked = true;
       revokedAdmissions.add(admission.id);
-      closed += 1;
+      if (admission.route.close(KICKED)) closed += 1;
     }
     if (closed > 0) log('connections_kicked', { kind, id, closed });
     return closed;
@@ -656,6 +701,11 @@ export function createSyncServer(
     if (closedConnections.has(connection)) return;
     clearTimers(connection);
     closedConnections.add(connection);
+    if (connection.context.admissionRoute !== undefined) {
+      connection.context.admissionRoute.close(event, true);
+      connection.close(event);
+      return;
+    }
     connection.sendStateless(JSON.stringify({
       type: 'akashic-close',
       code: event.code,
@@ -664,7 +714,7 @@ export function createSyncServer(
     terminateConnection(publicServer.hocuspocus, connection, event);
   }
 
-  async function replaceText(nodeId: string, text: string): Promise<string> {
+  async function replaceText(nodeId: string, text: string, actor: Editor): Promise<string> {
     if (destroyed) throw new InternalUnavailableError();
     const direct = await publicServer.hocuspocus
       .openDirectConnection(nodeId, { internal: true })
@@ -688,23 +738,33 @@ export function createSyncServer(
                 storedDocument,
                 'before-restore',
               );
-              let replaced = false;
+              if (!Y.equalSnapshots(storedSnapshot, Y.snapshot(storedDocument))) continue;
+              // Prepare in isolation. Python authorizes and commits this update
+              // under the same write lock as membership/session changes. Only a
+              // committed replacement may be applied or broadcast to live peers.
+              const candidate = new Y.Doc();
+              let replacement: Uint8Array;
+              try {
+                Y.applyUpdate(candidate, Y.encodeStateAsUpdate(storedDocument));
+                const vector = Y.encodeStateVector(candidate);
+                previousText = candidate.getText(TEXT_KEY).toString();
+                applyTextDiff(candidate.getText(TEXT_KEY), text, 'replace-text');
+                replacement = Y.encodeStateAsUpdate(candidate, vector);
+                await deps.kapi.store(nodeId, Y.encodeStateAsUpdate(candidate), [actor], undefined, actor);
+              } finally {
+                candidate.destroy();
+              }
               await direct.transact((currentDocument) => {
-                const currentSnapshot = Y.snapshot(currentDocument);
-                if (!Y.equalSnapshots(storedSnapshot, currentSnapshot)) return;
-                const ytext = currentDocument.getText(TEXT_KEY);
-                previousText = ytext.toString();
-                applyTextDiff(ytext, text, 'replace-text');
-                replaced = true;
+                Y.applyUpdate(currentDocument, replacement, 'replace-text');
               });
-              if (!replaced) continue;
               await persistDocument(nodeId, storedDocument);
               return;
             }
             throw new Error('document changed during before-restore stores');
           }),
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof KapiError && error.status === 403) throw new InternalForbiddenError();
         throw new InternalUnavailableError();
       }
     } finally {
@@ -827,42 +887,6 @@ export function createSyncServer(
     },
   };
   return result;
-}
-
-function dropUnverifiedAwareness(update: Uint8Array, userId: string | undefined): void {
-  const message = new IncomingMessage(update);
-  message.readVarString(); // Hocuspocus document/session routing key.
-  if (message.readVarUint() !== MessageType.Awareness) return;
-  const payload = message.readVarUint8Array();
-  const states = new IncomingMessage(payload);
-  let verified = true;
-  try {
-    const count = states.readVarUint();
-    for (let index = 0; index < count; index++) {
-      states.readVarUint(); // Yjs client id (each device has its own cursor).
-      states.readVarUint(); // Awareness clock.
-      const state: unknown = JSON.parse(states.readVarString());
-      if (state !== null && !hasVerifiedUser(state, userId)) {
-        verified = false;
-        break;
-      }
-    }
-  } catch {
-    verified = false;
-  }
-  if (!verified) {
-    // In Hocuspocus 4.9, rejecting this hook closes the connection. Its receiver
-    // shares this buffer, so replace the entry count with zero: no states (even
-    // valid ones in the same batch) apply, and the document queue keeps draining.
-    payload[0] = 0;
-  }
-}
-
-function hasVerifiedUser(state: unknown, userId: string | undefined): boolean {
-  if (typeof state !== 'object' || state === null) return false;
-  const user = (state as Record<string, unknown>).user;
-  return typeof user === 'object' && user !== null
-    && 'uid' in user && typeof user.uid === 'string' && user.uid === userId;
 }
 
 function matchesKick(kind: KickKind, id: string, nodeId: string, context: SyncContext): boolean {

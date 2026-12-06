@@ -23,6 +23,7 @@ export interface PassValidation {
 export interface ValidatedPass {
   mode: 'read' | 'edit';
   vaultId: string;
+  awarenessName?: string | null;
 }
 
 export interface Kapi {
@@ -34,6 +35,7 @@ export interface Kapi {
     state: Uint8Array,
     editors: Editor[],
     snapshot?: StoreSnapshot,
+    restore?: Editor,
   ): Promise<void>;
   cancelPendingRequests(): void;
 }
@@ -95,14 +97,15 @@ export class KapiClient implements Kapi {
     }
     if (
       !isRecord(value)
-      || Object.keys(value).length !== 2
+      || Object.keys(value).length !== 3
       || (value.mode !== 'read' && value.mode !== 'edit')
       || typeof value.vault_id !== 'string'
       || !ID_PATTERN.test(value.vault_id)
+      || (value.awareness_name !== null && typeof value.awareness_name !== 'string')
     ) {
       throw new KapiError('pass validation response had the wrong shape');
     }
-    return { mode: value.mode, vaultId: value.vault_id };
+    return { mode: value.mode, vaultId: value.vault_id, awarenessName: value.awareness_name };
   }
 
   async load(nodeId: string): Promise<Uint8Array | null> {
@@ -117,11 +120,13 @@ export class KapiClient implements Kapi {
     state: Uint8Array,
     editors: Editor[],
     snapshot?: StoreSnapshot,
+    restore?: Editor,
   ): Promise<void> {
     const body = Buffer.from(JSON.stringify({
       state: Buffer.from(state).toString('base64'),
       editors,
       ...(snapshot === undefined ? {} : { snapshot }),
+      ...(restore === undefined ? {} : { restore }),
     }), 'utf8');
     const response = await this.call(
       'POST',

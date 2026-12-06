@@ -12,6 +12,10 @@ class SyncUnavailable(RuntimeError):
     """The sync server's internal API could not complete the request."""
 
 
+class RestoreDenied(Exception):
+    """The restore actor lost access before the replacement committed."""
+
+
 class SyncClient(Protocol):
     def kick(
         self,
@@ -23,7 +27,7 @@ class SyncClient(Protocol):
 
     def flush(self, node_id: str) -> str: ...
 
-    def replace_text(self, node_id: str, text: str) -> str: ...
+    def replace_text(self, node_id: str, text: str, *, user_id: str, session_id: str) -> str: ...
 
 
 class UnixSyncClient:
@@ -49,10 +53,11 @@ class UnixSyncClient:
     ) -> None:
         self._post("/kick", {"kind": kind, "id": target_id}, timeout=timeout)
 
-    def replace_text(self, node_id: str, text: str) -> str:
+    def replace_text(self, node_id: str, text: str, *, user_id: str, session_id: str) -> str:
         try:
             response = self._post(
-                f"/documents/{node_id}/replace-text", {"text": text}
+                f"/documents/{node_id}/replace-text",
+                {"text": text, "user_id": user_id, "session_id": session_id},
             )
             payload = response.json()
             if (
@@ -62,6 +67,8 @@ class UnixSyncClient:
             ):
                 raise ValueError("invalid replace-text response")
             return payload["previous_text"]
+        except RestoreDenied:
+            raise
         except Exception as exc:
             raise SyncUnavailable("sync service unavailable") from exc
 
@@ -93,7 +100,11 @@ class UnixSyncClient:
             if timeout is not None:
                 kwargs["timeout"] = timeout
             response = self._client.post(path, **kwargs)
+            if response.status_code == 403 and path.endswith("/replace-text"):
+                raise RestoreDenied()
             response.raise_for_status()
             return response
+        except RestoreDenied:
+            raise
         except Exception as exc:
             raise SyncUnavailable("sync service unavailable") from exc

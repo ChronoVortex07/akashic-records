@@ -200,8 +200,6 @@ async function setup(documents: string[], clock?: ManualClock) {
 describe('sync server', () => {
   it.each([
     ["another user's uid", { user: { uid: USER_B, name: 'Forged' } }],
-    ['no uid', { user: { name: 'Forged' } }],
-    ['no user', { cursor: { anchor: 1 } }],
     ['a non-string uid', { user: { uid: 123 } }],
   ])('awareness with %s is dropped without interrupting document sync', async (_label, state) => {
     const { keys, server } = await setup([DOC_A]);
@@ -228,6 +226,50 @@ describe('sync server', () => {
     }
   });
 
+  it.each(['edit', 'read'] as const)('legacy awareness is stamped and labels come from people (%s)', async (mode) => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    // The observer consumes raw wire awareness, just like a legacy client.
+    kapi.people.set(USER_A, 'Verified collaborator');
+    const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    try {
+      let anchor = 0;
+      for (const user of [{ name: 'Forged owner', color: '#123456' }, { uid: USER_A, name: 'Forged owner' }]) {
+        anchor++;
+        sender.provider.awareness!.setLocalState({ user, cursor: { anchor } });
+        sender.doc.getText('content').insert(0, 'barrier');
+        await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.cursor?.anchor === anchor,
+          'legacy cursor was missing or its label was spoofed');
+        expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user?.uid).toBe(USER_A);
+        expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user?.name).toBe('Verified collaborator');
+      }
+      sender.provider.awareness!.setLocalState(null);
+      await waitFor(() => !observer.provider.awareness!.getStates().has(sender.doc.clientID), 'removal was not relayed');
+      expect(sender.closeEvents).toEqual([]);
+    } finally {
+      sender.provider.destroy();
+      observer.provider.destroy();
+    }
+  });
+
+  it('legacy awareness in an owned vault uses the roster label', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    kapi.people.set(USER_A, 'Verified owner');
+    const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
+    try {
+      sender.provider.awareness!.setLocalState({ user: { name: 'My tablet', color: '#123456' } });
+      await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user?.name === 'Verified owner',
+        'legacy device cursor was not relayed');
+      expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user).toEqual({
+        uid: USER_A, name: 'Verified owner', color: '#123456',
+      });
+    } finally {
+      sender.provider.destroy();
+      observer.provider.destroy();
+    }
+  });
+
   it.each(['edit', 'read'] as const)('awareness with own uid is relayed (%s connection)', async (mode) => {
     const { keys, server } = await setup([DOC_A]);
     const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode }));
@@ -237,7 +279,9 @@ describe('sync server', () => {
       sender.provider.awareness!.setLocalState(state);
       await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.cursor?.anchor === 3,
         'own awareness was not relayed');
-      expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)).toEqual(state);
+      expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)).toEqual({
+        ...state, user: { ...state.user, name: 'Someone' },
+      });
       sender.provider.awareness!.setLocalState(null);
       await waitFor(() => !observer.provider.awareness!.getStates().has(sender.doc.clientID),
         'null awareness removal was not relayed');
@@ -344,6 +388,38 @@ describe('sync server', () => {
     releaseRetry();
     await kapi.waitForStores(1);
     expect(kapi.text(DOC_A)).toBe('survives a failed store');
+  });
+
+  it.each(['downgrade', 'remove', 'session'])('restore is denied at replacement commit after %s', async (_loss) => {
+    const keys = testKeys();
+    let revoked = false;
+    class RevokingKapi extends MemoryKapi {
+      override async store(
+        nodeId: string, state: Uint8Array, editors: Parameters<MemoryKapi['store']>[2],
+        snapshot?: Parameters<MemoryKapi['store']>[3],
+        restore?: { user_id: string; session_id: string },
+      ) {
+        if (restore !== undefined && revoked) throw new KapiError('restore denied', 403);
+        await super.store(nodeId, state, editors, snapshot);
+        if (snapshot === 'before-restore') revoked = true;
+      }
+    }
+    const kapi = new RevokingKapi([keys.jwk]);
+    const live = new Y.Doc();
+    live.getText('content').insert(0, 'newer content');
+    kapi.documents.set(DOC_A, Y.encodeStateAsUpdate(live));
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    try {
+      await expect(server.replaceText(DOC_A, 'old version')).rejects.toThrow('403');
+      expect(server.liveText(DOC_A)).toBe('newer content');
+      expect(kapi.text(DOC_A)).toBe('newer content');
+      expect(observer.doc.getText('content').toString()).toBe('newer content');
+    } finally {
+      observer.provider.destroy();
+      live.destroy();
+    }
   });
 
   it('snapshots the live text before a failed replacement store', async () => {
@@ -533,7 +609,7 @@ describe('sync server', () => {
     expect(textFromState(beforeRestoreStores[0]!.state)).toBe('accepted edit A');
     expect(textFromState(beforeRestoreStores[1]!.state)).toBe('edit A');
     expect(kapi.text(DOC_A)).toBe('edit A');
-    expect(server.liveText(DOC_A)).toBe('replacement C');
+    expect(server.liveText(DOC_A)).toBe('edit A');
 
     const beforeDeletion = new Y.Doc();
     const afterDeletion = new Y.Doc();
@@ -602,9 +678,9 @@ describe('sync server', () => {
       { previous_text: 'first replacement' },
     ]);
 
-    expect(attempts).toBe(4);
+    expect(attempts).toBe(6);
     expect(kapi.stores.map((store) => store.snapshot)).toEqual([
-      'before-restore', undefined, 'before-restore', undefined,
+      'before-restore', undefined, undefined, 'before-restore', undefined, undefined,
     ]);
     expect(kapi.stores[0]?.editors).toEqual([
       { user_id: 'user-1', session_id: 'session-1' },
@@ -757,8 +833,10 @@ describe('sync server', () => {
     await loadObserved;
     try {
       await expect(server.kick(kind, target)).resolves.toEqual({ closed: 1 });
+      await waitFor(() => closeEvents.includes(4403), 'pending connection was not closed while load was blocked', 4_500);
     } finally {
       releaseLoad();
+      provider.destroy();
     }
     await waitFor(() => closeEvents.includes(4403), 'pending connection was not closed');
 
@@ -769,6 +847,60 @@ describe('sync server', () => {
     expect(kapi.text(DOC_A)).toBe('');
     expect(kapi.stores).toHaveLength(0);
     provider.destroy();
+  });
+
+  it('cancels a pending multiplexed admission without closing other vaults or load waiters', async () => {
+    const keys = testKeys();
+    let releaseLoad!: () => void;
+    let loadStarted!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    const started = new Promise<void>((resolve) => { loadStarted = resolve; });
+    class WaitingKapi extends MemoryKapi {
+      override async load(nodeId: string) {
+        if (nodeId === DOC_A) { loadStarted(); await gate; }
+        return super.load(nodeId);
+      }
+    }
+    const kapi = new WaitingKapi([keys.jwk]);
+    kapi.documents.set(DOC_A, new Uint8Array());
+    kapi.documents.set(DOC_B, new Uint8Array());
+    kapi.vaults.set(DOC_B, VAULT_B);
+    const server = await startTestServer({ kapi, keys });
+    running.add(server);
+    const socket = new HocuspocusProviderWebsocket({ url: server.url, WebSocketPolyfill: WebSocket, maxAttempts: 1 });
+    const other = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sub: USER_A }), { websocketProvider: socket });
+    const closes: unknown[] = [];
+    const pending = new HocuspocusProvider({
+      websocketProvider: socket, name: DOC_A, document: new Y.Doc(), awareness: null,
+      token: pass(keys, DOC_A, { sub: USER_A }),
+      onStateless: ({ payload }) => closes.push(JSON.parse(payload) as unknown),
+    });
+    pending.attach();
+    await started;
+    const waiter = openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    try {
+      const kickedAt = Date.now();
+      await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 1 });
+      await waitFor(() => closes.some((value) => (value as { code: number }).code === 4403), 'pending route did not close');
+      expect(Date.now() - kickedAt).toBeLessThan(5_000);
+      await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 0 });
+      other.doc.getText('content').insert(0, 'other vault still works');
+      await waitFor(() => !other.provider.hasUnsyncedChanges, 'other vault was disconnected');
+      expect(other.closeEvents).toEqual([]);
+      expect(server.liveText(DOC_B)).toBe('other vault still works');
+      pending.document.getText('content').insert(0, 'revoked update');
+      releaseLoad();
+      const observer = await waiter;
+      expect(observer.doc.getText('content').toString()).toBe('');
+      observer.provider.destroy();
+      expect(server.liveText(DOC_A)).not.toBe('revoked update');
+    } finally {
+      releaseLoad();
+      (await waiter).provider.destroy();
+      pending.destroy();
+      other.provider.destroy();
+      socket.destroy();
+    }
   });
 
   it('keeps the connection when a renewed pass arrives before expiry', async () => {

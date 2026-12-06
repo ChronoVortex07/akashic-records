@@ -82,6 +82,7 @@ class SharingCase:
             "state": {"user": SimpleNamespace(id=user), "device_session": SimpleNamespace(id=session)},
             "app": SimpleNamespace(state=SimpleNamespace(
                 database=self.db, documents=self.documents, sync_client=sync, audit_log=self.audit,
+                clock=self.clock,
             )),
         })
         return _restore_version(request, node, self.note_version)

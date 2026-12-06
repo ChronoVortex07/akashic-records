@@ -82,6 +82,7 @@ export class MemoryKapi implements Kapi {
   readonly validations: PassValidation[] = [];
   readonly trashedDocuments = new Set<string>();
   readonly vaults = new Map<string, string>();
+  readonly people = new Map<string, string>();
   validatePassImpl: (pass: PassValidation) => Promise<'read' | 'edit'> =
     async (pass) => pass.mode;
 
@@ -93,7 +94,10 @@ export class MemoryKapi implements Kapi {
 
   async validatePass(pass: PassValidation): Promise<ValidatedPass> {
     this.validations.push({ ...pass });
-    return { mode: await this.validatePassImpl(pass), vaultId: this.vaults.get(pass.doc) ?? '1'.repeat(32) };
+    return {
+      mode: await this.validatePassImpl(pass), vaultId: this.vaults.get(pass.doc) ?? '1'.repeat(32),
+      awarenessName: this.people.get(pass.sub) ?? null,
+    };
   }
 
   async load(nodeId: string): Promise<Uint8Array | null> {
@@ -242,7 +246,9 @@ export async function startTestServer(
     internalSocketPath,
     kick: (kind, id) => post('/kick', { kind, id }),
     flush: (nodeId) => post(`/documents/${nodeId}/flush`, {}),
-    replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, { text }),
+    replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, {
+      text, user_id: 'user-1', session_id: 'session-1',
+    }),
     isDocumentLoaded: (nodeId) => sync.hocuspocus.documents.has(nodeId),
     directConnectionCount: (nodeId) => (
       sync.hocuspocus.documents.get(nodeId)?.directConnectionsCount ?? 0

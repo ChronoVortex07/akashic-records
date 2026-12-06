@@ -18,6 +18,30 @@ from knowledge_api.db import Database
 from tests.conftest import FakeClock
 
 
+@pytest.mark.parametrize("status", ["waiting", "active", "declined", "withdrawn", "expired", "removed", "left"])
+@pytest.mark.parametrize("email_only", [False, True])
+def test_delete_grantee_removes_shares_and_copied_email(svc, db, clock, status, email_only):
+    from tests.conftest import make_share
+    from tests.test_sync_documents import _insert_vault
+
+    owner = insert_user(db, clock, "01" * 16, role=Role.OWNER, email="owner@example.com")
+    grantee = insert_user(db, clock, "02" * 16, email="grantee@example.com")
+    other = insert_user(db, clock, "03" * 16, email="other@example.com")
+    vault = "10" * 16
+    _insert_vault(db, clock, vault, owner.id)
+    share = make_share(db, vault, grantee.id, "editor", status)
+    if email_only:
+        with db.connect() as conn:
+            conn.execute("UPDATE vault_shares SET user_id = NULL WHERE id = ?", (share,))
+    retained = make_share(db, vault, other.id, "viewer")
+
+    svc.delete(owner, grantee.id)
+
+    with db.connect() as conn:
+        assert [r["id"] for r in conn.execute("SELECT id FROM vault_shares")] == [retained]
+        assert conn.execute("SELECT email FROM users WHERE id = ?", (grantee.id,)).fetchone()[0] is None
+
+
 @pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()

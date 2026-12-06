@@ -41,7 +41,9 @@ from .schemas import (
     VersionTextResponse,
 )
 from .sync.models import TreeOp as DomainTreeOp
-from .sync.policy import NotVisible, Permission, require_node
+from .sync.policy import NotVisible, Permission, require_node, require_write_session
+from .clock import format_utc
+from .sync.sync_client import RestoreDenied
 
 _CREATE_VAULT = TypeAdapter(CreateVaultRequest)
 _APPLY_OPS = TypeAdapter(ApplyOpsRequest)
@@ -129,6 +131,8 @@ def _restore_version(
 
     with database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        require_write_session(connection, user_id, session.id, node_id,
+                              format_utc(request.app.state.clock.now()))
         before_version_id = documents.record_before_restore(
             connection,
             node_id,
@@ -139,8 +143,10 @@ def _restore_version(
 
     try:
         previous_text = request.app.state.sync_client.replace_text(
-            node_id, version_text
+            node_id, version_text, user_id=user_id, session_id=session.id,
         )
+    except RestoreDenied:
+        raise NotVisible() from None
     except Exception:
         raise ApiError(
             503,

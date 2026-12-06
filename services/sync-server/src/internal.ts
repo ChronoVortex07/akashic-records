@@ -4,13 +4,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { connect } from 'node:net';
 
 import { log } from './logger.js';
+import type { Editor } from './kapi.js';
 
 export type KickKind = 'session' | 'user' | 'node' | 'user_vault';
 
 export interface InternalHandlers {
   kick(kind: KickKind, id: string): number;
   flush(nodeId: string): Promise<string>;
-  replaceText(nodeId: string, text: string): Promise<string>;
+  replaceText(nodeId: string, text: string, actor: Editor): Promise<string>;
 }
 
 export interface InternalServer {
@@ -20,6 +21,7 @@ export interface InternalServer {
 
 export class InternalNotFoundError extends Error {}
 export class InternalUnavailableError extends Error {}
+export class InternalForbiddenError extends Error {}
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -57,11 +59,15 @@ export function createInternalServer(
       const match = /^\/documents\/([0-9a-f]{32})\/replace-text$/.exec(url.pathname);
       if (request.method === 'POST' && match !== null) {
         const body = await readJson(request);
-        if (!isRecord(body) || Object.keys(body).length !== 1 || typeof body.text !== 'string') {
+        if (!isRecord(body) || Object.keys(body).length !== 3 || typeof body.text !== 'string'
+          || typeof body.user_id !== 'string' || !body.user_id
+          || typeof body.session_id !== 'string' || !body.session_id) {
           bare(response, 422);
           return;
         }
-        const previousText = await handlers.replaceText(match[1]!, body.text);
+        const previousText = await handlers.replaceText(match[1]!, body.text, {
+          user_id: body.user_id, session_id: body.session_id,
+        });
         json(response, 200, { previous_text: previousText });
         return;
       }
@@ -81,6 +87,8 @@ export function createInternalServer(
         bare(response, 404);
       } else if (error instanceof InternalUnavailableError) {
         bare(response, 503);
+      } else if (error instanceof InternalForbiddenError) {
+        bare(response, 403);
       } else if (error instanceof SyntaxError) {
         bare(response, 422);
       } else {

@@ -86,3 +86,36 @@ def require_node(
     }:
         raise NotVisible()
     return row
+
+
+def can_read_blob(conn: sqlite3.Connection, user_id: str, sha256: str) -> bool:
+    """Content-address reuse requires a readable reference, not a quota owner."""
+
+    references = conn.execute(
+        """SELECT node_id FROM versions WHERE sha256 = ?
+           UNION SELECT node_id FROM thumbnails WHERE sha256 = ?""",
+        (sha256, sha256),
+    )
+    for reference in references:
+        try:
+            require_node(conn, user_id, reference["node_id"], Permission.READ)
+        except NotVisible:
+            continue
+        return True
+    return False
+
+
+def require_write_session(
+    conn: sqlite3.Connection, user_id: str, session_id: str, node_id: str, now: str,
+) -> None:
+    """Revalidate a restore actor inside the transaction that commits its state."""
+
+    session = conn.execute(
+        """SELECT 1 FROM device_sessions AS s JOIN users AS u ON u.id = s.user_id
+           WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL
+             AND julianday(s.expires_at) > julianday(?) AND u.status = 'active'""",
+        (session_id, user_id, now),
+    ).fetchone()
+    if session is None:
+        raise NotVisible()
+    require_node(conn, user_id, node_id, Permission.WRITE)

@@ -23,6 +23,109 @@ from knowledge_api.sync.documents import DocumentService
 from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.passes import PassIssuer, PassService, load_pass_keys
 from tests.conftest import FakeClock
+
+
+def test_restore_commit_serializes_membership_change(internal_app, database, clock, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import knowledge_api.sync.documents as document_module
+    from knowledge_api.sync.documents import Editor
+    from tests.conftest import make_share
+    from tests.test_sync_documents import _insert_user
+
+    user_id = "02" * 16
+    _insert_user(database, clock, user_id, "editor@example.com", "Editor", role="member")
+    share = make_share(database, VAULT_ID, user_id, "editor")
+    with database.connect() as conn:
+        conn.execute("UPDATE device_sessions SET user_id = ? WHERE id = ?", (user_id, SESSION_ID))
+    checked, release, changing, changed = Event(), Event(), Event(), Event()
+    original = document_module.require_write_session
+
+    def pause_after_check(*args):
+        original(*args)
+        checked.set()
+        assert release.wait(3)
+
+    def remove():
+        changing.set()
+        with database.connect() as conn:
+            conn.execute("DELETE FROM vault_shares WHERE id = ?", (share,))
+        changed.set()
+
+    monkeypatch.setattr(document_module, "require_write_session", pause_after_check)
+    candidate = Doc()
+    candidate.get("content", type=Text).insert(0, "restored")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        restoring = pool.submit(internal_app.state.documents.store, NOTE_ID, bytes(candidate.get_update()), [],
+                                restore=Editor(user_id, SESSION_ID))
+        assert checked.wait(3)
+        removing = pool.submit(remove)
+        assert changing.wait(3)
+        try:
+            assert not changed.wait(0.2), "membership committed between authorization and replacement"
+        finally:
+            release.set()
+        assert restoring.result(timeout=3)
+        removing.result(timeout=3)
+    assert changed.is_set()
+    assert internal_app.state.documents.current_text(NOTE_ID) == "restored"
+
+
+def test_awareness_name_uses_current_people_list(internal_app, database, clock):
+    from tests.conftest import make_share
+    from tests.test_sync_documents import _insert_user
+
+    user_id = "02" * 16
+    _insert_user(database, clock, user_id, "editor@example.com", "Verified collaborator", role="member")
+    passes = internal_app.state.pass_service
+    assert passes.awareness_name(OWNER_ID, VAULT_ID) == "Owner"
+    make_share(database, VAULT_ID, user_id, "editor")
+    assert passes.awareness_name(user_id, VAULT_ID) == "Verified collaborator"
+    assert passes.awareness_name(OWNER_ID, VAULT_ID) == "Owner"
+    with database.connect() as conn:
+        conn.execute("UPDATE users SET display_name = 'Renamed' WHERE id = ?", (user_id,))
+    with TestClient(internal_app) as client:
+        response = client.post("/internal/passes/validate", headers=_auth(), json={
+            "sub": OWNER_ID, "sid": SESSION_ID, "doc": NOTE_ID, "mode": "edit",
+        })
+        assert response.json()["awareness_name"] == "Owner"
+    assert passes.awareness_name(user_id, VAULT_ID) == "Renamed"
+
+
+@pytest.mark.parametrize("loss", ["downgrade", "remove", "session", "inactive", "expired"])
+def test_restore_store_rechecks_actor_under_write_lock(internal_app, database, clock, loss):
+    from tests.conftest import make_share
+    from tests.test_sync_documents import _insert_user
+
+    user_id = "02" * 16
+    _insert_user(database, clock, user_id, "editor@example.com", "Editor", role="member")
+    share = make_share(database, VAULT_ID, user_id, "editor")
+    with database.connect() as conn:
+        conn.execute("UPDATE device_sessions SET user_id = ? WHERE id = ?", (user_id, SESSION_ID))
+    documents = internal_app.state.documents
+    before = Doc()
+    before.get("content", type=Text).insert(0, "newer content")
+    documents.store(NOTE_ID, bytes(before.get_update()), [])
+    del before.get("content", type=Text)[:]
+    before.get("content", type=Text).insert(0, "old version")
+    with database.connect() as conn:
+        if loss == "downgrade":
+            conn.execute("UPDATE vault_shares SET role = 'viewer' WHERE id = ?", (share,))
+        elif loss == "remove":
+            conn.execute("DELETE FROM vault_shares WHERE id = ?", (share,))
+        elif loss == "session":
+            conn.execute("UPDATE device_sessions SET revoked_at = created_at WHERE id = ?", (SESSION_ID,))
+        elif loss == "inactive":
+            conn.execute("UPDATE users SET status = 'suspended' WHERE id = ?", (user_id,))
+        else:
+            conn.execute("UPDATE device_sessions SET expires_at = created_at WHERE id = ?", (SESSION_ID,))
+    with TestClient(internal_app) as client:
+        response = client.post(f"/internal/documents/{NOTE_ID}/store", headers=_auth(), json={
+            "state": base64.b64encode(before.get_update()).decode(), "editors": [],
+            "restore": {"user_id": user_id, "session_id": SESSION_ID},
+        })
+    assert response.status_code == 403
+    assert documents.current_text(NOTE_ID) == "newer content"
 from tests.test_route_inventory import assert_route_inventory
 
 
@@ -327,8 +430,8 @@ def test_pass_validation_recomputes_live_session_and_note_policy(
             json={**body, "doc": TRASHED_NOTE_ID},
         )
 
-    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit", "vault_id": VAULT_ID}
-    assert read_only.status_code == 200 and read_only.json() == {"mode": "read", "vault_id": VAULT_ID}
+    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit", "vault_id": VAULT_ID, "awareness_name": "Owner"}
+    assert read_only.status_code == 200 and read_only.json() == {"mode": "read", "vault_id": VAULT_ID, "awareness_name": "Owner"}
     assert trashed.status_code == 403 and trashed.content == b""
 
 

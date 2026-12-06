@@ -16,6 +16,7 @@ from .guards import _internal_authorized, internal_service
 from .middleware import BodyLimitMiddleware
 from .sync.documents import DocumentService, Editor, InvalidDocument
 from .sync.passes import PassIssuer, PassService
+from .sync.policy import NotVisible
 
 _MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -33,6 +34,7 @@ class _StoreBody(BaseModel):
     state: str
     editors: list[_EditorBody]
     snapshot: Literal["before-restore"] | None = None
+    restore: _EditorBody | None = None
 
 
 class _ValidatePassBody(BaseModel):
@@ -105,12 +107,13 @@ def build_internal_app(
         "/internal/passes/validate",
         dependencies=[Depends(internal_service)],
     )
-    def validate_pass(body: _ValidatePassBody) -> dict[str, str]:
+    def validate_pass(body: _ValidatePassBody) -> dict[str, str | None]:
         validated = passes.validate(body.sid, body.sub, body.doc, body.mode)
         if validated is None:
             raise StarletteHTTPException(status_code=403)
         mode, vault_id = validated
-        return {"mode": mode, "vault_id": vault_id}
+        return {"mode": mode, "vault_id": vault_id,
+                "awareness_name": passes.awareness_name(body.sub, vault_id)}
 
     @app.post(
         "/internal/documents/{node_id}/load",
@@ -142,7 +145,10 @@ def build_internal_app(
                 state,
                 editors,
                 snapshot=body.snapshot,
+                restore=None if body.restore is None else Editor(**body.restore.model_dump()),
             )
+        except NotVisible:
+            raise StarletteHTTPException(status_code=403) from None
         except InvalidDocument:
             raise StarletteHTTPException(status_code=422) from None
         if not stored:

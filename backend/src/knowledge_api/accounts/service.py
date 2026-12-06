@@ -802,6 +802,11 @@ class AccountService:
         revoke_user_sessions(conn, user_id, "user_deleted", now)
         conn.execute("DELETE FROM identities WHERE user_id = ?", (user_id,))
         conn.execute(
+            """DELETE FROM vault_shares WHERE user_id = ?
+               OR (user_id IS NULL AND email = (SELECT email FROM users WHERE id = ?))""",
+            (user_id, user_id),
+        )
+        conn.execute(
             """UPDATE users
                SET status = 'deleted', email = NULL,
                    display_name = 'Deleted user', updated_at = ?
