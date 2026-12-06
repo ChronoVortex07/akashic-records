@@ -36,28 +36,19 @@ export class Presence {
     catch { return; } // Keep verified names, or Someone until the first successful lookup.
     if (this.disposed || generation !== this.generation) return;
     this.roster = new Map(people.map((person) => [person.userId, person]));
-    for (const [awareness, entry] of this.attached) {
-      entry.rewrite();
-      const remote = Array.from(awareness.getStates()).filter(([id]) => id !== awareness.clientID);
-      if (remote.length === 0) continue;
-      const ids = remote.map(([id]) => id);
-      // y-codemirror 0.3.6 compares caret widgets by colour alone. Evict the old
-      // widgets before repainting names, without emitting wire-level "update" events.
-      for (const id of ids) awareness.states.delete(id);
-      try {
-        awareness.emit('change', [{ added: [], updated: [], removed: ids }, this]);
-      } finally {
-        for (const [id, state] of remote) awareness.states.set(id, state);
-      }
-      awareness.emit('change', [{ added: ids, updated: [], removed: [] }, this]);
-    }
+    for (const entry of this.attached.values()) entry.rewrite();
   }
 
   normalise(awareness: Awareness): () => void {
     if (this.disposed) return () => undefined;
     let entry = this.attached.get(awareness);
     if (entry === undefined) {
-      const rewrite = () => {
+      let previousUsers = new Map<number, { uid: string; name: string; color: string }>();
+      const rewrite = (_change?: unknown, origin?: unknown) => {
+        // Local widget eviction must not erase the last normalized identities.
+        if (origin === this) return;
+        const users = new Map<number, { uid: string; name: string; color: string }>();
+        let changed = false;
         for (const [id, state] of awareness.getStates()) {
           if (id === awareness.clientID) continue;
           let user = this.rawUsers.get(state);
@@ -69,12 +60,19 @@ export class Presence {
           const uid = typeof user.uid === 'string' ? user.uid : '';
           const person = this.roster.get(uid);
           const deviceLabel = uid === this.ownerId && this.roster.size === 1 && person?.role === 'owner';
-          state.user = {
+          const normalized = {
             uid,
             name: deviceLabel && typeof user.name === 'string' ? user.name : person?.displayName ?? 'Someone',
             color: deviceLabel && typeof user.color === 'string' ? user.color : cursorColor(uid),
           };
+          const previous = previousUsers.get(id);
+          if (previous !== undefined && (previous.uid !== normalized.uid || previous.name !== normalized.name
+            || previous.color !== normalized.color)) changed = true;
+          state.user = normalized;
+          users.set(id, normalized);
         }
+        previousUsers = users;
+        if (changed) this.rebuildCursors(awareness);
       };
       entry = { references: 0, rewrite };
       this.attached.set(awareness, entry);
@@ -90,6 +88,20 @@ export class Presence {
       awareness.off('change', entry.rewrite);
       this.attached.delete(awareness);
     };
+  }
+
+  private rebuildCursors(awareness: Awareness): void {
+    const remote = Array.from(awareness.getStates()).filter(([id]) => id !== awareness.clientID);
+    const ids = remote.map(([id]) => id);
+    // y-codemirror 0.3.6 compares caret widgets by colour alone. Evict the old
+    // widgets before repainting names, without emitting wire-level "update" events.
+    for (const id of ids) awareness.states.delete(id);
+    try {
+      awareness.emit('change', [{ added: [], updated: [], removed: ids }, this]);
+    } finally {
+      for (const [id, state] of remote) awareness.states.set(id, state);
+    }
+    awareness.emit('change', [{ added: ids, updated: [], removed: [] }, this]);
   }
 
   dispose(): void {

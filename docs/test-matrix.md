@@ -24,6 +24,28 @@ server source against `/tmp/akashic-task8-server.original`. Its SHA-256 is
 The final full check ran after restoration. No mutation remains; no device or
 live-service e2e pass is claimed.
 
+Milestone 3A Task 8, Fix round 1 (2026-12-06): incoming awareness now rebuilds
+local caret widgets when a client's normalized identity or label changes. The
+new rendered regression replaces a client id's uid with another roster member
+whose colour collides, checks a higher awareness clock, and verifies the new
+label in both split views without extra wire updates. Before the fix it failed
+with `expected [ 'Alex' ] to deeply equal [ 'Morgan' ]` (1 failed, 22 passed).
+The covering presence/editor suites then passed all 23 tests. A single final
+`ch run "scripts/plugin.sh check"` passed lint, typechecks, builds, package/release
+checks and **1,341 tests** (0 failed, 38 existing live-service skips): shared 55,
+sync-server 77, plugin 1,209. Full log: `.claude/spool/0727-scripts-plugin-sh-check.log`.
+
+The required uid-comparison mutation was repeated this round: removing
+`user.uid === userId` caused `awareness with another user's uid is dropped without
+interrupting document sync` and `drops the entire awareness message when a later
+state has a forged uid` to fail (2 failed, 6 passed, 47 filtered/skipped; full log
+`.claude/spool/0726-scripts-plugin-sh-filter-akashic-records.log`). It was reverted
+with `apply_patch`; `cmp services/sync-server/src/server.ts
+/tmp/akashic-task8-fix1-server.original` passed, and the restored SHA-256 is
+`ff4b61a2bb40e3f4061367bb70d71a04479cc2c354f595f6203728dd86923a7c`.
+No mutation remains. The full check ran after restoration; exact commands and
+results are appended in [the Task 8 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-8-report.md#fix-round-1).
+
 Milestone 3A Task 7, fix round 2 (2026-12-06): the final covering invitation,
 settings, sharing and access-monitor suites passed **38 tests** (0 failed, 0
 skipped). `ch run "scripts/plugin.sh check"` ran once and passed lint, all

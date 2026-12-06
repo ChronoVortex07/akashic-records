@@ -56,9 +56,9 @@ async function fixture(people: () => Promise<Person[]>, ownerId?: string) {
     Y.applyUpdate(otherDoc, Y.encodeStateAsUpdate(doc));
     const otherAwareness = new Awareness(otherDoc);
     cleanups.push(() => { otherAwareness.destroy(); otherDoc.destroy(); });
-    const send = (name = 'Forged', color = '#ffffff') => {
+    const send = (name = 'Forged', color = '#ffffff', userId = uid) => {
       const text = otherDoc.getText('content');
-      otherAwareness.setLocalState({ user: { uid, name, color, colorLight: '#ffffff' }, cursor: {
+      otherAwareness.setLocalState({ user: { uid: userId, name, color, colorLight: '#ffffff' }, cursor: {
         anchor: Y.createRelativePositionFromTypeIndex(text, 1), head: Y.createRelativePositionFromTypeIndex(text, 2),
       } });
       applyAwarenessUpdate(awareness, encodeAwarenessUpdate(otherAwareness, [otherDoc.clientID]), 'remote');
@@ -91,6 +91,29 @@ describe('verified cursor presence', () => {
     await bound(f.awareness);
     f.remote(OTHER).send('Alex');
     expect(labels(view)).toEqual(['Someone']);
+  });
+
+  it('replaces rendered identity when an incoming uid reuses a client id with the same colour', async () => {
+    const f = await fixture(async () => [person(), person(OTHER, 'Morgan')]);
+    const first = f.view();
+    const second = f.view();
+    await bound(f.awareness);
+    const remote = f.remote();
+    remote.send();
+    expect(labels(first)).toEqual(['Alex']);
+    expect(labels(second)).toEqual(['Alex']);
+    const color = f.awareness.getStates().get(remote.id)!.user.color;
+    const clock = f.awareness.meta.get(remote.id)!.clock;
+    const broadcast = vi.fn();
+    f.awareness.on('update', broadcast);
+
+    remote.send('Alex', '#000000', OTHER);
+
+    expect(f.awareness.meta.get(remote.id)!.clock).toBeGreaterThan(clock);
+    expect(f.awareness.getStates().get(remote.id)?.user).toEqual({ uid: OTHER, name: 'Morgan', color });
+    expect(labels(first)).toEqual(['Morgan']);
+    expect(labels(second)).toEqual(['Morgan']);
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith({ added: [], updated: [remote.id], removed: [] }, 'remote');
   });
 
   it('colour is stable per person across devices and client-supplied colours', async () => {
