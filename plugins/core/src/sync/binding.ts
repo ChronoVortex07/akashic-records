@@ -67,6 +67,8 @@ interface ApplyBindingDeps {
   adapter: VaultAdapter;
   store: LocalStore;
   deviceName: string;
+  /** Final host-side validation after engine setup and before the first binding mutation. */
+  beforeApply?: () => Promise<void>;
   /** Test-only interruption hook called immediately after durable sequence awaits. */
   afterAwait?: (completed: string) => void;
 }
@@ -238,6 +240,7 @@ export async function* applyBinding(
   const reservedPaths = bindingPaths(plan, persisted);
   let done = 0;
 
+  await deps.beforeApply?.();
   for (const item of work) {
     let journal = persisted.find(({ id }) => id === journalId(vaultId, item.entry));
     if (journal === undefined) {

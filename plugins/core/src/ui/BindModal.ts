@@ -13,6 +13,9 @@ import type { BindingPlan, BindingProgress } from '../sync/binding';
 import type { OtherSyncSignal } from '../sync/otherSync';
 import type { VaultInfo } from '../sync/contract';
 
+export const SHARED_VAULT_EMPTY_REFUSAL =
+  'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.';
+
 export type BindTarget =
   | { kind: 'new'; name: string }
   | { kind: 'existing'; vault: VaultInfo };
@@ -176,10 +179,14 @@ export class BindModal extends Modal {
               }
               this.close();
             }
-          } catch {
+          } catch (error) {
             if (generation !== this.generation) return;
             this.applying = false;
-            errorEl.setText('Could not start sync. Your notes are still on this device. Try again.');
+            errorEl.setText(
+              error instanceof Error && error.message === SHARED_VAULT_EMPTY_REFUSAL
+                ? SHARED_VAULT_EMPTY_REFUSAL
+                : 'Could not start sync. Your notes are still on this device. Try again.',
+            );
             setControlsDisabled(false);
             button.setDisabled(preview === null);
           }
@@ -209,9 +216,7 @@ export class BindModal extends Modal {
           next.target.kind === 'existing' && next.target.vault.role !== 'owner' &&
           (next.sharedVaultEmpty === false || next.plan.reservedLocalPaths.length > 0)
         ) {
-          summaryEl.setText(
-            'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.',
-          );
+          summaryEl.setText(SHARED_VAULT_EMPTY_REFUSAL);
           return;
         }
         preview = next;

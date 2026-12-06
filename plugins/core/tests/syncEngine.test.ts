@@ -1339,6 +1339,30 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.engine.getStatus().state).toBe('live');
   });
 
+  it('runs the final initial-bind check after setup and before plan mutation or commit', async () => {
+    const fixture = await makeFixture();
+    const selected = binding(fixture.server);
+    const plan: BindingPlan = {
+      identical: [{ path: 'Note.md', nodeId: NOTE_ID, kind: 'note', node: nodeView() }],
+      differ: [],
+      localOnly: [],
+      serverOnly: [],
+      notSynced: [],
+      attachments: 0,
+      reservedLocalPaths: ['Note.md'],
+    };
+    const progress = vi.fn();
+    const beforeApply = vi.fn(async () => { throw new Error('vault became non-empty'); });
+
+    await expect(fixture.engine.bind(selected, plan, progress, beforeApply))
+      .rejects.toThrow('vault became non-empty');
+
+    expect(beforeApply).toHaveBeenCalledOnce();
+    expect(progress).not.toHaveBeenCalled();
+    expect(await fixture.durableStore.getBinding()).toBeNull();
+    expect(await fixture.durableStore.bindingJournal()).toEqual([]);
+  });
+
   it('keeps a committed binding and retries after initial catch-up fails', async () => {
     let runRetry: (() => void) | undefined;
     vi.stubGlobal('window', {

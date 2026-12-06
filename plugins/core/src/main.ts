@@ -37,6 +37,7 @@ import { normalizeBaseUrl } from './client/url';
 import { BrowserContinuationModal } from './ui/BrowserContinuationModal';
 import {
   BindModal,
+  SHARED_VAULT_EMPTY_REFUSAL,
   type BindingPreview,
   type BindingStartResult,
   type BindTarget,
@@ -687,13 +688,26 @@ export default class AkashicRecordsPlugin extends Plugin {
     const engine = this.syncEngine;
     if (engine === null || this.syncBinding !== null) throw new Error('Sync is not ready to bind');
     this.bindingInFlight = true;
+    let stopSharedVaultMonitor = (): void => undefined;
+    let sharedPendingPersisted = false;
     try {
       const adapter = new ObsidianVaultAdapter(this.app);
       const sharedVault = preview.target.kind === 'existing' && preview.target.vault.role !== 'owner'
         ? preview.target.vault
         : null;
-      if (sharedVault !== null && !await isEmptyObsidianVault(adapter)) {
-        throw new Error('A shared vault opens only in an empty Obsidian vault. Create a new vault for it.');
+      let sharedVaultChanged = false;
+      const requireEmptySharedVault = async (): Promise<void> => {
+        const empty = await isEmptyObsidianVault(adapter);
+        if (!empty || sharedVaultChanged) throw new Error(SHARED_VAULT_EMPTY_REFUSAL);
+      };
+      if (sharedVault !== null) {
+        stopSharedVaultMonitor = adapter.onChange((change) => {
+          if (
+            (change.type === 'create' || change.type === 'rename')
+            && !isObsidianConfigEntry(adapter.configDir, change.path, change.kind)
+          ) sharedVaultChanged = true;
+        });
+        await requireEmptySharedVault();
       }
       const persisted = await this.syncStore.getBinding();
       if (
@@ -728,14 +742,26 @@ export default class AkashicRecordsPlugin extends Plugin {
         : sharedVault === null
           ? pending
           : { ...pending, role: sharedVault.role, ownerName: sharedVault.ownerName };
-      if (pending === null || binding !== pending) await this.syncStore.setPendingBinding(binding);
+      if (pending === null || binding !== pending) {
+        await this.syncStore.setPendingBinding(binding);
+        sharedPendingPersisted = sharedVault !== null;
+      }
       this.pendingSyncBinding = binding;
       this.notifySyncUi();
       if (saveBackup && sharedVault === null) await backupNotes(adapter, preview.localNotePaths);
       if (preview.target.kind === 'new') {
         await this.createSyncApi().createVault(binding.vaultId, binding.vaultName);
       }
-      const result = await engine.bind(binding, preview.plan, onProgress);
+      const result = await engine.bind(
+        binding,
+        preview.plan,
+        onProgress,
+        sharedVault === null ? undefined : async () => {
+          await requireEmptySharedVault();
+          stopSharedVaultMonitor();
+          stopSharedVaultMonitor = () => undefined;
+        },
+      );
       if (!result.committed) throw new Error('Sync binding was interrupted');
       await this.syncStore.setPendingBinding(null);
       this.pendingSyncBinding = null;
@@ -755,7 +781,18 @@ export default class AkashicRecordsPlugin extends Plugin {
       await this.refreshSyncNoteCache(engine).catch(() => undefined);
       this.notifySyncUi();
       return { connected: result.connected };
+    } catch (error) {
+      if (
+        sharedPendingPersisted && error instanceof Error
+        && error.message === SHARED_VAULT_EMPTY_REFUSAL
+      ) {
+        await this.syncStore.setPendingBinding(null);
+        this.pendingSyncBinding = null;
+        this.notifySyncUi();
+      }
+      throw error;
     } finally {
+      stopSharedVaultMonitor();
       this.bindingInFlight = false;
     }
   }
@@ -1101,6 +1138,22 @@ async function isEmptyObsidianVault(adapter: VaultAdapter): Promise<boolean> {
     parent = expected;
   }
   return true;
+}
+
+function isObsidianConfigEntry(
+  configDir: string,
+  path: string,
+  kind: 'folder' | 'file',
+): boolean {
+  if (path === configDir || path.startsWith(`${configDir}/`)) return true;
+  if (kind !== 'folder') return false;
+  const parts = configDir.split('/').filter((part) => part !== '');
+  let ancestor = '';
+  for (const part of parts) {
+    ancestor = ancestor === '' ? part : `${ancestor}/${part}`;
+    if (path === ancestor) return true;
+  }
+  return false;
 }
 
 /** Keeps the registered CodeMirror extension stable while signed-in engines are replaced. */

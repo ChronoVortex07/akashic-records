@@ -7,6 +7,7 @@ import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { SyncEngine } from '../src/sync/engine';
+import type { BindingPlan } from '../src/sync/binding';
 import { FileManager, type FilesApi } from '../src/sync/files';
 import { ByteBudget } from '../src/sync/byteBudget';
 import { sha256Bytes } from '../src/sync/hash';
@@ -14,6 +15,7 @@ import { MemoryVault } from './memoryVault';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
+import { SHARED_VAULT_EMPTY_REFUSAL } from '../src/ui/BindModal';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
 import { FakeEl, Setting } from './stubs/obsidian';
@@ -691,6 +693,137 @@ describe('plugin account wiring', () => {
     expect(files.some((file) => file.path === 'bad?.md')).toBe(true);
     expect(files.some((file) => file.path === 'preserved.bin')).toBe(true);
     expect(files.some((file) => file.path === 'ordinary.png')).toBe(false);
+    store.close();
+  });
+
+  it('persists a shared binding with its role and owner without backup or local import work', async () => {
+    const { app, plugin } = setup();
+    Object.assign(app.vault.adapter, {
+      list: vi.fn(async () => ({ files: [], folders: [] })),
+    });
+    const store = await syncStore.openLocalStore('shared-binding-fields', new IDBFactory());
+    const signedIn = {
+      kind: 'signed_in' as const,
+      user: USER,
+      deviceSessionId: '11111111111111111111111111111111',
+      deviceName: 'Linux desktop',
+    };
+    let pendingAtEngine: Binding | null = null;
+    let planAtEngine: BindingPlan | null = null;
+    const bind = vi.fn(async (
+      binding: Binding,
+      plan: BindingPlan,
+      _onProgress: unknown,
+      beforeApply?: () => Promise<void>,
+    ) => {
+      pendingAtEngine = await store.getPendingBinding();
+      planAtEngine = plan;
+      await beforeApply?.();
+      await store.setBinding(binding);
+      return { committed: true, connected: true };
+    });
+    const createBinary = vi.spyOn(app.vault, 'createBinary');
+    const target = {
+      kind: 'existing' as const,
+      vault: {
+        id: '5'.repeat(32),
+        name: 'Team',
+        role: 'viewer' as const,
+        ownerName: 'Alex',
+      },
+    };
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      settings: { ...plugin.settings, serviceUrl: BASE },
+      sessions: { getState: () => signedIn },
+      syncStore: store,
+      syncEngine: {
+        bind,
+        getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }),
+      },
+      createSyncApi: () => ({
+        getTree: async () => ({
+          seq: 1,
+          nodes: [{
+            id: '6'.repeat(32), parent_id: null, name: 'Remote.md', kind: 'note' as const,
+            revision: 1, text_sha256: null, content: null,
+          }],
+        }),
+      }),
+    });
+
+    const preview = await plugin.previewBinding(target);
+    await plugin.startBinding(preview, true, vi.fn());
+
+    const expected = expect.objectContaining({
+      vaultId: target.vault.id,
+      vaultName: target.vault.name,
+      role: 'viewer',
+      ownerName: 'Alex',
+    });
+    expect(pendingAtEngine).toEqual(expected);
+    expect(await store.getBinding()).toEqual(expected);
+    expect(await store.getPendingBinding()).toBeNull();
+    expect(planAtEngine).toMatchObject({ differ: [], localOnly: [], reservedLocalPaths: [] });
+    expect(createBinary).not.toHaveBeenCalled();
+    store.close();
+  });
+
+  it('aborts a shared binding when a root file appears during awaited engine setup', async () => {
+    const { app, plugin } = setup();
+    Object.assign(app.vault.adapter, {
+      list: vi.fn(async () => ({ files: [], folders: [] })),
+    });
+    const store = await syncStore.openLocalStore('shared-binding-race', new IDBFactory());
+    const signedIn = {
+      kind: 'signed_in' as const,
+      user: USER,
+      deviceSessionId: '11111111111111111111111111111111',
+      deviceName: 'Linux desktop',
+    };
+    const setupAwait = deferred<void>();
+    const continueSetup = deferred<void>();
+    const bind = vi.fn(async (
+      _binding: Binding,
+      _plan: BindingPlan,
+      _onProgress: unknown,
+      beforeApply?: () => Promise<void>,
+    ) => {
+      setupAwait.resolve();
+      await continueSetup.promise;
+      await beforeApply?.();
+      throw new Error('binding should have been refused');
+    });
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      settings: { ...plugin.settings, serviceUrl: BASE },
+      sessions: { getState: () => signedIn },
+      syncStore: store,
+      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
+    });
+    const preview = {
+      target: {
+        kind: 'existing' as const,
+        vault: {
+          id: '5'.repeat(32), name: 'Team', role: 'editor' as const, ownerName: 'Alex',
+        },
+      },
+      plan: {
+        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+        reservedLocalPaths: [],
+      },
+      localNotePaths: [],
+    };
+
+    const starting = plugin.startBinding(preview, true, vi.fn());
+    await setupAwait.promise;
+    expect(await store.getPendingBinding()).toMatchObject({ role: 'editor', ownerName: 'Alex' });
+    await app.vault.createBinary('Late.md', new TextEncoder().encode('late').buffer);
+    continueSetup.resolve();
+
+    await expect(starting).rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
+    expect(await store.getPendingBinding()).toBeNull();
+    expect(await store.getBinding()).toBeNull();
+    expect((plugin as unknown as { pendingSyncBinding: Binding | null }).pendingSyncBinding).toBeNull();
+    expect((plugin as unknown as { syncBinding: Binding | null }).syncBinding).toBeNull();
     store.close();
   });
 

@@ -3,7 +3,11 @@ import { Notice, type App, type Setting as ObsidianSetting } from 'obsidian';
 
 import type { EngineFilesStatus, SyncStatus } from '../src/sync/engine';
 import type { TreeOp } from '../src/sync/contract';
-import { BindModal, type BindModalHost } from '../src/ui/BindModal';
+import {
+  BindModal,
+  SHARED_VAULT_EMPTY_REFUSAL,
+  type BindModalHost,
+} from '../src/ui/BindModal';
 import { HistoryModal, type HistoryApi } from '../src/ui/HistoryModal';
 import {
   createSyncSettingRow,
@@ -304,6 +308,42 @@ describe('bind modal', () => {
       false,
       expect.any(Function),
     );
+  });
+
+  it('shows the shared-vault refusal when the vault becomes non-empty during setup', async () => {
+    const sharedId = '5'.repeat(32);
+    const host: BindModalHost = {
+      vaultName: 'Empty vault',
+      loadBindingChoices: vi.fn(async () => ({
+        warnings: [],
+        vaults: [{ id: sharedId, name: 'Team', role: 'viewer' as const, ownerName: 'Alex' }],
+      })),
+      previewBinding: vi.fn(async (target) => ({
+        target,
+        plan: {
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+          reservedLocalPaths: [],
+        },
+        localNotePaths: [],
+        sharedVaultEmpty: true,
+      })),
+      startBinding: vi.fn(async () => { throw new Error(SHARED_VAULT_EMPTY_REFUSAL); }),
+    };
+    const modal = new BindModal({} as App, host);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const dropdown = content.settings.find((setting) => setting.nameEl.text === 'Server vault')
+      ?.controls[0] as unknown as { handler: (value: string) => void };
+
+    dropdown.handler(sharedId);
+    await flush();
+    const start = content.settings.find((setting) => setting.nameEl.text === 'Start sync')
+      ?.controls[0] as unknown as { handler: () => Promise<void> };
+    await start.handler();
+
+    expect(content.find('akashic-error')?.textContent).toBe(SHARED_VAULT_EMPTY_REFUSAL);
+    expect((modal as unknown as { opened: boolean }).opened).toBe(true);
   });
 
   it('closes with a notice when the committed binding must connect in the background', async () => {

@@ -188,6 +188,7 @@ export class SyncEngine {
     binding: Binding,
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
+    beforeApply?: () => Promise<void>,
   ): Promise<InitialBindResult> {
     this.pendingDownloads.clear();
     this.editorBindingToken = {};
@@ -195,7 +196,7 @@ export class SyncEngine {
     const generation = ++this.generation;
     this.acceptingWork = false;
     this.quiesceComponents();
-    return this.enqueueLifecycle(() => this.startNow(binding, generation, { plan, onProgress }));
+    return this.enqueueLifecycle(() => this.startNow(binding, generation, { plan, onProgress, beforeApply }));
   }
 
   stop(): Promise<void> {
@@ -462,7 +463,11 @@ export class SyncEngine {
   private async startNow(
     binding: Binding,
     generation: number,
-    initial?: { plan: BindingPlan; onProgress: (progress: BindingProgress) => void },
+    initial?: {
+      plan: BindingPlan;
+      onProgress: (progress: BindingProgress) => void;
+      beforeApply?: () => Promise<void>;
+    },
   ): Promise<InitialBindResult> {
     let committed = initial === undefined;
     await this.stopComponents();
@@ -691,6 +696,7 @@ export class SyncEngine {
           adapter: this.adapter,
           store: this.store,
           deviceName: this.deviceName,
+          ...(initial.beforeApply === undefined ? {} : { beforeApply: initial.beforeApply }),
         })) {
           if (generation !== this.generation) return { committed, connected: false };
           initial.onProgress(progress);
