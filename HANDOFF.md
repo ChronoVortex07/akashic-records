@@ -195,10 +195,12 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    T1 `12e5714` schema 7 shares in the policy + editors restore versions; T2 `dba4bdf`+`5afd1fb` invitations/people/
    leave/`?include=shared` listing, `API_REVISION` 5; T3 `754b64d`+`fccf1b4` `user_vault` kicks (feed + sync server, no
    denial). Each reviewed clean by Codex Astra (T2/T3 after one fix round). Backend 1,798, sync server 70, live e2e pass.
-   **Known red until Task 4:** `scripts/plugin.sh check` fails exactly the 23 new sharing contract fixtures (they wait
-   for Task 4's plugin parsers; ruling R7). **Resume at Task 4** from the SDD ledger
-   `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings R1–R8, dispatch footer,
-   per-task briefs/reports/reviews). Paused by owner pacing (Claude weekly budget; resets Mon 14:00).
+   **Plugin task 4 COMPLETE** (`b50efd3`+`219d6dc`, Sol, one fix round): sharing contract/API, `Binding.role/ownerName/
+   rescueFolder`, opening a shared vault only into an empty Obsidian vault (re-checked right before commit);
+   `scripts/plugin.sh check` fully green again (1,106 passed). **Resume at the next open task** in the SDD ledger
+   `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
+   per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
+   Claude weekly budget is used up (2026-12-06), keeping this handoff current.
    Milestone 4 is hardening/go-live, including the parked 2B/2B.1/2B.2 items.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
