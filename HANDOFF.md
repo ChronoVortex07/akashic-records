@@ -221,7 +221,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    "Someone". **Fix wave in progress** in three sequential parts (ruling R18): P1 server+sync server (Astra), P2a
    plugin data safety, P2b plugin UI/presence/e2e — each with one scoped re-review. **P1 committed `bf42560`** (backend
    1,826, plugin 1,346, e2e 43; re-review pending). Codex 5h hit 81%, so P2a/P2b and re-reviews run on Claude Opus
-   subagents (ruling R22). **Not mergeable until the wave is reviewed.**
+   subagents (ruling R22). P1 re-review: all 5 ADDRESSED. **P2a committed `b9be94d`** (plugin data safety; 1,359
+   passed; re-review running). P1b (owned-vault device labels R23, no Python round trip per cursor frame R24, an
+   inactive owner's vault grants nothing R25) running; P2b (plugin UI/presence/e2e) next. **Not mergeable until the
+   wave is reviewed.**
    Then: owner decides push/deploy/beta 0.5.0-beta.1. Rulings R1–R21 are in the SDD ledger. **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
