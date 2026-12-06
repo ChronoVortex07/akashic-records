@@ -206,7 +206,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    kept, unbound); a feed 4401 on a shared binding goes through the monitor before any sign-out (plugin 1,305 passed). **Task 7 COMPLETE** (`3ea6427`..`ecd6dcf`, Sol,
    three fix rounds): "Share this vault…" dialog, people with access, invitations (poller: startup, settings, 15 min;
    resets with the service), Leave (always reaches the access-lost path, only on the live engine), viewer file-menu
-   gating (plugin 1,323 passed). Next: Task 8 cursor names, Task 9 two-account e2e, Task 10 docs, then the final review. **Resume at the next open task** in the SDD ledger
+   gating (plugin 1,323 passed). **Task 8 COMPLETE** (`5bc200f`+`2241b97`, Astra, one fix round): the sync server
+   drops awareness whose `user.uid` isn't the pass-verified user; the plugin labels cursors from the people list and
+   rebuilds a cursor whose label changes (plugin 1,341 passed; e2e green). Next: Task 9 two-account e2e, Task 10 docs,
+   then the final whole-branch review (Astra). **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
    Claude weekly budget is used up (2026-12-06), keeping this handoff current.
