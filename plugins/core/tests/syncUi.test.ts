@@ -52,6 +52,18 @@ function syncHost(initial: SyncSectionState) {
     cancelSyncSetup: vi.fn(async () => {}),
     getNotSyncedFiles: vi.fn(async () => []),
     downloadAllFiles: vi.fn(async () => {}),
+    openShareModal: vi.fn(),
+    leaveSharedVault: vi.fn(async () => {}),
+    getInvitations: () => [],
+    checkInvitations: vi.fn(async () => {}),
+    acceptInvitation: vi.fn(async () => ({
+      id: VAULT_ID, name: 'Shared', role: 'editor' as const, ownerName: 'Owner',
+    })),
+    declineInvitation: vi.fn(async () => {}),
+    subscribeInvitations: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
   return {
     host,
@@ -749,7 +761,11 @@ describe('sync settings details', () => {
   it('keeps detail rows hidden until sync is bound and reads state again when rendering updates', () => {
     const fixture = syncHost({ kind: 'unbound' });
     const rows = renderSyncRows(fixture.host);
-    for (const row of rows.slice(1)) expect(row.settingEl.cls).toContain('akashic-hidden');
+    for (const row of rows.slice(1).filter((setting) => setting.nameEl.text !== 'Invitations')) {
+      expect(row.settingEl.cls).toContain('akashic-hidden');
+    }
+    expect(rows.find((row) => row.nameEl.text === 'Invitations')?.settingEl.cls)
+      .not.toContain('akashic-hidden');
 
     fixture.setState(boundState(syncStatus({ storage: { usedBytes: 1, quotaBytes: 2 } })));
 

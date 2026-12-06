@@ -87,7 +87,9 @@ export class AkashicSettingTab extends PluginSettingTab {
       desc: `Base URL of your knowledge service, e.g. ${CANDIDATE_SERVICE_URL}. Must use https:// unless it is localhost.`,
       aliases: ['server', 'address', 'endpoint', 'knowledge service'],
       render: (setting) => {
+        // Both settings rendering paths render this first row once when the tab opens.
         void this.plugin.prepareSignIn();
+        void this.plugin.checkInvitations().catch(() => undefined);
         const feedback = setting.descEl.createDiv({ cls: 'akashic-error' });
         const showFeedback = (value: string) => {
           const check = normalizeBaseUrl(value);

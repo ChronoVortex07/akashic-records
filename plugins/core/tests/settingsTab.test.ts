@@ -4,17 +4,24 @@ import type AkashicRecordsPlugin from '../src/main';
 import type { SessionState } from '../src/account/session';
 import type { ConnectionSnapshot } from '../src/client/connection';
 import { DEFAULT_SETTINGS, effectiveMobileDownloadBytes, type CoreSettings } from '../src/settings';
+import type { Invitation, VaultInfo } from '../src/sync/contract';
+import type { SyncSectionState } from '../src/ui/SyncSection';
 import { AkashicSettingTab, type SettingRow } from '../src/ui/SettingsTab';
 import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
 const ROW_NAMES = [
   'Service URL', 'Account', 'Enter sign-in code', 'Signed-in devices', 'Device name', 'Timeout', 'Test connection',
-  'Sync', 'Storage', 'Attachments', 'Not synced', 'Notes needing attention', 'Mobile download threshold',
+  'Sync', 'People with access', 'Invitations', 'Storage', 'Attachments', 'Not synced', 'Notes needing attention',
+  'Mobile download threshold',
 ];
 
 function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionState = { kind: 'signed_out' }) {
   const listeners = new Set<() => void>();
   let sessionState = initialSession;
+  let syncState: SyncSectionState = sessionState.kind === 'signed_in'
+    ? { kind: 'unbound' }
+    : { kind: 'signed-out' };
+  let invitations: Invitation[] = [];
   let snapshot: ConnectionSnapshot = { kind: 'idle', baseUrl: 'https://kapi.example.test', message: 'Ready to test.' };
   const plugin = {
     settings: { ...DEFAULT_SETTINGS, ...settings },
@@ -27,9 +34,7 @@ function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionStat
     openDevicesModal: vi.fn(),
     testConnection: vi.fn(async () => {}),
     prepareSignIn: vi.fn(async () => {}),
-    getSyncSectionState: () => sessionState.kind === 'signed_in'
-      ? { kind: 'unbound' as const }
-      : { kind: 'signed-out' as const },
+    getSyncSectionState: () => syncState,
     subscribeSyncUi: (fn: () => void) => {
       listeners.add(fn);
       return () => {
@@ -41,6 +46,21 @@ function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionStat
     cancelSyncSetup: vi.fn(async () => {}),
     getNotSyncedFiles: vi.fn(async () => []),
     downloadAllFiles: vi.fn(async () => {}),
+    openShareModal: vi.fn(),
+    leaveSharedVault: vi.fn(async () => {}),
+    getInvitations: () => invitations,
+    checkInvitations: vi.fn(async () => {}),
+    acceptInvitation: vi.fn(async (id: string): Promise<VaultInfo> => {
+      invitations = invitations.filter((entry) => entry.id !== id);
+      return { id: '9'.repeat(32), name: 'Accepted vault', role: 'editor', ownerName: 'Alex' };
+    }),
+    declineInvitation: vi.fn(async (id: string) => {
+      invitations = invitations.filter((entry) => entry.id !== id);
+    }),
+    subscribeInvitations: (fn: () => void) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
     sessions: {
       subscribe: (fn: () => void) => {
         listeners.add(fn);
@@ -68,6 +88,15 @@ function setup(settings: Partial<CoreSettings> = {}, initialSession: SessionStat
     listeners,
     setSessionState: (state: SessionState) => {
       sessionState = state;
+      syncState = state.kind === 'signed_in' ? { kind: 'unbound' } : { kind: 'signed-out' };
+      for (const listener of listeners) listener();
+    },
+    setSyncState: (state: SyncSectionState) => {
+      syncState = state;
+      for (const listener of listeners) listener();
+    },
+    setInvitations: (value: Invitation[]) => {
+      invitations = value;
       for (const listener of listeners) listener();
     },
     setSnapshot: (value: ConnectionSnapshot) => {
@@ -132,12 +161,18 @@ describe('settings tab', () => {
       ['FakeButton', 'Test connection'],
       ['FakeButton', 'Cancel'],
     ]);
-    expect(imperative[7]?.controls).toEqual([['FakeButton', 'Turn on sync…']]);
-    expect(imperative[8]?.controls).toEqual([]);
-    expect(imperative[9]?.controls).toEqual([['FakeButton', 'Download all']]);
-    expect(imperative[10]?.controls).toEqual([]);
-    expect(imperative[11]?.controls).toEqual([]);
-    expect(imperative[12]?.controls).toEqual([['FakeText', '']]);
+    const byName = (name: string) => imperative.find((row) => row.name === name)!;
+    expect(byName('Sync').controls).toEqual([
+      ['FakeButton', 'Turn on sync…'],
+      ['FakeButton', 'Leave'],
+    ]);
+    expect(byName('People with access').controls).toEqual([['FakeButton', 'Manage access']]);
+    expect(byName('Invitations').controls).toEqual([]);
+    expect(byName('Storage').controls).toEqual([]);
+    expect(byName('Attachments').controls).toEqual([['FakeButton', 'Download all']]);
+    expect(byName('Not synced').controls).toEqual([]);
+    expect(byName('Notes needing attention').controls).toEqual([]);
+    expect(byName('Mobile download threshold').controls).toEqual([['FakeText', '']]);
     expect(imperative.some((row) => row.name === 'Access token')).toBe(false);
     expect(imperative.flatMap((row) => row.controls).some(([control]) => control === 'SecretComponent')).toBe(false);
   });
@@ -166,7 +201,7 @@ describe('settings tab', () => {
   it('releases the account subscription when Obsidian 1.13+ tears the rows down', () => {
     const { tab, listeners } = setup();
     const { cleanups } = renderDeclaratively(tab.getSettingDefinitions());
-    expect(listeners.size).toBe(8);
+    expect(listeners.size).toBe(10);
     for (const cleanup of cleanups) cleanup();
     expect(listeners.size).toBe(0);
   });
@@ -175,7 +210,7 @@ describe('settings tab', () => {
     const { tab, listeners } = setup();
     tab.display();
     tab.display();
-    expect(listeners.size).toBe(8);
+    expect(listeners.size).toBe(10);
     tab.hide();
     expect(listeners.size).toBe(0);
   });
@@ -273,5 +308,66 @@ describe('settings tab', () => {
     const account = renderDeclaratively(tab.getSettingDefinitions()).settings[1]!;
     (account.controls[0] as unknown as { handler: () => void }).handler();
     expect(plugin.signOut).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['editor', 'viewer'] as const)('hides share actions for a %s binding', (role) => {
+    const session: SessionState = {
+      kind: 'signed_in',
+      user: { id: 'user-1', email: null, display_name: 'Alex', role: 'member' },
+      deviceSessionId: 'device-1', deviceName: 'Device',
+    };
+    const { tab, setSyncState } = setup({}, session);
+    setSyncState({
+      kind: 'bound',
+      binding: {
+        serviceUrl: 'https://service.test', vaultId: '1'.repeat(32), vaultName: 'Research',
+        userId: 'user-1', boundAt: 1, role, ownerName: 'Owner',
+      },
+      status: {
+        state: 'off', queued: 0, notSynced: [], pendingDocumentUpdates: 0, documentFailures: [],
+        files: { transfer: null, queued: 0, placeholders: [], incoming: [], tooLarge: [], storage: null,
+          quotaBlocked: null, maxFileBytes: 1 },
+        filesSummary: null,
+      },
+    });
+
+    const rows = renderDeclaratively(tab.getSettingDefinitions()).settings;
+    const people = rows.find((row) => row.nameEl.text === 'People with access')!;
+    const sync = rows.find((row) => row.nameEl.text === 'Sync')!;
+    expect(people.settingEl.cls).toContain('akashic-hidden');
+    expect(sync.descEl.textContent).toContain(`Research — shared by Owner · you are ${role}`);
+    expect(sync.controls).toContainEqual(expect.objectContaining({ label: 'Leave' }));
+  });
+
+  it('accepts and declines invitations, refreshes, and shows empty-vault instructions', async () => {
+    const session: SessionState = {
+      kind: 'signed_in',
+      user: { id: 'user-1', email: null, display_name: 'Alex', role: 'member' },
+      deviceSessionId: 'device-1', deviceName: 'Device',
+    };
+    const { tab, plugin, setInvitations } = setup({}, session);
+    setInvitations([
+      { id: '1'.repeat(32), vaultId: '2'.repeat(32), vaultName: 'One', fromName: 'Owner one',
+        role: 'editor', createdAt: '2026-12-05T00:00:00Z' },
+      { id: '3'.repeat(32), vaultId: '4'.repeat(32), vaultName: 'Two', fromName: 'Owner two',
+        role: 'viewer', createdAt: '2026-12-05T00:00:00Z' },
+    ]);
+    const invitationRow = renderDeclaratively(tab.getSettingDefinitions()).settings
+      .find((row) => row.nameEl.text === 'Invitations')!;
+    expect(plugin.checkInvitations).toHaveBeenCalledOnce();
+
+    let invitationSettings = invitationRow.descEl.settings;
+    await (invitationSettings[0]?.controls[0] as unknown as { handler: () => Promise<void> }).handler();
+    expect(plugin.acceptInvitation).toHaveBeenCalledExactlyOnceWith('1'.repeat(32));
+    expect(invitationRow.descEl.settings.find((row) => row.nameEl.text === 'Accepted vault accepted')
+      ?.descEl.textContent).toContain(
+      'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.',
+    );
+
+    invitationSettings = invitationRow.descEl.settings;
+    const declined = invitationSettings.find((row) => row.nameEl.text === 'Owner two wants to share Two with you as viewer')!;
+    await (declined.controls[1] as unknown as { handler: () => Promise<void> }).handler();
+    expect(plugin.declineInvitation).toHaveBeenCalledExactlyOnceWith('3'.repeat(32));
+    expect(plugin.checkInvitations).toHaveBeenCalledTimes(3);
   });
 });

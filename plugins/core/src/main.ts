@@ -20,7 +20,7 @@ import { SyncApi, SyncApiError } from './sync/api';
 import { backupNotes } from './sync/backup';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
-import type { VaultInfo } from './sync/contract';
+import type { Invitation, VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
 import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
@@ -29,7 +29,8 @@ import { SyncEngine, type OpenNotesSource, type SyncStatus } from './sync/engine
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { detectOtherSync } from './sync/otherSync';
 import { classify } from './sync/paths';
-import { openLocalStore, type Binding, type LocalStore } from './sync/store';
+import { InvitationPoller } from './sync/invitations';
+import { isSharedBinding, openLocalStore, type Binding, type LocalStore } from './sync/store';
 import { createBrowserThumbnailRenderer } from './sync/thumbnailRenderer';
 import { obsidianTransport } from './obsidianTransport';
 import { platformName, sanitizeSettings, type CoreSettings } from './settings';
@@ -49,6 +50,7 @@ import { ExplorerDecorations } from './ui/explorerDecorations';
 import { HistoryModal } from './ui/HistoryModal';
 import type { PreviewCardInput } from './ui/PreviewCard';
 import { PlaceholderOpenView } from './ui/PlaceholderOpenView';
+import { ShareModal } from './ui/ShareModal';
 import { AkashicSettingTab } from './ui/SettingsTab';
 import { SignInCodeModal } from './ui/SignInCodeModal';
 import type { NotSyncedFile, SyncSectionState } from './ui/SyncSection';
@@ -66,18 +68,23 @@ export default class AkashicRecordsPlugin extends Plugin {
   syncStore!: LocalStore;
   private signInFlow!: SignInFlow;
   private disposed = false;
+  private workspaceReady = false;
   private signOutGeneration = 0;
   private syncGeneration = 0;
   private syncTransition: Promise<void> = Promise.resolve();
   private offSession: (() => void) | null = null;
   private offSyncStatus: (() => void) | null = null;
   private offSyncNodes: (() => void) | null = null;
+  private invitationPoller: InvitationPoller | null = null;
+  private invitationAccount: string | null = null;
+  private invitationBinding: string | null = null;
   private readonly editorSync = new EditorEngineHost();
   private readonly notDownloadedIndex = new NotDownloadedIndex();
   private readonly accountModals = new Set<Modal>();
   private readonly syncModals = new Set<Modal>();
   private readonly syncUiListeners = new Set<() => void>();
   private activeBindModal: BindModal | null = null;
+  private activeShareModal: ShareModal | null = null;
   private bindingInFlight = false;
   private syncBinding: Binding | null = null;
   private pendingSyncBinding: Binding | null = null;
@@ -117,6 +124,11 @@ export default class AkashicRecordsPlugin extends Plugin {
     const clock = defaultClock();
     this.sessions = new SessionManager(obsidianTransport, secrets, installId, clock);
     this.signInFlow = new SignInFlow(this.sessions, secrets, installId, clock);
+    this.invitationPoller = new InvitationPoller(
+      { myInvitations: () => this.createSyncApi().myInvitations() },
+      (message) => { if (!this.disposed) new Notice(message); },
+      clock,
+    );
     this.applyConnectionConfig();
     registerDownloadButtons(
       this,
@@ -146,12 +158,21 @@ export default class AkashicRecordsPlugin extends Plugin {
       }
     }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync));
-    this.offSession = this.sessions.subscribe((state) => { void this.setSyncState(state); });
+    this.offSession = this.sessions.subscribe((state) => {
+      if (state.kind === 'signed_in') this.invitationPoller?.stop();
+      else {
+        this.invitationAccount = null;
+        this.invitationPoller?.reset();
+      }
+      void this.setSyncState(state);
+    });
     await this.setSyncState(this.sessions.getState());
     if (this.disposed) return;
     this.app.workspace.onLayoutReady(() => {
+      this.workspaceReady = true;
       this.app.workspace.detachLeavesOfType('akashic-records-sync');
       void this.prepareSignIn();
+      this.restartInvitationPolling();
     });
 
     this.registerDomEvent(activeDocument, 'visibilitychange', () => {
@@ -208,11 +229,21 @@ export default class AkashicRecordsPlugin extends Plugin {
       id: 'show-version-history',
       name: 'Show version history',
       checkCallback: (checking) => {
+        if (this.syncBinding?.role === 'viewer') return false;
         const file = this.app.workspace.getActiveFile();
         const nodeId = file === null ? undefined : this.syncNoteIdsByPath.get(file.path);
         if (nodeId === undefined) return false;
         const mode = file !== null && this.syncFilePaths.has(file.path) ? 'file' : 'note';
         if (!checking) this.openHistoryModal(nodeId, mode);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: 'share-this-vault',
+      name: 'Share this vault…',
+      checkCallback: (checking) => {
+        if (!this.canShareCurrentBinding()) return false;
+        if (!checking) this.openShareModal();
         return true;
       },
     });
@@ -225,7 +256,7 @@ export default class AkashicRecordsPlugin extends Plugin {
           .onClick(() => { void this.downloadPath(file.path); }));
       }
       const nodeId = this.syncNoteIdsByPath.get(file.path);
-      if (nodeId !== undefined && this.syncFilePaths.has(file.path)) {
+      if (nodeId !== undefined && this.syncFilePaths.has(file.path) && this.syncBinding?.role !== 'viewer') {
         menu.addItem((item) => item
           .setTitle('Show version history')
           .setIcon('history')
@@ -243,7 +274,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       name: 'Open trash',
       checkCallback: (checking) => {
         const binding = this.syncBinding;
-        if (binding === null || this.sessions.getState().kind !== 'signed_in') return false;
+        if (
+          binding === null || binding.role === 'viewer'
+          || this.sessions.getState().kind !== 'signed_in'
+        ) return false;
         if (!checking) this.openTrashModal(binding.vaultId);
         return true;
       },
@@ -252,6 +286,8 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   override onunload(): void {
     this.disposed = true;
+    this.workspaceReady = false;
+    this.invitationPoller?.stop();
     this.syncGeneration++;
     this.offSession?.();
     this.offSession = null;
@@ -350,6 +386,8 @@ export default class AkashicRecordsPlugin extends Plugin {
   async signOut(): Promise<void> {
     if (this.disposed) return;
     this.signOutGeneration++;
+    this.invitationAccount = null;
+    this.invitationPoller?.reset();
     this.closeSyncModals();
     try {
       this.signInFlow.cancel();
@@ -378,6 +416,70 @@ export default class AkashicRecordsPlugin extends Plugin {
       () => this.accountModals.delete(modal));
     this.accountModals.add(modal);
     modal.open();
+  }
+
+  openShareModal(): void {
+    const binding = this.syncBinding;
+    if (
+      this.disposed || binding === null || !this.canShareCurrentBinding()
+      || this.sessions.getState().kind !== 'signed_in' || this.activeShareModal !== null
+    ) return;
+    const modal = new ShareModal(
+      this.app,
+      this.createSyncApi(),
+      binding.vaultId,
+      binding.vaultName,
+    );
+    this.activeShareModal = modal;
+    this.trackSyncModal(modal, () => {
+      if (this.activeShareModal === modal) this.activeShareModal = null;
+    });
+  }
+
+  getInvitations(): readonly Invitation[] {
+    return this.invitationPoller?.getInvitations() ?? [];
+  }
+
+  subscribeInvitations(listener: () => void): () => void {
+    return this.invitationPoller?.subscribe(listener) ?? (() => undefined);
+  }
+
+  async checkInvitations(): Promise<void> {
+    if (this.disposed || this.sessions.getState().kind !== 'signed_in') return;
+    await this.invitationPoller?.checkNow();
+  }
+
+  async acceptInvitation(id: string): Promise<VaultInfo> {
+    this.requireSignedIn();
+    return (await this.createSyncApi().acceptInvitation(id)).vault;
+  }
+
+  async declineInvitation(id: string): Promise<void> {
+    this.requireSignedIn();
+    await this.createSyncApi().declineInvitation(id);
+  }
+
+  async leaveSharedVault(): Promise<void> {
+    const binding = this.syncBinding;
+    const engine = this.syncEngine;
+    const monitor = engine?.accessMonitor;
+    if (
+      this.disposed || binding === null || !isSharedBinding(binding)
+      || engine === null || monitor === null || monitor === undefined
+    ) return;
+    const confirmed = await confirmAction(
+      this.app,
+      `Leave ${binding.vaultName}? Synced files on this device will be moved to Obsidian's trash.`,
+    );
+    if (!confirmed || this.disposed || this.syncBinding !== binding || this.syncEngine !== engine) return;
+    try {
+      await this.createSyncApi().leave(binding.vaultId);
+      this.closeSyncModals();
+      await monitor.check('left');
+      await engine.accessSettled;
+    } catch {
+      if (!this.disposed) new Notice(`Could not leave ${binding.vaultName}. Try again.`);
+    }
   }
 
   get vaultName(): string {
@@ -747,6 +849,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         sharedPendingPersisted = sharedVault !== null;
       }
       this.pendingSyncBinding = binding;
+      this.restartInvitationPolling();
       this.notifySyncUi();
       if (saveBackup && sharedVault === null) await backupNotes(adapter, preview.localNotePaths);
       if (preview.target.kind === 'new') {
@@ -779,6 +882,7 @@ export default class AkashicRecordsPlugin extends Plugin {
           reason: reasonLabel(entry.reason ?? 'invalid_name'),
         }));
       await this.refreshSyncNoteCache(engine).catch(() => undefined);
+      this.restartInvitationPolling();
       this.notifySyncUi();
       return { connected: result.connected };
     } catch (error) {
@@ -788,6 +892,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       ) {
         await this.syncStore.setPendingBinding(null);
         this.pendingSyncBinding = null;
+        this.restartInvitationPolling();
         this.notifySyncUi();
       }
       throw error;
@@ -821,6 +926,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.bindingNotSynced = [];
     this.syncNoteIdsByPath.clear();
     this.syncFilePaths.clear();
+    this.restartInvitationPolling();
     this.notifySyncUi();
   }
 
@@ -834,6 +940,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (!confirmed || this.disposed || this.pendingSyncBinding !== pending || this.bindingInFlight) return;
     await this.syncStore.cancelPendingBinding();
     this.pendingSyncBinding = null;
+    this.restartInvitationPolling();
     this.notifySyncUi();
   }
 
@@ -922,6 +1029,17 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private async applySyncState(state: SessionState, generation: number): Promise<void> {
+    this.invitationPoller?.stop();
+    if (state.kind === 'signed_in') {
+      const account = `${serviceUrlIdentity(this.settings.serviceUrl)}\n${state.user.id}`;
+      if (account !== this.invitationAccount) {
+        this.invitationPoller?.reset();
+        this.invitationAccount = account;
+      }
+    } else {
+      this.invitationAccount = null;
+      this.invitationPoller?.reset();
+    }
     this.closeSyncModals();
     const previous = this.syncEngine;
     this.offSyncStatus?.();
@@ -954,6 +1072,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.bindingNotSynced = [];
         this.syncNoteIdsByPath.clear();
         this.syncFilePaths.clear();
+        this.restartInvitationPolling();
         this.notifySyncUi();
       },
       api: new SyncApi(
@@ -1001,6 +1120,10 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.filesSummaryNoticeShown = true;
         new Notice(status.filesSummary);
       }
+      if (!this.canShareCurrentBinding()) this.activeShareModal?.close();
+      if (this.currentInvitationBinding() !== this.invitationBinding) {
+        this.restartInvitationPolling();
+      }
       this.notifySyncUi();
     });
     this.offSyncNodes = engine.subscribeNodes(() => {
@@ -1035,6 +1158,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     // cancel the local journal that would otherwise block every new binding.
     if (binding === null && pendingBinding !== null) this.pendingSyncBinding = pendingBinding;
     this.notifySyncUi();
+    this.restartInvitationPolling();
   }
 
   private createSyncApi(): SyncApi {
@@ -1044,6 +1168,29 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.settings.serviceUrl,
       this.settings.timeoutSeconds * 1_000,
     );
+  }
+
+  private canShareCurrentBinding(): boolean {
+    const role = this.syncBinding?.role ?? (this.syncBinding === null ? null : 'owner');
+    return role === 'owner' || role === 'manager';
+  }
+
+  private restartInvitationPolling(): void {
+    const poller = this.invitationPoller;
+    if (poller === null) return;
+    this.invitationBinding = this.currentInvitationBinding();
+    poller.stop();
+    if (
+      !this.disposed && this.workspaceReady
+      && this.sessions.getState().kind === 'signed_in'
+    ) poller.start();
+  }
+
+  private currentInvitationBinding(): string {
+    const binding = this.syncBinding;
+    if (binding !== null) return `${binding.vaultId}:${binding.role ?? 'owner'}`;
+    const pending = this.pendingSyncBinding;
+    return pending === null ? 'unbound' : `pending:${pending.vaultId}:${pending.role ?? 'owner'}`;
   }
 
   private requireSignedIn(): Extract<SessionState, { kind: 'signed_in' }> {
@@ -1067,6 +1214,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     for (const modal of [...this.syncModals]) modal.close();
     this.syncModals.clear();
     this.activeBindModal = null;
+    this.activeShareModal = null;
   }
 
   private openHistoryModal(nodeId: string, mode: 'note' | 'file' = 'note'): void {

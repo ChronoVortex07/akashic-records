@@ -1,7 +1,8 @@
-import { Notice, type Setting } from 'obsidian';
+import { Notice, Setting } from 'obsidian';
 
+import type { Invitation, VaultInfo } from '../sync/contract';
 import type { SyncStatus } from '../sync/engine';
-import type { Binding } from '../sync/store';
+import { isSharedBinding, type Binding } from '../sync/store';
 import { formatBytes } from './format';
 
 export type SyncSectionState =
@@ -23,6 +24,13 @@ export interface SyncSectionHost {
   cancelSyncSetup(): Promise<void>;
   getNotSyncedFiles(): Promise<NotSyncedFile[]>;
   downloadAllFiles(): Promise<void>;
+  openShareModal(): void;
+  leaveSharedVault(): Promise<void>;
+  getInvitations(): readonly Invitation[];
+  checkInvitations(): Promise<void>;
+  acceptInvitation(id: string): Promise<VaultInfo>;
+  declineInvitation(id: string): Promise<void>;
+  subscribeInvitations(listener: () => void): () => void;
 }
 
 export interface SyncSettingRow {
@@ -35,6 +43,8 @@ export interface SyncSettingRow {
 export function createSyncSettingRows(host: SyncSectionHost): SyncSettingRow[] {
   return [
     createSyncSettingRow(host),
+    createPeopleRow(host),
+    createInvitationsRow(host),
     createStorageRow(host),
     createAttachmentsRow(host),
     createNotSyncedRow(host),
@@ -50,6 +60,7 @@ export function createSyncSettingRow(host: SyncSectionHost): SyncSettingRow {
     render: (setting) => {
       let action = (): void => undefined;
       let updateButton = (_label: string, _hidden: boolean): void => undefined;
+      let updateLeave = (_hidden: boolean): void => undefined;
       setting.addButton((button) => {
         updateButton = (label, hidden) => {
           button.setButtonText(label);
@@ -57,35 +68,135 @@ export function createSyncSettingRow(host: SyncSectionHost): SyncSettingRow {
         };
         return button.onClick(() => action());
       });
+      setting.addButton((button) => {
+        updateLeave = (hidden) => button.buttonEl.toggleClass('akashic-hidden', hidden);
+        return button.setButtonText('Leave').setWarning().onClick(() => void host.leaveSharedVault());
+      });
 
       const render = (): void => {
         const state = host.getSyncSectionState();
         if (state.kind === 'signed-out') {
           setting.setDesc('Sign in to turn on sync.');
           updateButton('Turn on sync…', true);
+          updateLeave(true);
           action = () => undefined;
           return;
         }
         if (state.kind === 'unbound') {
           setting.setDesc('Notes are not synced on this device.');
           updateButton('Turn on sync…', false);
+          updateLeave(true);
           action = () => host.openBindModal();
           return;
         }
         if (state.kind === 'pending') {
           setting.setDesc(`Setup for ${state.binding.vaultName} did not finish.`);
           updateButton('Cancel setup', false);
+          updateLeave(true);
           action = () => void host.cancelSyncSetup();
           return;
         }
-        setting.setDesc(`Synced with ${state.binding.vaultName}`);
+        const shared = isSharedBinding(state.binding);
+        setting.setDesc(shared
+          ? `${state.binding.vaultName} — shared by ${state.binding.ownerName ?? 'the owner'} · you are ${state.binding.role}`
+          : `Synced with ${state.binding.vaultName}`);
         setting.descEl.createDiv({ cls: 'akashic-sync-status', text: syncStatusText(state.status) });
         updateButton('Turn off sync', false);
+        updateLeave(!shared);
         action = () => void host.turnOffSync();
       };
 
       render();
       return host.subscribeSyncUi(render);
+    },
+  };
+}
+
+function createPeopleRow(host: SyncSectionHost): SyncSettingRow {
+  const desc = 'Invite people and manage who can use this vault.';
+  return {
+    name: 'People with access',
+    desc,
+    aliases: ['share', 'invite', 'roles', 'remove access'],
+    render: (setting) => {
+      setting.addButton((button) => button.setButtonText('Manage access').onClick(() => host.openShareModal()));
+      const render = (): void => {
+        const state = host.getSyncSectionState();
+        const visible = state.kind === 'bound'
+          && (state.binding.role === undefined || state.binding.role === 'owner' || state.binding.role === 'manager');
+        setting.settingEl.toggleClass('akashic-hidden', !visible);
+        setting.setDesc(desc);
+      };
+      render();
+      return host.subscribeSyncUi(render);
+    },
+  };
+}
+
+function createInvitationsRow(host: SyncSectionHost): SyncSettingRow {
+  const accepted = new Map<string, VaultInfo>();
+  const desc = 'Accept or decline vaults that other people want to share with you.';
+  return {
+    name: 'Invitations',
+    desc,
+    aliases: ['shared with me', 'accept share', 'decline share'],
+    render: (setting) => {
+      let active = true;
+      const render = (): void => {
+        if (!active) return;
+        const state = host.getSyncSectionState();
+        const visible = state.kind !== 'signed-out';
+        setting.settingEl.toggleClass('akashic-hidden', !visible);
+        if (!visible) {
+          accepted.clear();
+          setting.setDesc(desc);
+          return;
+        }
+        const invitations = host.getInvitations();
+        setting.setDesc(invitations.length === 0 && accepted.size === 0 ? 'No invitations.' : desc);
+        for (const vault of accepted.values()) {
+          new Setting(setting.descEl)
+            .setName(`${vault.name} accepted`)
+            .setDesc('A shared vault opens only in an empty Obsidian vault. Create a new vault for it.');
+        }
+        for (const invitation of invitations) {
+          const copy = `${invitation.fromName} wants to share ${invitation.vaultName} with you as ${invitation.role}`;
+          const row = new Setting(setting.descEl).setName(copy).setDesc('Choose whether to accept this invitation.');
+          row.addButton((button) => button.setButtonText('Accept').setCta().onClick(async () => {
+            button.setDisabled(true);
+            try {
+              const vault = await host.acceptInvitation(invitation.id);
+              if (!active) return;
+              accepted.set(invitation.id, vault);
+              await host.checkInvitations();
+              render();
+            } catch {
+              if (active) new Notice('The invitation could not be accepted. Try again.');
+              button.setDisabled(false);
+            }
+          }));
+          row.addButton((button) => button.setButtonText('Decline').setWarning().onClick(async () => {
+            button.setDisabled(true);
+            try {
+              await host.declineInvitation(invitation.id);
+              if (!active) return;
+              await host.checkInvitations();
+              render();
+            } catch {
+              if (active) new Notice('The invitation could not be declined. Try again.');
+              button.setDisabled(false);
+            }
+          }));
+        }
+      };
+      render();
+      const offSync = host.subscribeSyncUi(render);
+      const offInvitations = host.subscribeInvitations(render);
+      return () => {
+        active = false;
+        offSync();
+        offInvitations();
+      };
     },
   };
 }
