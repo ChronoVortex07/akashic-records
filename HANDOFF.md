@@ -208,8 +208,11 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    resets with the service), Leave (always reaches the access-lost path, only on the live engine), viewer file-menu
    gating (plugin 1,323 passed). **Task 8 COMPLETE** (`5bc200f`+`2241b97`, Astra, one fix round): the sync server
    drops awareness whose `user.uid` isn't the pass-verified user; the plugin labels cursors from the people list and
-   rebuilds a cursor whose label changes (plugin 1,341 passed; e2e green). Next: Task 9 two-account e2e, Task 10 docs,
-   then the final whole-branch review (Astra). **Resume at the next open task** in the SDD ledger
+   rebuilds a cursor whose label changes (plugin 1,341 passed; e2e green). **Task 9 COMPLETE** (`7dbb907`+`604815c`,
+   Sol, one fix round): two-account e2e `tests/e2e/sharing.test.ts` (invite incl. unknown email, accept, live edits with
+   server-verified names, downgrade mid-edit → rescue, removal → every connection closed ≤ 5 s, owner's own vault
+   unaffected), shared helpers in `tests/e2e/support.ts`; e2e 43/43. Next: Task 10 docs (ADR-017, test-matrix §9,
+   runbook), then the final whole-branch review (Astra). **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
    Claude weekly budget is used up (2026-12-06), keeping this handoff current.
