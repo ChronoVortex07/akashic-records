@@ -5,6 +5,25 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 8 (2026-12-06): `ch run "scripts/plugin.sh check"` passed
+lint, all typechecks, builds, package/release checks and **1,340 tests**
+(0 failed, 38 existing live-service tests skipped): shared 55, sync-server 77,
+plugin 1,208. The new tests cover forged/missing awareness identities, atomic
+batch rejection, continuing document sync after rejection, read-only presence,
+null removals, rendered cursor labels/colours, roster refresh, split-view cleanup,
+owned unshared device labels, binding changes and feed reconnects. Full commands
+and intermediate results are in [the Task 8 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-8-report.md).
+
+| Task 8 mutation | Failing regressions | Result |
+|---|---|---|
+| Remove `user.uid === userId` from the awareness guard, retaining the string/type checks | `awareness with another user's uid is dropped without interrupting document sync`; `drops the entire awareness message when a later state has a forged uid` | 2 failed, 6 passed, 47 filtered/skipped; forged states reached the observer |
+
+The mutation was reverted with `apply_patch`, and `cmp` verified the restored
+server source against `/tmp/akashic-task8-server.original`. Its SHA-256 is
+`ff4b61a2bb40e3f4061367bb70d71a04479cc2c354f595f6203728dd86923a7c`.
+The final full check ran after restoration. No mutation remains; no device or
+live-service e2e pass is claimed.
+
 Milestone 3A Task 7, fix round 2 (2026-12-06): the final covering invitation,
 settings, sharing and access-monitor suites passed **38 tests** (0 failed, 0
 skipped). `ch run "scripts/plugin.sh check"` ran once and passed lint, all

@@ -6,22 +6,14 @@ import { yCollab, ySyncAnnotation, yUndoManagerKeymap } from 'y-codemirror.next'
 import * as Y from 'yjs';
 
 import { TEXT_KEY } from '@akashic-records/sync-shared';
-
-const CURSOR_COLORS = [
-  '#e53935',
-  '#8e24aa',
-  '#3949ab',
-  '#00897b',
-  '#43a047',
-  '#f4511e',
-  '#6d4c41',
-  '#546e7a',
-] as const;
+import { cursorColor, type Presence } from './presence';
 const INITIAL_BIND_RETRY_MS = 100;
 const MAX_BIND_RETRY_MS = 5_000;
 
 /** The editor-facing subset implemented by SyncEngine and by the plugin's mutable engine host. */
 export interface EditorSyncEngine {
+  readonly userId: string;
+  readonly presence: Presence | null;
   isReadOnly(path: string): boolean;
   readonly deviceName: string;
   readonly deviceSessionId: string;
@@ -60,6 +52,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     private sessionId: string | null = null;
     private bindingToken: object | null = null;
     private undoManager: Y.UndoManager | null = null;
+    private offPresence: (() => void) | null = null;
     private binding = false;
     private bindPending = false;
     private bindRetryTimer: number | null = null;
@@ -151,9 +144,11 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
 
           // No await is allowed between the stable-snapshot check and the single alignment dispatch.
           awareness.setLocalStateField('user', {
+            uid: engine.userId,
             name: engine.deviceName,
             color: cursorColor(engine.deviceSessionId),
           });
+          this.offPresence = engine.presence?.normalise(awareness) ?? null;
           const ytext = document.getText(TEXT_KEY);
           const undoManager = new Y.UndoManager(ytext, { trackedOrigins: new Set() });
           const change = minimalChange(snapshot, ytext.toJSON());
@@ -177,13 +172,19 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
           this.bindingToken = engine.bindingToken;
           this.undoManager = undoManager;
           this.bindRetryMs = INITIAL_BIND_RETRY_MS;
+          // Newly installed y-codemirror plugins calculate decorations on their first update.
+          this.view.dispatch({});
           return false;
         }
         return false;
       } catch {
         return this.isCurrent(path, generation, sessionId, bindingToken);
       } finally {
-        if (attachedId !== null && this.nodeId !== attachedId) engine.detach(attachedId);
+        if (attachedId !== null && this.nodeId !== attachedId) {
+          this.offPresence?.();
+          this.offPresence = null;
+          engine.detach(attachedId);
+        }
       }
     }
 
@@ -220,6 +221,8 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       }
       this.undoManager?.destroy();
       this.undoManager = null;
+      this.offPresence?.();
+      this.offPresence = null;
       if (this.nodeId !== null) engine.detach(this.nodeId);
       this.nodeId = null;
       this.sessionId = null;
@@ -256,13 +259,4 @@ function splitsSurrogate(value: string, index: number): boolean {
   const before = value.charCodeAt(index - 1);
   const after = value.charCodeAt(index);
   return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
-}
-
-function cursorColor(sessionId: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < sessionId.length; index++) {
-    hash ^= sessionId.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return CURSOR_COLORS[(hash >>> 0) % CURSOR_COLORS.length]!;
 }

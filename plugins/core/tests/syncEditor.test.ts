@@ -120,6 +120,7 @@ describe('syncEditorExtension', () => {
     expect(changes).toEqual([{ from: 6, to: 6, insert: 'brave ' }]);
     expect(fixture.engine.ingestDisk).toHaveBeenCalledWith(NOTE_ID, 'hello world');
     expect(fixture.awareness.getLocalState()?.user).toEqual({
+      uid: USER_ID,
       name: 'Laptop',
       color: expect.stringMatching(/^#[0-9a-f]{6}$/),
     });
@@ -337,6 +338,8 @@ function fakeEditorEngine(text: string): {
   const awareness = new Awareness(ydoc);
   const listeners = new Set<() => void>();
   const engine = {
+    userId: USER_ID,
+    presence: null,
     isReadOnly: (_path: string) => false,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
@@ -403,6 +406,7 @@ function apiFor(server: TestServer): SyncEngineApi {
   const treeNode = nodeView();
   return {
     listVaults: async () => ({ vaults: [] }),
+    people: async () => ({ people: [], invitations: null }),
     capabilities: async () => capabilities(server.url),
     getTree: async () => ({ seq: 0, nodes: [treeNode] }),
     applyOps: async (_vaultId: string, operations: TreeOp[]) => ({

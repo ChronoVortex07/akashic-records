@@ -17,6 +17,7 @@ import { DocManager } from './docs';
 import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
 import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
+import { Presence } from './presence';
 import { classify, PathIndex } from './paths';
 import { isSharedBinding, type Binding, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
@@ -66,7 +67,7 @@ export interface InitialBindResult {
 }
 
 export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi,
-  Pick<SyncApi, 'listVaults' | 'putContentThumbnail' | 'getContentThumbnail' | 'putVersionThumbnail' | 'getVersionThumbnail'> {
+  Pick<SyncApi, 'listVaults' | 'people' | 'putContentThumbnail' | 'getContentThumbnail' | 'putVersionThumbnail' | 'getVersionThumbnail'> {
   capabilities(): Promise<CapabilitiesV2>;
 }
 
@@ -96,6 +97,7 @@ export interface SyncEngineDeps {
 
 /** Composes tree, feed, document and editor lifecycles around one durable local store. */
 export class SyncEngine {
+  presence: Presence | null = null;
   roleGate: RoleGate | null = null;
   accessMonitor: AccessMonitor | null = null;
   /** Completion of rescue/reconnect/unbinding, separate from the monitor's decision. */
@@ -187,6 +189,10 @@ export class SyncEngine {
 
   get bindingToken(): object {
     return this.editorBindingToken;
+  }
+
+  get userId(): string {
+    return this.binding?.userId ?? '';
   }
 
   start(binding: Binding): Promise<void> {
@@ -615,6 +621,11 @@ export class SyncEngine {
       filesSummary: null,
     });
     try {
+      const presence = new Presence(async () => (await this.api.people(binding.vaultId)).people,
+        isSharedBinding(binding) ? undefined : binding.userId);
+      this.presence = presence;
+      await presence.refresh();
+      if (generation !== this.generation) return { committed, connected: false };
       const cachedNodes = new Map((await this.store.nodes()).map((node) => [node.id, node]));
       if (generation !== this.generation) return { committed, connected: false };
       const limits = {
@@ -1127,6 +1138,8 @@ export class SyncEngine {
 
   /** Stops producers synchronously; their already-running work is drained by stopComponents. */
   private quiesceComponents(keepLocalAttachments = false): void {
+    this.presence?.dispose();
+    this.presence = null;
     this.clearIncomingProgress();
     this.stopFilesStart?.();
     this.stopFilesStart = null;
@@ -1204,6 +1217,7 @@ export class SyncEngine {
 
   private feedStatus(status: FeedClientStatus): void {
     if (status === 'connected') {
+      void this.presence?.refresh();
       this.setState('live');
       if (this.acceptingWork) void this.refreshCurrentStorage?.(true);
       void this.retryFilesStart?.().catch(() => undefined);

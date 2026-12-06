@@ -6,6 +6,8 @@ import {
   type HocuspocusProviderConfiguration,
 } from '@hocuspocus/provider';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OutgoingMessage } from '@hocuspocus/server';
+import { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 
 import {
@@ -196,6 +198,86 @@ async function setup(documents: string[], clock?: ManualClock) {
 }
 
 describe('sync server', () => {
+  it.each([
+    ["another user's uid", { user: { uid: USER_B, name: 'Forged' } }],
+    ['no uid', { user: { name: 'Forged' } }],
+    ['no user', { cursor: { anchor: 1 } }],
+    ['a non-string uid', { user: { uid: 123 } }],
+  ])('awareness with %s is dropped without interrupting document sync', async (_label, state) => {
+    const { keys, server } = await setup([DOC_A]);
+    const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    const seen: unknown[] = [];
+    observer.provider.awareness!.on('change', () => {
+      const remote = observer.provider.awareness!.getStates().get(sender.doc.clientID);
+      if (remote !== undefined) seen.push(remote);
+    });
+    try {
+      sender.provider.awareness!.setLocalState(state);
+      sender.doc.getText('content').insert(0, 'after rejected awareness');
+      await waitFor(() => observer.doc.getText('content').toString() === 'after rejected awareness',
+        'document sync stalled after rejected awareness');
+      expect(seen).toEqual([]);
+      expect(sender.closeEvents).toEqual([]);
+      sender.provider.awareness!.setLocalState({ user: { uid: USER_A }, cursor: { anchor: 2 } });
+      await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.user?.uid === USER_A,
+        'valid awareness after rejection was not relayed');
+    } finally {
+      sender.provider.destroy();
+      observer.provider.destroy();
+    }
+  });
+
+  it.each(['edit', 'read'] as const)('awareness with own uid is relayed (%s connection)', async (mode) => {
+    const { keys, server } = await setup([DOC_A]);
+    const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    try {
+      const state = { user: { uid: USER_A, name: 'Device', color: '#123456' }, cursor: { anchor: 3 } };
+      sender.provider.awareness!.setLocalState(state);
+      await waitFor(() => observer.provider.awareness!.getStates().get(sender.doc.clientID)?.cursor?.anchor === 3,
+        'own awareness was not relayed');
+      expect(observer.provider.awareness!.getStates().get(sender.doc.clientID)).toEqual(state);
+      sender.provider.awareness!.setLocalState(null);
+      await waitFor(() => !observer.provider.awareness!.getStates().has(sender.doc.clientID),
+        'null awareness removal was not relayed');
+      expect(sender.closeEvents).toEqual([]);
+    } finally {
+      sender.provider.destroy();
+      observer.provider.destroy();
+    }
+  });
+
+  it('drops the entire awareness message when a later state has a forged uid', async () => {
+    const { keys, server } = await setup([DOC_A]);
+    const sender = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
+    const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
+    const batchDoc = new Y.Doc();
+    const batch = new Awareness(batchDoc);
+    batch.states.clear();
+    for (const [id, uid] of [[101, USER_A], [102, USER_B]] as const) {
+      batch.states.set(id, { user: { uid }, batch: true });
+      batch.meta.set(id, { clock: 1, lastUpdated: Date.now() });
+    }
+    const seen: unknown[] = [];
+    observer.provider.awareness!.on('change', () => {
+      seen.push(...Array.from(observer.provider.awareness!.getStates().values()).filter((state) => state.batch));
+    });
+    try {
+      sender.provider.configuration.websocketProvider.send(new OutgoingMessage(sender.provider.effectiveName)
+        .createAwarenessUpdateMessage(batch).toUint8Array());
+      sender.doc.getText('content').insert(0, 'barrier');
+      await waitFor(() => observer.doc.getText('content').toString() === 'barrier', 'batch blocked document sync');
+      expect(seen).toEqual([]);
+      expect(sender.closeEvents).toEqual([]);
+    } finally {
+      batch.destroy();
+      batchDoc.destroy();
+      sender.provider.destroy();
+      observer.provider.destroy();
+    }
+  });
+
   it('rejects a forged, expired, wrong-document or wrong-audience pass', async () => {
     const { keys, server } = await setup([DOC_A]);
     const valid = pass(keys, DOC_A);
@@ -543,6 +625,7 @@ describe('sync server', () => {
       sub: 'reader', sid: 'reader-session', mode: 'edit',
     }));
 
+    reader.provider.awareness?.setLocalStateField('user', { uid: 'reader' });
     reader.provider.awareness?.setLocalStateField('cursor', { anchor: 3 });
     await waitFor(
       () => Array.from(editor.provider.awareness?.getStates().values() ?? [])
@@ -714,6 +797,7 @@ describe('sync server', () => {
     token = pass(keys, DOC_A, { iat: now + 30, exp: now + 60, mode: 'read' });
     await client.provider.sendToken();
     client.doc.getText('content').insert(client.doc.getText('content').length, ' forbidden');
+    client.provider.awareness?.setLocalStateField('user', { uid: 'user-1' });
     client.provider.awareness?.setLocalStateField('syncBarrier', 'downgrade-processed');
     await waitFor(
       () => Array.from(observer.provider.awareness?.getStates().values() ?? [])
@@ -768,6 +852,7 @@ describe('sync server', () => {
 
     await reader.provider.sendToken();
     reader.doc.getText('content').insert(0, 'forbidden upgrade');
+    reader.provider.awareness?.setLocalStateField('user', { uid: 'reader' });
     reader.provider.awareness?.setLocalStateField('syncBarrier', 'upgrade-processed');
     await waitFor(
       () => Array.from(observer.provider.awareness?.getStates().values() ?? [])
@@ -855,6 +940,7 @@ describe('sync server', () => {
     editor.provider.destroy();
     const reader = await openClient(server.url, DOC_A, oldEditPass);
     reader.doc.getText('content').insert(0, 'forbidden after downgrade');
+    reader.provider.awareness?.setLocalStateField('user', { uid: USER_A });
     reader.provider.awareness?.setLocalStateField('syncBarrier', 'downgraded');
     await waitFor(() => Array.from(observer.provider.awareness?.getStates().values() ?? [])
       .some((state) => state.syncBarrier === 'downgraded'), 'read-only barrier was not relayed');

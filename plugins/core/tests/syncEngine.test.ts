@@ -2488,6 +2488,7 @@ function apiFor(server: TestServer): SyncEngineApi {
   const treeNode = nodeView();
   return {
     listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] }),
+    people: async () => ({ people: [], invitations: null }),
     capabilities: async () => capabilities(server.url),
     getTree: async () => ({ seq: 0, nodes: [{ ...treeNode, text_sha256: await sha256('hello') }] }),
     applyOps: async (_vaultId: string, operations: TreeOp[]) => ({

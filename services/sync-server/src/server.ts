@@ -1,5 +1,7 @@
 import { ID_PATTERN, TEXT_KEY, applyTextDiff } from '@akashic-records/sync-shared';
 import {
+  IncomingMessage,
+  MessageType,
   Server,
   type Connection,
   type Document,
@@ -294,7 +296,7 @@ export function createSyncServer(
       }
       return state.length === 0 ? undefined : state;
     },
-    beforeHandleMessage: async ({ connection, context }) => {
+    beforeHandleMessage: async ({ connection, context, update }) => {
       if (destroyed) throw EXPIRED;
       if (!connectionIsActive(connection, context)) {
         if (isRevoked(context)) terminate(connection, KICKED);
@@ -304,6 +306,7 @@ export function createSyncServer(
         terminate(connection, EXPIRED);
         throw EXPIRED;
       }
+      dropUnverifiedAwareness(update, context.userId);
     },
     onChange: async ({ documentName, context }) => {
       if (!completeEditorContext(context)) return;
@@ -824,6 +827,42 @@ export function createSyncServer(
     },
   };
   return result;
+}
+
+function dropUnverifiedAwareness(update: Uint8Array, userId: string | undefined): void {
+  const message = new IncomingMessage(update);
+  message.readVarString(); // Hocuspocus document/session routing key.
+  if (message.readVarUint() !== MessageType.Awareness) return;
+  const payload = message.readVarUint8Array();
+  const states = new IncomingMessage(payload);
+  let verified = true;
+  try {
+    const count = states.readVarUint();
+    for (let index = 0; index < count; index++) {
+      states.readVarUint(); // Yjs client id (each device has its own cursor).
+      states.readVarUint(); // Awareness clock.
+      const state: unknown = JSON.parse(states.readVarString());
+      if (state !== null && !hasVerifiedUser(state, userId)) {
+        verified = false;
+        break;
+      }
+    }
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    // In Hocuspocus 4.9, rejecting this hook closes the connection. Its receiver
+    // shares this buffer, so replace the entry count with zero: no states (even
+    // valid ones in the same batch) apply, and the document queue keeps draining.
+    payload[0] = 0;
+  }
+}
+
+function hasVerifiedUser(state: unknown, userId: string | undefined): boolean {
+  if (typeof state !== 'object' || state === null) return false;
+  const user = (state as Record<string, unknown>).user;
+  return typeof user === 'object' && user !== null
+    && 'uid' in user && typeof user.uid === 'string' && user.uid === userId;
 }
 
 function matchesKick(kind: KickKind, id: string, nodeId: string, context: SyncContext): boolean {
