@@ -100,12 +100,20 @@ run_live_test() {
     node_modules/.bin/vitest run "$1" || status=$?
 }
 run_live_test tests/e2e/live.test.ts
-# M1 and the two-device suite intentionally exercise several owner sign-ins. Reset the
-# in-memory email limiter between them while preserving the real database and sync server.
+# The live account suite creates and approves the durable e2e-member account (then revokes
+# only its test device). Reset the in-memory limiter before that active member and the owner
+# sign in again for the whole-vault sharing proof.
 docker restart "$NAME" >/dev/null
 wait_healthy "$NAME" "API after limiter reset"
 docker restart "$SYNC_NAME" >/dev/null
 wait_healthy "$SYNC_NAME" "sync server after network reset"
+run_live_test tests/e2e/sharing.test.ts
+# M1 and the two-device suite intentionally exercise several owner sign-ins. Reset the
+# in-memory email limiter between them while preserving the real database and sync server.
+docker restart "$NAME" >/dev/null
+wait_healthy "$NAME" "API before two-device sync"
+docker restart "$SYNC_NAME" >/dev/null
+wait_healthy "$SYNC_NAME" "sync server before two-device sync"
 run_live_test tests/e2e/sync.test.ts
 # Reset the email limiter again before the attachment suite signs in its two devices.
 docker restart "$NAME" >/dev/null
@@ -118,6 +126,33 @@ docker logs "$NAME" > "$WORK/api.log" 2>&1
 docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
 LOG_PATTERN='kapi_[0-9a-f]{12}_[A-Za-z0-9_-]{43}|(kat|krt|kws|kfl|kin)_[0-9a-f]{16}_[A-Za-z0-9_-]{43}|eyJ[A-Za-z0-9_-]{8,}\.eyJ|Bearer |code[^0-9]{0,32}[0-9]{6}'
 LOG_CANARIES=(
+  'invite responses match and the friend accepts into an empty vault'
+  "concurrent edits converge and the owner's cursor label uses the friend's display name"
+  'downgrade mid-edit rejects the late edit, rescues it, and reconnects read-only'
+  "removal closes the friend's shared-vault connections within five seconds and trashes shared files"
+  "the friend's own vault keeps syncing throughout shared-vault kicks"
+  'e2e-owner@example.com'
+  'e2e-member@example.com'
+  'sharing-unknown@example.com'
+  'E2E Owner'
+  'e2e-member'
+  'AR Sharing Vault 6d91'
+  'AR Friend Vault 2c47'
+  'ARSharingNote-6d91.md'
+  'ARFriendNote-2c47.md'
+  'AR_SHARING_INITIAL_6d91'
+  'AR_SHARING_OWNER_EDIT_31af'
+  'AR_SHARING_FRIEND_EDIT_b802'
+  'AR_SHARING_LATE_EDIT_9e44'
+  'AR_FRIEND_OWN_BASE_24e0'
+  'Forged sharing label'
+  'E2E Sharing Owner'
+  'E2E Sharing Friend'
+  'AR_FRIEND_OWN_AFTER_INVITE_a137'
+  'AR_FRIEND_OWN_AFTER_CONVERGENCE_01cc'
+  'AR_FRIEND_OWN_AFTER_DOWNGRADE_7d20'
+  'AR_FRIEND_OWN_AFTER_REMOVAL_5f31'
+  'AR_FRIEND_OWN_FINAL_842a'
   'ARLogCanaryNote-7f3a.md'
   'ARLogCanaryFolder-8b4c'
   'ARLogCanaryFolder-8b4c/ARLogCanaryNote-7f3a.md'
