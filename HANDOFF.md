@@ -211,8 +211,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    rebuilds a cursor whose label changes (plugin 1,341 passed; e2e green). **Task 9 COMPLETE** (`7dbb907`+`604815c`,
    Sol, one fix round): two-account e2e `tests/e2e/sharing.test.ts` (invite incl. unknown email, accept, live edits with
    server-verified names, downgrade mid-edit → rescue, removal → every connection closed ≤ 5 s, owner's own vault
-   unaffected), shared helpers in `tests/e2e/support.ts`; e2e 43/43. Next: Task 10 docs (ADR-017, test-matrix §9,
-   runbook), then the final whole-branch review (Astra). **Resume at the next open task** in the SDD ledger
+   unaffected), shared helpers in `tests/e2e/support.ts`; e2e 43/43. **Task 10 COMPLETE** (`8423e05`): ADR-017,
+   test-matrix §9 (deployment checks + device rows S1–S7), runbook schema-7 roll, README sharing disclosure;
+   `scripts/check.sh` green (backend 1,798, plugin 1,341, e2e 43). **All 10 tasks done; final whole-branch review
+   (4 Astra area passes) in progress** — then one fix wave, then the owner decides push/deploy/beta 0.5.0-beta.1. **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
    Claude weekly budget is used up (2026-12-06), keeping this handoff current.
