@@ -222,9 +222,11 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    plugin data safety, P2b plugin UI/presence/e2e — each with one scoped re-review. **P1 committed `bf42560`** (backend
    1,826, plugin 1,346, e2e 43; re-review pending). Codex 5h hit 81%, so P2a/P2b and re-reviews run on Claude Opus
    subagents (ruling R22). P1 re-review: all 5 ADDRESSED. **P2a committed `b9be94d`** (plugin data safety; 1,359
-   passed; re-review running). P1b (owned-vault device labels R23, no Python round trip per cursor frame R24, an
-   inactive owner's vault grants nothing R25) running; P2b (plugin UI/presence/e2e) next. **Not mergeable until the
-   wave is reviewed.**
+   passed; re-review: all 5 ADDRESSED, one new path closed by ruling R28 in P2b). **P1b committed `8dc93c4`** (owned
+   vaults keep device labels R23; awareness identity cached per connection R24; an inactive owner's vault grants
+   nothing R25; backend 1,876; re-review running). **P2b running** (UI/presence/e2e + R28 resume-on-role-change refusal
+   + R30 an intermittent `files.test.ts:504` e2e assertion race). Then: one full `scripts/check.sh`, the wave's
+   adjudication, and the owner decides push/deploy/beta. **Not mergeable until then.**
    Then: owner decides push/deploy/beta 0.5.0-beta.1. Rulings R1–R21 are in the SDD ledger. **Resume at the next open task** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
