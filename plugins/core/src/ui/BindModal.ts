@@ -21,6 +21,8 @@ export interface BindingPreview {
   target: BindTarget;
   plan: BindingPlan;
   localNotePaths: string[];
+  /** Set by the Obsidian host for shared targets, including local-only excluded paths. */
+  sharedVaultEmpty?: boolean;
 }
 
 export interface BindingStartResult {
@@ -95,14 +97,29 @@ export class BindModal extends Modal {
       .addDropdown((dropdown) => {
         vaultDropdown = dropdown;
         dropdown.addOption('new', 'New server vault');
-        for (const vault of vaults) dropdown.addOption(vault.id, vault.name);
+        for (const vault of vaults.filter(({ role }) => role === 'owner')) {
+          dropdown.addOption(vault.id, vault.name);
+        }
+        for (const vault of vaults.filter(({ role }) => role !== 'owner')) {
+          dropdown.addOption(vault.id, sharedVaultLabel(vault));
+        }
         return dropdown.setValue(selection).onChange((value) => {
           if (this.applying) return;
           selection = value;
           nameSetting?.settingEl.toggleClass('akashic-hidden', selection !== 'new');
+          const shared = vaults.some(({ id, role }) => id === selection && role !== 'owner');
+          backup = !shared;
+          backupToggle?.setValue(backup);
+          backupSetting?.settingEl.toggleClass('akashic-hidden', shared);
           void refreshPreview();
         });
       });
+    const sharedVaults = vaults.filter(({ role }) => role !== 'owner');
+    if (sharedVaults.length > 0) {
+      new Setting(this.contentEl)
+        .setName('Shared with you')
+        .setDesc(sharedVaults.map(sharedVaultLabel).join('; '));
+    }
     let nameInput: TextComponent | null = null;
     nameSetting = new Setting(this.contentEl)
       .setName('Server vault name')
@@ -117,7 +134,8 @@ export class BindModal extends Modal {
       });
     const summaryEl = this.contentEl.createDiv({ cls: 'akashic-sync-summary' });
     let backupToggle: ToggleComponent | null = null;
-    new Setting(this.contentEl)
+    let backupSetting: Setting | null = null;
+    backupSetting = new Setting(this.contentEl)
       .setName('Save a zip backup of my notes first')
       .setDesc('The backup is saved inside this Obsidian vault before any sync changes are applied.')
       .addToggle((toggle) => {
@@ -187,6 +205,15 @@ export class BindModal extends Modal {
       try {
         const next = await this.host.previewBinding(selected);
         if (generation !== this.generation || requested !== previewGeneration || this.applying) return;
+        if (
+          next.target.kind === 'existing' && next.target.vault.role !== 'owner' &&
+          (next.sharedVaultEmpty === false || next.plan.reservedLocalPaths.length > 0)
+        ) {
+          summaryEl.setText(
+            'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.',
+          );
+          return;
+        }
         preview = next;
         summaryEl.setText(planSummary(next.plan));
         startButton?.setDisabled(false);
@@ -202,6 +229,10 @@ export class BindModal extends Modal {
     this.contentEl.empty();
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
   }
+}
+
+function sharedVaultLabel(vault: VaultInfo): string {
+  return `${vault.name} — shared by ${vault.ownerName} · you are ${vault.role}`;
 }
 
 function planSummary(plan: BindingPlan): string {

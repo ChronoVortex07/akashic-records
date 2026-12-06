@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   LocalStoreError,
+  isSharedBinding,
   openLocalStore,
   withNewestFileContent,
   type Binding,
@@ -78,6 +79,27 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it('loads a legacy binding as owned and preserves optional shared-vault fields', async () => {
+    const store = await openLocalStore('sharing-binding-fields', new IDBFactory());
+
+    await store.setBinding(binding);
+    const legacy = await store.getBinding();
+    expect(legacy).toEqual(binding);
+    expect(isSharedBinding(legacy!)).toBe(false);
+
+    const shared: Binding = {
+      ...binding,
+      role: 'editor',
+      ownerName: 'Alex',
+      rescueFolder: 'Unsynced changes',
+    };
+    await store.setBinding(shared);
+    expect(await store.getBinding()).toEqual(shared);
+    expect(isSharedBinding(shared)).toBe(true);
+    expect(isSharedBinding({ ...shared, role: 'owner' })).toBe(false);
+    store.close();
+  });
+
   it.each([undefined, true, false, 'true'])('validates the optional incoming FileState marker (%s)', async (incoming) => {
     const store = await openLocalStore('incoming-state', new IDBFactory());
     const state = { ...fileState, versionId: null, status: 'placeholder',

@@ -18,6 +18,7 @@ import { ConnectionService, defaultClock, type ConnectionSnapshot } from './clie
 import { NetworkError } from './client/transport';
 import { SyncApi, SyncApiError } from './sync/api';
 import { backupNotes } from './sync/backup';
+import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
 import type { VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
@@ -652,7 +653,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const adapter = new ObsidianVaultAdapter(this.app);
     const [warnings, response] = await Promise.all([
       detectOtherSync(adapter),
-      this.createSyncApi().listVaults(),
+      this.createSyncApi().listVaults({ includeShared: true }),
     ]);
     return { warnings, vaults: response.vaults };
   }
@@ -660,16 +661,19 @@ export default class AkashicRecordsPlugin extends Plugin {
   async previewBinding(target: BindTarget): Promise<BindingPreview> {
     this.requireSignedIn();
     const adapter = new ObsidianVaultAdapter(this.app);
-    const [local, server] = await Promise.all([
+    const shared = target.kind === 'existing' && target.vault.role !== 'owner';
+    const [local, server, sharedVaultEmpty] = await Promise.all([
       inventoryLocalNotes(adapter),
       target.kind === 'existing'
         ? this.createSyncApi().getTree(target.vault.id)
         : Promise.resolve({ seq: 0, nodes: [] }),
+      shared ? isEmptyObsidianVault(adapter) : Promise.resolve(true),
     ]);
     return {
       target,
       plan: planBinding(local, server, adapter.configDir),
       localNotePaths: local.flatMap((entry) => entry.sha256 === undefined ? [] : [entry.path]),
+      ...(shared ? { sharedVaultEmpty } : {}),
     };
   }
 
@@ -684,6 +688,13 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (engine === null || this.syncBinding !== null) throw new Error('Sync is not ready to bind');
     this.bindingInFlight = true;
     try {
+      const adapter = new ObsidianVaultAdapter(this.app);
+      const sharedVault = preview.target.kind === 'existing' && preview.target.vault.role !== 'owner'
+        ? preview.target.vault
+        : null;
+      if (sharedVault !== null && !await isEmptyObsidianVault(adapter)) {
+        throw new Error('A shared vault opens only in an empty Obsidian vault. Create a new vault for it.');
+      }
       const persisted = await this.syncStore.getBinding();
       if (
         persisted !== null
@@ -705,18 +716,22 @@ export default class AkashicRecordsPlugin extends Plugin {
       )) {
         throw new Error(`Finish or cancel the pending binding to ${pending.vaultName} before choosing another vault`);
       }
-      const binding: Binding = pending ?? {
-        serviceUrl,
-        vaultId: requestedVault.id ?? newId(),
-        vaultName: requestedVault.name,
-        userId: session.user.id,
-        boundAt: Date.now(),
-      };
-      if (pending === null) await this.syncStore.setPendingBinding(binding);
+      const binding: Binding = pending === null
+        ? {
+            serviceUrl,
+            vaultId: requestedVault.id ?? newId(),
+            vaultName: requestedVault.name,
+            userId: session.user.id,
+            boundAt: Date.now(),
+            ...(sharedVault === null ? {} : { role: sharedVault.role, ownerName: sharedVault.ownerName }),
+          }
+        : sharedVault === null
+          ? pending
+          : { ...pending, role: sharedVault.role, ownerName: sharedVault.ownerName };
+      if (pending === null || binding !== pending) await this.syncStore.setPendingBinding(binding);
       this.pendingSyncBinding = binding;
       this.notifySyncUi();
-      const adapter = new ObsidianVaultAdapter(this.app);
-      if (saveBackup) await backupNotes(adapter, preview.localNotePaths);
+      if (saveBackup && sharedVault === null) await backupNotes(adapter, preview.localNotePaths);
       if (preview.target.kind === 'new') {
         await this.createSyncApi().createVault(binding.vaultId, binding.vaultName);
       }
@@ -1060,6 +1075,32 @@ export default class AkashicRecordsPlugin extends Plugin {
   private notifySyncUi(): void {
     for (const listener of this.syncUiListeners) listener();
   }
+}
+
+async function isEmptyObsidianVault(adapter: VaultAdapter): Promise<boolean> {
+  const configParts = adapter.configDir.split('/').filter((part) => part !== '');
+  const configAncestors = new Set<string>();
+  let configPath = '';
+  for (const part of configParts) {
+    configPath = configPath === '' ? part : `${configPath}/${part}`;
+    configAncestors.add(configPath);
+  }
+  const visible = await adapter.list();
+  if (visible.some((entry) => {
+    const insideConfig = entry.path === adapter.configDir || entry.path.startsWith(`${adapter.configDir}/`);
+    const configAncestor = entry.kind === 'folder' && configAncestors.has(entry.path);
+    return !insideConfig && !configAncestor;
+  })) return false;
+
+  let parent = '';
+  for (const part of configParts) {
+    const expected = parent === '' ? part : `${parent}/${part}`;
+    const listing = await adapter.listPath(parent);
+    if (listing.files.length > 0 || listing.folders.some((folder) => folder !== expected)) return false;
+    if (!listing.folders.includes(expected)) return true;
+    parent = expected;
+  }
+  return true;
 }
 
 /** Keeps the registered CodeMirror extension stable while signed-in engines are replaced. */

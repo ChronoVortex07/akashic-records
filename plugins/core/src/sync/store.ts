@@ -6,6 +6,7 @@ import {
   type NodeKind,
   type NodeView,
   type TreeOp,
+  type VaultRole,
 } from './contract';
 
 export interface Binding {
@@ -14,6 +15,13 @@ export interface Binding {
   vaultName: string;
   userId: string;
   boundAt: number;
+  role?: VaultRole;
+  ownerName?: string;
+  rescueFolder?: string;
+}
+
+export function isSharedBinding(binding: Binding): boolean {
+  return binding.role !== undefined && binding.role !== 'owner';
 }
 
 export interface LocalNode {
@@ -727,7 +735,11 @@ function isBinding(value: unknown): value is Binding {
     typeof value.vaultId === 'string' &&
     typeof value.vaultName === 'string' &&
     typeof value.userId === 'string' &&
-    typeof value.boundAt === 'number' && Number.isFinite(value.boundAt);
+    typeof value.boundAt === 'number' && Number.isFinite(value.boundAt) &&
+    (value.role === undefined || value.role === 'owner' || value.role === 'manager' ||
+      value.role === 'editor' || value.role === 'viewer') &&
+    (value.ownerName === undefined || typeof value.ownerName === 'string') &&
+    (value.rescueFolder === undefined || typeof value.rescueFolder === 'string');
 }
 
 function isLocalNode(value: unknown): value is LocalNode {

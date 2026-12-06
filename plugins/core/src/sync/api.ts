@@ -11,13 +11,18 @@ import { NetworkError, type HttpRequest, type HttpResponse, type HttpTransport }
 import { endpoint } from '../client/url';
 import type { ThumbnailType } from './imageType';
 import {
+  parseAcceptInvitationResponse,
   parseApplyOpsResponse,
   parseCommitResponse,
   parseCreateVaultResponse,
   parseEmptyTrashResponse,
   parseFeedPage,
   parseFileVersionsResponse,
+  parseInvitationsResponse,
+  parseInviteResponse,
   parsePassesResponse,
+  parsePeopleView,
+  parsePerson,
   parsePieceResponse,
   parseRestoreFileResponse,
   parseRestoreVersionResponse,
@@ -29,12 +34,17 @@ import {
   parseVersionsResponse,
   parseVersionTextResponse,
   type ApplyOpsResponse,
+  type AcceptInvitationResponse,
   type CommitResponse,
   type CreateVaultResponse,
   type EmptyTrashResponse,
   type FeedPage,
   type FileVersionsResponse,
+  type InvitationsResponse,
+  type InviteResponse,
   type PassesResponse,
+  type PeopleView,
+  type Person,
   type PieceResponse,
   type RestoreFileResponse,
   type RestoreVersionResponse,
@@ -44,6 +54,7 @@ import {
   type TrashResponse,
   type TreeOp,
   type TreeSnapshot,
+  type ShareRole,
   type VaultsResponse,
   type VersionsResponse,
   type VersionTextResponse,
@@ -96,12 +107,67 @@ export class SyncApi {
     return this.request('/v2/capabilities', 'GET', undefined, parseCapabilitiesV2);
   }
 
-  listVaults(): Promise<VaultsResponse> {
-    return this.request('/v2/vaults', 'GET', undefined, parseVaultsResponse);
+  listVaults(options?: { includeShared: boolean }): Promise<VaultsResponse> {
+    const path = options?.includeShared === true ? '/v2/vaults?include=shared' : '/v2/vaults';
+    return this.request(path, 'GET', undefined, parseVaultsResponse);
   }
 
   createVault(id: string, name: string): Promise<CreateVaultResponse> {
     return this.request('/v2/vaults', 'POST', { id, name }, parseCreateVaultResponse);
+  }
+
+  people(vaultId: string): Promise<PeopleView> {
+    return this.request(`/v2/vaults/${segment(vaultId)}/people`, 'GET', undefined, parsePeopleView);
+  }
+
+  invite(vaultId: string, email: string, role: ShareRole): Promise<InviteResponse> {
+    return this.request(
+      `/v2/vaults/${segment(vaultId)}/invitations`,
+      'POST',
+      { email, role },
+      parseInviteResponse,
+    );
+  }
+
+  withdrawInvitation(vaultId: string, id: string): Promise<void> {
+    return this.requestNoContent(
+      `/v2/vaults/${segment(vaultId)}/invitations/${segment(id)}`,
+      'DELETE',
+    );
+  }
+
+  setRole(vaultId: string, userId: string, role: ShareRole): Promise<Person> {
+    return this.request(
+      `/v2/vaults/${segment(vaultId)}/people/${segment(userId)}`,
+      'PUT',
+      { role },
+      parsePerson,
+    );
+  }
+
+  removePerson(vaultId: string, userId: string): Promise<void> {
+    return this.requestNoContent(`/v2/vaults/${segment(vaultId)}/people/${segment(userId)}`, 'DELETE');
+  }
+
+  leave(vaultId: string): Promise<void> {
+    return this.requestNoContent(`/v2/vaults/${segment(vaultId)}/leave`, 'POST');
+  }
+
+  myInvitations(): Promise<InvitationsResponse> {
+    return this.request('/v2/invitations', 'GET', undefined, parseInvitationsResponse);
+  }
+
+  acceptInvitation(id: string): Promise<AcceptInvitationResponse> {
+    return this.request(
+      `/v2/invitations/${segment(id)}/accept`,
+      'POST',
+      undefined,
+      parseAcceptInvitationResponse,
+    );
+  }
+
+  declineInvitation(id: string): Promise<void> {
+    return this.requestNoContent(`/v2/invitations/${segment(id)}/decline`, 'POST');
   }
 
   storage(): Promise<StorageInfo> {
@@ -321,6 +387,11 @@ export class SyncApi {
       },
       parser,
     );
+  }
+
+  private async requestNoContent(path: string, method: HttpRequest['method']): Promise<void> {
+    const response = await this.authenticatedResponse(path, method, { timeoutMs: this.timeoutMs });
+    if (response.status !== 204) throw responseError(response);
   }
 
   private async requestWithOptions<T>(

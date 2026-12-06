@@ -149,6 +149,29 @@ describe('binding plan', () => {
       path: 'Folder/asset.pdf',
     });
   });
+
+  it('plans no uploads when a shared vault is opened from an otherwise empty Obsidian vault', async () => {
+    const adapter = new MemoryVault({
+      '.obsidian/app.json': '{}',
+    });
+    const local = await inventoryLocalNotes(adapter);
+    const snapshot: TreeSnapshot = {
+      seq: 4,
+      nodes: [
+        node(REMOTE_ID, 'Remote.md', 'note', await sha256('remote')),
+        node(FILE_ID, 'image.png', 'file'),
+      ],
+    };
+
+    const plan = planBinding(local, snapshot, adapter.configDir);
+
+    expect(local).toEqual([]);
+    expect(plan.reservedLocalPaths).toEqual([]);
+    expect(plan.identical).toEqual([]);
+    expect(plan.differ).toEqual([]);
+    expect(plan.localOnly).toEqual([]);
+    expect(paths(plan.serverOnly)).toEqual(['Remote.md']);
+  });
 });
 
 describe('binding import', () => {

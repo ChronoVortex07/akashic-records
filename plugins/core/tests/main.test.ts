@@ -641,7 +641,10 @@ describe('plugin account wiring', () => {
     await plugin.turnOffSync();
     vi.spyOn(plugin.syncEngine!, 'bind').mockResolvedValue({ committed: true, connected: true });
     await plugin.startBinding({
-      target: { kind: 'existing', vault: { id: 'b'.repeat(32), name: 'Second vault', role: 'owner' } },
+      target: {
+        kind: 'existing',
+        vault: { id: 'b'.repeat(32), name: 'Second vault', role: 'owner', ownerName: '' },
+      },
       plan: {
         identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
         reservedLocalPaths: [],

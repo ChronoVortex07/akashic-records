@@ -5,6 +5,7 @@
 import type { Parsed } from '../client/contract';
 
 export type VaultRole = 'owner' | 'manager' | 'editor' | 'viewer';
+export type ShareRole = Exclude<VaultRole, 'owner'>;
 export type NodeKind = 'folder' | 'note' | 'file';
 export type TreeOpType = 'create' | 'rename' | 'move' | 'delete' | 'restore';
 export type OpStatus = 'ok' | 'conflict' | 'name_taken' | 'invalid_name' | 'not_found' | 'invalid_parent';
@@ -21,10 +22,59 @@ export interface VaultInfo {
   id: string;
   name: string;
   role: VaultRole;
+  ownerName: string;
 }
 
 export interface VaultsResponse {
   vaults: VaultInfo[];
+}
+
+export interface Person {
+  userId: string;
+  displayName: string;
+  role: VaultRole;
+  email: string | null;
+}
+
+export interface PendingInvitation {
+  id: string;
+  email: string;
+  role: ShareRole;
+  status: 'waiting' | 'declined';
+  createdAt: string;
+}
+
+export interface PeopleView {
+  people: Person[];
+  invitations: PendingInvitation[] | null;
+}
+
+export interface Invitation {
+  id: string;
+  vaultId: string;
+  vaultName: string;
+  fromName: string;
+  role: ShareRole;
+  createdAt: string;
+}
+
+export interface InvitationsResponse {
+  invitations: Invitation[];
+}
+
+export interface InviteRequest {
+  email: string;
+  role: ShareRole;
+}
+
+export type InviteResponse = Record<string, never>;
+
+export interface SetRoleRequest {
+  role: ShareRole;
+}
+
+export interface AcceptInvitationResponse {
+  vault: VaultInfo;
 }
 
 export interface CreateVaultRequest {
@@ -234,6 +284,10 @@ const hasOnlyKeys = (value: Obj, allowed: readonly string[]): boolean =>
   Object.keys(value).every((key) => allowed.includes(key));
 const isNodeKind = (value: unknown): value is NodeKind =>
   value === 'folder' || value === 'note' || value === 'file';
+const isVaultRole = (value: unknown): value is VaultRole =>
+  value === 'owner' || value === 'manager' || value === 'editor' || value === 'viewer';
+const isShareRole = (value: unknown): value is ShareRole =>
+  value === 'manager' || value === 'editor' || value === 'viewer';
 const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
 function parseArray<T>(
@@ -260,19 +314,143 @@ export function parseSyncInfo(value: unknown): Parsed<SyncInfo> {
 }
 
 export function parseVaultInfo(value: unknown): Parsed<VaultInfo> {
+  const ownerName = isObj(value) && value.owner_name === undefined ? '' : isObj(value) ? value.owner_name : undefined;
   if (
     !isObj(value) || !isId(value.id) || !isString(value.name) ||
-    (value.role !== 'owner' && value.role !== 'manager' && value.role !== 'editor' && value.role !== 'viewer')
+    !isVaultRole(value.role) || !isString(ownerName)
   ) {
     return fail('vault: missing or malformed fields');
   }
-  return { ok: true, value: { id: value.id, name: value.name, role: value.role } };
+  return { ok: true, value: { id: value.id, name: value.name, role: value.role, ownerName } };
 }
 
 export function parseVaultsResponse(value: unknown): Parsed<VaultsResponse> {
   if (!isObj(value)) return fail('vaults: not an object');
   const vaults = parseArray(value.vaults, 'vaults', parseVaultInfo);
   return vaults.ok ? { ok: true, value: { vaults: vaults.value } } : vaults;
+}
+
+export function parsePerson(value: unknown): Parsed<Person> {
+  if (
+    !isObj(value) || !isId(value.user_id) || !isString(value.display_name) || !isVaultRole(value.role) ||
+    (value.email !== null && !isString(value.email))
+  ) {
+    return fail('person: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: {
+      userId: value.user_id,
+      displayName: value.display_name,
+      role: value.role,
+      email: value.email,
+    },
+  };
+}
+
+export function parsePendingInvitation(value: unknown): Parsed<PendingInvitation> {
+  if (
+    !isObj(value) || !isId(value.id) || !isString(value.email) || !isShareRole(value.role) ||
+    (value.status !== 'waiting' && value.status !== 'declined') || !isString(value.created_at)
+  ) {
+    return fail('pending invitation: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: {
+      id: value.id,
+      email: value.email,
+      role: value.role,
+      status: value.status,
+      createdAt: value.created_at,
+    },
+  };
+}
+
+export function parsePeopleView(value: unknown): Parsed<PeopleView> {
+  if (!isObj(value)) return fail('people view: not an object');
+  const people = parseArray(value.people, 'people', parsePerson);
+  if (!people.ok) return people;
+  if (value.invitations === null) {
+    return { ok: true, value: { people: people.value, invitations: null } };
+  }
+  const invitations = parseArray(value.invitations, 'invitations', parsePendingInvitation);
+  return invitations.ok
+    ? { ok: true, value: { people: people.value, invitations: invitations.value } }
+    : invitations;
+}
+
+export function parseInvitation(value: unknown): Parsed<Invitation> {
+  if (
+    !isObj(value) || !isId(value.id) || !isId(value.vault_id) || !isString(value.vault_name) ||
+    !isString(value.from_name) || !isShareRole(value.role) || !isString(value.created_at)
+  ) {
+    return fail('invitation: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: {
+      id: value.id,
+      vaultId: value.vault_id,
+      vaultName: value.vault_name,
+      fromName: value.from_name,
+      role: value.role,
+      createdAt: value.created_at,
+    },
+  };
+}
+
+export function parseInvitationsResponse(value: unknown): Parsed<InvitationsResponse> {
+  if (!isObj(value)) return fail('invitations response: not an object');
+  const invitations = parseArray(value.invitations, 'invitations', parseInvitation);
+  return invitations.ok ? { ok: true, value: { invitations: invitations.value } } : invitations;
+}
+
+export function parseInviteRequest(value: unknown): Parsed<InviteRequest> {
+  const email = isObj(value) ? normalizeEmail(value.email) : null;
+  if (
+    !isObj(value) || !hasOnlyKeys(value, ['email', 'role']) || email === null || !isShareRole(value.role)
+  ) {
+    return fail('invite request: missing, extra or malformed fields');
+  }
+  return { ok: true, value: { email, role: value.role } };
+}
+
+export function parseInviteResponse(value: unknown): Parsed<InviteResponse> {
+  if (!isObj(value) || !hasOnlyKeys(value, [])) return fail('invite response: expected an empty object');
+  return { ok: true, value: {} };
+}
+
+export function parseSetRoleRequest(value: unknown): Parsed<SetRoleRequest> {
+  if (!isObj(value) || !hasOnlyKeys(value, ['role']) || !isShareRole(value.role)) {
+    return fail('set role request: missing, extra or malformed fields');
+  }
+  return { ok: true, value: { role: value.role } };
+}
+
+export function parseAcceptInvitationResponse(value: unknown): Parsed<AcceptInvitationResponse> {
+  if (!isObj(value)) return fail('accept invitation response: not an object');
+  const vault = parseVaultInfo(value.vault);
+  return vault.ok
+    ? { ok: true, value: { vault: vault.value } }
+    : fail(`accept invitation response: ${vault.reason}`);
+}
+
+function normalizeEmail(value: unknown): string | null {
+  if (!isString(value) || [...value].some((character) => character.codePointAt(0)! > 127)) return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized.length > 254 || normalized.split('@').length !== 2) return null;
+  const [local = '', domain = ''] = normalized.split('@');
+  if (local.length < 1 || local.length > 64) return null;
+  const localAtom = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+$/u;
+  if (local.split('.').some((atom) => atom === '' || !localAtom.test(atom))) return null;
+  const domainLabel = /^[a-z0-9-]+$/u;
+  const labels = domain.split('.');
+  if (
+    labels.length < 2 || labels.some((label) => label.length < 1 || label.length > 63 ||
+      label.startsWith('-') || label.endsWith('-') || !domainLabel.test(label))
+  ) return null;
+  return normalized;
 }
 
 export function parseCreateVaultRequest(value: unknown): Parsed<CreateVaultRequest> {

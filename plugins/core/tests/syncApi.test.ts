@@ -7,6 +7,7 @@ import { SyncApi, SyncApiError, type AuthSource } from '../src/sync/api';
 import {
   parseApplyOpsRequest,
   parseApplyOpsResponse,
+  parseAcceptInvitationResponse,
   parseCommitResponse,
   parseCreateVaultRequest,
   parseCreateVaultResponse,
@@ -15,17 +16,25 @@ import {
   parseFeedEvent,
   parseFeedPage,
   parseFileVersionsResponse,
+  parseInvitation,
+  parseInvitationsResponse,
+  parseInviteRequest,
+  parseInviteResponse,
   parseNodeView,
   parseOpResult,
   parsePassesRequest,
   parsePassesResponse,
   parsePassGrant,
+  parsePendingInvitation,
+  parsePeopleView,
+  parsePerson,
   parsePieceResponse,
   parseRestoreFileResponse,
   parseRestoreVersionRequest,
   parseRestoreVersionResponse,
   parseStartUploadRequest,
   parseStartUploadResponse,
+  parseSetRoleRequest,
   parseStorageInfo,
   parseSyncInfo,
   parseTrashEntry,
@@ -140,8 +149,19 @@ it('requires a 32 hex upload intent', () => {
   expect(parseStartUploadRequest({ ...request, intent_id: 'bad' }).ok).toBe(false);
 });
 
+it('defaults an older server VaultInfo owner name without weakening malformed-field checks', () => {
+  expect(parseVaultInfo({ id: '1'.repeat(32), name: 'Personal', role: 'owner' })).toEqual({
+    ok: true,
+    value: { id: '1'.repeat(32), name: 'Personal', role: 'owner', ownerName: '' },
+  });
+  expect(parseVaultInfo({
+    id: '1'.repeat(32), name: 'Personal', role: 'owner', owner_name: null,
+  }).ok).toBe(false);
+});
+
 
 const VALIDATORS: Record<string, (value: unknown) => Parsed<unknown>> = {
+  AcceptInvitationResponse: parseAcceptInvitationResponse,
   ApplyOpsRequest: parseApplyOpsRequest,
   ApplyOpsResponse: parseApplyOpsResponse,
   CommitResponse: parseCommitResponse,
@@ -152,17 +172,25 @@ const VALIDATORS: Record<string, (value: unknown) => Parsed<unknown>> = {
   FeedEvent: parseFeedEvent,
   FeedPage: parseFeedPage,
   FileVersionsResponse: parseFileVersionsResponse,
+  Invitation: parseInvitation,
+  InvitationsResponse: parseInvitationsResponse,
+  InviteRequest: parseInviteRequest,
+  InviteResponse: parseInviteResponse,
   NodeView: parseNodeView,
   OpResult: parseOpResult,
   PassesRequest: parsePassesRequest,
   PassesResponse: parsePassesResponse,
   PassGrant: parsePassGrant,
+  PendingInvitation: parsePendingInvitation,
+  PeopleView: parsePeopleView,
+  Person: parsePerson,
   PieceResponse: parsePieceResponse,
   RestoreFileResponse: parseRestoreFileResponse,
   RestoreVersionRequest: parseRestoreVersionRequest,
   RestoreVersionResponse: parseRestoreVersionResponse,
   StartUploadRequest: parseStartUploadRequest,
   StartUploadResponse: parseStartUploadResponse,
+  SetRoleRequest: parseSetRoleRequest,
   StorageInfo: parseStorageInfo,
   SyncInfo: parseSyncInfo,
   TrashEntry: parseTrashEntry,
@@ -329,6 +357,75 @@ describe('SyncApi', () => {
       method: 'DELETE', url: `https://service.test/base/v2/upload-intents/${'a'.repeat(32)}`,
       headers: expect.objectContaining({ Authorization: 'Bearer access-token-1' }),
     }));
+  });
+
+  it('lists shared vaults only when asked and sends every sharing route exactly', async () => {
+    const requests: Parameters<HttpTransport>[0][] = [];
+    const person = {
+      user_id: '2'.repeat(32), display_name: 'Sam', role: 'editor', email: 'sam@example.com',
+    };
+    const invitation = {
+      id: '3'.repeat(32), vault_id: vaultId, vault_name: 'Personal', from_name: 'Alex',
+      role: 'editor', created_at: '2026-12-05T00:00:00Z',
+    };
+    const vault = { id: vaultId, name: 'Personal', role: 'editor', owner_name: 'Alex' };
+    const replies: HttpResponse[] = [
+      response(200, { vaults: [] }),
+      response(200, { vaults: [vault] }),
+      response(200, { people: [person], invitations: null }),
+      response(202, {}),
+      { status: 204, headers: {}, text: '' },
+      response(200, person),
+      { status: 204, headers: {}, text: '' },
+      { status: 204, headers: {}, text: '' },
+      response(200, { invitations: [invitation] }),
+      response(200, { vault }),
+      { status: 204, headers: {}, text: '' },
+    ];
+    const api = new SyncApi(async (request) => {
+      requests.push(request);
+      return replies.shift()!;
+    }, authSource(), 'https://service.test/base', 1_000);
+
+    await expect(api.listVaults({ includeShared: false })).resolves.toEqual({ vaults: [] });
+    await expect(api.listVaults({ includeShared: true })).resolves.toEqual({
+      vaults: [{ id: vaultId, name: 'Personal', role: 'editor', ownerName: 'Alex' }],
+    });
+    await expect(api.people(vaultId)).resolves.toEqual({
+      people: [{ userId: '2'.repeat(32), displayName: 'Sam', role: 'editor', email: 'sam@example.com' }],
+      invitations: null,
+    });
+    await expect(api.invite(vaultId, 'sam@example.com', 'editor')).resolves.toEqual({});
+    await expect(api.withdrawInvitation(vaultId, '3'.repeat(32))).resolves.toBeUndefined();
+    await expect(api.setRole(vaultId, '2'.repeat(32), 'manager')).resolves.toMatchObject({ role: 'editor' });
+    await expect(api.removePerson(vaultId, '2'.repeat(32))).resolves.toBeUndefined();
+    await expect(api.leave(vaultId)).resolves.toBeUndefined();
+    await expect(api.myInvitations()).resolves.toEqual({
+      invitations: [{
+        id: '3'.repeat(32), vaultId, vaultName: 'Personal', fromName: 'Alex', role: 'editor',
+        createdAt: '2026-12-05T00:00:00Z',
+      }],
+    });
+    await expect(api.acceptInvitation('3'.repeat(32))).resolves.toEqual({
+      vault: { id: vaultId, name: 'Personal', role: 'editor', ownerName: 'Alex' },
+    });
+    await expect(api.declineInvitation('3'.repeat(32))).resolves.toBeUndefined();
+
+    expect(requests.map(({ method, url, body }) => [method, url, body])).toEqual([
+      ['GET', 'https://service.test/base/v2/vaults', undefined],
+      ['GET', 'https://service.test/base/v2/vaults?include=shared', undefined],
+      ['GET', `https://service.test/base/v2/vaults/${vaultId}/people`, undefined],
+      ['POST', `https://service.test/base/v2/vaults/${vaultId}/invitations`,
+        JSON.stringify({ email: 'sam@example.com', role: 'editor' })],
+      ['DELETE', `https://service.test/base/v2/vaults/${vaultId}/invitations/${'3'.repeat(32)}`, undefined],
+      ['PUT', `https://service.test/base/v2/vaults/${vaultId}/people/${'2'.repeat(32)}`,
+        JSON.stringify({ role: 'manager' })],
+      ['DELETE', `https://service.test/base/v2/vaults/${vaultId}/people/${'2'.repeat(32)}`, undefined],
+      ['POST', `https://service.test/base/v2/vaults/${vaultId}/leave`, undefined],
+      ['GET', 'https://service.test/base/v2/invitations', undefined],
+      ['POST', `https://service.test/base/v2/invitations/${'3'.repeat(32)}/accept`, undefined],
+      ['POST', `https://service.test/base/v2/invitations/${'3'.repeat(32)}/decline`, undefined],
+    ]);
   });
 
   it('refreshes after one 401 and retries exactly once', async () => {

@@ -131,7 +131,7 @@ describe('bind modal', () => {
       vaultName: 'My vault',
       loadBindingChoices: vi.fn(async () => ({
         warnings: [{ kind: 'obsidian-sync' as const, path: '.obsidian/core-plugins.json' }],
-        vaults: [{ id: VAULT_ID, name: 'Existing', role: 'owner' as const }],
+        vaults: [{ id: VAULT_ID, name: 'Existing', role: 'owner' as const, ownerName: '' }],
       })),
       previewBinding: vi.fn(async (target) => ({
         target,
@@ -175,7 +175,7 @@ describe('bind modal', () => {
       vaultName: 'My vault',
       loadBindingChoices: vi.fn(async () => ({
         warnings: [],
-        vaults: [{ id: VAULT_ID, name: 'Existing', role: 'owner' as const }],
+        vaults: [{ id: VAULT_ID, name: 'Existing', role: 'owner' as const, ownerName: '' }],
       })),
       previewBinding: vi.fn(async (target) => ({
         target,
@@ -215,6 +215,95 @@ describe('bind modal', () => {
     applying.resolve({ connected: true });
     await first;
     expect((modal as unknown as { opened: boolean }).opened).toBe(false);
+  });
+
+  it('lists shared vault details beneath owned vaults and refuses a non-empty local vault', async () => {
+    const sharedId = '5'.repeat(32);
+    const host: BindModalHost = {
+      vaultName: 'My vault',
+      loadBindingChoices: vi.fn(async () => ({
+        warnings: [],
+        vaults: [
+          { id: VAULT_ID, name: 'Mine', role: 'owner' as const, ownerName: 'Me' },
+          { id: sharedId, name: 'Team', role: 'editor' as const, ownerName: 'Alex' },
+        ],
+      })),
+      previewBinding: vi.fn(async (target) => ({
+        target,
+        plan: {
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+          reservedLocalPaths: [],
+        },
+        localNotePaths: target.kind === 'existing' && target.vault.role !== 'owner' ? ['Local.md'] : [],
+        ...(target.kind === 'existing' && target.vault.role !== 'owner'
+          ? { sharedVaultEmpty: false }
+          : {}),
+      })),
+      startBinding: vi.fn(async () => ({ connected: true })),
+    };
+    const modal = new BindModal({} as App, host);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const dropdown = content.settings.find((setting) => setting.nameEl.text === 'Server vault')
+      ?.controls[0] as unknown as {
+        options: Record<string, string>; handler: (value: string) => void;
+      };
+
+    expect(Object.keys(dropdown.options)).toEqual(['new', VAULT_ID, sharedId]);
+    expect(dropdown.options[sharedId]).toBe('Team — shared by Alex · you are editor');
+    expect(content.settings.find((setting) => setting.nameEl.text === 'Shared with you')?.descEl.textContent)
+      .toBe('Team — shared by Alex · you are editor');
+
+    dropdown.handler(sharedId);
+    await flush();
+
+    expect(content.find('akashic-sync-summary')?.textContent).toBe(
+      'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.',
+    );
+    const start = content.settings.find((setting) => setting.nameEl.text === 'Start sync')
+      ?.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+    expect(start.disabled).toBe(true);
+    await start.handler();
+    expect(host.startBinding).not.toHaveBeenCalled();
+  });
+
+  it('starts an empty shared vault without requesting a backup', async () => {
+    const sharedId = '5'.repeat(32);
+    const host: BindModalHost = {
+      vaultName: 'Empty vault',
+      loadBindingChoices: vi.fn(async () => ({
+        warnings: [],
+        vaults: [{ id: sharedId, name: 'Team', role: 'viewer' as const, ownerName: 'Alex' }],
+      })),
+      previewBinding: vi.fn(async (target) => ({
+        target,
+        plan: {
+          identical: [], differ: [], localOnly: [], serverOnly: [{ path: 'Remote.md', kind: 'note' as const }],
+          notSynced: [], attachments: 0, reservedLocalPaths: [],
+        },
+        localNotePaths: [],
+      })),
+      startBinding: vi.fn(async () => ({ connected: true })),
+    };
+    const modal = new BindModal({} as App, host);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const dropdown = content.settings.find((setting) => setting.nameEl.text === 'Server vault')
+      ?.controls[0] as unknown as { handler: (value: string) => void };
+
+    dropdown.handler(sharedId);
+    await flush();
+    const start = content.settings.find((setting) => setting.nameEl.text === 'Start sync')
+      ?.controls[0] as unknown as { handler: () => Promise<void> };
+    await start.handler();
+
+    expect(host.startBinding).toHaveBeenCalledWith(
+      expect.objectContaining({ target: { kind: 'existing', vault: expect.objectContaining({ id: sharedId }) } }),
+      false,
+      expect.any(Function),
+    );
   });
 
   it('closes with a notice when the committed binding must connect in the background', async () => {
@@ -376,7 +465,7 @@ describe('version history modal', () => {
 describe('trash modal', () => {
   function api(role: 'owner' | 'editor'): TrashApi {
     return {
-      listVaults: vi.fn(async () => ({ vaults: [{ id: VAULT_ID, name: 'Notes', role }] })),
+      listVaults: vi.fn(async () => ({ vaults: [{ id: VAULT_ID, name: 'Notes', role, ownerName: '' }] })),
       listTrash: vi.fn(async () => ({ entries: [{
         node_id: NODE_ID,
         name: 'Deleted.md',
