@@ -8,6 +8,7 @@ import { deferred } from './helpers';
 
 function fixture(role: Binding['role'] = 'editor') {
   let active = true;
+  let roleChangeActive = false;
   const binding: Binding = { serviceUrl: 'https://sync.test', vaultId: 'a'.repeat(32),
     userId: 'b'.repeat(32), vaultName: 'Shared notes', ownerName: 'Alex', boundAt: 0, role };
   const listVaults = vi.fn(async (): Promise<VaultsResponse> => ({ vaults: [{
@@ -18,9 +19,10 @@ function fixture(role: Binding['role'] = 'editor') {
   const lost = vi.fn();
   const persist = vi.fn(async () => undefined);
   const monitor = new AccessMonitor({ binding, api: { listVaults }, roleGate: { setRole },
-    persist, changed, lost, active: () => active });
+    persist, changed, lost, active: () => active, roleChangeActive: () => roleChangeActive });
   return { binding, listVaults, setRole, changed, lost, persist, monitor,
-    setActive: (next: boolean) => { active = next; } };
+    setActive: (next: boolean) => { active = next; },
+    setRoleChangeActive: (next: boolean) => { roleChangeActive = next; } };
 }
 
 describe('AccessMonitor', () => {
@@ -84,7 +86,10 @@ describe('AccessMonitor', () => {
     const beforeLeave = deferred<VaultsResponse>();
     const afterLeave = deferred<VaultsResponse>();
     f.listVaults.mockReturnValueOnce(beforeLeave.promise).mockReturnValueOnce(afterLeave.promise);
-    f.changed.mockImplementation(() => { f.setActive(false); });
+    f.changed.mockImplementation(() => {
+      f.setActive(false);
+      f.setRoleChangeActive(true);
+    });
     const checking = f.monitor.check('feed');
     const leaving = f.monitor.check('left');
     await Promise.resolve();

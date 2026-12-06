@@ -11,6 +11,8 @@ interface AccessMonitorDeps {
   api: Pick<SyncApi, 'listVaults'>;
   roleGate: Pick<RoleGate, 'setRole'>;
   active(): boolean;
+  /** This monitor's generation was retired only by a role change for its still-live binding. */
+  roleChangeActive(): boolean;
   persist(): Promise<void>;
   /** Stop producers synchronously; drain them outside the caller's work queue. */
   changed(): void;
@@ -50,7 +52,7 @@ export class AccessMonitor {
   private startCheck(honourLeft = false): Promise<AccessResult> {
     if (this.flight !== null) return this.flight;
     if (this.lost) return Promise.resolve('lost');
-    if (!isSharedBinding(this.deps.binding) || !honourLeft && !this.deps.active()) {
+    if (!isSharedBinding(this.deps.binding) || !this.active(honourLeft)) {
       return Promise.resolve('unchanged');
     }
     this.flight = Promise.resolve().then(() => this.read(honourLeft)).finally(() => { this.flight = null; });
@@ -60,6 +62,7 @@ export class AccessMonitor {
   private async read(honourLeft: boolean): Promise<AccessResult> {
     // SyncApi refreshes a rejected session once. Only a successful response proves loss.
     const binding = this.deps.binding;
+    if (!this.active(honourLeft)) return 'unchanged';
     if (binding.accessLost !== undefined) {
       this.left ||= binding.accessLost === 'left';
       return this.lose();
@@ -67,7 +70,7 @@ export class AccessMonitor {
     const listing = await this.deps.api.listVaults({ includeShared: true });
     // A successful server Leave belongs to this binding even if an earlier role
     // change retired its engine generation while the Leave check was queued.
-    if (!honourLeft && !this.deps.active()) return 'unchanged';
+    if (!this.active(honourLeft)) return 'unchanged';
     const vault = listing.vaults.find((entry) => entry.id === binding.vaultId);
     if (vault === undefined) return this.lose();
     if (vault.role === binding.role) return 'unchanged';
@@ -77,6 +80,10 @@ export class AccessMonitor {
     this.deps.changed();
     await this.deps.persist();
     return 'changed';
+  }
+
+  private active(honourLeft: boolean): boolean {
+    return this.deps.active() || honourLeft && this.deps.roleChangeActive();
   }
 
   private async lose(): Promise<AccessResult> {

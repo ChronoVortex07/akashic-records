@@ -124,6 +124,75 @@ describe('SyncEngine lifecycle', () => {
       ? 'You left Test vault' : 'Alex stopped sharing Test vault with you'))).toHaveLength(1);
   });
 
+  it('a stopped engine does not clean up a Leave queued behind its role change', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const beforeLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
+    const afterLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
+    const listing = vi.spyOn(f.api, 'listVaults')
+      .mockReturnValueOnce(beforeLeave.promise)
+      .mockReturnValueOnce(afterLeave.promise);
+    const trash = vi.spyOn(f.vault, 'trash');
+    const monitor = f.engine.accessMonitor!;
+    const checking = monitor.check('feed');
+    const leaving = monitor.check('left');
+    beforeLeave.resolve({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    await expect(checking).resolves.toBe('changed');
+    await waitFor(() => listing.mock.calls.length === 2, 'queued Leave listing did not start');
+
+    const stopping = f.engine.stop();
+    afterLeave.resolve({ vaults: [] });
+    await expect(leaving).resolves.toBe('unchanged');
+    await stopping;
+
+    expect(trash).not.toHaveBeenCalled();
+    expect(await f.vault.pathExists('Note.md')).toBe(true);
+    expect(await f.store.getBinding()).toMatchObject({ vaultId: VAULT_ID, role: 'viewer' });
+    expect((await f.store.getBinding())?.accessLost).toBeUndefined();
+  });
+
+  it('a replacement engine alone cleans up a Leave pending on the stopped engine', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const beforeLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
+    const afterLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
+    const listing = vi.spyOn(f.api, 'listVaults')
+      .mockReturnValueOnce(beforeLeave.promise)
+      .mockReturnValueOnce(afterLeave.promise)
+      .mockResolvedValue({ vaults: [] });
+    const trash = vi.spyOn(f.vault, 'trash');
+    const monitor = f.engine.accessMonitor!;
+    const checking = monitor.check('feed');
+    const leaving = monitor.check('left');
+    beforeLeave.resolve({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    await expect(checking).resolves.toBe('changed');
+    await waitFor(() => listing.mock.calls.length === 2, 'queued Leave listing did not start');
+
+    const stopping = f.engine.stop();
+    afterLeave.resolve({ vaults: [] });
+    await expect(leaving).resolves.toBe('unchanged');
+    await stopping;
+    expect(trash).not.toHaveBeenCalled();
+    expect(await f.vault.pathExists('Note.md')).toBe(true);
+
+    const persisted = await f.store.getBinding();
+    if (persisted === null) throw new Error('stopped engine removed the binding');
+    const onAccessLost = vi.fn();
+    const replacement = new SyncEngine({ api: f.api, store: f.store, adapter: f.vault,
+      deviceName: 'Laptop', deviceSessionId: SESSION_ID, onAccessLost,
+      clock: new FakeClock(), createThumbnailRenderer: () => ({ render: async () => null }),
+    });
+    runningEngines.push(replacement);
+    await replacement.start(persisted);
+    await replacement.accessSettled;
+
+    expect(trash).toHaveBeenCalledExactlyOnceWith('Note.md');
+    expect(onAccessLost).toHaveBeenCalledOnce();
+    expect(await f.store.getBinding()).toBeNull();
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect(listing).toHaveBeenCalledTimes(3);
+  });
+
   it('an offline device takes the access-lost path on its next contact without a refusal loop', async () => {
     const f = await makeFixture();
     const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };

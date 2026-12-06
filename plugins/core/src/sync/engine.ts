@@ -642,10 +642,18 @@ export class SyncEngine {
       this.binding = binding;
       roleGate.subscribe(() => { for (const listener of this.listeners) listener(); });
       let accessReady = false;
+      let roleChangeGeneration: number | null = null;
       const monitor = isSharedBinding(binding) ? new AccessMonitor({ binding, roleGate, api: this.api,
         active: () => generation === this.generation,
+        roleChangeActive: () => roleChangeGeneration === this.generation && this.binding !== null
+          && this.binding.serviceUrl === binding.serviceUrl && this.binding.userId === binding.userId
+          && this.binding.vaultId === binding.vaultId,
         persist: async () => { if (initial === undefined) await this.store.setBinding(binding); },
-        changed: () => { if (accessReady) this.changeAccess(binding, roleGate); },
+        changed: () => {
+          if (!accessReady) return;
+          this.changeAccess(binding, roleGate);
+          roleChangeGeneration = this.generation;
+        },
         lost: (message) => this.changeAccess(binding, roleGate, message),
       }) : null;
       this.accessMonitor = monitor;
