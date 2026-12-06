@@ -102,7 +102,6 @@ export class SyncEngine {
   accessSettled: Promise<void> = Promise.resolve();
   private readonly onAccessLost: () => void;
   private restoreAfterAccessChange = false;
-  private readonly lossNotices = new Set<string>();
   private readonly pendingAccessSnapshots = new Map<string, string>();
   readonly deviceName: string;
   readonly deviceSessionId: string;
@@ -493,16 +492,20 @@ export class SyncEngine {
     this.editorBindingToken = {};
     this.quiesceComponents();
     this.setState('starting');
-    const lossKey = JSON.stringify([binding.serviceUrl, binding.userId, binding.vaultId, binding.boundAt]);
-    if (message !== undefined && !this.lossNotices.has(lossKey)) {
-      this.lossNotices.add(lossKey);
-      new Notice(message);
-    }
     this.accessSettled = this.enqueueLifecycle(async () => {
       await monitor?.check('feed');
       await this.stopComponents();
       await this.drainRetiredFiles();
       if (generation !== this.generation) return;
+      if (message !== undefined && !binding.accessLossNotified) {
+        // Claim the notice before displaying it, independently of retryable rescue/trash.
+        // A failed write leaves it unclaimed so recovery can still notify once.
+        await this.store.setBinding({ ...binding, accessLossNotified: true });
+        binding.accessLossNotified = true;
+        if (generation !== this.generation) return;
+        this.binding = { ...binding };
+        new Notice(message);
+      }
       if (message !== undefined || gate.role() === 'viewer') {
         await this.rescueAccessEdits(gate, snapshots);
       }

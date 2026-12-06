@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A Task 6, fix round 1 (2026-12-06): covering access/engine suites passed
+**113 tests** (0 failed, 0 skipped). `ch run "scripts/plugin.sh check"` ran once and
+passed lint, all typechecks, builds, package/release checks and **1,305 tests**
+(0 failed, 38 existing live-service tests skipped): shared 55, sync-server 70,
+plugin 1,180. Four regressions reopen the durable store and create a new engine
+after rescue/trash failures for removal/Leave, verifying one notice with successful
+cleanup retries. A failed notification checkpoint also retries without early
+notification or cleanup. Exact commands and output are appended to
+[the Task 6 report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/task-6-report.md#fix-round-1).
+
+| Fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Save the binding without the notification marker, retaining only its in-memory update | `a new engine resumes interrupted access loss without repeating the notice` for `(kick, rescue)`, `(kick, trash)`, `(left, rescue)`, `(left, trash)` | 4 failed, 99 filtered/skipped; each observed two loss notices instead of one |
+
+The mutation was restored from `/tmp/akashic-task6-fix1-engine.original` and verified
+byte-for-byte with `cmp` before the final covering suites and full check. No mutation remains.
+
 Milestone 3A Task 6 (2026-12-06): `ch run "scripts/plugin.sh check"` passed lint,
 all typechecks, builds, package/release checks and **1,298 tests** (0 failed,
 38 existing live-service tests skipped): shared 55, sync-server 70, plugin 1,173.

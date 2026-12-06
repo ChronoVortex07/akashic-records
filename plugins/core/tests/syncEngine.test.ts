@@ -286,6 +286,92 @@ describe('SyncEngine lifecycle', () => {
     expect(messages.slice(before).filter((message) => message === 'Alex stopped sharing Test vault with you')).toHaveLength(1);
   });
 
+  it.each([
+    ['kick', 'rescue'], ['kick', 'trash'], ['left', 'rescue'], ['left', 'trash'],
+  ] as const)('a new engine resumes interrupted access loss without repeating the notice (%s, %s)', async (reason, failure) => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.vault.writeText('Unsynced changes/keep.md', 'private rescue');
+    const cached = new Y.Doc();
+    cached.getText('content').insert(0, 'interrupted private edit');
+    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(cached));
+    cached.destroy();
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+    const lossMessage = reason === 'left' ? 'You left Test vault' : 'Alex stopped sharing Test vault with you';
+    const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
+    const feed = vi.spyOn(f.api, 'getFeed');
+    const operations = vi.spyOn(f.api, 'applyOps');
+    const failed = failure === 'rescue'
+      ? vi.spyOn(RoleGate.prototype, 'rescue').mockRejectedValueOnce(new Error('rescue unavailable'))
+      : vi.spyOn(f.vault, 'trash').mockRejectedValueOnce(new Error('trash unavailable'));
+    await f.engine.accessMonitor!.check(reason);
+    await expect(f.engine.accessSettled).rejects.toThrow(`${failure} unavailable`);
+    expect((await f.store.getBinding())?.accessLost).toBe(reason === 'left' ? 'left' : 'removed');
+    expect(messages.slice(before).filter((message) => message === lossMessage)).toHaveLength(1);
+    failed.mockRestore();
+    await f.engine.stop();
+
+    const store = await f.reopenStore();
+    const onAccessLost = vi.fn();
+    const restarted = new SyncEngine({ api: f.api, store, adapter: f.vault,
+      deviceName: 'Laptop', deviceSessionId: SESSION_ID, onAccessLost,
+      clock: new FakeClock(), createThumbnailRenderer: () => ({ render: async () => null }),
+    });
+    runningEngines.push(restarted);
+    await restarted.start((await store.getBinding())!);
+    await restarted.accessSettled;
+    await restarted.accessMonitor!.check('refusal');
+    expect(await store.getBinding()).toBeNull();
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect(await f.vault.readText('Unsynced changes/keep.md')).toBe('private rescue');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file');
+    expect(copies.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
+    expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('interrupted private edit');
+    expect(restarted.getStatus().state).toBe('off');
+    expect(onAccessLost).toHaveBeenCalledOnce();
+    expect(listing).toHaveBeenCalledOnce();
+    expect(feed).not.toHaveBeenCalled();
+    expect(operations).not.toHaveBeenCalled();
+    expect(messages.slice(before).filter((message) => message === lossMessage)).toHaveLength(1);
+  });
+
+  it('a failed loss-notice checkpoint retries before notifying or cleaning up', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+    f.api.listVaults = async () => ({ vaults: [] });
+    const checkpoint = deferred<void>();
+    let savingNotice = false;
+    const persistBinding = f.store.setBinding.bind(f.store);
+    const persist = vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+      if (next?.accessLossNotified) {
+        savingNotice = true;
+        await checkpoint.promise;
+      }
+      await persistBinding(next);
+    });
+    await f.engine.accessMonitor!.check('kick');
+    await waitFor(() => savingNotice, 'notice checkpoint did not start');
+    expect(messages.slice(before)).toEqual([]);
+    expect(f.engine.isReadOnly('Note.md')).toBe(true);
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    checkpoint.reject(new Error('checkpoint unavailable'));
+    await expect(f.engine.accessSettled).rejects.toThrow('checkpoint unavailable');
+    expect(await f.store.getBinding()).toMatchObject({ accessLost: 'removed' });
+    expect((await f.store.getBinding())?.accessLossNotified).toBeUndefined();
+    expect(f.vault.calls.some((call) => call.method === 'trash')).toBe(false);
+    expect(messages.slice(before)).toEqual([]);
+    persist.mockRestore();
+
+    await f.engine.onResume();
+    await f.engine.accessSettled;
+    expect(await f.store.getBinding()).toBeNull();
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect(messages.slice(before).filter((message) => message === 'Alex stopped sharing Test vault with you')).toHaveLength(1);
+  });
+
   it('a startup tree refusal rechecks a removal that raced the initial listing', async () => {
     const f = await makeFixture();
     f.api.getTree = async () => {
@@ -2231,6 +2317,7 @@ interface Fixture {
   server: TestServer;
   store: LocalStore;
   durableStore: LocalStore;
+  reopenStore(): Promise<LocalStore>;
   vault: MemoryVault;
   engine: SyncEngine;
   api: SyncEngineApi;
@@ -2324,7 +2411,8 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });
   runningEngines.push(engine);
-  return { server, store, durableStore, vault, engine, api, feedSockets, docSockets };
+  return { server, store, durableStore, reopenStore: () => openLocalStore(dbName, idb),
+    vault, engine, api, feedSockets, docSockets };
 }
 
 function apiFor(server: TestServer): SyncEngineApi {

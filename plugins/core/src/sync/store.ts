@@ -20,6 +20,8 @@ export interface Binding {
   /** Resume preservation before admitting any work after an interrupted access transition. */
   accessReset?: boolean;
   accessLost?: 'removed' | 'left';
+  /** Claimed durably before showing the loss notice; cleanup may still need retries. */
+  accessLossNotified?: boolean;
   rescueFolder?: string;
   /** Durable relocation intent; both roots remain local-only until the rename is recorded. */
   rescueFolderMove?: { from: string; to: string };
@@ -746,6 +748,7 @@ function isBinding(value: unknown): value is Binding {
     (value.ownerName === undefined || typeof value.ownerName === 'string') &&
     (value.accessReset === undefined || typeof value.accessReset === 'boolean') &&
     (value.accessLost === undefined || value.accessLost === 'removed' || value.accessLost === 'left') &&
+    (value.accessLossNotified === undefined || typeof value.accessLossNotified === 'boolean') &&
     (value.rescueFolder === undefined || typeof value.rescueFolder === 'string') &&
     (value.rescueFolderMove === undefined || isObject(value.rescueFolderMove) &&
       typeof value.rescueFolderMove.from === 'string' && typeof value.rescueFolderMove.to === 'string');

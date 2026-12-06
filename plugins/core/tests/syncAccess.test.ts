@@ -65,6 +65,18 @@ describe('AccessMonitor', () => {
     expect(f.lost).toHaveBeenCalledExactlyOnceWith('You left Shared notes');
   });
 
+  it.each(['removed', 'left'] as const)('persisted %s loss resumes cleanup without another listing', async (reason) => {
+    const f = fixture();
+    f.binding.accessLost = reason;
+    f.listVaults.mockRejectedValue(new SyncApiError('network', 'offline'));
+    await expect(f.monitor.check('feed')).resolves.toBe('lost');
+    await expect(f.monitor.check('refusal')).resolves.toBe('lost');
+    expect(f.lost).toHaveBeenCalledExactlyOnceWith(reason === 'left'
+      ? 'You left Shared notes' : 'Alex stopped sharing Shared notes with you');
+    expect(f.listVaults).not.toHaveBeenCalled();
+    expect(f.persist).toHaveBeenCalledOnce();
+  });
+
   it.each(['auth', 'network'] as const)('%s failure is not access loss', async (kind) => {
     const f = fixture();
     f.listVaults.mockRejectedValue(new SyncApiError(kind, kind));

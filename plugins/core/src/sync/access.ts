@@ -14,6 +14,7 @@ interface AccessMonitorDeps {
   persist(): Promise<void>;
   /** Stop producers synchronously; drain them outside the caller's work queue. */
   changed(): void;
+  /** Stop producers and resume loss cleanup, including when accessLost was persisted. */
   lost(message: string): void;
 }
 
