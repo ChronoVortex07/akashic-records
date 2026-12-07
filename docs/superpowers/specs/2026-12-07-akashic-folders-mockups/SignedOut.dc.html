@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Akashic panel signed out</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#5cc8d7}a:hover{color:#8adbe6}
+.ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.btn{font:inherit;font-size:13px;border-radius:6px;padding:9px 14px;border:1px solid #444;background:#2f2f2f;color:#dadada;cursor:pointer;width:100%}
+.btnp{background:#5cc8d7;border-color:#5cc8d7;color:#11292d;font-weight:600}
+</style>
+</helmet>
+<aside aria-label="Akashic panel" style="width:330px;height:900px;box-sizing:border-box;background:#262626;border-left:1px solid #363636;display:flex;flex-direction:column;color:#dadada;font-family:Inter, -apple-system, 'Segoe UI', sans-serif">
+<div style="display:flex;align-items:center;gap:8px;padding:14px 16px"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="color:#5cc8d7"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg><h2 style="margin:0;font-size:15px;font-weight:600">Akashic</h2></div>
+<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:0 28px">
+<div style="width:64px;height:64px;border-radius:32px;background:#2f3b3e;display:flex;align-items:center;justify-content:center;color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:30px;height:30px"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></div>
+<h3 style="margin:0;font-size:18px;font-weight:600">Sign in</h3>
+<div style="display:flex;flex-direction:column;gap:10px;width:100%">
+<button class="btn btnp">Continue in browser</button>
+<button class="btn">Use a code</button>
+</div>
+<div style="display:flex;align-items:center;gap:6px;font-size:12px;color:#a3a3a3"><span>api.chronovortex.dev/akashic-records</span><a href="#" style="font-size:12px">Change</a></div>
+</div>
+<div style="padding:10px 14px;border-top:1px solid #363636;display:flex;align-items:center;gap:9px">
+<span style="width:24px;height:24px;border-radius:12px;background:#3a3a3a;display:inline-flex;align-items:center;justify-content:center;color:#a3a3a3"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/></svg></span>
+<span style="font-size:13px;color:#a3a3a3;flex:1">Not signed in</span>
+<button aria-label="Akashic settings" style="background:none;border:0;color:#a3a3a3;padding:5px;display:flex"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+</div>
+</aside>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":330,"height":900}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
