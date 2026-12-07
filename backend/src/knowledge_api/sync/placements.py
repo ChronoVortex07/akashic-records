@@ -7,8 +7,7 @@ from dataclasses import dataclass
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
-from .account_feed import AccountFeed
-from .feed_notify import FeedNotifier
+from .account_feed import AccountFeedCoordinator
 from .names import validate_name
 from .policy import NotVisible, vault_role
 
@@ -24,13 +23,11 @@ class PlacementService:
         self,
         database: Database,
         clock: Clock,
-        notifier: FeedNotifier,
-        account_feed: AccountFeed,
+        account_events: AccountFeedCoordinator,
     ) -> None:
         self._db = database
         self._clock = clock
-        self._notifier = notifier
-        self._account_feed = account_feed
+        self._account_events = account_events
 
     def list(self, user_id: str) -> list[Placement]:
         with self._db.connect() as conn:
@@ -62,14 +59,10 @@ class PlacementService:
                            updated_at = excluded.updated_at""",
                     (user_id, root_id, path, format_utc(self._clock.now())),
                 )
-                notification = (
-                    user_id,
-                    self._account_feed.append(
-                        conn, user_id, "placement.changed", root_id
-                    ),
+                notification = self._account_events.append(
+                    conn, user_id, "placement.changed", root_id
                 )
-        if notification is not None:
-            self._notifier.publish_account(*notification)
+        self._account_events.publish(notification)
 
     def delete(self, user_id: str, root_id: str) -> None:
         notification: tuple[str, int] | None = None
@@ -80,14 +73,10 @@ class PlacementService:
                 (user_id, root_id),
             ).rowcount
             if changed:
-                notification = (
-                    user_id,
-                    self._account_feed.append(
-                        conn, user_id, "placement.changed", root_id
-                    ),
+                notification = self._account_events.append(
+                    conn, user_id, "placement.changed", root_id
                 )
-        if notification is not None:
-            self._notifier.publish_account(*notification)
+        self._account_events.publish(notification)
 
     @staticmethod
     def _validate_path(path: str) -> None:

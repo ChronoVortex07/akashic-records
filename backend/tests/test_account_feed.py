@@ -9,7 +9,7 @@ import pytest
 from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
-from knowledge_api.sync.account_feed import AccountFeed
+from knowledge_api.sync.account_feed import AccountFeed, AccountFeedCoordinator
 from knowledge_api.sync.blobs import LocalBlobStore
 from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.maintenance import run_maintenance
@@ -70,13 +70,13 @@ def account_case(database: Database, clock: FakeClock) -> AccountCase:
         )
     feed = AccountFeed(database, clock)
     notifier = CommitCheckingNotifier(database)
-    roots = RootService(database, clock, notifier, account_feed=feed)
+    account_events = AccountFeedCoordinator(feed, notifier)
+    roots = RootService(database, clock, account_events)
     shares = ShareService(
         database,
         AuditLog(database, clock),
         clock,
-        account_feed=feed,
-        notifier=notifier,
+        account_events,
     )
     roots.create_root(
         OWNER_ID,
@@ -92,6 +92,19 @@ def append(case: AccountCase, user_id: str, kind: str = "root.updated") -> int:
     with case.database.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         return case.feed.append(conn, user_id, kind, ROOT_ID)
+
+
+@pytest.mark.parametrize("missing", ["feed", "notifier"])
+def test_account_feed_coordinator_rejects_unpaired_dependencies(
+    database: Database,
+    clock: FakeClock,
+    missing: str,
+) -> None:
+    feed = None if missing == "feed" else AccountFeed(database, clock)
+    notifier = None if missing == "notifier" else CommitCheckingNotifier(database)
+
+    with pytest.raises(ValueError, match="configured together"):
+        AccountFeedCoordinator(feed, notifier)
 
 
 def test_account_sequence_is_per_user(account_case: AccountCase) -> None:

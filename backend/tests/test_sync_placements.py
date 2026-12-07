@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from knowledge_api.app import create_app
 from knowledge_api.db import Database
-from knowledge_api.sync.account_feed import AccountFeed
+from knowledge_api.sync.account_feed import AccountFeed, AccountFeedCoordinator
 from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.placements import PlacementService
 from knowledge_api.sync.policy import NotVisible
@@ -59,7 +59,8 @@ def placement_case(database: Database, clock: FakeClock) -> PlacementCase:
         )
     notifier = RecordingNotifier()
     feed = AccountFeed(database, clock)
-    roots = RootService(database, clock, notifier, account_feed=feed)
+    account_events = AccountFeedCoordinator(feed, notifier)
+    roots = RootService(database, clock, account_events)
     roots.create_root(
         OWNER_ID,
         SESSION_ID,
@@ -79,7 +80,7 @@ def placement_case(database: Database, clock: FakeClock) -> PlacementCase:
         database,
         feed,
         notifier,
-        PlacementService(database, clock, notifier, feed),
+        PlacementService(database, clock, account_events),
     )
 
 

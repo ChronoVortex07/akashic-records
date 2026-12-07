@@ -5,7 +5,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Literal
 
 from knowledge_api.accounts.email import normalize_email
 from knowledge_api.audit import AuditLog
@@ -13,6 +13,7 @@ from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
 from . import policy
+from .account_feed import AccountFeedCoordinator
 from .models import Invitation, PendingInvitation, PeopleView, Person, Vault
 from .policy import NotVisible, Permission, VaultRole
 
@@ -52,14 +53,12 @@ class ShareService:
         db: Database,
         audit: AuditLog,
         clock: Clock,
-        account_feed: Any = None,
-        notifier: Any = None,
+        account_events: AccountFeedCoordinator | None = None,
     ) -> None:
         self._db = db
         self._audit = audit
         self._clock = clock
-        self._account_feed = account_feed
-        self._notifier = notifier
+        self._account_events = account_events or AccountFeedCoordinator()
 
     @staticmethod
     def _role(role: str) -> VaultRole:
@@ -184,14 +183,11 @@ class ShareService:
                     device_session_id=session_id, target_type="share", target_id=row["id"],
                     details={"vault_id": vault_id, "user_id": user_id, "old_role": row["role"], "role": str(granted_role)},
                 )
-                notifications = self._account_events(
-                    conn,
-                    self._visible_users(conn, vault_id),
-                    "root.updated",
-                    vault_id,
+                notifications = self._account_events.append_visible(
+                    conn, "root.updated", vault_id
                 )
             result = Person(user_id, row["display_name"], granted_role, row["primary_email"])
-        self._publish_accounts(notifications)
+        self._account_events.publish_many(notifications)
         return result
 
     def _end_membership(self, actor_id: str, session_id: str, vault_id: str,
@@ -205,10 +201,10 @@ class ShareService:
             conn.execute("UPDATE vault_shares SET status = ?, updated_at = ? WHERE id = ?", (status, now, row["id"]))
             self._kick(conn, user_id, vault_id, now)
             self._audit_change(conn, status, actor_id, session_id, row)
-            notification = self._account_event(
+            notification = self._account_events.append(
                 conn, user_id, "root.removed", vault_id
             )
-        self._publish_account(notification)
+        self._account_events.publish(notification)
 
     def remove(self, actor_id: str, session_id: str, vault_id: str, user_id: str) -> None:
         self._end_membership(actor_id, session_id, vault_id, user_id, "removed")
@@ -251,13 +247,13 @@ class ShareService:
             self._audit_change(conn, "accepted" if status == "active" else "declined", user_id, session_id, row)
             if status == "active":
                 policy.require(conn, user_id, row["vault_id"], Permission.READ)
-                notification = self._account_event(
+                notification = self._account_events.append(
                     conn, user_id, "root.added", row["vault_id"]
                 )
                 result = Vault(row["vault_id"], row["vault_name"], VaultRole(row["role"]), row["owner_name"])
             else:
                 result = None
-        self._publish_account(notification)
+        self._account_events.publish(notification)
         return result
 
     def accept(self, user_id: str, session_id: str, invitation_id: str) -> Vault:
@@ -277,62 +273,3 @@ class ShareService:
                 conn.execute("UPDATE vault_shares SET status = 'expired', updated_at = ? WHERE id = ?", (timestamp, row["id"]))
                 self._audit_change(conn, "expired", None, None, row)
             return len(rows)
-
-    @staticmethod
-    def _visible_users(conn: sqlite3.Connection, vault_id: str) -> list[str]:
-        return [
-            row["user_id"]
-            for row in conn.execute(
-                """SELECT user_id FROM (
-                       SELECT v.owner_id AS user_id, 0 AS sort_order
-                       FROM vaults AS v
-                       JOIN users AS u ON u.id = v.owner_id
-                       WHERE v.id = ? AND v.deleted_at IS NULL
-                         AND u.status = 'active'
-                       UNION ALL
-                       SELECT s.user_id, 1 AS sort_order
-                       FROM vault_shares AS s
-                       JOIN users AS u ON u.id = s.user_id
-                       JOIN vaults AS v ON v.id = s.vault_id
-                       WHERE s.vault_id = ? AND s.status = 'active'
-                         AND v.deleted_at IS NULL AND u.status = 'active'
-                         AND s.user_id <> v.owner_id
-                   )
-                   WHERE user_id IS NOT NULL
-                   ORDER BY sort_order, user_id""",
-                (vault_id, vault_id),
-            )
-        ]
-
-    def _account_event(
-        self,
-        conn: sqlite3.Connection,
-        user_id: str,
-        kind: str,
-        root_id: str,
-    ) -> tuple[str, int] | None:
-        if self._account_feed is None:
-            return None
-        return user_id, self._account_feed.append(conn, user_id, kind, root_id)
-
-    def _account_events(
-        self,
-        conn: sqlite3.Connection,
-        user_ids: list[str],
-        kind: str,
-        root_id: str,
-    ) -> list[tuple[str, int]]:
-        return [
-            notification
-            for user_id in user_ids
-            if (notification := self._account_event(conn, user_id, kind, root_id))
-            is not None
-        ]
-
-    def _publish_account(self, notification: tuple[str, int] | None) -> None:
-        if notification is not None and self._notifier is not None:
-            self._notifier.publish_account(*notification)
-
-    def _publish_accounts(self, notifications: list[tuple[str, int]]) -> None:
-        for notification in notifications:
-            self._publish_account(notification)

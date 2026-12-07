@@ -5,6 +5,16 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 2 fix round 1 (2026-12-08): the account-feed dependency
+pairing mutation was detected and restored. Removing the shared coordinator's
+feed/notifier pairing guard made both missing-dependency cases fail. The final
+focused and full backend gates are recorded in the Task 2 report. No mutation
+remains.
+
+| Task 2 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Permit an account feed or notifier to be configured without its counterpart | `test_account_feed_coordinator_rejects_unpaired_dependencies` | 2 failed: neither unpaired configuration raised `ValueError` |
+
 Milestone 3R-1 Task 2 (2026-12-08): all three required account isolation and
 transaction mutations, plus the account-feed revision gate, were applied one at
 a time, detected by the named focused backend test, and immediately restored.

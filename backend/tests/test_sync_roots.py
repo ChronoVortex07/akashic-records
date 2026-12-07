@@ -52,7 +52,7 @@ def root_case(database: Database, clock: FakeClock) -> RootCase:
             ),
         )
     notifier = FeedNotifier()
-    roots = RootService(database, clock, notifier, account_feed=None)
+    roots = RootService(database, clock)
     tree = TreeService(database, AuditLog(database, clock), clock, notifier)
     roots.create_root(
         OWNER_ID,

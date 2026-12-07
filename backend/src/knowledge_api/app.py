@@ -58,7 +58,7 @@ from .schemas import (
 )
 from .tokens import Principal, TokenStore, TokenStoreError
 from .sync.blobs import LocalBlobStore
-from .sync.account_feed import AccountFeed
+from .sync.account_feed import AccountFeed, AccountFeedCoordinator
 from .sync.documents import DocumentService
 from .sync.feed_notify import FeedNotifier
 from .sync.files import FileService
@@ -375,6 +375,7 @@ def create_app(
         )
         notifier = FeedNotifier()
         account_feed = AccountFeed(database, app_clock)
+        account_events = AccountFeedCoordinator(account_feed, notifier)
         blob_store = LocalBlobStore(settings.data_dir / "blobs")
         documents = DocumentService(
             database,
@@ -397,20 +398,18 @@ def create_app(
             app_clock,
             notifier,
         )
-        root_service = RootService(database, app_clock, notifier, account_feed)
+        root_service = RootService(database, app_clock, account_events)
         placement_service = PlacementService(
             database,
             app_clock,
-            notifier,
-            account_feed,
+            account_events,
         )
         pass_service = PassService(database, pass_issuer)
         share_service = ShareService(
             database,
             audit_log,
             app_clock,
-            account_feed=account_feed,
-            notifier=notifier,
+            account_events,
         )
         app_sync_client = (
             sync_client
