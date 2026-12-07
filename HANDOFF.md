@@ -277,8 +277,9 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
      `changeAccess`, closed after producers drain), the claim persisted and scoped to one role transition; edit attempts
      throttled to one notice per 10 s. Gate on `e341120`: `ch run scripts/check.sh` all green (backend 1,876, shared 55,
      sync server 84, plugin 1,269 + 43 skipped, e2e 43). Ledger `.superpowers/sdd/2026-12-07-m3a1-fixes/` (spec,
-     reviews, reports, progress). **Owed:** the owner re-checks the three defects + S3 grantee upload + S7 Leave
-     (Android + iPad).
+     reviews, reports, progress). **Owner re-check on beta.2 PASSED 2026-12-07**; S3 (grantee upload) and S7
+     (Leave) WAIVED by the owner (sharing is reworked by 3R). Ledgers archived:
+     `/srv/dev/archives/akashic-records-m3a1-sdd-ledger-20261207.md` (+ the 3A one); both SDD workspaces deleted.
      Lesson: `main.test.ts` mocks `engine.bind` and the e2e drives the engine directly, so the ORDER of the host
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
