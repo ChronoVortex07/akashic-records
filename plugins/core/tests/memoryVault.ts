@@ -220,6 +220,22 @@ export class MemoryVault implements VaultAdapter {
     }
   }
 
+  /** Simulates Obsidian-origin folder renames, which report the folder and every moved child path. */
+  async renameFolderFromVault(from: string, to: string): Promise<void> {
+    const moved = [...this.entries.entries()]
+      .filter(([path]) => path === from || path.startsWith(`${from}/`));
+    if (moved[0]?.[1].kind !== 'folder') throw new Error(`Expected a folder at vault path: ${from}`);
+    await this.rename(from, to);
+    for (const [oldPath, entry] of moved) {
+      this.emit({
+        type: 'rename',
+        oldPath,
+        path: `${to}${oldPath.slice(from.length)}`,
+        kind: entry.kind,
+      });
+    }
+  }
+
   async trash(path: string): Promise<void> {
     this.calls.push({ method: 'trash', path });
     if (!this.entries.has(path)) throw new Error(`Vault path does not exist: ${path}`);

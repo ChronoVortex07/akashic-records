@@ -3,6 +3,7 @@ import { nameKey, validateName } from '@akashic-records/sync-shared';
 export type PathClassification = 'note' | 'file' | 'folder' | 'excluded' | 'not-synced';
 
 const ROOT_EXCLUSIONS = new Set(['.trash', 'Akashic Records backups'].map((name) => nameKey(name)));
+const SHARED_WITH_ME = nameKey('Shared with me');
 
 function hasSegmentPrefix(path: readonly string[], prefix: readonly string[]): boolean {
   return prefix.length > 0
@@ -17,6 +18,21 @@ function segments(path: string): string[] | null {
   return parts.every((part) => validateName(part) === null) ? parts : null;
 }
 
+/** Whether a vault-relative path belongs to device-local space rather than any root. */
+export function isAlwaysLocal(path: string, configDir: string): boolean {
+  const parts = segments(path);
+  if (parts === null) return false;
+
+  const configParts = segments(configDir);
+  if (configParts !== null && hasSegmentPrefix(parts, configParts)) return true;
+  // An empty config directory marks a root-relative adapter. Vault-top names
+  // are not special when they occur inside an arbitrarily placed root.
+  if (configDir === '') return false;
+  const root = parts[0];
+  if (root !== undefined && ROOT_EXCLUSIONS.has(nameKey(root))) return true;
+  return parts.length === 1 && root !== undefined && nameKey(root) === SHARED_WITH_ME;
+}
+
 /** Classifies a vault-relative path without normalising or rewriting the user's path. */
 export function classify(
   path: string,
@@ -25,11 +41,7 @@ export function classify(
 ): PathClassification {
   const parts = segments(path);
   if (parts === null) return 'not-synced';
-
-  const configParts = segments(configDir);
-  if (configParts !== null && hasSegmentPrefix(parts, configParts)) return 'excluded';
-  const root = parts[0];
-  if (root !== undefined && ROOT_EXCLUSIONS.has(nameKey(root))) return 'excluded';
+  if (isAlwaysLocal(path, configDir)) return 'excluded';
 
   if (kind === 'folder') return 'folder';
 

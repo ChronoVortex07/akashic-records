@@ -5,6 +5,14 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 5 (2026-12-08): the required nested-placement isolation
+mutation was detected and restored. The final focused and full plugin gates are
+recorded in the Task 5 report. No mutation remains.
+
+| Task 5 mutation | Failing regression | Result |
+|---|---|---|
+| Drop the parent adapter's nested-placement exclusion | `placed adapter never lists a nested placement or a local sibling` | 1 failed: the parent listed `Nested` and `Nested/Secret.md` |
+
 Milestone 3R-1 Task 3 fix round 1 (2026-12-08): the required legacy-feed
 revision-gate mutation was detected and restored. The final focused and full
 backend gates are recorded in the Task 3 report. No mutation remains.

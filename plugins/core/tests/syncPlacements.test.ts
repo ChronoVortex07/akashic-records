@@ -1,0 +1,175 @@
+import { describe, expect, it } from 'vitest';
+
+import { PlacedRootAdapter } from '../src/sync/placedAdapter';
+import { PlacementIndex } from '../src/sync/placements';
+import { classify, isAlwaysLocal } from '../src/sync/paths';
+import type { RootRecord } from '../src/sync/registry';
+import { MemoryVault } from './memoryVault';
+
+const FIRST = '11111111111111111111111111111111';
+const SECOND = '22222222222222222222222222222222';
+const FILE = '33333333333333333333333333333333';
+
+function root(
+  rootId: string,
+  path: string,
+  overrides: Partial<RootRecord> = {},
+): RootRecord {
+  return {
+    rootId,
+    name: path.split('/').at(-1) || 'Vault',
+    kind: 'folder',
+    role: 'owner',
+    ownerName: 'Me',
+    storeName: `akashic-records-sync:install:${rootId}`,
+    path,
+    state: 'active',
+    ...overrides,
+  };
+}
+
+describe('placement index', () => {
+  it('resolve picks the innermost placement', () => {
+    const index = new PlacementIndex([
+      root(FIRST, ''),
+      root(SECOND, 'Projects/Shared'),
+    ], new Map(), '.obsidian');
+
+    expect(index.resolve('Projects/Own.md')).toEqual({ rootId: FIRST, rel: 'Projects/Own.md' });
+    expect(index.resolve('Projects/Shared/Inside.md')).toEqual({ rootId: SECOND, rel: 'Inside.md' });
+    expect(index.resolve('Projects/Shared')).toEqual({ rootId: SECOND, rel: '' });
+  });
+
+  it('local items and Shared with me resolve to null', () => {
+    const index = new PlacementIndex(
+      [root(FIRST, '')],
+      new Map([[FIRST, ['Local folder']]]),
+      '.obsidian',
+    );
+
+    expect(index.resolve('Local folder')).toBeNull();
+    expect(index.resolve('local folder/Note.md')).toBeNull();
+    expect(index.resolve('Shared with me')).toBeNull();
+    expect(index.resolve('.OBSIDIAN/plugins/example/data.json')).toBeNull();
+    expect(index.resolve('.Trash/Deleted.md')).toBeNull();
+    expect(index.resolve('Akashic Records backups/backup.json')).toBeNull();
+    expect(isAlwaysLocal('Shared with me/Alex · Notes/Note.md', '.obsidian')).toBe(false);
+  });
+
+  it('case-folded placement match', () => {
+    const index = new PlacementIndex([root(FIRST, 'Notes')], new Map(), '.obsidian');
+
+    expect(index.resolve('notes/Today.md')).toEqual({ rootId: FIRST, rel: 'Today.md' });
+    expect(index.resolve('NOTES')).toEqual({ rootId: FIRST, rel: '' });
+  });
+
+  it('translations round-trip for 200 random paths', () => {
+    const index = new PlacementIndex([root(FIRST, 'Akashic')], new Map(), '.obsidian');
+    let state = 0x1234_5678;
+    const random = (): number => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return state;
+    };
+
+    for (let count = 0; count < 200; count += 1) {
+      const depth = random() % 5 + 1;
+      const parts = Array.from({ length: depth }, (_unused, index) =>
+        `segment-${index}-${random().toString(16)}`);
+      if (count % 3 === 0) parts[parts.length - 1] += '.md';
+      const rel = parts.join('/');
+
+      expect(index.resolve(index.toVault(FIRST, rel))).toEqual({ rootId: FIRST, rel });
+    }
+  });
+});
+
+describe('placed root adapter', () => {
+  it('placed adapter never lists a nested placement or a local sibling', async () => {
+    const records = [
+      root(FIRST, 'Akashic'),
+      root(SECOND, 'Akashic/Nested'),
+    ];
+    const index = new PlacementIndex(
+      records,
+      new Map([[FIRST, ['Local']]]),
+      '.obsidian',
+    );
+    const vault = new MemoryVault({
+      'Akashic/Own.md': 'own',
+      'Akashic/Nested/Secret.md': 'secret',
+      'Akashic/Local/Private.md': 'private',
+      'Sibling.md': 'local sibling',
+    });
+    const adapter = new PlacedRootAdapter(vault, records[0]!, index);
+
+    expect(await adapter.list()).toEqual([
+      { path: 'Own.md', kind: 'file', mtime: expect.any(Number), size: 3 },
+    ]);
+    expect(await adapter.listPath('')).toEqual({ files: ['Own.md'], folders: [] });
+  });
+
+  it('file root maps its name to the placement path', async () => {
+    const record = root(FILE, 'Inbox/Placed.md', { kind: 'file', name: 'Original.md' });
+    const index = new PlacementIndex([record], new Map(), '.obsidian');
+    const vault = new MemoryVault({ 'Inbox/Placed.md': 'text' });
+    const adapter = new PlacedRootAdapter(vault, record, index);
+
+    expect(index.resolve('Inbox/Placed.md')).toEqual({ rootId: FILE, rel: 'Original.md' });
+    expect(index.toVault(FILE, 'Original.md')).toBe('Inbox/Placed.md');
+    expect(await adapter.list()).toEqual([
+      { path: 'Original.md', kind: 'file', mtime: 1, size: 4 },
+    ]);
+    expect(await adapter.listPath('')).toEqual({ files: ['Original.md'], folders: [] });
+    await expect(adapter.readText('Original.md')).resolves.toBe('text');
+    expect(vault.calls.at(-1)).toEqual({ method: 'readText', path: 'Inbox/Placed.md' });
+  });
+
+  it('translates reads, writes and changes without exposing another root', async () => {
+    const records = [root(FIRST, 'Akashic'), root(SECOND, 'Akashic/Nested')];
+    const index = new PlacementIndex(records, new Map(), '.obsidian');
+    const vault = new MemoryVault({ 'Akashic/Note.md': 'old', 'Akashic/Nested/Other.md': 'other' });
+    const adapter = new PlacedRootAdapter(vault, records[0]!, index);
+    const changes: unknown[] = [];
+    const off = adapter.onChange((change) => changes.push(change));
+
+    await adapter.writeText('Note.md', 'new');
+    vault.emit({ type: 'modify', path: 'Akashic/Note.md', kind: 'file' });
+    vault.emit({ type: 'modify', path: 'Akashic/Nested/Other.md', kind: 'file' });
+
+    expect(await vault.readText('Akashic/Note.md')).toBe('new');
+    expect(changes).toEqual([{ type: 'modify', path: 'Note.md', kind: 'file' }]);
+    off();
+  });
+
+  it('does not treat vault-top local names as special inside a placed root', async () => {
+    const record = root(FIRST, 'Akashic');
+    const index = new PlacementIndex([record], new Map(), '.obsidian');
+    const vault = new MemoryVault({
+      'Akashic/.trash/Kept.md': 'kept',
+      'Akashic/Akashic Records backups/Kept.md': 'kept',
+    });
+    const adapter = new PlacedRootAdapter(vault, record, index);
+
+    expect((await adapter.list()).filter(({ kind }) => kind === 'file').map(({ path }) => path)).toEqual([
+      '.trash/Kept.md',
+      'Akashic Records backups/Kept.md',
+    ]);
+    expect(classify('.trash/Kept.md', 'file', adapter.configDir)).toBe('note');
+    expect(classify('Akashic Records backups/Kept.md', 'file', adapter.configDir)).toBe('note');
+  });
+
+  it('folder renames emit child-path events like Obsidian', async () => {
+    const vault = new MemoryVault({ 'Before/Child.md': 'child', 'Before/Sub/Deep.md': 'deep' });
+    const changes: unknown[] = [];
+    vault.onChange((change) => changes.push(change));
+
+    await vault.renameFolderFromVault('Before', 'After');
+
+    expect(changes).toEqual([
+      { type: 'rename', oldPath: 'Before', path: 'After', kind: 'folder' },
+      { type: 'rename', oldPath: 'Before/Child.md', path: 'After/Child.md', kind: 'file' },
+      { type: 'rename', oldPath: 'Before/Sub', path: 'After/Sub', kind: 'folder' },
+      { type: 'rename', oldPath: 'Before/Sub/Deep.md', path: 'After/Sub/Deep.md', kind: 'file' },
+    ]);
+  });
+});
