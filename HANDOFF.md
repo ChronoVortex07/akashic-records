@@ -262,10 +262,11 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
 
 ## Next steps (2026-12-07, late session — read this first)
 
-0. **State of the branches** (LOCAL, not pushed): `main` = `77e4963`: `d07d193` (origin, beta `0.5.0-beta.1`) +
+0. **State**: `main` (pushed, = origin) = `d07d193` (beta `0.5.0-beta.1`) +
    the 3A.1 fixes (`6dfa254`, `fd125e8`, `e341120`) + the approved Akashic folders design (merge of `akashic-folders`).
-   The worktree is on `main`; `m3a1-fixes` and `akashic-folders` are merged and can be deleted.
-   - **0a. 3A.1 fixes → beta `0.5.0-beta.2`: REVIEWED + GREEN, release pending the owner's go-ahead.** Device-check
+   The worktree is on `main`; the merged local branches `m3a1-fixes` and `akashic-folders` were deleted.
+   - **0a. 3A.1 fixes → beta `0.5.0-beta.2`: RELEASED 2026-12-07** (owner approved; Release + CI green, in the
+     unauthenticated releases list at once, main.js/styles.css/manifest.json digests = local build). Device-check
      defects: iPad share-dialog email field squeezed; a notice per file on downgrade/removal; Start dead after removal +
      rejoin (empty-vault check counted `.trash` and the plugin's own `Unsynced changes/`). Built by Sonnet; independent
      Codex Sol review → REJECT (5 findings) → Sol fix round 2 → Sol re-review (3 narrower findings) → Sol fix round 3 +
@@ -276,8 +277,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
      `changeAccess`, closed after producers drain), the claim persisted and scoped to one role transition; edit attempts
      throttled to one notice per 10 s. Gate on `e341120`: `ch run scripts/check.sh` all green (backend 1,876, shared 55,
      sync server 84, plugin 1,269 + 43 skipped, e2e 43). Ledger `.superpowers/sdd/2026-12-07-m3a1-fixes/` (spec,
-     reviews, reports, progress). **To ship:** `git push origin main`, `scripts/release.sh --beta 0.5.0-beta.2`, check
-     the unauthenticated releases list, then the owner re-checks the three defects + S3 grantee upload + S7 Leave
+     reviews, reports, progress). **Owed:** the owner re-checks the three defects + S3 grantee upload + S7 Leave
      (Android + iPad).
      Lesson: `main.test.ts` mocks `engine.bind` and the e2e drives the engine directly, so the ORDER of the host
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
