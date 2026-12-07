@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from knowledge_api import schemas
 from knowledge_api.app import build_fastapi
@@ -96,6 +96,71 @@ OP_SPECIFIC_INVALID = {
     "TreeOp--delete-null-expected-revision.json",
 }
 
+ROOT_MODELS: dict[str, type[BaseModel]] = {
+    name: getattr(schemas, name)
+    for name in (
+        "CreateRootRequest",
+        "Placement",
+        "PlacementsResponse",
+        "RenameRootRequest",
+        "RootInfo",
+        "RootsResponse",
+    )
+}
+ROOT_VALID = sorted((CONTRACTS / "examples" / "sync" / "roots").glob("*.json"))
+ROOT_INVALID = sorted(
+    (CONTRACTS / "examples" / "sync" / "roots" / "invalid").glob("*.json")
+)
+
+
+class _MuxSeq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["seq"]
+    root_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    seq: int = Field(ge=0)
+
+
+class _MuxAccount(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["account"]
+    seq: int = Field(ge=0)
+
+
+class _MuxDenied(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["denied"]
+    root_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class _MuxRevoked(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["revoked"]
+    root_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class _MuxPing(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["ping"]
+
+
+_MUX_SERVER_FRAME = TypeAdapter(
+    Annotated[
+        _MuxSeq | _MuxAccount | _MuxDenied | _MuxRevoked | _MuxPing,
+        Field(discriminator="type"),
+    ]
+)
+FEED_V2_MODELS: dict[str, type[BaseModel] | TypeAdapter[Any]] = {
+    "AccountFeedEvent": schemas.AccountFeedEvent,
+    "AccountFeedPage": schemas.AccountFeedPage,
+    "MuxServerFrame": _MUX_SERVER_FRAME,
+}
+FEED_V2_VALID = sorted(
+    (CONTRACTS / "examples" / "sync" / "feed-v2").glob("*.json")
+)
+FEED_V2_INVALID = sorted(
+    (CONTRACTS / "examples" / "sync" / "feed-v2" / "invalid").glob("*.json")
+)
+
 
 def _model_for(path: Path) -> type[BaseModel]:
     return MODELS[path.name.split("--", 1)[0]]
@@ -110,6 +175,44 @@ def test_sync_fixture_sets_cover_every_sync_schema() -> None:
     assert {p.name.split("--")[0] for p in SYNC_VALID} == set(ALL_SYNC_MODELS)
     assert {p.name.split("--")[0] for p in SYNC_INVALID} == set(SYNC_MODELS) | {"StartUploadRequest"}
     assert OP_SPECIFIC_INVALID <= {path.name for path in SYNC_INVALID}
+
+
+def _validate_contract_fixture(
+    models: dict[str, type[BaseModel] | TypeAdapter[Any]],
+    path: Path,
+) -> None:
+    model = models[path.name.split("--", 1)[0]]
+    value = json.loads(path.read_text())
+    if isinstance(model, TypeAdapter):
+        model.validate_python(value, strict=True)
+    else:
+        model.model_validate(value, strict=True)
+
+
+def test_root_and_feed_v2_fixture_sets_cover_their_models() -> None:
+    for paths, models in (
+        (ROOT_VALID, ROOT_MODELS),
+        (ROOT_INVALID, ROOT_MODELS),
+        (FEED_V2_VALID, FEED_V2_MODELS),
+        (FEED_V2_INVALID, FEED_V2_MODELS),
+    ):
+        assert paths
+        assert {path.name.split("--", 1)[0] for path in paths} == set(models)
+
+
+@pytest.mark.parametrize("path", ROOT_VALID + FEED_V2_VALID, ids=lambda p: p.name)
+def test_valid_root_and_feed_v2_fixture_matches_server_contract(path: Path) -> None:
+    models = ROOT_MODELS if path.parent.name == "roots" else FEED_V2_MODELS
+    _validate_contract_fixture(models, path)
+
+
+@pytest.mark.parametrize("path", ROOT_INVALID + FEED_V2_INVALID, ids=lambda p: p.name)
+def test_invalid_root_and_feed_v2_fixture_is_rejected_by_server_contract(
+    path: Path,
+) -> None:
+    models = ROOT_MODELS if path.parent.parent.name == "roots" else FEED_V2_MODELS
+    with pytest.raises(ValidationError):
+        _validate_contract_fixture(models, path)
 
 
 @pytest.mark.parametrize("path", VALID, ids=lambda p: p.name)

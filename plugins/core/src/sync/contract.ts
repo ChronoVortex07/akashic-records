@@ -13,6 +13,7 @@ export type FeedEventKind = 'node.upsert' | 'node.removed' | 'note.content';
 export type PassMode = 'read' | 'edit';
 export type VersionReason = 'idle' | 'interval' | 'before-restore' | 'restored';
 export type FileVersionReason = 'upload' | 'restored';
+export type SyncErrorCode = 'update_required';
 
 export interface SyncInfo {
   url: string;

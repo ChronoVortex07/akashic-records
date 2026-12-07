@@ -1,0 +1,13 @@
+{
+  "seq": 1,
+  "kind": "root.added",
+  "root_id": "11111111111111111111111111111111",
+  "root": {
+    "id": "11111111111111111111111111111111",
+    "name": "Research",
+    "kind": "folder",
+    "role": "owner",
+    "owner_name": "Alex"
+  },
+  "placement": null
+}

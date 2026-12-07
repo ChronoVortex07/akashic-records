@@ -1,0 +1,26 @@
+{
+  "events": [
+    {
+      "seq": 3,
+      "kind": "root.removed",
+      "root_id": "11111111111111111111111111111111",
+      "root": null,
+      "placement": null
+    },
+    {
+      "seq": 4,
+      "kind": "placement.changed",
+      "root_id": "11111111111111111111111111111111",
+      "root": {
+        "id": "11111111111111111111111111111111",
+        "name": "Renamed research",
+        "kind": "folder",
+        "role": "owner",
+        "owner_name": "Alex"
+      },
+      "placement": "Projects/Renamed research"
+    }
+  ],
+  "cursor": 4,
+  "reset": false
+}

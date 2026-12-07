@@ -3,6 +3,10 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { NetworkError, type HttpResponse, type HttpTransport } from '../src/client/transport';
+import {
+  CLIENT_REVISION,
+  CLIENT_REVISION_HEADER,
+} from '../src/client/contract';
 import { SyncApi, SyncApiError, type AuthSource } from '../src/sync/api';
 import {
   parseApplyOpsRequest,
@@ -49,9 +53,42 @@ import {
 } from '../src/sync/contract';
 import { sha256Bytes } from '../src/sync/hash';
 import { thumbnailType } from '../src/sync/imageType';
+import {
+  CLIENT_REVISION_SUBPROTOCOL,
+  MUX_FEED_SUBPROTOCOL,
+  muxSubscribe,
+  muxUnsubscribe,
+  parseAccountFeedEvent,
+  parseAccountFeedPage,
+  parseCreateRootRequest,
+  parseMuxServerFrame,
+  parsePlacement,
+  parsePlacementsResponse,
+  parseRenameRootRequest,
+  parseRootInfo,
+  parseRootsResponse,
+} from '../src/sync/rootsContract';
+import { scripted } from './helpers';
 import type { Parsed } from '../src/client/contract';
 
 const EXAMPLES = join(__dirname, '../../../contracts/examples/sync');
+const ROOT_EXAMPLES = join(EXAMPLES, 'roots');
+const FEED_V2_EXAMPLES = join(EXAMPLES, 'feed-v2');
+
+const ROOT_VALIDATORS: Record<string, (value: unknown) => boolean> = {
+  CreateRootRequest: (value) => parseCreateRootRequest(value).ok,
+  Placement: (value) => parsePlacement(value).ok,
+  PlacementsResponse: (value) => parsePlacementsResponse(value).ok,
+  RenameRootRequest: (value) => parseRenameRootRequest(value).ok,
+  RootInfo: (value) => parseRootInfo(value).ok,
+  RootsResponse: (value) => parseRootsResponse(value).ok,
+};
+
+const FEED_V2_VALIDATORS: Record<string, (value: unknown) => boolean> = {
+  AccountFeedEvent: (value) => parseAccountFeedEvent(value).ok,
+  AccountFeedPage: (value) => parseAccountFeedPage(value).ok,
+  MuxServerFrame: (value) => parseMuxServerFrame(value) !== null,
+};
 
 it('requires ordered file content but accepts contentless 2A nodes', () => {
   const node = { id: 'a'.repeat(32), parent_id: null, name: 'asset.bin', kind: 'file', revision: 1, text_sha256: null };
@@ -209,6 +246,47 @@ const fixtures = (directory: string) =>
     .filter((file) => file.endsWith('.json'))
     .map((file) => [file, JSON.parse(readFileSync(join(directory, file), 'utf8')) as unknown] as const);
 
+describe.each([
+  ['root', ROOT_EXAMPLES, ROOT_VALIDATORS],
+  ['feed v2', FEED_V2_EXAMPLES, FEED_V2_VALIDATORS],
+] as const)('shared %s contract fixtures (also validated by the backend)', (_name, directory, validators) => {
+  const valid = fixtures(directory);
+  const invalid = fixtures(join(directory, 'invalid'));
+
+  it('covers every parser with valid and invalid fixtures', () => {
+    const schemas = (list: typeof valid) => new Set(list.map(([file]) => file.split('--')[0]!));
+    expect(schemas(valid)).toEqual(new Set(Object.keys(validators)));
+    expect(schemas(invalid)).toEqual(new Set(Object.keys(validators)));
+  });
+
+  it.each(valid)('accepts %s', (file, body) => {
+    expect(validators[file.split('--')[0]!]!(body)).toBe(true);
+  });
+
+  it.each(invalid)('rejects invalid/%s', (file, body) => {
+    expect(validators[file.split('--')[0]!]!(body)).toBe(false);
+  });
+});
+
+it('parses mux frames without throwing and ignores unknown or incomplete frames', () => {
+  const rootId = '1'.repeat(32);
+  expect(parseMuxServerFrame(JSON.stringify({ type: 'seq', root_id: rootId, seq: 9 }))).toEqual({
+    type: 'seq', rootId, seq: 9,
+  });
+  expect(parseMuxServerFrame({ type: 'future', seq: 9 })).toBeNull();
+  expect(parseMuxServerFrame({ type: 'seq', seq: 9 })).toBeNull();
+  expect(parseMuxServerFrame('{')).toBeNull();
+  expect(() => parseMuxServerFrame(Symbol('frame'))).not.toThrow();
+});
+
+it('serializes mux subscriptions and pins the public and revision subprotocols', () => {
+  const rootId = '1'.repeat(32);
+  expect(JSON.parse(muxSubscribe(rootId))).toEqual({ type: 'subscribe', root_id: rootId });
+  expect(JSON.parse(muxUnsubscribe(rootId))).toEqual({ type: 'unsubscribe', root_id: rootId });
+  expect(MUX_FEED_SUBPROTOCOL).toBe('akashic.feed.v2');
+  expect(CLIENT_REVISION_SUBPROTOCOL).toBe('akashic.client-revision.6');
+});
+
 describe('shared sync contract fixtures (also validated by the backend)', () => {
   const valid = fixtures(EXAMPLES);
   const invalid = fixtures(join(EXAMPLES, 'invalid'));
@@ -345,7 +423,10 @@ describe('SyncApi', () => {
     await expect(api.cancelUpload('a'.repeat(32))).resolves.toBeUndefined();
     expect(transport).toHaveBeenCalledWith(expect.objectContaining({
       method: 'DELETE', url: `https://service.test/base/v2/uploads/${'a'.repeat(32)}`,
-      headers: expect.objectContaining({ Authorization: 'Bearer access-token-1' }),
+      headers: expect.objectContaining({
+        Authorization: 'Bearer access-token-1',
+        'X-Akashic-Client-Revision': '6',
+      }),
     }));
   });
 
@@ -355,8 +436,83 @@ describe('SyncApi', () => {
     await expect(api.cancelUploadIntent('a'.repeat(32))).resolves.toBeUndefined();
     expect(transport).toHaveBeenCalledWith(expect.objectContaining({
       method: 'DELETE', url: `https://service.test/base/v2/upload-intents/${'a'.repeat(32)}`,
-      headers: expect.objectContaining({ Authorization: 'Bearer access-token-1' }),
+      headers: expect.objectContaining({
+        Authorization: 'Bearer access-token-1',
+        'X-Akashic-Client-Revision': '6',
+      }),
     }));
+  });
+
+  it('sends root, placement and account-feed routes with revision 6', async () => {
+    const rootId = '1'.repeat(32);
+    const root = {
+      id: rootId, name: 'Research', kind: 'folder', role: 'owner', owner_name: 'Alex',
+    };
+    const rootReplies = [
+      response(200, { roots: [root] }),
+      response(201, root),
+      response(200, { ...root, name: 'Renamed' }),
+      { status: 204, headers: {}, text: '' },
+      { status: 204, headers: {}, text: '' },
+    ];
+    const placementReplies = [
+      response(200, { placements: [{ root_id: rootId, path: '' }] }),
+      { status: 204, headers: {}, text: '' },
+      { status: 204, headers: {}, text: '' },
+    ];
+    const { transport, calls } = scripted({
+      'GET /v2/roots': () => rootReplies.shift()!,
+      'POST /v2/roots': () => rootReplies.shift()!,
+      [`PATCH /v2/roots/${rootId}`]: () => rootReplies.shift()!,
+      [`POST /v2/roots/${rootId}/trash`]: () => rootReplies.shift()!,
+      [`POST /v2/roots/${rootId}/restore`]: () => rootReplies.shift()!,
+      'GET /v2/roots/trash': () => response(200, { roots: [root] }),
+      'GET /v2/placements': () => placementReplies.shift()!,
+      [`PUT /v2/placements/${rootId}`]: () => placementReplies.shift()!,
+      [`DELETE /v2/placements/${rootId}`]: () => placementReplies.shift()!,
+      'GET /v2/account/feed': () => response(200, { events: [], cursor: 9, reset: false }),
+    });
+    const api = new SyncApi(transport, authSource(), 'https://service.test', 1_000);
+
+    await expect(api.listRoots()).resolves.toEqual([{
+      id: rootId, name: 'Research', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    }]);
+    await expect(api.createRoot(rootId, 'Research', 'folder')).resolves.toMatchObject({ id: rootId });
+    await expect(api.renameRoot(rootId, 'Renamed')).resolves.toMatchObject({ name: 'Renamed' });
+    await expect(api.trashRoot(rootId)).resolves.toBeUndefined();
+    await expect(api.restoreRoot(rootId)).resolves.toBeUndefined();
+    await expect(api.listRootTrash()).resolves.toHaveLength(1);
+    await expect(api.listPlacements()).resolves.toEqual([{ rootId, path: '' }]);
+    await expect(api.putPlacement(rootId, '')).resolves.toBeUndefined();
+    await expect(api.deletePlacement(rootId)).resolves.toBeUndefined();
+    await expect(api.getAccountFeed(7)).resolves.toEqual({ events: [], cursor: 9, reset: false });
+
+    expect(calls.map(({ method, url, body }) => [method, new URL(url).pathname + new URL(url).search, body]))
+      .toEqual([
+        ['GET', '/v2/roots', undefined],
+        ['POST', '/v2/roots', JSON.stringify({ id: rootId, name: 'Research', kind: 'folder' })],
+        ['PATCH', `/v2/roots/${rootId}`, JSON.stringify({ name: 'Renamed' })],
+        ['POST', `/v2/roots/${rootId}/trash`, undefined],
+        ['POST', `/v2/roots/${rootId}/restore`, undefined],
+        ['GET', '/v2/roots/trash', undefined],
+        ['GET', '/v2/placements', undefined],
+        ['PUT', `/v2/placements/${rootId}`, JSON.stringify({ path: '' })],
+        ['DELETE', `/v2/placements/${rootId}`, undefined],
+        ['GET', '/v2/account/feed?after=7', undefined],
+      ]);
+    for (const call of calls) {
+      expect(call.headers[CLIENT_REVISION_HEADER]).toBe(String(CLIENT_REVISION));
+    }
+  });
+
+  it('exposes update_required as a distinguishable SyncApiError code', async () => {
+    const api = new SyncApi(async () => response(426, {
+      error: { code: 'update_required', message: 'upgrade', request_id: 'req_1' },
+    }), authSource(), 'https://service.test', 1_000);
+
+    const error = await api.getTree(vaultId).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(SyncApiError);
+    expect(error).toMatchObject({ code: 'update_required' });
   });
 
   it('lists shared vaults only when asked and sends every sharing route exactly', async () => {
@@ -500,7 +656,7 @@ describe('SyncApi', () => {
     await expect(api.listVaults()).rejects.toMatchObject({ kind });
   });
 
-  it('sends every sync route with the API version and typed JSON body', async () => {
+  it('sends every sync route with the API version, client revision and typed JSON body', async () => {
     const requests: Parameters<HttpTransport>[0][] = [];
     const replies = [
       response(200, {
@@ -560,6 +716,7 @@ describe('SyncApi', () => {
     for (const request of requests) {
       expect(request.headers.Authorization).toBe('Bearer access-token-1');
       expect(request.headers['X-Knowledge-Api-Version']).toBe('2');
+      expect(request.headers['X-Akashic-Client-Revision']).toBe('6');
       expect(request.headers.Accept).toBe('application/json');
       if (request.body !== undefined) expect(request.headers['Content-Type']).toBe('application/json');
     }
@@ -600,6 +757,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
+        'X-Akashic-Client-Revision': '6',
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(uploadRequest),
@@ -611,6 +769,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
+        'X-Akashic-Client-Revision': '6',
         'Content-Type': 'application/octet-stream',
         'X-Piece-Sha256': pieceSha256,
       },
@@ -624,6 +783,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
+        'X-Akashic-Client-Revision': '6',
         'Content-Type': 'application/json',
       },
       body: '{}',
@@ -635,6 +795,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/octet-stream',
         'X-Knowledge-Api-Version': '2',
+        'X-Akashic-Client-Revision': '6',
         Range: 'bytes=4-6',
       },
       responseType: 'bytes',
@@ -667,6 +828,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
+        'X-Akashic-Client-Revision': '6',
         'Content-Type': 'image/jpeg',
       },
       body: expect.any(ArrayBuffer),
@@ -679,6 +841,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/octet-stream',
         'X-Knowledge-Api-Version': '2',
+        'X-Akashic-Client-Revision': '6',
       },
       responseType: 'bytes',
     });
@@ -736,6 +899,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
+        'X-Akashic-Client-Revision': '6',
       });
     }
     expect(requests[2]?.headers['Content-Type']).toBe('application/json');

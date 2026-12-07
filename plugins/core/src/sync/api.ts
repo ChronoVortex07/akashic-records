@@ -1,6 +1,8 @@
 import {
   API_VERSION_HEADER,
   CLIENT_API_VERSION,
+  CLIENT_REVISION,
+  CLIENT_REVISION_HEADER,
   parseCapabilitiesV2,
   parseErrorEnvelope,
   safeJson,
@@ -58,7 +60,18 @@ import {
   type VaultsResponse,
   type VersionsResponse,
   type VersionTextResponse,
+  type SyncErrorCode,
 } from './contract';
+import {
+  parseAccountFeedPage,
+  parsePlacementsResponse,
+  parseRootInfo,
+  parseRootsResponse,
+  type AccountFeedPage,
+  type Placement,
+  type RootInfo,
+  type RootKind,
+} from './rootsContract';
 
 export interface AuthSource {
   getAccessToken(baseUrl: string): Promise<string | null>;
@@ -75,13 +88,16 @@ export type SyncApiErrorKind =
   | 'quota_exceeded'
   | 'file_too_large'
   | 'upload_mismatch'
-  | 'conflict';
+  | 'conflict'
+  | SyncErrorCode;
 
 export type SyncApiErrorDetails =
   | { usedBytes: number; quotaBytes: number; owner: string }
   | { maxFileBytes: number };
 
 export class SyncApiError extends Error {
+  readonly code: SyncApiErrorKind;
+
   constructor(
     readonly kind: SyncApiErrorKind,
     message: string,
@@ -89,6 +105,7 @@ export class SyncApiError extends Error {
   ) {
     super(message);
     this.name = 'SyncApiError';
+    this.code = kind;
   }
 }
 
@@ -114,6 +131,51 @@ export class SyncApi {
 
   createVault(id: string, name: string): Promise<CreateVaultResponse> {
     return this.request('/v2/vaults', 'POST', { id, name }, parseCreateVaultResponse);
+  }
+
+  async listRoots(): Promise<RootInfo[]> {
+    return (await this.request('/v2/roots', 'GET', undefined, parseRootsResponse)).roots;
+  }
+
+  createRoot(id: string, name: string, kind: RootKind): Promise<RootInfo> {
+    return this.request('/v2/roots', 'POST', { id, name, kind }, parseRootInfo);
+  }
+
+  renameRoot(id: string, name: string): Promise<RootInfo> {
+    return this.request(`/v2/roots/${segment(id)}`, 'PATCH', { name }, parseRootInfo);
+  }
+
+  trashRoot(id: string): Promise<void> {
+    return this.requestNoContent(`/v2/roots/${segment(id)}/trash`, 'POST');
+  }
+
+  restoreRoot(id: string): Promise<void> {
+    return this.requestNoContent(`/v2/roots/${segment(id)}/restore`, 'POST');
+  }
+
+  async listRootTrash(): Promise<RootInfo[]> {
+    return (await this.request('/v2/roots/trash', 'GET', undefined, parseRootsResponse)).roots;
+  }
+
+  async listPlacements(): Promise<Placement[]> {
+    return (await this.request('/v2/placements', 'GET', undefined, parsePlacementsResponse)).placements;
+  }
+
+  putPlacement(rootId: string, path: string): Promise<void> {
+    return this.requestNoContentWithBody(`/v2/placements/${segment(rootId)}`, 'PUT', { path });
+  }
+
+  deletePlacement(rootId: string): Promise<void> {
+    return this.requestNoContent(`/v2/placements/${segment(rootId)}`, 'DELETE');
+  }
+
+  getAccountFeed(after: number): Promise<AccountFeedPage> {
+    return this.request(
+      `/v2/account/feed?after=${encodeURIComponent(String(after))}`,
+      'GET',
+      undefined,
+      parseAccountFeedPage,
+    );
   }
 
   people(vaultId: string): Promise<PeopleView> {
@@ -394,6 +456,19 @@ export class SyncApi {
     if (response.status !== 204) throw responseError(response);
   }
 
+  private async requestNoContentWithBody(
+    path: string,
+    method: HttpRequest['method'],
+    body: object,
+  ): Promise<void> {
+    const response = await this.authenticatedResponse(path, method, {
+      body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json' },
+      timeoutMs: this.timeoutMs,
+    });
+    if (response.status !== 204) throw responseError(response);
+  }
+
   private async requestWithOptions<T>(
     path: string,
     method: HttpRequest['method'],
@@ -443,6 +518,7 @@ export class SyncApi {
       Authorization: `Bearer ${token}`,
       Accept: options.accept ?? 'application/json',
       [API_VERSION_HEADER]: String(CLIENT_API_VERSION),
+      [CLIENT_REVISION_HEADER]: String(CLIENT_REVISION),
       ...options.headers,
     };
     const request: HttpRequest = {
@@ -518,6 +594,7 @@ function responseError(response: HttpResponse): SyncApiError {
       return apiError('invalid_response');
     }
     if (parsed.value.error.code === 'upload_mismatch') return apiError('upload_mismatch');
+    if (parsed.value.error.code === 'update_required') return apiError('update_required');
   }
   if (response.status === 401) return apiError('auth');
   if (response.status === 404) return apiError('not_found');
@@ -539,6 +616,7 @@ function apiError(kind: SyncApiErrorKind, details?: SyncApiErrorDetails): SyncAp
     file_too_large: 'The file is too large to sync',
     upload_mismatch: 'The uploaded file did not match its expected content',
     conflict: 'The sync request conflicts with the current server state',
+    update_required: 'Update Akashic Records',
   };
   return new SyncApiError(kind, messages[kind], details);
 }
