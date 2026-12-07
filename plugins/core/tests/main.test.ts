@@ -12,6 +12,7 @@ import { FileManager, type FilesApi } from '../src/sync/files';
 import { ByteBudget } from '../src/sync/byteBudget';
 import { sha256Bytes } from '../src/sync/hash';
 import { MemoryVault } from './memoryVault';
+import { migrateLegacyBinding, type RootRecord } from '../src/sync/registry';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
@@ -578,6 +579,67 @@ describe('plugin account wiring', () => {
     expect(app.vault.getAbstractFileByPath('filled.png')).not.toBeNull();
     expect(app.vault.getAbstractFileByPath('user-empty.png')).not.toBeNull();
     expect(await store.fileStates()).toEqual([]);
+    plugin.onunload();
+  });
+
+  it('rebinds a stopped migrated root with a fresh store handle in the same session', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const oldStore = plugin.syncStore;
+    const binding: Binding = {
+      serviceUrl: BASE,
+      vaultId: 'a'.repeat(32),
+      vaultName: 'Migrated root',
+      userId: USER.id,
+      boundAt: 1,
+    };
+    await oldStore.setBinding(binding);
+    const record = await migrateLegacyBinding(
+      plugin.syncRegistry,
+      oldStore,
+      INSTALL_ID,
+      async () => undefined,
+    );
+    if (record === null) throw new Error('Expected a migrated root');
+    const signedIn = {
+      kind: 'signed_in' as const,
+      user: { ...USER, role: 'member' as const },
+      deviceSessionId: '1'.repeat(32),
+      deviceName: 'Linux desktop',
+    };
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue(signedIn);
+    vi.spyOn(SyncEngine.prototype, 'startAll').mockResolvedValueOnce(undefined);
+    await (plugin as unknown as { setSyncState(state: typeof signedIn): Promise<void> }).setSyncState(signedIn);
+    const engine = plugin.syncEngine!;
+    (engine as unknown as { records: Map<string, RootRecord> }).records.set(record.rootId, record);
+
+    await engine.stopRoot(record.rootId, 'stop');
+    expect((await indexedDB.databases()).some(({ name }) => name === record.storeName)).toBe(false);
+    Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: null });
+    const bind = vi.spyOn(engine, 'bind').mockImplementation(async (nextBinding) => {
+      const reopened = await (engine as unknown as {
+        openStore(name: string): Promise<syncStore.LocalStore>;
+      }).openStore(record.storeName);
+      expect(reopened).not.toBe(oldStore);
+      await reopened.setBinding(nextBinding);
+      return { committed: true, connected: true };
+    });
+
+    await expect(plugin.startBinding({
+      target: {
+        kind: 'existing',
+        vault: { id: 'b'.repeat(32), name: 'Replacement root', role: 'owner', ownerName: '' },
+      },
+      plan: {
+        identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+        reservedLocalPaths: [],
+      },
+      localNotePaths: [],
+    }, false, vi.fn())).resolves.toEqual({ connected: true });
+
+    expect(bind).toHaveBeenCalledOnce();
+    expect(plugin.syncStore).not.toBe(oldStore);
+    expect(await plugin.syncStore.getPendingBinding()).toBeNull();
     plugin.onunload();
   });
 

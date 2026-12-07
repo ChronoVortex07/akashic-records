@@ -75,8 +75,10 @@ export default class AkashicRecordsPlugin extends Plugin {
   connection: ConnectionService = new ConnectionService(obsidianTransport);
   sessions!: SessionManager;
   syncEngine: SyncEngine | null = null;
-  syncStore!: LocalStore;
   syncRegistry!: Registry;
+  private syncStoreHandle: LocalStore | null = null;
+  private syncStoreOpening: Promise<LocalStore> | null = null;
+  private syncStoreEpoch = 0;
   private installId!: string;
   private signInFlow!: SignInFlow;
   private disposed = false;
@@ -118,6 +120,16 @@ export default class AkashicRecordsPlugin extends Plugin {
     card: PlaceholderOpenView;
   }>();
 
+  get syncStore(): LocalStore {
+    if (this.syncStoreHandle === null) throw new Error('Local sync storage is not open');
+    return this.syncStoreHandle;
+  }
+
+  set syncStore(store: LocalStore) {
+    this.syncStoreEpoch++;
+    this.syncStoreHandle = store;
+  }
+
   override async onload(): Promise<void> {
     const settings: unknown = await this.loadData();
     if (this.disposed) return;
@@ -133,7 +145,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const syncRegistry = await openRegistry(installId, indexedDB);
     if (this.disposed) {
       syncRegistry.close();
-      syncStore.close();
+      this.dropSyncStore(syncStore);
       return;
     }
     try {
@@ -142,7 +154,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         (path, contents) => adapter.writeText(path, contents));
     } catch (error) {
       syncRegistry.close();
-      syncStore.close();
+      this.dropSyncStore(syncStore);
       throw error;
     }
     this.syncRegistry = syncRegistry;
@@ -331,7 +343,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncEngine = null;
     const stopping = engine?.stop() ?? Promise.resolve();
     const transitions = this.syncTransition;
-    const store = this.syncStore;
+    const store = this.syncStoreHandle;
     const registry = this.syncRegistry;
     void (async () => {
       try {
@@ -598,7 +610,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   async getNotSyncedFiles(): Promise<NotSyncedFile[]> {
-    const records = await this.syncStore.unsyncable();
+    const records = await (await this.openSyncStore()).unsyncable();
     const files = new Map<string, NotSyncedFile>();
     for (const record of records) {
       if (record.reason === 'unsupported-file') continue;
@@ -885,19 +897,20 @@ export default class AkashicRecordsPlugin extends Plugin {
    * entries on disk. Its pending binding was written only after the empty-vault check passed.
    */
   private async sharedSetupResume(vaultId: string, userId: string): Promise<SharedSetupResume | null> {
+    const store = await this.openSyncStore();
     const [persisted, pending] = await Promise.all([
-      this.syncStore.getBinding(),
-      this.syncStore.getPendingBinding(),
+      store.getBinding(),
+      store.getPendingBinding(),
     ]);
     if (
       persisted !== null || pending === null || !isSharedBinding(pending) || pending.vaultId !== vaultId
       || pending.userId !== userId
       || serviceUrlIdentity(pending.serviceUrl) !== serviceUrlIdentity(this.settings.serviceUrl)
     ) return null;
-    const placedIds = new Set((await this.syncStore.bindingJournal()).flatMap((journal) =>
+    const placedIds = new Set((await store.bindingJournal()).flatMap((journal) =>
       journal.vaultId === vaultId && (journal.action === 'server' || journal.action === 'folder')
         && journal.nodeId !== undefined ? [journal.nodeId] : []));
-    const placed = (await this.syncStore.nodes()).filter((node) => placedIds.has(node.id)).map((node) => node.path);
+    const placed = (await store.nodes()).filter((node) => placedIds.has(node.id)).map((node) => node.path);
     return { pending, placed };
   }
 
@@ -914,6 +927,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     let stopSharedVaultMonitor = (): void => undefined;
     let sharedPendingPersisted = false;
     try {
+      const store = await this.openSyncStore();
       const adapter = new ObsidianVaultAdapter(this.app);
       const sharedVault = preview.target.kind === 'existing' && preview.target.vault.role !== 'owner'
         ? preview.target.vault
@@ -953,16 +967,16 @@ export default class AkashicRecordsPlugin extends Plugin {
         });
         await requireEmptySharedVault();
       }
-      const persisted = await this.syncStore.getBinding();
+      const persisted = await store.getBinding();
       if (
         persisted !== null
         && (persisted.userId !== session.user.id ||
           serviceUrlIdentity(persisted.serviceUrl) !== serviceUrlIdentity(this.settings.serviceUrl))
       ) {
-        await this.syncStore.clear();
+        await store.clear();
       }
       const serviceUrl = this.settings.serviceUrl;
-      const pending = await this.syncStore.getPendingBinding();
+      const pending = await store.getPendingBinding();
       const requestedVault = preview.target.kind === 'existing'
         ? { id: preview.target.vault.id as string | null, name: preview.target.vault.name }
         : { id: null, name: preview.target.name };
@@ -994,7 +1008,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         if (adopted !== null) binding.rescueFolderNonce = adopted.nonce;
       }
       if (pending === null || binding !== pending) {
-        await this.syncStore.setPendingBinding(binding);
+        await store.setPendingBinding(binding);
         // A refused resume keeps its progress: cancelling setup is how to discard it.
         sharedPendingPersisted = sharedVault !== null && resume === null;
       }
@@ -1023,7 +1037,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         },
       );
       if (!result.committed) throw new Error('Sync binding was interrupted');
-      await this.syncStore.setPendingBinding(null);
+      await store.setPendingBinding(null);
       this.pendingSyncBinding = null;
       const currentSession = this.sessions.getState();
       if (
@@ -1047,7 +1061,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         sharedPendingPersisted && error instanceof Error
         && error.message === SHARED_VAULT_EMPTY_REFUSAL
       ) {
-        await this.syncStore.setPendingBinding(null);
+        await (await this.openSyncStore()).setPendingBinding(null);
         this.pendingSyncBinding = null;
         this.restartInvitationPolling();
         this.notifySyncUi();
@@ -1070,12 +1084,13 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.closeSyncModals();
     if (this.syncEngine !== null) await this.syncEngine.clearBinding();
     else {
+      const store = await this.openSyncStore();
       const check = () => {
         if (this.disposed || this.syncBinding !== binding) throw new Error('Sync binding changed during turn-off');
       };
-      await resolvePlaceholdersBeforeUnbind(this.syncStore, new ObsidianVaultAdapter(this.app), check);
+      await resolvePlaceholdersBeforeUnbind(store, new ObsidianVaultAdapter(this.app), check);
       check();
-      await this.syncStore.clear();
+      await store.clear();
     }
     this.filesSummaryNoticeShown = false;
     this.syncCacheGeneration++;
@@ -1095,7 +1110,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       'Setup stops on this device. Files already copied stay where they are.',
     );
     if (!confirmed || this.disposed || this.pendingSyncBinding !== pending || this.bindingInFlight) return;
-    await this.syncStore.cancelPendingBinding();
+    await (await this.openSyncStore()).cancelPendingBinding();
     this.pendingSyncBinding = null;
     this.restartInvitationPolling();
     this.notifySyncUi();
@@ -1243,9 +1258,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       ),
       registry: this.syncRegistry,
       openStore: (storeName) => storeName === `akashic-records-sync:${this.installId}`
-        ? Promise.resolve(this.syncStore)
+        ? this.openSyncStore()
         : openLocalStore(storeName, indexedDB),
       deleteStore: deleteLocalStore,
+      onStoreReleased: (storeName) => this.releaseSyncStore(storeName),
       legacyStoreName: `akashic-records-sync:${this.installId}`,
       adapter: new ObsidianVaultAdapter(this.app),
       serviceUrl: this.settings.serviceUrl,
@@ -1297,9 +1313,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       void this.refreshSyncNoteCache(engine);
     });
     this.editorSync.setEngine(engine);
+    const store = await this.openSyncStore();
     const [binding, pendingBinding] = await Promise.all([
-      this.syncStore.getBinding(),
-      this.syncStore.getPendingBinding(),
+      store.getBinding(),
+      store.getPendingBinding(),
     ]);
     if (this.disposed || generation !== this.syncGeneration) {
       this.offSyncStatus?.();
@@ -1431,7 +1448,7 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   private async refreshSyncNoteCache(engine: SyncEngine): Promise<void> {
     const generation = ++this.syncCacheGeneration;
-    const nodes = await this.syncStore.nodes();
+    const nodes = await (await this.openSyncStore()).nodes();
     if (engine !== this.syncEngine || this.disposed || generation !== this.syncCacheGeneration) return;
     this.syncNoteIdsByPath = new Map(nodes
       .filter((node) => node.kind === 'note' || node.kind === 'file')
@@ -1439,6 +1456,43 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncFilePaths = new Set(nodes
       .filter((node) => node.kind === 'file')
       .map((node) => node.path));
+  }
+
+  private async openSyncStore(): Promise<LocalStore> {
+    if (this.syncStoreHandle !== null) return this.syncStoreHandle;
+    if (this.syncStoreOpening !== null) return this.syncStoreOpening;
+    const epoch = this.syncStoreEpoch;
+    const opening = openLocalStore(`akashic-records-sync:${this.installId}`, indexedDB).then((store) => {
+      if (this.disposed || epoch !== this.syncStoreEpoch) {
+        store.close();
+        throw new Error('Local sync storage is no longer active');
+      }
+      if (this.syncStoreHandle !== null) {
+        store.close();
+        return this.syncStoreHandle;
+      }
+      this.syncStoreHandle = store;
+      return store;
+    });
+    this.syncStoreOpening = opening;
+    try {
+      return await opening;
+    } finally {
+      if (this.syncStoreOpening === opening) this.syncStoreOpening = null;
+    }
+  }
+
+  private releaseSyncStore(storeName: string): void {
+    if (storeName !== `akashic-records-sync:${this.installId}`) return;
+    this.syncStoreEpoch++;
+    this.dropSyncStore();
+  }
+
+  private dropSyncStore(expected?: LocalStore): void {
+    if (expected !== undefined && this.syncStoreHandle !== expected) return;
+    const store = this.syncStoreHandle;
+    this.syncStoreHandle = null;
+    store?.close();
   }
 
   private notifySyncUi(): void {

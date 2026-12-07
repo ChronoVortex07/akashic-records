@@ -5,6 +5,16 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 7 fix round 2 (2026-12-08): the migrated-store lifecycle
+mutation was detected and restored. Permanently returning the cached legacy
+store and omitting root-stop invalidation made the same-session replacement
+bind fail on the deleted database's closed connection. The restored focused
+and full gates are recorded in the Task 7 report. No mutation remains.
+
+| Task 7 fix round 2 mutation | Failing regression | Result |
+|---|---|---|
+| Retain the migrated store handle after root deletion and return it from `openStore` | `rebinds a stopped migrated root with a fresh store handle in the same session` | 1 failed: `startBinding` raised IndexedDB `InvalidStateError` on the closed connection |
+
 Milestone 3R-1 Task 7 fix round 1 (2026-12-08): the required live-placement
 mutation was detected and restored. Capturing the placement index and root
 record when the runtime started lost the create queued behind an A→C placement

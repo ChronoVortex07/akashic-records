@@ -47,6 +47,7 @@ export interface SyncEngineDeps {
   registry: Registry;
   openStore: (storeName: string) => Promise<LocalStore>;
   deleteStore?: (storeName: string) => Promise<void>;
+  onStoreReleased?: (storeName: string) => void;
   /** The migrated 0.5 database retained by setup UI until Task 8 removes that UI. */
   legacyStoreName?: string;
   adapter: VaultAdapter;
@@ -83,6 +84,7 @@ export class SyncEngine {
   private readonly registry: Registry;
   private readonly openStore: (storeName: string) => Promise<LocalStore>;
   private readonly deleteStore?: (storeName: string) => Promise<void>;
+  private readonly onStoreReleased: (storeName: string) => void;
   private readonly legacyStoreName?: string;
   private readonly adapter: VaultAdapter;
   private readonly serviceUrl?: string;
@@ -127,6 +129,7 @@ export class SyncEngine {
     this.registry = deps.registry;
     this.openStore = deps.openStore;
     this.deleteStore = deps.deleteStore;
+    this.onStoreReleased = deps.onStoreReleased ?? (() => undefined);
     this.legacyStoreName = deps.legacyStoreName;
     this.adapter = deps.adapter;
     this.serviceUrl = deps.serviceUrl;
@@ -511,6 +514,7 @@ export class SyncEngine {
   }
 
   private async deleteRootStorage(record: RootRecord): Promise<void> {
+    this.onStoreReleased(record.storeName);
     await this.deleteStore?.(record.storeName);
     await this.registry.deleteRoot(record.rootId);
     this.records.delete(record.rootId);
