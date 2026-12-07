@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Akashic menus and prompts</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#5cc8d7}a:hover{color:#8adbe6}
+.ic{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.menu{background:#2b2b2b;border:1px solid #444;border-radius:8px;padding:5px;display:flex;flex-direction:column;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+.mi{display:flex;align-items:center;gap:9px;height:30px;padding:0 10px;border-radius:5px;font-size:13px;color:#dadada}
+.sep{height:1px;background:#3d3d3d;margin:4px 6px}
+.cap{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:#a3a3a3;margin:0}
+.btn{font:inherit;font-size:13px;border-radius:6px;padding:7px 14px;border:1px solid #444;background:#2f2f2f;color:#dadada;cursor:pointer}
+.btnp{background:#5cc8d7;border-color:#5cc8d7;color:#11292d;font-weight:600}
+</style>
+</helmet>
+<div style="width:1200px;height:660px;box-sizing:border-box;padding:36px 40px;background:#1e1e1e;color:#dadada;font-family:Inter, -apple-system, 'Segoe UI', sans-serif;display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:36px">
+
+<section style="display:flex;flex-direction:column;gap:12px">
+<h2 class="cap">Right-click an Akashic folder</h2>
+<div style="font-size:13px;color:#5cc8d7;display:flex;align-items:center;gap:6px"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>Physics 2026</div>
+<div class="menu" role="menu" aria-label="Physics 2026 menu">
+<div class="mi" role="menuitem">New note</div>
+<div class="mi" role="menuitem">Rename…</div>
+<div class="sep"></div>
+<div class="mi" role="menuitem" style="color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="m16 6-4-4-4 4"/><path d="M12 2v13"/></svg>Share…<span style="margin-left:auto;font-size:11px;color:#a3a3a3">3 people</span></div>
+<div class="mi" role="menuitem"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>Copy link</div>
+<div class="sep"></div>
+<div class="mi" role="menuitemradio" aria-checked="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Notes downloaded, files on open</div>
+<div class="mi" role="menuitemradio" aria-checked="false" style="padding-left:34px">Available offline (everything)</div>
+<div class="mi" role="menuitemradio" aria-checked="false" style="padding-left:34px">Online only</div>
+<div class="sep"></div>
+<div class="mi" role="menuitem">Version history</div>
+<div class="mi" role="menuitem">Show transfers</div>
+<div class="sep"></div>
+<div class="mi" role="menuitem" style="color:#f08a7e">Stop syncing (keep a local copy)</div>
+</div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:12px">
+<h2 class="cap">Right-click a normal folder</h2>
+<div style="font-size:13px;color:#a3a3a3;display:flex;align-items:center;gap:6px"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>Daily</div>
+<div class="menu" role="menu" aria-label="Daily menu">
+<div class="mi" role="menuitem">New note</div>
+<div class="mi" role="menuitem">Rename…</div>
+<div class="sep"></div>
+<div class="mi" role="menuitem" style="color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>Make it an Akashic folder</div>
+<div class="mi" role="menuitem" style="color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="m16 6-4-4-4 4"/><path d="M12 2v13"/></svg>Share…</div>
+</div>
+
+<h2 class="cap" style="margin-top:22px">One notice per change of access</h2>
+<div role="status" style="background:#2b2b2b;border:1px solid #444;border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.5;box-shadow:0 8px 24px rgba(0,0,0,.45)">
+Ana made <b style="font-weight:600">Chemistry</b> view-only for you. 2 changes you had not synced were kept in <b style="font-weight:600">Unsynced changes</b>.
+</div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:12px">
+<h2 class="cap">After a drag into a shared folder</h2>
+<div role="dialog" aria-label="Share the moved note?" style="background:#2b2b2b;border:1px solid #444;border-radius:10px;padding:20px;display:flex;flex-direction:column;gap:14px;box-shadow:0 12px 32px rgba(0,0,0,.5)">
+<h3 style="margin:0;font-size:16px;font-weight:600">Share “Scratch” too?</h3>
+<p style="margin:0;font-size:13px;line-height:1.55;color:#cfcfcf">You moved it into <b style="font-weight:600;color:#5cc8d7">Physics 2026</b>, which is shared with:</p>
+<div style="display:flex;flex-direction:column;gap:6px;font-size:13px">
+<div style="display:flex"><span>Ana</span><span style="margin-left:auto;color:#a3a3a3">editor</span></div>
+<div style="display:flex"><span>Ben</span><span style="margin-left:auto;color:#a3a3a3">viewer</span></div>
+<div style="display:flex"><span>Cara</span><span style="margin-left:auto;color:#a3a3a3">editor</span></div>
+</div>
+<div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn">Move back</button><button class="btn btnp">Share and sync</button></div>
+</div>
+</section>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1200,"height":660}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

@@ -260,9 +260,28 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
    R1–R30 are in the SDD ledger `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored;
    archived copy `/srv/dev/archives/akashic-records-m3a-sdd-ledger-20261207.md`).
 
-## Next steps
+## Next steps (2026-12-07, end of session — read this first)
 
-1. **Owner device check for 3A** — test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
+0. **State of the branches** (all local, none pushed): `main` = `d07d193` (= origin, beta `0.5.0-beta.1`);
+   **`m3a1-fixes`** = `6dfa254` (3A.1 device-check fixes, see 0a); **`akashic-folders`** = the redesign design doc + mockups
+   (see 0b) — the worktree is left on this branch.
+   - **0a. 3A.1 fixes → beta `0.5.0-beta.2`**: owner found in the 3A device check (S1/S2/S4/S6 have server evidence; S3's
+     grantee upload and S7's Leave were not exercised): iPad share-dialog email field squeezed; a notice per file on
+     downgrade/removal; Start dead after removal + rejoin (root cause: the empty-vault check counted `.trash` and the
+     plugin's own `Unsynced changes/`). Fixed by a Sonnet subagent + one fix round (ruling F1: the plugin's own leftover
+     rescue folder is ignored and ADOPTED by the new binding; recorded in Obsidian local storage
+     `akashic-records-rescue-folders`); plugin 1,255 passed, e2e 43. Ledger: `.superpowers/sdd/2026-12-07-m3a1-fixes/`
+     (spec, report, progress). **TODO:** an independent review (Codex Sol if the quota allows, else an Opus subagent)
+     of `d07d193..6dfa254`, fix, merge to main, push, `scripts/release.sh --beta 0.5.0-beta.2`, then the owner re-checks
+     the three defects (+ S3 upload, S7 Leave).
+   - **0b. Redesign "Akashic folders and files" (milestone 3R)** — owner brainstorm 2026-12-07; design
+     `docs/superpowers/specs/2026-12-07-akashic-folders-design.md` (approach A: roots; owner rulings and my calls marked
+     inline; builder check done and folded in), mockups `docs/superpowers/specs/2026-12-07-akashic-folders-mockups/`.
+     **Status: awaiting the owner's approval of the design doc.** Owner: implementation runs in a FRESH session. After
+     approval: superpowers:writing-plans for stage **3R-1** (design §9), then subagent-driven execution as before. 3B
+     (links/web reader) comes after the redesign (owner ruling). Owner standing rule: no helper text in any UI.
+1. **Owner device check for 3A** — done 2026-12-07 (owner: "tests pass"; gaps above). Original row text:
+   test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
    iPhone skipped by ruling). Needs the owner plus a second active account (e.g. the `Zedong Lin` member) signed in on
    the other device. Collect server evidence per row (ids, counts, statuses, audit actions only). The SDD workspace
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/` is kept until the check passes (any device-check fix starts

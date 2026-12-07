@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Akashic sync on desktop</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#5cc8d7}a:hover{color:#8adbe6}
+.ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.row{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;border-radius:4px;font-size:13px;color:#dadada}
+.badge{margin-left:auto;display:flex;align-items:center;gap:4px;font-size:11px;color:#a3a3a3}
+.ak{color:#5cc8d7}
+.num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:10px;background:#e8b04b;color:#1e1e1e;font-size:11px;font-weight:700;flex:none}
+.sec{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:#a3a3a3;margin:0}
+.bar{height:6px;border-radius:3px;background:#3a3a3a;overflow:hidden}
+.btn{font:inherit;font-size:12px;border-radius:5px;padding:5px 10px;border:1px solid #444;background:#2f2f2f;color:#dadada;cursor:pointer}
+.btnp{background:#5cc8d7;border-color:#5cc8d7;color:#11292d;font-weight:600}
+.av{width:24px;height:24px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#1e1e1e;border:2px solid #1e1e1e}
+</style>
+</helmet>
+<div style="width:1440px;height:900px;display:flex;flex-direction:column;background:#1e1e1e;color:#dadada;font-family:Inter, -apple-system, 'Segoe UI', sans-serif;overflow:hidden">
+<div style="flex:1;display:flex;min-height:0">
+
+<nav aria-label="Ribbon" style="width:44px;background:#262626;border-right:1px solid #363636;display:flex;flex-direction:column;align-items:center;gap:14px;padding-top:14px;color:#a3a3a3">
+<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+<button aria-label="Open the Akashic panel" style="background:#33454a;border:0;border-radius:6px;padding:6px;color:#5cc8d7;display:flex"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></button>
+</nav>
+
+<aside aria-label="File explorer" style="width:290px;background:#262626;border-right:1px solid #363636;display:flex;flex-direction:column">
+<div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #363636">
+<span class="num">2</span>
+<svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+<div style="display:flex;flex-direction:column;gap:4px;flex:1">
+<span style="font-size:12px">Syncing · 1 download, 1 upload</span>
+<div class="bar"><div style="width:52%;height:100%;background:#5cc8d7"></div></div>
+</div>
+</div>
+<div style="padding:8px 6px;display:flex;flex-direction:column;gap:1px">
+<div class="row"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="color:#a3a3a3"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>Daily<span class="badge">local</span></div>
+<div class="row" style="background:#2f3b3e"><span class="num">3</span><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg><b style="font-weight:600">Physics 2026</b><span class="badge" style="gap:2px;color:#dadada"><button aria-label="New note" style="background:none;border:0;color:inherit;padding:3px;display:flex"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M12 11v6"/><path d="M9 14h6"/></svg></button><button aria-label="New folder" style="background:none;border:0;color:inherit;padding:3px;display:flex"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M12 10v6"/><path d="M9 13h6"/></svg></button><button aria-label="Share" style="background:none;border:0;color:#5cc8d7;padding:3px;display:flex"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="m16 6-4-4-4 4"/><path d="M12 2v13"/></svg></button><button aria-label="More" style="background:none;border:0;color:inherit;padding:3px;display:flex"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></span></div>
+<div class="row" style="padding-left:30px"><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>Lecture 1<span class="badge"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px;color:#7fd49a"><path d="M20 6 9 17l-5-5"/></svg></span></div>
+<div class="row" style="padding-left:30px;background:#353535"><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>Lecture 2<span class="badge"><span class="av" style="width:16px;height:16px;font-size:9px;border-width:1px;background:#f0a6ca">A</span><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px;color:#7fd49a"><path d="M20 6 9 17l-5-5"/></svg></span></div>
+<div class="row" style="padding-left:30px"><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>Lab video.mp4<span class="badge" style="color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>45%</span></div>
+<div class="row" style="padding-left:30px;color:#a3a3a3"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>Problem set.pdf<span class="badge"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>online</span></div>
+<div class="row" style="padding-left:30px"><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>Scan 03.jpg<span class="badge" style="color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px"><path d="M12 21V9"/><path d="m7 14 5-5 5 5"/><path d="M5 3h14"/></svg>80%</span></div>
+<div class="row" style="margin-top:6px"><span class="num">4</span><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><b style="font-weight:600">Shared with me</b></div>
+<div class="row" style="padding-left:30px;height:auto;min-height:34px;background:#2f3b3e;flex-wrap:wrap;gap:6px;padding-top:6px;padding-bottom:6px"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="color:#e8b04b"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>Cara · Biology<span class="badge" style="gap:6px"><button class="btn btnp" style="padding:3px 8px;font-size:11px">Accept</button><button class="btn" style="padding:3px 8px;font-size:11px">Decline</button></span></div>
+<div class="row" style="padding-left:30px"><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>Ana · Chemistry<span class="badge"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>online only</span></div>
+<div class="row" style="padding-left:30px"><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>Ben · Essay draft<span class="badge" style="color:#e8b04b"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>view only</span></div>
+<div class="row" style="margin-top:6px"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="color:#a3a3a3"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>Scratch<span class="badge">local</span></div>
+</div>
+</aside>
+
+<main style="flex:1;display:flex;flex-direction:column;min-width:0">
+<div style="height:40px;display:flex;align-items:center;gap:10px;padding:0 14px;border-bottom:1px solid #363636">
+<span style="font-size:13px;color:#a3a3a3">Physics 2026 /</span><span style="font-size:13px">Lecture 2</span>
+<div style="margin-left:auto;display:flex;align-items:center;gap:10px">
+<span class="num">5</span>
+<div style="display:flex"><span class="av" style="background:#f0a6ca">A</span><span class="av" style="background:#9ec5fe;margin-left:-6px">B</span></div>
+<span style="display:flex;align-items:center;gap:5px;font-size:12px;color:#7fd49a"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="m9 13 2 2 4-4"/></svg>Synced</span>
+<button class="btn btnp" style="display:flex;align-items:center;gap:6px"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="m16 6-4-4-4 4"/><path d="M12 2v13"/></svg>Share</button>
+</div>
+</div>
+<article style="padding:44px 80px;max-width:720px;line-height:1.7;font-size:16px">
+<h1 style="margin:0 0 18px;font-size:30px;font-weight:700">Lecture 2 — Rotational motion</h1>
+<p style="margin:0 0 14px">Angular momentum is conserved when no external torque acts on the system. For a rigid body, L = Iω.</p>
+<p style="margin:0 0 14px">Worked example: a skater pulls her arms in, I drops by a third, so ω rises by half.<span style="display:inline-block;width:2px;height:20px;background:#f0a6ca;vertical-align:middle;margin-left:2px"></span><span style="font-size:11px;background:#f0a6ca;color:#1e1e1e;padding:1px 5px;border-radius:3px;vertical-align:top;font-weight:600">Ana</span></p>
+<p style="margin:0;color:#a3a3a3">![[Lab video.mp4]] — downloading 45%, plays when ready</p>
+</article>
+</main>
+
+<aside aria-label="Akashic panel" style="width:330px;background:#262626;border-left:1px solid #363636;display:flex;flex-direction:column;gap:18px;padding:14px 16px;overflow:hidden">
+<div style="display:flex;align-items:center;gap:8px"><span class="num">6</span><svg class="ic ak" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg><h2 style="margin:0;font-size:15px;font-weight:600">Akashic</h2></div>
+
+<section style="display:flex;flex-direction:column;gap:10px">
+<h3 class="sec">Transfers</h3>
+<div style="display:flex;flex-direction:column;gap:5px">
+<div style="display:flex;font-size:13px"><span>Lab video.mp4</span><span style="margin-left:auto;color:#a3a3a3">↓ 32 of 70 MB</span></div>
+<div class="bar"><div style="width:45%;height:100%;background:#5cc8d7"></div></div>
+</div>
+<div style="display:flex;flex-direction:column;gap:5px">
+<div style="display:flex;font-size:13px"><span>Scan 03.jpg</span><span style="margin-left:auto;color:#a3a3a3">↑ 2.4 of 3 MB</span></div>
+<div class="bar"><div style="width:80%;height:100%;background:#5cc8d7"></div></div>
+</div>
+<div style="display:flex;gap:8px"><button class="btn">Pause all</button><button class="btn">Details</button></div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:8px">
+<h3 class="sec">Invitations</h3>
+<div style="background:#2f2f2f;border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:8px">
+<span style="font-size:13px"><b style="font-weight:600">Cara</b> shared “Biology” with you as editor</span>
+<div style="display:flex;gap:8px"><button class="btn btnp">Accept</button><button class="btn">Decline</button></div>
+</div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:8px">
+<h3 class="sec">People</h3>
+<div style="display:flex;align-items:center;gap:8px;font-size:13px"><span class="av" style="background:#f0a6ca;border-color:#262626">A</span>Ana<span style="margin-left:auto;color:#a3a3a3">in Lecture 2 now</span></div>
+<div style="display:flex;align-items:center;gap:8px;font-size:13px"><span class="av" style="background:#9ec5fe;border-color:#262626">B</span>Ben<span style="margin-left:auto;color:#a3a3a3">2 shares</span></div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:6px">
+<h3 class="sec">Storage</h3>
+<div class="bar"><div style="width:24%;height:100%;background:#8b7cf6"></div></div>
+<span style="font-size:12px;color:#a3a3a3">1.2 GB of 5 GB used</span>
+</section>
+
+<div style="margin:auto -16px -14px;padding:10px 14px;border-top:1px solid #363636;display:flex;align-items:center;gap:9px">
+<span class="av" style="background:#c8b6ff;border-color:#262626">Z</span>
+<div style="display:flex;flex-direction:column;min-width:0;flex:1"><span style="font-size:13px;font-weight:600">Zedong</span><span style="font-size:11px;color:#a3a3a3">iPad</span></div>
+<button aria-label="Devices" class="btn" style="padding:5px;display:flex;border:0;background:none;color:#a3a3a3"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg></button>
+<button aria-label="Akashic settings" class="btn" style="padding:5px;display:flex;border:0;background:none;color:#a3a3a3"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+<button aria-label="Account menu" class="btn" style="padding:5px;display:flex;border:0;background:none;color:#a3a3a3"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button>
+</div>
+</aside>
+</div>
+
+<footer style="height:24px;display:flex;align-items:center;justify-content:flex-end;gap:10px;padding:0 12px;background:#262626;border-top:1px solid #363636;font-size:12px;color:#a3a3a3">
+<span>312 words</span>
+<span class="num" style="width:16px;height:16px;font-size:10px">1</span>
+<span style="display:flex;align-items:center;gap:5px;color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:13px;height:13px"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>Syncing · ↓ 45% · ↑ 80%</span>
+</footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

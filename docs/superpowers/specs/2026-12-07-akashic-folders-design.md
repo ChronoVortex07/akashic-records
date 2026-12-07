@@ -2,8 +2,10 @@
 
 Status: **draft for owner approval** (2026-12-07). Supersedes stage 3C of
 `docs/superpowers/specs/2026-12-05-m3-sharing-design.md` and changes how 3A's whole-vault binding works; 3B (links,
-web reader, web makeover) follows this redesign and builds on it. UI mockups (owner-approved 2026-12-07):
-https://claude.ai/artifact/QrXGYJD43G7VeE38PJonS6 (private to the owner).
+web reader, web makeover) follows this redesign and builds on it. UI mockups (owner-approved 2026-12-07): the canvas
+https://claude.ai/artifact/QrXGYJD43G7VeE38PJonS6 (private to the owner) and its sources in
+`docs/superpowers/specs/2026-12-07-akashic-folders-mockups/` (one HTML file per screen, inline styles; the numbered
+legend is in that folder's README).
 
 ## 1. Intent
 
@@ -92,8 +94,29 @@ The plugin-side work (multi-root mapping, placements, download modes, UI) is the
 - *(my call)* Several Obsidian vaults on one device: each vault records which of your roots it holds; a new vault starts
   empty and offers your roots to add (an "Add from Akashic…" action in the panel). One vault per device is the common case
   and needs no choice.
-- **Stop syncing** (menu) turns an Akashic item back into a local one on this device after a confirmation; it never
-  deletes anything on the server or on other devices. Deleting an Akashic item is a normal delete (server trash, 30 days).
+- *(my call)* Placements are per account (the path of each root). Every Obsidian vault keeps a local list of the roots it
+  holds. The first vault you sign into on a device offers **Add your Akashic folders** (all ticked); after that, new
+  roots — yours, or shares you accept on any device — are added automatically to vaults with "Add new items
+  automatically" on (default on for the first vault on a device, asked for each further vault). Signing into a vault
+  that already has files lists what will arrive first; a name collision keeps both (existing collision rules), never
+  overwrites.
+- *(my call)* **Stop syncing** exists only on a root's top (an Akashic item as placed) and is **per device**: this vault
+  stops holding the root and its files stay behind as local files; the root stays on the server and on your other
+  devices. **Add to this vault** (panel) places it again; files already at that path are reconciled with the collision
+  rules. Making the leftover local folder Akashic again would create a second root, so the plugin offers "Add the
+  existing one" when one of your roots has that name.
+- *(my call)* **Make local** on an item *inside* a root removes it from the server (server trash, 30 days — it leaves your
+  other devices and everyone it is shared with, and the confirmation says so) and keeps its files here as local files.
+  This is how a migrated vault (§8, one root at the top) gains local space.
+- *(my call)* **Deleting**: an ordinary delete inside a root is a server delete (trash, 30 days), as today. The owner
+  deleting a root's top trashes the whole root, nested roots included; its people get one notice; it is restorable from
+  trash. A person deleting the top of a root **shared with them** gets a confirmation and it becomes **Leave** (no server
+  delete; *Leave* / *Move back*). Deleting a folder that contains a nested root is allowed only for the nested root's
+  owner/manager; for anyone else the delete is undone with a notice (fail safe: people granted only the nested root never
+  lose it to someone else's delete).
+- *(my call)* A root's folder may hold placements of other roots (e.g. a friend's share dragged into your Akashic
+  folder) and the plugin-managed `Shared with me/` folder: these are **local mounts** — the containing root never syncs a
+  placed root's contents.
 
 ### 5.3 Sharing
 
@@ -103,6 +126,12 @@ The plugin-side work (multi-root mapping, placements, download modes, UI) is the
 - **Access flows down** (Drive): a person with a role on a root has at least that role on every root nested inside it.
   A nested root can add people or raise a role; it cannot lower an inherited role.
 - Sharing a **sub-folder or single file** inside a root splits it into a nested root (§6.2); on screen nothing moves.
+  Nested roots always have the same owner as their parent (owner ruling 2026-12-07, below).
+- **Sharing a single note (owner ruling 2026-12-07):** the Share dialog lists the files the note embeds, all ticked
+  ("Also share 3 images it uses"); files embedded later are offered the next time Share is opened. The recipient sees the
+  note with its embeds rendering. An embedded file is visible only to the people the owner ticked it for. How the note
+  and its embedded files are represented (e.g. one single-file nested root per embedded file with the same grants, placed
+  beside the note for the recipient so `![[name]]` resolves) is the builder's call.
 - Accepting a share places it under **`Shared with me/<owner> · <item>`** first; from there the person can move it
   anywhere in their vault (§5.4). *(my call: the folder name; Drive's "Shared with me" is the model.)*
 - Invitations show in the Akashic panel **and in the file explorer** under `Shared with me` (desktop and mobile) with
@@ -116,6 +145,7 @@ The plugin-side work (multi-root mapping, placements, download modes, UI) is the
 | Within one root | A normal move for everyone who sees the root (editors may reorganise inside a shared folder, as in Drive). |
 | Local → into an Akashic folder | The item becomes Akashic in that root. If the root is shared: **"Share ‘X’ too?"** with the root's people listed → *Share and sync* / *Move back*. |
 | Akashic → out to a local folder (your own item) | It stays Akashic and keeps syncing (it becomes its own root, placed there). If people would lose access: **"Ana and Ben lose access"** → *Continue* / *Keep sharing with them* (the new root keeps those grants) / *Move back*. |
+| Your own item into **someone else's** Akashic folder (owner ruling 2026-12-07) | **It becomes theirs**: "This becomes part of Ana's folder — her storage; you keep access while you have access to the folder" → *Move* / *Make a copy there* / *Move back*. Its history moves with it; its file bytes are re-referenced in the new owner's storage (de-duplication stays per owner; never a cross-owner hash hand-off). |
 | Between Akashic folders with the same people | No prompt. |
 | Between Akashic folders with different people | A prompt listing who gains and who loses access → *Move* / *Move back*. |
 | **Someone else's item dragged out of their shared folder** | **Moves back** with **"Make my own copy here"** (owner ruling B): the copy is a new local file (or Akashic, if dropped into one of your Akashic folders). |
@@ -132,11 +162,15 @@ the same rule to 0.5).
 
 ### 5.6 What downloads when (owner ruling C)
 
-Each Akashic folder has a download mode, set from its menu, inherited by what is inside it unless changed:
+Each Akashic folder has a download mode, set from its menu, inherited by what is inside it unless changed. **The mode is
+per device** (stored locally; owner ruling 2026-12-07): **desktop defaults to Available offline** (as today), **phones and
+tablets default to Notes downloaded, files on open**; any folder can be switched on any device.
 
-- **Notes downloaded, files on open** (default for every root, yours and shared): note text always downloads, so search,
-  backlinks, graph and tags work; other files (images, video, PDFs…) are placeholders until opened or embedded on screen.
-- **Available offline**: everything downloads.
+- **Notes downloaded, files on open** (mobile default): note text always downloads, so search, backlinks, graph and tags
+  work; other files (images, video, PDFs…) are placeholders until opened or embedded on screen.
+- **Available offline** (desktop default): everything downloads. On desktop, switching a folder to files-on-open or
+  online-only brings placeholders to desktop for that folder only (2B.1's placeholders are mobile-only today; the
+  builder extends them where a desktop folder opts in).
 - **Online only**: notes are placeholders too. Opening a note downloads it and then the notes and files it embeds or
   links to directly (one level), so the page renders and its links open quickly. *(my call: one level.)*
 
@@ -158,7 +192,9 @@ shared byte budget (2B.2) and can be paused. The first sync of a large root send
 - Rename the concept, keep the data: today's `vaults` rows are roots; each gets `kind` (`folder` | `file`) and an optional
   `parent_root_id` + `mount_node_id` (the folder in the parent root where it sits). Grants (`vault_shares`) apply per root.
   Every policy call site keeps working per root; the policy adds inheritance: effective role on a root = the highest of
-  its own grants and its parent chain's (owner of the chain's top always owner). Depth is bounded *(my call: 8)*.
+  its own grants and its parent chain's; a nested root always has its parent's owner (§5.3, §5.4). Depth is bounded
+  *(my call: 8)*. Deleting a root (owner only) is new: root-level trash, restore and purge, with feed events and kicks
+  for everyone who could reach it (§5.2 Deleting).
 - A root's tree, Yjs documents, versions, trash, uploads, blobs/dedupe and quota stay per root and per owner, as today.
 - **Feed**: still per root with its own sequence. A parent root's feed shows a nested root only as its mount node
   (name + `root_id`), never its contents. A person who can reach a nested root only through the parent subscribes to
