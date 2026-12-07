@@ -14,7 +14,7 @@ import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engi
 import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
-import { RoleGate } from '../src/sync/roleGate';
+import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
 import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
 import { TreeSync } from '../src/sync/tree';
@@ -94,7 +94,8 @@ describe('SyncEngine lifecycle', () => {
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
     const apply = vi.spyOn(f.api, 'applyOps');
     await f.engine.start(shared);
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     const texts = await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))));
     expect(texts).toEqual(expect.arrayContaining(['offline note', 'offline creation', 'local attachment']));
     expect(await f.vault.readText('Note.md')).toBe('hello');
@@ -157,6 +158,42 @@ describe('SyncEngine lifecycle', () => {
     const shown = messages.slice(noticeStart);
     expect(shown).toHaveLength(1);
     expect(shown[0]).toMatch(/view-only/);
+  });
+
+  it('batches deferred admissions that rescue after the role flips but before old work drains', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const gate = f.engine.roleGate!;
+    const admit = gate.admit.bind(gate);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    let blocked = true;
+    vi.spyOn(gate, 'admit').mockImplementation(async (change) => {
+      if (blocked) {
+        blocked = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return admit(change);
+    });
+    await f.vault.writeBinary('A.bin', new TextEncoder().encode('a'));
+    await f.vault.writeBinary('B.bin', new TextEncoder().encode('b'));
+    await f.vault.writeBinary('C.bin', new TextEncoder().encode('c'));
+    await entered.promise;
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const noticeStart = messages.length;
+    f.api.listVaults = async () => ({ vaults: [{
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+    }] });
+
+    await f.engine.accessMonitor!.check('kick');
+    release.resolve();
+    await f.engine.accessSettled;
+
+    const shown = messages.slice(noticeStart);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatch(/view-only/);
+    expect(shown[0]).toMatch(/3 .*Unsynced changes/);
   });
 
   it('removal with many unsynced files shows only the access-lost notice', async () => {
@@ -267,7 +304,8 @@ describe('SyncEngine lifecycle', () => {
     expect(listing).toHaveBeenCalledOnce();
     expect(feed).not.toHaveBeenCalled();
     expect(operations).not.toHaveBeenCalled();
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file');
+    const copies = (await f.vault.list()).filter((entry) =>
+      entry.kind === 'file' && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
     expect(await f.vault.readText(copies[0]!.path)).toBe('offline private edit');
     expect(f.engine.getStatus().state).toBe('off');
@@ -314,7 +352,8 @@ describe('SyncEngine lifecycle', () => {
     f.feedSockets.at(-1)!.serverClose(4401);
     await waitFor(() => f.engine.roleGate?.role() === 'viewer', 'downgrade was not read');
     await f.engine.accessSettled;
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     const texts = await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))));
     expect(texts).toContain('hello private first');
     expect(texts).toContain('second private second');
@@ -373,7 +412,8 @@ describe('SyncEngine lifecycle', () => {
     await f.engine.accessSettled;
     expect(f.api.startUpload).toHaveBeenCalledOnce();
     expect(f.engine.getStatus().state).toBe('off');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && entry.path.startsWith('Unsynced changes/'));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && entry.path.startsWith('Unsynced changes/') && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))))).toContain('local attachment');
   });
 
@@ -391,9 +431,46 @@ describe('SyncEngine lifecycle', () => {
     await f.engine.start((await f.store.getBinding())!);
     expect((await f.store.getBinding())?.accessReset).toBeUndefined();
     expect(await f.vault.readText('Note.md')).toBe('hello');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('interrupted private edit');
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+  });
+
+  it('a downgrade notice claimed before failed recovery is not repeated after restart', async () => {
+    const f = await makeFixture();
+    const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Note.md', 'private edit');
+    f.api.listVaults = async () => ({ vaults: [{
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+    }] });
+    vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('tree unavailable'));
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+
+    await expect(f.engine.start(shared)).rejects.toThrow('tree unavailable');
+    expect((await f.store.getBinding())?.accessNoticeClaimed).toBe(true);
+    expect(messages.slice(before).filter((message) => message.includes('is now view-only'))).toHaveLength(1);
+    await f.engine.stop();
+
+    const store = await f.reopenStore();
+    const restarted = new SyncEngine({
+      api: f.api,
+      store,
+      adapter: f.vault,
+      deviceName: 'Laptop',
+      deviceSessionId: SESSION_ID,
+      clock: new FakeClock(),
+      openFeedSocket: () => new FeedSocket(),
+      createThumbnailRenderer: () => ({ render: async () => null }),
+    });
+    runningEngines.push(restarted);
+    await restarted.start((await store.getBinding())!);
+
+    expect(messages.slice(before).filter((message) => message.includes('is now view-only'))).toHaveLength(1);
+    expect((await store.getBinding())?.accessReset).toBeUndefined();
+    expect((await store.getBinding())?.accessNoticeClaimed).toBeUndefined();
   });
 
   it('interrupted access loss resumes trash and unbinding without a second loss notice', async () => {
@@ -420,7 +497,7 @@ describe('SyncEngine lifecycle', () => {
   ] as const)('a new engine resumes interrupted access loss without repeating the notice (%s, %s)', async (reason, failure) => {
     const f = await makeFixture();
     await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
-    await f.vault.writeText('Unsynced changes/keep.md', 'private rescue');
+    const kept = await f.engine.roleGate!.rescue('keep.md', 'private rescue');
     const cached = new Y.Doc();
     cached.getText('content').insert(0, 'interrupted private edit');
     await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(cached));
@@ -453,8 +530,9 @@ describe('SyncEngine lifecycle', () => {
     await restarted.accessMonitor!.check('refusal');
     expect(await store.getBinding()).toBeNull();
     expect(await f.vault.pathExists('Note.md')).toBe(false);
-    expect(await f.vault.readText('Unsynced changes/keep.md')).toBe('private rescue');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file');
+    expect(await f.vault.readText(kept)).toBe('private rescue');
+    const copies = (await f.vault.list()).filter((entry) =>
+      entry.kind === 'file' && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
     expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('interrupted private edit');
     expect(restarted.getStatus().state).toBe('off');
@@ -571,7 +649,8 @@ describe('SyncEngine lifecycle', () => {
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect(f.api.putContentThumbnail).not.toHaveBeenCalled();
     expect(f.api.putVersionThumbnail).not.toHaveBeenCalled();
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(2);
     expect((await f.store.getBinding())?.rescueFolder).toBe('Unsynced changes');
   });
@@ -609,7 +688,8 @@ describe('SyncEngine lifecycle', () => {
     expect(changed).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect(f.api.downloadRange).toHaveBeenCalledTimes(3);
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect((await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))))).sort())
       .toEqual(['private modification', 'private recreation']);
   });
@@ -653,7 +733,8 @@ describe('SyncEngine lifecycle', () => {
     expect(f.engine.ydoc(NOTE_ID)!.getText('content').toString()).toBe('hello');
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
     expect(await f.vault.readText('Note.md')).toBe('hello');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(1);
     expect(await f.vault.readText(copies[0]!.path)).toBe('private creation');
   });
@@ -678,7 +759,8 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeText('Offline.md', 'private offline note');
     await f.engine.start({ ...binding(f.server), role: 'viewer' });
     expect(await f.vault.pathExists('Offline.md')).toBe(false);
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(1);
     expect(await f.vault.readText(copies[0]!.path)).toBe('private offline note');
   });
@@ -695,7 +777,8 @@ describe('SyncEngine lifecycle', () => {
     expect(f.engine.roleGate!.rescueFolder()).toBe('Unsynced changes (Akashic)');
     expect(await f.vault.pathExists('Unsynced changes')).toBe(true);
     expect((await f.store.nodes()).find((node) => node.id === FILE_ID)?.path).toBe('Unsynced changes');
-    expect((await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path)))
+    expect((await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`)))
       .toHaveLength(1);
   });
   // Final review C1: the remote create replaced a note created after the tree's directory inventory.
@@ -728,7 +811,8 @@ describe('SyncEngine lifecycle', () => {
     await waitForAsync(async () => await f.vault.pathExists('Other.md')
       && await f.vault.readText('Other.md') === 'shared other', 'shared note was not created');
     expect(raced).toBe(true);
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('private racing note');
     expect(f.server.liveText(other) ?? f.server.kapi.text(other)).toBe('shared other');
   });
@@ -777,7 +861,8 @@ describe('SyncEngine lifecycle', () => {
     await waitForAsync(async () => new TextDecoder().decode(f.vault.binary('scan.pdf') ?? new Uint8Array()) === 'shared file',
       'shared attachment was not restored');
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     const rescued = await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))));
     expect(rescued).toEqual(expect.arrayContaining(['private viewer edit', 'private attachment edit', 'private new file']));
     expect(rescued).not.toContain('hello'); // The cached server text is not copied again.
@@ -807,7 +892,8 @@ describe('SyncEngine lifecycle', () => {
     await f.engine.accessSettled;
     await waitForAsync(async () => await f.vault.readText('Note.md') === 'hello', 'shared note was not restored');
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.engine.roleGate!.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('private racing edit');
     expect(f.engine.isReadOnly('Note.md')).toBe(false);
   });
@@ -827,7 +913,8 @@ describe('SyncEngine lifecycle', () => {
     const selected = { ...binding(f.server), role: 'viewer' as const, ownerName: 'Alex', rescueFolder: 'Unsynced changes' };
     await expect(f.engine.bind(selected, plan, vi.fn())).resolves.toMatchObject({ committed: true });
     await waitForAsync(async () => await f.vault.readText('Note.md') === 'hello', 'shared note was not restored');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && entry.path.startsWith('Unsynced changes/'));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && entry.path.startsWith('Unsynced changes/') && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('edited during the interruption');
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
     expect(operations).not.toHaveBeenCalled();

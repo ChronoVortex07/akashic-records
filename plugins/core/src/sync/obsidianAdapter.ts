@@ -126,6 +126,24 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     }
   }
 
+  async createFolderExclusive(path: string): Promise<boolean> {
+    const parts = checkedSegments(path);
+    if (this.app.vault.getAbstractFileByPath(path) !== null || await this.app.vault.adapter.exists(path)) return false;
+    const name = parts.pop()!;
+    const parent = parts.join('/');
+    if (parent !== '') await this.createFolder(parent);
+    const target = parent === '' ? name : `${parent}/${name}`;
+    try {
+      await this.app.vault.createFolder(target);
+      return true;
+    } catch (error) {
+      if (this.app.vault.getAbstractFileByPath(target) !== null || await this.app.vault.adapter.exists(target)) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
   async rename(from: string, to: string): Promise<void> {
     checkedSegments(from);
     checkedSegments(to);

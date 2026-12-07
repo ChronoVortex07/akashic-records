@@ -5,6 +5,20 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+3A.1 fix round 2 (2026-12-07): all five review-finding mutations were detected and restored.
+The final plugin gate passed 1,403 JavaScript tests (shared 55, sync-server 84, plugin
+1,264; 43 live-service tests skipped). The one permitted e2e run passed 42/43; its sole
+failure counted the new `.akashic-rescue` marker as rescued content, and that assertion was
+corrected without an e2e rerun per the working rule.
+
+| Round 2 mutation | Failing regression(s) | Result |
+|---|---|---|
+| I1: adopt a recorded rescue name without a unique entry and matching marker nonce | recreated-folder, nonce-mismatch and case-ambiguous rescue regressions | 3 failed, 5 passed; 66 skipped |
+| I2: omit the synchronous access-change batch start | `batches deferred admissions that rescue after the role flips but before old work drains` | 1 failed; 115 skipped |
+| I3: ignore the durable role-change notice claim on recovery | `a downgrade notice claimed before failed recovery is not repeated after restart` | 1 failed; 115 skipped |
+| M1: let the race monitor count changes inside the adopted rescue root | `a note created inside the adopted rescue folder during setup does not refuse Start` | 1 failed; 73 skipped |
+| M2: delete the share email's `flex` and `width` declarations | `gives the email field its own full-width row above the role picker and Invite button` | 1 failed; 11 skipped |
+
 Milestone 3A final-review P2b (2026-12-07): B3, B4/D1, D4, A4/D5, D6, D7, R28, the C1
 tracked-node test gap and R30 each have a regression that failed before its fix (or, for C1
 and R30, against a mutation restoring the unsafe behaviour). The final

@@ -20,6 +20,7 @@ import { inventoryLocalNotes, planBinding } from '../../src/sync/binding';
 import { SyncApi } from '../../src/sync/api';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
+import { RESCUE_MARKER } from '../../src/sync/roleGate';
 import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
 import { MemoryVault } from '../memoryVault';
 import {
@@ -294,7 +295,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(docText(requireDoc(ownerShared, sharedNoteId))).not.toContain(LATE_EDIT);
 
     const rescueFiles = (await friendShared.vault.list()).filter(({ path, kind }) =>
-      kind === 'file' && path.startsWith('Unsynced changes/'));
+      kind === 'file' && path.startsWith('Unsynced changes/') && !path.endsWith(`/${RESCUE_MARKER}`));
     expect(rescueFiles).toHaveLength(1);
     expect(await friendShared.vault.readText(rescueFiles[0]!.path)).toContain(LATE_EDIT);
     expect(await friendShared.vault.readText(SHARED_PATH)).toBe(sharedAcceptedText);
@@ -328,7 +329,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(await friendShared.vault.stat(SHARED_PATH)).toBeNull();
     expect(friendShared.vault.calls).toContainEqual({ method: 'trash', path: SHARED_PATH });
     const rescueFiles = (await friendShared.vault.list()).filter(({ path, kind }) =>
-      kind === 'file' && path.startsWith('Unsynced changes/'));
+      kind === 'file' && path.startsWith('Unsynced changes/') && !path.endsWith(`/${RESCUE_MARKER}`));
     expect(rescueFiles.length).toBeGreaterThanOrEqual(1);
     const rescuedTexts = await Promise.all(rescueFiles.map(({ path }) => friendShared.vault.readText(path)));
     expect(rescuedTexts.some((text) => text.includes(LATE_EDIT))).toBe(true);

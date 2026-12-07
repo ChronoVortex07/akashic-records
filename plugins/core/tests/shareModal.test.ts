@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { Modal, Notice, Vault, type App, type PluginManifest } from 'obsidian';
@@ -131,6 +133,10 @@ describe('share modal', () => {
     const email = invite.controls[0] as unknown as { inputEl: FakeEl };
     expect(invite.settingEl.cls.split(' ')).toContain('akashic-share-invite');
     expect(email.inputEl.cls.split(' ')).toContain('akashic-share-email');
+    const stylesheet = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+    expect(stylesheet).toMatch(/\.akashic-share-invite \.setting-item-control\s*\{[^}]*flex-wrap:\s*wrap;/s);
+    expect(stylesheet).toMatch(/\.akashic-share-invite \.akashic-share-email\s*\{[^}]*flex:\s*1 1 100%;/s);
+    expect(stylesheet).toMatch(/\.akashic-share-invite \.akashic-share-email\s*\{[^}]*width:\s*100%;/s);
   });
 
   it('gives the owner row no role or remove controls', async () => {

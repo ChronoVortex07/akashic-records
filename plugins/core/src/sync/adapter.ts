@@ -33,6 +33,8 @@ export interface VaultAdapter {
   /** Atomically replaces an existing file from its current text. */
   processText(path: string, fn: (current: string) => string): Promise<void>;
   createFolder(path: string): Promise<void>;
+  /** Creates exactly this folder only when its path is unoccupied. */
+  createFolderExclusive(path: string): Promise<boolean>;
   rename(from: string, to: string): Promise<void>;
   trash(path: string): Promise<void>;
   stat(path: string): Promise<{ mtime: number; size: number } | null>;

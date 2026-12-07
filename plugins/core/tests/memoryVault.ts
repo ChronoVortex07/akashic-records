@@ -191,6 +191,15 @@ export class MemoryVault implements VaultAdapter {
     this.entries.set(path, { path, kind: 'folder', mtime: 0, size: 0 });
   }
 
+  async createFolderExclusive(path: string): Promise<boolean> {
+    this.calls.push({ method: 'createFolder', path });
+    if (this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path)) return false;
+    this.addParents(`${path}/child`);
+    this.entries.set(path, { path, kind: 'folder', mtime: 0, size: 0 });
+    this.emit({ type: 'create', path, kind: 'folder' });
+    return true;
+  }
+
   async rename(from: string, to: string): Promise<void> {
     this.calls.push({ method: 'rename', from, to });
     const source = this.entries.get(from);

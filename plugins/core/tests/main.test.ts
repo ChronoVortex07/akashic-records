@@ -22,6 +22,8 @@ import { FakeEl, Setting } from './stubs/obsidian';
 import { BASE, FakeClock, deferred, flush } from './helpers';
 
 const INSTALL_ID = '0123456789abcdef';
+const RESCUE_NONCE = 'a'.repeat(32);
+const RESCUE_MARKER = '.akashic-rescue';
 const PENDING_STATE = 's'.repeat(32);
 const USER = {
   id: '22222222222222222222222222222222',
@@ -914,7 +916,7 @@ describe('plugin account wiring', () => {
   // 3A.1 defect 3: after removal the vault holds Obsidian's `.trash` (where the plugin itself sent the
   // shared files) and perhaps the rescue folder. The empty-vault rule must not count the first, and
   // must name the second instead of leaving a dead Start button.
-  async function removedSharedVault(rootFolders: string[], loose: string[] = [], recorded: string[] = []) {
+  async function removedSharedVault(rootFolders: string[], loose: string[] = [], recorded: unknown[] = []) {
     const { app, plugin } = setup();
     app.loadLocalStorage.mockImplementation(((key: string) =>
       key === 'akashic-records-rescue-folders' ? JSON.stringify(recorded) : INSTALL_ID) as unknown as () => string | null);
@@ -952,9 +954,69 @@ describe('plugin account wiring', () => {
     f.store.close();
   });
 
-  it('adopts the rescue folder this plugin made for the removed share and never uploads its content', async () => {
-    const f = await removedSharedVault(['.trash', 'Unsynced changes'], [], ['Unsynced changes']);
+  it('does not record a rescue folder merely because a shared binding chose its name', async () => {
+    const f = await removedSharedVault([]);
+    const preview = await f.plugin.previewBinding(f.target);
+    const bind = vi.fn(async () => ({ committed: true, connected: true }));
+    Object.assign(f.plugin as unknown as Record<string, unknown>, {
+      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
+    });
+
+    await f.plugin.startBinding(preview, false, vi.fn());
+
+    expect(f.app.saveLocalStorage.mock.calls
+      .filter(([key]) => key === 'akashic-records-rescue-folders')).toEqual([]);
+    f.store.close();
+  });
+
+  it('a deleted rescue folder recreated by the user with a note blocks the shared binding', async () => {
+    const f = await removedSharedVault(['Unsynced changes'], ['Unsynced changes'], [
+      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
+    ]);
+    await f.app.vault.create('Unsynced changes/Private.md', 'ordinary user note');
+
+    const preview = await f.plugin.previewBinding(f.target);
+
+    expect(preview.sharedVaultEmpty).toBe(false);
+    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
+    f.store.close();
+  });
+
+  it('a rescue folder whose marker nonce does not match its record blocks the shared binding', async () => {
+    const f = await removedSharedVault(['Unsynced changes'], [], [
+      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
+    ]);
     await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, 'b'.repeat(32));
+
+    const preview = await f.plugin.previewBinding(f.target);
+
+    expect(preview.sharedVaultEmpty).toBe(false);
+    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
+    f.store.close();
+  });
+
+  it('case-ambiguous rescue folder twins block the shared binding and are both named', async () => {
+    const f = await removedSharedVault(['Unsynced changes', 'UNSYNCED CHANGES'], [], [
+      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
+    ]);
+    await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
+    await f.app.vault.createFolder('UNSYNCED CHANGES');
+
+    const preview = await f.plugin.previewBinding(f.target);
+
+    expect(preview.sharedVaultEmpty).toBe(false);
+    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes', 'UNSYNCED CHANGES']);
+    f.store.close();
+  });
+
+  it('adopts the rescue folder this plugin made for the removed share and never uploads its content', async () => {
+    const f = await removedSharedVault(['.trash', 'Unsynced changes'], [], [
+      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
+    ]);
+    await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
     await f.app.vault.create('Unsynced changes/Note (2026-12-06 14-05).md', 'rescued edit');
     const preview = await f.plugin.previewBinding(f.target);
     expect(preview.sharedVaultEmpty).toBe(true);
@@ -970,7 +1032,45 @@ describe('plugin account wiring', () => {
     await f.plugin.startBinding(preview, false, vi.fn());
     const [binding, plan] = bind.mock.calls[0] as unknown as [Binding, BindingPlan];
     expect(binding.rescueFolder).toBe('Unsynced changes');
+    expect(binding.rescueFolderNonce).toBe(RESCUE_NONCE);
     expect(JSON.stringify(plan)).not.toContain('Unsynced changes');
+    expect(JSON.stringify(plan)).not.toContain(RESCUE_MARKER);
+    f.store.close();
+  });
+
+  it('a note created inside the adopted rescue folder during setup does not refuse Start', async () => {
+    const f = await removedSharedVault(['Unsynced changes'], [], [
+      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
+    ]);
+    await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
+    const setupAwait = deferred<void>();
+    const continueSetup = deferred<void>();
+    const bind = vi.fn(async (
+      _binding: Binding,
+      _plan: BindingPlan,
+      _onProgress: unknown,
+      beforeApply?: () => Promise<void>,
+    ) => {
+      setupAwait.resolve();
+      await continueSetup.promise;
+      await beforeApply?.();
+      return { committed: true, connected: true };
+    });
+    Object.assign(f.plugin as unknown as Record<string, unknown>, {
+      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
+    });
+
+    const starting = f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn());
+    await setupAwait.promise;
+    await f.app.vault.createBinary(
+      'Unsynced changes/Late rescue.md',
+      new TextEncoder().encode('kept locally').buffer,
+    );
+    continueSetup.resolve();
+
+    await expect(starting).resolves.toEqual({ connected: true });
+    expect(bind).toHaveBeenCalledOnce();
     f.store.close();
   });
 

@@ -80,6 +80,8 @@ export interface OpenNotesSource {
 export interface SyncEngineDeps {
   /** Called once access is gone; `rescueFolder` is the vault's local-only rescue folder, which stays on disk. */
   onAccessLost?: (rescueFolder?: string) => void;
+  /** Called only after the engine created a rescue root and wrote its nonce marker. */
+  onRescueFolderReady?: (path: string, nonce: string) => void;
   api: SyncEngineApi;
   store: LocalStore;
   adapter: VaultAdapter;
@@ -104,6 +106,7 @@ export class SyncEngine {
   /** Completion of rescue/reconnect/unbinding, separate from the monitor's decision. */
   accessSettled: Promise<void> = Promise.resolve();
   private readonly onAccessLost: (rescueFolder?: string) => void;
+  private readonly onRescueFolderReady: (path: string, nonce: string) => void;
   private restoreAfterAccessChange = false;
   private readonly pendingAccessSnapshots = new Map<string, string>();
   /** Rescues counted during the access change being settled; null outside one. */
@@ -170,6 +173,7 @@ export class SyncEngine {
 
   constructor(deps: SyncEngineDeps) {
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
+    this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
     this.api = deps.api;
     this.store = deps.store;
     this.adapter = deps.adapter;
@@ -498,6 +502,8 @@ export class SyncEngine {
 
   private changeAccess(binding: Binding, gate: RoleGate, message?: string): void {
     if (message !== undefined) gate.setRole('viewer');
+    // Cover admissions already in flight before any producer is quiesced.
+    gate.beginBatch();
     this.binding = { ...binding };
     const monitor = this.accessMonitor;
     for (const [id, text] of this.docs?.accessSnapshots() ?? []) this.pendingAccessSnapshots.set(id, text);
@@ -509,10 +515,19 @@ export class SyncEngine {
     this.quiesceComponents();
     this.setState('starting');
     this.accessSettled = this.enqueueLifecycle(async () => {
-      // One notice per access change: rescues made while it settles are counted, then reported once.
       this.accessRescued = 0;
       try {
-        await this.settleAccess(binding, gate, message, snapshots, live, generation, monitor);
+        let announce = false;
+        try {
+          announce = await this.settleAccess(binding, gate, message, snapshots, live, generation, monitor);
+        } finally {
+          // The matching end is lifecycle-wide: drain and rescue failures cannot leak batching.
+          this.accessRescued = (this.accessRescued ?? 0) + gate.endBatch();
+        }
+        if (announce && generation === this.generation) {
+          await this.announceAccessChange(gate, binding);
+          await this.completeAccessReset(binding);
+        }
       } finally {
         this.accessRescued = null;
       }
@@ -533,29 +548,29 @@ export class SyncEngine {
     live: Set<string>,
     generation: number,
     monitor: AccessMonitor | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     await monitor?.check('feed');
     await this.stopComponents();
     await this.drainRetiredFiles();
-    if (generation !== this.generation) return;
+    if (generation !== this.generation) return false;
     if (message !== undefined && !binding.accessLossNotified) {
       // Claim the notice before displaying it, independently of retryable rescue/trash.
       // A failed write leaves it unclaimed so recovery can still notify once.
       await this.store.setBinding({ ...binding, accessLossNotified: true });
       binding.accessLossNotified = true;
-      if (generation !== this.generation) return;
+      if (generation !== this.generation) return false;
       this.binding = { ...binding };
       new Notice(message);
     }
     if (message !== undefined || gate.role() === 'viewer') {
       this.accessRescued = (this.accessRescued ?? 0) + await this.rescueAccessEdits(gate, snapshots);
     }
-    if (generation !== this.generation) return;
+    if (generation !== this.generation) return false;
     if (message !== undefined) {
       // The same trash routine as remote deletion; no permanent deletion or session change.
       await trashSyncedEntries(gate.adapter, (await this.store.nodes())
         .filter((node) => !gate.isRescuePath(node.path)));
-      if (generation !== this.generation) return;
+      if (generation !== this.generation) return false;
       await this.store.clear();
       const rescueFolder = gate.rescueFolder();
       this.binding = null;
@@ -563,31 +578,47 @@ export class SyncEngine {
       this.pendingDownloads.clear();
       await this.refreshStatus('off');
       this.onAccessLost(rescueFolder);
-      return;
+      return false;
     }
     this.binding = { ...binding };
     this.restoreAfterAccessChange = gate.role() === 'viewer';
     await this.startNow(binding, generation);
-    if (generation === this.generation) this.announceAccessChange(gate, binding);
-    if (generation !== this.generation || this.docs === null) return;
+    if (generation !== this.generation || this.docs === null) return false;
     await Promise.all([...live].map(async (id) => {
       if ((await this.store.nodes()).some((node) => node.id === id && node.kind === 'note')) {
         await this.docs?.attach(id, 'live');
       }
     }));
+    return generation === this.generation;
   }
 
   /** The single notice for a role change; removal and leave announce only through the access-lost notice. */
-  private announceAccessChange(gate: RoleGate, binding: Binding): void {
+  private async announceAccessChange(gate: RoleGate, binding: Binding): Promise<void> {
     const count = this.accessRescued ?? 0;
     const kept = count === 0 ? ''
       : ` ${count} unsynced ${count === 1 ? 'change was' : 'changes were'} kept in ${gate.rescueFolder()}.`;
+    let message: string | null = null;
     if (gate.role() === 'viewer') {
-      new Notice(`${binding.vaultName} is now view-only for you.${kept}`);
+      message = `${binding.vaultName} is now view-only for you.${kept}`;
     } else if (count > 0) {
-      new Notice(`${binding.vaultName}: changes made while it was view-only were kept in ${gate.rescueFolder()}.`);
+      message = `${binding.vaultName}: changes made while it was view-only were kept in ${gate.rescueFolder()}.`;
+    }
+    if (message !== null && binding.accessNoticeClaimed !== true) {
+      // This claim is independent of the retryable accessReset recovery flag.
+      await this.store.setBinding({ ...binding, accessNoticeClaimed: true });
+      binding.accessNoticeClaimed = true;
+      this.binding = { ...binding };
+      new Notice(message);
     }
     this.accessRescued = 0;
+  }
+
+  private async completeAccessReset(binding: Binding): Promise<void> {
+    delete binding.accessReset;
+    delete binding.upgradeReset;
+    delete binding.accessNoticeClaimed;
+    await this.store.setBinding(binding);
+    this.binding = { ...binding };
   }
 
   /** everyCache: false after a viewer era, whose caches hold no refused local edits (R10). */
@@ -711,6 +742,7 @@ export class SyncEngine {
       const roleGate = new RoleGate({
         adapter: this.adapter, store: this.store, clock: this.clock,
         notice: (message) => { new Notice(message); },
+        onRescueFolderReady: this.onRescueFolderReady,
         tree: { trackedNodes: nodes, restore: async (node) => {
           if (node.kind === 'note') await this.docs!.restoreSynced(node.id);
           else await files.download(node.id);
@@ -747,8 +779,11 @@ export class SyncEngine {
         // Started after an access change settled elsewhere (e.g. a restart): announce it here, once.
         else if (roleGate.role() === 'viewer' || rescued > 0) {
           this.accessRescued = rescued;
-          this.announceAccessChange(roleGate, binding);
-          this.accessRescued = null;
+          try {
+            await this.announceAccessChange(roleGate, binding);
+          } finally {
+            this.accessRescued = null;
+          }
         }
         this.restoreAfterAccessChange = true;
         cachedNodes.clear();
@@ -969,9 +1004,9 @@ export class SyncEngine {
           else if (node.kind === 'file' && !await adapter.pathExists(node.path)) await files.download(node.id);
         }
         this.restoreAfterAccessChange = false;
-        delete binding.accessReset;
-        delete binding.upgradeReset;
-        if (initial === undefined) await this.store.setBinding(binding);
+        // A live transition announces first, then clears the reset and its notice claim.
+        // Restart recovery has no outer batch and can finish the reset here.
+        if (initial === undefined && this.accessRescued === null) await this.completeAccessReset(binding);
       }
       await files.recoverPlaceholderRenames(async (change) => {
         if (await roleGate.admit(change) === 'pass') await tree.onLocalChange(change);

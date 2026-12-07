@@ -10,7 +10,7 @@ import { sha256Bytes } from '../src/sync/hash';
 import * as hashing from '../src/sync/hash';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync } from '../src/sync/tree';
-import { RoleGate } from '../src/sync/roleGate';
+import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
 import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
@@ -305,7 +305,8 @@ describe('FileManager', () => {
     expect(f.afterAnnounce).not.toHaveBeenCalled();
     expect(f.afterCommit).not.toHaveBeenCalled();
     expect(f.vault.binary('asset.bin')).toEqual(bytes('shared'));
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && gate.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(1);
     expect(await f.vault.readText(copies[0]!.path)).toBe('private');
   });

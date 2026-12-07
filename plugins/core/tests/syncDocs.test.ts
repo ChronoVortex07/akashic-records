@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CheckAccess } from '../src/sync/access';
 import { DocManager } from '../src/sync/docs';
-import { RoleGate } from '../src/sync/roleGate';
+import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
 import { PassCache, type PassApi } from '../src/sync/passes';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
@@ -73,7 +73,8 @@ describe('DocManager', () => {
     expect(document.getText('content').toString()).toBe('shared');
     expect(f.server.liveText(NOTE_ID)).toBe('shared');
     expect(await f.vault.readText('Note.md')).toBe('shared');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(1);
     expect(await f.vault.readText(copies[0]!.path)).toBe('private startup');
   });
@@ -90,7 +91,8 @@ describe('DocManager', () => {
     expect(await f.store.updates(NOTE_ID)).toEqual([]);
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('');
     expect(await f.vault.readText('Note.md')).toBe('');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(1);
     expect(await f.vault.readText(copies[0]!.path)).toBe('private creation');
   });
@@ -112,7 +114,8 @@ describe('DocManager', () => {
     expect(updates).not.toHaveBeenCalled();
     expect(f.server.liveText(NOTE_ID)).toBe('shared');
     expect(await f.vault.readText('Note.md')).toBe('shared');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(1);
     expect(await f.vault.readText(copies[0]!.path)).toBe('racing private text');
   });
@@ -140,7 +143,8 @@ describe('DocManager', () => {
     await manager.restoreSynced(NOTE_ID);
     expect(await f.vault.readText('Note.md')).toBe('shared');
     expect(api.issuePasses).not.toHaveBeenCalled();
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' && f.gate.isRescuePath(entry.path));
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(1);
     expect(await f.vault.readText(copies[0]!.path)).toBe('private offline');
   });

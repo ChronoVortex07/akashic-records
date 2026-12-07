@@ -2,7 +2,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { LocalChange } from '../src/sync/adapter';
-import { RoleGate, chooseRescueFolder } from '../src/sync/roleGate';
+import { RESCUE_MARKER, RoleGate, chooseRescueFolder } from '../src/sync/roleGate';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
 
@@ -62,6 +62,44 @@ describe('RoleGate', () => {
     await f.gate.rescue('b.md', 'b');
     expect(f.gate.endBatch()).toBe(2);
     expect(f.notice).not.toHaveBeenCalled();
+  });
+
+  it('keeps the matching marker nonce when later rescues use an adopted folder', async () => {
+    const f = await fixture('editor');
+    const binding = (await f.store.getBinding())!;
+    const nonce = 'a'.repeat(32);
+    await f.vault.createFolder('Unsynced changes');
+    await f.vault.writeText(`Unsynced changes/${RESCUE_MARKER}`, nonce);
+    binding.rescueFolder = 'Unsynced changes';
+    binding.rescueFolderNonce = nonce;
+    await f.store.setBinding(binding);
+    f.gate.dispose();
+    const adopted = new RoleGate({
+      adapter: f.vault,
+      store: f.store,
+      tree: { trackedNodes: () => f.nodes, restore: f.restore },
+      notice: f.notice,
+      clock: { now: () => new Date(2026, 11, 6, 14, 5).getTime() },
+    });
+    await adopted.initialize(binding);
+
+    await adopted.rescue('First.md', 'first');
+    await adopted.rescue('Second.md', 'second');
+
+    expect(await f.vault.readText(`Unsynced changes/${RESCUE_MARKER}`)).toBe(nonce);
+    expect((await f.store.getBinding())?.rescueFolderNonce).toBe(nonce);
+    adopted.dispose();
+  });
+
+  it('does not retrofit a marker into a chosen folder that appeared before the first rescue', async () => {
+    const f = await fixture('editor');
+    await f.vault.writeText('Unsynced changes/User.md', 'ordinary local note');
+
+    await f.gate.rescue('Late.md', 'late private edit');
+
+    expect(await f.vault.readText('Unsynced changes/User.md')).toBe('ordinary local note');
+    expect(await f.vault.pathExists(`Unsynced changes/${RESCUE_MARKER}`)).toBe(false);
+    expect((await f.store.getBinding())?.rescueFolderNonce).toBeUndefined();
   });
 
   it('viewer-created file moves to the rescue folder', async () => {

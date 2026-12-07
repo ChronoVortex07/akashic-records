@@ -19,10 +19,14 @@ export interface Binding {
   ownerName?: string;
   /** Resume preservation before admitting any work after an interrupted access transition. */
   accessReset?: boolean;
+  /** Durably claimed before the one aggregate role-change notice is displayed. */
+  accessNoticeClaimed?: boolean;
   accessLost?: 'removed' | 'left';
   /** Claimed durably before showing the loss notice; cleanup may still need retries. */
   accessLossNotified?: boolean;
   rescueFolder?: string;
+  /** Nonce in the plugin-written marker that proves this rescue root's provenance. */
+  rescueFolderNonce?: string;
   /** Durable relocation intent; both roots remain local-only until the rename is recorded. */
   rescueFolderMove?: { from: string; to: string };
   /** Rescued content renamed out of the rescue folder: local-only until it is moved back. */
