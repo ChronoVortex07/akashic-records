@@ -368,7 +368,15 @@ export class SyncEngine {
   }
 
   detach(nodeId: string): void {
-    this.runtimeForNodeNow(nodeId)?.detach(nodeId);
+    const current = this.runtimeForNodeNow(nodeId);
+    if (current !== null) {
+      current.detach(nodeId);
+      return;
+    }
+    // A remote deletion removes the node and unloads its document before Obsidian
+    // releases the editor. The runtime's explicit-live count still owns that late
+    // detach even though no node index can route it anymore.
+    for (const { runtime } of this.held.values()) runtime.detach(nodeId);
   }
 
   awareness(nodeId: string): Awareness | null {

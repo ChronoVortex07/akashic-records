@@ -243,10 +243,10 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
     const accessStarted = deferred<void>();
     const releaseAccess = deferred<void>();
-    const originalListVaults = friend.api.listVaults.bind(friend.api);
-    friend.api.listVaults = async (options) => {
+    const originalListRoots = friend.api.listRoots.bind(friend.api);
+    friend.api.listRoots = async () => {
       accessStarted.resolve();
-      const response = await originalListVaults(options);
+      const response = await originalListRoots();
       await releaseAccess.promise;
       return response;
     };
@@ -285,7 +285,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
       'viewer did not reconnect its shared document read-only');
     } finally {
       releaseAccess.resolve();
-      friend.api.listVaults = originalListVaults;
+      friend.api.listRoots = originalListRoots;
       friend.api.issuePasses = originalIssuePasses;
     }
 

@@ -350,6 +350,7 @@ export class RootFeed {
   private catchUpTimer: number | null = null;
   private pollTimer: number | null = null;
   private catchingUp: Promise<void> | null = null;
+  private catchUpRequested = false;
   private targetSequence: number | null = null;
 
   constructor(private readonly deps: RootFeedDeps) {
@@ -369,6 +370,7 @@ export class RootFeed {
 
   stop(): void {
     this.running = false;
+    this.catchUpRequested = false;
     this.offSequence?.();
     this.offSequence = null;
     this.offStatus?.();
@@ -379,7 +381,11 @@ export class RootFeed {
   }
 
   catchUp(): Promise<void> {
-    if (this.catchingUp !== null) return this.catchingUp;
+    if (this.catchingUp !== null) {
+      this.catchUpRequested = true;
+      return this.catchingUp;
+    }
+    this.catchUpRequested = false;
     let tracked: Promise<void>;
     tracked = this.runCatchUp()
       .then((caughtUp) => {
@@ -391,7 +397,12 @@ export class RootFeed {
         throw error;
       })
       .finally(() => {
-        if (this.catchingUp === tracked) this.catchingUp = null;
+        if (this.catchingUp !== tracked) return;
+        this.catchingUp = null;
+        if (this.running && this.catchUpRequested) {
+          this.catchUpRequested = false;
+          void this.catchUp().catch(() => undefined);
+        }
       });
     this.catchingUp = tracked;
     return tracked;

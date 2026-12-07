@@ -34,18 +34,43 @@ describe('AccessMonitor', () => {
     expect(f.listRoots).toHaveBeenLastCalledWith();
   });
 
-  it('single-flights feed, refusal and kicks and persists the new role', async () => {
+  it('single-flights feed and refusal checks and persists the new role', async () => {
     const f = fixture();
     const listing = deferred<RootInfo[]>();
     f.listRoots.mockReturnValue(listing.promise);
     const first = f.monitor.check('feed');
     expect(f.monitor.check('refusal')).toBe(first);
-    expect(f.monitor.check('kick')).toBe(first);
     listing.resolve([{ id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex' }]);
     await expect(first).resolves.toBe('changed');
     expect(f.setRole).toHaveBeenCalledWith('viewer');
     expect(f.persist).toHaveBeenCalledOnce();
     expect(f.changed).toHaveBeenCalledOnce();
+  });
+
+  it('a kick queued behind an older feed check performs a fresh listing', async () => {
+    const f = fixture();
+    const beforeKick = deferred<RootInfo[]>();
+    const afterKick = deferred<RootInfo[]>();
+    f.listRoots.mockReturnValueOnce(beforeKick.promise).mockReturnValueOnce(afterKick.promise);
+    const checking = f.monitor.check('feed');
+    const kicked = f.monitor.check('kick');
+    expect(kicked).not.toBe(checking);
+    expect(f.monitor.check('kick')).toBe(kicked);
+    await Promise.resolve();
+    expect(f.listRoots).toHaveBeenCalledOnce();
+
+    beforeKick.resolve([{
+      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'editor', ownerName: 'Alex',
+    }]);
+    await expect(checking).resolves.toBe('unchanged');
+    await Promise.resolve();
+    expect(f.listRoots).toHaveBeenCalledTimes(2);
+
+    afterKick.resolve([{
+      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex',
+    }]);
+    await expect(kicked).resolves.toBe('changed');
+    expect(f.setRole).toHaveBeenCalledWith('viewer');
   });
 
   it.each(['kick', 'left'] as const)('loss is handled once per binding after %s', async (reason) => {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FeedHub } from '../src/sync/feedHub';
-import type { WebSocketLike } from '../src/sync/feed';
+import { RootFeed, type WebSocketLike } from '../src/sync/feed';
 import {
   CLIENT_REVISION_SUBPROTOCOL,
   MUX_FEED_SUBPROTOCOL,
@@ -107,6 +107,90 @@ describe('FeedHub', () => {
     expect(account).toEqual([7]);
     expect(revoked).toEqual([ROOT_B]);
     expect(rootA).toEqual([]);
+    hub.stop();
+  });
+
+  it('retires a lone-root socket on revocation but leaves a multi-root socket connected', async () => {
+    const sockets: Socket[] = [];
+    const revoked: string[] = [];
+    const hub = new FeedHub({
+      api: {
+        getAccessToken: async () => 'token',
+        onUnauthorized: async () => null,
+      },
+      wsUrl: 'wss://service.test/v2/feed/ws',
+      openSocket: () => {
+        const socket = new Socket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    hub.onRevoked((rootId) => revoked.push(rootId));
+    const offA = hub.subscribe(ROOT_A, () => undefined);
+    await tick();
+    sockets[0]!.open();
+
+    sockets[0]!.message({ type: 'revoked', root_id: ROOT_A });
+    await tick();
+    expect(revoked).toEqual([ROOT_A]);
+    expect(sockets[0]!.readyState).toBe(3);
+    expect(sockets).toHaveLength(2);
+
+    sockets[1]!.open();
+    const offB = hub.subscribe(ROOT_B, () => undefined);
+    sockets[1]!.message({ type: 'revoked', root_id: ROOT_A });
+    await tick();
+    expect(revoked).toEqual([ROOT_A, ROOT_A]);
+    expect(sockets[1]!.readyState).toBe(1);
+    expect(sockets).toHaveLength(2);
+
+    offA();
+    offB();
+    hub.stop();
+  });
+
+  it('does not strand a sequence hint delivered while catch-up completion is notifying listeners', async () => {
+    let socket!: Socket;
+    let cursor = 0;
+    let calls = 0;
+    const hub = new FeedHub({
+      api: {
+        getAccessToken: async () => 'token',
+        onUnauthorized: async () => null,
+      },
+      wsUrl: 'wss://service.test/v2/feed/ws',
+      openSocket: () => (socket = new Socket()),
+    });
+    const feed = new RootFeed({
+      api: {
+        getAccessToken: async () => 'token',
+        onUnauthorized: async () => null,
+        getFeed: async (_rootId, after) => {
+          calls++;
+          return after === 0 && calls > 1
+            ? { events: [], last_seq: 1, reset: false }
+            : { events: [], last_seq: after, reset: false };
+        },
+      },
+      store: {
+        cursor: async () => cursor,
+      } as never,
+      rootId: ROOT_A,
+      hub,
+      onEvents: (_events, _reset, next) => { cursor = next; },
+      onCaughtUp: () => {
+        if (calls === 1) socket.message({ type: 'seq', root_id: ROOT_A, seq: 1 });
+      },
+    });
+    feed.start();
+    await tick();
+    socket.open();
+
+    for (let index = 0; index < 20 && calls < 2; index++) await tick();
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(cursor).toBe(1);
+
+    feed.stop();
     hub.stop();
   });
 

@@ -50,12 +50,14 @@ describe('SyncEngine lifecycle', () => {
     const list = vi.spyOn(f.api, 'listVaults');
     for (const role of ['manager', 'editor', 'manager'] as const) {
       list.mockResolvedValue({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex' }] });
+      const socketCount = f.feedSockets.length;
       f.feedSockets.at(-1)!.message({ type: 'revoked', root_id: VAULT_ID });
       await waitForAsync(async () => (await f.store.getBinding())?.role === role, 'shared role was not refreshed');
       await f.engine.accessSettled;
       expect((await f.store.getBinding())?.role).toBe(role);
       expect(f.engine.getStatus().state).not.toBe('signed-out');
-      expect(f.feedSockets).toHaveLength(1);
+      expect(f.feedSockets).toHaveLength(socketCount + 1);
+      expect(f.feedSockets[socketCount - 1]?.closes).toEqual([{ code: 1000, reason: 'revoked' }]);
     }
     expect(refresh).not.toHaveBeenCalled();
     expect(list.mock.calls.every(([options]) => options?.includeShared === true)).toBe(true);
@@ -369,6 +371,32 @@ describe('SyncEngine lifecycle', () => {
     expect(await f.store.getBinding()).not.toBeNull();
     expect(await f.vault.readText('Note.md')).toBe('hello');
     expect(f.vault.calls.some((call) => call.method === 'trash')).toBe(false);
+  });
+
+  it('settles a simultaneous document kick and mux revocation during a delayed downgrade check', async () => {
+    const f = await makeFixture({ openPaths: ['Note.md'] });
+    f.server.kapi.vaults.set(NOTE_ID, VAULT_ID);
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const document = await f.engine.attach(NOTE_ID, 'live');
+    const accessStarted = deferred<void>();
+    const releaseAccess = deferred<void>();
+    f.api.listVaults = async () => {
+      accessStarted.resolve();
+      await releaseAccess.promise;
+      return { vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] };
+    };
+
+    const kicked = f.server.kick('user_vault', `${USER_ID}:${VAULT_ID}`);
+    f.feedSockets.at(-1)!.message({ type: 'revoked', root_id: VAULT_ID });
+    await accessStarted.promise;
+    document.getText('content').insert(5, ' private');
+    releaseAccess.resolve();
+    await kicked;
+    await waitFor(() => f.engine.isReadOnly('Note.md'), 'downgrade was not applied');
+    await f.engine.accessSettled;
+
+    expect(f.engine.getStatus().state).toBe('live');
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
   });
 
   it('live downgrade rescues every disconnected editor and never replays refused text after upgrade', async () => {
@@ -2064,6 +2092,40 @@ describe('SyncEngine lifecycle', () => {
       'remote file delete was not applied',
     );
     expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it('recreates restored note content after a remote delete on the shared document socket', async () => {
+    const events: FeedPage['events'] = [];
+    const restoredNode = { ...nodeView(), text_sha256: await sha256('hello') };
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [restoredNode] }),
+      getFeed: async (_rootId, after) => ({
+        events: events.filter((event) => event.seq > after),
+        last_seq: events.at(-1)?.seq ?? after,
+        reset: false,
+      }),
+    });
+    await fixture.engine.start(binding(fixture.server));
+    const document = await fixture.engine.attach(NOTE_ID, 'live');
+    expect(document.getText('content').toString()).toBe('hello');
+
+    events.push({ seq: 1, kind: 'node.removed', node_id: NOTE_ID, node: null });
+    fixture.feedSockets[0]!.message({ type: 'seq', root_id: VAULT_ID, seq: 1 });
+    await waitForAsync(async () => await fixture.vault.stat('Note.md') === null
+      && fixture.engine.ydoc(NOTE_ID) === null, 'remote delete did not settle');
+    // Editors release after the removal hook has already erased the node index.
+    fixture.engine.detach(NOTE_ID);
+
+    events.push({ seq: 2, kind: 'node.upsert', node_id: NOTE_ID,
+      node: { ...restoredNode, revision: 2 } });
+    fixture.feedSockets[0]!.message({ type: 'seq', root_id: VAULT_ID, seq: 2 });
+    await waitForAsync(async () => await fixture.vault.stat('Note.md') !== null,
+      'restored note entry did not settle');
+    await waitForAsync(async () => (await fixture.store.pendingHooks()).length === 0,
+      'restored note content hook did not settle');
+    expect(fixture.server.liveText(NOTE_ID) ?? fixture.server.kapi.text(NOTE_ID)).toBe('hello');
+    expect(await persistedText(fixture.store, NOTE_ID)).toBe('hello');
+    expect(await fixture.vault.readText('Note.md')).toBe('hello');
   });
 
   it('moves a waiting-for-storage badge with a real attachment rename', async () => {

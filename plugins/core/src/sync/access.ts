@@ -23,6 +23,7 @@ interface AccessMonitorDeps {
 /** An authenticated root listing distinguishes root access from session authentication. */
 export class AccessMonitor {
   private flight: Promise<AccessResult> | null = null;
+  private kickFlight: Promise<AccessResult> | null = null;
   private leftFlight: Promise<AccessResult> | null = null;
   private lost = false;
   private left = false;
@@ -30,10 +31,25 @@ export class AccessMonitor {
   constructor(private readonly deps: AccessMonitorDeps) {}
 
   check(reason: AccessReason): Promise<AccessResult> {
+    if (reason === 'kick') {
+      if (this.kickFlight !== null) return this.kickFlight;
+      const preceding = this.leftFlight ?? this.flight;
+      const run = preceding === null
+        ? this.startCheck()
+        : preceding.then(
+          () => this.startCheck(),
+          () => this.startCheck(),
+        );
+      const kickFlight = run.finally(() => {
+        if (this.kickFlight === kickFlight) this.kickFlight = null;
+      });
+      this.kickFlight = kickFlight;
+      return kickFlight;
+    }
     if (reason === 'left') {
       this.left = true;
       if (this.leftFlight !== null) return this.leftFlight;
-      const preceding = this.flight;
+      const preceding = this.kickFlight ?? this.flight;
       const run = preceding === null
         ? this.startCheck(true)
         : preceding.then(
