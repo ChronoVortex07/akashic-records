@@ -586,7 +586,7 @@ scripts/release.sh --beta 0.4.0-beta.1
 scripts/release.sh --beta 0.4.0-beta.2
 # Milestone 2B.2 controller step only after final review, merge, approved schema-6 rollout, and §8 deployment checks:
 scripts/release.sh --beta 0.4.0-beta.3
-# Milestone 3A controller step only after final review, merge, approved schema-7 rollout, and §9 device checks:
+# Milestone 3A controller step only after final review, merge, approved schema-7 rollout, and §9 deployment checks (device rows S1–S7 run on the beta):
 scripts/release.sh --beta 0.5.0-beta.1
 ```
 
