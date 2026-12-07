@@ -281,6 +281,10 @@ account), and is merged before the next starts.
 | **3R-3** | *Online only* mode: placeholder notes, loading view, one-level reference loading. |
 | then **3B** | Links and the web reader, built on roots and items. |
 
+**Planning rulings (owner, 2026-12-07):** moving an item out of an Akashic folder into a local folder (its own root) moves
+from 3R-1 to **3R-2** with the split machinery — in 3R-1 such a drag, and any drag between two Akashic folders, moves back
+with one notice; **Make local** (§5.2) is delivered in **3R-1**.
+
 ## 10. Left to the builder
 
 Table and route names; the multiplexed feed protocol; the account feed's shape; join (§6.2); the placeholder-note
