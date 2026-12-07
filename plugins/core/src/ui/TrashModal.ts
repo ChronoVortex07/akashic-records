@@ -13,11 +13,14 @@ import type {
 import { confirmAction, type ConfirmAction } from './ConfirmModal';
 
 export interface TrashApi {
-  listVaults(): Promise<VaultsResponse>;
+  listVaults(options?: { includeShared: boolean }): Promise<VaultsResponse>;
   listTrash(vaultId: string): Promise<TrashResponse>;
   applyOps(vaultId: string, ops: TreeOp[]): Promise<ApplyOpsResponse>;
   emptyTrash(vaultId: string): Promise<EmptyTrashResponse>;
 }
+
+/** Shown in place of Restore when the caller's role cannot restore from trash (spec §4.1). */
+export const TRASH_RESTORE_NEEDS_MANAGER = 'Restoring from trash needs manager access.';
 
 export class TrashModal extends Modal {
   private generation = 0;
@@ -47,58 +50,62 @@ export class TrashModal extends Modal {
   private async refresh(generation: number): Promise<void> {
     this.contentEl.setText('Loading trash…');
     try {
+      // A shared vault is listed only with include=shared; its role there decides the actions.
       const [vaults, trash] = await Promise.all([
-        this.api.listVaults(),
+        this.api.listVaults({ includeShared: true }),
         this.api.listTrash(this.vaultId),
       ]);
       if (generation !== this.generation) return;
       const role = vaults.vaults.find(({ id }) => id === this.vaultId)?.role;
-      this.renderEntries(trash.entries, role === 'owner', generation);
+      // Every role reads trash; restoring needs RESTORE (manager, owner), emptying is owner-only.
+      this.renderEntries(trash.entries, role === 'owner' || role === 'manager', role === 'owner', generation);
     } catch {
       if (generation === this.generation) this.showError('Could not load trash. Try again.');
     }
   }
 
-  private renderEntries(entries: TrashEntry[], owner: boolean, generation: number): void {
+  private renderEntries(entries: TrashEntry[], canRestore: boolean, owner: boolean, generation: number): void {
     this.contentEl.empty();
     const errorEl = this.contentEl.createDiv({ cls: 'akashic-error' });
     if (entries.length === 0) this.contentEl.createEl('p', { text: 'Trash is empty.' });
+    else if (!canRestore) this.contentEl.createEl('p', { text: TRASH_RESTORE_NEEDS_MANAGER });
     for (const entry of entries) {
-      new Setting(this.contentEl)
+      const row = new Setting(this.contentEl)
         .setName(entry.name)
-        .setDesc(`Deleted ${formatTime(entry.deleted_at)} · ${daysLeft(entry.purge_after)} days left`)
-        .addButton((button) => button.setButtonText('Restore').onClick(async () => {
-          if (generation !== this.generation) return;
-          errorEl.setText('');
-          if (!this.isCurrent()) {
-            errorEl.setText('Sync changed. Open trash again.');
-            return;
-          }
-          button.setDisabled(true);
-          const operation: TreeOp = {
-            op_id: newId(),
-            type: 'restore',
-            node_id: entry.node_id,
-            parent_id: entry.original_parent_id,
-          };
-          try {
-            const response = await this.api.applyOps(this.vaultId, [operation]);
-            const result = response.results.find(({ op_id }) => op_id === operation.op_id);
-            if (result?.status !== 'ok') {
-              if (generation === this.generation) {
-                errorEl.setText(restoreFailureMessage(result?.status));
-                button.setDisabled(false);
-              }
-              return;
-            }
-            if (generation === this.generation) await this.refresh(generation);
-          } catch {
+        .setDesc(`Deleted ${formatTime(entry.deleted_at)} · ${daysLeft(entry.purge_after)} days left`);
+      if (!canRestore) continue;
+      row.addButton((button) => button.setButtonText('Restore').onClick(async () => {
+        if (generation !== this.generation) return;
+        errorEl.setText('');
+        if (!this.isCurrent()) {
+          errorEl.setText('Sync changed. Open trash again.');
+          return;
+        }
+        button.setDisabled(true);
+        const operation: TreeOp = {
+          op_id: newId(),
+          type: 'restore',
+          node_id: entry.node_id,
+          parent_id: entry.original_parent_id,
+        };
+        try {
+          const response = await this.api.applyOps(this.vaultId, [operation]);
+          const result = response.results.find(({ op_id }) => op_id === operation.op_id);
+          if (result?.status !== 'ok') {
             if (generation === this.generation) {
-              errorEl.setText('Could not restore this item. Check your connection and try again.');
+              errorEl.setText(restoreFailureMessage(result?.status));
               button.setDisabled(false);
             }
+            return;
           }
-        }));
+          if (generation === this.generation) await this.refresh(generation);
+        } catch {
+          if (generation === this.generation) {
+            errorEl.setText('Could not restore this item. Check your connection and try again.');
+            button.setDisabled(false);
+          }
+        }
+      }));
     }
     if (owner && entries.length > 0) {
       new Setting(this.contentEl)

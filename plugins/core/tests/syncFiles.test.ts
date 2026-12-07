@@ -1629,6 +1629,35 @@ describe('FileManager', () => {
     expect(f.manager.status().placeholders).toEqual([]);
   });
 
+  // Ruling R30: the e2e read the stored state in this window (bytes on disk, state still
+  // `placeholder`). The window is by design: synced is persisted only for verified bytes.
+  it('a placeholder download persists synced only after re-reading the bytes it wrote', async () => {
+    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
+    await f.manager.start();
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+    const verification = deferred<void>();
+    const read = f.vault.readBinary.bind(f.vault);
+    let held = false;
+    vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path: string) => {
+      if (path === 'asset.bin' && !held && (f.vault.binary('asset.bin')?.length ?? 0) > 0) {
+        held = true;
+        await verification.promise;
+      }
+      return read(path);
+    });
+
+    const opening = f.manager.openPlaceholder(FILE);
+    await vi.waitFor(() => expect(held).toBe(true));
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
+    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder' }]);
+
+    verification.resolve();
+    await expect(opening).resolves.toBe('downloaded');
+    expect(await f.store.fileStates()).toMatchObject([
+      { status: 'synced', sha256: await sha256Bytes(bytes('large')), ...(await f.vault.stat('asset.bin'))! },
+    ]);
+  });
+
   it.each(['network', 'invalid_response'] as const)('opening a placeholder reports %s and keeps the placeholder', async (kind) => {
     const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
     await f.manager.start();

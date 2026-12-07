@@ -784,6 +784,39 @@ describe('TreeSync remote reconciliation', () => {
     expect((await store.nodes()).map((stored) => stored.path).sort()).toEqual(['Note (from Phone).md', 'Note.md']);
   });
 
+  it('re-creating a tracked note never overwrites a local note that appeared after the relist inventory', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [localNode({ syncedSha256: 'a'.repeat(64) })] });
+    const adapter = new MemoryVault();
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 3, nodes: [view({ text_sha256: 'a'.repeat(64) })] })),
+      applyOps: vi.fn(async (_vaultId: string, operations: TreeOp[]) => ({
+        results: operations.map((operation) => okFor(operation)),
+      })),
+    };
+    const list = adapter.list.bind(adapter);
+    let raced = false;
+    vi.spyOn(adapter, 'list').mockImplementation(async () => {
+      const entries = await list();
+      if (!raced) {
+        raced = true;
+        await adapter.writeText('Note.md', 'racing local text');
+      }
+      return entries;
+    });
+    const { tree, docs } = makeTree(api, store, adapter);
+
+    await tree.relist();
+
+    expect(raced).toBe(true);
+    // The tracked branch re-creates a missing note; the racing file stays, and the note's
+    // changed hook (not an overwrite) reconciles it with the shared text.
+    expect(await adapter.readText('Note.md')).toBe('racing local text');
+    expect(adapter.calls).not.toContainEqual({ method: 'writeText', path: 'Note.md', text: '' });
+    expect(docs.changed).toContainEqual([NOTE_ID]);
+    expect((await store.nodes()).map((stored) => stored.path)).toEqual(['Note.md']);
+  });
+
   it('keeps a newly queued conflict copy protected through the rest of a relist', async () => {
     const store = await makeStore();
     const adapter = new MemoryVault({ 'Note.md': 'local-only text' });

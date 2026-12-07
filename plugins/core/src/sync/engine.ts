@@ -119,6 +119,7 @@ export class SyncEngine {
   private readonly createThumbnailRenderer: () => ThumbnailRenderer;
   private readonly listeners = new Set<() => void>();
   private readonly nodeListeners = new Set<() => void>();
+  private readonly awarenessListeners = new Set<(nodeId: string) => void>();
   private readonly explicitLive = new Map<string, number>();
   private workspaceLive = new Set<string>();
   private status: SyncStatus = {
@@ -352,6 +353,12 @@ export class SyncEngine {
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** Emits the node id whenever its live provider, and so its Awareness, is replaced. */
+  subscribeAwareness(fn: (nodeId: string) => void): () => void {
+    this.awarenessListeners.add(fn);
+    return () => this.awarenessListeners.delete(fn);
   }
 
   /** Emits after a successful mutation that may change the tracked node/path index. */
@@ -868,6 +875,10 @@ export class SyncEngine {
           if (generation === this.generation) {
             void this.refreshStatus(this.transportState()).catch(() => undefined);
           }
+        },
+        onAwarenessChange: (nodeId) => {
+          if (generation !== this.generation) return;
+          for (const listener of this.awarenessListeners) listener(nodeId);
         },
       });
       // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.

@@ -15,6 +15,11 @@ import type { VaultInfo } from '../sync/contract';
 
 export const SHARED_VAULT_EMPTY_REFUSAL =
   'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.';
+/** Ruling R28: an interrupted shared setup resumes only under the role it started with. */
+export const SHARED_SETUP_ROLE_CHANGED =
+  'Your role in this shared vault changed while setup was interrupted. ' +
+  'Cancel setup in settings, then open the vault in a new empty Obsidian vault.';
+const SHARED_REFUSALS: readonly string[] = [SHARED_VAULT_EMPTY_REFUSAL, SHARED_SETUP_ROLE_CHANGED];
 
 export type BindTarget =
   | { kind: 'new'; name: string }
@@ -26,6 +31,8 @@ export interface BindingPreview {
   localNotePaths: string[];
   /** Set by the Obsidian host for shared targets, including local-only excluded paths. */
   sharedVaultEmpty?: boolean;
+  /** Set by the host when this shared target cannot start at all (e.g. SHARED_SETUP_ROLE_CHANGED). */
+  sharedRefusal?: string;
 }
 
 export interface BindingStartResult {
@@ -183,8 +190,8 @@ export class BindModal extends Modal {
             if (generation !== this.generation) return;
             this.applying = false;
             errorEl.setText(
-              error instanceof Error && error.message === SHARED_VAULT_EMPTY_REFUSAL
-                ? SHARED_VAULT_EMPTY_REFUSAL
+              error instanceof Error && SHARED_REFUSALS.includes(error.message)
+                ? error.message
                 : 'Could not start sync. Your notes are still on this device. Try again.',
             );
             setControlsDisabled(false);
@@ -212,6 +219,10 @@ export class BindModal extends Modal {
       try {
         const next = await this.host.previewBinding(selected);
         if (generation !== this.generation || requested !== previewGeneration || this.applying) return;
+        if (next.sharedRefusal !== undefined) {
+          summaryEl.setText(next.sharedRefusal);
+          return;
+        }
         if (
           next.target.kind === 'existing' && next.target.vault.role !== 'owner' &&
           (next.sharedVaultEmpty === false || next.plan.reservedLocalPaths.length > 0)

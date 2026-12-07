@@ -281,6 +281,69 @@ describe('syncEditorExtension', () => {
     view.destroy();
   });
 
+  it('binds the awareness current at installation when the provider is replaced during the ingest', async () => {
+    const f = fakeEditorEngine('shared');
+    let current = f.awareness;
+    const replacement = new Awareness(f.document);
+    f.engine.awareness.mockImplementation(() => current);
+    f.engine.ingestDisk.mockImplementationOnce(async () => { current = replacement; });
+    const view = editorView('shared', f.engine);
+    try {
+      await waitFor(() => f.engine.ingestDisk.mock.calls.length > 0 && view.state.facet(EditorView.editable),
+        'editor did not bind');
+      await waitFor(() => userOf(replacement)?.uid === USER_ID, 'the replacement awareness was not bound');
+      expect(userOf(f.awareness)?.uid).toBeUndefined();
+    } finally {
+      view.destroy();
+      replacement.destroy();
+    }
+  });
+
+  // Final review B3: an unchanged-access 4403 replaces the provider (and its Awareness) while
+  // the binding token stays the same; the open editor must rebind to the replacement.
+  it('an unchanged-access kick rebinds the open editor to the replacement awareness', async () => {
+    const server = await makeServer('hello');
+    server.kapi.vaults.set(NOTE_ID, VAULT_ID);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault);
+    const shared: Binding = { ...binding(server), role: 'editor', ownerName: 'Alex' };
+    await store.setBinding(shared);
+    const engine = makeEngine(server, store, vault);
+    runningEngines.push(engine);
+    await engine.start(shared);
+    const view = editorView('hello', engine);
+    try {
+      await waitFor(() => userOf(engine.awareness(NOTE_ID))?.uid === USER_ID, 'editor did not bind');
+      const before = engine.awareness(NOTE_ID)!;
+      const token = engine.bindingToken;
+
+      await server.kick('user_vault', `${USER_ID}:${VAULT_ID}`);
+      await waitFor(() => engine.awareness(NOTE_ID) !== null && engine.awareness(NOTE_ID) !== before,
+        'the kick did not replace the provider');
+      await engine.accessSettled;
+      const after = engine.awareness(NOTE_ID)!;
+
+      expect(engine.bindingToken).toBe(token);
+      expect(engine.roleGate?.role()).toBe('editor');
+      // Verified local identity is reinstalled on the replacement awareness …
+      await waitFor(() => userOf(after)?.uid === USER_ID, 'replacement awareness carries no verified identity');
+      // … yCollab publishes the selection into it (y-codemirror publishes only while focused) …
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      view.focus();
+      view.dispatch({ selection: { anchor: 2 } });
+      await waitFor(() => after.getLocalState()?.cursor != null, 'cursor did not reach the replacement awareness');
+      // … and Presence normalises remote labels on it (the roster here is empty).
+      const forgedId = after.clientID + 1;
+      after.states.set(forgedId, { user: { uid: 'f'.repeat(32), name: 'Forged label', color: '#000000' } });
+      after.emit('change', [{ added: [forgedId], updated: [], removed: [] }, 'remote']);
+      expect(userOf(after, forgedId)?.name).toBe('Someone');
+      // Editing still reaches the server through the same document.
+      view.dispatch({ changes: { from: 5, insert: ' again' }, userEvent: 'input.type' });
+      await waitFor(() => server.liveText(NOTE_ID) === 'hello again', 'edit after the kick did not sync');
+    } finally { view.destroy(); }
+  });
+
   it("a remote edit reaches an open editor and Obsidian's save does not echo it back", async () => {
     const server = await makeServer('hello');
     const store = await makeStore();
@@ -353,6 +416,7 @@ function fakeEditorEngine(text: string): {
       listeners.add(listener);
       return () => listeners.delete(listener);
     }),
+    subscribeAwareness: vi.fn(() => () => undefined),
   } satisfies EditorSyncEngine;
   return {
     engine,
@@ -535,4 +599,12 @@ async function waitFor(check: () => boolean, message: string, timeout = 4_000): 
     if (Date.now() >= deadline) throw new Error(message);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+function userOf(
+  awareness: Awareness | null,
+  clientId = awareness?.clientID,
+): { uid?: string; name?: string } | undefined {
+  if (awareness === null || clientId === undefined) return undefined;
+  return awareness.getStates().get(clientId)?.user as { uid?: string; name?: string } | undefined;
 }

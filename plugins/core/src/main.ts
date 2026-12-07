@@ -39,6 +39,7 @@ import { normalizeBaseUrl } from './client/url';
 import { BrowserContinuationModal } from './ui/BrowserContinuationModal';
 import {
   BindModal,
+  SHARED_SETUP_ROLE_CHANGED,
   SHARED_VAULT_EMPTY_REFUSAL,
   type BindingPreview,
   type BindingStartResult,
@@ -229,8 +230,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.addCommand({
       id: 'show-version-history',
       name: 'Show version history',
+      // Every role reads version history (spec §4.1); the dialog offers restore to writers only.
       checkCallback: (checking) => {
-        if (this.syncBinding?.role === 'viewer') return false;
         const file = this.app.workspace.getActiveFile();
         const nodeId = file === null ? undefined : this.syncNoteIdsByPath.get(file.path);
         if (nodeId === undefined) return false;
@@ -257,7 +258,7 @@ export default class AkashicRecordsPlugin extends Plugin {
           .onClick(() => { void this.downloadPath(file.path); }));
       }
       const nodeId = this.syncNoteIdsByPath.get(file.path);
-      if (nodeId !== undefined && this.syncFilePaths.has(file.path) && this.syncBinding?.role !== 'viewer') {
+      if (nodeId !== undefined && this.syncFilePaths.has(file.path)) {
         menu.addItem((item) => item
           .setTitle('Show version history')
           .setIcon('history')
@@ -273,12 +274,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.addCommand({
       id: 'open-trash',
       name: 'Open trash',
+      // Every role reads trash (spec §4.1); the dialog gates restore and empty by role.
       checkCallback: (checking) => {
         const binding = this.syncBinding;
-        if (
-          binding === null || binding.role === 'viewer'
-          || this.sessions.getState().kind !== 'signed_in'
-        ) return false;
+        if (binding === null || this.sessions.getState().kind !== 'signed_in') return false;
         if (!checking) this.openTrashModal(binding.vaultId);
         return true;
       },
@@ -780,6 +779,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const adapter = new ObsidianVaultAdapter(this.app);
     const sharedVaultId = target.kind === 'existing' && target.vault.role !== 'owner' ? target.vault.id : null;
     const resume = sharedVaultId === null ? null : await this.sharedSetupResume(sharedVaultId, session.user.id);
+    const roleChanged = resume !== null && target.kind === 'existing' && resume.pending.role !== target.vault.role;
     const resumable = resume === null ? null : resumableEntry(resume.placed, () => resume.pending);
     const [local, server, sharedVaultEmpty] = await Promise.all([
       inventoryLocalNotes(adapter),
@@ -797,6 +797,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       plan: planBinding(comparable, server, adapter.configDir),
       localNotePaths: comparable.flatMap((entry) => entry.sha256 === undefined ? [] : [entry.path]),
       ...(sharedVaultId === null ? {} : { sharedVaultEmpty }),
+      ...(roleChanged ? { sharedRefusal: SHARED_SETUP_ROLE_CHANGED } : {}),
     };
   }
 
@@ -842,6 +843,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       // Resuming the same setup admits only what its journal placed and its local-only rescue
       // roots, read from the live binding the engine's gate maintains. Nothing else imports.
       const resume = sharedVault === null ? null : await this.sharedSetupResume(sharedVault.id, session.user.id);
+      // Ruling R28: a resume binds under the role its interrupted attempt started with. A changed
+      // role would publish (or wrongly rescue) edits made under the old one, so the setup is
+      // refused and kept: cancelling setup is how to discard it.
+      if (resume !== null && resume.pending.role !== sharedVault?.role) throw new Error(SHARED_SETUP_ROLE_CHANGED);
       let liveBinding: Binding | null = null;
       const resumable = resume === null ? null : resumableEntry(resume.placed, () => liveBinding ?? resume.pending);
       const requireEmptySharedVault = async (): Promise<void> => {
@@ -1283,6 +1288,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       undefined,
       this.captureSyncContext(binding),
       mode,
+      // Read live: a role change updates the binding in place while the dialog is open.
+      () => (binding.role ?? 'owner') !== 'viewer',
     ));
   }
 
@@ -1414,6 +1421,7 @@ class EditorEngineHost implements EditorSyncEngine {
   private emptyBindingToken: object = {};
   private offEngine: (() => void) | null = null;
   private readonly listeners = new Set<() => void>();
+  private readonly awarenessListeners = new Set<(nodeId: string) => void>();
   private readonly attachmentRoutes = new Map<string, SyncEngine[]>();
 
   get deviceName(): string {
@@ -1434,7 +1442,13 @@ class EditorEngineHost implements EditorSyncEngine {
     this.offEngine = null;
     this.engine = engine;
     this.emptyBindingToken = {};
-    if (engine !== null) this.offEngine = engine.subscribe(() => this.notify());
+    if (engine !== null) {
+      const offStatus = engine.subscribe(() => this.notify());
+      const offAwareness = engine.subscribeAwareness((nodeId) => {
+        for (const listener of this.awarenessListeners) listener(nodeId);
+      });
+      this.offEngine = () => { offStatus(); offAwareness(); };
+    }
     this.notify();
   }
 
@@ -1476,6 +1490,11 @@ class EditorEngineHost implements EditorSyncEngine {
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  subscribeAwareness(fn: (nodeId: string) => void): () => void {
+    this.awarenessListeners.add(fn);
+    return () => this.awarenessListeners.delete(fn);
   }
 
   private notify(): void {

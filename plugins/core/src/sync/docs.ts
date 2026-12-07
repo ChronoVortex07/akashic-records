@@ -108,6 +108,8 @@ export interface DocManagerDeps {
   createSocket: (url: string) => HocuspocusProviderWebsocket;
   now: () => number;
   onStatusChange?: () => void;
+  /** A note's provider (and so its Awareness) was replaced; open editors must rebind to it. */
+  onAwarenessChange?: (nodeId: string) => void;
   retryScheduler?: {
     set(callback: () => void, delay: number): RetryTimer;
     clear(timer: RetryTimer): void;
@@ -125,6 +127,7 @@ export class DocManager implements DocHooks {
   private readonly passes: PassCache;
   private readonly retryScheduler: NonNullable<DocManagerDeps['retryScheduler']>;
   private readonly onStatusChange: () => void;
+  private readonly onAwarenessChange: (nodeId: string) => void;
   private readonly states = new Map<string, ManagedDoc>();
   private readonly loading = new Map<string, Promise<ManagedDoc>>();
   private readonly liveRequests = new Set<string>();
@@ -145,6 +148,7 @@ export class DocManager implements DocHooks {
     this.createSocket = deps.createSocket;
     this.passes = new PassCache(deps.api, deps.now);
     this.onStatusChange = deps.onStatusChange ?? (() => undefined);
+    this.onAwarenessChange = deps.onAwarenessChange ?? (() => undefined);
     this.retryScheduler = deps.retryScheduler ?? {
       set: (callback, delay) => window.setTimeout(callback, delay),
       clear: (timer) => { if (typeof timer === 'number') window.clearTimeout(timer); },
@@ -836,6 +840,8 @@ export class DocManager implements DocHooks {
       provider = this.createProvider(state);
       state.provider = provider;
       provider.attach();
+      // A replacement after a kick or failure carries a new Awareness (final review B3).
+      this.onAwarenessChange(state.nodeId);
       const socket = this.sharedSocket();
       if (!socket.shouldConnect) void socket.connect();
     } else {

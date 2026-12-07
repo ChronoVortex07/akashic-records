@@ -5,6 +5,52 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3A final-review P2b (2026-12-07): B3, B4/D1, D4, A4/D5, D6, D7, R28, the C1
+tracked-node test gap and R30 each have a regression that failed before its fix (or, for C1
+and R30, against a mutation restoring the unsafe behaviour). The final
+`ch run "scripts/plugin.sh check"` passed lint, all typechecks, builds, package/release
+checks and **1,382 tests** (shared 55, sync-server 84, plugin 1,243; 0 failed, 43
+live-service tests skipped). The single gate `ch run scripts/e2e.sh` exited 0: **43 passed**
+(live 9, sharing 5, sync 9, files 20), both log scans clean, all 51 injected canaries rejected.
+R30: `files.ts` persists `synced` only after re-reading the written bytes; the files e2e now
+waits for the persisted state (the P1b failure above was that window). D7: the sharing e2e
+times the five-second bound from just before the mutation request is sent, and proves the
+reconnected pass is enforced read-only by a refused write with a positive control. Every
+command is recorded in the
+[P2b report](../.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/fix-P2b-report.md).
+
+| P2b mutation | Failing regression(s) | Result |
+|---|---|---|
+| C1 gap: create remote notes with `writeText(path, '')` | `re-creating a tracked note never overwrites a local note that appeared after the relist inventory` | 1 failed; 90 skipped |
+| A4/D5: offer Withdraw on every invitation row | `offers Withdraw only on waiting invitations, and Withdraw withdraws that invitation` | 1 failed, 10 passed |
+| D6: do not re-render (disable) controls when a change starts | `disables every sharing control while a change and its refresh run, then shows the outcome` | 1 failed, 10 passed |
+| D6: release the lock before the reload | the same test (a second change is sent during the reload) | 1 failed, 10 passed |
+| D6: ignore a busy control silently | the same test (`Wait for the current change to finish.` missing) | 1 failed, 10 passed |
+| D4: file-version Restore for viewers | `lets a viewer read file versions without restore actions`; `gives a viewer read-only version history and trash …` | 2 failed, 40 passed |
+| D4: note `Restore this version` for viewers | `lets a viewer read note versions without a restore action` | 1 failed, 41 passed |
+| D4: no role check after the restore confirmation | `refuses a version restore when the role dropped to viewer after the dialog opened` | 1 failed, 30 passed |
+| D4: trash Restore for every role | `the viewer/editor role reads shared trash …`; `gives a viewer read-only …` | 3 failed, 39 passed |
+| D4: trash reads the owned-only listing | `the manager role reads shared trash; restore=true, empty=false` | 1 failed, 41 passed |
+| D4: history dialog always restorable (main wiring) | `gives a viewer read-only version history and trash …` | 1 failed, 41 passed |
+| D4: viewer gate back on the trash command | the same test | 1 failed, 41 passed |
+| R28: no role check when a setup resumes | `a shared setup interrupted as %s refuses to resume as %s and keeps its progress` (×3) | 3 failed, 6 passed; 56 skipped |
+| R28: no preview refusal | the same three | 3 failed, 6 passed; 56 skipped |
+| R28: BindModal ignores `sharedRefusal` | `shows the role-changed refusal for an interrupted shared setup and keeps Start disabled` | 1 failed, 31 passed |
+| B3: DocManager never signals a replaced awareness | `an unchanged-access kick rebinds the open editor to the replacement awareness` | 1 failed; 12 skipped |
+| B3: rebind by a plain reconfigure (y-codemirror keeps its old awareness) | the same test (cursor never reaches the replacement) | 1 failed; 12 skipped |
+| B3: no verified identity on the replacement | the same test | 1 failed; 12 skipped |
+| B3: Presence not reinstalled on the replacement | the same test (`Forged label` shown) | 1 failed; 12 skipped |
+| B3: bind the awareness captured before the ingest | `binds the awareness current at installation when the provider is replaced during the ingest` | 1 failed, 13 passed |
+| B4: no lookup for an unknown verified uid | `names a newly accepted collaborator through one bounded lookup`; `serialises unknown-uid lookups …` | 2 failed, 11 passed |
+| B4: no per-uid lookup interval | the presence suite | worker aborted (OOM: unbounded lookup loop); run failed |
+| B4: unserialised lookups | `serialises unknown-uid lookups: one in flight, one queued` | 1 failed (4 calls), 12 passed |
+| R30: persist `synced` before the verification read | `a placeholder download persists synced only after re-reading the bytes it wrote` | 1 failed; 234 skipped |
+| D7: deliver `user_vault` kicks 5.5 s late (backend `kicks.py`, e2e) | `downgrade mid-edit rejects the late edit, rescues it, and reconnects read-only` | failed: closed 5,509 ms after the request was sent (2,502 ms after the response, which the old bound accepted); removal not reached |
+
+All **25 mutations were detected** (one by a worker crash rather than an assertion). Each was
+applied to the working file, run through the focused Docker wrapper (`ch run scripts/e2e.sh`
+for D7), and restored from a scratch copy; restoration was verified by SHA-256. No mutation remains.
+
 Milestone 3A final-review P1b (2026-12-06): rulings R23, R24 and R25 were each
 reproduced before their fixes (R23: an owner-only vault's device label arrived as
 `Someone`; R24: 25 cursor frames made 25 extra Python validations; R25: 44 matrix

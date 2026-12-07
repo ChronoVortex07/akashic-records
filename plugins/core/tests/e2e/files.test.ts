@@ -500,8 +500,15 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
         () => !fixture.b.engine.getStatus().files.incoming.some((file) => file.nodeId === node.id),
         'desktop device retained incoming state after commit',
       );
-      expect((await fixture.b.store.fileStates()).find((state) => state.nodeId === node.id))
-        .toMatchObject({ status: 'synced', sha256: incoming.sha256 });
+      // The bytes land before FileManager re-reads and hashes them; `synced` is persisted
+      // only after that verification (files.ts fetchToDestination → recordSynced).
+      const syncedState = async () => (await fixture.b.store.fileStates())
+        .find((state) => state.nodeId === node.id);
+      await waitFor(
+        async () => (await syncedState())?.status === 'synced',
+        'desktop device did not persist the verified download as synced',
+      );
+      expect(await syncedState()).toMatchObject({ status: 'synced', sha256: incoming.sha256 });
     } finally {
       firstPiece.resolve();
       putPiece.mockRestore();

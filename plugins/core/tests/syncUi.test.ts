@@ -5,6 +5,7 @@ import type { EngineFilesStatus, SyncStatus } from '../src/sync/engine';
 import type { TreeOp } from '../src/sync/contract';
 import {
   BindModal,
+  SHARED_SETUP_ROLE_CHANGED,
   SHARED_VAULT_EMPTY_REFUSAL,
   type BindModalHost,
 } from '../src/ui/BindModal';
@@ -284,6 +285,44 @@ describe('bind modal', () => {
     expect(host.startBinding).not.toHaveBeenCalled();
   });
 
+  it('shows the role-changed refusal for an interrupted shared setup and keeps Start disabled', async () => {
+    const sharedId = '5'.repeat(32);
+    const host: BindModalHost = {
+      vaultName: 'Team',
+      loadBindingChoices: vi.fn(async () => ({
+        warnings: [],
+        vaults: [{ id: sharedId, name: 'Team', role: 'editor' as const, ownerName: 'Alex' }],
+      })),
+      previewBinding: vi.fn(async (target) => ({
+        target,
+        plan: {
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+          reservedLocalPaths: [],
+        },
+        localNotePaths: [],
+        sharedVaultEmpty: true,
+        sharedRefusal: SHARED_SETUP_ROLE_CHANGED,
+      })),
+      startBinding: vi.fn(async () => ({ connected: true })),
+    };
+    const modal = new BindModal({} as App, host);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const dropdown = content.settings.find((setting) => setting.nameEl.text === 'Server vault')
+      ?.controls[0] as unknown as { handler: (value: string) => void };
+
+    dropdown.handler(sharedId);
+    await flush();
+
+    expect(content.find('akashic-sync-summary')?.textContent).toBe(SHARED_SETUP_ROLE_CHANGED);
+    const start = content.settings.find((setting) => setting.nameEl.text === 'Start sync')
+      ?.controls[0] as unknown as { disabled: boolean; handler: () => Promise<void> };
+    expect(start.disabled).toBe(true);
+    await start.handler();
+    expect(host.startBinding).not.toHaveBeenCalled();
+  });
+
   it('starts an empty shared vault without requesting a backup', async () => {
     const sharedId = '5'.repeat(32);
     const host: BindModalHost = {
@@ -512,10 +551,92 @@ describe('version history modal', () => {
     expect(api.restoreVersion).not.toHaveBeenCalled();
     expect(selected?.descEl.textContent).toBe('Sync changed. Open version history again.');
   });
+
+  it('lets a viewer read note versions without a restore action', async () => {
+    const api: HistoryApi = {
+      listVersions: vi.fn(async () => ({ versions: [{
+        id: VERSION_ID,
+        created_at: '2026-12-03T03:00:00Z',
+        reason: 'idle' as const,
+        size: 5,
+        author_display_name: 'Alex',
+      }] })),
+      getVersion: vi.fn(async () => ({ text: 'older text' })),
+      restoreVersion: vi.fn(async () => ({ restored: true as const })),
+    };
+    const modal = new HistoryModal({} as App, api, NODE_ID, vi.fn(async () => true), () => true, 'note', () => false);
+
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const view = content.settings[0]?.controls[0] as unknown as { label: string; handler: () => Promise<void> };
+    expect(view.label).toBe('View');
+    await view.handler();
+
+    expect(api.getVersion).toHaveBeenCalledExactlyOnceWith(NODE_ID, VERSION_ID);
+    const selected = content.settings.find((setting) => setting.nameEl.text === 'Selected version');
+    expect(selected?.controls.some((control) => 'label' in control && control.label === 'Restore this version'))
+      .toBe(false);
+    expect(content.textContent).toContain('Restoring a version needs edit access.');
+  });
+
+  it('lets a viewer read file versions without restore actions', async () => {
+    const api: HistoryApi = {
+      listVersions: vi.fn(async () => ({ versions: [] })),
+      getVersion: vi.fn(async () => ({ text: '' })),
+      restoreVersion: vi.fn(async () => ({ restored: true as const })),
+      listFileVersions: vi.fn(async () => ({ versions: [{
+        id: VERSION_ID, created_at: '2026-12-03T03:00:00Z', reason: 'upload' as const, size: 10,
+        sha256: 'a'.repeat(64), device_name: 'iPad', author_display_name: 'Alex',
+      }] })),
+      restoreFileVersion: vi.fn(),
+    };
+    const modal = new HistoryModal({} as App, api, NODE_ID, vi.fn(async () => true), () => true, 'file', () => false);
+
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+
+    expect(content.settings[0]?.nameEl.text).toContain('iPad');
+    expect(content.settings[0]?.controls).toHaveLength(0);
+    expect(content.textContent).toContain('Restoring a version needs edit access.');
+  });
+
+  it('refuses a version restore when the role dropped to viewer after the dialog opened', async () => {
+    const api: HistoryApi = {
+      listVersions: vi.fn(async () => ({ versions: [{
+        id: VERSION_ID,
+        created_at: '2026-12-03T03:00:00Z',
+        reason: 'idle' as const,
+        size: 5,
+        author_display_name: 'Alex',
+      }] })),
+      getVersion: vi.fn(async () => ({ text: 'older text' })),
+      restoreVersion: vi.fn(async () => ({ restored: true as const })),
+    };
+    let editor = true;
+    // The role drops while the confirmation is open (the binding's role is read live).
+    const confirm = vi.fn(async () => { editor = false; return true; });
+    const modal = new HistoryModal({} as App, api, NODE_ID, confirm, () => true, 'note', () => editor);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    await (content.settings[0]?.controls[0] as unknown as { handler: () => Promise<void> }).handler();
+    const selected = content.settings.find((setting) => setting.nameEl.text === 'Selected version');
+    const restore = selected?.controls.find(
+      (control) => 'label' in control && control.label === 'Restore this version',
+    ) as unknown as { handler: () => Promise<void> };
+
+    await restore.handler();
+
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(api.restoreVersion).not.toHaveBeenCalled();
+    expect(selected?.descEl.textContent).toBe('Restoring a version needs edit access.');
+  });
 });
 
 describe('trash modal', () => {
-  function api(role: 'owner' | 'editor'): TrashApi {
+  function api(role: 'owner' | 'manager' | 'editor' | 'viewer'): TrashApi {
     return {
       listVaults: vi.fn(async () => ({ vaults: [{ id: VAULT_ID, name: 'Notes', role, ownerName: '' }] })),
       listTrash: vi.fn(async () => ({ entries: [{
@@ -568,6 +689,31 @@ describe('trash modal', () => {
     const row = (modal.contentEl as unknown as FakeEl).settings
       .find((setting) => setting.nameEl.text === 'scan.pdf');
     expect(row?.controls[0]).toMatchObject({ label: 'Restore' });
+  });
+
+  it.each([
+    ['viewer', false, false],
+    ['editor', false, false],
+    ['manager', true, false],
+    ['owner', true, true],
+  ] as const)('the %s role reads shared trash; restore=%s, empty=%s', async (role, canRestore, canEmpty) => {
+    const service = api(role);
+    // A shared vault appears only in the include=shared listing.
+    vi.mocked(service.listVaults).mockImplementation(async (options?: { includeShared: boolean }) => ({
+      vaults: options?.includeShared === true || role === 'owner'
+        ? [{ id: VAULT_ID, name: 'Notes', role, ownerName: 'Owner' }] : [],
+    }));
+    const modal = new TrashModal({} as App, service, VAULT_ID, vi.fn(async () => true));
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const row = content.settings.find((setting) => setting.nameEl.text === 'Deleted.md');
+
+    expect(row).toBeDefined();
+    expect(row?.controls.some((control) => 'label' in control && control.label === 'Restore')).toBe(canRestore);
+    expect(content.settings.some((setting) => setting.nameEl.text === 'Empty trash')).toBe(canEmpty);
+    if (!canRestore) expect(content.textContent).toContain('Restoring from trash needs manager access.');
+    expect(service.applyOps).not.toHaveBeenCalled();
   });
 
   it('does not offer empty trash to non-owners', async () => {

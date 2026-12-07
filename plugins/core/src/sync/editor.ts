@@ -24,6 +24,8 @@ export interface EditorSyncEngine {
   awareness(nodeId: string): Awareness | null;
   ingestDisk(nodeId: string, text: string): Promise<void>;
   subscribe(fn: () => void): () => void;
+  /** Emits a node id when its live provider, and so its Awareness, was replaced. */
+  subscribeAwareness(fn: (nodeId: string) => void): () => void;
 }
 
 /** Binds Obsidian source editors to their note document without replacing the whole editor value. */
@@ -52,6 +54,8 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     private sessionId: string | null = null;
     private bindingToken: object | null = null;
     private undoManager: Y.UndoManager | null = null;
+    private ytext: Y.Text | null = null;
+    private awareness: Awareness | null = null;
     private offPresence: (() => void) | null = null;
     private binding = false;
     private bindPending = false;
@@ -60,6 +64,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     private destroyed = false;
     private generation = 0;
     private readonly unsubscribe: () => void;
+    private readonly unsubscribeAwareness: () => void;
 
     constructor(private readonly view: EditorView) {
       this.path = editorPath(view.state);
@@ -69,7 +74,11 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
           this.nodeId !== null
           && (this.sessionId !== engine.deviceSessionId || this.bindingToken !== engine.bindingToken)
         ) this.release();
+        else this.rebindAwareness();
         this.requestBind();
+      });
+      this.unsubscribeAwareness = engine.subscribeAwareness((nodeId) => {
+        if (nodeId === this.nodeId) this.rebindAwareness();
       });
       this.requestBind();
     }
@@ -86,6 +95,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     destroy(): void {
       this.destroyed = true;
       this.unsubscribe();
+      this.unsubscribeAwareness();
       this.bindPending = false;
       this.clearBindRetry();
       this.release(false);
@@ -132,8 +142,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
         const document = await engine.attach(nodeId, 'live');
         attachedId = nodeId;
         if (!this.isCurrent(path, generation, sessionId, bindingToken)) return false;
-        const awareness = engine.awareness(nodeId);
-        if (awareness === null) throw new Error('Live note awareness is unavailable');
+        if (engine.awareness(nodeId) === null) throw new Error('Live note awareness is unavailable');
 
         while (this.isCurrent(path, generation, sessionId, bindingToken)) {
           // Ingest only a stable editor snapshot. If typing wins the await, repeat with the newer value.
@@ -143,34 +152,24 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
           if (this.view.state.doc.toString() !== snapshot) continue;
 
           // No await is allowed between the stable-snapshot check and the single alignment dispatch.
-          awareness.setLocalStateField('user', {
-            uid: engine.userId,
-            name: engine.deviceName,
-            color: cursorColor(engine.deviceSessionId),
-          });
-          this.offPresence = engine.presence?.normalise(awareness) ?? null;
+          // The provider can be replaced during the ingest (final review B3): bind the current one.
+          const awareness = engine.awareness(nodeId);
+          if (awareness === null) throw new Error('Live note awareness is unavailable');
+          this.installIdentity(awareness);
           const ytext = document.getText(TEXT_KEY);
           const undoManager = new Y.UndoManager(ytext, { trackedOrigins: new Set() });
           const change = minimalChange(snapshot, ytext.toJSON());
-          const extension = [
-            yCollab(ytext, awareness, { undoManager }),
-            // y-codemirror marks remote editor transactions; keep them out of Obsidian's CM history.
-            EditorState.transactionExtender.of((transaction) =>
-              transaction.annotation(ySyncAnnotation) === undefined
-                ? null
-                : { annotations: Transaction.addToHistory.of(false) }),
-            // This keymap consumes undo/redo before Obsidian's history keymap can see the event.
-            Prec.highest(keymap.of(yUndoManagerKeymap)),
-          ];
           this.view.dispatch({
             ...(change === null ? {} : { changes: change }),
-            effects: collaboration.reconfigure(extension),
+            effects: collaboration.reconfigure(collaborationExtension(ytext, awareness, undoManager)),
             annotations: [Transaction.addToHistory.of(false), alignment.of(true)],
           });
           this.nodeId = nodeId;
           this.sessionId = engine.deviceSessionId;
           this.bindingToken = engine.bindingToken;
           this.undoManager = undoManager;
+          this.ytext = ytext;
+          this.awareness = awareness;
           this.bindRetryMs = INITIAL_BIND_RETRY_MS;
           // Newly installed y-codemirror plugins calculate decorations on their first update.
           this.view.dispatch({});
@@ -186,6 +185,41 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
           engine.detach(attachedId);
         }
       }
+    }
+
+    /** Verified local identity first, then Presence, before yCollab subscribes to the awareness. */
+    private installIdentity(awareness: Awareness): void {
+      awareness.setLocalStateField('user', {
+        uid: engine.userId,
+        name: engine.deviceName,
+        color: cursorColor(engine.deviceSessionId),
+      });
+      this.offPresence?.();
+      this.offPresence = engine.presence?.normalise(awareness) ?? null;
+    }
+
+    /**
+     * A replaced provider (an unchanged-access kick, a failed connection) brings a new Awareness
+     * for the same document. Rebind yCollab to it, keeping the text binding and undo history.
+     */
+    private rebindAwareness(): void {
+      const nodeId = this.nodeId;
+      const ytext = this.ytext;
+      const undoManager = this.undoManager;
+      if (this.destroyed || nodeId === null || ytext === null || undoManager === null) return;
+      const awareness = engine.awareness(nodeId);
+      if (awareness === null || awareness === this.awareness) return;
+      this.installIdentity(awareness);
+      this.awareness = awareness;
+      // y-codemirror's view plugins read their awareness only when constructed, and CodeMirror keeps
+      // a plugin instance across a reconfigure that still contains it: remove them, then reinstall.
+      // Both dispatches are synchronous, so no editor change can fall between them.
+      this.view.dispatch({ effects: collaboration.reconfigure([]) });
+      this.view.dispatch({
+        effects: collaboration.reconfigure(collaborationExtension(ytext, awareness, undoManager)),
+      });
+      // Newly installed y-codemirror plugins calculate decorations on their first update.
+      this.view.dispatch({});
     }
 
     private scheduleBindRetry(): void {
@@ -221,6 +255,8 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       }
       this.undoManager?.destroy();
       this.undoManager = null;
+      this.ytext = null;
+      this.awareness = null;
       this.offPresence?.();
       this.offPresence = null;
       if (this.nodeId !== null) engine.detach(this.nodeId);
@@ -230,6 +266,19 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     }
   });
   return [collaboration.of([]), permission.of(permissions()), viewerBoundary, fileIdentityBoundary, plugin];
+}
+
+function collaborationExtension(ytext: Y.Text, awareness: Awareness, undoManager: Y.UndoManager): Extension {
+  return [
+    yCollab(ytext, awareness, { undoManager }),
+    // y-codemirror marks remote editor transactions; keep them out of Obsidian's CM history.
+    EditorState.transactionExtender.of((transaction) =>
+      transaction.annotation(ySyncAnnotation) === undefined
+        ? null
+        : { annotations: Transaction.addToHistory.of(false) }),
+    // This keymap consumes undo/redo before Obsidian's history keymap can see the event.
+    Prec.highest(keymap.of(yUndoManagerKeymap)),
+  ];
 }
 
 function editorPath(state: EditorState): string | null {

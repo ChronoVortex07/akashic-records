@@ -13,6 +13,20 @@ import { BASE, deferred, flush } from './helpers';
 const VAULT_ID = '1'.repeat(32);
 const USER_ID = '2'.repeat(32);
 
+type ShareApiStub = Pick<SyncApi, 'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'>;
+type PeopleViewStub = Awaited<ReturnType<SyncApi['people']>>;
+type ControlStub = { disabled: boolean; label?: string; handler: ((value?: string) => unknown) | null };
+
+const rowsOf = (modal: ShareModal) => (modal.contentEl as unknown as FakeEl).settings as Setting[];
+const textOf = (modal: ShareModal) => (modal.contentEl as unknown as FakeEl).textContent;
+const allControls = (modal: ShareModal) =>
+  rowsOf(modal).flatMap((row) => row.controls as unknown as ControlStub[]);
+const buttonOf = (row: Setting, label: string) => {
+  const button = (row.controls as unknown as ControlStub[]).find((control) => control.label === label);
+  if (button === undefined) throw new Error(`no ${label} button`);
+  return button as ControlStub & { handler: () => Promise<void> };
+};
+
 function setupPlugin() {
   const workspaceHandlers = new Map<string, (...args: unknown[]) => unknown>();
   let activeFile: { path: string } | null = null;
@@ -121,6 +135,142 @@ describe('share modal', () => {
     expect(rows.find((row) => row.nameEl.text === 'Sam')?.controls).toHaveLength(2);
   });
 
+  it('offers Withdraw only on waiting invitations, and Withdraw withdraws that invitation', async () => {
+    const waiting = {
+      id: '3'.repeat(32), email: 'waiting@example.com', role: 'editor' as const, status: 'waiting' as const,
+      createdAt: '2026-12-05T00:00:00Z',
+    };
+    const declined = {
+      id: '4'.repeat(32), email: 'declined@example.com', role: 'viewer' as const, status: 'declined' as const,
+      createdAt: '2026-12-05T00:00:00Z',
+    };
+    let invitations = [waiting, declined];
+    const api = {
+      people: vi.fn(async () => ({
+        people: [{ userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' }],
+        invitations,
+      })),
+      invite: vi.fn(),
+      // The service accepts only waiting invitations (shares.py withdraw).
+      withdrawInvitation: vi.fn(async (_vaultId: string, id: string) => {
+        if (!invitations.some((invitation) => invitation.id === id && invitation.status === 'waiting')) {
+          throw new Error('not found');
+        }
+        invitations = invitations.filter((invitation) => invitation.id !== id);
+      }),
+      setRole: vi.fn(),
+      removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+    const declinedRow = rowsOf(modal).find((row) => row.nameEl.text === 'declined@example.com')!;
+    expect(declinedRow.descEl.textContent).toContain('Declined · viewer');
+    expect(declinedRow.controls).toHaveLength(0);
+    const waitingRow = rowsOf(modal).find((row) => row.nameEl.text === 'waiting@example.com')!;
+    const withdraw = buttonOf(waitingRow, 'Withdraw');
+
+    await withdraw.handler!();
+
+    expect(api.withdrawInvitation).toHaveBeenCalledExactlyOnceWith(VAULT_ID, waiting.id);
+    expect(rowsOf(modal).map((row) => row.nameEl.text)).not.toContain('waiting@example.com');
+    expect(rowsOf(modal).map((row) => row.nameEl.text)).toContain('declined@example.com');
+    expect(textOf(modal)).toContain('Invitation withdrawn.');
+    expect(textOf(modal)).not.toContain('could not be saved');
+  });
+
+  it('disables every sharing control while a change and its refresh run, then shows the outcome', async () => {
+    const remove = deferred<void>();
+    const reload = deferred<PeopleViewStub>();
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
+    const kim = { userId: '5'.repeat(32), displayName: 'Kim', role: 'viewer' as const, email: 'kim@example.com' };
+    const owner = { userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' };
+    const waiting = {
+      id: '6'.repeat(32), email: 'waiting@example.com', role: 'editor' as const, status: 'waiting' as const,
+      createdAt: '2026-12-05T00:00:00Z',
+    };
+    const people = vi.fn()
+      .mockResolvedValueOnce({ people: [owner, sam, kim], invitations: [waiting] })
+      .mockImplementationOnce(() => reload.promise);
+    const api = {
+      people,
+      invite: vi.fn(async () => ({})),
+      withdrawInvitation: vi.fn(async () => undefined),
+      setRole: vi.fn(async () => undefined),
+      removePerson: vi.fn(() => remove.promise),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+    const removing = buttonOf(rowsOf(modal).find((row) => row.nameEl.text === 'Sam')!, 'Remove').handler!();
+    await flush();
+
+    // Every control is disabled while the request is pending, and the modal says so.
+    expect(allControls(modal).length).toBeGreaterThan(0);
+    expect(allControls(modal).every((control) => control.disabled)).toBe(true);
+    expect(textOf(modal)).toContain('Saving…');
+    // A second attempt (a stale control's handler) is not sent and is not silently dropped.
+    const kimRole = rowsOf(modal).find((row) => row.nameEl.text === 'Kim')!.controls[0] as unknown as {
+      handler: (value: string) => Promise<void>;
+    };
+    await kimRole.handler('editor');
+    expect(api.setRole).not.toHaveBeenCalled();
+    expect(textOf(modal)).toContain('Wait for the current change to finish.');
+
+    remove.resolve();
+    await flush();
+    // The lock holds through the refresh that follows the change.
+    expect(people).toHaveBeenCalledTimes(2);
+    expect(allControls(modal).every((control) => control.disabled)).toBe(true);
+    await kimRole.handler('editor');
+    expect(api.setRole).not.toHaveBeenCalled();
+    expect(people).toHaveBeenCalledTimes(2);
+
+    reload.resolve({ people: [owner, kim], invitations: [waiting] });
+    await removing;
+    await flush();
+    expect(api.removePerson).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId);
+    expect(rowsOf(modal).map((row) => row.nameEl.text)).not.toContain('Sam');
+    expect(allControls(modal).some((control) => control.disabled)).toBe(false);
+    expect(textOf(modal)).toContain('Removed Sam.');
+    expect(textOf(modal)).not.toContain('Saving…');
+    expect(textOf(modal)).not.toContain('Wait for the current change to finish.');
+  });
+
+  it('a role change uses the chosen role, and a failed change restores the row and says so', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
+    const owner = { userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' };
+    const api = {
+      people: vi.fn(async () => ({ people: [owner, sam], invitations: [] })),
+      invite: vi.fn(),
+      withdrawInvitation: vi.fn(),
+      setRole: vi.fn()
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce(undefined),
+      removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+    const roleOf = () => rowsOf(modal).find((row) => row.nameEl.text === 'Sam')!.controls[0] as unknown as {
+      value: string; disabled: boolean; handler: (value: string) => Promise<void>;
+    };
+    await roleOf().handler('manager');
+
+    expect(api.setRole).toHaveBeenLastCalledWith(VAULT_ID, sam.userId, 'manager');
+    expect(textOf(modal)).toContain('The sharing change could not be saved. Try again.');
+    expect(roleOf().value).toBe('editor');
+    expect(roleOf().disabled).toBe(false);
+
+    await roleOf().handler('viewer');
+    expect(api.setRole).toHaveBeenLastCalledWith(VAULT_ID, sam.userId, 'viewer');
+    expect(textOf(modal)).toContain('Sam is now a viewer.');
+    expect(textOf(modal)).not.toContain('could not be saved');
+  });
+
   it('registers Share this vault only for owner and manager bindings', async () => {
     const { plugin } = setupPlugin();
     await plugin.onload();
@@ -148,7 +298,7 @@ describe('share modal', () => {
     plugin.onunload();
   });
 
-  it('hides plugin write actions from a viewer file menu and commands', async () => {
+  it('gives a viewer read-only version history and trash (spec §4.1), without their restore actions', async () => {
     const { plugin, workspaceHandlers, setActiveFile } = setupPlugin();
     await plugin.onload();
     vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
@@ -180,19 +330,61 @@ describe('share modal', () => {
       },
     };
 
+    const history = {
+      listVersions: vi.fn(async () => ({ versions: [] })),
+      getVersion: vi.fn(),
+      restoreVersion: vi.fn(),
+      listFileVersions: vi.fn(async () => ({ versions: [{
+        id: '4'.repeat(32), created_at: '2026-12-03T03:00:00Z', reason: 'upload' as const, size: 10,
+        sha256: 'a'.repeat(64), device_name: 'iPad', author_display_name: 'Alex',
+      }] })),
+      restoreFileVersion: vi.fn(),
+      listVaults: vi.fn(async () => ({ vaults: [{ id: VAULT_ID, name: 'Research', role: 'viewer' as const,
+        ownerName: 'Owner' }] })),
+      listTrash: vi.fn(async () => ({ entries: [{
+        node_id: '5'.repeat(32), name: 'Deleted.md', kind: 'note' as const, original_parent_id: null,
+        deleted_at: '2026-12-01T00:00:00Z', purge_after: '2026-12-31T00:00:00Z',
+      }] })),
+      applyOps: vi.fn(),
+      emptyTrash: vi.fn(),
+    };
+    const apiHost = plugin as unknown as { createSyncApi(): typeof history };
+    vi.spyOn(apiHost, 'createSyncApi').mockReturnValue(history);
+    const opened: Modal[] = [];
+    const originalOpen = Modal.prototype.open;
+    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
+      opened.push(this);
+      originalOpen.call(this);
+    });
+
     workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
-    expect(titles).not.toContain('Show version history');
+    expect(titles).toContain('Show version history');
     const commands = (plugin as unknown as {
       commands: Array<{ id: string; checkCallback?: (checking: boolean) => boolean | void }>;
     }).commands;
-    expect(commands.find(({ id }) => id === 'show-version-history')?.checkCallback?.(true)).toBe(false);
-    expect(commands.find(({ id }) => id === 'open-trash')?.checkCallback?.(true)).toBe(false);
+    const showHistory = commands.find(({ id }) => id === 'show-version-history')!;
+    const openTrash = commands.find(({ id }) => id === 'open-trash')!;
+    expect(showHistory.checkCallback?.(true)).toBe(true);
+    expect(openTrash.checkCallback?.(true)).toBe(true);
+
+    showHistory.checkCallback?.(false);
+    openTrash.checkCallback?.(false);
+    await flush();
+    const [historyModal, trashModal] = opened.map((modal) => modal.contentEl as unknown as FakeEl);
+    expect(history.listFileVersions).toHaveBeenCalledExactlyOnceWith('3'.repeat(32));
+    expect(historyModal?.settings[0]?.nameEl.text).toContain('iPad');
+    expect(historyModal?.settings[0]?.controls).toHaveLength(0);
+    expect(trashModal?.settings.find((row) => row.nameEl.text === 'Deleted.md')?.controls).toHaveLength(0);
+    expect(trashModal?.settings.some((row) => row.nameEl.text === 'Empty trash')).toBe(false);
 
     binding.role = 'editor';
+    titles.length = 0;
     workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
     expect(titles).toContain('Show version history');
-    expect(commands.find(({ id }) => id === 'show-version-history')?.checkCallback?.(true)).toBe(true);
-    expect(commands.find(({ id }) => id === 'open-trash')?.checkCallback?.(true)).toBe(true);
+    showHistory.checkCallback?.(false);
+    await flush();
+    const editorHistory = opened.at(-1)!.contentEl as unknown as FakeEl;
+    expect((editorHistory.settings[0]?.controls[0] as unknown as { label: string }).label).toBe('Restore');
     plugin.syncEngine = null;
     plugin.onunload();
   });

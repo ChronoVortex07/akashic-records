@@ -15,7 +15,7 @@ import { MemoryVault } from './memoryVault';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
-import { SHARED_VAULT_EMPTY_REFUSAL } from '../src/ui/BindModal';
+import { SHARED_SETUP_ROLE_CHANGED, SHARED_VAULT_EMPTY_REFUSAL } from '../src/ui/BindModal';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
 import { FakeEl, Setting } from './stubs/obsidian';
@@ -934,6 +934,46 @@ describe('plugin account wiring', () => {
     expect(await f.store.getBinding()).toBeNull();
     expect(await f.store.getPendingBinding()).toMatchObject({ vaultId: f.vaultId, rescueFolder: 'Unsynced changes' });
     expect(await f.store.bindingJournal()).toHaveLength(2);
+    f.store.close();
+  });
+
+  // Ruling R28: resuming after a role change would bind under the new role and publish edits
+  // made while the interrupted setup was a viewer (the initial bind clears upgradeReset).
+  it.each([
+    ['viewer', 'editor'],
+    ['viewer', 'manager'],
+    ['editor', 'viewer'],
+  ] as const)('a shared setup interrupted as %s refuses to resume as %s and keeps its progress', async (before, now) => {
+    const f = await interruptedSharedSetup(`shared-binding-resume-role-${before}-${now}`);
+    await f.store.setPendingBinding({ ...(await f.store.getPendingBinding())!, role: before });
+    const target = { ...f.target, vault: { ...f.target.vault, role: now } };
+
+    const preview = await f.plugin.previewBinding(target);
+    expect(preview.sharedRefusal).toBe(SHARED_SETUP_ROLE_CHANGED);
+    await expect(f.plugin.startBinding(preview, false, vi.fn())).rejects.toThrow(SHARED_SETUP_ROLE_CHANGED);
+
+    // Nothing ran: the engine never bound, so nothing was uploaded or published.
+    expect(f.bind).not.toHaveBeenCalled();
+    expect(await f.store.getBinding()).toBeNull();
+    expect(await f.store.getPendingBinding()).toMatchObject({ vaultId: f.vaultId, role: before });
+    expect(await f.store.bindingJournal()).toHaveLength(2);
+    const edited = f.app.vault.getAbstractFileByPath('Docs/Remote.md') as unknown as Parameters<Vault['read']>[0];
+    expect(await f.app.vault.read(edited)).toBe('remote text edited during the interruption');
+    expect((f.plugin as unknown as { pendingSyncBinding: Binding | null }).pendingSyncBinding).toBeNull();
+    f.store.close();
+  });
+
+  it('a viewer setup interrupted after downloads resumes as the same viewer role', async () => {
+    const f = await interruptedSharedSetup('shared-binding-resume-viewer');
+    await f.store.setPendingBinding({ ...(await f.store.getPendingBinding())!, role: 'viewer' });
+    const target = { ...f.target, vault: { ...f.target.vault, role: 'viewer' as const } };
+
+    const preview = await f.plugin.previewBinding(target);
+    expect(preview.sharedRefusal).toBeUndefined();
+    await f.plugin.startBinding(preview, false, vi.fn());
+
+    expect(f.bind).toHaveBeenCalledOnce();
+    expect(await f.store.getBinding()).toMatchObject({ vaultId: f.vaultId, role: 'viewer' });
     f.store.close();
   });
 

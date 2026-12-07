@@ -28,8 +28,8 @@ afterEach(async () => {
   document.body.replaceChildren();
 });
 
-async function fixture(people: () => Promise<Person[]>, ownerId?: string) {
-  const presence = new Presence(people, ownerId);
+async function fixture(people: () => Promise<Person[]>, ownerId?: string, now?: () => number) {
+  const presence = new Presence(people, ownerId, now);
   cleanups.push(() => presence.dispose());
   const doc = new Y.Doc();
   doc.getText('content').insert(0, 'hello');
@@ -40,6 +40,7 @@ async function fixture(people: () => Promise<Person[]>, ownerId?: string) {
     isReadOnly: () => false,
     nodeIdForPath: async () => 'note', attach: async () => doc, detach: () => undefined,
     awareness: () => awareness, ingestDisk: async () => undefined, subscribe: () => () => undefined,
+    subscribeAwareness: () => () => undefined,
   };
   const views: EditorView[] = [];
   const view = () => {
@@ -91,6 +92,54 @@ describe('verified cursor presence', () => {
     await bound(f.awareness);
     f.remote(OTHER).send('Alex');
     expect(labels(view)).toEqual(['Someone']);
+  });
+
+  // Final review B4/D1: a collaborator who accepts after the roster loaded is named through a
+  // production signal (a bounded lookup when an unknown verified uid appears), not a manual refresh.
+  it('names a newly accepted collaborator through one bounded lookup', async () => {
+    let now = 0;
+    let people = [person(LOCAL, 'Owner')];
+    const lookup = vi.fn(async () => people);
+    const f = await fixture(lookup, undefined, () => now);
+    const view = f.view();
+    await bound(f.awareness);
+    expect(lookup).toHaveBeenCalledOnce();
+    people = [person(LOCAL, 'Owner'), person(OTHER, 'Friend')];
+
+    f.remote(OTHER).send('Forged');
+    expect(labels(view)).toEqual(['Someone']);
+    await vi.waitFor(() => expect(labels(view)).toEqual(['Friend']));
+    expect(lookup).toHaveBeenCalledTimes(2);
+
+    // A uid that stays unknown costs at most one lookup per interval, however often it moves.
+    const stranger = f.remote('4'.repeat(32));
+    stranger.send();
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(3));
+    for (let move = 0; move < 5; move++) stranger.send(`move ${move}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(labels(view).sort()).toEqual(['Friend', 'Someone']);
+    now += 30_000;
+    stranger.send('later');
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(4));
+  });
+
+  it('serialises unknown-uid lookups: one in flight, one queued', async () => {
+    const first = deferred<Person[]>();
+    const lookup = vi.fn<() => Promise<Person[]>>().mockResolvedValueOnce([person(LOCAL, 'Owner')]);
+    const f = await fixture(lookup);
+    const view = f.view();
+    await bound(f.awareness);
+    lookup.mockReturnValueOnce(first.promise)
+      .mockResolvedValue([person(LOCAL, 'Owner'), person(OTHER, 'Friend'), person('4'.repeat(32), 'Sam')]);
+
+    f.remote(OTHER).send();
+    f.remote('4'.repeat(32)).send();
+    f.remote('5'.repeat(32)).send();
+    expect(lookup).toHaveBeenCalledTimes(2);
+    first.resolve([person(LOCAL, 'Owner'), person(OTHER, 'Friend')]);
+    await vi.waitFor(() => expect(labels(view).sort()).toEqual(['Friend', 'Sam', 'Someone']));
+    expect(lookup).toHaveBeenCalledTimes(3);
   });
 
   it('replaces rendered identity when an incoming uid reuses a client id with the same colour', async () => {

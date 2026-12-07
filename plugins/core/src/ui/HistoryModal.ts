@@ -20,6 +20,9 @@ export interface HistoryApi {
   restoreFileVersion?(nodeId: string, versionId: string): Promise<RestoreFileResponse>;
 }
 
+/** Shown in place of restore actions when the binding's role cannot write (spec §4.1). */
+export const VERSION_RESTORE_NEEDS_EDIT = 'Restoring a version needs edit access.';
+
 export class HistoryModal extends Modal {
   private generation = 0;
   private readonly confirm: ConfirmAction;
@@ -31,6 +34,8 @@ export class HistoryModal extends Modal {
     confirm?: ConfirmAction,
     private readonly isCurrent: () => boolean = () => true,
     private readonly mode: 'note' | 'file' = 'note',
+    /** Every role may read history; restoring a version needs `WRITE` (editor and above). */
+    private readonly canRestore: () => boolean = () => true,
   ) {
     super(app);
     this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
@@ -71,6 +76,8 @@ export class HistoryModal extends Modal {
       this.contentEl.createEl('p', { text: 'No earlier versions are available.' });
       return;
     }
+    const restorable = this.canRestore();
+    if (!restorable) this.contentEl.createEl('p', { text: VERSION_RESTORE_NEEDS_EDIT });
     for (const version of versions) {
       const setting = new Setting(this.contentEl)
         .setName([
@@ -79,10 +86,15 @@ export class HistoryModal extends Modal {
           formatBytes(version.size),
           fileReasonLabel(version.reason),
         ].join(' · '));
+      if (!restorable) continue;
       setting.addButton((button) => button.setButtonText('Restore').onClick(async () => {
         if (generation !== this.generation) return;
         if (!await this.confirm("The current file is kept in the file's history first.")) return;
         if (generation !== this.generation) return;
+        if (!this.canRestore()) {
+          setting.setDesc(VERSION_RESTORE_NEEDS_EDIT);
+          return;
+        }
         if (!this.isCurrent()) {
           setting.setDesc('Sync changed. Open version history again.');
           return;
@@ -137,39 +149,45 @@ export class HistoryModal extends Modal {
           }
         }));
     }
+    const restorable = this.canRestore();
+    if (!restorable) this.contentEl.createEl('p', { text: VERSION_RESTORE_NEEDS_EDIT });
     previewSetting = new Setting(this.contentEl)
       .setName('Selected version')
       .setDesc('Select a version above to preview its text.');
-    previewSetting
-      .addTextArea((text) => {
-        text.inputEl.readOnly = true;
-        text.inputEl.addClass('akashic-history-preview');
-        setPreview = (value) => text.setValue(value);
-        return text;
-      })
-      .addButton((button) => {
-        setRestoreDisabled = (disabled) => button.setDisabled(disabled);
-        return button.setButtonText('Restore this version').setDisabled(true).onClick(async () => {
-          const version = selected;
-          if (version === null || generation !== this.generation) return;
-          if (!await this.confirm('The current text is kept as a version first.')) return;
-          if (generation !== this.generation) return;
-          if (!this.isCurrent()) {
-            previewSetting.setDesc('Sync changed. Open version history again.');
-            return;
+    previewSetting.addTextArea((text) => {
+      text.inputEl.readOnly = true;
+      text.inputEl.addClass('akashic-history-preview');
+      setPreview = (value) => text.setValue(value);
+      return text;
+    });
+    if (!restorable) return;
+    previewSetting.addButton((button) => {
+      setRestoreDisabled = (disabled) => button.setDisabled(disabled);
+      return button.setButtonText('Restore this version').setDisabled(true).onClick(async () => {
+        const version = selected;
+        if (version === null || generation !== this.generation) return;
+        if (!await this.confirm('The current text is kept as a version first.')) return;
+        if (generation !== this.generation) return;
+        if (!this.canRestore()) {
+          previewSetting.setDesc(VERSION_RESTORE_NEEDS_EDIT);
+          return;
+        }
+        if (!this.isCurrent()) {
+          previewSetting.setDesc('Sync changed. Open version history again.');
+          return;
+        }
+        button.setDisabled(true);
+        try {
+          await this.api.restoreVersion(this.nodeId, version.id);
+          if (generation === this.generation) this.close();
+        } catch {
+          if (generation === this.generation) {
+            previewSetting.setDesc('Could not restore this version. Try again.');
+            button.setDisabled(false);
           }
-          button.setDisabled(true);
-          try {
-            await this.api.restoreVersion(this.nodeId, version.id);
-            if (generation === this.generation) this.close();
-          } catch {
-            if (generation === this.generation) {
-              previewSetting.setDesc('Could not restore this version. Try again.');
-              button.setDisabled(false);
-            }
-          }
-        });
+        }
       });
+    });
   }
 
   private showError(message: string): void {

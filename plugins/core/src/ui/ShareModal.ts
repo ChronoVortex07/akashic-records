@@ -18,6 +18,8 @@ export class ShareModal extends Modal {
   private busy = false;
   private view: PeopleView | null = null;
   private error = '';
+  /** The outcome of the last sharing change, or its progress while it runs. */
+  private status = '';
 
   constructor(
     app: App,
@@ -33,6 +35,7 @@ export class ShareModal extends Modal {
     this.busy = false;
     this.view = null;
     this.error = '';
+    this.status = '';
     const generation = ++this.generation;
     this.setTitle(`Share ${this.vaultName}`);
     this.contentEl.setText('Loading people with access…');
@@ -50,23 +53,31 @@ export class ShareModal extends Modal {
   }
 
   private async refresh(generation: number): Promise<void> {
+    if (await this.load(generation)) {
+      if (this.current(generation)) this.renderView(this.view!, generation);
+      return;
+    }
+    if (!this.current(generation)) return;
+    this.error = 'Could not load people with access. Try again.';
+    if (this.view === null) this.showError(this.error);
+    else this.renderView(this.view, generation);
+  }
+
+  /** Loads the people list into `view`; false when the request failed. */
+  private async load(generation: number): Promise<boolean> {
     try {
       const view = await this.api.people(this.vaultId);
-      if (this.current(generation)) {
-        this.view = view;
-        this.renderView(view, generation);
-      }
+      if (this.current(generation)) this.view = view;
+      return true;
     } catch {
-      if (!this.current(generation)) return;
-      this.error = 'Could not load people with access. Try again.';
-      if (this.view === null) this.showError(this.error);
-      else this.renderView(this.view, generation);
+      return false;
     }
   }
 
   private renderView(view: PeopleView, generation: number): void {
     this.contentEl.empty();
     const errorEl = this.contentEl.createDiv({ cls: 'akashic-error', text: this.error });
+    if (this.status !== '') this.contentEl.createDiv({ cls: 'akashic-sync-progress', text: this.status });
     new Setting(this.contentEl)
       .setName('Invite someone')
       .setDesc('Enter the exact email address for the person you want to invite.')
@@ -90,7 +101,7 @@ export class ShareModal extends Modal {
         await this.act(generation, async () => {
           await this.api.invite(this.vaultId, email, this.role);
           this.email = '';
-        });
+        }, 'Invitation sent.');
       }));
 
     this.contentEl.createEl('p', {
@@ -107,39 +118,70 @@ export class ShareModal extends Modal {
         for (const role of SHARE_ROLES) dropdown.addOption(role, roleLabel(role));
         return dropdown.setValue(person.role).setDisabled(this.busy).onChange(async (value) => {
           if (!isShareRole(value) || value === person.role) return;
-          await this.act(generation, () => this.api.setRole(this.vaultId, person.userId, value));
+          await this.act(
+            generation,
+            () => this.api.setRole(this.vaultId, person.userId, value),
+            `${person.displayName} is now ${withArticle(value)}.`,
+          );
         });
       });
       row.addButton((button) => button.setButtonText('Remove').setWarning().setDisabled(this.busy)
-        .onClick(() => this.act(generation, () => this.api.removePerson(this.vaultId, person.userId))));
+        .onClick(() => this.act(
+          generation,
+          () => this.api.removePerson(this.vaultId, person.userId),
+          `Removed ${person.displayName}.`,
+        )));
     }
 
     for (const invitation of view.invitations ?? []) {
-      new Setting(this.contentEl)
+      const row = new Setting(this.contentEl)
         .setName(invitation.email)
-        .setDesc(`${statusLabel(invitation.status)} · ${invitation.role}`)
-        .addButton((button) => button.setButtonText('Withdraw').setWarning().setDisabled(this.busy)
-          .onClick(() => this.act(
-            generation,
-            () => this.api.withdrawInvitation(this.vaultId, invitation.id),
-          )));
+        .setDesc(`${statusLabel(invitation.status)} · ${invitation.role}`);
+      // Ruling R21 (spec §4.2): only a waiting invitation can be withdrawn; a declined row is
+      // informational (the sharer can send another invitation).
+      if (invitation.status !== 'waiting') continue;
+      row.addButton((button) => button.setButtonText('Withdraw').setWarning().setDisabled(this.busy)
+        .onClick(() => this.act(
+          generation,
+          () => this.api.withdrawInvitation(this.vaultId, invitation.id),
+          'Invitation withdrawn.',
+        )));
     }
   }
 
-  private async act(generation: number, action: () => Promise<unknown>): Promise<void> {
-    if (!this.current(generation) || this.busy) return;
+  /**
+   * Runs one sharing change at a time. Every control is disabled from the moment it starts
+   * until the people list has been reloaded, and the outcome is shown in the modal.
+   */
+  private async act(generation: number, action: () => Promise<unknown>, done: string): Promise<void> {
+    if (!this.current(generation) || this.view === null) return;
+    if (this.busy) {
+      // Controls are disabled while busy; a stale control is told rather than silently ignored.
+      this.error = 'Wait for the current change to finish.';
+      this.renderView(this.view, generation);
+      return;
+    }
     this.busy = true;
     this.error = '';
+    this.status = 'Saving…';
+    this.renderView(this.view, generation);
     try {
-      await action();
-      this.busy = false;
-      if (this.current(generation)) await this.refresh(generation);
-    } catch {
-      this.busy = false;
+      try {
+        await action();
+      } catch {
+        if (!this.current(generation)) return;
+        this.status = '';
+        this.error = 'The sharing change could not be saved. Try again.';
+        return;
+      }
       if (!this.current(generation)) return;
-      this.error = 'The sharing change could not be saved. Try again.';
-      if (this.view === null) this.showError(this.error);
-      else this.renderView(this.view, generation);
+      const loaded = await this.load(generation);
+      if (!this.current(generation)) return;
+      this.status = done;
+      this.error = loaded ? '' : 'The change was saved, but the list could not be reloaded. Reopen to see it.';
+    } finally {
+      this.busy = false;
+      if (this.current(generation) && this.view !== null) this.renderView(this.view, generation);
     }
   }
 
@@ -155,6 +197,10 @@ function isShareRole(value: string): value is ShareRole {
 
 function roleLabel(role: 'owner' | ShareRole): string {
   return role.charAt(0).toUpperCase() + role.slice(1);
+}
+
+function withArticle(role: ShareRole): string {
+  return `${role === 'editor' ? 'an' : 'a'} ${role}`;
 }
 
 function statusLabel(status: 'waiting' | 'declined'): string {

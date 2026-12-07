@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 
-import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { newId, TEXT_KEY } from '@akashic-records/sync-shared';
 import { IDBFactory } from 'fake-indexeddb';
 import * as Y from 'yjs';
@@ -49,6 +49,8 @@ const INITIAL_TEXT = 'AR_SHARING_INITIAL_6d91';
 const OWNER_EDIT = 'AR_SHARING_OWNER_EDIT_31af';
 const FRIEND_EDIT = 'AR_SHARING_FRIEND_EDIT_b802';
 const LATE_EDIT = 'AR_SHARING_LATE_EDIT_9e44';
+const READ_ONLY_PROBE_EDIT = 'AR_SHARING_READ_ONLY_PROBE_c3d8';
+const OWNER_AFTER_DOWNGRADE = 'AR_SHARING_OWNER_AFTER_DOWNGRADE_e15a';
 const OWN_MARKERS = [
   'AR_FRIEND_OWN_AFTER_INVITE_a137',
   'AR_FRIEND_OWN_AFTER_CONVERGENCE_01cc',
@@ -189,18 +191,34 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
   }, TEST_TIMEOUT);
 
   it(CONVERGENCE_SCENARIO, async () => {
-    await ownerShared.engine.presence!.refresh();
+    // The owner's roster loaded before the friend accepted, and nothing reconnects the owner. The
+    // friend's name must arrive through the production path: the owner's Presence looks the
+    // roster up when an unknown verified uid appears (final review B4/D1), with no manual refresh.
     const ownerAwareness = requireAwareness(ownerShared, sharedNoteId);
     const friendAwareness = requireAwareness(friendShared, sharedNoteId);
+    // Stands in for the owner's open editor, which installs Presence on bind (sync/editor.ts).
     releases.push(ownerShared.engine.presence!.normalise(ownerAwareness));
-    friendAwareness.setLocalStateField('user', {
-      uid: friend.capabilities.auth.user.id,
-      name: 'Forged sharing label',
-      color: '#ffffff',
-    });
-    await waitFor(() => [...ownerAwareness.getStates().values()].some((state) =>
-      state.user?.uid === friend.capabilities.auth.user.id
-        && state.user?.name === FRIEND_DISPLAY_NAME), 'verified friend cursor label did not reach the owner');
+    const ownerFeeds = ownerShared.feedSockets.length;
+    const people = owner.api.people.bind(owner.api);
+    let lookups = 0;
+    owner.api.people = async (vaultId) => {
+      lookups++;
+      return await people(vaultId);
+    };
+    try {
+      friendAwareness.setLocalStateField('user', {
+        uid: friend.capabilities.auth.user.id,
+        name: 'Forged sharing label',
+        color: '#ffffff',
+      });
+      await waitFor(() => [...ownerAwareness.getStates().values()].some((state) =>
+        state.user?.uid === friend.capabilities.auth.user.id
+          && state.user?.name === FRIEND_DISPLAY_NAME), 'verified friend cursor label did not reach the owner');
+    } finally {
+      owner.api.people = people;
+    }
+    expect(lookups).toBeGreaterThan(0);
+    expect(ownerShared.feedSockets.length).toBe(ownerFeeds);
     const cursor = [...ownerAwareness.getStates().values()].find((state) =>
       state.user?.uid === friend.capabilities.auth.user.id)?.user;
     expect(cursor?.name).toBe(FRIEND_DISPLAY_NAME);
@@ -231,16 +249,27 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
       await releaseAccess.promise;
       return response;
     };
+    // Every pass the friend's plugin obtains after the role change (its reconnect uses one).
+    const originalIssuePasses = friend.api.issuePasses.bind(friend.api);
+    const issuedAfterChange: Array<{ node_id: string; pass: string; mode: string }> = [];
+    friend.api.issuePasses = async (nodeIds) => {
+      const response = await originalIssuePasses(nodeIds);
+      issuedAfterChange.push(...response.passes);
+      return response;
+    };
 
     try {
+      // The commit happens after the request is sent, so timing from here is conservative: the
+      // middleware holds the response while it attempts delivery (final review D7).
+      const requestSentAt = performance.now();
       const changed = await owner.api.setRole(
         sharedVaultId,
         friend.capabilities.auth.user.id,
         'viewer',
       );
-      const commitReturnedAt = performance.now();
+      const responseAt = performance.now();
       expect(changed.role).toBe('viewer');
-      await assertConnectionsClosedWithin(kickedConnections, commitReturnedAt, 'downgrade');
+      await assertConnectionsClosedWithin(kickedConnections, requestSentAt, responseAt, 'downgrade');
       await accessStarted.promise;
 
       const lateDoc = requireDoc(friendShared, sharedNoteId);
@@ -250,26 +279,35 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
       await waitFor(() => friendShared.engine.isReadOnly(SHARED_PATH),
         'friend engine did not enter viewer mode');
       await friendShared.engine.accessSettled;
+      await waitFor(() => friendShared.engine.getStatus().state === 'live'
+        && openRawSockets(friendShared).some((record) => !kickedConnections.includes(record)),
+      'viewer did not reconnect its shared document read-only');
     } finally {
       releaseAccess.resolve();
       friend.api.listVaults = originalListVaults;
+      friend.api.issuePasses = originalIssuePasses;
     }
 
-    await waitFor(() => friendShared.engine.getStatus().state === 'live'
-      && openRawSockets(friendShared).some((record) => !kickedConnections.includes(record)),
-    'viewer did not reconnect its shared document read-only');
-    const grants = await friend.api.issuePasses([sharedNoteId]);
-    expect(grants.passes).toEqual([
-      expect.objectContaining({ node_id: sharedNoteId, mode: 'read' }),
-    ]);
+    // The late edit never left the device: neither Python nor the owner has it.
     expect(docText(requireDoc(friendShared, sharedNoteId))).toBe(sharedAcceptedText);
     expect(await persistedText(sharedNoteId)).toBe(sharedAcceptedText);
+    expect(docText(requireDoc(ownerShared, sharedNoteId))).not.toContain(LATE_EDIT);
 
     const rescueFiles = (await friendShared.vault.list()).filter(({ path, kind }) =>
       kind === 'file' && path.startsWith('Unsynced changes/'));
     expect(rescueFiles).toHaveLength(1);
     expect(await friendShared.vault.readText(rescueFiles[0]!.path)).toContain(LATE_EDIT);
     expect(await friendShared.vault.readText(SHARED_PATH)).toBe(sharedAcceptedText);
+
+    // Reconnected read-only: the pass the plugin's reconnect used is a read pass, and a write
+    // transmitted on a connection admitted with that exact pass is refused by the sync server,
+    // while an owner edit made afterwards is applied, persisted and relayed to that connection.
+    const reconnectPass = issuedAfterChange.filter(({ node_id }) => node_id === sharedNoteId).at(-1);
+    expect(reconnectPass).toMatchObject({ node_id: sharedNoteId, mode: 'read' });
+    await assertWriteRefused(reconnectPass!.pass);
+    await waitFor(async () => docText(requireDoc(friendShared, sharedNoteId)) === sharedAcceptedText
+      && await friendShared.vault.readText(SHARED_PATH) === sharedAcceptedText,
+    'the viewer did not receive the owner edit made after the downgrade');
     expect(friendOwnSocket.socket.readyState).toBe(WebSocket.OPEN);
     await appendOwn(OWN_MARKERS[2]);
   }, TEST_TIMEOUT);
@@ -279,9 +317,10 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
     expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
 
+    const requestSentAt = performance.now();
     await owner.api.removePerson(sharedVaultId, friend.capabilities.auth.user.id);
-    const commitReturnedAt = performance.now();
-    await assertConnectionsClosedWithin(kickedConnections, commitReturnedAt, 'removal');
+    const responseAt = performance.now();
+    await assertConnectionsClosedWithin(kickedConnections, requestSentAt, responseAt, 'removal');
     await waitFor(() => friendShared.engine.getStatus().state === 'off',
       'removed shared binding did not finish access-loss cleanup');
     await friendShared.engine.accessSettled;
@@ -506,22 +545,84 @@ function openConnections(runtime: Runtime): Array<SocketRecord<WebSocket>> {
     .filter(({ socket }) => socket.readyState === WebSocket.OPEN);
 }
 
+/**
+ * Every captured connection closed no later than five seconds after the mutation request was
+ * sent. The commit happens after the send, so this bound is at least as strict as "five seconds
+ * after the commit"; the response time is reported only to show how much delivery it hid.
+ */
 async function assertConnectionsClosedWithin(
   connections: Array<SocketRecord<WebSocket>>,
-  commitReturnedAt: number,
+  requestSentAt: number,
+  responseAt: number,
   action: string,
 ): Promise<void> {
   await waitFor(
     () => connections.every(({ closedAt }) => closedAt !== undefined),
-    `${action} kick did not close every captured shared-vault connection within five seconds`,
-    KICK_BOUND_MS,
+    `${action} kick did not close every captured shared-vault connection`,
+    Math.max(0, requestSentAt + KICK_BOUND_MS - performance.now()) + 1_000,
   );
   for (const connection of connections) {
     if (connection.closedAt === undefined) {
       throw new Error(`${action} connection ${connection.path} has no closure timestamp`);
     }
-    expect(connection.closedAt).toBeLessThanOrEqual(commitReturnedAt + KICK_BOUND_MS);
+    const sinceSend = Math.round(connection.closedAt - requestSentAt);
+    const sinceResponse = Math.round(connection.closedAt - responseAt);
+    expect(
+      sinceSend,
+      `${action} connection ${connection.path} closed ${sinceSend} ms after the request was sent `
+        + `(${sinceResponse} ms after the response)`,
+    ).toBeLessThanOrEqual(KICK_BOUND_MS);
     expect(connection.socket.readyState).toBe(WebSocket.CLOSED);
+  }
+}
+
+/** A write sent on a document connection admitted with `pass` is refused, not applied. */
+async function assertWriteRefused(pass: string): Promise<void> {
+  const syncUrl = friend.capabilities.sync?.url;
+  if (syncUrl === undefined) throw new Error('the service advertises no sync URL');
+  const socket = new HocuspocusProviderWebsocket({
+    url: syncUrl,
+    WebSocketPolyfill: WebSocket,
+    delay: 10,
+    minDelay: 10,
+    maxDelay: 100,
+    jitter: false,
+  });
+  const document = new Y.Doc();
+  let synced = false;
+  const probe = new HocuspocusProvider({
+    name: sharedNoteId,
+    document,
+    websocketProvider: socket,
+    token: pass,
+    onSynced: () => { synced = true; },
+  });
+  probe.attach();
+  void socket.connect();
+  try {
+    await waitFor(() => synced, 'the read-only probe did not sync');
+    expect(docText(document)).toBe(sharedAcceptedText);
+    await waitFor(() => !probe.hasUnsyncedChanges, 'the read-only probe did not settle its handshake');
+
+    document.getText(TEXT_KEY).insert(0, `${READ_ONLY_PROBE_EDIT} `);
+    expect(probe.hasUnsyncedChanges).toBe(true);
+    // Positive control on the same document, sent after the refused write.
+    const ownerDoc = requireDoc(ownerShared, sharedNoteId);
+    ownerDoc.getText(TEXT_KEY).insert(ownerDoc.getText(TEXT_KEY).length, ` ${OWNER_AFTER_DOWNGRADE}`);
+    sharedAcceptedText = `${sharedAcceptedText} ${OWNER_AFTER_DOWNGRADE}`;
+    await waitFor(async () => await persistedText(sharedNoteId) === sharedAcceptedText,
+      'the owner edit after the downgrade did not reach Python persistence');
+    await waitFor(() => docText(document).includes(OWNER_AFTER_DOWNGRADE),
+      'the owner edit was not relayed to the read-only connection');
+
+    expect(docText(ownerDoc)).toBe(sharedAcceptedText);
+    expect(await persistedText(sharedNoteId)).toBe(sharedAcceptedText);
+    // The server answered the write with "not applied": it was never acknowledged.
+    expect(probe.hasUnsyncedChanges).toBe(true);
+  } finally {
+    probe.destroy();
+    socket.destroy();
+    document.destroy();
   }
 }
 

@@ -2,6 +2,9 @@ import type { Awareness } from 'y-protocols/awareness';
 
 import type { Person } from './contract';
 
+/** An unknown verified uid triggers at most one people lookup per this interval. */
+export const UNKNOWN_UID_LOOKUP_MS = 30_000;
+
 const CURSOR_COLORS = [
   '#e53935', '#8e24aa', '#3949ab', '#00897b', '#43a047', '#f4511e', '#6d4c41', '#546e7a',
 ] as const;
@@ -22,11 +25,16 @@ export class Presence {
   private disposed = false;
   private readonly rawUsers = new WeakMap<object, Record<string, unknown>>();
   private readonly attached = new Map<Awareness, { references: number; rewrite: () => void }>();
+  /** When each unknown uid last triggered a lookup. */
+  private readonly lookedUp = new Map<string, number>();
+  private lookup: Promise<void> | null = null;
+  private lookupQueued = false;
 
   constructor(
     private readonly people: () => Promise<Person[]>,
     // Only an owned binding may retain device labels, after the roster proves it is unshared.
     private readonly ownerId?: string,
+    private readonly now: () => number = Date.now,
   ) {}
 
   async refresh(): Promise<void> {
@@ -59,6 +67,7 @@ export class Presence {
           }
           const uid = typeof user.uid === 'string' ? user.uid : '';
           const person = this.roster.get(uid);
+          if (person === undefined) this.lookUpUnknown(uid);
           const deviceLabel = uid === this.ownerId && this.roster.size === 1 && person?.role === 'owner';
           const normalized = {
             uid,
@@ -88,6 +97,32 @@ export class Presence {
       awareness.off('change', entry.rewrite);
       this.attached.delete(awareness);
     };
+  }
+
+  /**
+   * Someone who accepted an invitation after this roster loaded appears with a verified uid the
+   * roster lacks (final review B4). Look the roster up again: one request in flight and one
+   * queued, and each unknown uid triggers at most one request per UNKNOWN_UID_LOOKUP_MS.
+   */
+  private lookUpUnknown(uid: string): void {
+    if (uid === '' || this.disposed) return;
+    const now = this.now();
+    const last = this.lookedUp.get(uid);
+    if (last !== undefined && now - last < UNKNOWN_UID_LOOKUP_MS) return;
+    this.lookedUp.set(uid, now);
+    this.lookupQueued = true;
+    this.lookup ??= this.drainLookups();
+  }
+
+  private async drainLookups(): Promise<void> {
+    try {
+      while (this.lookupQueued && !this.disposed) {
+        this.lookupQueued = false;
+        await this.refresh(); // Never rejects: a failed lookup keeps the current roster.
+      }
+    } finally {
+      this.lookup = null;
+    }
   }
 
   private rebuildCursors(awareness: Awareness): void {
