@@ -294,8 +294,17 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
      [notes]` (task spec = brief + Global Constraints + `impl-tail.md`), `make-review.sh N BASE HEAD`,
      `make-rereview.sh N ROUND FIX_BASE HEAD findings.md`; code maps `map-{A,B,C,D}-report.md`. Codex workers cannot
      commit: the controller commits each task (`git add -A <dirs>`; chmod a+r new files first), then reviews BASE..HEAD.
-     State at hand-off is in the ledger's last lines. Codex 5h window read 91% at Task 4 (the owner's quota go-ahead
-     covered this session; a new session asks again past 80%). Astra standing clearance holds for Akashic work.
+     **State at hand-off (2026-12-08, stopped at Codex 98% per the owner):** Tasks **1–7 complete** and reviewed
+     (server: schema 8 roots + root trash + client-revision gate, placements + per-user account feed, multiplexed feed
+     socket + `user_root` kicks; plugin: contracts, registry + zero-copy migration + placements, change router,
+     multi-root engine). **OPEN, do first:** the full `check.sh` failed ONE plugin test under load —
+     `syncMultiRootEngine.test.ts` › "migrated binding resumes with no transfers" saw one `downloadRange` (passes 6/6 in
+     isolation). Treat it as a real re-download race (Review Focus 2), not a flake: debug, fix, prove with ≥128 loaded
+     runs, re-run `ch run scripts/check.sh`. Then Task 8 (its `task-8-notes.md` carries the Task 7 finding on top
+     delete + owner rename). Deferred minors for the final review are listed in the ledger. Ledger copy:
+     `/srv/dev/archives/akashic-records-3r1-sdd-ledger-wip-20261208.md` (the workspace is git-ignored).
+     Codex ran 85% → 98% on Tasks 1–7 (the owner's quota go-ahead covered that session only; a new session asks again
+     past 80%). Astra standing clearance holds for Akashic work.
 1. **Owner device check for 3A** — done 2026-12-07 (owner: "tests pass"; gaps above). Original row text:
    test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
    iPhone skipped by ruling). Needs the owner plus a second active account (e.g. the `Zedong Lin` member) signed in on
