@@ -196,6 +196,55 @@ describe('SyncEngine lifecycle', () => {
     expect(shown[0]).toMatch(/3 .*Unsynced changes/);
   });
 
+  it('drains a suspended admission before propagating failed role persistence', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const gate = f.engine.roleGate!;
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const admissionFinished = deferred<void>();
+    await f.vault.writeText('Late.bin', 'late');
+    const admission = (async () => {
+      entered.resolve();
+      await release.promise;
+      await gate.admit({ type: 'create', path: 'Late.bin', kind: 'file' });
+      admissionFinished.resolve();
+    })();
+    (f.engine as unknown as { changeTail: Promise<void> }).changeTail = admission;
+    await entered.promise;
+    const persistBinding = f.store.setBinding.bind(f.store);
+    let failRoleCheckpoint = true;
+    vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+      if (failRoleCheckpoint && next?.role === 'viewer' && next.accessReset === true) {
+        failRoleCheckpoint = false;
+        throw new Error('role checkpoint unavailable');
+      }
+      await persistBinding(next);
+    });
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const noticeStart = messages.length;
+    f.api.listVaults = async () => ({ vaults: [{
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+    }] });
+
+    await expect(f.engine.accessMonitor!.check('kick')).rejects.toThrow('role checkpoint unavailable');
+    let batchEnded = false;
+    let batchError: unknown;
+    const settled = f.engine.accessSettled.then(
+      () => { batchEnded = true; },
+      (error: unknown) => { batchEnded = true; batchError = error; },
+    );
+    await Promise.resolve();
+    const endedBeforeRelease = batchEnded;
+    release.resolve();
+    await admissionFinished.promise;
+    await settled;
+
+    expect(endedBeforeRelease).toBe(false);
+    expect(batchError).toEqual(new Error('role checkpoint unavailable'));
+    expect(messages.slice(noticeStart)).toEqual([]);
+  });
+
   it('removal with many unsynced files shows only the access-lost notice', async () => {
     const f = await makeFixture();
     await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
@@ -470,6 +519,65 @@ describe('SyncEngine lifecycle', () => {
 
     expect(messages.slice(before).filter((message) => message.includes('is now view-only'))).toHaveLength(1);
     expect((await store.getBinding())?.accessReset).toBeUndefined();
+    expect((await store.getBinding())?.accessNoticeClaimed).toBeUndefined();
+  });
+
+  it('a later upgrade gets its own notice after a claimed downgrade and failed recovery', async () => {
+    const f = await makeFixture();
+    const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Note.md', 'private downgrade edit');
+    f.api.listVaults = async () => ({ vaults: [{
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+    }] });
+    vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('tree unavailable'));
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+
+    await expect(f.engine.start(shared)).rejects.toThrow('tree unavailable');
+    expect((await f.store.getBinding())?.accessNoticeClaimed).toBe(true);
+    expect(messages.slice(before).filter((message) => message.includes('is now view-only'))).toHaveLength(1);
+    await f.engine.stop();
+
+    await f.vault.writeText('Note.md', 'private viewer edit');
+    f.api.listVaults = async () => ({ vaults: [{
+      id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex',
+    }] });
+    const preserve = vi.spyOn(RoleGate.prototype, 'preserve')
+      .mockRejectedValueOnce(new Error('rescue unavailable'));
+    const upgrading = new SyncEngine({
+      api: f.api,
+      store: f.store,
+      adapter: f.vault,
+      deviceName: 'Laptop',
+      deviceSessionId: SESSION_ID,
+      clock: new FakeClock(),
+      openFeedSocket: () => new FeedSocket(),
+      createThumbnailRenderer: () => ({ render: async () => null }),
+    });
+    runningEngines.push(upgrading);
+    await expect(upgrading.start((await f.store.getBinding())!)).rejects.toThrow('rescue unavailable');
+    expect(await f.store.getBinding()).toMatchObject({ role: 'editor', upgradeReset: true });
+    expect((await f.store.getBinding())?.accessNoticeClaimed).toBeUndefined();
+    await upgrading.stop();
+    preserve.mockRestore();
+
+    const store = await f.reopenStore();
+    const restarted = new SyncEngine({
+      api: f.api,
+      store,
+      adapter: f.vault,
+      deviceName: 'Laptop',
+      deviceSessionId: SESSION_ID,
+      clock: new FakeClock(),
+      openFeedSocket: () => new FeedSocket(),
+      createThumbnailRenderer: () => ({ render: async () => null }),
+    });
+    runningEngines.push(restarted);
+    await restarted.start((await store.getBinding())!);
+
+    expect(messages.slice(before).filter((message) => message.includes('while it was view-only'))).toHaveLength(1);
+    expect((await store.getBinding())?.upgradeReset).toBeUndefined();
     expect((await store.getBinding())?.accessNoticeClaimed).toBeUndefined();
   });
 
@@ -2240,6 +2348,31 @@ describe('SyncEngine lifecycle', () => {
     expect(progress).not.toHaveBeenCalled();
     expect(await fixture.durableStore.getBinding()).toBeNull();
     expect(await fixture.durableStore.bindingJournal()).toEqual([]);
+  });
+
+  it('runs the initial-bind commit check after plan application and before persistence', async () => {
+    const fixture = await makeFixture();
+    const selected = binding(fixture.server);
+    const plan: BindingPlan = {
+      identical: [{ path: 'Note.md', nodeId: NOTE_ID, kind: 'note', node: nodeView() }],
+      differ: [],
+      localOnly: [],
+      serverOnly: [],
+      notSynced: [],
+      attachments: 0,
+      reservedLocalPaths: ['Note.md'],
+    };
+    const progress = vi.fn();
+    const beforeApply = vi.fn(async () => undefined);
+    const beforeCommit = vi.fn(async () => { throw new Error('vault changed before commit'); });
+
+    await expect(fixture.engine.bind(selected, plan, progress, beforeApply, beforeCommit))
+      .rejects.toThrow('vault changed before commit');
+
+    expect(beforeApply).toHaveBeenCalledOnce();
+    expect(beforeCommit).toHaveBeenCalledOnce();
+    expect(progress).toHaveBeenCalledOnce();
+    expect(await fixture.durableStore.getBinding()).toBeNull();
   });
 
   it('keeps a committed binding and retries after initial catch-up fails', async () => {

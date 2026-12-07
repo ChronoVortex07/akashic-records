@@ -74,6 +74,9 @@ export class AccessMonitor {
     const vault = listing.vaults.find((entry) => entry.id === binding.vaultId);
     if (vault === undefined) return this.lose();
     if (vault.role === binding.role) return 'unchanged';
+    // A notice claim belongs only to the transition that created it. Persisting a later
+    // transition must leave that transition free to announce after recovery or restart.
+    delete binding.accessNoticeClaimed;
     if (vault.role === 'viewer') binding.accessReset = true;
     // Disk changes from the viewer era were never admitted (including events the role change
     // interrupts): they are preserved before the writable role reconciles anything.

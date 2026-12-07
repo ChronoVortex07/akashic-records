@@ -5,6 +5,19 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+3A.1 fix round 3 (2026-12-07): all three re-review mutations were detected and
+restored. The final plugin gate passed 1,407 JavaScript tests (shared 55,
+sync-server 84, plugin 1,268; 43 live-service tests skipped). The one permitted
+e2e run passed all 43 tests (live 9, sharing 5, sync 9, files 20); both log scans
+were clean and all 53 injected secrets/canaries were rejected.
+
+| Round 3 mutation | Failing regression(s) | Result |
+|---|---|---|
+| N1: omit the final host validation immediately before binding commit | `a case-fold rescue twin created during setup refuses Start and is named` | 1 failed; 74 skipped |
+| N2: propagate failed role persistence before stopped producers drain | `drains a suspended admission before propagating failed role persistence` | 1 failed; 118 skipped |
+| N3: retain the previous transition's durable notice claim | `a later upgrade gets its own notice after a claimed downgrade and failed recovery` | 1 failed; 118 skipped |
+| N1 (controller): re-check vault emptiness at commit, after apply wrote the share's entries | `entries the apply step writes for the share never refuse the adopted binding at commit` | 1 failed; 75 passed |
+
 3A.1 fix round 2 (2026-12-07): all five review-finding mutations were detected and restored.
 The final plugin gate passed 1,403 JavaScript tests (shared 55, sync-server 84, plugin
 1,264; 43 live-service tests skipped). The one permitted e2e run passed 42/43; its sole

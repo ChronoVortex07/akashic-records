@@ -1074,6 +1074,83 @@ describe('plugin account wiring', () => {
     f.store.close();
   });
 
+  it('a case-fold rescue twin created during setup refuses Start and is named', async () => {
+    const rootFolders = ['Unsynced changes'];
+    const f = await removedSharedVault(rootFolders, [], [
+      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
+    ]);
+    await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
+    const beforeCommit = deferred<void>();
+    const continueCommit = deferred<void>();
+    const bind = vi.fn(async (
+      _binding: Binding,
+      _plan: BindingPlan,
+      _onProgress: unknown,
+      beforeApply?: () => Promise<void>,
+      validateCommit?: () => Promise<void>,
+    ) => {
+      await beforeApply?.();
+      beforeCommit.resolve();
+      await continueCommit.promise;
+      await validateCommit?.();
+      return { committed: true, connected: true };
+    });
+    Object.assign(f.plugin as unknown as Record<string, unknown>, {
+      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
+    });
+
+    const starting = f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn());
+    await beforeCommit.promise;
+    rootFolders.push('UNSYNCED CHANGES');
+    await f.app.vault.createFolder('UNSYNCED CHANGES');
+    const privateNote = await f.app.vault.create('UNSYNCED CHANGES/Private.md', 'ordinary user note');
+    f.app.vault.trigger('create', privateNote);
+    continueCommit.resolve();
+
+    await expect(starting).rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
+    const retry = await f.plugin.previewBinding(f.target);
+    expect(retry.sharedVaultEmpty).toBe(false);
+    expect(retry.sharedVaultBlockers).toHaveLength(2);
+    expect(retry.sharedVaultBlockers).toEqual(expect.arrayContaining([
+      'Unsynced changes', 'UNSYNCED CHANGES',
+    ]));
+    f.store.close();
+  });
+
+  it('entries the apply step writes for the share never refuse the adopted binding at commit', async () => {
+    const rootFolders = ['Unsynced changes'];
+    const f = await removedSharedVault(rootFolders, [], [
+      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
+    ]);
+    await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
+    const bind = vi.fn(async (
+      _binding: Binding,
+      _plan: BindingPlan,
+      _onProgress: unknown,
+      beforeApply?: () => Promise<void>,
+      validateCommit?: () => Promise<void>,
+    ) => {
+      await beforeApply?.();
+      // What applyBinding does on a real vault: the share's own entries appear and Obsidian reports them.
+      rootFolders.push('Shared projects');
+      const folder = await f.app.vault.createFolder('Shared projects');
+      f.app.vault.trigger('create', folder);
+      const note = await f.app.vault.create('Shared projects/Plan.md', 'from the server');
+      f.app.vault.trigger('create', note);
+      await validateCommit?.();
+      return { committed: true, connected: true };
+    });
+    Object.assign(f.plugin as unknown as Record<string, unknown>, {
+      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
+    });
+
+    await expect(f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn()))
+      .resolves.toEqual({ connected: true });
+    f.store.close();
+  });
+
   it('a user-made folder with the rescue folder name still blocks and is named', async () => {
     const f = await removedSharedVault(['Unsynced changes'], ['Unsynced changes'], []);
     const preview = await f.plugin.previewBinding(f.target);

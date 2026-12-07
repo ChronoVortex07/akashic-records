@@ -220,6 +220,7 @@ export class SyncEngine {
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
     beforeApply?: () => Promise<void>,
+    beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
     this.pendingDownloads.clear();
     this.editorBindingToken = {};
@@ -227,7 +228,9 @@ export class SyncEngine {
     const generation = ++this.generation;
     this.acceptingWork = false;
     this.quiesceComponents();
-    return this.enqueueLifecycle(() => this.startNow(binding, generation, { plan, onProgress, beforeApply }));
+    return this.enqueueLifecycle(() => this.startNow(binding, generation, {
+      plan, onProgress, beforeApply, beforeCommit,
+    }));
   }
 
   stop(): Promise<void> {
@@ -549,9 +552,24 @@ export class SyncEngine {
     generation: number,
     monitor: AccessMonitor | null,
   ): Promise<boolean> {
-    await monitor?.check('feed');
-    await this.stopComponents();
-    await this.drainRetiredFiles();
+    let failure: { error: unknown } | null = null;
+    try {
+      await monitor?.check('feed');
+    } catch (error) {
+      failure = { error };
+    } finally {
+      try {
+        await this.stopComponents();
+      } catch (error) {
+        failure ??= { error };
+      }
+      try {
+        await this.drainRetiredFiles();
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure !== null) throw failure.error;
     if (generation !== this.generation) return false;
     if (message !== undefined && !binding.accessLossNotified) {
       // Claim the notice before displaying it, independently of retryable rescue/trash.
@@ -700,6 +718,7 @@ export class SyncEngine {
       plan: BindingPlan;
       onProgress: (progress: BindingProgress) => void;
       beforeApply?: () => Promise<void>;
+      beforeCommit?: () => Promise<void>;
     },
   ): Promise<InitialBindResult> {
     let committed = initial === undefined;
@@ -1196,6 +1215,8 @@ export class SyncEngine {
       if (initial !== undefined) {
         // Persistence is the binding commit boundary. Everything that can still fail after
         // this point is owned by FeedClient, which keeps its catch-up backoff alive.
+        await initial.beforeCommit?.();
+        if (generation !== this.generation) return { committed, connected: false };
         await this.store.setBinding(binding);
         committed = true;
         if (generation !== this.generation) return { committed, connected: false };

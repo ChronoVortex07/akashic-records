@@ -377,7 +377,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   /** A record, matching marker and unique case-folded disk entry jointly prove provenance. */
-  private async adoptableRescueFolder(adapter: VaultAdapter): Promise<RescueFolderRecord | null> {
+  private async proveRescueFolderAdoption(adapter: VaultAdapter): Promise<RescueFolderRecord | null> {
     const recorded = this.recordedRescueFolders();
     if (recorded.length === 0) return null;
     const root = await adapter.listPath('');
@@ -837,7 +837,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const resume = sharedVaultId === null ? null : await this.sharedSetupResume(sharedVaultId, session.user.id);
     const roleChanged = resume !== null && target.kind === 'existing' && resume.pending.role !== target.vault.role;
     const resumable = resume === null ? null : resumableEntry(resume.placed, () => resume.pending);
-    const adopted = sharedVaultId === null || resumable !== null ? null : await this.adoptableRescueFolder(adapter);
+    const adopted = sharedVaultId === null || resumable !== null ? null : await this.proveRescueFolderAdoption(adapter);
     const [local, server, sharedVaultBlockers] = await Promise.all([
       inventoryLocalNotes(adapter),
       target.kind === 'existing'
@@ -848,7 +848,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     ]);
     // A resumed setup's own entries are server entries already placed, never local content.
     const comparable = resumable !== null ? local.filter((entry) => !resumable(entry.path, entry.kind ?? 'file'))
-      : adopted === null ? local : local.filter((entry) => !withinFolder(entry.path, adopted.path));
+      : adopted === null ? local : local.filter((entry) => !withinExactFolder(entry.path, adopted.path));
     return {
       target,
       plan: planBinding(comparable, server, adapter.configDir),
@@ -906,11 +906,17 @@ export default class AkashicRecordsPlugin extends Plugin {
       if (resume !== null && resume.pending.role !== sharedVault?.role) throw new Error(SHARED_SETUP_ROLE_CHANGED);
       let liveBinding: Binding | null = null;
       const resumable = resume === null ? null : resumableEntry(resume.placed, () => liveBinding ?? resume.pending);
-      const adopted = sharedVault === null || resumable !== null ? null : await this.adoptableRescueFolder(adapter);
+      const adopted = sharedVault === null || resumable !== null ? null : await this.proveRescueFolderAdoption(adapter);
       const requireEmptySharedVault = async (): Promise<void> => {
-        const empty = resumable === null
-          ? (await obsidianVaultBlockers(adapter, adopted?.path ?? null)).length === 0
-          : await isResumableSharedVault(adapter, resumable);
+        let empty: boolean;
+        if (resumable !== null) {
+          empty = await isResumableSharedVault(adapter, resumable);
+        } else {
+          const currentAdoption = await this.proveRescueFolderAdoption(adapter);
+          const adoptionStillProven = sameRescueFolderRecord(currentAdoption, adopted);
+          const blockers = await obsidianVaultBlockers(adapter, adoptionStillProven ? adopted?.path ?? null : null);
+          empty = adoptionStillProven && blockers.length === 0;
+        }
         if (!empty || sharedVaultChanged) throw new Error(SHARED_VAULT_EMPTY_REFUSAL);
       };
       if (sharedVault !== null) {
@@ -919,7 +925,7 @@ export default class AkashicRecordsPlugin extends Plugin {
             (change.type === 'create' || change.type === 'rename')
             && !isObsidianConfigEntry(adapter.configDir, change.path, change.kind)
             && !isObsidianTrash(change.path)
-            && (adopted === null || !withinFolder(change.path, adopted.path))
+            && (adopted === null || !withinExactFolder(change.path, adopted.path))
             && resumable?.(change.path, change.kind) !== true
           ) sharedVaultChanged = true;
         });
@@ -986,6 +992,12 @@ export default class AkashicRecordsPlugin extends Plugin {
           await requireEmptySharedVault();
           stopSharedVaultMonitor();
           stopSharedVaultMonitor = () => undefined;
+        },
+        // Apply has written the share's own entries by now: re-prove only the adoption, never emptiness.
+        adopted === null ? undefined : async () => {
+          if (!sameRescueFolderRecord(await this.proveRescueFolderAdoption(adapter), adopted)) {
+            throw new Error(SHARED_VAULT_EMPTY_REFUSAL);
+          }
         },
       );
       if (!result.committed) throw new Error('Sync binding was interrupted');
@@ -1405,16 +1417,19 @@ export default class AkashicRecordsPlugin extends Plugin {
 const OBSIDIAN_TRASH = '.trash';
 const isObsidianTrash = (path: string): boolean => path === OBSIDIAN_TRASH || path.startsWith(`${OBSIDIAN_TRASH}/`);
 
-function withinFolder(path: string, folder: string): boolean {
-  const key = nameKey(path);
-  const root = nameKey(folder);
-  return key === root || key.startsWith(`${root}/`);
+function withinExactFolder(path: string, folder: string): boolean {
+  return path === folder || path.startsWith(`${folder}/`);
+}
+
+function sameRescueFolderRecord(left: RescueFolderRecord | null, right: RescueFolderRecord | null): boolean {
+  return left === null ? right === null : right !== null && left.path === right.path && left.nonce === right.nonce;
 }
 
 /** Root-level entries that keep this Obsidian vault from being empty (config and trash excluded). */
 async function obsidianVaultBlockers(adapter: VaultAdapter, rescueFolder: string | null = null): Promise<string[]> {
   const blockers = new Set<string>();
-  const ignored = (path: string): boolean => isObsidianTrash(path) || rescueFolder !== null && withinFolder(path, rescueFolder);
+  const ignored = (path: string): boolean =>
+    isObsidianTrash(path) || rescueFolder !== null && withinExactFolder(path, rescueFolder);
   const configParts = adapter.configDir.split('/').filter((part) => part !== '');
   const configAncestors = new Set<string>();
   let configPath = '';
