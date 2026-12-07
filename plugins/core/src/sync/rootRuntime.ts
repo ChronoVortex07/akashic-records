@@ -336,7 +336,7 @@ export class RootRuntime {
   }
 
   containsNodeNow(nodeId: string): boolean {
-    return this.tree?.trackedNodes().has(nodeId) === true || this.docs?.ydoc(nodeId) !== null;
+    return this.tree?.trackedNodes().has(nodeId) === true || this.docs !== null && this.docs.ydoc(nodeId) !== null;
   }
 
   get rootId(): string { return this.binding?.vaultId ?? ''; }

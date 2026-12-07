@@ -5,6 +5,16 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 7 fix round 1 (2026-12-08): the required live-placement
+mutation was detected and restored. Capturing the placement index and root
+record when the runtime started lost the create queued behind an A→C placement
+move. The restored focused and full gates are recorded in the Task 7 report.
+No mutation remains.
+
+| Task 7 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Make the running placed adapter retain its startup index and root record | `rebases a running root before routing changes after its placement moves` | 1 failed: the create arriving during the placement move was not routed at C |
+
 Milestone 3R-1 Task 7 (2026-12-08): the required per-root access-cleanup
 mutation was detected and restored. Deliberately trashing every placement when
 one root lost access removed the unaffected root's note. The restored focused

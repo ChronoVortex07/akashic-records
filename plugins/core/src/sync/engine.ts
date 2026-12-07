@@ -44,10 +44,8 @@ export interface EngineStatus {
 
 export interface SyncEngineDeps {
   api: SyncEngineApi;
-  registry?: Registry;
-  /** Compatibility seam for the one migrated 0.5 store used by legacy tests and setup UI. */
-  store?: LocalStore;
-  openStore?: (storeName: string) => Promise<LocalStore>;
+  registry: Registry;
+  openStore: (storeName: string) => Promise<LocalStore>;
   deleteStore?: (storeName: string) => Promise<void>;
   /** The migrated 0.5 database retained by setup UI until Task 8 removes that UI. */
   legacyStoreName?: string;
@@ -82,9 +80,8 @@ interface HeldRoot {
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
   private readonly api: SyncEngineApi;
-  private readonly registry?: Registry;
-  private readonly compatibilityStore?: LocalStore;
-  private readonly openStore?: (storeName: string) => Promise<LocalStore>;
+  private readonly registry: Registry;
+  private readonly openStore: (storeName: string) => Promise<LocalStore>;
   private readonly deleteStore?: (storeName: string) => Promise<void>;
   private readonly legacyStoreName?: string;
   private readonly adapter: VaultAdapter;
@@ -118,14 +115,16 @@ export class SyncEngine {
   private docSocketUrl: string | null = null;
   private offVault: (() => void) | null = null;
   private changeTail: Promise<void> = Promise.resolve();
+  private readonly pendingChanges: Parameters<typeof routeChange>[0][] = [];
+  private routingChanges = false;
   private editorBindingToken: object = {};
   private accessSettledOverride: Promise<void> | null = null;
   private idleState: SyncStatus['state'] = 'off';
+  private hostError: string | null = null;
 
   constructor(deps: SyncEngineDeps) {
     this.api = deps.api;
     this.registry = deps.registry;
-    this.compatibilityStore = deps.store;
     this.openStore = deps.openStore;
     this.deleteStore = deps.deleteStore;
     this.legacyStoreName = deps.legacyStoreName;
@@ -150,15 +149,16 @@ export class SyncEngine {
 
   async startAll(): Promise<void> {
     this.idleState = 'off';
-    if (this.registry === undefined) return;
+    this.hostError = null;
     const records = await this.registry.roots();
     this.records.clear();
     for (const record of records) this.records.set(record.rootId, record);
     await this.refreshIndex();
     this.ensureVaultListener();
-    await Promise.allSettled(records.filter((record) => record.state === 'active')
-      .map((record) => this.startRootRecord(record)));
+    const active = records.filter((record) => record.state === 'active');
+    const starts = await Promise.allSettled(active.map((record) => this.startRootRecord(record)));
     this.emitStatus();
+    if (active.length === 1 && starts[0]?.status === 'rejected') throw starts[0].reason;
   }
 
   async startRoot(record: RootRecord): Promise<void> {
@@ -170,6 +170,11 @@ export class SyncEngine {
   }
 
   async stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void> {
+    await this.changeTail;
+    await this.stopRootNow(rootId, mode);
+  }
+
+  private async stopRootNow(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void> {
     const held = this.held.get(rootId);
     if (held === undefined) {
       const record = this.records.get(rootId);
@@ -187,7 +192,7 @@ export class SyncEngine {
     onProgress: (progress: BindingProgress) => void,
   ): Promise<InitialBindResult> {
     this.records.set(record.rootId, record);
-    await this.registry?.putRoot(record);
+    await this.registry.putRoot(record);
     await this.refreshIndex();
     this.ensureVaultListener();
     const store = await this.storeFor(record);
@@ -197,7 +202,7 @@ export class SyncEngine {
     if (result.committed) {
       held.record = { ...record, state: 'active' };
       this.records.set(record.rootId, held.record);
-      await this.registry?.putRoot(held.record);
+      await this.registry.putRoot(held.record);
     }
     return result;
   }
@@ -216,27 +221,32 @@ export class SyncEngine {
     for (const [rootId, held] of this.held) {
       roots.set(rootId, this.translateStatus(rootId, held.runtime.getStatus()));
     }
-    return { aggregate: roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
-      : aggregateStatus([...roots.values()]), roots };
+    const aggregate = roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
+      : aggregateStatus([...roots.values()]);
+    return { aggregate: this.hostError === null ? aggregate
+      : { ...aggregate, state: 'error', lastError: this.hostError }, roots };
   }
 
-  /** Compatibility entry point: one 0.5 binding becomes the migrated root placed at ''. */
+  /** One-root setup entry point retained until Task 8 replaces the 3A setup UI. */
   async start(binding: Binding): Promise<void> {
     this.idleState = 'off';
-    if (this.compatibilityStore !== undefined) {
-      const replaced = [...this.held.values()].filter(({ record }) => record.rootId !== binding.vaultId);
-      for (const held of replaced) await this.removeHeldRoot(held, false);
-      if (replaced.length > 0) this.records.clear();
+    for (const held of [...this.held.values()]) {
+      if (held.record.rootId !== binding.vaultId) await this.removeHeldRoot(held, false);
     }
-    const existing = this.records.get(binding.vaultId) ?? (await this.registry?.roots())
-      ?.find((record) => record.rootId === binding.vaultId);
-    const record = existing ?? rootRecord(binding, this.compatibilityStore === undefined
-      ? this.legacyStoreName ?? `akashic-records-sync:${binding.vaultId}` : 'compatibility-store');
+    for (const record of [...this.records.values()]) {
+      if (record.rootId === binding.vaultId) continue;
+      await this.registry.deleteRoot(record.rootId);
+      this.records.delete(record.rootId);
+    }
+    const existing = this.records.get(binding.vaultId) ?? (await this.registry.roots())
+      .find((record) => record.rootId === binding.vaultId);
+    const record = existing ?? rootRecord(binding,
+      this.legacyStoreName ?? `akashic-records-sync:${binding.vaultId}`);
     this.records.set(record.rootId, record);
-    await this.registry?.putRoot(record);
+    await this.registry.putRoot(record);
     await this.refreshIndex();
     this.ensureVaultListener();
-    await this.startRootRecord(record, binding, this.compatibilityStore);
+    await this.startRootRecord(record, binding);
   }
 
   /** Compatibility entry point retained until Task 8 replaces the 3A setup UI. */
@@ -248,35 +258,37 @@ export class SyncEngine {
     beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
     this.idleState = 'off';
-    const record = rootRecord(binding, this.compatibilityStore === undefined
-      ? this.legacyStoreName ?? `akashic-records-sync:${binding.vaultId}` : 'compatibility-store', 'setting-up');
+    const record = rootRecord(binding,
+      this.legacyStoreName ?? `akashic-records-sync:${binding.vaultId}`, 'setting-up');
     this.records.set(record.rootId, record);
-    await this.registry?.putRoot(record);
+    await this.registry.putRoot(record);
     await this.refreshIndex();
     this.ensureVaultListener();
-    const store = this.compatibilityStore === undefined ? await this.storeFor(record)
-      : { store: this.compatibilityStore, owned: false };
+    const store = await this.storeFor(record);
     const held = this.createHeld(record, store.store, store.owned, binding.serviceUrl);
     const result = await held.runtime.bind(binding, plan, onProgress, beforeApply, beforeCommit);
     if (result.committed) {
       held.record = { ...record, state: 'active' };
       this.records.set(record.rootId, held.record);
-      await this.registry?.putRoot(held.record);
+      await this.registry.putRoot(held.record);
     }
     return result;
   }
 
   async stop(): Promise<void> {
     this.idleState = 'signed-out';
+    this.offVault?.();
+    this.offVault = null;
+    await this.changeTail;
     const held = [...this.held.values()];
-    const retainStopped = this.compatibilityStore !== undefined;
-    if (!retainStopped) this.held.clear();
     await Promise.allSettled(held.map(async (entry) => {
-      if (!retainStopped) {
+      const retain = entry.record.storeName === this.legacyStoreName;
+      if (!retain) {
+        this.held.delete(entry.record.rootId);
         entry.offStatus(); entry.offNodes(); entry.offAwareness();
       }
       await entry.runtime.stop();
-      if (!retainStopped && entry.ownedStore) entry.store.close();
+      if (!retain && entry.ownedStore) entry.store.close();
     }));
     this.hub?.stop();
     this.hub = null;
@@ -286,8 +298,6 @@ export class SyncEngine {
     this.docSocket?.destroy();
     this.docSocket = null;
     this.docSocketUrl = null;
-    this.offVault?.();
-    this.offVault = null;
     this.editorBindingToken = {};
     this.emitStatus();
   }
@@ -299,6 +309,7 @@ export class SyncEngine {
   }
 
   async onResume(): Promise<void> {
+    await this.changeTail;
     this.hub?.reconnect();
     const staleDocSocket = this.docSocket;
     this.docSocket = null;
@@ -359,6 +370,7 @@ export class SyncEngine {
   }
 
   async nodeIdForPath(path: string): Promise<string | null> {
+    if (this.idleState === 'signed-out') return null;
     const resolved = this.index.resolve(path);
     return resolved === null ? null : this.runtime(resolved.rootId)?.nodeIdForPath(resolved.rel) ?? null;
   }
@@ -440,7 +452,11 @@ export class SyncEngine {
     const runtime = new RootRuntime({
       api: this.api,
       store,
-      adapter: new PlacedRootAdapter(this.adapter, record, this.index),
+      adapter: new PlacedRootAdapter(
+        this.adapter,
+        () => this.records.get(record.rootId) ?? record,
+        () => this.index,
+      ),
       feedHub: hub,
       byteBudget: this.byteBudget,
       docSocket: (url) => this.sharedDocSocket(url),
@@ -458,7 +474,10 @@ export class SyncEngine {
         const vaultFolder = rescueFolder === undefined ? undefined : this.toVault(record.rootId, rescueFolder);
         this.onAccessLost(vaultFolder);
         const current = this.held.get(record.rootId);
-        if (current !== undefined) void this.removeHeldRoot(current, true);
+        if (current !== undefined) void this.removeHeldRoot(current, true).catch((error: unknown) => {
+          this.hostError = error instanceof Error ? error.message : String(error);
+          this.emitStatus();
+        });
       },
       onRescueFolderReady: (path, nonce) => this.onRescueFolderReady(this.toVault(record.rootId, path), nonce),
     });
@@ -492,18 +511,17 @@ export class SyncEngine {
   }
 
   private async deleteRootStorage(record: RootRecord): Promise<void> {
-    this.records.delete(record.rootId);
-    await this.registry?.deleteRoot(record.rootId);
     await this.deleteStore?.(record.storeName);
+    await this.registry.deleteRoot(record.rootId);
+    this.records.delete(record.rootId);
     await this.refreshIndex();
   }
 
   private async storeFor(record: RootRecord): Promise<{ store: LocalStore; owned: boolean }> {
-    if (this.compatibilityStore !== undefined && this.held.size === 0) {
-      return { store: this.compatibilityStore, owned: false };
-    }
-    if (this.openStore === undefined) throw new Error(`No local-store opener for root ${record.rootId}`);
-    return { store: await this.openStore(record.storeName), owned: true };
+    return {
+      store: await this.openStore(record.storeName),
+      owned: record.storeName !== this.legacyStoreName,
+    };
   }
 
   private async bindingFor(record: RootRecord, store: LocalStore): Promise<Binding> {
@@ -580,17 +598,32 @@ export class SyncEngine {
   private ensureVaultListener(): void {
     if (this.offVault !== null) return;
     this.offVault = this.adapter.onChange((change) => {
-      // Classification and root admission start synchronously, preserving the old listener's
-      // teardown guarantee; each runtime still serializes its own work.
-      const run = this.routeVaultChange(change);
-      this.changeTail = Promise.allSettled([this.changeTail, run]).then(() => undefined);
+      this.pendingChanges.push(change);
+      if (!this.routingChanges) this.changeTail = this.drainVaultChanges();
     });
+  }
+
+  private async drainVaultChanges(): Promise<void> {
+    this.routingChanges = true;
+    try {
+      while (this.pendingChanges.length > 0) {
+        const change = this.pendingChanges.shift()!;
+        try {
+          await this.routeVaultChange(change);
+        } catch (error: unknown) {
+          this.hostError = error instanceof Error ? error.message : String(error);
+          this.emitStatus();
+        }
+      }
+    } finally {
+      this.routingChanges = false;
+    }
   }
 
   private async routeVaultChange(change: Parameters<typeof routeChange>[0]): Promise<void> {
     for (const routed of routeChange(change, this.index, this.receipts)) {
       if (routed.type === 'root' || routed.type === 'into') {
-        await this.held.get(routed.rootId)?.runtime.handleChange(routed.change);
+        void this.held.get(routed.rootId)?.runtime.handleChange(routed.change).catch(() => undefined);
       } else if (routed.type === 'moveBack') {
         this.receipts.record(routed.from, routed.to);
         await this.adapter.rename(routed.from, routed.to);
@@ -599,23 +632,31 @@ export class SyncEngine {
         const record = this.records.get(routed.rootId);
         if (record !== undefined) {
           const updated = { ...record, path: routed.to };
+          const candidate = new Map(this.records).set(routed.rootId, updated);
+          const nextIndex = await this.buildIndex(candidate);
+          await this.registry.putRoot(updated);
           this.records.set(routed.rootId, updated);
-          await this.registry?.putRoot(updated);
-          await this.refreshIndex();
+          const held = this.held.get(routed.rootId);
+          if (held !== undefined) held.record = updated;
+          this.index = nextIndex;
         }
       } else if (routed.type === 'topDeleted') {
         const record = this.records.get(routed.rootId);
-        if (record?.role !== 'owner') await this.stopRoot(routed.rootId, 'left');
+        if (record?.role !== 'owner') await this.stopRootNow(routed.rootId, 'left');
       }
     }
   }
 
   private async refreshIndex(): Promise<void> {
+    this.index = await this.buildIndex(this.records);
+  }
+
+  private async buildIndex(records: ReadonlyMap<string, RootRecord>): Promise<PlacementIndex> {
     const localItems = new Map<string, readonly string[]>();
-    await Promise.all([...this.records.keys()].map(async (rootId) => {
-      localItems.set(rootId, await this.registry?.localItems(rootId) ?? []);
+    await Promise.all([...records.keys()].map(async (rootId) => {
+      localItems.set(rootId, await this.registry.localItems(rootId));
     }));
-    this.index = new PlacementIndex([...this.records.values()], localItems, this.adapter.configDir);
+    return new PlacementIndex([...records.values()], localItems, this.adapter.configDir);
   }
 
   private translateStatus(rootId: string, status: SyncStatus): SyncStatus {

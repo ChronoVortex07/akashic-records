@@ -9,22 +9,23 @@ import type { RootRecord } from './registry';
 
 /** A root-relative view over the one raw Obsidian vault adapter. */
 export class PlacedRootAdapter implements VaultAdapter {
-  readonly configDir: string;
-
   constructor(
     private readonly adapter: VaultAdapter,
-    private readonly root: RootRecord,
-    private readonly placements: PlacementIndex,
-  ) {
+    private readonly rootSource: RootRecord | (() => RootRecord),
+    private readonly placementsSource: PlacementIndex | (() => PlacementIndex),
+  ) {}
+
+  get configDir(): string {
+    const root = this.root();
     // Empty means that vault-top local names have no root-relative equivalent.
-    this.configDir = root.kind === 'folder' && root.path === '' ? adapter.configDir : '';
+    return root.kind === 'folder' && root.path === '' ? this.adapter.configDir : '';
   }
 
   async list(): Promise<LocalEntry[]> {
     const entries = await this.adapter.list();
     return entries.flatMap((entry) => {
       const rel = this.visibleRel(entry.path);
-      if (rel === null || (this.root.kind === 'folder' && rel === '')) return [];
+      if (rel === null || (this.root().kind === 'folder' && rel === '')) return [];
       return [{ ...entry, path: rel }];
     }).sort((left, right) => left.path.localeCompare(right.path));
   }
@@ -35,10 +36,11 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   async listPath(path: string): Promise<LocalDirectoryListing> {
-    if (this.root.kind === 'file') {
+    const root = this.root();
+    if (root.kind === 'file') {
       if (path !== '') return { files: [], folders: [] };
-      const slash = this.root.path.lastIndexOf('/');
-      const parent = slash < 0 ? '' : this.root.path.slice(0, slash);
+      const slash = root.path.lastIndexOf('/');
+      const parent = slash < 0 ? '' : root.path.slice(0, slash);
       return this.translatedListing(await this.adapter.listPath(parent));
     }
     const vaultPath = this.visibleVaultPath(path);
@@ -130,22 +132,33 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   private visibleVaultPath(rel: string): string | null {
+    const root = this.root();
+    const placements = this.placements();
     let path: string;
     try {
-      path = this.placements.toVault(this.root.rootId, rel);
+      path = placements.toVault(root.rootId, rel);
     } catch {
       return null;
     }
-    const resolved = this.placements.resolve(path);
-    return resolved?.rootId === this.root.rootId && resolved.rel === rel ? path : null;
+    const resolved = placements.resolve(path);
+    return resolved?.rootId === root.rootId && resolved.rel === rel ? path : null;
   }
 
   private visibleRel(vaultPath: string): string | null {
-    const resolved = this.placements.resolve(vaultPath);
-    return resolved?.rootId === this.root.rootId ? resolved.rel : null;
+    const root = this.root();
+    const resolved = this.placements().resolve(vaultPath);
+    return resolved?.rootId === root.rootId ? resolved.rel : null;
   }
 
   private hiddenTop(rel: string): boolean {
-    return this.root.kind === 'folder' && rel === '';
+    return this.root().kind === 'folder' && rel === '';
+  }
+
+  private root(): RootRecord {
+    return typeof this.rootSource === 'function' ? this.rootSource() : this.rootSource;
+  }
+
+  private placements(): PlacementIndex {
+    return typeof this.placementsSource === 'function' ? this.placementsSource() : this.placementsSource;
   }
 }

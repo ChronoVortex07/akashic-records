@@ -4,14 +4,14 @@ import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CapabilitiesV2 } from '../src/client/contract';
-import { SyncApiError } from '../src/sync/api';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
+import { RootRuntime } from '../src/sync/rootRuntime';
 import { openLocalStore, type Binding, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
-import { FakeClock } from './helpers';
+import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const ROOT_A = '11111111111111111111111111111111';
@@ -23,6 +23,8 @@ const PLACEHOLDER_A = 'dddddddddddddddddddddddddddddddd';
 const OP_A = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const VERSION_A = 'ffffffffffffffffffffffffffffffff';
 const UPLOAD_A = '99999999999999999999999999999999';
+const NOTE_KEEP = '77777777777777777777777777777777';
+const REMOTE_FOLDER = '66666666666666666666666666666666';
 const USER_ID = '33333333333333333333333333333333';
 const SESSION_ID = '44444444444444444444444444444444';
 const SERVICE_URL = 'https://service.test/';
@@ -108,15 +110,90 @@ describe('SyncEngine multi-root core', () => {
 
   it('two roots run independently', async () => {
     const fixture = await twoRootFixture();
-    fixture.api.getTree = vi.fn(async (rootId) => {
-      if (rootId === ROOT_A) throw new SyncApiError('network', 'root offline');
-      return { seq: 0, nodes: fixture.nodes.get(rootId) ?? [] };
+    const start = RootRuntime.prototype.start;
+    vi.spyOn(RootRuntime.prototype, 'start').mockImplementation(function (this: RootRuntime, selected) {
+      if (selected.vaultId === ROOT_A) return Promise.reject(new Error('root startup failed'));
+      return start.call(this, selected);
     });
     await fixture.engine.startAll();
 
-    expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toContain('root offline');
+    const failed = fixture.engine.status().roots.get(ROOT_A);
+    expect(failed).toBeDefined();
+    expect(failed?.state).not.toBe('live');
     expect(await fixture.engine.nodeIdForPath('B/Note.md')).toBe(NOTE_B);
     expect(await fixture.engine.runtime(ROOT_B)?.containsNode(NOTE_B)).toBe(true);
+    const attached = await fixture.engine.attach(NOTE_B, 'live');
+    expect(attached).toBe(fixture.engine.runtime(ROOT_B)?.ydoc(NOTE_B));
+  });
+
+  it('rebases a running root before routing changes after its placement moves', async () => {
+    const fixture = await twoRootFixture();
+    const keepText = 'keep';
+    fixture.nodes.get(ROOT_A)!.push(nodeView(NOTE_KEEP, 'Keep.md', 'note', await hash(keepText)));
+    const seed = await openLocalStore('store-a', fixture.idb);
+    await seed.mutate({ putNodes: [localNode(NOTE_KEEP, 'Keep.md', 'note', await hash(keepText), keepText.length)] });
+    seed.close();
+    await fixture.vault.writeText('A/Keep.md', keepText);
+    const events: FeedPage['events'] = [];
+    fixture.api.getFeed = vi.fn(async (_rootId, after) => ({
+      events: events.filter((event) => event.seq > after),
+      last_seq: events.at(-1)?.seq ?? after,
+      reset: false,
+    }));
+    await fixture.engine.startAll();
+
+    const allowPlacement = deferred<void>();
+    const putRoot = fixture.registry.putRoot.bind(fixture.registry);
+    vi.spyOn(fixture.registry, 'putRoot').mockImplementation(async (record) => {
+      if (record.rootId === ROOT_A && record.path === 'C') await allowPlacement.promise;
+      await putRoot(record);
+    });
+    await fixture.vault.rename('A', 'C');
+    fixture.vault.emit({ type: 'rename', oldPath: 'A', path: 'C', kind: 'folder' });
+    await fixture.vault.writeText('C/Queued.md', 'queued at the new placement');
+    fixture.vault.emit({ type: 'create', path: 'C/Queued.md', kind: 'file' });
+    allowPlacement.resolve();
+
+    await waitForAsync(async () => (await fixture.registry.roots())
+      .some(({ rootId, path }) => rootId === ROOT_A && path === 'C'), 'placement did not persist');
+    await waitFor(() => vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_A && operations.some(({ type, name }) => type === 'create' && name === 'Queued.md')),
+    'create arriving during the placement move was not routed');
+
+    events.push({ seq: 1, kind: 'node.upsert', node_id: REMOTE_FOLDER,
+      node: nodeView(REMOTE_FOLDER, 'Remote', 'folder') });
+    fixture.feedSockets[0]!.message({ type: 'seq', root_id: ROOT_A, seq: 1 });
+    await waitForAsync(async () => await fixture.vault.pathExists('C/Remote'), 'remote create used the old placement');
+    expect(await fixture.vault.pathExists('A/Remote')).toBe(false);
+
+    await fixture.vault.writeText('A/Note.md', 'unrelated local file');
+    events.push({ seq: 2, kind: 'node.removed', node_id: NOTE_A, node: null });
+    fixture.feedSockets[0]!.message({ type: 'seq', root_id: ROOT_A, seq: 2 });
+    await waitForAsync(async () => !(await fixture.stores.get('store-a')!.nodes()).some(({ id }) => id === NOTE_A),
+      'remote delete did not settle');
+    expect(await fixture.vault.readText('A/Note.md')).toBe('unrelated local file');
+    expect(await fixture.vault.pathExists('C/Note.md')).toBe(false);
+
+    const callStart = fixture.vault.calls.length;
+    await fixture.vault.writeText('C/Keep.md', 'modified at C');
+    fixture.vault.emit({ type: 'modify', path: 'C/Keep.md', kind: 'file' });
+    await waitFor(() => fixture.vault.calls.slice(callStart)
+      .some((call) => call.method === 'readText' && call.path === 'C/Keep.md'),
+    'local modify was not read through the new placement');
+    expect(fixture.vault.calls.slice(callStart)
+      .some((call) => call.method === 'readText' && call.path === 'A/Keep.md')).toBe(false);
+  });
+
+  it('surfaces a placement persistence failure in host status', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    vi.spyOn(fixture.registry, 'putRoot').mockRejectedValueOnce(new Error('placement persistence failed'));
+    await fixture.vault.rename('A', 'C');
+    fixture.vault.emit({ type: 'rename', oldPath: 'A', path: 'C', kind: 'folder' });
+
+    await waitFor(() => fixture.engine.status().aggregate.lastError === 'placement persistence failed',
+      'host failure was not surfaced');
+    expect(fixture.engine.status().aggregate.state).toBe('error');
   });
 
   it('one socket for all roots', async () => {
@@ -165,6 +242,29 @@ describe('SyncEngine multi-root core', () => {
     expect(await fixture.vault.readText('B/Note.md')).toBe('bravo');
   });
 
+  it('deletes a migrated root database while its legacy handle is still open', async () => {
+    const idb = new IDBFactory();
+    const installId = 'retained-legacy-handle';
+    const storeName = `akashic-records-sync:${installId}`;
+    const legacy = await openLocalStore(storeName, idb);
+    await legacy.setBinding(rootBinding(ROOT_A, 'Legacy'));
+    const registry = await openRegistry(installId, idb);
+    registries.push(registry);
+    await migrateLegacyBinding(registry, legacy, installId, async () => undefined);
+    const vault = new MemoryVault();
+    const api = apiFixture(new Map([[ROOT_A, []]]));
+    const fixture = engineFixture({ idb, registry, vault, api, deleteStore: async (name) => {
+      expect((await registry.roots()).some(({ rootId }) => rootId === ROOT_A)).toBe(true);
+      await deleteDatabase(idb, name);
+    } });
+
+    await fixture.engine.startAll();
+    await expect(fixture.engine.stopRoot(ROOT_A, 'stop')).resolves.toBeUndefined();
+
+    expect(await registry.roots()).toEqual([]);
+    expect((await idb.databases()).some(({ name }) => name === storeName)).toBe(false);
+  });
+
   it('notes in a root placed under a folder sync with translated paths', async () => {
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
@@ -180,7 +280,13 @@ describe('SyncEngine multi-root core', () => {
   });
 });
 
-interface FixtureOptions { idb: IDBFactory; registry: Registry; vault: MemoryVault; api: SyncEngineApi }
+interface FixtureOptions {
+  idb: IDBFactory;
+  registry: Registry;
+  vault: MemoryVault;
+  api: SyncEngineApi;
+  deleteStore?: (name: string) => Promise<void>;
+}
 
 function engineFixture(options: FixtureOptions) {
   const stores = new Map<string, LocalStore>();
@@ -195,7 +301,7 @@ function engineFixture(options: FixtureOptions) {
       stores.set(name, store);
       return store;
     },
-    deleteStore: async (name) => { deleted.push(name); },
+    deleteStore: options.deleteStore ?? (async (name) => { deleted.push(name); }),
     adapter: options.vault,
     serviceUrl: SERVICE_URL,
     userId: USER_ID,
@@ -296,6 +402,9 @@ class Socket implements WebSocketLike {
   onerror: (() => void) | null = null;
   send(): void {}
   close(): void { this.readyState = 3; }
+  message(value: unknown): void {
+    this.onmessage?.({ data: typeof value === 'string' ? value : JSON.stringify(value) });
+  }
 }
 
 function rootBinding(rootId: string, name: string, role: RootRecord['role'] = 'owner', ownerName = ''): Binding {
@@ -325,6 +434,15 @@ function capabilities(): CapabilitiesV2 {
 
 async function hash(text: string): Promise<string> { return sha256Bytes(new TextEncoder().encode(text)); }
 async function tick(): Promise<void> { await Promise.resolve(); await Promise.resolve(); }
+
+function deleteDatabase(idb: IDBFactory, name: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = idb.deleteDatabase(name);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error ?? new Error('database deletion failed'));
+    request.onblocked = () => reject(new Error('database deletion blocked'));
+  });
+}
 
 async function waitFor(check: () => boolean, message: string, timeout = 4_000): Promise<void> {
   const deadline = Date.now() + timeout;

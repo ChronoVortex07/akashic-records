@@ -666,7 +666,11 @@ function openDatabase(name: string, idb: IDBFactory): Promise<IDBDatabase> {
     };
     request.onerror = () => reject(request.error ?? new Error('Could not open local sync storage'));
     request.onblocked = () => reject(new Error('Local sync storage upgrade was blocked'));
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const database = request.result;
+      database.onversionchange = () => database.close();
+      resolve(database);
+    };
   });
 }
 

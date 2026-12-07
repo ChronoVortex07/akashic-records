@@ -19,6 +19,7 @@ import { SyncApi } from '../../src/sync/api';
 import type { TreeOp } from '../../src/sync/contract';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
+import { openRegistry, type Registry } from '../../src/sync/registry';
 import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
 import { MemoryVault } from '../memoryVault';
 
@@ -117,6 +118,7 @@ interface Runtime {
   vault: MemoryVault;
   store: LocalStore;
   engine: SyncEngine;
+  registry: Registry;
   binding: Binding;
   feedSockets: Array<{ path: string; socket: WebSocket }>;
   rawDocSockets: Array<{ path: string; socket: WebSocket }>;
@@ -149,6 +151,7 @@ afterEach(async () => {
   for (const runtime of runtimes.splice(0).reverse()) {
     await runtime.engine.stop();
     runtime.store.close();
+    runtime.registry.close();
   }
 });
 
@@ -517,7 +520,9 @@ async function bindRuntime(
   binding: Binding,
   idb: IDBFactory,
 ): Promise<Runtime> {
-  const store = await openLocalStore('akashic-sync-e2e', idb);
+  const storeName = 'akashic-sync-e2e';
+  const store = await openLocalStore(storeName, idb);
+  const registry = await openRegistry(`sync-e2e-${installSequence++}`, idb);
   const feedSockets: Runtime['feedSockets'] = [];
   const rawDocSockets: Runtime['rawDocSockets'] = [];
   const docSockets: Runtime['docSockets'] = [];
@@ -529,7 +534,9 @@ async function bindRuntime(
   }
   const engine = new SyncEngine({
     api: auth.api,
-    store,
+    registry,
+    openStore: async () => store,
+    legacyStoreName: storeName,
     adapter: vault,
     deviceName: auth.capabilities.auth.device_name,
     deviceSessionId: auth.capabilities.auth.device_session_id,
@@ -552,7 +559,7 @@ async function bindRuntime(
       return socket;
     },
   });
-  const runtime = { auth, vault, store, engine, binding, feedSockets, rawDocSockets, docSockets };
+  const runtime = { auth, vault, store, engine, registry, binding, feedSockets, rawDocSockets, docSockets };
   runtimes.push(runtime);
   const plan = planBinding(
     await inventoryLocalNotes(vault),

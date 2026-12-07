@@ -18,6 +18,7 @@ import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { syncEditorExtension, type EditorSyncEngine } from '../src/sync/editor';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
+import { openRegistry, type Registry } from '../src/sync/registry';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { deferred } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -31,10 +32,12 @@ const SESSION_ID = '40404040404040404040404040404040';
 
 const runningServers: TestServer[] = [];
 const runningEngines: SyncEngine[] = [];
+const runningRegistries: Registry[] = [];
 let databaseSequence = 0;
 
 afterEach(async () => {
   for (const engine of runningEngines.splice(0)) await engine.stop();
+  for (const registry of runningRegistries.splice(0)) registry.close();
   for (const server of runningServers.splice(0)) await server.stop();
   document.body.replaceChildren();
   vi.restoreAllMocks();
@@ -86,7 +89,7 @@ describe('syncEditorExtension', () => {
     const store = await makeStore();
     const vault = new MemoryVault({ 'Note.md': 'hello' });
     await putNote(store, vault);
-    const engine = makeEngine(server, store, vault);
+    const engine = await makeEngine(server, store, vault);
     runningEngines.push(engine);
     await engine.start({ ...binding(server), role: 'viewer' });
     const view = editorView('hello', engine);
@@ -309,7 +312,7 @@ describe('syncEditorExtension', () => {
     await putNote(store, vault);
     const shared: Binding = { ...binding(server), role: 'editor', ownerName: 'Alex' };
     await store.setBinding(shared);
-    const engine = makeEngine(server, store, vault);
+    const engine = await makeEngine(server, store, vault);
     runningEngines.push(engine);
     await engine.start(shared);
     const view = editorView('hello', engine);
@@ -349,7 +352,7 @@ describe('syncEditorExtension', () => {
     const store = await makeStore();
     const vault = new MemoryVault({ 'Note.md': 'hello' });
     await putNote(store, vault);
-    const engine = makeEngine(server, store, vault);
+    const engine = await makeEngine(server, store, vault);
     runningEngines.push(engine);
     await engine.start(binding(server));
     const view = editorView('hello', engine);
@@ -444,11 +447,16 @@ class FeedSocket implements WebSocketLike {
   close(): void { this.readyState = 3; }
 }
 
-function makeEngine(server: TestServer, store: LocalStore, vault: MemoryVault): SyncEngine {
+async function makeEngine(server: TestServer, store: LocalStore, vault: MemoryVault): Promise<SyncEngine> {
+  const storeName = `sync-editor-runtime-${databaseSequence++}`;
+  const registry = await openRegistry(storeName, new IDBFactory());
+  runningRegistries.push(registry);
   return new SyncEngine({
     api: { ...apiFor(server), listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault',
       role: (await store.getBinding())?.role ?? 'owner', ownerName: 'Alex' }] }) },
-    store,
+    registry,
+    openStore: async () => store,
+    legacyStoreName: storeName,
     adapter: vault,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,

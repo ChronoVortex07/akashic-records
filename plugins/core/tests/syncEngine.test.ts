@@ -15,6 +15,7 @@ import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
 import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
+import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
 import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
 import { TreeSync } from '../src/sync/tree';
@@ -33,10 +34,12 @@ const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0x01]);
 
 const runningServers: TestServer[] = [];
 const runningEngines: SyncEngine[] = [];
+const runningRegistries: Registry[] = [];
 let databaseSequence = 0;
 
 afterEach(async () => {
   for (const engine of runningEngines.splice(0)) await engine.stop();
+  for (const registry of runningRegistries.splice(0)) registry.close();
   for (const server of runningServers.splice(0)) await server.stop();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -45,7 +48,7 @@ afterEach(async () => {
 describe('SyncEngine lifecycle', () => {
   it('a revoked root rechecks roles without spending the signed-out allowance', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const refresh = vi.spyOn(f.api, 'onUnauthorized');
     const list = vi.spyOn(f.api, 'listVaults');
     for (const role of ['manager', 'editor', 'manager'] as const) {
@@ -65,7 +68,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('upgrade switches editors to editable and reconnects edit passes', async () => {
     const f = await makeFixture({ openPaths: ['Note.md'] });
-    await f.engine.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
     await f.engine.attach(NOTE_ID, 'live');
     const passes = vi.spyOn(f.api, 'issuePasses');
     const sockets = f.docSockets.length;
@@ -95,7 +98,7 @@ describe('SyncEngine lifecycle', () => {
         name: 'New.md', kind: 'note' }] });
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
     const apply = vi.spyOn(f.api, 'applyOps');
-    await f.engine.start(shared);
+    await f.start(shared);
     const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
       && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     const texts = await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))));
@@ -109,7 +112,7 @@ describe('SyncEngine lifecycle', () => {
 
   it.each(['kick', 'left'] as const)('removal trashes synced files, keeps the rescue folder and unbinds (%s)', async (reason) => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await f.vault.writeText('Unsynced changes/keep.md', 'private');
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const noticeStart = messages.length;
@@ -138,7 +141,7 @@ describe('SyncEngine lifecycle', () => {
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const noticeStart = messages.length;
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
-    await f.engine.start(shared);
+    await f.start(shared);
     await f.engine.accessSettled;
     const shown = messages.slice(noticeStart);
     expect(shown).toHaveLength(1);
@@ -148,7 +151,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('a live downgrade shows one notice even with many unsynced files', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await f.vault.writeText('A.md', 'a');
     await f.vault.writeText('B.md', 'b');
     await f.vault.writeText('C.md', 'c');
@@ -164,7 +167,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('batches deferred admissions that rescue after the role flips but before old work drains', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const gate = f.engine.roleGate!;
     const admit = gate.admit.bind(gate);
     const entered = deferred<void>();
@@ -200,7 +203,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('drains a suspended admission before propagating failed role persistence', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const gate = f.engine.roleGate!;
     const entered = deferred<void>();
     const release = deferred<void>();
@@ -249,7 +252,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('removal with many unsynced files shows only the access-lost notice', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await f.vault.writeText('A.md', 'a');
     await f.vault.writeText('B.md', 'b');
     await f.vault.writeText('C.md', 'c');
@@ -264,7 +267,7 @@ describe('SyncEngine lifecycle', () => {
   it('reports the rescue folder to the host when access is lost, so a later bind can adopt it', async () => {
     const onAccessLost = vi.fn();
     const f = await makeFixture({ onAccessLost });
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await f.vault.writeText('A.md', 'a');
     f.api.listVaults = async () => ({ vaults: [] });
     await f.engine.accessMonitor!.check('kick');
@@ -274,7 +277,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('a stopped engine does not clean up a Leave queued behind its role change', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const beforeLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
     const afterLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
     const listing = vi.spyOn(f.api, 'listVaults')
@@ -301,7 +304,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('a replacement engine alone cleans up a Leave pending on the stopped engine', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const beforeLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
     const afterLeave = deferred<Awaited<ReturnType<SyncEngineApi['listVaults']>>>();
     const listing = vi.spyOn(f.api, 'listVaults')
@@ -326,12 +329,13 @@ describe('SyncEngine lifecycle', () => {
     const persisted = await f.store.getBinding();
     if (persisted === null) throw new Error('stopped engine removed the binding');
     const onAccessLost = vi.fn();
-    const replacement = new SyncEngine({ api: f.api, store: f.store, adapter: f.vault,
+    const replacement = new SyncEngine({ api: f.api, registry: f.registry,
+      openStore: async () => f.store, legacyStoreName: f.storeName, adapter: f.vault,
       deviceName: 'Laptop', deviceSessionId: SESSION_ID, onAccessLost,
       clock: new FakeClock(), createThumbnailRenderer: () => ({ render: async () => null }),
     });
     runningEngines.push(replacement);
-    await replacement.start(persisted);
+    await startRegistered(replacement, f.registry, persisted);
     await replacement.accessSettled;
 
     expect(trash).toHaveBeenCalledExactlyOnceWith('Note.md');
@@ -349,7 +353,7 @@ describe('SyncEngine lifecycle', () => {
     const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
     const feed = vi.spyOn(f.api, 'getFeed');
     const operations = vi.spyOn(f.api, 'applyOps');
-    await f.engine.start(shared);
+    await f.start(shared);
     await f.engine.accessSettled;
     expect(await f.store.getBinding()).toBeNull();
     expect(listing).toHaveBeenCalledOnce();
@@ -364,7 +368,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('shared 4401 with an invalid session signs out without trashing or unbinding', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor' });
+    await f.start({ ...binding(f.server), role: 'editor' });
     f.api.listVaults = async () => { throw new SyncApiError('auth', 'invalid session'); };
     f.feedSockets.at(-1)!.serverClose(4401);
     await waitFor(() => f.engine.getStatus().state === 'signed-out', 'session did not sign out');
@@ -376,7 +380,7 @@ describe('SyncEngine lifecycle', () => {
   it('settles a simultaneous document kick and mux revocation during a delayed downgrade check', async () => {
     const f = await makeFixture({ openPaths: ['Note.md'] });
     f.server.kapi.vaults.set(NOTE_ID, VAULT_ID);
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const document = await f.engine.attach(NOTE_ID, 'live');
     const accessStarted = deferred<void>();
     const releaseAccess = deferred<void>();
@@ -419,7 +423,7 @@ describe('SyncEngine lifecycle', () => {
       return { node_id: id, mode, expires_in: 300, pass: f.server.keys.mintPass({ sub: USER_ID,
         sid: SESSION_ID, doc: id, mode, iat: now, exp: now + 300 }) };
     }) });
-    await f.engine.start({ ...binding(f.server), role, ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role, ownerName: 'Alex' });
     const firstDoc = await f.engine.attach(NOTE_ID, 'live');
     const secondDoc = await f.engine.attach(second, 'live');
     for (const socket of f.docSockets) socket.disconnect();
@@ -448,7 +452,7 @@ describe('SyncEngine lifecycle', () => {
   it('a shared document user_vault 4403 renews access without a permanent revoked error', async () => {
     const f = await makeFixture({ openPaths: ['Note.md'] });
     f.server.kapi.vaults.set(NOTE_ID, VAULT_ID);
-    await f.engine.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
     await f.engine.attach(NOTE_ID, 'live');
     const passes = vi.spyOn(f.api, 'issuePasses');
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
@@ -465,7 +469,7 @@ describe('SyncEngine lifecycle', () => {
   it('tree not_found refusal checks access before recreating a renamed shared node', async () => {
     const f = await makeFixture({ applyOps: async (_server, _vault, ops) => ({
       results: ops.map((op) => ({ op_id: op.op_id, status: 'not_found', node: null })) }) });
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
     const operations = vi.spyOn(f.api, 'applyOps');
     await f.vault.rename('Note.md', 'Renamed.md');
@@ -484,7 +488,7 @@ describe('SyncEngine lifecycle', () => {
       f.api.listVaults = async () => ({ vaults: [] });
       throw new SyncApiError('not_found', 'not found');
     });
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await waitForAsync(async () => await f.store.getBinding() === null, 'upload refusal did not unbind');
     await f.engine.accessSettled;
     expect(f.api.startUpload).toHaveBeenCalledOnce();
@@ -501,11 +505,11 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeText('Note.md', 'interrupted private edit');
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
     const preserve = vi.spyOn(RoleGate.prototype, 'preserve').mockRejectedValueOnce(new Error('disk unavailable'));
-    await expect(f.engine.start(shared)).rejects.toThrow('disk unavailable');
+    await expect(f.start(shared)).rejects.toThrow('disk unavailable');
     expect((await f.store.getBinding())?.accessReset).toBe(true);
     expect(await f.vault.readText('Note.md')).toBe('interrupted private edit');
     preserve.mockRestore();
-    await f.engine.start((await f.store.getBinding())!);
+    await f.start((await f.store.getBinding())!);
     expect((await f.store.getBinding())?.accessReset).toBeUndefined();
     expect(await f.vault.readText('Note.md')).toBe('hello');
     const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
@@ -526,7 +530,7 @@ describe('SyncEngine lifecycle', () => {
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const before = messages.length;
 
-    await expect(f.engine.start(shared)).rejects.toThrow('tree unavailable');
+    await expect(f.start(shared)).rejects.toThrow('tree unavailable');
     expect((await f.store.getBinding())?.accessNoticeClaimed).toBe(true);
     expect(messages.slice(before).filter((message) => message.includes('is now view-only'))).toHaveLength(1);
     await f.engine.stop();
@@ -534,7 +538,9 @@ describe('SyncEngine lifecycle', () => {
     const store = await f.reopenStore();
     const restarted = new SyncEngine({
       api: f.api,
-      store,
+      registry: f.registry,
+      openStore: async () => store,
+      legacyStoreName: f.storeName,
       adapter: f.vault,
       deviceName: 'Laptop',
       deviceSessionId: SESSION_ID,
@@ -543,7 +549,7 @@ describe('SyncEngine lifecycle', () => {
       createThumbnailRenderer: () => ({ render: async () => null }),
     });
     runningEngines.push(restarted);
-    await restarted.start((await store.getBinding())!);
+    await startRegistered(restarted, f.registry, (await store.getBinding())!);
 
     expect(messages.slice(before).filter((message) => message.includes('is now view-only'))).toHaveLength(1);
     expect((await store.getBinding())?.accessReset).toBeUndefined();
@@ -562,7 +568,7 @@ describe('SyncEngine lifecycle', () => {
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const before = messages.length;
 
-    await expect(f.engine.start(shared)).rejects.toThrow('tree unavailable');
+    await expect(f.start(shared)).rejects.toThrow('tree unavailable');
     expect((await f.store.getBinding())?.accessNoticeClaimed).toBe(true);
     expect(messages.slice(before).filter((message) => message.includes('is now view-only'))).toHaveLength(1);
     await f.engine.stop();
@@ -575,7 +581,9 @@ describe('SyncEngine lifecycle', () => {
       .mockRejectedValueOnce(new Error('rescue unavailable'));
     const upgrading = new SyncEngine({
       api: f.api,
-      store: f.store,
+      registry: f.registry,
+      openStore: async () => f.store,
+      legacyStoreName: f.storeName,
       adapter: f.vault,
       deviceName: 'Laptop',
       deviceSessionId: SESSION_ID,
@@ -584,7 +592,8 @@ describe('SyncEngine lifecycle', () => {
       createThumbnailRenderer: () => ({ render: async () => null }),
     });
     runningEngines.push(upgrading);
-    await expect(upgrading.start((await f.store.getBinding())!)).rejects.toThrow('rescue unavailable');
+    await expect(startRegistered(upgrading, f.registry, (await f.store.getBinding())!))
+      .rejects.toThrow('rescue unavailable');
     expect(await f.store.getBinding()).toMatchObject({ role: 'editor', upgradeReset: true });
     expect((await f.store.getBinding())?.accessNoticeClaimed).toBeUndefined();
     await upgrading.stop();
@@ -593,7 +602,9 @@ describe('SyncEngine lifecycle', () => {
     const store = await f.reopenStore();
     const restarted = new SyncEngine({
       api: f.api,
-      store,
+      registry: f.registry,
+      openStore: async () => store,
+      legacyStoreName: f.storeName,
       adapter: f.vault,
       deviceName: 'Laptop',
       deviceSessionId: SESSION_ID,
@@ -602,7 +613,7 @@ describe('SyncEngine lifecycle', () => {
       createThumbnailRenderer: () => ({ render: async () => null }),
     });
     runningEngines.push(restarted);
-    await restarted.start((await store.getBinding())!);
+    await startRegistered(restarted, f.registry, (await store.getBinding())!);
 
     expect(messages.slice(before).filter((message) => message.includes('while it was view-only'))).toHaveLength(1);
     expect((await store.getBinding())?.upgradeReset).toBeUndefined();
@@ -611,7 +622,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('interrupted access loss resumes trash and unbinding without a second loss notice', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const before = messages.length;
     const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
@@ -632,7 +643,7 @@ describe('SyncEngine lifecycle', () => {
     ['kick', 'rescue'], ['kick', 'trash'], ['left', 'rescue'], ['left', 'trash'],
   ] as const)('a new engine resumes interrupted access loss without repeating the notice (%s, %s)', async (reason, failure) => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const kept = await f.engine.roleGate!.rescue('keep.md', 'private rescue');
     const cached = new Y.Doc();
     cached.getText('content').insert(0, 'interrupted private edit');
@@ -656,12 +667,13 @@ describe('SyncEngine lifecycle', () => {
 
     const store = await f.reopenStore();
     const onAccessLost = vi.fn();
-    const restarted = new SyncEngine({ api: f.api, store, adapter: f.vault,
+    const restarted = new SyncEngine({ api: f.api, registry: f.registry,
+      openStore: async () => store, legacyStoreName: f.storeName, adapter: f.vault,
       deviceName: 'Laptop', deviceSessionId: SESSION_ID, onAccessLost,
       clock: new FakeClock(), createThumbnailRenderer: () => ({ render: async () => null }),
     });
     runningEngines.push(restarted);
-    await restarted.start((await store.getBinding())!);
+    await startRegistered(restarted, f.registry, (await store.getBinding())!);
     await restarted.accessSettled;
     await restarted.accessMonitor?.check('refusal');
     expect(await store.getBinding()).toBeNull();
@@ -681,7 +693,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('a failed loss-notice checkpoint retries before notifying or cleaning up', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const before = messages.length;
     f.api.listVaults = async () => ({ vaults: [] });
@@ -721,7 +733,7 @@ describe('SyncEngine lifecycle', () => {
       f.api.listVaults = async () => ({ vaults: [] });
       throw new SyncApiError('not_found', 'not found');
     };
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await f.engine.accessSettled;
     expect(await f.store.getBinding()).toBeNull();
     expect(f.engine.getStatus().state).toBe('off');
@@ -740,7 +752,7 @@ describe('SyncEngine lifecycle', () => {
         return typeof value === 'function' ? value.bind(target) : value;
       },
     }) });
-    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const doc = await f.engine.attach(NOTE_ID, 'live');
     failAppend = true;
     doc.getText('content').insert(5, ' memory only');
@@ -764,7 +776,7 @@ describe('SyncEngine lifecycle', () => {
     const operations = vi.spyOn(f.api, 'applyOps');
     const ingest = vi.spyOn(DocManager.prototype, 'ingestDisk');
     const changed = vi.spyOn(FileManager.prototype, 'localChanged');
-    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await f.start({ ...binding(f.server), role: 'viewer' });
     await f.vault.writeText('Note.md', 'private note');
     f.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
     await waitForAsync(async () => await f.vault.stat('Note.md') !== null
@@ -798,7 +810,7 @@ describe('SyncEngine lifecycle', () => {
     await f.store.setBinding(shared);
     await f.vault.writeText('Unsynced changes/private.bin', 'private');
     await f.vault.writeText('Unsynced changes/private.md', 'private note');
-    await f.engine.start(shared);
+    await f.start(shared);
     // Direct tree entry bypasses the event gate and exercises create admission itself.
     const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
     await tree.onLocalChange({ type: 'create', path: 'Unsynced changes/private.md', kind: 'file' });
@@ -814,7 +826,7 @@ describe('SyncEngine lifecycle', () => {
       nodes: [nodeView(), { ...fileNodeView(), content }] }) });
     f.api.downloadRange = vi.fn(async () => data);
     const changed = vi.spyOn(FileManager.prototype, 'localChanged');
-    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await f.start({ ...binding(f.server), role: 'viewer' });
     await waitForAsync(async () => f.vault.binary('scan.pdf')?.length === data.length, 'initial download missing');
     await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('private modification'));
     await waitForAsync(async () => f.vault.binary('scan.pdf')?.length === data.length, 'modified file not restored');
@@ -835,7 +847,7 @@ describe('SyncEngine lifecycle', () => {
     const shared = { ...binding(f.server), role: 'editor' as const, rescueFolder: 'Unsynced changes' };
     await f.store.setBinding(shared);
     await f.vault.writeText('Unsynced changes/private.bin', 'private attachment');
-    await f.engine.start(shared);
+    await f.start(shared);
     const operations = vi.spyOn(f.api, 'applyOps');
     const release = deferred<void>();
     const admit = f.engine.roleGate!.admit.bind(f.engine.roleGate!);
@@ -850,7 +862,7 @@ describe('SyncEngine lifecycle', () => {
     release.resolve();
     await f.engine.onResume();
     await f.engine.stop();
-    await f.engine.start((await f.store.getBinding())!);
+    await f.start((await f.store.getBinding())!);
     expect(operations).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect((await f.store.nodes()).map((node) => node.path)).toEqual(['Note.md']);
@@ -864,7 +876,7 @@ describe('SyncEngine lifecycle', () => {
     await putNote(f.store, f.vault); // Matching metadata makes the durable hook the only ingestion path.
     await f.store.mutate({ putPendingHooks: [{ kind: 'noteCreatedLocally', nodeId: NOTE_ID }] });
     expect(await f.store.updates(NOTE_ID)).toEqual([]);
-    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await f.start({ ...binding(f.server), role: 'viewer' });
     expect(await f.store.pendingHooks()).toEqual([]);
     expect(f.engine.ydoc(NOTE_ID)!.getText('content').toString()).toBe('hello');
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
@@ -877,7 +889,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('viewer thumbnail posting is refused even for previously queued preview work', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'editor' });
+    await f.start({ ...binding(f.server), role: 'editor' });
     const service = (runtimeOf(f.engine) as unknown as { thumbnails: ThumbnailService }).thumbnails;
     const api = (service as unknown as { deps: { api: Pick<SyncEngineApi, 'putContentThumbnail' | 'putVersionThumbnail'> } }).deps.api;
     f.engine.roleGate!.setRole('viewer');
@@ -893,7 +905,7 @@ describe('SyncEngine lifecycle', () => {
   it('viewer startup rescues untracked notes created while stopped', async () => {
     const f = await makeFixture();
     await f.vault.writeText('Offline.md', 'private offline note');
-    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await f.start({ ...binding(f.server), role: 'viewer' });
     expect(await f.vault.pathExists('Offline.md')).toBe(false);
     const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
       && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
@@ -903,7 +915,7 @@ describe('SyncEngine lifecycle', () => {
 
   it('a remote rescue-path collision keeps both local rescued and shared content visible', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'viewer' });
+    await f.start({ ...binding(f.server), role: 'viewer' });
     await f.engine.roleGate!.rescue('Note.md', 'private');
     const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
     await tree.applyRemote([{ kind: 'node.upsert', seq: 1, node_id: FILE_ID, node: {
@@ -943,7 +955,7 @@ describe('SyncEngine lifecycle', () => {
       }
       return entries;
     });
-    await f.engine.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
     await waitForAsync(async () => await f.vault.pathExists('Other.md')
       && await f.vault.readText('Other.md') === 'shared other', 'shared note was not created');
     expect(raced).toBe(true);
@@ -959,14 +971,14 @@ describe('SyncEngine lifecycle', () => {
     const shared = { ...binding(f.server), role: 'editor' as const, rescueFolder: 'Unsynced changes' };
     await f.store.setBinding(shared);
     await f.vault.writeText('Unsynced changes/private.bin', 'private attachment');
-    await f.engine.start(shared);
+    await f.start(shared);
     const operations = vi.spyOn(f.api, 'applyOps');
     await f.vault.rename('Unsynced changes', 'Published');
     f.vault.emit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Published', kind: 'folder' });
     await f.engine.stop(); // Called before the queued handler runs, so it never reaches admission.
     expect(await f.vault.pathExists('Published')).toBe(false);
     expect(await f.vault.readText('Unsynced changes/private.bin')).toBe('private attachment');
-    await f.engine.start((await f.store.getBinding())!);
+    await f.start((await f.store.getBinding())!);
     expect(operations).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect((await f.store.nodes()).map((node) => node.path)).toEqual(['Note.md']);
@@ -982,7 +994,7 @@ describe('SyncEngine lifecycle', () => {
     f.api.downloadRange = vi.fn(async () => data);
     const viewer = { ...binding(f.server), role: 'viewer' as const, ownerName: 'Alex' };
     await f.store.setBinding(viewer);
-    await f.engine.start(viewer);
+    await f.start(viewer);
     await waitForAsync(async () => f.vault.binary('scan.pdf')?.length === data.length, 'initial download missing');
     await f.engine.attach(NOTE_ID, 'once');
     expect((await f.store.updates(NOTE_ID)).length).toBeGreaterThan(0); // A viewer cache of server text.
@@ -992,7 +1004,7 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeBinary('private.bin', new TextEncoder().encode('private new file'));
     const operations = vi.spyOn(f.api, 'applyOps');
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
-    await f.engine.start((await f.store.getBinding())!);
+    await f.start((await f.store.getBinding())!);
     await waitForAsync(async () => await f.vault.readText('Note.md') === 'hello', 'shared note was not restored');
     await waitForAsync(async () => new TextDecoder().decode(f.vault.binary('scan.pdf') ?? new Uint8Array()) === 'shared file',
       'shared attachment was not restored');
@@ -1012,7 +1024,7 @@ describe('SyncEngine lifecycle', () => {
   // Final review C3: a viewer edit whose queued event was interrupted by the upgrade reached the server.
   it('a live upgrade preserves a viewer edit whose queued event the upgrade interrupted', async () => {
     const f = await makeFixture();
-    await f.engine.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+    await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
     const gate = f.engine.roleGate!;
     const release = deferred<void>();
     const admit = gate.admit.bind(gate);
@@ -1079,7 +1091,7 @@ describe('SyncEngine lifecycle', () => {
     } as Parameters<LocalStore['putFileState']>[0]);
     const capabilities = fixture.api.capabilities;
     fixture.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
-    await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
+    await fixture.start(binding(fixture.server)).catch(() => undefined);
     return { ...fixture, capabilities };
   }
 
@@ -1145,7 +1157,7 @@ describe('SyncEngine lifecycle', () => {
       await release.promise;
       await rename(from, to);
     });
-    await f.engine.start(binding(f.server)).catch(() => undefined);
+    await f.start(binding(f.server)).catch(() => undefined);
     const manager = (runtimeOf(f.engine) as unknown as {
       files: { deps: FileManagerDeps };
     }).files;
@@ -1172,7 +1184,7 @@ describe('SyncEngine lifecycle', () => {
       await release.promise;
       return create(path);
     });
-    await f.engine.start(binding(f.server));
+    await f.start(binding(f.server));
     await entered.promise;
     await f.engine.stop();
     const cleared = f.engine.clearBinding();
@@ -1193,11 +1205,11 @@ describe('SyncEngine lifecycle', () => {
     const [state] = await f.store.fileStates();
     await f.store.putFileState({ ...state!, status: 'placeholder-pending' });
     f.api.capabilities = f.capabilities;
-    await f.engine.start(binding(f.server));
+    await f.start(binding(f.server));
     await waitForAsync(async () => (await f.store.unsyncable()).some((row) => row.reason === 'preserved-local'), 'crash artifact was not recovered');
     await f.engine.clearBinding();
     expect((await f.vault.list()).filter((entry) => entry.kind === 'file' && entry.path.endsWith('.pdf'))).toEqual([]);
-    await f.engine.start(binding(f.server));
+    await f.start(binding(f.server));
     await waitForAsync(async () => (await f.store.fileStates()).some((row) => row.status === 'placeholder'), 'rebind incomplete');
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
@@ -1292,7 +1304,7 @@ describe('SyncEngine lifecycle', () => {
       fixture.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
       const mutate = vi.spyOn(fixture.store, 'mutate');
       const putState = vi.spyOn(fixture.store, 'putFileState');
-      await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
+      await fixture.start(binding(fixture.server)).catch(() => undefined);
       expect(fixture.engine.getStatus().files.placeholders).toEqual([]);
       expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
       expect(await fixture.store.fileStates()).toEqual([state]);
@@ -1332,7 +1344,7 @@ describe('SyncEngine lifecycle', () => {
     fixture.api.capabilities = vi.fn(async () => { throw new SyncApiError('network', 'offline'); });
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:offline-preview');
     const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
-    await fixture.engine.start(binding(fixture.server)).catch(() => undefined);
+    await fixture.start(binding(fixture.server)).catch(() => undefined);
     expect(fixture.engine.getStatus().state).toBe('offline');
     expect(fixture.engine.getStatus().files.placeholders).toEqual([{
       nodeId: FILE_ID, path: 'scan.pdf', size: 6, versionId: THUMBNAIL_VERSION, sha256: content.sha256,
@@ -1376,12 +1388,12 @@ describe('SyncEngine lifecycle', () => {
     const createThumbnailRenderer = vi.fn((): ThumbnailRenderer => ({ render: async () => null }));
     const fixture = await makeFixture({ createThumbnailRenderer });
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => order.includes('backfill'), 'thumbnail backfill did not start');
     expect(order.indexOf('files')).toBeLessThan(order.indexOf('backfill'));
     expect(createThumbnailRenderer).toHaveBeenCalledTimes(1);
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => order.filter((item) => item === 'backfill').length === 2, 'replacement backfill did not start');
     expect(createThumbnailRenderer).toHaveBeenCalledTimes(2);
     expect(dispose).toHaveBeenCalledTimes(1);
@@ -1401,7 +1413,7 @@ describe('SyncEngine lifecycle', () => {
     });
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:engine-thumbnail');
     const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     const thumbnail = await fixture.engine.thumbnailFor(FILE_ID, content.sha256);
 
@@ -1422,14 +1434,14 @@ describe('SyncEngine lifecycle', () => {
       getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
       isMobile: true, mobileDownloadMb: () => 0, clock: new FakeClock(),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
     await fixture.engine.stop();
     if (filled) await fixture.vault.writeBinary('scan.pdf', new TextEncoder().encode('user content'));
     await fixture.engine.clearBinding();
     if (filled) expect(fixture.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('user content'));
     else expect(await fixture.vault.stat('scan.pdf')).toBeNull();
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitForAsync(async () => (await fixture.store.fileStates()).length > 0, 'rebind did not reconcile files');
     const requests = vi.mocked(fixture.api.startUpload).mock.calls;
     expect(requests.every(([, request]) => request.size > 0)).toBe(true);
@@ -1446,7 +1458,7 @@ describe('SyncEngine lifecycle', () => {
       isMobile: true, mobileDownloadMb: () => 0,
     });
     fixture.api.downloadRange = vi.fn(async () => new TextEncoder().encode('remote'));
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
     const open = vi.spyOn(FileManager.prototype, 'openPlaceholder');
     expect(await fixture.engine.openPlaceholder('Note.md')).toBeNull();
@@ -1468,7 +1480,7 @@ describe('SyncEngine lifecycle', () => {
       isMobile: true, mobileDownloadMb: () => 0,
     });
     fixture.api.downloadRange = vi.fn(async () => new TextEncoder().encode('remote'));
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.isPlaceholder('scan.pdf'), 'incoming placeholder missing');
     const status = fixture.engine.getStatus();
     expect(status.files.incoming).toEqual([{ nodeId: FILE_ID, path: 'scan.pdf', sha256: incoming.sha256,
@@ -1504,7 +1516,7 @@ describe('SyncEngine lifecycle', () => {
       }),
     });
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.getStatus().files.incoming.length === 1, 'incoming status missing');
 
     expect(fixture.engine.badgeFor('scan.pdf')).toEqual({
@@ -1525,7 +1537,7 @@ describe('SyncEngine lifecycle', () => {
       }),
     });
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.getStatus().files.incoming.length === 1, 'incoming status missing');
 
     expect(fixture.engine.badgeFor('scan.pdf')?.detail)
@@ -1552,7 +1564,7 @@ describe('SyncEngine lifecycle', () => {
         reset: false,
       }),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.getStatus().files.incoming.length === 1, 'incoming status missing');
     const changed = vi.fn();
     fixture.engine.subscribe(changed);
@@ -1597,7 +1609,7 @@ describe('SyncEngine lifecycle', () => {
     }));
     const enqueue = vi.spyOn(fixture.store, 'mutate');
     const applyOps = vi.spyOn(fixture.api, 'applyOps');
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.isPlaceholder('scan.pdf'), 'incoming placeholder missing');
     expect(await fixture.engine.openPlaceholder('scan.pdf')).toBe('incoming');
     events = [{ seq: 2, kind: 'node.upsert', node_id: FILE_ID, node: { ...remote, incoming: null } }];
@@ -1630,7 +1642,7 @@ describe('SyncEngine lifecycle', () => {
     }));
     const applyOps = vi.spyOn(fixture.api, 'applyOps');
     const enqueue = vi.spyOn(fixture.store, 'mutate');
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
     events = [{ seq: 2, kind: 'node.removed', node_id: FILE_ID, node: null }];
     await fixture.engine.onResume();
@@ -1655,7 +1667,7 @@ describe('SyncEngine lifecycle', () => {
       getFeed: async (_vault, after) => ({ events: events.filter((event) => event.seq > after), last_seq: events.at(-1)?.seq ?? after, reset: false }),
       isMobile: true, mobileDownloadMb: () => 0,
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
     const folder = { ...nodeView(), id: 'c'.repeat(32), kind: 'folder' as const, name: 'Media' };
     events = [
@@ -1679,7 +1691,7 @@ describe('SyncEngine lifecycle', () => {
       getFeed: async (_vault, after) => ({ events: events.filter((event) => event.seq > after), last_seq: events.at(-1)?.seq ?? after, reset: false }),
       isMobile: true, mobileDownloadMb: () => 0, clock: new FakeClock(),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
     const mutate = fixture.store.mutate.bind(fixture.store);
     const enqueue = vi.spyOn(fixture.store, 'mutate').mockImplementation(async (mutation) => {
@@ -1700,7 +1712,7 @@ describe('SyncEngine lifecycle', () => {
       getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
       isMobile: true, mobileDownloadMb: () => 0, clock: new FakeClock(),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitForAsync(async () => (await fixture.store.fileStates())[0]?.status === 'placeholder', 'placeholder missing');
     fixture.api.applyOps = vi.fn(async () => { throw new Error('offline'); });
     if (operation === 'rename') {
@@ -1762,7 +1774,7 @@ describe('SyncEngine lifecycle', () => {
     const clock = new FakeClock();
     const getTree = vi.fn(async () => { throw new Error('snapshot temporarily unavailable'); });
     const fixture = await makeFixture({ getTree, clock, onUnauthorized: async () => null });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     expect(getTree).toHaveBeenCalledOnce();
     fixture.feedSockets[0]!.serverClose(4401);
     await waitFor(() => fixture.engine.getStatus().state === 'signed-out', 'attachment failure hid sign-out');
@@ -1777,7 +1789,7 @@ describe('SyncEngine lifecycle', () => {
     const getTree = vi.fn().mockReturnValueOnce(snapshot.promise).mockResolvedValue({ seq: 0, nodes: [nodeView()] });
     const started = vi.spyOn(FileManager.prototype, 'start');
     const fixture = await makeFixture({ getTree, clock: new FakeClock(), onUnauthorized: async () => null });
-    const starting = fixture.engine.start(binding(fixture.server));
+    const starting = fixture.start(binding(fixture.server));
     await waitFor(() => getTree.mock.calls.length === 1, 'relist did not begin');
     fixture.feedSockets[0]!.serverClose(4401);
     await waitFor(() => fixture.engine.getStatus().state === 'signed-out', 'feed did not sign out');
@@ -1796,11 +1808,11 @@ describe('SyncEngine lifecycle', () => {
     const getTree = vi.fn(async () => ({ seq: 100, nodes: [nodeView(), { ...fileNodeView(), content }] }));
     const fixture = await makeFixture({ legacyFile: true, getTree, isMobile: true, mobileDownloadMb: () => 0 });
     expect(await fixture.store.cursor()).toBe(100);
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.getStatus().files.placeholders.length === 1, 'consumed attachment is missing');
     expect(getTree).toHaveBeenCalledOnce();
     expect(await fixture.store.filesReconciledAt()).not.toBeNull();
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     expect(getTree).toHaveBeenCalledOnce();
   });
 
@@ -1813,7 +1825,7 @@ describe('SyncEngine lifecycle', () => {
     });
     await putFile(fixture.durableStore, fixture.vault);
     let started = false;
-    const starting = fixture.engine.start(binding(fixture.server)).then(() => { started = true; });
+    const starting = fixture.start(binding(fixture.server)).then(() => { started = true; });
     await waitFor(() => startUpload.mock.calls.length > 0, 'attachment did not start');
     try {
       await waitFor(() => started, 'editor startup waits for attachment network');
@@ -1835,7 +1847,7 @@ describe('SyncEngine lifecycle', () => {
     });
     await putFile(fixture.durableStore, fixture.vault);
     await fixture.durableStore.mutate({ putPendingHooks: [{ nodeId: FILE_ID, kind: 'fileCreatedLocally' }] });
-    const starting = fixture.engine.start(binding(fixture.server));
+    const starting = fixture.start(binding(fixture.server));
     await waitFor(() => getFeed.mock.calls.length > 0, 'catch-up did not start');
     try {
       await new Promise((resolve) => setTimeout(resolve, 30));
@@ -1884,7 +1896,7 @@ describe('SyncEngine lifecycle', () => {
     };
     await fixture.durableStore.putTransfer(transfer);
 
-    const starting = fixture.engine.start(binding(fixture.server));
+    const starting = fixture.start(binding(fixture.server));
     await waitFor(() => getFeed.mock.calls.length === 1, 'first feed catch-up did not defer');
 
     try {
@@ -1905,7 +1917,7 @@ describe('SyncEngine lifecycle', () => {
       getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
     });
     await putFile(fixture.durableStore, fixture.vault);
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     fixture.vault.emit({ type: 'modify', path: 'scan.pdf', kind: 'file' });
     await waitFor(() => localChanged.mock.calls.length === 1, 'tracked file change was not checked');
@@ -1921,7 +1933,7 @@ describe('SyncEngine lifecycle', () => {
       getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
     });
     await putFile(fixture.durableStore, fixture.vault);
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     fixture.vault.emit({ type: 'create', path: 'scan.pdf', kind: 'file' });
     await waitFor(() => localChanged.mock.calls.length === 1, 'occupied file create was not checked');
@@ -1936,13 +1948,13 @@ describe('SyncEngine lifecycle', () => {
     vi.spyOn(FileManager.prototype, 'start').mockResolvedValue();
     const fixture = await makeFixture();
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     expect(fixture.engine.getStatus().filesSummary)
       .toBe('120 attachments matched, 3 queued, 1 kept beside');
     expect(await fixture.durableStore.filesReconciledAt()).not.toBeNull();
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     expect(adopt).toHaveBeenCalledTimes(2);
     expect(fixture.engine.getStatus().filesSummary).toBeNull();
@@ -1959,7 +1971,7 @@ describe('SyncEngine lifecycle', () => {
       })),
     });
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     expect(fixture.api.storage).toHaveBeenCalled();
     expect(fixture.engine.getStatus().files).toMatchObject({
@@ -1981,7 +1993,7 @@ describe('SyncEngine lifecycle', () => {
       });
     const fixture = await makeFixture({ storage, clock });
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     expect(storage).toHaveBeenCalledOnce();
     expect(fixture.engine.getStatus()).toMatchObject({
@@ -2032,7 +2044,7 @@ describe('SyncEngine lifecycle', () => {
         })),
       });
 
-      await fixture.engine.start(binding(fixture.server));
+      await fixture.start(binding(fixture.server));
 
       expect(threshold).toBe(67_108_864);
     } finally {
@@ -2050,7 +2062,7 @@ describe('SyncEngine lifecycle', () => {
     try {
       const fixture = await makeFixture({ isMobile: false });
 
-      await fixture.engine.start(binding(fixture.server));
+      await fixture.start(binding(fixture.server));
 
       expect(isMobile).toBe(false);
     } finally {
@@ -2068,7 +2080,7 @@ describe('SyncEngine lifecycle', () => {
         reset: false,
       }),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     const changed = vi.fn();
     fixture.engine.subscribeNodes(changed);
 
@@ -2105,7 +2117,7 @@ describe('SyncEngine lifecycle', () => {
         reset: false,
       }),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     const document = await fixture.engine.attach(NOTE_ID, 'live');
     expect(document.getText('content').toString()).toBe('hello');
 
@@ -2143,7 +2155,7 @@ describe('SyncEngine lifecycle', () => {
       }),
     });
     await putFile(fixture.durableStore, fixture.vault);
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(
       () => fixture.engine.badgeFor('scan.pdf')?.badge === 'waiting-for-storage',
       'attachment was not quota blocked',
@@ -2200,7 +2212,7 @@ describe('SyncEngine lifecycle', () => {
     });
     await putFile(fixture.durableStore, fixture.vault);
 
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await waitFor(() => storage.mock.calls.length >= 2, 'storage was not refreshed after commit');
     await waitForAsync(async () => (await fixture.store.fileStates()).some((state) => state.status === 'synced'),
       'committed attachment was not acknowledged');
@@ -2233,7 +2245,7 @@ describe('SyncEngine lifecycle', () => {
       },
     });
     fixture.api.putPiece = vi.fn(async () => { await releasePiece.promise; throw new SyncApiError('network', 'held'); });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await fixture.vault.writeBinary('first.bin', new Uint8Array(4));
     await fixture.vault.writeBinary('second.bin', new Uint8Array(21 * 1024 * 1024));
     fixture.vault.emit({ type: 'create', path: 'first.bin', kind: 'file' });
@@ -2269,7 +2281,7 @@ describe('SyncEngine lifecycle', () => {
     await putFile(fixture.store, fixture.vault);
     fixture.api.putPiece = vi.fn(async () => { await release.promise; throw new SyncApiError('network', 'offline'); });
     try {
-      await fixture.engine.start(binding(fixture.server));
+      await fixture.start(binding(fixture.server));
       await waitFor(() => vi.mocked(fixture.api.putPiece).mock.calls.length === 1, 'attachment did not send');
       const files = (runtimeOf(fixture.engine) as unknown as { files: { deps: FileManagerDeps } }).files;
       expect(files.deps.afterAnnounce).toBeTypeOf('function');
@@ -2327,7 +2339,7 @@ describe('SyncEngine lifecycle', () => {
       storage,
       startUpload,
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
 
     fixture.feedSockets[0]!.readyState = 1;
     fixture.feedSockets[0]!.onopen?.();
@@ -2533,7 +2545,7 @@ describe('SyncEngine lifecycle', () => {
   it('engine stops cleanly on sign-out and leaves files untouched', async () => {
     const fixture = await makeFixture();
     const before = await vaultTexts(fixture.vault);
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await fixture.engine.attach(NOTE_ID, 'live');
 
     const stopping = fixture.engine.stop();
@@ -2573,7 +2585,7 @@ describe('SyncEngine lifecycle', () => {
         }),
       }),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     await fixture.vault.writeText('Closed.md', 'created while closed');
     fixture.vault.emit({ type: 'create', path: 'Closed.md', kind: 'file' });
 
@@ -2604,7 +2616,7 @@ describe('SyncEngine lifecycle', () => {
         };
       },
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     const firstDocument = await fixture.engine.attach(NOTE_ID, 'live');
 
     await fixture.server.replaceText(NOTE_ID, 'hello remote');
@@ -2634,7 +2646,7 @@ describe('SyncEngine lifecycle', () => {
 
     await fixture.engine.stop();
     await fixture.vault.writeText('Renamed.md', 'local hello');
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     const reconciled = await fixture.engine.attach(NOTE_ID, 'live');
 
     expect(reconciled.getText('content').toString()).toBe('local hello remote');
@@ -2659,7 +2671,7 @@ describe('SyncEngine lifecycle', () => {
       if (mode.includes('source editor')) await fixture.vault.writeText('Note.md', 'hello local');
       const processText = vi.spyOn(fixture.vault, 'processText');
 
-      await fixture.engine.start(binding(fixture.server));
+      await fixture.start(binding(fixture.server));
 
       expect(processText).not.toHaveBeenCalled();
       if (mode.includes('source editor')) await fixture.engine.attach(NOTE_ID, 'live');
@@ -2691,7 +2703,7 @@ describe('SyncEngine lifecycle', () => {
       }
       await rename(from, to);
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     pageAvailable = true;
     fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', root_id: VAULT_ID, seq: 1 }) });
     await renameStarted.promise;
@@ -2712,7 +2724,7 @@ describe('SyncEngine lifecycle', () => {
   it.each(['sign-out', 'plugin unload'])('%s cancels a blocked document sync and keeps the accepted update durable',
     async () => {
       const fixture = await makeFixture();
-      await fixture.engine.start(binding(fixture.server));
+      await fixture.start(binding(fixture.server));
       const document = await fixture.engine.attach(NOTE_ID, 'live');
       const socket = fixture.docSockets[0]!;
       const before = (await fixture.durableStore.updates(NOTE_ID)).length;
@@ -2750,7 +2762,7 @@ describe('SyncEngine lifecycle', () => {
       putPendingHooks: [{ kind: 'noteChangedRemotely', nodeId: NOTE_ID }],
     });
 
-    const starting = fixture.engine.start(binding(fixture.server));
+    const starting = fixture.start(binding(fixture.server));
     await waitFor(
       () => blockedSocket?.configuration.providerMap.has(NOTE_ID) === true,
       'startup document synchronization did not block',
@@ -2773,13 +2785,13 @@ describe('SyncEngine lifecycle', () => {
       await mutate(mutation);
     });
 
-    await expect(fixture.engine.start(binding(fixture.server))).rejects.toBe(applyError);
+    await expect(fixture.start(binding(fixture.server))).rejects.toBe(applyError);
     expect(fixture.engine.getStatus().state).not.toBe('live');
   });
 
   it('onResume force-resets stale-open feed and document sockets and sends the exact queued edit', async () => {
     const fixture = await makeFixture();
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     const document = await fixture.engine.attach(NOTE_ID, 'live');
     await waitFor(() => fixture.docSockets.length === 1, 'shared socket was not created');
     await waitFor(() => fixture.feedSockets.length === 1, 'feed socket was not created');
@@ -2819,7 +2831,7 @@ describe('SyncEngine lifecycle', () => {
         },
       }),
     });
-    await fixture.engine.start(binding(fixture.server));
+    await fixture.start(binding(fixture.server));
     const document = await fixture.engine.attach(NOTE_ID, 'live');
     failAppend = true;
 
@@ -2873,6 +2885,9 @@ interface Fixture {
   reopenStore(): Promise<LocalStore>;
   vault: MemoryVault;
   engine: SyncEngine;
+  registry: Registry;
+  storeName: string;
+  start(binding: Binding): Promise<void>;
   api: SyncEngineApi;
   feedSockets: FeedSocket[];
   docSockets: HocuspocusProviderWebsocket[];
@@ -2905,7 +2920,8 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   initial.getText('content').insert(0, 'hello');
   server.kapi.documents.set(NOTE_ID, Y.encodeStateAsUpdate(initial));
   initial.destroy();
-  const dbName = `sync-engine-${databaseSequence++}`;
+  const installId = `sync-engine-${databaseSequence++}`;
+  const dbName = `akashic-records-sync:${installId}`;
   const idb = new IDBFactory();
   if (options.legacyFile) await seedLegacyStore(idb, dbName, binding(server), [{
     id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
@@ -2915,6 +2931,8 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const vault = new MemoryVault({ 'Note.md': 'hello' });
   await putNote(durableStore, vault);
   const store = options.wrapStore?.(durableStore) ?? durableStore;
+  const registry = await openRegistry(installId, idb);
+  runningRegistries.push(registry);
   const feedSockets: FeedSocket[] = [];
   const docSockets: HocuspocusProviderWebsocket[] = [];
   const api = apiFor(server);
@@ -2931,7 +2949,12 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     role: (await store.getBinding())?.role ?? 'editor', ownerName: 'Alex' }] });
   const engine = new SyncEngine({
     api,
-    store,
+    registry,
+    openStore: async (name) => {
+      if (name !== dbName) throw new Error(`Unexpected root store: ${name}`);
+      return store;
+    },
+    legacyStoreName: dbName,
     adapter: vault,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
@@ -2966,8 +2989,38 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });
   runningEngines.push(engine);
+  let migrationAttempted = false;
+  const start = async (selected: Binding): Promise<void> => {
+    await durableStore.setBinding(selected);
+    if (!migrationAttempted) {
+      await migrateLegacyBinding(registry, durableStore, installId, async () => undefined);
+      migrationAttempted = true;
+    }
+    const existing = (await registry.roots()).find(({ rootId }) => rootId === selected.vaultId);
+    const record: RootRecord = existing === undefined ? {
+      rootId: selected.vaultId,
+      name: selected.vaultName,
+      kind: 'folder',
+      role: selected.role ?? 'owner',
+      ownerName: selected.ownerName ?? '',
+      storeName: dbName,
+      path: '',
+      state: 'active',
+    } : { ...existing, name: selected.vaultName, role: selected.role ?? 'owner',
+      ownerName: selected.ownerName ?? '', state: 'active' };
+    await registry.putRoot(record);
+    await engine.startAll();
+  };
   return { server, store, durableStore, reopenStore: () => openLocalStore(dbName, idb),
-    vault, engine, api, feedSockets, docSockets };
+    vault, engine, registry, storeName: dbName, start, api, feedSockets, docSockets };
+}
+
+async function startRegistered(engine: SyncEngine, registry: Registry, selected: Binding): Promise<void> {
+  const record = (await registry.roots()).find(({ rootId }) => rootId === selected.vaultId);
+  if (record === undefined) throw new Error('Migrated root is missing from the registry');
+  await registry.putRoot({ ...record, name: selected.vaultName, role: selected.role ?? 'owner',
+    ownerName: selected.ownerName ?? '', state: 'active' });
+  await engine.startAll();
 }
 
 function apiFor(server: TestServer): SyncEngineApi {

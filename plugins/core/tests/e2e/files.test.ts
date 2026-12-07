@@ -23,6 +23,7 @@ import type { NodeView, StartUploadResponse } from '../../src/sync/contract';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
 import { sha256Bytes } from '../../src/sync/hash';
+import { migrateLegacyBinding, openRegistry, type Registry } from '../../src/sync/registry';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../../src/sync/store';
 import type { ThumbnailRenderer } from '../../src/sync/thumbnailRenderer';
 import { deferred, FakeClock } from '../helpers';
@@ -69,6 +70,7 @@ interface Runtime {
   vault: MemoryVault;
   store: LocalStore;
   engine: SyncEngine;
+  registry: Registry;
   binding: Binding;
 }
 
@@ -108,6 +110,7 @@ afterEach(async () => {
   for (const runtime of runtimes.splice(0).reverse()) {
     await runtime.engine.stop();
     runtime.store.close();
+    runtime.registry.close();
   }
   noticeMessages().length = 0;
 });
@@ -1043,11 +1046,16 @@ async function bindRuntime(
   idb: IDBFactory,
   options: RuntimeOptions = {},
 ): Promise<Runtime> {
-  if (options.legacy) await seedLegacyStore(idb, 'akashic-files-e2e', binding, options.legacy.nodes, options.legacy.cursor);
-  const store = await openLocalStore('akashic-files-e2e', idb);
+  const installId = `files-e2e-${runtimes.length}`;
+  const storeName = `akashic-records-sync:${installId}`;
+  if (options.legacy) await seedLegacyStore(idb, storeName, binding, options.legacy.nodes, options.legacy.cursor);
+  const store = await openLocalStore(storeName, idb);
+  const registry = await openRegistry(installId, idb);
   const engine = new SyncEngine({
     api: auth.api,
-    store,
+    registry,
+    openStore: async () => store,
+    legacyStoreName: storeName,
     adapter: vault,
     deviceName: auth.capabilities.auth.device_name,
     deviceSessionId: auth.capabilities.auth.device_session_id,
@@ -1065,13 +1073,14 @@ async function bindRuntime(
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
     ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
   });
-  const runtime = { auth, vault, store, engine, binding };
+  const runtime = { auth, vault, store, engine, registry, binding };
   runtimes.push(runtime);
   if (options.legacy) {
     expect(await store.getBinding()).toEqual(binding);
     expect(await store.cursor()).toBe(options.legacy.cursor);
     expect(await store.filesReconciledAt()).toBeNull();
-    await engine.start(binding);
+    await migrateLegacyBinding(registry, store, installId, async () => undefined);
+    await engine.startAll();
     return runtime;
   }
   const plan = planBinding(

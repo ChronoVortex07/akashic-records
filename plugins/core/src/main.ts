@@ -1242,7 +1242,9 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.settings.timeoutSeconds * 1_000,
       ),
       registry: this.syncRegistry,
-      openStore: (storeName) => openLocalStore(storeName, indexedDB),
+      openStore: (storeName) => storeName === `akashic-records-sync:${this.installId}`
+        ? Promise.resolve(this.syncStore)
+        : openLocalStore(storeName, indexedDB),
       deleteStore: deleteLocalStore,
       legacyStoreName: `akashic-records-sync:${this.installId}`,
       adapter: new ObsidianVaultAdapter(this.app),

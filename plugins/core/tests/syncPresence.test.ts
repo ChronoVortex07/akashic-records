@@ -13,6 +13,7 @@ import { syncEditorExtension, type EditorSyncEngine } from '../src/sync/editor';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
 import { Presence } from '../src/sync/presence';
+import { openRegistry } from '../src/sync/registry';
 import { openLocalStore, type Binding } from '../src/sync/store';
 import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -301,8 +302,12 @@ describe('verified cursor presence', () => {
 });
 
 async function engineFixture() {
-  const store = await openLocalStore('presence-lifecycle', new IDBFactory());
+  const idb = new IDBFactory();
+  const storeName = 'presence-lifecycle';
+  const store = await openLocalStore(storeName, idb);
   cleanups.push(() => store.close());
+  const registry = await openRegistry('presence-lifecycle', idb);
+  cleanups.push(() => registry.close());
   const binding: Binding = { serviceUrl: 'https://example.test', vaultId: 'a'.repeat(32),
     vaultName: 'Vault', userId: LOCAL, boundAt: 0 };
   const api = {
@@ -324,7 +329,8 @@ async function engineFixture() {
     putVersionThumbnail: async () => undefined, getVersionThumbnail: async () => null,
   } satisfies SyncEngineApi;
   const sockets: WebSocketLike[] = [];
-  const engine = new SyncEngine({ api, store, adapter: new MemoryVault(), deviceName: 'Laptop',
+  const engine = new SyncEngine({ api, registry, openStore: async () => store, legacyStoreName: storeName,
+    adapter: new MemoryVault(), deviceName: 'Laptop',
     deviceSessionId: 'session', createThumbnailRenderer: () => ({ render: async () => null }),
     clock: new FakeClock(), random: () => 0,
     openFeedSocket: () => {
