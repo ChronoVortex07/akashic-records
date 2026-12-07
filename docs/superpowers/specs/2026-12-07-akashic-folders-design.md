@@ -1,6 +1,6 @@
 # Design: Akashic folders and files — milestone 3, redesigned (3R)
 
-Status: **draft for owner approval** (2026-12-07). Supersedes stage 3C of
+Status: **APPROVED by the owner 2026-12-07** ("Looks right"). Supersedes stage 3C of
 `docs/superpowers/specs/2026-12-05-m3-sharing-design.md` and changes how 3A's whole-vault binding works; 3B (links,
 web reader, web makeover) follows this redesign and builds on it. UI mockups (owner-approved 2026-12-07): the canvas
 https://claude.ai/artifact/QrXGYJD43G7VeE38PJonS6 (private to the owner) and its sources in

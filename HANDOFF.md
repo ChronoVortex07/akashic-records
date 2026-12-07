@@ -277,8 +277,8 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
    - **0b. Redesign "Akashic folders and files" (milestone 3R)** — owner brainstorm 2026-12-07; design
      `docs/superpowers/specs/2026-12-07-akashic-folders-design.md` (approach A: roots; owner rulings and my calls marked
      inline; builder check done and folded in), mockups `docs/superpowers/specs/2026-12-07-akashic-folders-mockups/`.
-     **Status: awaiting the owner's approval of the design doc.** Owner: implementation runs in a FRESH session. After
-     approval: superpowers:writing-plans for stage **3R-1** (design §9), then subagent-driven execution as before. 3B
+     **Design APPROVED by the owner 2026-12-07.** Owner: implementation runs in a FRESH session — start with
+     superpowers:writing-plans for stage **3R-1** (design §9), then subagent-driven execution as before. 3B
      (links/web reader) comes after the redesign (owner ruling). Owner standing rule: no helper text in any UI.
 1. **Owner device check for 3A** — done 2026-12-07 (owner: "tests pass"; gaps above). Original row text:
    test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
