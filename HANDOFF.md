@@ -2,7 +2,7 @@
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
 project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and the **Phase 1
-platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 is the latest), and evidence is in
+platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
 ## State (Phase 0, 2026-12-01)
@@ -183,10 +183,36 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
 - **Complete:** Q2 passed its re-check on beta `0.4.0-beta.4` and the owner marked 2B.2 complete (2026-12-05). The
   iPad column of §8 was not run.
 
-## Next steps
+## Milestone 3A (whole-vault sharing) — DEPLOYED 2026-12-07 (`cc584f18f4cd`, schema 7, beta `0.5.0-beta.1`); device check pending
 
-1. **Milestone 3 (sharing) DESIGN APPROVED 2026-12-05**: `docs/superpowers/specs/2026-12-05-m3-sharing-design.md` on local
-   branch `m3a-sharing` (not pushed). Owner rulings: three stages — **3A** whole-vault sharing by invite/accept (no
+- **What shipped:** an owner or manager invites by email (the answer is an identical `202 {}` whether or not the address
+  has an account); the invitee accepts and opens the shared vault only into an empty Obsidian vault. Roles viewer /
+  editor / manager / owner are enforced by the server: editors may restore versions, trash restore is manager+, empty
+  trash is owner-only. Viewer mode makes editors read-only and role-gates every disk→Yjs path; local edits a viewer
+  makes are rescued into a local-only `Unsynced changes/` folder that never syncs under any role. Role changes and
+  removal use a new `user_vault` kick with no denial window (every shared connection closes within 5 s); losing access
+  moves shared files to Obsidian's trash and keeps rescue copies. Live cursors are labelled from the server-verified
+  people list (the sync server stamps/drops awareness by the pass-verified user). Shared vaults are listed only with
+  `GET /v2/vaults?include=shared`, so 0.4 betas never see them. Design `docs/superpowers/specs/2026-12-05-m3-sharing-design.md`,
+  plan `docs/superpowers/plans/2026-12-05-m3a-whole-vault-sharing.md`, ADR-017, test-matrix §9.
+- **Deployed 2026-12-07** with the owner's approval: `main` fast-forwarded and pushed (CI green at `cc584f1`); services
+  stopped for a SQLite-consistent backup `/srv/dev/archives/akashic-records-pre-m3a-20261207` (integrity ok, blobs,
+  `tokens.json`, stack `.env`/compose/config, private pre/post evidence files); both images `cc584f18f4cd`, schema 7
+  (~20 s down; `.env.bak-20261207-m3a`); gateway unchanged. §9 deployment checks: migration carried every table's
+  rows, `kick_outbox` identical (ids, kinds, targets, high-water mark), `vault_shares` empty with both unique indexes,
+  owned vaults unchanged per account; all nine sharing routes 401 `auth_missing` over the public path. The
+  authenticated listing comparison had no owner session and moves to device row S2. BRAT beta `0.5.0-beta.1` is
+  tagged from the commit carrying this handoff; check the unauthenticated GitHub releases LIST shows it before telling
+  devices to update.
+- **Parked for M4** (full list: the `- Fix wave: parked (M4)` lines of the archived ledger
+  `/srv/dev/archives/akashic-records-m3a-sdd-ledger-20261207.md`): D3 Obsidian core file-menu items for viewers (R19,
+  needs private API); `can_read_blob` per-reference cost and trashed references; awareness client ids not bound to the
+  sending connection; suspending an owner cuts grantees at their next renewal instead of an immediate kick; the
+  `awareness_name` race on last-share removal; the unisolated awareness-rebind listener chain; TrashModal not
+  re-checking the role while open; undo across an awareness rebind losing the cursor; P2a corners (4)/(5); a provenance
+  write racing a rescue-folder relocation intent.
+- **Build history:** **Milestone 3 (sharing) DESIGN APPROVED 2026-12-05**: `docs/superpowers/specs/2026-12-05-m3-sharing-design.md` on local
+   branch `m3a-sharing` (since merged into `main` and deleted). Owner rulings: three stages — **3A** whole-vault sharing by invite/accept (no
    account probing), **3B** web makeover + read-only anonymous browser links + reader (mockups and rendering approach
    at 3B start), **3C** folder/file shares in `Shared with me` + per-person filtered feed. **3A plan written**:
    `docs/superpowers/plans/2026-12-05-m3a-whole-vault-sharing.md` (10 tasks). Plan-time finding: a sync-server `user`
@@ -230,16 +256,21 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    all nine ADDRESSED, two minors (matrix evidence → fixed `efb44b8`; an unisolated awareness-rebind listener chain with
    no reachable trigger → parked M4). **Full `scripts/check.sh` green on `e947380`** (backend 1,876, shared 55, sync
    server 84, plugin 1,243, e2e 43, log scans clean, compose OK). **FIX WAVE ADJUDICATED 2026-12-07: all final-review
-   findings addressed; the branch is mergeable.** Parked for M4 from the wave: listed at the end of the SDD ledger
-   (`- Fix wave: parked (M4)` lines). **Next: the owner decides push/deploy/beta 0.5.0-beta.1** — deploy = fast-forward
-   `main`, push (CI), backup + schema-7 roll of both images (gateway unchanged), test-matrix §9 deployment checks, then
-   the beta and the S1–S7 device check (owner + a second active account on Android/iPad). Rulings R1–R30 are in the SDD ledger. **Resume at the next open step** in the SDD ledger
-   `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
-   per-task briefs/reports/reviews; its last lines say where it stopped). Owner allowed running until the
-   Claude weekly budget is used up (2026-12-06); the work resumed on 2026-12-07 at the owner's request after the weekly
-   reset, keeping this handoff current.
-   **Verify command (whole branch):** `ch run scripts/check.sh` (backend, plugin, sync server, live e2e, compose).
-   Milestone 4 is hardening/go-live, including the parked 2B/2B.1/2B.2 items.
+   findings addressed.** The owner then approved push, deploy and beta (2026-12-07; see "Deployed" above). Rulings
+   R1–R30 are in the SDD ledger `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored;
+   archived copy `/srv/dev/archives/akashic-records-m3a-sdd-ledger-20261207.md`).
+
+## Next steps
+
+1. **Owner device check for 3A** — test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
+   iPhone skipped by ruling). Needs the owner plus a second active account (e.g. the `Zedong Lin` member) signed in on
+   the other device. Collect server evidence per row (ids, counts, statuses, audit actions only). The SDD workspace
+   `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/` is kept until the check passes (any device-check fix starts
+   from its rulings R1–R30), then delete it.
+   **Verify command (whole tree):** `ch run scripts/check.sh` (backend, plugin, sync server, live e2e, compose).
+   Then: milestone **3B** (web makeover + read-only anonymous browser links + reader; mockups and the server-vs-browser
+   rendering approach are settled with the owner at 3B start), **3C** (folder/file shares in `Shared with me` +
+   per-person filtered feed), and milestone 4 hardening/go-live including the parked 2B/2B.1/2B.2/3A items.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
 
