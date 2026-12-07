@@ -284,15 +284,18 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0b. Redesign "Akashic folders and files" (milestone 3R)** — owner brainstorm 2026-12-07; design
-     `docs/superpowers/specs/2026-12-07-akashic-folders-design.md` (approach A: roots; owner rulings and my calls marked
-     inline; builder check done and folded in), mockups `docs/superpowers/specs/2026-12-07-akashic-folders-mockups/`.
-     **Design APPROVED by the owner 2026-12-07.** Owner: implementation runs in a FRESH session — start with
-     superpowers:writing-plans for stage **3R-1** (design §9), then subagent-driven execution as before. 3B
-     (links/web reader) comes after the redesign (owner ruling). Owner standing rule: no helper text in any UI.
-     Codex: this session spent the 5h window from 81% to 83% on the 3A.1 review and fixes (owner go-ahead). For 3R-1,
-     route by `ch roster` as before: Sol implementers, Astra (standing clearance for Akashic work, `--escalation-approved`)
-     on the hard/security tasks and the final review; past 80% the quota go-ahead is still a separate ask.
+   - **0b. 3R-1 "Akashic folders" — IN PROGRESS (subagent-driven), local branch `akashic-3r1` (NOT pushed).**
+     Design `docs/superpowers/specs/2026-12-07-akashic-folders-design.md` (approved; planning rulings appended to §9:
+     out-to-local moves to 3R-2, Make local is in 3R-1). Plan `docs/superpowers/plans/2026-12-07-3r1-akashic-folders.md`
+     (13 tasks, owner said "Go" 2026-12-07; owner: stop at the phase end or when Codex runs out, then hand off).
+     **Resume:** invoke superpowers:subagent-driven-development; its ledger
+     `.superpowers/sdd/2026-12-07-3r1-akashic-folders/progress.md` (git-ignored) says which tasks are complete and holds
+     every ruling; read `references/resuming.md` first. Dispatch helpers in that folder: `make-dispatch.sh N "<context>"
+     [notes]` (task spec = brief + Global Constraints + `impl-tail.md`), `make-review.sh N BASE HEAD`,
+     `make-rereview.sh N ROUND FIX_BASE HEAD findings.md`; code maps `map-{A,B,C,D}-report.md`. Codex workers cannot
+     commit: the controller commits each task (`git add -A <dirs>`; chmod a+r new files first), then reviews BASE..HEAD.
+     State at hand-off is in the ledger's last lines. Codex 5h window read 91% at Task 4 (the owner's quota go-ahead
+     covered this session; a new session asks again past 80%). Astra standing clearance holds for Akashic work.
 1. **Owner device check for 3A** — done 2026-12-07 (owner: "tests pass"; gaps above). Original row text:
    test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
    iPhone skipped by ruling). Needs the owner plus a second active account (e.g. the `Zedong Lin` member) signed in on
