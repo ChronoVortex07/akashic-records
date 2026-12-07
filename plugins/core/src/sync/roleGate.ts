@@ -34,6 +34,8 @@ interface RescueEvent {
   moved: RescueEntry[];
 }
 
+const NOTICE_WINDOW_MS = 10_000;
+
 export function chooseRescueFolder(rootNames: string[]): string {
   const occupied = new Set(rootNames.map(nameKey));
   for (let ordinal = 0; ; ordinal++) {
@@ -59,6 +61,10 @@ export class RoleGate {
   private rescueTail: Promise<unknown> = Promise.resolve();
   private provenanceTail: Promise<void> = Promise.resolve();
   private disposed = false;
+  /** Rescues made while an access change settles are counted, never announced one by one. */
+  private batchDepth = 0;
+  private batched = 0;
+  private lastNoticeAt: number | null = null;
 
   constructor(private readonly deps: RoleGateDeps) {
     const raw = deps.adapter;
@@ -379,7 +385,23 @@ export class RoleGate {
       if (!occupied.has(nameKey(candidate)) && !await this.adapter.pathExists(candidate)) return candidate;
     }
   }
+  /** Rescues until `endBatch` raise no notice; the caller reports the returned count once. */
+  beginBatch(): void { this.batchDepth++; }
+  endBatch(): number {
+    this.batchDepth = Math.max(0, this.batchDepth - 1);
+    if (this.batchDepth > 0) return 0;
+    const count = this.batched;
+    this.batched = 0;
+    return count;
+  }
+
   private notify(path: string): void {
+    if (this.batchDepth > 0) { this.batched++; return; }
+    // An edit attempt in a read-only vault would otherwise notify on every keystroke: at most
+    // one notice per window (global, not per file); a later attempt shows it again.
+    const now = this.deps.clock.now();
+    if (this.lastNoticeAt !== null && now - this.lastNoticeAt >= 0 && now - this.lastNoticeAt < NOTICE_WINDOW_MS) return;
+    this.lastNoticeAt = now;
     this.deps.notice(`${path.split('/').at(-1)!} can't be synced (view only). Your version is in ${this.rescueFolder()}.`);
   }
   private serializeRescue<T>(action: () => Promise<T>): Promise<T> {

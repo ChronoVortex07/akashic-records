@@ -285,6 +285,40 @@ describe('bind modal', () => {
     expect(host.startBinding).not.toHaveBeenCalled();
   });
 
+  it('names the entries that keep a shared vault from starting', async () => {
+    const sharedId = '5'.repeat(32);
+    const host: BindModalHost = {
+      vaultName: 'Team',
+      loadBindingChoices: vi.fn(async () => ({
+        warnings: [],
+        vaults: [{ id: sharedId, name: 'Team', role: 'editor' as const, ownerName: 'Alex' }],
+      })),
+      previewBinding: vi.fn(async (target) => ({
+        target,
+        plan: {
+          identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0,
+          reservedLocalPaths: [],
+        },
+        localNotePaths: [],
+        sharedVaultEmpty: false,
+        sharedVaultBlockers: ['Unsynced changes', 'Notes'],
+      })),
+      startBinding: vi.fn(async () => ({ connected: true })),
+    };
+    const modal = new BindModal({} as App, host);
+    modal.open();
+    await flush();
+    const content = modal.contentEl as unknown as FakeEl;
+    const dropdown = content.settings.find((setting) => setting.nameEl.text === 'Server vault')
+      ?.controls[0] as unknown as { handler: (value: string) => void };
+    dropdown.handler(sharedId);
+    await flush();
+    const summary = content.find('akashic-sync-summary')?.textContent ?? '';
+    expect(summary).toContain(SHARED_VAULT_EMPTY_REFUSAL);
+    expect(summary).toContain('Unsynced changes');
+    expect(summary).toContain('Notes');
+  });
+
   it('shows the role-changed refusal for an interrupted shared setup and keeps Start disabled', async () => {
     const sharedId = '5'.repeat(32);
     const host: BindModalHost = {

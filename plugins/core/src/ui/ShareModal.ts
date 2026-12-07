@@ -78,14 +78,18 @@ export class ShareModal extends Modal {
     this.contentEl.empty();
     const errorEl = this.contentEl.createDiv({ cls: 'akashic-error', text: this.error });
     if (this.status !== '') this.contentEl.createDiv({ cls: 'akashic-sync-progress', text: this.status });
-    new Setting(this.contentEl)
+    const invite = new Setting(this.contentEl)
       .setName('Invite someone')
       .setDesc('Enter the exact email address for the person you want to invite.')
-      .addText((text) => text
-        .setPlaceholder('friend@example.com')
-        .setValue(this.email)
-        .setDisabled(this.busy)
-        .onChange((value) => { this.email = value; }))
+      .addText((text) => {
+        // The address gets a full-width row of its own (styles.css), so it stays readable on narrow modals.
+        text.inputEl.addClass('akashic-share-email');
+        return text
+          .setPlaceholder('friend@example.com')
+          .setValue(this.email)
+          .setDisabled(this.busy)
+          .onChange((value) => { this.email = value; });
+      })
       .addDropdown((dropdown) => {
         for (const role of SHARE_ROLES) dropdown.addOption(role, roleLabel(role));
         return dropdown.setValue(this.role).setDisabled(this.busy).onChange((value) => {
@@ -103,6 +107,7 @@ export class ShareModal extends Modal {
           this.email = '';
         }, 'Invitation sent.');
       }));
+    invite.settingEl.addClass('akashic-share-invite');
 
     this.contentEl.createEl('p', {
       text: "Copies already on someone's device can't be recalled.",

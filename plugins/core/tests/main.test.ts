@@ -911,6 +911,77 @@ describe('plugin account wiring', () => {
     f.store.close();
   });
 
+  // 3A.1 defect 3: after removal the vault holds Obsidian's `.trash` (where the plugin itself sent the
+  // shared files) and perhaps the rescue folder. The empty-vault rule must not count the first, and
+  // must name the second instead of leaving a dead Start button.
+  async function removedSharedVault(rootFolders: string[], loose: string[] = [], recorded: string[] = []) {
+    const { app, plugin } = setup();
+    app.loadLocalStorage.mockImplementation(((key: string) =>
+      key === 'akashic-records-rescue-folders' ? JSON.stringify(recorded) : INSTALL_ID) as unknown as () => string | null);
+    const store = await syncStore.openLocalStore(`after-removal-${rootFolders.join('-')}`, new IDBFactory());
+    for (const path of loose) await app.vault.createFolder(path);
+    Object.assign(app.vault.adapter, {
+      list: vi.fn(async (path: string) => path === ''
+        ? { files: [], folders: ['.obsidian', ...rootFolders] } : { files: [], folders: [] }),
+    });
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      settings: { ...plugin.settings, serviceUrl: BASE },
+      sessions: { getState: () => ({ kind: 'signed_in' as const, user: USER,
+        deviceSessionId: '11111111111111111111111111111111', deviceName: 'Linux desktop' }) },
+      syncStore: store,
+      createSyncApi: () => ({ getTree: async () => ({ seq: 0, nodes: [] }) }),
+    });
+    const target = { kind: 'existing' as const,
+      vault: { id: '5'.repeat(32), name: 'Team', role: 'editor' as const, ownerName: 'Alex' } };
+    return { app, plugin, store, target };
+  }
+
+  it('re-accepting a removed share can start: Obsidian trash does not make the vault non-empty', async () => {
+    const f = await removedSharedVault(['.trash']);
+    const preview = await f.plugin.previewBinding(f.target);
+    expect(preview.sharedVaultEmpty).toBe(true);
+    expect(preview.sharedVaultBlockers ?? []).toEqual([]);
+    f.store.close();
+  });
+
+  it('names what blocks a shared vault (the rescue folder) instead of a bare refusal', async () => {
+    const f = await removedSharedVault(['.trash', 'Unsynced changes'], ['Unsynced changes']);
+    const preview = await f.plugin.previewBinding(f.target);
+    expect(preview.sharedVaultEmpty).toBe(false);
+    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
+    f.store.close();
+  });
+
+  it('adopts the rescue folder this plugin made for the removed share and never uploads its content', async () => {
+    const f = await removedSharedVault(['.trash', 'Unsynced changes'], [], ['Unsynced changes']);
+    await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create('Unsynced changes/Note (2026-12-06 14-05).md', 'rescued edit');
+    const preview = await f.plugin.previewBinding(f.target);
+    expect(preview.sharedVaultEmpty).toBe(true);
+    expect(preview.plan).toMatchObject({ localOnly: [], differ: [], reservedLocalPaths: [] });
+    expect(preview.localNotePaths).toEqual([]);
+    const bind = vi.fn(async (binding: Binding) => {
+      await f.store.setBinding(binding);
+      return { committed: true, connected: true };
+    });
+    Object.assign(f.plugin as unknown as Record<string, unknown>, {
+      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
+    });
+    await f.plugin.startBinding(preview, false, vi.fn());
+    const [binding, plan] = bind.mock.calls[0] as unknown as [Binding, BindingPlan];
+    expect(binding.rescueFolder).toBe('Unsynced changes');
+    expect(JSON.stringify(plan)).not.toContain('Unsynced changes');
+    f.store.close();
+  });
+
+  it('a user-made folder with the rescue folder name still blocks and is named', async () => {
+    const f = await removedSharedVault(['Unsynced changes'], ['Unsynced changes'], []);
+    const preview = await f.plugin.previewBinding(f.target);
+    expect(preview.sharedVaultEmpty).toBe(false);
+    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
+    f.store.close();
+  });
+
   it('a resumed shared setup still refuses unrelated local content and keeps its progress', async () => {
     const f = await interruptedSharedSetup('shared-binding-resume-refused', { 'Private.md': 'not from the shared vault' });
     const preview = await f.plugin.previewBinding(f.target);

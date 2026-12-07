@@ -31,6 +31,8 @@ export interface BindingPreview {
   localNotePaths: string[];
   /** Set by the Obsidian host for shared targets, including local-only excluded paths. */
   sharedVaultEmpty?: boolean;
+  /** What keeps a shared target from starting (root entries of this vault), so the dialog can name it. */
+  sharedVaultBlockers?: string[];
   /** Set by the host when this shared target cannot start at all (e.g. SHARED_SETUP_ROLE_CHANGED). */
   sharedRefusal?: string;
 }
@@ -227,7 +229,9 @@ export class BindModal extends Modal {
           next.target.kind === 'existing' && next.target.vault.role !== 'owner' &&
           (next.sharedVaultEmpty === false || next.plan.reservedLocalPaths.length > 0)
         ) {
-          summaryEl.setText(SHARED_VAULT_EMPTY_REFUSAL);
+          const blockers = [...(next.sharedVaultBlockers ?? []), ...next.plan.reservedLocalPaths];
+          summaryEl.setText(blockers.length === 0 ? SHARED_VAULT_EMPTY_REFUSAL
+            : `${SHARED_VAULT_EMPTY_REFUSAL} Still here: ${[...new Set(blockers)].join(', ')}. Move or delete it, or use a new vault.`);
           return;
         }
         preview = next;

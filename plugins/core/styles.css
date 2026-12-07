@@ -156,3 +156,13 @@
     grid-column: 1 / -1;
   }
 }
+/* The invite row wraps: the email address takes a full row, the role picker and button sit below it. */
+.akashic-share-invite .setting-item-control {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.akashic-share-invite .akashic-share-email {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+}

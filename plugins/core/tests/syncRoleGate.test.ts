@@ -38,6 +38,32 @@ describe('RoleGate', () => {
     expect(f.notice).toHaveBeenCalledWith("Note.md can't be synced (view only). Your version is in Unsynced changes.");
   });
 
+  it('repeated viewer edits show one notice within the throttle window, then again later', async () => {
+    let now = new Date(2026, 11, 6, 14, 5).getTime();
+    const f = await fixture();
+    const gate = new RoleGate({ adapter: f.vault, store: f.store, notice: f.notice, clock: { now: () => now },
+      tree: { trackedNodes: () => f.nodes, restore: f.restore } });
+    await gate.initialize((await f.store.getBinding())!);
+    for (let i = 0; i < 5; i++) {
+      await f.vault.writeText('Note.md', `private ${i}`);
+      await gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
+    }
+    expect(f.notice).toHaveBeenCalledTimes(1);
+    now += 60_000;
+    await f.vault.writeText('Note.md', 'later');
+    await gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
+    expect(f.notice).toHaveBeenCalledTimes(2);
+  });
+
+  it('rescues inside a batch raise no notice and are counted', async () => {
+    const f = await fixture();
+    f.gate.beginBatch();
+    await f.gate.rescue('a.md', 'a');
+    await f.gate.rescue('b.md', 'b');
+    expect(f.gate.endBatch()).toBe(2);
+    expect(f.notice).not.toHaveBeenCalled();
+  });
+
   it('viewer-created file moves to the rescue folder', async () => {
     const f = await fixture();
     await f.vault.writeText('new.bin', 'private');

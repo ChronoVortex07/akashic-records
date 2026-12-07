@@ -78,7 +78,8 @@ export interface OpenNotesSource {
 }
 
 export interface SyncEngineDeps {
-  onAccessLost?: () => void;
+  /** Called once access is gone; `rescueFolder` is the vault's local-only rescue folder, which stays on disk. */
+  onAccessLost?: (rescueFolder?: string) => void;
   api: SyncEngineApi;
   store: LocalStore;
   adapter: VaultAdapter;
@@ -102,9 +103,11 @@ export class SyncEngine {
   accessMonitor: AccessMonitor | null = null;
   /** Completion of rescue/reconnect/unbinding, separate from the monitor's decision. */
   accessSettled: Promise<void> = Promise.resolve();
-  private readonly onAccessLost: () => void;
+  private readonly onAccessLost: (rescueFolder?: string) => void;
   private restoreAfterAccessChange = false;
   private readonly pendingAccessSnapshots = new Map<string, string>();
+  /** Rescues counted during the access change being settled; null outside one. */
+  private accessRescued: number | null = null;
   readonly deviceName: string;
   readonly deviceSessionId: string;
   private readonly api: SyncEngineApi;
@@ -506,45 +509,13 @@ export class SyncEngine {
     this.quiesceComponents();
     this.setState('starting');
     this.accessSettled = this.enqueueLifecycle(async () => {
-      await monitor?.check('feed');
-      await this.stopComponents();
-      await this.drainRetiredFiles();
-      if (generation !== this.generation) return;
-      if (message !== undefined && !binding.accessLossNotified) {
-        // Claim the notice before displaying it, independently of retryable rescue/trash.
-        // A failed write leaves it unclaimed so recovery can still notify once.
-        await this.store.setBinding({ ...binding, accessLossNotified: true });
-        binding.accessLossNotified = true;
-        if (generation !== this.generation) return;
-        this.binding = { ...binding };
-        new Notice(message);
+      // One notice per access change: rescues made while it settles are counted, then reported once.
+      this.accessRescued = 0;
+      try {
+        await this.settleAccess(binding, gate, message, snapshots, live, generation, monitor);
+      } finally {
+        this.accessRescued = null;
       }
-      if (message !== undefined || gate.role() === 'viewer') {
-        await this.rescueAccessEdits(gate, snapshots);
-      }
-      if (generation !== this.generation) return;
-      if (message !== undefined) {
-        // The same trash routine as remote deletion; no permanent deletion or session change.
-        await trashSyncedEntries(gate.adapter, (await this.store.nodes())
-          .filter((node) => !gate.isRescuePath(node.path)));
-        if (generation !== this.generation) return;
-        await this.store.clear();
-        this.binding = null;
-        this.roleGate = null;
-        this.pendingDownloads.clear();
-        await this.refreshStatus('off');
-        this.onAccessLost();
-        return;
-      }
-      this.binding = { ...binding };
-      this.restoreAfterAccessChange = gate.role() === 'viewer';
-      await this.startNow(binding, generation);
-      if (generation !== this.generation || this.docs === null) return;
-      await Promise.all([...live].map(async (id) => {
-        if ((await this.store.nodes()).some((node) => node.id === id && node.kind === 'note')) {
-          await this.docs?.attach(id, 'live');
-        }
-      }));
     });
     void this.accessSettled.catch((error: unknown) => {
       if (generation === this.generation) {
@@ -554,11 +525,92 @@ export class SyncEngine {
     });
   }
 
+  private async settleAccess(
+    binding: Binding,
+    gate: RoleGate,
+    message: string | undefined,
+    snapshots: Map<string, string>,
+    live: Set<string>,
+    generation: number,
+    monitor: AccessMonitor | null,
+  ): Promise<void> {
+    await monitor?.check('feed');
+    await this.stopComponents();
+    await this.drainRetiredFiles();
+    if (generation !== this.generation) return;
+    if (message !== undefined && !binding.accessLossNotified) {
+      // Claim the notice before displaying it, independently of retryable rescue/trash.
+      // A failed write leaves it unclaimed so recovery can still notify once.
+      await this.store.setBinding({ ...binding, accessLossNotified: true });
+      binding.accessLossNotified = true;
+      if (generation !== this.generation) return;
+      this.binding = { ...binding };
+      new Notice(message);
+    }
+    if (message !== undefined || gate.role() === 'viewer') {
+      this.accessRescued = (this.accessRescued ?? 0) + await this.rescueAccessEdits(gate, snapshots);
+    }
+    if (generation !== this.generation) return;
+    if (message !== undefined) {
+      // The same trash routine as remote deletion; no permanent deletion or session change.
+      await trashSyncedEntries(gate.adapter, (await this.store.nodes())
+        .filter((node) => !gate.isRescuePath(node.path)));
+      if (generation !== this.generation) return;
+      await this.store.clear();
+      const rescueFolder = gate.rescueFolder();
+      this.binding = null;
+      this.roleGate = null;
+      this.pendingDownloads.clear();
+      await this.refreshStatus('off');
+      this.onAccessLost(rescueFolder);
+      return;
+    }
+    this.binding = { ...binding };
+    this.restoreAfterAccessChange = gate.role() === 'viewer';
+    await this.startNow(binding, generation);
+    if (generation === this.generation) this.announceAccessChange(gate, binding);
+    if (generation !== this.generation || this.docs === null) return;
+    await Promise.all([...live].map(async (id) => {
+      if ((await this.store.nodes()).some((node) => node.id === id && node.kind === 'note')) {
+        await this.docs?.attach(id, 'live');
+      }
+    }));
+  }
+
+  /** The single notice for a role change; removal and leave announce only through the access-lost notice. */
+  private announceAccessChange(gate: RoleGate, binding: Binding): void {
+    const count = this.accessRescued ?? 0;
+    const kept = count === 0 ? ''
+      : ` ${count} unsynced ${count === 1 ? 'change was' : 'changes were'} kept in ${gate.rescueFolder()}.`;
+    if (gate.role() === 'viewer') {
+      new Notice(`${binding.vaultName} is now view-only for you.${kept}`);
+    } else if (count > 0) {
+      new Notice(`${binding.vaultName}: changes made while it was view-only were kept in ${gate.rescueFolder()}.`);
+    }
+    this.accessRescued = 0;
+  }
+
   /** everyCache: false after a viewer era, whose caches hold no refused local edits (R10). */
   private async rescueAccessEdits(
     gate: RoleGate,
     snapshots = this.pendingAccessSnapshots,
     everyCache = true,
+  ): Promise<number> {
+    // Rescues made here are counted by the gate, never announced one by one.
+    gate.beginBatch();
+    let count = 0;
+    try {
+      await this.rescueAccessEditsInner(gate, snapshots, everyCache);
+    } finally {
+      count = gate.endBatch();
+    }
+    return count;
+  }
+
+  private async rescueAccessEditsInner(
+    gate: RoleGate,
+    snapshots: Map<string, string>,
+    everyCache: boolean,
   ): Promise<void> {
     const nodes = await this.store.nodes();
     const queued = await this.store.queued();
@@ -690,7 +742,14 @@ export class SyncEngine {
       // An initial bind has no viewer era to preserve: its plan runs under the current role.
       if (initial !== undefined) delete binding.upgradeReset;
       if (binding.accessReset === true || binding.upgradeReset === true) {
-        await this.rescueAccessEdits(roleGate, this.pendingAccessSnapshots, binding.accessReset === true);
+        const rescued = await this.rescueAccessEdits(roleGate, this.pendingAccessSnapshots, binding.accessReset === true);
+        if (this.accessRescued !== null) this.accessRescued += rescued;
+        // Started after an access change settled elsewhere (e.g. a restart): announce it here, once.
+        else if (roleGate.role() === 'viewer' || rescued > 0) {
+          this.accessRescued = rescued;
+          this.announceAccessChange(roleGate, binding);
+          this.accessRescued = null;
+        }
         this.restoreAfterAccessChange = true;
         cachedNodes.clear();
         for (const node of await this.store.nodes()) cachedNodes.set(node.id, node);

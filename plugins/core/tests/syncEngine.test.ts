@@ -124,6 +124,66 @@ describe('SyncEngine lifecycle', () => {
       ? 'You left Test vault' : 'Alex stopped sharing Test vault with you'))).toHaveLength(1);
   });
 
+  it('a downgrade with many unsynced files shows one notice, with the rescue count', async () => {
+    const f = await makeFixture();
+    const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
+    await f.store.setBinding(shared);
+    await f.vault.writeText('Note.md', 'offline note');
+    await f.vault.writeText('A.md', 'a');
+    await f.vault.writeText('B.md', 'b');
+    await f.vault.writeText('C.md', 'c');
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const noticeStart = messages.length;
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    await f.engine.start(shared);
+    await f.engine.accessSettled;
+    const shown = messages.slice(noticeStart);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatch(/view-only/);
+    expect(shown[0]).toMatch(/4 .*Unsynced changes/);
+  });
+
+  it('a live downgrade shows one notice even with many unsynced files', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.vault.writeText('A.md', 'a');
+    await f.vault.writeText('B.md', 'b');
+    await f.vault.writeText('C.md', 'c');
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const noticeStart = messages.length;
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    await f.engine.accessMonitor!.check('kick');
+    await f.engine.accessSettled;
+    const shown = messages.slice(noticeStart);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatch(/view-only/);
+  });
+
+  it('removal with many unsynced files shows only the access-lost notice', async () => {
+    const f = await makeFixture();
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.vault.writeText('A.md', 'a');
+    await f.vault.writeText('B.md', 'b');
+    await f.vault.writeText('C.md', 'c');
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const noticeStart = messages.length;
+    f.api.listVaults = async () => ({ vaults: [] });
+    await f.engine.accessMonitor!.check('kick');
+    await f.engine.accessSettled;
+    expect(messages.slice(noticeStart)).toEqual(['Alex stopped sharing Test vault with you']);
+  });
+
+  it('reports the rescue folder to the host when access is lost, so a later bind can adopt it', async () => {
+    const onAccessLost = vi.fn();
+    const f = await makeFixture({ onAccessLost });
+    await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    await f.vault.writeText('A.md', 'a');
+    f.api.listVaults = async () => ({ vaults: [] });
+    await f.engine.accessMonitor!.check('kick');
+    await f.engine.accessSettled;
+    expect(onAccessLost).toHaveBeenCalledExactlyOnceWith('Unsynced changes');
+  });
+
   it('a stopped engine does not clean up a Leave queued behind its role change', async () => {
     const f = await makeFixture();
     await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
@@ -2547,6 +2607,7 @@ interface FixtureOptions {
   clock?: Clock;
   mobileDownloadMb?: () => number | null;
   isMobile?: boolean;
+  onAccessLost?: (rescueFolder?: string) => void;
 }
 
 async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
@@ -2586,6 +2647,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     adapter: vault,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
+    ...(options.onAccessLost === undefined ? {} : { onAccessLost: options.onAccessLost }),
     createThumbnailRenderer: options.createThumbnailRenderer ?? (() => ({ render: async () => null })),
     ...(options.openPaths === undefined ? {} : {
       openNotes: {

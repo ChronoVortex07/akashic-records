@@ -115,6 +115,24 @@ describe('share modal', () => {
       .toContain("Copies already on someone's device can't be recalled.");
   });
 
+  it('gives the email field its own full-width row above the role picker and Invite button', async () => {
+    const api = {
+      people: vi.fn(async () => ({
+        people: [{ userId: '2'.repeat(32), displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' }],
+        invitations: [],
+      })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as Pick<SyncApi, 'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'>;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+    const invite = rowsOf(modal)[0]!;
+    const email = invite.controls[0] as unknown as { inputEl: FakeEl };
+    expect(invite.settingEl.cls.split(' ')).toContain('akashic-share-invite');
+    expect(email.inputEl.cls.split(' ')).toContain('akashic-share-email');
+  });
+
   it('gives the owner row no role or remove controls', async () => {
     const api = {
       people: vi.fn(async () => ({

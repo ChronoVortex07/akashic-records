@@ -346,6 +346,7 @@ export class FakeEl {
 type Handler<T> = (value: T) => unknown;
 
 class FakeText {
+  inputEl = new FakeEl({}, 'input');
   placeholder = '';
   value = '';
   disabled = false;
@@ -369,7 +370,7 @@ class FakeText {
 }
 
 class FakeTextArea extends FakeText {
-  inputEl = Object.assign(new FakeEl({}, 'textarea'), { readOnly: false });
+  override inputEl = Object.assign(new FakeEl({}, 'textarea'), { readOnly: false });
 }
 
 class FakeDropdown {

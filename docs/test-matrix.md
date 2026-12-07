@@ -37,6 +37,12 @@ command is recorded in the
 | D4: no role check after the restore confirmation | `refuses a version restore when the role dropped to viewer after the dialog opened` | 1 failed, 30 passed |
 | D4: trash Restore for every role | `the viewer/editor role reads shared trash …`; `gives a viewer read-only …` | 3 failed, 39 passed |
 | D4: trash reads the owned-only listing | `the manager role reads shared trash; restore=true, empty=false` | 1 failed, 41 passed |
+| 3A.1-1: drop the full-width class from the invite email input | `gives the email field its own full-width row above the role picker and Invite button` | 1 failed |
+| 3A.1-2: notify per rescue inside an access change (ignore the batch) | `a downgrade with many unsynced files shows one notice, with the rescue count`; `a live downgrade shows one notice …`; `removal with many unsynced files shows only the access-lost notice`; `rescues inside a batch raise no notice and are counted` | 4 failed |
+| 3A.1-2: remove the edit-attempt notice throttle | `repeated viewer edits show one notice within the throttle window, then again later` | 1 failed |
+| 3A.1-3: count Obsidian's `.trash` as vault content | `re-accepting a removed share can start: Obsidian trash does not make the vault non-empty` | 1 failed |
+| 3A.1-3: refusal without the blocking entries | `names the entries that keep a shared vault from starting` | 1 failed |
+| 3A.1-3 round 1: drop the recorded rescue-folder exclusion from the empty-vault check | `adopts the rescue folder this plugin made for the removed share and never uploads its content` | 1 failed, 68 passed |
 | D4: history dialog always restorable (main wiring) | `gives a viewer read-only version history and trash …` | 1 failed, 41 passed |
 | D4: viewer gate back on the trash command | the same test | 1 failed, 41 passed |
 | R28: no role check when a setup resumes | `a shared setup interrupted as %s refuses to resume as %s and keeps its progress` (×3) | 3 failed, 6 passed; 56 skipped |
