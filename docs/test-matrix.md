@@ -12,6 +12,12 @@ and R30, against a mutation restoring the unsafe behaviour). The final
 checks and **1,382 tests** (shared 55, sync-server 84, plugin 1,243; 0 failed, 43
 live-service tests skipped). The single gate `ch run scripts/e2e.sh` exited 0: **43 passed**
 (live 9, sharing 5, sync 9, files 20), both log scans clean, all 51 injected canaries rejected.
+The controller then added the two new sharing markers to `scripts/e2e.sh`'s log canaries and
+ran `ch run scripts/check.sh` on the committed tree (`e947380`): exit 0 — backend 1,876,
+shared 55, sync-server 84, plugin 1,243 (43 skipped), live e2e 43, all 53 log-scan injections
+(50 fixed-string canaries) rejected, compose safety OK. D4 supersedes Task 7's viewer-gate
+rows below: viewers now open version history and trash, and only the restore/empty actions
+are gated by role.
 R30: `files.ts` persists `synced` only after re-reading the written bytes; the files e2e now
 waits for the persisted state (the P1b failure above was that window). D7: the sharing e2e
 times the five-second bound from just before the mutation request is sent, and proves the
