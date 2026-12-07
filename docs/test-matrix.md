@@ -5,6 +5,14 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 3 fix round 1 (2026-12-08): the required legacy-feed
+revision-gate mutation was detected and restored. The final focused and full
+backend gates are recorded in the Task 3 report. No mutation remains.
+
+| Task 3 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Drop the legacy socket's root revision check | `test_legacy_socket_enforces_root_revision_and_preserves_folder_compatibility` | 1 failed: the missing-revision client connected to the revision-6 file root instead of receiving the concealed 4401 refusal |
+
 Milestone 3R-1 Task 3 (2026-12-08): all three required multiplex-feed
 security mutations were applied one at a time, detected by the named focused
 backend test, and immediately restored. The restored controls passed together;

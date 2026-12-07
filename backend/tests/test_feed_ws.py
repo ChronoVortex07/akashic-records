@@ -86,8 +86,15 @@ def feed_case(settings, tmp_path, mailer) -> Iterator[FeedCase]:
         )
 
 
-def _protocols(token: str) -> list[str]:
-    return [FEED_PROTOCOL, f"akashic.bearer.{token}"]
+def _protocols(
+    token: str,
+    *,
+    revision: int | str | None = None,
+) -> list[str]:
+    protocols = [FEED_PROTOCOL, f"akashic.bearer.{token}"]
+    if revision is not None:
+        protocols.append(f"akashic.client-revision.{revision}")
+    return protocols
 
 
 def _url(vault_id: str = VAULT_ID) -> str:
@@ -262,6 +269,41 @@ def test_foreign_and_unknown_vaults_both_close_4401(feed_case: FeedCase) -> None
     protocols = _protocols(case.owner_token)
     assert _close_code(case.client, OTHER_VAULT_ID, protocols) == 4401
     assert _close_code(case.client, UNKNOWN_VAULT_ID, protocols) == 4401
+
+
+def test_legacy_socket_enforces_root_revision_and_preserves_folder_compatibility(
+    feed_case: FeedCase,
+) -> None:
+    case = feed_case
+    file_root = "12" * 16
+    case.app.root_service.create_root(
+        case.owner_id,
+        case.owner_session_id,
+        root_id=file_root,
+        name="file.md",
+        kind="file",
+    )
+
+    assert _close_code(case.client, file_root, _protocols(case.owner_token)) == 4401
+
+    with case.client.websocket_connect(
+        _url(file_root),
+        subprotocols=_protocols(case.owner_token, revision=6),
+    ) as file_websocket:
+        assert file_websocket.receive_json() == {"type": "seq", "seq": 0}
+
+    with case.client.websocket_connect(
+        _url(),
+        subprotocols=_protocols(case.owner_token),
+    ) as folder_websocket:
+        assert folder_websocket.receive_json() == {"type": "seq", "seq": 0}
+
+
+def test_overlong_all_digit_revision_is_concealed_as_4401(
+    feed_case: FeedCase,
+) -> None:
+    protocols = _protocols(feed_case.owner_token, revision="9" * 5_000)
+    assert _close_code(feed_case.client, VAULT_ID, protocols) == 4401
 
 
 @pytest.mark.parametrize("bearer_offered", [False, True], ids=["empty", "bearer-only"])

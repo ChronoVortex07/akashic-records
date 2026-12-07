@@ -13,12 +13,14 @@ from .accounts.models import Role, User, UserStatus
 from .accounts.sessions import DeviceSession, SessionError, WebSession
 from .errors import ApiError, ErrorCode
 from .sync.policy import NotVisible, Permission, require
+from .sync.roots import require_root_revision
 
 WEB_SESSION_COOKIE = "__Host-kapi_session"
 FEED_SUBPROTOCOL = "akashic.feed.v1"
 FEED_MUX_SUBPROTOCOL = "akashic.feed.v2"
 _FEED_BEARER_PREFIX = "akashic.bearer."
 _CLIENT_REVISION_PREFIX = "akashic.client-revision."
+_MAX_CLIENT_REVISION_DIGITS = 6
 CLIENT_REVISION_HEADER = "X-Akashic-Client-Revision"
 LEGACY_CLIENT_REVISION = 5
 
@@ -163,14 +165,27 @@ def _websocket_client_revision(websocket: WebSocket) -> int:
     ]
     if not candidates:
         return LEGACY_CLIENT_REVISION
-    if len(candidates) != 1 or not candidates[0].isdigit():
+    if (
+        len(candidates) != 1
+        or not candidates[0].isdigit()
+        or len(candidates[0]) > _MAX_CLIENT_REVISION_DIGITS
+    ):
         raise SessionError("invalid_grant")
-    return int(candidates[0])
+    try:
+        return int(candidates[0])
+    except ValueError:
+        raise SessionError("invalid_grant") from None
 
 
-def _require_feed_vault(websocket: WebSocket, user_id: str, vault_id: str) -> None:
+def _require_feed_vault(
+    websocket: WebSocket,
+    user_id: str,
+    vault_id: str,
+    client_revision: int,
+) -> None:
     with websocket.app.state.database.connect() as connection:
         require(connection, user_id, vault_id, Permission.READ)
+        require_root_revision(connection, vault_id, client_revision)
 
 
 async def device_session_ws(
@@ -186,6 +201,7 @@ async def device_session_ws(
         if getattr(websocket.app.state, "tree_service", None) is None:
             raise NotVisible
         token = _websocket_bearer(websocket)
+        revision = _websocket_client_revision(websocket)
         session = await run_in_threadpool(
             _authenticate_device_session,
             websocket,
@@ -196,10 +212,12 @@ async def device_session_ws(
             websocket,
             session.user_id,
             vault_id,
+            revision,
         )
         websocket.state.feed_access_token = token
+        websocket.state.client_revision = revision
         return session
-    except (NotVisible, SessionError):
+    except (ApiError, NotVisible, SessionError):
         # Rejecting before accept becomes HTTP 403/WS 1006 in ASGI servers. Accept
         # only the public protocol, never the bearer protocol, then conceal as 4401.
         selected = (
