@@ -224,13 +224,18 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    subagents (ruling R22). P1 re-review: all 5 ADDRESSED. **P2a committed `b9be94d`** (plugin data safety; 1,359
    passed; re-review: all 5 ADDRESSED, one new path closed by ruling R28 in P2b). **P1b committed `8dc93c4`** (owned
    vaults keep device labels R23; awareness identity cached per connection R24; an inactive owner's vault grants
-   nothing R25; backend 1,876; re-review running). **P2b running** (UI/presence/e2e + R28 resume-on-role-change refusal
-   + R30 an intermittent `files.test.ts:504` e2e assertion race). Then: one full `scripts/check.sh`, the wave's
+   nothing R25; backend 1,876; re-review: all ADDRESSED, one narrow awareness_name race parked for M4). **P2b running**
+   (UI/presence/e2e + R28 resume-on-role-change refusal + R30 an intermittent `files.test.ts:504` e2e assertion race).
+   The first P2b dispatch was interrupted on 2026-12-06 before it changed anything; it was re-dispatched on 2026-12-07
+   (Opus implementer, same brief `fix-P2b-spec.md`, base `8dc93c4`). If it is interrupted again, check
+   `git status` and the report's progress log before re-dispatching. Then: one full `scripts/check.sh`, the wave's
    adjudication, and the owner decides push/deploy/beta. **Not mergeable until then.**
-   Then: owner decides push/deploy/beta 0.5.0-beta.1. Rulings R1–R21 are in the SDD ledger. **Resume at the next open task** in the SDD ledger
+   Then: owner decides push/deploy/beta 0.5.0-beta.1. Rulings R1–R30 are in the SDD ledger. **Resume at the next open step** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
-   per-task briefs/reports/reviews; the last `- Task N:` lines say where it stopped). Owner allowed running until the
-   Claude weekly budget is used up (2026-12-06), keeping this handoff current.
+   per-task briefs/reports/reviews; its last lines say where it stopped). Owner allowed running until the
+   Claude weekly budget is used up (2026-12-06); the work resumed on 2026-12-07 at the owner's request after the weekly
+   reset, keeping this handoff current.
+   **Verify command (whole branch):** `ch run scripts/check.sh` (backend, plugin, sync server, live e2e, compose).
    Milestone 4 is hardening/go-live, including the parked 2B/2B.1/2B.2 items.
 2. If devices hit the tunnel flakiness (S6), consider cloudflared `--protocol http2` (shared ingress: needs the
    owner's approval).
