@@ -5,6 +5,14 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 6 (2026-12-08): the required local-path isolation
+mutation was detected and restored. The final focused and full plugin gates
+are recorded in the Task 6 report. No mutation remains.
+
+| Task 6 mutation | Failing regression | Result |
+|---|---|---|
+| Route non-placement paths into the first root | `local paths never route to a root` | 6 failed: sibling create/modify/delete, Make-local content, config data and `.trash` reached the root |
+
 Milestone 3R-1 Task 5 fix round 1 (2026-12-08): both registry-boundary
 mutations were detected and restored. The final focused and full plugin gates
 are recorded in the Task 5 report. No mutation remains.

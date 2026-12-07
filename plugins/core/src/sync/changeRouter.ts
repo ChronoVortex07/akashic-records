@@ -1,0 +1,160 @@
+import { nameKey } from '@akashic-records/sync-shared';
+
+import type { LocalChange } from './adapter';
+import { pathKey } from './paths';
+import type { PlacementIndex, ResolvedPlacement } from './placements';
+
+export type Routed =
+  | { type: 'root'; rootId: string; change: LocalChange }
+  | { type: 'into'; rootId: string; change: LocalChange }
+  | { type: 'placement'; rootId: string; from: string; to: string }
+  | { type: 'moveBack'; from: string; to: string; rootName: string }
+  | { type: 'topDeleted'; rootId: string }
+  | { type: 'local' };
+
+/** Instance-scoped receipts for rename events caused by executing a move-back route. */
+export class MoveBackReceipts {
+  private readonly expected = new Map<string, number>();
+
+  record(from: string, to: string): void {
+    const key = receiptKey(from, to);
+    this.expected.set(key, (this.expected.get(key) ?? 0) + 1);
+  }
+
+  consume(from: string, to: string): boolean {
+    const key = receiptKey(from, to);
+    const count = this.expected.get(key) ?? 0;
+    if (count === 0) return false;
+    if (count === 1) this.expected.delete(key);
+    else this.expected.set(key, count - 1);
+    return true;
+  }
+}
+
+/** Classifies a vault-wide change before any root-specific runtime can observe it. */
+export function routeChange(
+  change: LocalChange,
+  index: PlacementIndex,
+  receipts: MoveBackReceipts,
+): Routed[] {
+  if (change.type === 'rename' && receipts.consume(change.oldPath, change.path)) {
+    return [{ type: 'local' }];
+  }
+
+  const exactTop = placementAt(index, change.type === 'rename' ? change.oldPath : change.path);
+  if (change.type === 'delete' && exactTop !== null) {
+    return [{ type: 'topDeleted', rootId: exactTop.rootId }];
+  }
+  if (change.type !== 'rename') return routeSimple(change, index, exactTop);
+
+  if (exactTop !== null) {
+    return [{
+      type: 'placement',
+      rootId: exactTop.rootId,
+      from: exactTop.path,
+      to: change.path,
+    }];
+  }
+
+  const base = routeRename(change, index);
+  if (change.kind !== 'folder' || base.type !== 'root' && base.type !== 'local') return [base];
+
+  const placements = movedDescendantPlacements(change.oldPath, change.path, index);
+  if (placements.length === 0) return [base];
+  return base.type === 'local' ? placements : [...placements, base];
+}
+
+function routeSimple(
+  change: Exclude<LocalChange, { type: 'rename' }>,
+  index: PlacementIndex,
+  top: PlacementTop | null,
+): Routed[] {
+  const destination = index.resolve(change.path);
+  if (destination === null || top !== null && destination.rel === '') return [{ type: 'local' }];
+  return [{
+    type: 'root',
+    rootId: destination.rootId,
+    change: { ...change, path: destination.rel },
+  }];
+}
+
+function routeRename(change: Extract<LocalChange, { type: 'rename' }>, index: PlacementIndex): Routed {
+  const source = index.resolve(change.oldPath);
+  const destination = index.resolve(change.path);
+  if (source === null && destination === null) return { type: 'local' };
+  if (source === null) {
+    return {
+      type: 'into',
+      rootId: destination!.rootId,
+      change: { type: 'create', path: destination!.rel, kind: change.kind },
+    };
+  }
+  if (destination === null || destination.rootId !== source.rootId) {
+    return {
+      type: 'moveBack',
+      from: change.path,
+      to: change.oldPath,
+      rootName: placementName(index, source),
+    };
+  }
+  return {
+    type: 'root',
+    rootId: source.rootId,
+    change: {
+      type: 'rename',
+      oldPath: source.rel,
+      path: destination.rel,
+      kind: change.kind,
+    },
+  };
+}
+
+interface PlacementTop {
+  rootId: string;
+  path: string;
+}
+
+function placementAt(index: PlacementIndex, path: string): PlacementTop | null {
+  const key = pathKey(path);
+  for (const top of index.tops()) {
+    if (pathKey(top) !== key) continue;
+    const placement = index.resolve(top);
+    if (placement !== null) return { rootId: placement.rootId, path: top };
+  }
+  return null;
+}
+
+function movedDescendantPlacements(from: string, to: string, index: PlacementIndex): Routed[] {
+  const fromParts = from.split('/');
+  const toParts = to.split('/');
+  const routes: Routed[] = [];
+  for (const top of index.tops()) {
+    const topParts = top.split('/');
+    if (topParts.length <= fromParts.length || !hasPrefix(topParts, fromParts)) continue;
+    const placement = index.resolve(top);
+    if (placement === null) continue;
+    routes.push({
+      type: 'placement',
+      rootId: placement.rootId,
+      from: top,
+      to: [...toParts, ...topParts.slice(fromParts.length)].join('/'),
+    });
+  }
+  return routes;
+}
+
+function placementName(index: PlacementIndex, source: ResolvedPlacement): string {
+  for (const top of index.tops()) {
+    if (index.resolve(top)?.rootId !== source.rootId || top === '') continue;
+    return top.split('/').at(-1)!;
+  }
+  return source.rel.split('/')[0] ?? '';
+}
+
+function hasPrefix(path: readonly string[], prefix: readonly string[]): boolean {
+  return prefix.every((part, offset) => nameKey(part) === nameKey(path[offset] ?? ''));
+}
+
+function receiptKey(from: string, to: string): string {
+  return `${pathKey(from)}\n${pathKey(to)}`;
+}

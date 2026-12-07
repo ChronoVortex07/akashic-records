@@ -1,0 +1,229 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  MoveBackReceipts,
+  routeChange,
+  type Routed,
+} from '../src/sync/changeRouter';
+import type { LocalChange } from '../src/sync/adapter';
+import { PlacementIndex } from '../src/sync/placements';
+import type { RootRecord } from '../src/sync/registry';
+import { MemoryVault } from './memoryVault';
+
+const FIRST = '11111111111111111111111111111111';
+const SECOND = '22222222222222222222222222222222';
+
+function root(rootId: string, path: string, name = path.split('/').at(-1) || 'Whole vault'): RootRecord {
+  return {
+    rootId,
+    name,
+    kind: 'folder',
+    role: 'owner',
+    ownerName: 'Me',
+    storeName: `akashic-records-sync:install:${rootId}`,
+    path,
+    state: 'active',
+  };
+}
+
+function placementIndex(
+  records: readonly RootRecord[] = [root(FIRST, 'Akashic')],
+  localItems: ReadonlyMap<string, readonly string[]> = new Map(),
+): PlacementIndex {
+  return new PlacementIndex(records, localItems, '.obsidian');
+}
+
+function captureRoutes(
+  vault: MemoryVault,
+  index: PlacementIndex,
+  receipts = new MoveBackReceipts(),
+): { changes: LocalChange[]; routes: Routed[] } {
+  const changes: LocalChange[] = [];
+  const routes: Routed[] = [];
+  vault.onChange((change) => {
+    changes.push(change);
+    routes.push(...routeChange(change, index, receipts));
+  });
+  return { changes, routes };
+}
+
+describe('change router', () => {
+  it.each([
+    ['a sibling create', { type: 'create', path: 'Beside.md', kind: 'file' }],
+    ['a sibling modify', { type: 'modify', path: 'Beside.md', kind: 'file' }],
+    ['a sibling delete', { type: 'delete', path: 'Beside.md', kind: 'file' }],
+    ['a sibling rename', {
+      type: 'rename', oldPath: 'Before.md', path: 'After.md', kind: 'file',
+    }],
+    ['a Make-local item', { type: 'modify', path: 'Akashic/Private/Note.md', kind: 'file' }],
+    ['Shared with me itself', { type: 'rename', oldPath: 'Shared with me', path: 'Shared', kind: 'folder' }],
+    ['the config directory', { type: 'modify', path: '.obsidian/plugins/data.json', kind: 'file' }],
+    ['Obsidian trash', { type: 'delete', path: '.trash/Deleted.md', kind: 'file' }],
+  ] satisfies [string, LocalChange][])('local paths never route to a root: %s', (_label, change) => {
+    const vault = new MemoryVault();
+    const { routes } = captureRoutes(
+      vault,
+      placementIndex([root(FIRST, 'Akashic')], new Map([[FIRST, ['Private']]])),
+    );
+
+    vault.emit(change);
+
+    expect(routes).toEqual([{ type: 'local' }]);
+  });
+
+  it('within-root rename is one root change', () => {
+    const vault = new MemoryVault({ 'Akashic/Before.md': 'before' });
+    const { routes } = captureRoutes(vault, placementIndex());
+
+    vault.emit({
+      type: 'rename', oldPath: 'Akashic/Before.md', path: 'Akashic/After.md', kind: 'file',
+    });
+
+    expect(routes).toEqual([{
+      type: 'root',
+      rootId: FIRST,
+      change: { type: 'rename', oldPath: 'Before.md', path: 'After.md', kind: 'file' },
+    }]);
+  });
+
+  it.each(['create', 'modify', 'delete'] as const)('within-root %s translates its path', (type) => {
+    const vault = new MemoryVault({ 'Akashic/Note.md': 'note' });
+    const { routes } = captureRoutes(vault, placementIndex());
+
+    vault.emit({ type, path: 'Akashic/Note.md', kind: 'file' });
+
+    expect(routes).toEqual([{
+      type: 'root',
+      rootId: FIRST,
+      change: { type, path: 'Note.md', kind: 'file' },
+    }]);
+  });
+
+  it('a file-root modification routes with the root file name', () => {
+    const record = { ...root(FIRST, 'Inbox/Placed.md', 'Original.md'), kind: 'file' as const };
+    const vault = new MemoryVault({ 'Inbox/Placed.md': 'note' });
+    const { routes } = captureRoutes(vault, placementIndex([record]));
+
+    vault.emit({ type: 'modify', path: 'Inbox/Placed.md', kind: 'file' });
+
+    expect(routes).toEqual([{
+      type: 'root',
+      rootId: FIRST,
+      change: { type: 'modify', path: 'Original.md', kind: 'file' },
+    }]);
+  });
+
+  it('into a root is a create', () => {
+    const vault = new MemoryVault({ 'Local.md': 'local' });
+    const { routes } = captureRoutes(vault, placementIndex());
+
+    vault.emit({
+      type: 'rename', oldPath: 'Local.md', path: 'Akashic/Local.md', kind: 'file',
+    });
+
+    expect(routes).toEqual([{
+      type: 'into',
+      rootId: FIRST,
+      change: { type: 'create', path: 'Local.md', kind: 'file' },
+    }]);
+  });
+
+  it('root top move is placement-only', () => {
+    const vault = new MemoryVault({ 'Akashic/Note.md': 'note' });
+    const { routes } = captureRoutes(vault, placementIndex());
+
+    vault.emit({ type: 'rename', oldPath: 'Akashic', path: 'Moved', kind: 'folder' });
+
+    expect(routes).toEqual([{
+      type: 'placement', rootId: FIRST, from: 'Akashic', to: 'Moved',
+    }]);
+  });
+
+  it('out of a root moves back', () => {
+    const vault = new MemoryVault({ 'Akashic/Note.md': 'note' });
+    const { routes } = captureRoutes(vault, placementIndex());
+
+    vault.emit({
+      type: 'rename', oldPath: 'Akashic/Note.md', path: 'Local/Note.md', kind: 'file',
+    });
+
+    expect(routes).toEqual([{
+      type: 'moveBack',
+      from: 'Local/Note.md',
+      to: 'Akashic/Note.md',
+      rootName: 'Akashic',
+    }]);
+  });
+
+  it('root A to root B moves back', () => {
+    const vault = new MemoryVault({ 'Akashic A/Note.md': 'note', 'Akashic B/Other.md': 'other' });
+    const index = placementIndex([root(FIRST, 'Akashic A'), root(SECOND, 'Akashic B')]);
+    const { routes } = captureRoutes(vault, index);
+
+    vault.emit({
+      type: 'rename', oldPath: 'Akashic A/Note.md', path: 'Akashic B/Note.md', kind: 'file',
+    });
+
+    expect(routes).toEqual([{
+      type: 'moveBack',
+      from: 'Akashic B/Note.md',
+      to: 'Akashic A/Note.md',
+      rootName: 'Akashic A',
+    }]);
+  });
+
+  it('delete of a root top is topDeleted', () => {
+    const vault = new MemoryVault({ 'Akashic/Note.md': 'note' });
+    const { routes } = captureRoutes(vault, placementIndex());
+
+    vault.emit({ type: 'delete', path: 'Akashic', kind: 'folder' });
+
+    expect(routes).toEqual([{ type: 'topDeleted', rootId: FIRST }]);
+  });
+
+  it("a folder rename containing a placement top is placement-only for that root and a tree rename for its parent root's own children", async () => {
+    const records = [root(FIRST, '', 'Whole vault'), root(SECOND, 'Projects/Shared')];
+    const vault = new MemoryVault({
+      'Projects/Own.md': 'own',
+      'Projects/Shared/Nested.md': 'nested',
+    });
+    const emitted: LocalChange[] = [];
+    vault.onChange((change) => emitted.push(change));
+
+    await vault.renameFolderFromVault('Projects', 'Archive');
+
+    expect(emitted).toEqual([
+      { type: 'rename', oldPath: 'Projects', path: 'Archive', kind: 'folder' },
+      { type: 'rename', oldPath: 'Projects/Own.md', path: 'Archive/Own.md', kind: 'file' },
+      { type: 'rename', oldPath: 'Projects/Shared', path: 'Archive/Shared', kind: 'folder' },
+      {
+        type: 'rename',
+        oldPath: 'Projects/Shared/Nested.md',
+        path: 'Archive/Shared/Nested.md',
+        kind: 'file',
+      },
+    ]);
+    expect(routeChange(emitted[0]!, placementIndex(records), new MoveBackReceipts())).toEqual([
+      { type: 'placement', rootId: SECOND, from: 'Projects/Shared', to: 'Archive/Shared' },
+      {
+        type: 'root',
+        rootId: FIRST,
+        change: { type: 'rename', oldPath: 'Projects', path: 'Archive', kind: 'folder' },
+      },
+    ]);
+  });
+
+  it('move-back echo is ignored', () => {
+    const vault = new MemoryVault({ 'Local/Note.md': 'note' });
+    const receipts = new MoveBackReceipts();
+    const { routes } = captureRoutes(vault, placementIndex(), receipts);
+    receipts.record('Local/Note.md', 'Akashic/Note.md');
+
+    vault.emit({
+      type: 'rename', oldPath: 'Local/Note.md', path: 'Akashic/Note.md', kind: 'file',
+    });
+
+    expect(routes).toEqual([{ type: 'local' }]);
+    expect(receipts.consume('Local/Note.md', 'Akashic/Note.md')).toBe(false);
+  });
+});
