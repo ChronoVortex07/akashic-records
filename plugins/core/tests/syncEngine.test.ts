@@ -43,19 +43,19 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
-  it('shared feed 4401 role changes reconnect without spending the signed-out allowance', async () => {
+  it('a revoked root rechecks roles without spending the signed-out allowance', async () => {
     const f = await makeFixture();
     await f.engine.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const refresh = vi.spyOn(f.api, 'onUnauthorized');
     const list = vi.spyOn(f.api, 'listVaults');
     for (const role of ['manager', 'editor', 'manager'] as const) {
       list.mockResolvedValue({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex' }] });
-      const count = f.feedSockets.length;
-      f.feedSockets.at(-1)!.serverClose(4401);
-      await waitFor(() => f.feedSockets.length > count, 'shared feed did not reconnect');
+      f.feedSockets.at(-1)!.message({ type: 'revoked', root_id: VAULT_ID });
+      await waitForAsync(async () => (await f.store.getBinding())?.role === role, 'shared role was not refreshed');
       await f.engine.accessSettled;
       expect((await f.store.getBinding())?.role).toBe(role);
       expect(f.engine.getStatus().state).not.toBe('signed-out');
+      expect(f.feedSockets).toHaveLength(1);
     }
     expect(refresh).not.toHaveBeenCalled();
     expect(list.mock.calls.every(([options]) => options?.includeShared === true)).toBe(true);
@@ -72,7 +72,7 @@ describe('SyncEngine lifecycle', () => {
     await f.engine.accessMonitor!.check('kick');
     await f.engine.accessSettled;
     expect(f.engine.isReadOnly('Note.md')).toBe(false);
-    expect(f.docSockets.length).toBeGreaterThan(sockets);
+    expect(f.docSockets.length).toBe(sockets);
     expect(passes).toHaveBeenCalledWith([NOTE_ID]);
     const doc = await f.engine.attach(NOTE_ID, 'live');
     doc.getText('content').insert(5, ' editable');
@@ -210,7 +210,7 @@ describe('SyncEngine lifecycle', () => {
       await gate.admit({ type: 'create', path: 'Late.bin', kind: 'file' });
       admissionFinished.resolve();
     })();
-    (f.engine as unknown as { changeTail: Promise<void> }).changeTail = admission;
+    (runtimeOf(f.engine) as unknown as { changeTail: Promise<void> }).changeTail = admission;
     await entered.promise;
     const persistBinding = f.store.setBinding.bind(f.store);
     let failRoleCheckpoint = true;
@@ -398,7 +398,7 @@ describe('SyncEngine lifecycle', () => {
     firstDoc.getText('content').insert(5, ' private first');
     secondDoc.getText('content').insert(6, ' private second');
     role = 'viewer';
-    f.feedSockets.at(-1)!.serverClose(4401);
+    f.feedSockets.at(-1)!.message({ type: 'revoked', root_id: VAULT_ID });
     await waitFor(() => f.engine.roleGate?.role() === 'viewer', 'downgrade was not read');
     await f.engine.accessSettled;
     const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
@@ -635,7 +635,7 @@ describe('SyncEngine lifecycle', () => {
     runningEngines.push(restarted);
     await restarted.start((await store.getBinding())!);
     await restarted.accessSettled;
-    await restarted.accessMonitor!.check('refusal');
+    await restarted.accessMonitor?.check('refusal');
     expect(await store.getBinding()).toBeNull();
     expect(await f.vault.pathExists('Note.md')).toBe(false);
     expect(await f.vault.readText(kept)).toBe('private rescue');
@@ -772,7 +772,7 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeText('Unsynced changes/private.md', 'private note');
     await f.engine.start(shared);
     // Direct tree entry bypasses the event gate and exercises create admission itself.
-    const tree = (f.engine as unknown as { tree: TreeSync }).tree;
+    const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
     await tree.onLocalChange({ type: 'create', path: 'Unsynced changes/private.md', kind: 'file' });
     expect(operations).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
@@ -850,7 +850,7 @@ describe('SyncEngine lifecycle', () => {
   it('viewer thumbnail posting is refused even for previously queued preview work', async () => {
     const f = await makeFixture();
     await f.engine.start({ ...binding(f.server), role: 'editor' });
-    const service = (f.engine as unknown as { thumbnails: ThumbnailService }).thumbnails;
+    const service = (runtimeOf(f.engine) as unknown as { thumbnails: ThumbnailService }).thumbnails;
     const api = (service as unknown as { deps: { api: Pick<SyncEngineApi, 'putContentThumbnail' | 'putVersionThumbnail'> } }).deps.api;
     f.engine.roleGate!.setRole('viewer');
     await api.putContentThumbnail(FILE_ID, 'a'.repeat(64), JPEG, 'image/jpeg');
@@ -877,7 +877,7 @@ describe('SyncEngine lifecycle', () => {
     const f = await makeFixture();
     await f.engine.start({ ...binding(f.server), role: 'viewer' });
     await f.engine.roleGate!.rescue('Note.md', 'private');
-    const tree = (f.engine as unknown as { tree: TreeSync }).tree;
+    const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
     await tree.applyRemote([{ kind: 'node.upsert', seq: 1, node_id: FILE_ID, node: {
       id: FILE_ID, parent_id: null, name: 'Unsynced changes', kind: 'folder', revision: 1,
       text_sha256: null, content: null,
@@ -1118,7 +1118,10 @@ describe('SyncEngine lifecycle', () => {
       await rename(from, to);
     });
     await f.engine.start(binding(f.server)).catch(() => undefined);
-    const moved = f.vault.rename('scan.pdf', 'renamed.pdf').catch(() => undefined);
+    const manager = (runtimeOf(f.engine) as unknown as {
+      files: { deps: FileManagerDeps };
+    }).files;
+    const moved = manager.deps.adapter.rename('scan.pdf', 'renamed.pdf').catch(() => undefined);
     await entered.promise;
     const clearing = f.engine.clearBinding();
     release.resolve();
@@ -1203,7 +1206,7 @@ describe('SyncEngine lifecycle', () => {
     await waitFor(() => f.engine.getStatus().files.placeholders.length === 0, 'stale offline placeholder');
     expect(f.engine.badgeFor('scan.pdf')?.badge).not.toBe('not-downloaded');
     expect(await f.engine.nodeIdForPath('scan.pdf')).toBeNull();
-    expect((f.engine as unknown as { pendingDownloads: Set<string> }).pendingDownloads.size).toBe(0);
+    expect((runtimeOf(f.engine) as unknown as { pendingDownloads: Set<string> }).pendingDownloads.size).toBe(0);
   });
 
   it.each([false, true])('N8 a cold offline placeholder rename reconnects as the same node without an empty upload (hold=%s)', async (hold) => {
@@ -1234,7 +1237,7 @@ describe('SyncEngine lifecycle', () => {
       .toEqual([{ type: 'rename', node_id: FILE_ID }]);
     else {
       await waitForAsync(async () => (await f.store.fileStates()).some((row) => row.status === 'placeholder'), 'reconnect reconciliation incomplete');
-      await (f.engine as unknown as { files: FileManager }).files.settled();
+      await (runtimeOf(f.engine) as unknown as { files: FileManager }).files.settled();
       expect(await f.store.queued()).toEqual([]);
     }
     expect((await f.store.nodes()).filter((node) => node.kind === 'file')).toMatchObject([{ id: FILE_ID, path: 'renamed.pdf' }]);
@@ -1573,7 +1576,7 @@ describe('SyncEngine lifecycle', () => {
     await fixture.engine.onResume();
     await waitForAsync(async () => (await fixture.store.fileStates()).length === 0, 'incoming removal did not finish');
     for (const echo of echoes) echo();
-    await (fixture.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    await (runtimeOf(fixture.engine) as unknown as { changeTail: Promise<void> }).changeTail;
     expect(await fixture.vault.stat('scan.pdf')).toBeNull();
     expect(await fixture.engine.openPlaceholder('scan.pdf')).toBeNull();
     expect(fixture.engine.getStatus().files.incoming).toEqual([]);
@@ -1606,7 +1609,7 @@ describe('SyncEngine lifecycle', () => {
     for (const echo of echoes) echo();
     await waitForAsync(async () => (await fixture.store.fileStates()).length === 0, 'removal hook did not finish');
     // Wait for the shared vault/feed queue to finish the echoed delete too.
-    await (fixture.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    await (runtimeOf(fixture.engine) as unknown as { changeTail: Promise<void> }).changeTail;
     expect(await fixture.vault.stat('scan.pdf')).toBeNull();
     expect(fixture.vault.calls.filter((call) => call.method === 'deleteFile')).toEqual([{ method: 'deleteFile', path: 'scan.pdf' }]);
     expect(fixture.vault.calls.some((call) => call.method === 'trash')).toBe(false);
@@ -1657,7 +1660,7 @@ describe('SyncEngine lifecycle', () => {
     });
     events = [{ seq: 2, kind: 'node.removed', node_id: FILE_ID, node: null }];
     await fixture.engine.onResume().catch(() => undefined);
-    await (fixture.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    await (runtimeOf(fixture.engine) as unknown as { changeTail: Promise<void> }).changeTail;
     expect(enqueue.mock.calls.flatMap(([mutation]) => mutation.enqueueOps ?? [])).toEqual([]);
     expect(await fixture.vault.stat('scan.pdf')).toBeNull();
   });
@@ -2047,7 +2050,7 @@ describe('SyncEngine lifecycle', () => {
       node_id: FILE_ID,
       node: { ...fileNodeView(), name: 'renamed.pdf', revision: 2 },
     });
-    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 1 }) });
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', root_id: VAULT_ID, seq: 1 }) });
     await waitForAsync(
       async () => (await fixture.durableStore.nodes()).some((node) => node.path === 'renamed.pdf'),
       'remote file rename was not applied',
@@ -2055,7 +2058,7 @@ describe('SyncEngine lifecycle', () => {
     expect(changed).toHaveBeenCalledTimes(1);
 
     events.push({ seq: 2, kind: 'node.removed', node_id: FILE_ID, node: null });
-    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 2 }) });
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', root_id: VAULT_ID, seq: 2 }) });
     await waitForAsync(
       async () => !(await fixture.durableStore.nodes()).some((node) => node.id === FILE_ID),
       'remote file delete was not applied',
@@ -2206,7 +2209,7 @@ describe('SyncEngine lifecycle', () => {
     try {
       await fixture.engine.start(binding(fixture.server));
       await waitFor(() => vi.mocked(fixture.api.putPiece).mock.calls.length === 1, 'attachment did not send');
-      const files = (fixture.engine as unknown as { files: { deps: FileManagerDeps } }).files;
+      const files = (runtimeOf(fixture.engine) as unknown as { files: { deps: FileManagerDeps } }).files;
       expect(files.deps.afterAnnounce).toBeTypeOf('function');
       await waitFor(() => {
         clock.advance(0);
@@ -2267,7 +2270,7 @@ describe('SyncEngine lifecycle', () => {
     fixture.feedSockets[0]!.readyState = 1;
     fixture.feedSockets[0]!.onopen?.();
     await waitFor(() => storage.mock.calls.length === 2, 'reconnect storage refresh did not start');
-    const manager = (fixture.engine as unknown as { files: FileManager | null }).files;
+    const manager = (runtimeOf(fixture.engine) as unknown as { files: FileManager | null }).files;
     if (manager === null) throw new Error('file manager did not start');
     const filesApi = (manager as unknown as {
       deps: { api: Pick<SyncEngineApi, 'startUpload'> };
@@ -2561,7 +2564,7 @@ describe('SyncEngine lifecycle', () => {
     };
     events.push({ seq: 1, kind: 'node.upsert', node_id: NOTE_ID, node: { ...remoteNode } });
     treeSequence = 1;
-    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 1 }) });
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', root_id: VAULT_ID, seq: 1 }) });
     await waitForAsync(
       async () => await fixture.vault.stat('Renamed.md') !== null,
       'remote rename was not applied',
@@ -2628,7 +2631,7 @@ describe('SyncEngine lifecycle', () => {
     });
     await fixture.engine.start(binding(fixture.server));
     pageAvailable = true;
-    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', seq: 1 }) });
+    fixture.feedSockets[0]?.onmessage?.({ data: JSON.stringify({ type: 'seq', root_id: VAULT_ID, seq: 1 }) });
     await renameStarted.promise;
 
     const stopping = fixture.engine.stop();
@@ -2733,7 +2736,7 @@ describe('SyncEngine lifecycle', () => {
 
     expect(fixture.feedSockets).toHaveLength(2);
     expect(fixture.docSockets).toHaveLength(2);
-    expect(fixture.feedSockets[0]?.closes).toEqual([{ code: 1000, reason: 'stopped' }]);
+    expect(fixture.feedSockets[0]?.closes).toEqual([{ code: 1000, reason: 'resumed' }]);
     await waitFor(() => fixture.server.liveText(NOTE_ID) === 'hello queued', 'queued edit was not resumed');
     expect(fixture.server.liveText(NOTE_ID)).toBe('hello queued');
     expect(fixture.engine.getStatus().state).toBe('live');
@@ -2795,6 +2798,9 @@ class FeedSocket implements WebSocketLike {
   serverClose(code: number): void {
     this.readyState = 3;
     this.onclose?.({ code });
+  }
+  message(value: unknown): void {
+    this.onmessage?.({ data: typeof value === 'string' ? value : JSON.stringify(value) });
   }
 }
 
@@ -2904,7 +2910,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
 
 function apiFor(server: TestServer): SyncEngineApi {
   const treeNode = nodeView();
-  return {
+  const api: SyncEngineApi = {
     listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] }),
     people: async () => ({ people: [], invitations: null }),
     capabilities: async () => capabilities(server.url),
@@ -2953,6 +2959,15 @@ function apiFor(server: TestServer): SyncEngineApi {
     putVersionThumbnail: vi.fn(async () => undefined),
     getVersionThumbnail: vi.fn(async () => null),
   };
+  api.listRoots = async () => (await api.listVaults({ includeShared: true })).vaults
+    .map((vault) => ({ ...vault, kind: 'folder' as const }));
+  return api;
+}
+
+function runtimeOf(engine: SyncEngine) {
+  const runtime = engine.runtime(VAULT_ID);
+  if (runtime === null) throw new Error('migrated root is not running');
+  return runtime;
 }
 
 async function putNote(store: LocalStore, vault: MemoryVault): Promise<void> {

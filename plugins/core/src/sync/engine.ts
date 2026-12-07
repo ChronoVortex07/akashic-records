@@ -1,90 +1,59 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { Notice, Platform } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
-import * as Y from 'yjs';
+import type * as Y from 'yjs';
 
-import type { CapabilitiesV2 } from '../client/contract';
 import { defaultClock, type Clock } from '../client/connection';
-import { effectiveMobileDownloadBytes } from '../settings';
-import { formatBytes } from '../ui/format';
-import type { VaultAdapter } from './adapter';
-import { AccessMonitor } from './access';
-import { sha256Bytes } from './hash';
-import { SyncApiError, type SyncApi } from './api';
-import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
+import type { BindingPlan, BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
-import { DocManager } from './docs';
-import { FeedClient, type FeedApi, type FeedClientStatus, type WebSocketLike } from './feed';
-import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileNotice, type FilesApi, type FilesStatus } from './files';
-import type { PassApi } from './passes';
-import { Presence } from './presence';
-import { classify, PathIndex } from './paths';
-import { isSharedBinding, type Binding, type LocalStore } from './store';
+import { MoveBackReceipts, routeChange } from './changeRouter';
+import { FeedHub } from './feedHub';
+import type { WebSocketLike } from './feed';
+import { PlacedRootAdapter } from './placedAdapter';
+import { PlacementIndex } from './placements';
+import type { Registry, RootRecord } from './registry';
+import {
+  RootRuntime,
+  fileNoticeText,
+  type FileSyncBadgeState,
+  type InitialBindResult,
+  type OpenNotesSource,
+  type RootRuntimeApi,
+  type SyncStatus,
+} from './rootRuntime';
+import type { Binding, LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
-import { ThumbnailService } from './thumbnails';
-import { RoleGate } from './roleGate';
-import { TreeSync, trashSyncedEntries, type TreeApi } from './tree';
+import type { VaultAdapter } from './adapter';
 
-const DEFAULT_MAX_FILE_BYTES = 268_435_456;
-const DEFAULT_PIECE_BYTES = 4_194_304;
-const DEFAULT_MOBILE_DOWNLOAD_BYTES = 20_971_520;
-const INITIAL_STORAGE_RETRY_MS = 1_000;
-const MAX_STORAGE_RETRY_MS = 60_000;
-export const STALLED_MS = 120_000;
+export { fileNoticeText };
+export type {
+  EngineFilesStatus,
+  FileSyncBadge,
+  FileSyncBadgeState,
+  InitialBindResult,
+  OpenNotesSource,
+  SyncStatus,
+} from './rootRuntime';
 
-export interface EngineFilesStatus extends FilesStatus {
-  maxFileBytes: number;
-}
+export type SyncEngineApi = RootRuntimeApi;
 
-export type FileSyncBadge = 'not-downloaded' | 'transferring' | 'waiting-for-storage' | 'too-large'
-  | 'not-synced' | 'needs-attention' | 'arriving';
-
-export interface FileSyncBadgeState {
-  badge: FileSyncBadge;
-  detail: string;
-  progress?: number;
-}
-
-export interface SyncStatus {
-  state: 'off' | 'starting' | 'live' | 'offline' | 'signed-out' | 'error';
-  queued: number;
-  notSynced: string[];
-  pendingDocumentUpdates: number;
-  documentFailures: Array<{
-    nodeId: string;
-    path: string;
-    kind: 'persistence' | 'renewal' | 'revoked';
-    error: string;
-  }>;
-  files: EngineFilesStatus;
-  filesSummary: string | null;
-  lastError?: string;
-}
-
-export interface InitialBindResult {
-  committed: boolean;
-  connected: boolean;
-}
-
-export interface SyncEngineApi extends TreeApi, FeedApi, PassApi, FilesApi,
-  Pick<SyncApi, 'listVaults' | 'people' | 'putContentThumbnail' | 'getContentThumbnail' | 'putVersionThumbnail' | 'getVersionThumbnail'> {
-  capabilities(): Promise<CapabilitiesV2>;
-}
-
-export interface OpenNotesSource {
-  /** Vault-relative paths currently shown by MarkdownView leaves. */
-  current(): string[];
-  onChange(cb: () => void): () => void;
+export interface EngineStatus {
+  aggregate: SyncStatus;
+  roots: ReadonlyMap<string, SyncStatus>;
 }
 
 export interface SyncEngineDeps {
-  /** Called once access is gone; `rescueFolder` is the vault's local-only rescue folder, which stays on disk. */
-  onAccessLost?: (rescueFolder?: string) => void;
-  /** Called only after the engine created a rescue root and wrote its nonce marker. */
-  onRescueFolderReady?: (path: string, nonce: string) => void;
   api: SyncEngineApi;
-  store: LocalStore;
+  registry?: Registry;
+  /** Compatibility seam for the one migrated 0.5 store used by legacy tests and setup UI. */
+  store?: LocalStore;
+  openStore?: (storeName: string) => Promise<LocalStore>;
+  deleteStore?: (storeName: string) => Promise<void>;
+  /** The migrated 0.5 database retained by setup UI until Task 8 removes that UI. */
+  legacyStoreName?: string;
   adapter: VaultAdapter;
+  serviceUrl?: string;
+  userId?: string;
   deviceName: string;
   deviceSessionId: string;
   openNotes?: OpenNotesSource;
@@ -96,1462 +65,681 @@ export interface SyncEngineDeps {
   mobileDownloadMb?: () => number | null;
   clock?: Clock;
   createThumbnailRenderer: () => ThumbnailRenderer;
+  onAccessLost?: (rescueFolder?: string) => void;
+  onRescueFolderReady?: (path: string, nonce: string) => void;
 }
 
-/** Composes tree, feed, document and editor lifecycles around one durable local store. */
+interface HeldRoot {
+  record: RootRecord;
+  runtime: RootRuntime;
+  store: LocalStore;
+  ownedStore: boolean;
+  offStatus: () => void;
+  offNodes: () => void;
+  offAwareness: () => void;
+}
+
+/** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
-  presence: Presence | null = null;
-  roleGate: RoleGate | null = null;
-  accessMonitor: AccessMonitor | null = null;
-  /** Completion of rescue/reconnect/unbinding, separate from the monitor's decision. */
-  accessSettled: Promise<void> = Promise.resolve();
-  private readonly onAccessLost: (rescueFolder?: string) => void;
-  private readonly onRescueFolderReady: (path: string, nonce: string) => void;
-  private restoreAfterAccessChange = false;
-  private readonly pendingAccessSnapshots = new Map<string, string>();
-  /** Rescues counted during the access change being settled; null outside one. */
-  private accessRescued: number | null = null;
+  private readonly api: SyncEngineApi;
+  private readonly registry?: Registry;
+  private readonly compatibilityStore?: LocalStore;
+  private readonly openStore?: (storeName: string) => Promise<LocalStore>;
+  private readonly deleteStore?: (storeName: string) => Promise<void>;
+  private readonly legacyStoreName?: string;
+  private readonly adapter: VaultAdapter;
+  private readonly serviceUrl?: string;
+  private readonly accountUserId?: string;
   readonly deviceName: string;
   readonly deviceSessionId: string;
-  private readonly api: SyncEngineApi;
-  private readonly store: LocalStore;
-  private readonly adapter: VaultAdapter;
   private readonly openNotes?: OpenNotesSource;
   private readonly openFeedSocket: NonNullable<SyncEngineDeps['openFeedSocket']>;
   private readonly createDocSocket: NonNullable<SyncEngineDeps['createDocSocket']>;
-  private readonly now: () => number;
-  private readonly clock: Clock;
+  private readonly now?: () => number;
   private readonly random?: () => number;
+  private readonly isMobile: boolean;
+  private readonly mobileDownloadMb: () => number | null;
+  private readonly clock: Clock;
   private readonly createThumbnailRenderer: () => ThumbnailRenderer;
+  private readonly onAccessLost: (rescueFolder?: string) => void;
+  private readonly onRescueFolderReady: (path: string, nonce: string) => void;
+  private readonly byteBudget = new ByteBudget();
+  private readonly receipts = new MoveBackReceipts();
+  private readonly held = new Map<string, HeldRoot>();
+  private readonly records = new Map<string, RootRecord>();
   private readonly listeners = new Set<() => void>();
   private readonly nodeListeners = new Set<() => void>();
   private readonly awarenessListeners = new Set<(nodeId: string) => void>();
-  private readonly explicitLive = new Map<string, number>();
-  private workspaceLive = new Set<string>();
-  private status: SyncStatus = {
-    state: 'off',
-    queued: 0,
-    notSynced: [],
-    pendingDocumentUpdates: 0,
-    documentFailures: [],
-    files: emptyFilesStatus(),
-    filesSummary: null,
-  };
-  private docs: DocManager | null = null;
-  private tree: TreeSync | null = null;
-  private files: FileManager | null = null;
-  private readonly retiredFiles = new Set<FileManager>();
-  private localFilesStatus: FilesStatus | null = null;
-  private readonly pendingDownloads = new Set<string>();
-  private readonly pendingDownloadRuns = new Map<string, FileManager>();
-  private readonly incomingProgress = new Map<string, {
-    sha256: string;
-    received: number;
-    changedAt: number;
-    timer: unknown;
-  }>();
-  private thumbnails: ThumbnailService | null = null;
-  private feed: FeedClient | null = null;
+  private index: PlacementIndex;
+  private hub: FeedHub | null = null;
+  private hubServiceUrl: string | null = null;
+  private offRevoked: (() => void) | null = null;
+  private docSocket: HocuspocusProviderWebsocket | null = null;
+  private docSocketUrl: string | null = null;
   private offVault: (() => void) | null = null;
-  private offOpenNotes: (() => void) | null = null;
   private changeTail: Promise<void> = Promise.resolve();
-  private lifecycleTail: Promise<void> = Promise.resolve();
-  private generation = 0;
-  private binding: Binding | null = null;
-  private acceptingWork = false;
   private editorBindingToken: object = {};
-  private filesSummary: string | null = null;
-  private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
-  private storageError: string | null = null;
-  private filesStartError: string | null = null;
-  private retryFilesStart: (() => Promise<void>) | null = null;
-  private stopFilesStart: (() => void) | null = null;
-  private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
-  private stopStorageRefresh: (() => void) | null = null;
-  private readonly isMobile: boolean;
-  private readonly mobileDownloadMb: () => number | null;
+  private accessSettledOverride: Promise<void> | null = null;
+  private idleState: SyncStatus['state'] = 'off';
 
   constructor(deps: SyncEngineDeps) {
-    this.onAccessLost = deps.onAccessLost ?? (() => undefined);
-    this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
     this.api = deps.api;
-    this.store = deps.store;
+    this.registry = deps.registry;
+    this.compatibilityStore = deps.store;
+    this.openStore = deps.openStore;
+    this.deleteStore = deps.deleteStore;
+    this.legacyStoreName = deps.legacyStoreName;
     this.adapter = deps.adapter;
+    this.serviceUrl = deps.serviceUrl;
+    this.accountUserId = deps.userId;
     this.deviceName = deps.deviceName;
     this.deviceSessionId = deps.deviceSessionId;
     this.openNotes = deps.openNotes;
     this.openFeedSocket = deps.openFeedSocket ?? ((url, protocols) => new WebSocket(url, protocols));
     this.createDocSocket = deps.createDocSocket ?? ((url) => new HocuspocusProviderWebsocket({ url }));
-    this.clock = deps.clock ?? defaultClock();
-    this.now = deps.now ?? (() => this.clock.now() / 1_000);
+    this.now = deps.now;
     this.random = deps.random;
-    this.createThumbnailRenderer = deps.createThumbnailRenderer;
     this.isMobile = deps.isMobile ?? Platform.isMobile;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
+    this.clock = deps.clock ?? defaultClock();
+    this.createThumbnailRenderer = deps.createThumbnailRenderer;
+    this.onAccessLost = deps.onAccessLost ?? (() => undefined);
+    this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
+    this.index = new PlacementIndex([], new Map(), this.adapter.configDir);
   }
 
-  isReadOnly(path: string): boolean {
-    return this.binding !== null && (this.roleGate?.role() ?? this.binding.role) === 'viewer'
-      && !this.roleGate?.isRescuePath(path);
+  async startAll(): Promise<void> {
+    this.idleState = 'off';
+    if (this.registry === undefined) return;
+    const records = await this.registry.roots();
+    this.records.clear();
+    for (const record of records) this.records.set(record.rootId, record);
+    await this.refreshIndex();
+    this.ensureVaultListener();
+    await Promise.allSettled(records.filter((record) => record.state === 'active')
+      .map((record) => this.startRootRecord(record)));
+    this.emitStatus();
   }
 
-  get bindingToken(): object {
-    return this.editorBindingToken;
+  async startRoot(record: RootRecord): Promise<void> {
+    this.idleState = 'off';
+    this.records.set(record.rootId, record);
+    await this.refreshIndex();
+    this.ensureVaultListener();
+    await this.startRootRecord(record);
   }
 
-  get userId(): string {
-    return this.binding?.userId ?? '';
+  async stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void> {
+    const held = this.held.get(rootId);
+    if (held === undefined) {
+      const record = this.records.get(rootId);
+      if (record !== undefined) await this.deleteRootStorage(record);
+      return;
+    }
+    if (mode === 'stop') await held.runtime.clearBinding();
+    else await held.runtime.loseAccess(mode);
+    if (this.held.get(rootId) === held) await this.removeHeldRoot(held, true);
   }
 
-  start(binding: Binding): Promise<void> {
-    if (this.binding?.vaultId !== binding.vaultId || this.binding.userId !== binding.userId
-      || this.binding.serviceUrl !== binding.serviceUrl) this.pendingDownloads.clear();
-    this.editorBindingToken = {};
-    this.binding = { ...binding };
-    const generation = ++this.generation;
-    this.acceptingWork = false;
-    this.quiesceComponents();
-    return this.enqueueLifecycle(() => this.startNow(binding, generation)).then(() => undefined);
+  async bindRoot(
+    record: RootRecord,
+    plan: BindingPlan,
+    onProgress: (progress: BindingProgress) => void,
+  ): Promise<InitialBindResult> {
+    this.records.set(record.rootId, record);
+    await this.registry?.putRoot(record);
+    await this.refreshIndex();
+    this.ensureVaultListener();
+    const store = await this.storeFor(record);
+    const binding = await this.bindingFor(record, store.store);
+    const held = this.createHeld(record, store.store, store.owned, binding.serviceUrl);
+    const result = await held.runtime.bind(binding, plan, onProgress);
+    if (result.committed) {
+      held.record = { ...record, state: 'active' };
+      this.records.set(record.rootId, held.record);
+      await this.registry?.putRoot(held.record);
+    }
+    return result;
   }
 
-  /** Applies an initial non-destructive plan before making the binding durable and starting live sync. */
-  bind(
+  runtime(rootId: string): RootRuntime | null {
+    return this.held.get(rootId)?.runtime ?? null;
+  }
+
+  rootForPath(vaultPath: string): RootRuntime | null {
+    const resolved = this.index.resolve(vaultPath);
+    return resolved === null ? null : this.runtime(resolved.rootId);
+  }
+
+  status(): EngineStatus {
+    const roots = new Map<string, SyncStatus>();
+    for (const [rootId, held] of this.held) {
+      roots.set(rootId, this.translateStatus(rootId, held.runtime.getStatus()));
+    }
+    return { aggregate: roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
+      : aggregateStatus([...roots.values()]), roots };
+  }
+
+  /** Compatibility entry point: one 0.5 binding becomes the migrated root placed at ''. */
+  async start(binding: Binding): Promise<void> {
+    this.idleState = 'off';
+    if (this.compatibilityStore !== undefined) {
+      const replaced = [...this.held.values()].filter(({ record }) => record.rootId !== binding.vaultId);
+      for (const held of replaced) await this.removeHeldRoot(held, false);
+      if (replaced.length > 0) this.records.clear();
+    }
+    const existing = this.records.get(binding.vaultId) ?? (await this.registry?.roots())
+      ?.find((record) => record.rootId === binding.vaultId);
+    const record = existing ?? rootRecord(binding, this.compatibilityStore === undefined
+      ? this.legacyStoreName ?? `akashic-records-sync:${binding.vaultId}` : 'compatibility-store');
+    this.records.set(record.rootId, record);
+    await this.registry?.putRoot(record);
+    await this.refreshIndex();
+    this.ensureVaultListener();
+    await this.startRootRecord(record, binding, this.compatibilityStore);
+  }
+
+  /** Compatibility entry point retained until Task 8 replaces the 3A setup UI. */
+  async bind(
     binding: Binding,
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
     beforeApply?: () => Promise<void>,
     beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
-    this.pendingDownloads.clear();
-    this.editorBindingToken = {};
-    this.binding = { ...binding };
-    const generation = ++this.generation;
-    this.acceptingWork = false;
-    this.quiesceComponents();
-    return this.enqueueLifecycle(() => this.startNow(binding, generation, {
-      plan, onProgress, beforeApply, beforeCommit,
-    }));
+    this.idleState = 'off';
+    const record = rootRecord(binding, this.compatibilityStore === undefined
+      ? this.legacyStoreName ?? `akashic-records-sync:${binding.vaultId}` : 'compatibility-store', 'setting-up');
+    this.records.set(record.rootId, record);
+    await this.registry?.putRoot(record);
+    await this.refreshIndex();
+    this.ensureVaultListener();
+    const store = this.compatibilityStore === undefined ? await this.storeFor(record)
+      : { store: this.compatibilityStore, owned: false };
+    const held = this.createHeld(record, store.store, store.owned, binding.serviceUrl);
+    const result = await held.runtime.bind(binding, plan, onProgress, beforeApply, beforeCommit);
+    if (result.committed) {
+      held.record = { ...record, state: 'active' };
+      this.records.set(record.rootId, held.record);
+      await this.registry?.putRoot(held.record);
+    }
+    return result;
   }
 
-  stop(): Promise<void> {
-    this.pendingDownloads.clear();
+  async stop(): Promise<void> {
+    this.idleState = 'signed-out';
+    const held = [...this.held.values()];
+    const retainStopped = this.compatibilityStore !== undefined;
+    if (!retainStopped) this.held.clear();
+    await Promise.allSettled(held.map(async (entry) => {
+      if (!retainStopped) {
+        entry.offStatus(); entry.offNodes(); entry.offAwareness();
+      }
+      await entry.runtime.stop();
+      if (!retainStopped && entry.ownedStore) entry.store.close();
+    }));
+    this.hub?.stop();
+    this.hub = null;
+    this.hubServiceUrl = null;
+    this.offRevoked?.();
+    this.offRevoked = null;
+    this.docSocket?.destroy();
+    this.docSocket = null;
+    this.docSocketUrl = null;
+    this.offVault?.();
+    this.offVault = null;
     this.editorBindingToken = {};
-    this.binding = null;
-    this.generation++;
-    this.acceptingWork = false;
-    this.quiesceComponents();
-    return this.enqueueLifecycle(async () => {
-      await this.stopComponents();
-      this.roleGate = null;
-      this.storageError = null;
-      this.filesStartError = null;
-      await this.refreshStatus('signed-out');
-    });
+    this.emitStatus();
   }
 
   async clearBinding(): Promise<void> {
-    const stopping = this.stop();
-    const generation = this.generation;
-    await stopping;
-    await this.enqueueLifecycle(async () => {
-      const check = () => {
-        if (generation !== this.generation) throw new Error('Sync binding changed during turn-off');
-      };
-      check();
-      await this.drainRetiredFiles(check);
-      check();
-      await resolvePlaceholdersBeforeUnbind(this.store, this.adapter, check);
-      check();
-      await this.store.clear();
-    });
+    this.idleState = 'off';
+    const rootId = this.held.keys().next().value;
+    if (rootId !== undefined) await this.stopRoot(rootId, 'stop');
   }
 
-  onResume(): Promise<void> {
-    const requestedGeneration = this.generation;
-    return this.enqueueLifecycle(async () => {
-      if (requestedGeneration !== this.generation) return;
-      const feed = this.feed;
-      const docs = this.docs;
-      if (feed === null || docs === null) {
-        const binding = this.binding;
-        if (binding === null) return;
-        const generation = ++this.generation;
-        await this.startNow(binding, generation);
-        return;
-      }
-      const generation = this.generation;
-      await this.accessMonitor?.check('feed');
-      if (generation !== this.generation) return;
-      const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
-      await this.refreshStatus('starting');
-      feed.stop();
-      docs.resetNetwork(live);
-      await this.changeTail;
-      feed.start();
-      await Promise.all([
-        feed.catchUp(),
-        docs.resume(live),
-      ]);
-      if (generation !== this.generation || this.feed !== feed) return;
-      await this.refreshCurrentStorage?.(true);
-      await this.retryFilesStart?.();
-      if (generation !== this.generation || this.feed !== feed) return;
-      this.retryPendingDownloads();
-      await this.refreshFeedStatus(generation, feed);
-    });
+  async onResume(): Promise<void> {
+    this.hub?.reconnect();
+    const staleDocSocket = this.docSocket;
+    this.docSocket = null;
+    this.docSocketUrl = null;
+    staleDocSocket?.disconnect();
+    await Promise.allSettled([...this.held.values()].map(({ runtime }) => runtime.onResume()));
+    staleDocSocket?.destroy();
   }
 
-  getStatus(): SyncStatus {
-    return {
-      ...this.status,
-      notSynced: [...this.status.notSynced],
-      documentFailures: this.status.documentFailures.map((failure) => ({ ...failure })),
-      files: cloneFilesStatus(this.status.files),
-    };
+  getStatus(): SyncStatus { return this.status().aggregate; }
+  get bindingToken(): object { return this.editorBindingToken; }
+  get userId(): string { return this.accountUserId ?? this.firstRuntime()?.userId ?? ''; }
+  get presence(): RootRuntime['presence'] { return this.firstRuntime()?.presence ?? null; }
+  get roleGate(): RootRuntime['roleGate'] { return this.firstRuntime()?.roleGate ?? null; }
+  get accessMonitor(): RootRuntime['accessMonitor'] { return this.firstRuntime()?.accessMonitor ?? null; }
+  get accessSettled(): Promise<void> {
+    return this.accessSettledOverride ?? this.firstRuntime()?.accessSettled ?? Promise.resolve();
+  }
+  set accessSettled(value: Promise<void>) { this.accessSettledOverride = value; }
+
+  isReadOnly(path: string): boolean {
+    const resolved = this.index.resolve(path);
+    return resolved !== null && this.runtime(resolved.rootId)?.isReadOnly(resolved.rel) === true;
   }
 
   badgeFor(path: string): FileSyncBadgeState | null {
-    const failure = this.status.documentFailures.find((candidate) => candidate.path === path);
-    if (failure !== undefined) {
-      return { badge: 'needs-attention', detail: `Needs attention — ${failure.error}` };
-    }
-    const transfer = this.status.files.transfer;
-    if (transfer?.path === path) {
-      const direction = transfer.direction === 'up' ? 'Uploading' : 'Downloading';
-      if (transfer.totalBytes <= 0) return { badge: 'transferring', detail: direction };
-      const progress = Math.max(0, Math.min(1, transfer.doneBytes / transfer.totalBytes));
-      return {
-        badge: 'transferring',
-        detail: `${direction} — ${Math.round(progress * 100)}%`,
-        progress,
-      };
-    }
-    const incoming = this.status.files.incoming.find((file) => file.path === path);
-    if (incoming !== undefined) {
-      const progress = incoming.size <= 0 ? 0 : Math.max(0, Math.min(1, incoming.received / incoming.size));
-      const observed = this.incomingProgress.get(incoming.nodeId);
-      const waiting = observed !== undefined && observed.sha256 === incoming.sha256
-        && observed.received === incoming.received && this.clock.now() - observed.changedAt >= STALLED_MS;
-      const action = waiting ? 'Waiting' : 'Uploading';
-      const preposition = waiting ? 'for' : 'from';
-      return {
-        badge: 'arriving',
-        detail: `${action} ${preposition} ${incoming.deviceName ?? 'another device'} — ${Math.round(progress * 100)}%`,
-        progress,
-      };
-    }
-    const quotaBlocked = this.status.files.quotaBlocked;
-    const activeTree = this.tree;
-    const quotaBlockedPath = quotaBlocked?.nodeId !== undefined && activeTree !== null && activeTree !== undefined
-      ? activeTree.trackedNodes().get(quotaBlocked.nodeId)?.path
-      : quotaBlocked?.path;
-    if (quotaBlockedPath === path) {
-      return { badge: 'waiting-for-storage', detail: 'Waiting for storage' };
-    }
-    if (this.status.files.tooLarge.includes(path)) {
-      return { badge: 'too-large', detail: 'Too large to sync' };
-    }
-    if (this.status.notSynced.includes(path)) {
-      return { badge: 'not-synced', detail: 'Not synced' };
-    }
-    if (this.status.files.placeholders.some((file) => file.path === path)) {
-      return { badge: 'not-downloaded', detail: 'Not downloaded' };
-    }
-    return null;
+    const resolved = this.index.resolve(path);
+    if (resolved !== null) return this.runtime(resolved.rootId)?.badgeFor(resolved.rel) ?? null;
+    // Invalid names are intentionally unroutable but may still be reported as
+    // not-synced by the one migrated root placed at the vault top.
+    const top = [...this.held.values()].find(({ record }) => record.path === '');
+    return top?.runtime.badgeFor(path) ?? null;
   }
 
-  subscribe(fn: () => void): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
-  /** Emits the node id whenever its live provider, and so its Awareness, is replaced. */
-  subscribeAwareness(fn: (nodeId: string) => void): () => void {
-    this.awarenessListeners.add(fn);
-    return () => this.awarenessListeners.delete(fn);
+  subscribeAwareness(listener: (nodeId: string) => void): () => void {
+    this.awarenessListeners.add(listener);
+    return () => this.awarenessListeners.delete(listener);
   }
 
-  /** Emits after a successful mutation that may change the tracked node/path index. */
-  subscribeNodes(fn: () => void): () => void {
-    this.nodeListeners.add(fn);
-    return () => this.nodeListeners.delete(fn);
+  subscribeNodes(listener: () => void): () => void {
+    this.nodeListeners.add(listener);
+    return () => this.nodeListeners.delete(listener);
   }
 
   isDownloaded(path: string, nodeId: string): boolean {
-    return this.files?.isDownloaded(path, nodeId) === true;
+    const resolved = this.index.resolve(path);
+    return resolved !== null && this.runtime(resolved.rootId)?.isDownloaded(resolved.rel, nodeId) === true;
   }
 
   isPlaceholder(path: string): boolean {
-    return this.files?.isPlaceholder(path) === true && (this.localFilesStatus === null ||
-      [...this.localFilesStatus.placeholders, ...this.localFilesStatus.incoming].some((entry) => entry.path === path));
-  }
-
-  private async refreshLocalFiles(): Promise<void> {
-    const files = this.files;
-    if (this.localFilesStatus === null || files === null) return;
-    const snapshot = await files.hydrateStatus();
-    if (this.files !== files || this.localFilesStatus === null) return;
-    this.localFilesStatus = snapshot;
-    for (const id of this.pendingDownloads) {
-      if (![...snapshot.placeholders, ...snapshot.incoming].some((entry) => entry.nodeId === id)) this.pendingDownloads.delete(id);
-    }
+    const resolved = this.index.resolve(path);
+    return resolved !== null && this.runtime(resolved.rootId)?.isPlaceholder(resolved.rel) === true;
   }
 
   async nodeIdForPath(path: string): Promise<string | null> {
-    if (!this.acceptingWork || this.docs === null) {
-      await this.refreshLocalFiles();
-      const status = this.localFilesStatus;
-      return status === null ? null : [...status.placeholders, ...status.incoming].find((entry) => entry.path === path)?.nodeId ?? null;
-    }
-    const nodes = await this.store.nodes();
-    return new PathIndex(nodes.map((node) => [node.id, node.path] as const)).byPath(path);
+    const resolved = this.index.resolve(path);
+    return resolved === null ? null : this.runtime(resolved.rootId)?.nodeIdForPath(resolved.rel) ?? null;
   }
 
   async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
-    const docs = this.docs;
-    if (!this.acceptingWork || docs === null) throw new Error('Sync engine is not running');
-    if (mode === 'live') this.explicitLive.set(nodeId, (this.explicitLive.get(nodeId) ?? 0) + 1);
-    try {
-      return await docs.attach(nodeId, mode);
-    } catch (error) {
-      if (mode === 'live') this.releaseExplicit(nodeId, false);
-      throw error;
-    }
+    return (await this.requiredRuntimeForNode(nodeId)).attach(nodeId, mode);
   }
 
   detach(nodeId: string): void {
-    this.releaseExplicit(nodeId, true);
+    this.runtimeForNodeNow(nodeId)?.detach(nodeId);
   }
 
   awareness(nodeId: string): Awareness | null {
-    return this.acceptingWork ? this.docs?.awareness(nodeId) ?? null : null;
+    return this.runtimeForNodeNow(nodeId)?.awareness(nodeId) ?? null;
   }
 
   ydoc(nodeId: string): Y.Doc | null {
-    return this.acceptingWork ? this.docs?.ydoc(nodeId) ?? null : null;
+    return this.runtimeForNodeNow(nodeId)?.ydoc(nodeId) ?? null;
   }
 
   async ingestDisk(nodeId: string, text: string): Promise<void> {
-    const docs = this.docs;
-    if (!this.acceptingWork || docs === null) throw new Error('Sync engine is not running');
-    await docs.ingestDisk(nodeId, text);
+    await (await this.requiredRuntimeForNode(nodeId)).ingestDisk(nodeId, text);
   }
 
   async downloadFile(nodeId: string): Promise<void> {
-    await this.refreshLocalFiles();
-    const files = this.files;
-    const local = this.localFilesStatus;
-    if (!this.acceptingWork && local && [...local.placeholders, ...local.incoming].some((entry) => entry.nodeId === nodeId)) {
-      this.pendingDownloads.add(nodeId);
-      throw new SyncApiError('network', 'Attachment download is waiting for a connection');
-    }
-    if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
-    await files.download(nodeId);
-    if (this.files === files) this.pendingDownloads.delete(nodeId);
+    await (await this.requiredRuntimeForNode(nodeId)).downloadFile(nodeId);
   }
 
   subscribeThumbnail(nodeId: string, sha256: string, listener: () => void): () => void {
-    return this.thumbnails?.subscribe(nodeId, sha256, listener) ?? (() => undefined);
+    const runtime = this.runtimeForNodeNow(nodeId);
+    return runtime?.subscribeThumbnail(nodeId, sha256, listener) ?? (() => undefined);
   }
 
-  async thumbnailFor(
-    nodeId: string,
-    sha256: string,
-  ): Promise<{ url: string; revoke(): void } | null> {
-    const thumbnails = this.thumbnails;
-    return thumbnails === null || !this.acceptingWork && this.localFilesStatus === null
-      ? null
-      : thumbnails.thumbnailFor(nodeId, sha256);
+  async thumbnailFor(nodeId: string, sha256: string): Promise<{ url: string; revoke(): void } | null> {
+    const runtime = await this.runtimeForNode(nodeId);
+    return runtime?.thumbnailFor(nodeId, sha256) ?? null;
   }
 
   async openPlaceholder(path: string): Promise<'downloaded' | 'incoming' | 'offline' | 'failed' | null> {
-    await this.refreshLocalFiles();
-    const files = this.files;
-    const status = this.localFilesStatus;
-    const local = status === null ? undefined : [...status.placeholders, ...status.incoming].find((entry) => entry.path === path);
-    if (!this.acceptingWork && local !== undefined) {
-      this.pendingDownloads.add(local.nodeId);
-      return 'offline';
-    }
-    if (!this.acceptingWork || files === null || !files.isPlaceholder(path)) return null;
-    const node = [...this.tree!.trackedNodes().values()].find((candidate) => candidate.path === path);
-    return node === undefined ? null : files.openPlaceholder(node.id);
+    const resolved = this.index.resolve(path);
+    return resolved === null ? null : this.runtime(resolved.rootId)?.openPlaceholder(resolved.rel) ?? null;
   }
 
   async downloadAllFiles(): Promise<void> {
-    const files = this.files;
-    if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
-    await files.downloadAll();
+    await Promise.all([...this.held.values()].map(({ runtime }) => runtime.downloadAllFiles()));
   }
 
-  private retryPendingDownloads(): void {
-    const files = this.files;
-    if (!this.acceptingWork || this.localFilesStatus !== null || files === null) return;
-    for (const nodeId of this.pendingDownloads) {
-      if (this.pendingDownloadRuns.get(nodeId) === files) continue;
-      this.pendingDownloadRuns.set(nodeId, files);
-      void this.downloadFile(nodeId).catch(() => undefined).finally(() => {
-        if (this.pendingDownloadRuns.get(nodeId) === files) this.pendingDownloadRuns.delete(nodeId);
-      });
-    }
-  }
-
-  private async drainRetiredFiles(check: () => void = () => undefined): Promise<void> {
-    for (const files of this.retiredFiles) {
-      await persistStoppedOwnership(this.store, files, check);
-      this.retiredFiles.delete(files);
-    }
-  }
-
-  private changeAccess(binding: Binding, gate: RoleGate, message?: string): void {
-    if (message !== undefined) gate.setRole('viewer');
-    // Cover admissions already in flight before any producer is quiesced.
-    gate.beginBatch();
-    this.binding = { ...binding };
-    const monitor = this.accessMonitor;
-    for (const [id, text] of this.docs?.accessSnapshots() ?? []) this.pendingAccessSnapshots.set(id, text);
-    const snapshots = new Map(this.pendingAccessSnapshots);
-    const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
-    const generation = ++this.generation;
-    this.acceptingWork = false;
-    this.editorBindingToken = {};
-    this.quiesceComponents();
-    this.setState('starting');
-    this.accessSettled = this.enqueueLifecycle(async () => {
-      this.accessRescued = 0;
-      try {
-        let announce = false;
-        try {
-          announce = await this.settleAccess(binding, gate, message, snapshots, live, generation, monitor);
-        } finally {
-          // The matching end is lifecycle-wide: drain and rescue failures cannot leak batching.
-          this.accessRescued = (this.accessRescued ?? 0) + gate.endBatch();
-        }
-        if (announce && generation === this.generation) {
-          await this.announceAccessChange(gate, binding);
-          await this.completeAccessReset(binding);
-        }
-      } finally {
-        this.accessRescued = null;
-      }
-    });
-    void this.accessSettled.catch((error: unknown) => {
-      if (generation === this.generation) {
-        this.setState('error');
-        void this.refreshStatus('error', error instanceof Error ? error.message : 'Could not preserve shared vault changes');
-      }
-    });
-  }
-
-  private async settleAccess(
-    binding: Binding,
-    gate: RoleGate,
-    message: string | undefined,
-    snapshots: Map<string, string>,
-    live: Set<string>,
-    generation: number,
-    monitor: AccessMonitor | null,
-  ): Promise<boolean> {
-    let failure: { error: unknown } | null = null;
-    try {
-      await monitor?.check('feed');
-    } catch (error) {
-      failure = { error };
-    } finally {
-      try {
-        await this.stopComponents();
-      } catch (error) {
-        failure ??= { error };
-      }
-      try {
-        await this.drainRetiredFiles();
-      } catch (error) {
-        failure ??= { error };
-      }
-    }
-    if (failure !== null) throw failure.error;
-    if (generation !== this.generation) return false;
-    if (message !== undefined && !binding.accessLossNotified) {
-      // Claim the notice before displaying it, independently of retryable rescue/trash.
-      // A failed write leaves it unclaimed so recovery can still notify once.
-      await this.store.setBinding({ ...binding, accessLossNotified: true });
-      binding.accessLossNotified = true;
-      if (generation !== this.generation) return false;
-      this.binding = { ...binding };
-      new Notice(message);
-    }
-    if (message !== undefined || gate.role() === 'viewer') {
-      this.accessRescued = (this.accessRescued ?? 0) + await this.rescueAccessEdits(gate, snapshots);
-    }
-    if (generation !== this.generation) return false;
-    if (message !== undefined) {
-      // The same trash routine as remote deletion; no permanent deletion or session change.
-      await trashSyncedEntries(gate.adapter, (await this.store.nodes())
-        .filter((node) => !gate.isRescuePath(node.path)));
-      if (generation !== this.generation) return false;
-      await this.store.clear();
-      const rescueFolder = gate.rescueFolder();
-      this.binding = null;
-      this.roleGate = null;
-      this.pendingDownloads.clear();
-      await this.refreshStatus('off');
-      this.onAccessLost(rescueFolder);
-      return false;
-    }
-    this.binding = { ...binding };
-    this.restoreAfterAccessChange = gate.role() === 'viewer';
-    await this.startNow(binding, generation);
-    if (generation !== this.generation || this.docs === null) return false;
-    await Promise.all([...live].map(async (id) => {
-      if ((await this.store.nodes()).some((node) => node.id === id && node.kind === 'note')) {
-        await this.docs?.attach(id, 'live');
-      }
-    }));
-    return generation === this.generation;
-  }
-
-  /** The single notice for a role change; removal and leave announce only through the access-lost notice. */
-  private async announceAccessChange(gate: RoleGate, binding: Binding): Promise<void> {
-    const count = this.accessRescued ?? 0;
-    const kept = count === 0 ? ''
-      : ` ${count} unsynced ${count === 1 ? 'change was' : 'changes were'} kept in ${gate.rescueFolder()}.`;
-    let message: string | null = null;
-    if (gate.role() === 'viewer') {
-      message = `${binding.vaultName} is now view-only for you.${kept}`;
-    } else if (count > 0) {
-      message = `${binding.vaultName}: changes made while it was view-only were kept in ${gate.rescueFolder()}.`;
-    }
-    if (message !== null && binding.accessNoticeClaimed !== true) {
-      // This claim is independent of the retryable accessReset recovery flag.
-      await this.store.setBinding({ ...binding, accessNoticeClaimed: true });
-      binding.accessNoticeClaimed = true;
-      this.binding = { ...binding };
-      new Notice(message);
-    }
-    this.accessRescued = 0;
-  }
-
-  private async completeAccessReset(binding: Binding): Promise<void> {
-    delete binding.accessReset;
-    delete binding.upgradeReset;
-    delete binding.accessNoticeClaimed;
-    await this.store.setBinding(binding);
-    this.binding = { ...binding };
-  }
-
-  /** everyCache: false after a viewer era, whose caches hold no refused local edits (R10). */
-  private async rescueAccessEdits(
-    gate: RoleGate,
-    snapshots = this.pendingAccessSnapshots,
-    everyCache = true,
-  ): Promise<number> {
-    // Rescues made here are counted by the gate, never announced one by one.
-    gate.beginBatch();
-    let count = 0;
-    try {
-      await this.rescueAccessEditsInner(gate, snapshots, everyCache);
-    } finally {
-      count = gate.endBatch();
-    }
-    return count;
-  }
-
-  private async rescueAccessEditsInner(
-    gate: RoleGate,
-    snapshots: Map<string, string>,
-    everyCache: boolean,
+  private async startRootRecord(
+    record: RootRecord,
+    bindingOverride?: Binding,
+    storeOverride?: LocalStore,
   ): Promise<void> {
-    const nodes = await this.store.nodes();
-    const queued = await this.store.queued();
-    const created = new Set(queued.filter((op) => op.type === 'create').map((op) => op.node_id));
-    const files = new Map((await this.store.fileStates()).map((file) => [file.nodeId, file]));
-    const byPath = new Map(nodes.map((node) => [node.path, node]));
-    for (const node of nodes) {
-      if (node.kind !== 'note' || gate.isRescuePath(node.path)) continue;
-      const cached = new Y.Doc();
-      const updates = await this.store.updates(node.id);
-      for (const update of updates) Y.applyUpdate(cached, update);
-      const text = snapshots.get(node.id) ?? cached.getText('content').toJSON();
-      cached.destroy();
-      // Legacy caches do not record server acknowledgements. Preserve their text
-      // conservatively before discarding CRDT edits that a later upgrade could replay.
-      if (!snapshots.has(node.id) && updates.length === 0) continue;
-      // A viewer's cache is server state; only text unlike sync's last disk write is unique.
-      if (!everyCache && node.syncedSha256 !== null
-        && await sha256Bytes(new TextEncoder().encode(text)) === node.syncedSha256) continue;
-      await gate.rescue(node.path, text);
-    }
-    for (const entry of await this.adapter.list()) {
-      if (entry.kind !== 'file' || gate.isRescuePath(entry.path)) continue;
-      const classification = classify(entry.path, entry.kind, this.adapter.configDir);
-      if (classification === 'excluded' || classification === 'not-synced') continue;
-      const node = byPath.get(entry.path);
-      const file = node === undefined ? undefined : files.get(node.id);
-      if (entry.size === 0 && (file?.status === 'placeholder' || file?.status === 'placeholder-pending')) continue;
-      const unchanged = node !== undefined && !created.has(node.id) && node.syncedSha256 !== null
-        && (node.kind === 'file'
-          ? file?.status === 'synced' && file.sha256 === node.syncedSha256
-            && file.mtime === entry.mtime && file.size === entry.size
-          : await sha256Bytes(await this.adapter.readBinary(entry.path)) === node.syncedSha256);
-      if (!unchanged) {
-        await gate.preserve(entry.path);
-      }
-    }
-    // Rescue is durable before any queue/cache is discarded. A clean read pass
-    // restores server text without merging previously refused local Yjs updates.
-    for (const node of nodes) if (node.kind === 'note') await this.store.deleteDoc(node.id);
-    await this.store.mutate({ dequeueOpIds: queued.map((op) => op.op_id),
-      deleteNodeIds: [...created], deletePendingHooks: await this.store.pendingHooks(),
-      putNodes: nodes.filter((node) => !created.has(node.id)).map((node) => {
-        const copy = { ...node, mtime: 0 };
-        delete copy.diskBaseline;
-        return copy;
-      }) });
-    for (const transfer of await this.store.transfers()) await this.store.deleteTransfer(transfer.nodeId);
-    for (const node of nodes) this.pendingAccessSnapshots.delete(node.id);
+    const existing = this.held.get(record.rootId);
+    if (existing !== undefined) await this.removeHeldRoot(existing, false);
+    const opened = storeOverride === undefined ? await this.storeFor(record)
+      : { store: storeOverride, owned: false };
+    const binding = bindingOverride ?? await this.bindingFor(record, opened.store);
+    const held = this.createHeld(record, opened.store, opened.owned, binding.serviceUrl);
+    await held.runtime.start(binding);
   }
 
-  private async startNow(
-    binding: Binding,
-    generation: number,
-    initial?: {
-      plan: BindingPlan;
-      onProgress: (progress: BindingProgress) => void;
-      beforeApply?: () => Promise<void>;
-      beforeCommit?: () => Promise<void>;
-    },
-  ): Promise<InitialBindResult> {
-    let committed = initial === undefined;
-    await this.stopComponents();
-    await this.drainRetiredFiles();
-    if (generation !== this.generation) return { committed, connected: false };
-    this.filesSummary = null;
-    this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
-    this.storageError = null;
-    this.filesStartError = null;
-    this.setStatus({
-      state: 'starting',
-      queued: 0,
-      notSynced: [],
-      pendingDocumentUpdates: 0,
-      documentFailures: [],
-      files: emptyFilesStatus(),
-      filesSummary: null,
+  private createHeld(
+    record: RootRecord,
+    store: LocalStore,
+    ownedStore: boolean,
+    serviceUrl: string,
+  ): HeldRoot {
+    const existing = this.held.get(record.rootId);
+    if (existing !== undefined) throw new Error(`Root is already running: ${record.rootId}`);
+    const hub = this.ensureHub(serviceUrl);
+    const runtime = new RootRuntime({
+      api: this.api,
+      store,
+      adapter: new PlacedRootAdapter(this.adapter, record, this.index),
+      feedHub: hub,
+      byteBudget: this.byteBudget,
+      docSocket: (url) => this.sharedDocSocket(url),
+      deviceName: this.deviceName,
+      deviceSessionId: this.deviceSessionId,
+      createThumbnailRenderer: this.createThumbnailRenderer,
+      ...(this.openNotes === undefined ? {} : { openNotes: this.rootOpenNotes(record.rootId) }),
+      createDocSocket: this.createDocSocket,
+      clock: this.clock,
+      ...(this.now === undefined ? {} : { now: this.now }),
+      ...(this.random === undefined ? {} : { random: this.random }),
+      isMobile: this.isMobile,
+      mobileDownloadMb: this.mobileDownloadMb,
+      onAccessLost: (rescueFolder) => {
+        const vaultFolder = rescueFolder === undefined ? undefined : this.toVault(record.rootId, rescueFolder);
+        this.onAccessLost(vaultFolder);
+        const current = this.held.get(record.rootId);
+        if (current !== undefined) void this.removeHeldRoot(current, true);
+      },
+      onRescueFolderReady: (path, nonce) => this.onRescueFolderReady(this.toVault(record.rootId, path), nonce),
     });
-    try {
-      const presence = new Presence(async () => (await this.api.people(binding.vaultId)).people,
-        isSharedBinding(binding) ? undefined : binding.userId);
-      this.presence = presence;
-      await presence.refresh();
-      if (generation !== this.generation) return { committed, connected: false };
-      const cachedNodes = new Map((await this.store.nodes()).map((node) => [node.id, node]));
-      if (generation !== this.generation) return { committed, connected: false };
-      const limits = {
-        maxFileBytes: DEFAULT_MAX_FILE_BYTES,
-        pieceBytes: DEFAULT_PIECE_BYTES,
-        mobileDownloadBytes: DEFAULT_MOBILE_DOWNLOAD_BYTES,
-      };
-      let tree!: TreeSync;
-      let treeReady = false;
-      let files!: FileManager;
-      let pendingCreates = 0;
-      let createsSettled: Promise<void> | null = null;
-      let finishCreates: () => void = () => undefined;
-      const nodes = () => treeReady ? tree.trackedNodes() : cachedNodes;
-      const roleGate = new RoleGate({
-        adapter: this.adapter, store: this.store, clock: this.clock,
-        notice: (message) => { new Notice(message); },
-        onRescueFolderReady: this.onRescueFolderReady,
-        tree: { trackedNodes: nodes, restore: async (node) => {
-          if (node.kind === 'note') await this.docs!.restoreSynced(node.id);
-          else await files.download(node.id);
-        } },
-      });
-      await roleGate.initialize(binding, initial === undefined);
-      this.roleGate = roleGate;
-      this.binding = binding;
-      roleGate.subscribe(() => { for (const listener of this.listeners) listener(); });
-      let accessReady = false;
-      let roleChangeGeneration: number | null = null;
-      const monitor = isSharedBinding(binding) ? new AccessMonitor({ binding, roleGate, api: this.api,
-        active: () => generation === this.generation,
-        roleChangeActive: () => roleChangeGeneration === this.generation && this.binding !== null
-          && this.binding.serviceUrl === binding.serviceUrl && this.binding.userId === binding.userId
-          && this.binding.vaultId === binding.vaultId,
-        persist: async () => { if (initial === undefined) await this.store.setBinding(binding); },
-        changed: () => {
-          if (!accessReady) return;
-          this.changeAccess(binding, roleGate);
-          roleChangeGeneration = this.generation;
-        },
-        lost: (message) => this.changeAccess(binding, roleGate, message),
-      }) : null;
-      this.accessMonitor = monitor;
-      const checkAccess = monitor === null ? {} : { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason) };
-      await monitor?.check('feed');
-      if (generation !== this.generation) return { committed, connected: false };
-      // An initial bind has no viewer era to preserve: its plan runs under the current role.
-      if (initial !== undefined) delete binding.upgradeReset;
-      if (binding.accessReset === true || binding.upgradeReset === true) {
-        const rescued = await this.rescueAccessEdits(roleGate, this.pendingAccessSnapshots, binding.accessReset === true);
-        if (this.accessRescued !== null) this.accessRescued += rescued;
-        // Started after an access change settled elsewhere (e.g. a restart): announce it here, once.
-        else if (roleGate.role() === 'viewer' || rescued > 0) {
-          this.accessRescued = rescued;
-          try {
-            await this.announceAccessChange(roleGate, binding);
-          } finally {
-            this.accessRescued = null;
-          }
-        }
-        this.restoreAfterAccessChange = true;
-        cachedNodes.clear();
-        for (const node of await this.store.nodes()) cachedNodes.set(node.id, node);
-      }
-      accessReady = true;
-      const adapter = isSharedBinding(binding) ? roleGate.adapter : this.adapter;
-      const byteBudget = new ByteBudget();
-      const thumbnails = new ThumbnailService({
-        byteBudget,
-        api: {
-          getContentThumbnail: (...args) => this.api.getContentThumbnail(...args),
-          getVersionThumbnail: (...args) => this.api.getVersionThumbnail(...args),
-          putContentThumbnail: async (...args) => {
-            if (roleGate.role() !== 'viewer') await this.api.putContentThumbnail(...args);
-          },
-          putVersionThumbnail: async (...args) => {
-            if (roleGate.role() !== 'viewer') await this.api.putVersionThumbnail(...args);
-          },
-        },
-        store: this.store,
-        renderer: this.createThumbnailRenderer(),
-        clock: this.clock,
-        nodes,
-        fileStates: () => this.store.fileStates(),
-        readBinary: (path) => adapter.readBinary(path),
-        stat: (path) => adapter.stat(path),
-      });
-      this.thumbnails = thumbnails;
-      type StorageInfo = Awaited<ReturnType<SyncEngineApi['storage']>>;
-      let cachedStorage: StorageInfo | null = null;
-      let filesStarted = false;
-      let storageInFlight: Promise<void> | null = null;
-      let storageForcePending = false;
-      let storageRetryTimer: unknown = null;
-      let storageRetryMs = INITIAL_STORAGE_RETRY_MS;
-      let storageStopped = false;
-      const clearStorageRetry = (): void => {
-        if (storageRetryTimer !== null) this.clock.clearTimeout(storageRetryTimer);
-        storageRetryTimer = null;
-      };
-      const scheduleStorageRetry = (): void => {
-        if (storageStopped || generation !== this.generation || storageRetryTimer !== null) return;
-        const delay = storageRetryMs;
-        storageRetryMs = Math.min(MAX_STORAGE_RETRY_MS, storageRetryMs * 2);
-        storageRetryTimer = this.clock.setTimeout(() => {
-          storageRetryTimer = null;
-          void refreshStorage();
-        }, delay);
-      };
-      const applyLimits = (info: StorageInfo): void => {
-        limits.maxFileBytes = info.max_file_bytes;
-        limits.pieceBytes = info.piece_bytes;
-        limits.mobileDownloadBytes = info.mobile_download_bytes;
-        this.maxFileBytes = info.max_file_bytes;
-      };
-      const refreshStorage = (force = false): Promise<void> => {
-        if (storageStopped || generation !== this.generation) return Promise.resolve();
-        if (force) clearStorageRetry();
-        if (storageInFlight !== null) {
-          if (force) storageForcePending = true;
-          return storageInFlight;
-        }
-        let runForcedRefresh = false;
-        let tracked!: Promise<void>;
-        tracked = (async () => {
-          try {
-            const info = await this.api.storage();
-            if (storageStopped || generation !== this.generation || this.files !== files) return;
-            applyLimits(info);
-            cachedStorage = info;
-            if (filesStarted) await files.refreshStorage();
-            if (storageStopped || generation !== this.generation || this.files !== files) return;
-            this.storageError = null;
-            storageRetryMs = INITIAL_STORAGE_RETRY_MS;
-            clearStorageRetry();
-          } catch (error: unknown) {
-            if (storageStopped || generation !== this.generation || this.files !== files) return;
-            const detail = error instanceof Error ? error.message : 'unknown error';
-            this.storageError = `Could not refresh attachment storage: ${detail}`;
-            scheduleStorageRetry();
-          } finally {
-            if (storageInFlight === tracked) {
-              storageInFlight = null;
-              runForcedRefresh = storageForcePending;
-              storageForcePending = false;
-            }
-          }
-          if (!storageStopped && generation === this.generation && this.files === files) {
-            await this.refreshStatus();
-          }
-          if (runForcedRefresh) await refreshStorage(true);
-        })();
-        storageInFlight = tracked;
-        return tracked;
-      };
-      this.refreshCurrentStorage = refreshStorage;
-      this.stopStorageRefresh = () => {
-        storageStopped = true;
-        clearStorageRetry();
-      };
-      const refreshStorageAfterCommit = (): void => {
-        void refreshStorage(true);
-      };
-      const filesApi: FilesApi = {
-        storage: async () => {
-          const info = cachedStorage ?? await this.api.storage();
-          cachedStorage = null;
-          applyLimits(info);
-          return info;
-        },
-        startUpload: async (vaultId, request) => {
-          const result = await this.api.startUpload(vaultId, request);
-          if (result.status === 'committed') refreshStorageAfterCommit();
-          return result;
-        },
-        cancelUpload: (uploadId) => this.api.cancelUpload(uploadId),
-        cancelUploadIntent: (intentId) => this.api.cancelUploadIntent(intentId),
-        putPiece: (uploadId, index, data, sha256) => this.api.putPiece(uploadId, index, data, sha256),
-        commitUpload: async (uploadId) => {
-          const result = await this.api.commitUpload(uploadId);
-          refreshStorageAfterCommit();
-          return result;
-        },
-        downloadRange: (nodeId, versionId, start, end) =>
-          this.api.downloadRange(nodeId, versionId, start, end),
-      };
-      files = new FileManager({
-        ...checkAccess,
-        roleGate,
-        byteBudget,
-        localCreatesPending: () => roleGate.role() === 'viewer' ? null : createsSettled,
-        api: filesApi,
-        store: this.store,
-        adapter,
-        nodes,
-        splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
-        recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
-        afterAnnounce: (nodeId, sha256, path, stat) => {
-          void thumbnails.afterAnnounce(nodeId, sha256, path, stat);
-        },
-        afterCommit: (nodeId, sha256, path) => { void thumbnails.afterCommit(nodeId, sha256, path); },
-        prefetchThumbnail: (nodeId, sha256) => thumbnails.prefetch(nodeId, sha256),
-        thumbnailSignal: (node) => thumbnails.notifyNode(node),
-        vaultId: binding.vaultId,
-        isMobile: this.isMobile,
-        downloadThreshold: () => effectiveMobileDownloadBytes(
-          this.mobileDownloadMb(),
-          limits.mobileDownloadBytes,
-          limits.maxFileBytes,
-        ),
-        maxFileBytes: () => limits.maxFileBytes,
-        pieceBytes: () => limits.pieceBytes,
-        onNotice: (notice) => new Notice(fileNoticeText(notice, limits.maxFileBytes)),
-        onStatus: () => {
-          if (generation === this.generation && this.files === files) {
-            void this.refreshStatus().catch(() => undefined);
-          }
-        },
-        clock: this.clock,
-      });
-      this.files = files;
-      this.localFilesStatus = emptyFilesStatus();
-      if (initial === undefined) this.localFilesStatus = await files.hydrateStatus();
-      if (generation !== this.generation) return { committed, connected: false };
-      await this.refreshStatus();
-      const capabilities = await this.api.capabilities();
-      if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
-      if (generation !== this.generation) return { committed, connected: false };
-      // Seed ownership before DocManager's startup microtask can ingest changed disk files.
-      if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
-      if (generation !== this.generation) return { committed, connected: false };
-      const docs = new DocManager({
-        ...checkAccess,
-        roleGate,
-        api: this.api,
-        store: this.store,
-        adapter,
-        syncUrl: capabilities.sync.url,
-        createSocket: this.createDocSocket,
-        now: this.now,
-        onStatusChange: () => {
-          if (generation === this.generation) {
-            void this.refreshStatus(this.transportState()).catch(() => undefined);
-          }
-        },
-        onAwarenessChange: (nodeId) => {
-          if (generation !== this.generation) return;
-          for (const listener of this.awarenessListeners) listener(nodeId);
-        },
-      });
-      // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
-      docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
-      tree = new TreeSync({
-        ...checkAccess,
-        roleGate,
-        api: this.api,
-        store: this.store,
-        adapter,
-        vaultId: binding.vaultId,
-        deviceName: this.deviceName,
-        docs,
-        files,
-        maxFileBytes: () => limits.maxFileBytes,
-      });
-      this.docs = docs;
-      this.tree = tree;
-      this.files = files;
-      await refreshStorage();
-      if (generation !== this.generation) return { committed, connected: false };
-      await tree.start();
-      if (generation !== this.generation) return { committed, connected: false };
-      treeReady = true;
-      if (this.restoreAfterAccessChange) {
-        await tree.relist();
-        for (const node of tree.trackedNodes().values()) {
-          if (node.kind === 'note') await docs.restoreSynced(node.id);
-          else if (node.kind === 'file' && !await adapter.pathExists(node.path)) await files.download(node.id);
-        }
-        this.restoreAfterAccessChange = false;
-        // A live transition announces first, then clears the reset and its notice claim.
-        // Restart recovery has no outer batch and can finish the reset here.
-        if (initial === undefined && this.accessRescued === null) await this.completeAccessReset(binding);
-      }
-      await files.recoverPlaceholderRenames(async (change) => {
-        if (await roleGate.admit(change) === 'pass') await tree.onLocalChange(change);
-      });
-      if (generation !== this.generation) return { committed, connected: false };
-      if (initial !== undefined) {
-        for await (const progress of applyBinding(initial.plan, {
-          tree,
-          docs,
-          adapter,
-          store: this.store,
-          deviceName: this.deviceName,
-          ...(initial.beforeApply === undefined ? {} : { beforeApply: initial.beforeApply }),
-        })) {
-          if (generation !== this.generation) return { committed, connected: false };
-          initial.onProgress(progress);
-        }
-      }
-
-      this.offVault = adapter.onChange((change) => {
-        if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return;
-        const creating = change.type === 'create';
-        if (creating && pendingCreates++ === 0) {
-          createsSettled = new Promise<void>((resolve) => { finishCreates = resolve; });
-        }
-        const changing = this.queueChange(async () => {
-          const activeTree = this.tree;
-          const activeDocs = this.docs;
-          const activeFiles = this.files;
-          if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
-          if (await roleGate.admit(change) === 'handled') return;
-          const trackedFile = [...activeTree.trackedNodes().values()]
-            .find((node) => node.kind === 'file' && node.path === change.path);
-          let treeChanged = false;
-          if (change.type === 'modify') {
-            const nodeId = await this.noteIdAtPath(change.path);
-            if (nodeId !== null) await activeDocs.ingestDisk(nodeId, await adapter.readText(change.path));
-            else if (trackedFile !== undefined) await activeFiles.localChanged(trackedFile.id);
-            else {
-              await activeTree.onLocalChange(change);
-              treeChanged = true;
-            }
-          } else if (change.type === 'create' && trackedFile !== undefined) {
-            await activeFiles.localChanged(trackedFile.id);
-          } else {
-            await activeTree.onLocalChange(change);
-            treeChanged = true;
-          }
-          if (treeChanged) this.notifyNodes();
-          await this.reconcileOpenNotes();
-          await this.refreshStatus();
-        });
-        if (creating) {
-          const finished = () => {
-            if (--pendingCreates === 0) { createsSettled = null; finishCreates(); }
-          };
-          void changing.then(finished, finished);
-        }
-      });
-      if (this.openNotes !== undefined) {
-        this.offOpenNotes = this.openNotes.onChange(() => {
-          void this.queueChange(async () => {
-            await this.reconcileOpenNotes();
-            await this.refreshStatus();
-          });
-        });
-        await this.reconcileOpenNotes(true);
-      }
-
-      let filesStart: Promise<void> | null = null;
-      let filesStartStopped = false;
-      let filesStartReady = false;
-      let filesStartRetry: unknown = null;
-      let filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
-      const filesStartActive = (): boolean => !filesStartStopped && generation === this.generation &&
-        this.files === files && this.feed?.status !== 'signed-out';
-      const clearFilesStartRetry = (): void => {
-        if (filesStartRetry !== null) this.clock.clearTimeout(filesStartRetry);
-        filesStartRetry = null;
-      };
-      const initializeFiles = (force = false): Promise<void> => {
-        if (!filesStartActive()) return Promise.resolve();
-        if (filesStart !== null) return filesStart;
-        if (force) clearFilesStartRetry();
-        if (filesStartRetry !== null) return Promise.resolve();
-        filesStart = (async () => {
-          try {
-            const firstReconciliation = await this.store.filesReconciledAt() === null;
-            if (!filesStartActive()) return;
-            if (firstReconciliation) {
-              await tree.relist();
-              if (!filesStartActive()) return;
-              this.notifyNodes();
-            }
-            if (roleGate.role() === 'viewer') {
-              const tracked = new Set([...tree.trackedNodes().values()].map((node) => node.path));
-              for (const entry of await adapter.list()) {
-                if (entry.kind === 'file' && !tracked.has(entry.path)) {
-                  await roleGate.admit({ type: 'create', path: entry.path, kind: 'file' });
-                }
-              }
-            }
-            const adopted = await tree.adoptUntrackedFiles();
-            if (!filesStartActive()) return;
-            if (cachedStorage !== null) await files.refreshStorage();
-            if (!filesStartActive()) return;
-            if (firstReconciliation) {
-              await this.store.setFilesReconciledAt(this.now());
-              if (!filesStartActive()) return;
-              this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} queued, ${adopted.copies} kept beside`;
-            }
-            // Tree reconciliation completes before activation; transfers remain background work.
-            filesStarted = true;
-            this.localFilesStatus = null;
-            void files.start().then(() => {
-              if (filesStartActive() && this.thumbnails === thumbnails) {
-                if (roleGate.role() !== 'viewer') thumbnails.startBackfill();
-                this.retryPendingDownloads();
-              }
-            }).catch(() => undefined);
-            this.filesStartError = null;
-            filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
-            await this.refreshStatus(this.transportState());
-          } catch (error: unknown) {
-            if (!filesStartActive()) return;
-            filesStart = null;
-            const detail = error instanceof Error ? error.message : 'unknown error';
-            this.filesStartError = `Could not initialize attachments: ${detail}`;
-            const delay = filesStartRetryMs;
-            filesStartRetryMs = Math.min(MAX_STORAGE_RETRY_MS, filesStartRetryMs * 2);
-            filesStartRetry = this.clock.setTimeout(() => {
-              filesStartRetry = null;
-              void this.queueChange(() => initializeFiles()).catch(() => undefined);
-            }, delay);
-            await this.refreshStatus();
-          } finally {
-            // An interrupted relist (for example, sign-out during the snapshot)
-            // also needs a fresh attempt when this binding resumes.
-            if (!filesStarted) filesStart = null;
-          }
-        })();
-        return filesStart;
-      };
-      this.retryFilesStart = () => this.queueChange(async () => {
-        if (filesStartReady) await initializeFiles(true);
-      });
-      this.stopFilesStart = () => {
-        filesStartStopped = true;
-        clearFilesStartRetry();
-      };
-      const feed = new FeedClient({
-        ...checkAccess,
-        api: this.api,
-        store: this.store,
-        vaultId: binding.vaultId,
-        wsUrl: feedUrl(binding.serviceUrl, binding.vaultId),
-        openSocket: this.openFeedSocket,
-        onEvents: async (events, reset, cursor) => {
-          await this.queueChange(async () => {
-            if (generation !== this.generation || this.tree !== tree) return;
-            await tree.applyRemotePage(events, reset, cursor);
-            if (reset || events.some((event) => event.kind === 'node.upsert' || event.kind === 'node.removed')) {
-              this.notifyNodes();
-            }
-            await this.reconcileOpenNotes();
-            await this.refreshStatus();
-          });
-        },
-        now: this.now,
-        ...(this.random === undefined ? {} : { random: this.random }),
-        onStatus: (status) => this.feedStatus(status),
-        onCaughtUp: () => {
-          if (this.feedRecoveryState(generation, feed) === null) return;
-          void this.queueChange(async () => {
-            if (this.feedRecoveryState(generation, feed) === null) return;
-            filesStartReady = true;
-            await initializeFiles();
-            if (this.feedRecoveryState(generation, feed) === null) return;
-            this.acceptingWork = true;
-            this.retryPendingDownloads();
-            await this.refreshFeedStatus(generation, feed);
-          });
-        },
-      });
-      this.feed = feed;
-      if (generation !== this.generation) return { committed, connected: false };
-      if (initial !== undefined) {
-        // Persistence is the binding commit boundary. Everything that can still fail after
-        // this point is owned by FeedClient, which keeps its catch-up backoff alive.
-        await initial.beforeCommit?.();
-        if (generation !== this.generation) return { committed, connected: false };
-        await this.store.setBinding(binding);
-        committed = true;
-        if (generation !== this.generation) return { committed, connected: false };
-      }
-      feed.start();
-      await feed.catchUp();
-      if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
-      filesStartReady = true;
-      await initializeFiles();
-      if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
-      this.acceptingWork = true;
-      this.retryPendingDownloads();
-      // Status may already be live from the socket; editor hosts still need the readiness transition.
-      for (const listener of this.listeners) listener();
-      const connected = await this.refreshFeedStatus(generation, feed);
-      return { committed, connected };
-    } catch (error) {
-      if (generation !== this.generation) return { committed, connected: false };
-      const message = error instanceof Error ? error.message : 'Note synchronization failed';
-      const state = error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
-        ? 'offline'
-        : error instanceof SyncApiError && error.kind === 'auth' ? 'signed-out' : 'error';
-      if (initial !== undefined && committed) {
-        // FeedClient has already scheduled its catch-up retry. Keep the durable binding and
-        // initialized tree/doc components available while startup recovers in the background.
-        this.acceptingWork = this.docs !== null && this.tree !== null;
-        await this.refreshStatus(state, message);
-        return { committed: true, connected: false };
-      }
-      if (initial !== undefined) this.binding = null;
-      this.acceptingWork = false;
-      await this.stopComponents(state === 'offline' && initial === undefined && this.localFilesStatus !== null);
-      await this.refreshStatus(state, message);
-      throw error;
-    }
+    const held: HeldRoot = {
+      record,
+      runtime,
+      store,
+      ownedStore,
+      offStatus: runtime.subscribe(() => this.emitStatus()),
+      offNodes: runtime.subscribeNodes(() => {
+        for (const listener of this.nodeListeners) listener();
+      }),
+      offAwareness: runtime.subscribeAwareness((nodeId) => {
+        for (const listener of this.awarenessListeners) listener(nodeId);
+      }),
+    };
+    this.held.set(record.rootId, held);
+    this.editorBindingToken = {};
+    return held;
   }
 
-  private async stopComponents(keepLocalAttachments = false): Promise<void> {
-    this.acceptingWork = false;
-    this.quiesceComponents(keepLocalAttachments);
-    const docs = this.docs;
-    const disposing = docs?.dispose() ?? Promise.resolve();
-    this.feed = null;
-    this.tree = null;
-    if (!keepLocalAttachments) {
-      this.files = null;
-      this.thumbnails = null;
-      this.localFilesStatus = null;
-    }
-    await this.changeTail;
-    this.docs = null;
-    await disposing;
-    // Cancelled handlers never reached admission; preservation still runs. Provenance
-    // is durable, so a failed move is retried when the next gate initializes.
-    await this.roleGate?.drain().catch(() => undefined);
-    this.roleGate?.dispose();
-    this.workspaceLive.clear();
-    this.explicitLive.clear();
+  private async removeHeldRoot(held: HeldRoot, removeRecord: boolean): Promise<void> {
+    if (this.held.get(held.record.rootId) !== held) return;
+    this.held.delete(held.record.rootId);
+    held.offStatus(); held.offNodes(); held.offAwareness();
+    await held.runtime.stop();
+    if (held.ownedStore) held.store.close();
+    if (removeRecord) await this.deleteRootStorage(held.record);
+    this.editorBindingToken = {};
+    this.emitStatus();
   }
 
-  /** Stops producers synchronously; their already-running work is drained by stopComponents. */
-  private quiesceComponents(keepLocalAttachments = false): void {
-    this.presence?.dispose();
-    this.presence = null;
-    this.clearIncomingProgress();
-    this.stopFilesStart?.();
-    this.stopFilesStart = null;
-    this.retryFilesStart = null;
-    this.stopStorageRefresh?.();
-    this.stopStorageRefresh = null;
-    this.refreshCurrentStorage = null;
-    this.offVault?.();
-    this.offVault = null;
-    this.offOpenNotes?.();
-    this.offOpenNotes = null;
-    this.feed?.stop();
-    this.tree?.dispose();
-    if (!keepLocalAttachments) {
-      if (this.files !== null) {
-        this.retiredFiles.add(this.files);
-        this.files.dispose();
+  private async deleteRootStorage(record: RootRecord): Promise<void> {
+    this.records.delete(record.rootId);
+    await this.registry?.deleteRoot(record.rootId);
+    await this.deleteStore?.(record.storeName);
+    await this.refreshIndex();
+  }
+
+  private async storeFor(record: RootRecord): Promise<{ store: LocalStore; owned: boolean }> {
+    if (this.compatibilityStore !== undefined && this.held.size === 0) {
+      return { store: this.compatibilityStore, owned: false };
+    }
+    if (this.openStore === undefined) throw new Error(`No local-store opener for root ${record.rootId}`);
+    return { store: await this.openStore(record.storeName), owned: true };
+  }
+
+  private async bindingFor(record: RootRecord, store: LocalStore): Promise<Binding> {
+    const saved = await store.getBinding() ?? await store.getPendingBinding();
+    if (saved !== null) {
+      if (saved.vaultId !== record.rootId) throw new Error('Root registry and local store disagree');
+      if (this.accountUserId !== undefined && saved.userId !== this.accountUserId) {
+        throw new Error('Root belongs to another account');
       }
-      this.thumbnails?.dispose();
-      this.thumbnails = null;
-      this.localFilesStatus = null;
+      return { ...saved, vaultName: record.name, role: record.role, ownerName: record.ownerName };
     }
-    // dispose() marks the manager first and synchronously rejects network waits.
-    void this.docs?.dispose();
+    if (this.serviceUrl === undefined || this.accountUserId === undefined) {
+      throw new Error('Root local store has no binding');
+    }
+    return {
+      serviceUrl: this.serviceUrl,
+      vaultId: record.rootId,
+      vaultName: record.name,
+      userId: this.accountUserId,
+      boundAt: Date.now(),
+      role: record.role,
+      ownerName: record.ownerName,
+    };
   }
 
-  private queueChange(task: () => Promise<void>): Promise<void> {
-    const run = this.changeTail.then(task);
-    this.changeTail = run.catch(async (error: unknown) => {
-      const message = error instanceof Error ? error.message : 'Note synchronization failed';
-      await this.refreshStatus('error', message);
+  private ensureHub(serviceUrl: string): FeedHub {
+    if (this.hub !== null) {
+      if (this.hubServiceUrl !== serviceIdentity(serviceUrl)) {
+        throw new Error('All running roots must use the same sync service');
+      }
+      return this.hub;
+    }
+    const hub = new FeedHub({
+      api: this.api,
+      wsUrl: feedHubUrl(serviceUrl),
+      openSocket: this.openFeedSocket,
+      ...(this.random === undefined ? {} : { random: this.random }),
     });
-    return run;
+    this.hub = hub;
+    this.hubServiceUrl = serviceIdentity(serviceUrl);
+    this.offRevoked = hub.onRevoked((rootId) => {
+      void this.held.get(rootId)?.runtime.checkAccess('kick');
+    });
+    return hub;
   }
 
-  private async reconcileOpenNotes(attachExisting = false): Promise<void> {
-    const source = this.openNotes;
-    const docs = this.docs;
-    if (source === undefined || docs === null) return;
-    const next = await this.resolveOpenNotes();
-    const previous = this.workspaceLive;
-    this.workspaceLive = next;
-    for (const nodeId of previous) {
-      if (!next.has(nodeId) && !this.explicitLive.has(nodeId)) docs.detach(nodeId);
+  private sharedDocSocket(url: string): HocuspocusProviderWebsocket {
+    if (this.docSocket !== null && this.docSocket.configuration.providerMap.size === 0
+      && !this.docSocket.shouldConnect) {
+      this.docSocket.destroy();
+      this.docSocket = null;
+      this.docSocketUrl = null;
     }
-    await Promise.all([...next].filter((nodeId) => attachExisting || !previous.has(nodeId))
-      .map((nodeId) => docs.attach(nodeId, 'live').then(() => undefined)));
+    if (this.docSocket !== null) {
+      if (this.docSocketUrl !== url) throw new Error('All roots must use the same document service');
+      return this.docSocket;
+    }
+    this.docSocket = this.createDocSocket(url);
+    this.docSocketUrl = url;
+    return this.docSocket;
   }
 
-  private async resolveOpenNotes(): Promise<Set<string>> {
-    const source = this.openNotes;
-    if (source === undefined) return new Set();
-    const nodes = await this.store.nodes();
-    const index = new PathIndex(nodes.map((node) => [node.id, node.path] as const));
-    const noteIds = new Set(nodes.filter((node) => node.kind === 'note').map((node) => node.id));
-    return new Set(source.current().flatMap((path) => {
-      const nodeId = index.byPath(path);
-      return nodeId !== null && noteIds.has(nodeId) ? [nodeId] : [];
+  private rootOpenNotes(rootId: string): OpenNotesSource {
+    const source = this.openNotes!;
+    return {
+      current: () => source.current().flatMap((path) => {
+        const resolved = this.index.resolve(path);
+        return resolved?.rootId === rootId ? [resolved.rel] : [];
+      }),
+      onChange: (listener) => source.onChange(listener),
+    };
+  }
+
+  private ensureVaultListener(): void {
+    if (this.offVault !== null) return;
+    this.offVault = this.adapter.onChange((change) => {
+      // Classification and root admission start synchronously, preserving the old listener's
+      // teardown guarantee; each runtime still serializes its own work.
+      const run = this.routeVaultChange(change);
+      this.changeTail = Promise.allSettled([this.changeTail, run]).then(() => undefined);
+    });
+  }
+
+  private async routeVaultChange(change: Parameters<typeof routeChange>[0]): Promise<void> {
+    for (const routed of routeChange(change, this.index, this.receipts)) {
+      if (routed.type === 'root' || routed.type === 'into') {
+        await this.held.get(routed.rootId)?.runtime.handleChange(routed.change);
+      } else if (routed.type === 'moveBack') {
+        this.receipts.record(routed.from, routed.to);
+        await this.adapter.rename(routed.from, routed.to);
+        new Notice(`Moved ‘${fileName(routed.to)}’ back to ‘${routed.rootName}’.`);
+      } else if (routed.type === 'placement') {
+        const record = this.records.get(routed.rootId);
+        if (record !== undefined) {
+          const updated = { ...record, path: routed.to };
+          this.records.set(routed.rootId, updated);
+          await this.registry?.putRoot(updated);
+          await this.refreshIndex();
+        }
+      } else if (routed.type === 'topDeleted') {
+        const record = this.records.get(routed.rootId);
+        if (record?.role !== 'owner') await this.stopRoot(routed.rootId, 'left');
+      }
+    }
+  }
+
+  private async refreshIndex(): Promise<void> {
+    const localItems = new Map<string, readonly string[]>();
+    await Promise.all([...this.records.keys()].map(async (rootId) => {
+      localItems.set(rootId, await this.registry?.localItems(rootId) ?? []);
     }));
+    this.index = new PlacementIndex([...this.records.values()], localItems, this.adapter.configDir);
   }
 
-  private async noteIdAtPath(path: string): Promise<string | null> {
-    const nodes = await this.store.nodes();
-    const index = new PathIndex(nodes.map((node) => [node.id, node.path] as const));
-    const nodeId = index.byPath(path);
-    return nodeId !== null && nodes.some((node) => node.id === nodeId && node.kind === 'note') ? nodeId : null;
+  private translateStatus(rootId: string, status: SyncStatus): SyncStatus {
+    const path = (relative: string): string => this.toVault(rootId, relative);
+    return {
+      ...status,
+      notSynced: status.notSynced.map(path),
+      documentFailures: status.documentFailures.map((failure) => ({ ...failure, path: path(failure.path) })),
+      files: {
+        ...status.files,
+        transfer: status.files.transfer === null ? null : { ...status.files.transfer, path: path(status.files.transfer.path) },
+        placeholders: status.files.placeholders.map((file) => ({ ...file, path: path(file.path) })),
+        incoming: status.files.incoming.map((file) => ({ ...file, path: path(file.path) })),
+        tooLarge: status.files.tooLarge.map(path),
+        quotaBlocked: status.files.quotaBlocked === null ? null : {
+          ...status.files.quotaBlocked,
+          ...(status.files.quotaBlocked.path === undefined ? {} : { path: path(status.files.quotaBlocked.path) }),
+        },
+      },
+    };
   }
 
-  private releaseExplicit(nodeId: string, detach: boolean): void {
-    const count = this.explicitLive.get(nodeId) ?? 0;
-    if (count <= 1) this.explicitLive.delete(nodeId);
-    else this.explicitLive.set(nodeId, count - 1);
-    if (detach && !this.explicitLive.has(nodeId) && !this.workspaceLive.has(nodeId)) this.docs?.detach(nodeId);
+  private toVault(rootId: string, relative: string): string {
+    try { return this.index.toVault(rootId, relative); }
+    catch { return relative; }
   }
 
-  private feedStatus(status: FeedClientStatus): void {
-    if (status === 'connected') {
-      void this.presence?.refresh();
-      this.setState('live');
-      if (this.acceptingWork) void this.refreshCurrentStorage?.(true);
-      void this.retryFilesStart?.().catch(() => undefined);
-    }
-    else if (status === 'offline') this.setState('offline');
-    else if (status === 'signed-out') {
-      this.acceptingWork = false;
-      this.setState('signed-out');
-    }
+  private firstRuntime(): RootRuntime | null {
+    return this.held.values().next().value?.runtime ?? null;
   }
 
-  private feedRecoveryState(
-    generation: number,
-    feed: FeedClient,
-  ): Extract<SyncStatus['state'], 'live' | 'offline'> | null {
-    if (generation !== this.generation || this.feed !== feed
-      || this.status.state === 'off' || this.status.state === 'signed-out') return null;
-    if (feed.status === 'offline') return 'offline';
-    return feed.status === 'connecting' || feed.status === 'connected' ? 'live' : null;
+  private runtimeForNodeNow(nodeId: string): RootRuntime | null {
+    for (const { runtime } of this.held.values()) if (runtime.containsNodeNow(nodeId)) return runtime;
+    return null;
   }
 
-  private async refreshFeedStatus(generation: number, feed: FeedClient): Promise<boolean> {
-    const state = this.feedRecoveryState(generation, feed);
-    if (state === null) return false;
-    await this.refreshStatus(state);
-    return true;
+  private async runtimeForNode(nodeId: string): Promise<RootRuntime | null> {
+    const current = this.runtimeForNodeNow(nodeId);
+    if (current !== null) return current;
+    for (const { runtime } of this.held.values()) if (await runtime.containsNode(nodeId)) return runtime;
+    return null;
   }
 
-  private setState(state: SyncStatus['state']): void {
-    void this.refreshStatus(state).catch(() => undefined);
+  private async requiredRuntimeForNode(nodeId: string): Promise<RootRuntime> {
+    const runtime = await this.runtimeForNode(nodeId);
+    if (runtime === null) throw new Error(this.idleState === 'signed-out'
+      ? 'Sync engine is not running' : 'Node is not held by this sync engine');
+    return runtime;
   }
 
-  private async refreshStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
-    const [queued, unsyncable, nodes] = await Promise.all([
-      this.store.queued(),
-      this.store.unsyncable(),
-      this.store.nodes(),
-    ]);
-    const paths = new Map(nodes.map((node) => [node.id, node.path]));
-    const documents = this.docs?.getStatusSummary() ?? { failures: [], pendingUpdates: 0 };
-    const documentFailures = documents.failures.map((failure) => ({
-      ...failure,
-      path: paths.get(failure.nodeId) ?? failure.nodeId,
-    }));
-    const documentError = documentFailures.length === 0
-      ? undefined
-      : `${documentFailures.length} note${documentFailures.length === 1 ? '' : 's'} need attention`;
-    const statusError = lastError ?? documentError ?? this.filesStartError ?? this.storageError ?? undefined;
-    const requestedState = state ?? this.status.state;
-    const initializationFailed = this.filesStartError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
-    await this.refreshLocalFiles();
-    const managerFiles = this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus();
-    const tooLarge = new Set(managerFiles.tooLarge);
-    for (const record of unsyncable) {
-      if (record.reason === 'too-large') tooLarge.add(record.path);
-    }
-    this.setStatus({
-      state: documentFailures.length > 0 || initializationFailed ? 'error' : requestedState,
-      queued: queued.length,
-      notSynced: unsyncable.map((record) => record.path).sort(),
-      pendingDocumentUpdates: documents.pendingUpdates,
-      documentFailures,
-      files: { ...managerFiles, tooLarge: [...tooLarge].sort(), maxFileBytes: this.maxFileBytes },
-      filesSummary: this.filesSummary,
-      ...(statusError === undefined ? {} : { lastError: statusError }),
-    });
-  }
-
-  private transportState(): SyncStatus['state'] {
-    if (this.feed?.status === 'connected' || this.feed?.status === 'connecting') return 'live';
-    if (this.feed?.status === 'offline') return 'offline';
-    if (this.feed?.status === 'signed-out') return 'signed-out';
-    return this.status.state === 'error' && this.status.documentFailures.length > 0
-      ? 'live'
-      : this.status.state;
-  }
-
-  private setStatus(status: SyncStatus): void {
-    this.trackIncomingProgress(status.files.incoming);
-    const same = this.status.state === status.state
-      && this.status.queued === status.queued
-      && this.status.lastError === status.lastError
-      && this.status.pendingDocumentUpdates === status.pendingDocumentUpdates
-      && this.status.filesSummary === status.filesSummary
-      && sameFilesStatus(this.status.files, status.files)
-      && this.status.notSynced.length === status.notSynced.length
-      && this.status.notSynced.every((path, index) => path === status.notSynced[index])
-      && this.status.documentFailures.length === status.documentFailures.length
-      && this.status.documentFailures.every((failure, index) => {
-        const next = status.documentFailures[index];
-        return next !== undefined && failure.nodeId === next.nodeId && failure.path === next.path
-          && failure.kind === next.kind && failure.error === next.error;
-      });
-    if (same) return;
-    this.status = status;
+  private emitStatus(): void {
     for (const listener of this.listeners) listener();
-  }
-
-  private trackIncomingProgress(incoming: FilesStatus['incoming']): void {
-    const active = new Set<string>();
-    for (const file of incoming) {
-      active.add(file.nodeId);
-      const previous = this.incomingProgress.get(file.nodeId);
-      if (previous?.sha256 === file.sha256 && previous.received === file.received) continue;
-      if (previous !== undefined) this.clock.clearTimeout(previous.timer);
-      const observed = {
-        sha256: file.sha256,
-        received: file.received,
-        changedAt: this.clock.now(),
-        timer: undefined as unknown,
-      };
-      observed.timer = this.clock.setTimeout(() => {
-        if (this.incomingProgress.get(file.nodeId) !== observed) return;
-        const current = this.status.files.incoming.find((candidate) => candidate.nodeId === file.nodeId);
-        if (current?.sha256 !== observed.sha256 || current.received !== observed.received) return;
-        for (const listener of this.listeners) listener();
-      }, STALLED_MS);
-      this.incomingProgress.set(file.nodeId, observed);
-    }
-    for (const [nodeId, observed] of this.incomingProgress) {
-      if (active.has(nodeId)) continue;
-      this.clock.clearTimeout(observed.timer);
-      this.incomingProgress.delete(nodeId);
-    }
-  }
-
-  private clearIncomingProgress(): void {
-    for (const observed of this.incomingProgress.values()) this.clock.clearTimeout(observed.timer);
-    this.incomingProgress.clear();
-  }
-
-  private notifyNodes(): void {
-    for (const listener of this.nodeListeners) listener();
-  }
-
-  private enqueueLifecycle<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.lifecycleTail.then(task);
-    this.lifecycleTail = run.then(() => undefined, () => undefined);
-    return run;
   }
 }
 
-function feedUrl(serviceUrl: string, vaultId: string): string {
+function rootRecord(binding: Binding, storeName: string, state: RootRecord['state'] = 'active'): RootRecord {
+  return {
+    rootId: binding.vaultId,
+    name: binding.vaultName,
+    kind: 'folder',
+    role: binding.role ?? 'owner',
+    ownerName: binding.ownerName ?? '',
+    storeName,
+    path: '',
+    state,
+  };
+}
+
+function aggregateStatus(statuses: SyncStatus[]): SyncStatus {
+  if (statuses.length === 0) return emptySyncStatus();
+  const stateOrder: SyncStatus['state'][] = ['error', 'signed-out', 'starting', 'live', 'offline', 'off'];
+  const state = stateOrder.find((candidate) => statuses.some((status) => status.state === candidate)) ?? 'off';
+  const transfers = statuses.flatMap((status) => status.files.transfer === null ? [] : [status.files.transfer]);
+  return {
+    state,
+    queued: statuses.reduce((total, status) => total + status.queued, 0),
+    notSynced: statuses.flatMap((status) => status.notSynced).sort(),
+    pendingDocumentUpdates: statuses.reduce((total, status) => total + status.pendingDocumentUpdates, 0),
+    documentFailures: statuses.flatMap((status) => status.documentFailures),
+    files: {
+      transfer: transfers[0] ?? null,
+      queued: statuses.reduce((total, status) => total + status.files.queued, 0),
+      placeholders: statuses.flatMap((status) => status.files.placeholders),
+      incoming: statuses.flatMap((status) => status.files.incoming),
+      tooLarge: statuses.flatMap((status) => status.files.tooLarge).sort(),
+      storage: statuses.map((status) => status.files.storage).find((storage) => storage !== null) ?? null,
+      quotaBlocked: statuses.map((status) => status.files.quotaBlocked).find((blocked) => blocked !== null) ?? null,
+      maxFileBytes: Math.max(...statuses.map((status) => status.files.maxFileBytes)),
+    },
+    filesSummary: statuses.map((status) => status.filesSummary).find((summary) => summary !== null) ?? null,
+    ...(statuses.find((status) => status.lastError !== undefined)?.lastError === undefined ? {} : {
+      lastError: statuses.find((status) => status.lastError !== undefined)!.lastError!,
+    }),
+  };
+}
+
+function emptySyncStatus(): SyncStatus {
+  return {
+    state: 'off',
+    queued: 0,
+    notSynced: [],
+    pendingDocumentUpdates: 0,
+    documentFailures: [],
+    files: {
+      transfer: null,
+      queued: 0,
+      placeholders: [],
+      incoming: [],
+      tooLarge: [],
+      storage: null,
+      quotaBlocked: null,
+      maxFileBytes: 268_435_456,
+    },
+    filesSummary: null,
+  };
+}
+
+function feedHubUrl(serviceUrl: string): string {
   const url = new URL(serviceUrl);
   if (url.protocol === 'https:') url.protocol = 'wss:';
   else if (url.protocol === 'http:') url.protocol = 'ws:';
   else throw new Error('The sync service URL must use HTTP or HTTPS');
   const root = url.pathname.replace(/\/+$/, '');
-  url.pathname = `${root}/v2/vaults/${encodeURIComponent(vaultId)}/feed/ws`;
+  url.pathname = `${root}/v2/feed/ws`;
   url.search = '';
   url.hash = '';
   return url.toString();
 }
 
-function emptyFilesStatus(): EngineFilesStatus {
-  return {
-    transfer: null,
-    queued: 0,
-    placeholders: [],
-    incoming: [],
-    tooLarge: [],
-    storage: null,
-    quotaBlocked: null,
-    maxFileBytes: DEFAULT_MAX_FILE_BYTES,
-  };
-}
-
-function cloneFilesStatus(status: EngineFilesStatus): EngineFilesStatus {
-  return {
-    ...status,
-    transfer: status.transfer === null ? null : { ...status.transfer },
-    placeholders: status.placeholders.map((file) => ({ ...file })),
-    incoming: status.incoming.map((file) => ({ ...file })),
-    tooLarge: [...status.tooLarge],
-    storage: status.storage === null ? null : { ...status.storage },
-    quotaBlocked: status.quotaBlocked === null ? null : { ...status.quotaBlocked },
-  };
-}
-
-function sameFilesStatus(left: EngineFilesStatus, right: EngineFilesStatus): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
-}
-
-export function fileNoticeText(notice: FileNotice, maxFileBytes: number): string {
-  const name = fileName(notice.path);
-  if (notice.kind === 'replaced') {
-    return `${name}: your version replaced a newer one from ${notice.deviceName ?? 'another device'}. Theirs is in the file's history.`;
-  }
-  if (notice.kind === 'quota') {
-    const owner = notice.owner === 'you' ? 'your' : `${notice.owner}'s`;
-    return `${name} was not uploaded: ${owner} storage is full (${formatBytes(notice.usedBytes)} of ${formatBytes(notice.quotaBytes)}).`;
-  }
-  return `${name} is over ${formatBytes(maxFileBytes)} and will not sync.`;
+function serviceIdentity(serviceUrl: string): string {
+  const url = new URL(serviceUrl);
+  return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
 }
 
 function fileName(path: string): string {

@@ -10,6 +10,14 @@ export const setEditorInfoEffect = StateEffect.define<{
 }>();
 
 export const activeDocument = { visibilityState: 'visible' } as Document;
+export const activeWindow = new Proxy(globalThis as unknown as Window, {
+  get(target, property) {
+    const host = typeof window === 'undefined' ? target : window;
+    const value: unknown = Reflect.get(host, property);
+    return typeof value === 'function' ? value.bind(host) : value;
+  },
+});
+(globalThis as typeof globalThis & { activeWindow: Window }).activeWindow = activeWindow;
 (globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = activeDocument;
 
 export const editorInfoField = StateField.define<{

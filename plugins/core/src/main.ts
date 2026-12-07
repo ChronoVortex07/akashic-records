@@ -30,6 +30,7 @@ import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { detectOtherSync } from './sync/otherSync';
 import { classify } from './sync/paths';
 import { InvitationPoller } from './sync/invitations';
+import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
 import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
 import { isSharedBinding, openLocalStore, type Binding, type LocalStore } from './sync/store';
 import { createBrowserThumbnailRenderer } from './sync/thumbnailRenderer';
@@ -75,6 +76,8 @@ export default class AkashicRecordsPlugin extends Plugin {
   sessions!: SessionManager;
   syncEngine: SyncEngine | null = null;
   syncStore!: LocalStore;
+  syncRegistry!: Registry;
+  private installId!: string;
   private signInFlow!: SignInFlow;
   private disposed = false;
   private workspaceReady = false;
@@ -120,12 +123,29 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (this.disposed) return;
     this.settings = sanitizeSettings(settings);
     const installId = this.getOrCreateInstallId();
+    this.installId = installId;
     const syncStore = await openLocalStore(`akashic-records-sync:${installId}`, indexedDB);
     if (this.disposed) {
       syncStore.close();
       return;
     }
     this.syncStore = syncStore;
+    const syncRegistry = await openRegistry(installId, indexedDB);
+    if (this.disposed) {
+      syncRegistry.close();
+      syncStore.close();
+      return;
+    }
+    try {
+      const adapter = new ObsidianVaultAdapter(this.app);
+      await migrateLegacyBinding(syncRegistry, syncStore, installId,
+        (path, contents) => adapter.writeText(path, contents));
+    } catch (error) {
+      syncRegistry.close();
+      syncStore.close();
+      throw error;
+    }
+    this.syncRegistry = syncRegistry;
     const secrets: SecretStore = {
       get: (name) => this.app.secretStorage.getSecret(name),
       set: (name, value) => this.app.secretStorage.setSecret(name, value),
@@ -312,11 +332,13 @@ export default class AkashicRecordsPlugin extends Plugin {
     const stopping = engine?.stop() ?? Promise.resolve();
     const transitions = this.syncTransition;
     const store = this.syncStore;
+    const registry = this.syncRegistry;
     void (async () => {
       try {
         await Promise.allSettled([stopping, transitions]);
       } finally {
         store?.close();
+        registry?.close();
       }
     })();
     this.signInFlow?.dispose();
@@ -1219,8 +1241,13 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.settings.serviceUrl,
         this.settings.timeoutSeconds * 1_000,
       ),
-      store: this.syncStore,
+      registry: this.syncRegistry,
+      openStore: (storeName) => openLocalStore(storeName, indexedDB),
+      deleteStore: deleteLocalStore,
+      legacyStoreName: `akashic-records-sync:${this.installId}`,
       adapter: new ObsidianVaultAdapter(this.app),
+      serviceUrl: this.settings.serviceUrl,
+      userId: state.user.id,
       deviceName: state.deviceName,
       deviceSessionId: state.deviceSessionId,
       createThumbnailRenderer: () => createBrowserThumbnailRenderer(this.app),
@@ -1283,13 +1310,17 @@ export default class AkashicRecordsPlugin extends Plugin {
       await engine.stop();
       return;
     }
+    await engine.startAll();
+    if (this.disposed || generation !== this.syncGeneration || this.syncEngine !== engine) {
+      await engine.stop();
+      return;
+    }
     if (
       binding !== null
       && binding.userId === state.user.id
       && serviceUrlIdentity(binding.serviceUrl) === serviceUrlIdentity(this.settings.serviceUrl)
     ) {
       this.syncBinding = binding;
-      await engine.start(binding).catch(() => undefined);
       await this.refreshSyncNoteCache(engine);
     }
     // A setup from a previous service/account must remain visible so the user can
@@ -1416,6 +1447,15 @@ export default class AkashicRecordsPlugin extends Plugin {
 /** Obsidian's own trash: where the plugin itself sent a removed share's files. It is not vault content. */
 const OBSIDIAN_TRASH = '.trash';
 const isObsidianTrash = (path: string): boolean => path === OBSIDIAN_TRASH || path.startsWith(`${OBSIDIAN_TRASH}/`);
+
+function deleteLocalStore(name: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error ?? new Error('Could not delete root storage'));
+    request.onblocked = () => reject(new Error('Root storage deletion was blocked'));
+  });
+}
 
 function withinExactFolder(path: string, folder: string): boolean {
   return path === folder || path.startsWith(`${folder}/`);

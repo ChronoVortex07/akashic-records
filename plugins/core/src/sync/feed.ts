@@ -1,6 +1,9 @@
+import 'obsidian';
+
 import type { CheckAccess } from './access';
 import { SyncApiError } from './api';
 import type { FeedEvent, FeedPage } from './contract';
+import type { FeedHub } from './feedHub';
 import type { LocalStore } from './store';
 
 const PUBLIC_PROTOCOL = 'akashic.feed.v1';
@@ -49,6 +52,18 @@ interface FeedClientDeps {
   openSocket: (url: string, protocols: string[]) => WebSocketLike;
   onEvents: (events: FeedEvent[], reset: boolean, cursor: number) => Promise<void> | void;
   now: () => number;
+  random?: () => number;
+  onStatus?: (status: FeedClientStatus) => void;
+  onCaughtUp?: () => void;
+}
+
+interface RootFeedDeps {
+  checkAccess?: CheckAccess;
+  api: FeedApi;
+  store: LocalStore;
+  rootId: string;
+  hub: FeedHub;
+  onEvents: (events: FeedEvent[], reset: boolean, cursor: number) => Promise<void> | void;
   random?: () => number;
   onStatus?: (status: FeedClientStatus) => void;
   onCaughtUp?: () => void;
@@ -234,7 +249,7 @@ export class FeedClient {
     if (this.reconnectTimer !== null) return;
     const delay = jitter(this.retryMs, this.random());
     this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
-    this.reconnectTimer = window.setTimeout(() => {
+    this.reconnectTimer = timerHost().setTimeout(() => {
       this.reconnectTimer = null;
       void this.connect();
     }, delay);
@@ -280,31 +295,31 @@ export class FeedClient {
     if (!this.running || this.catchUpTimer !== null) return;
     const delay = jitter(this.catchUpRetryMs, this.random());
     this.catchUpRetryMs = Math.min(MAX_RETRY_MS, this.catchUpRetryMs * 2);
-    this.catchUpTimer = window.setTimeout(() => {
+    this.catchUpTimer = timerHost().setTimeout(() => {
       this.catchUpTimer = null;
       void this.catchUp().catch(() => undefined);
     }, delay);
   }
 
   private clearCatchUpRetry(): void {
-    if (this.catchUpTimer !== null) window.clearTimeout(this.catchUpTimer);
+    if (this.catchUpTimer !== null) timerHost().clearTimeout(this.catchUpTimer);
     this.catchUpTimer = null;
   }
 
   private startPolling(): void {
     if (this.pollTimer !== null) return;
-    this.pollTimer = window.setInterval(() => {
+    this.pollTimer = timerHost().setInterval(() => {
       if (this.running && this.status !== 'connected') void this.catchUp().catch(() => undefined);
     }, POLL_MS);
   }
 
   private stopPolling(): void {
-    if (this.pollTimer !== null) window.clearInterval(this.pollTimer);
+    if (this.pollTimer !== null) timerHost().clearInterval(this.pollTimer);
     this.pollTimer = null;
   }
 
   private clearReconnect(): void {
-    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+    if (this.reconnectTimer !== null) timerHost().clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
   }
 
@@ -321,6 +336,152 @@ export class FeedClient {
     if (this.status === status) return;
     this.status = status;
     this.onStatus?.(status);
+  }
+}
+
+/** Per-root authoritative HTTP catch-up driven by sequence hints from one shared FeedHub. */
+export class RootFeed {
+  status: FeedClientStatus = 'stopped';
+  private readonly random: () => number;
+  private running = false;
+  private offSequence: (() => void) | null = null;
+  private offStatus: (() => void) | null = null;
+  private catchUpRetryMs = INITIAL_RETRY_MS;
+  private catchUpTimer: number | null = null;
+  private pollTimer: number | null = null;
+  private catchingUp: Promise<void> | null = null;
+  private targetSequence: number | null = null;
+
+  constructor(private readonly deps: RootFeedDeps) {
+    this.random = deps.random ?? Math.random;
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.offStatus = this.deps.hub.onStatus((status) => this.hubStatus(status));
+    this.offSequence = this.deps.hub.subscribe(this.deps.rootId, (sequence) => {
+      this.targetSequence = Math.max(this.targetSequence ?? 0, sequence);
+      void this.catchUp().catch(() => undefined);
+    });
+    this.hubStatus(this.deps.hub.status === 'stopped' ? 'connecting' : this.deps.hub.status);
+  }
+
+  stop(): void {
+    this.running = false;
+    this.offSequence?.();
+    this.offSequence = null;
+    this.offStatus?.();
+    this.offStatus = null;
+    this.clearCatchUpRetry();
+    this.stopPolling();
+    this.setStatus('stopped');
+  }
+
+  catchUp(): Promise<void> {
+    if (this.catchingUp !== null) return this.catchingUp;
+    let tracked: Promise<void>;
+    tracked = this.runCatchUp()
+      .then((caughtUp) => {
+        if (caughtUp) this.catchUpCompleted();
+        else this.scheduleCatchUpRetry();
+      })
+      .catch((error: unknown) => {
+        this.scheduleCatchUpRetry();
+        throw error;
+      })
+      .finally(() => {
+        if (this.catchingUp === tracked) this.catchingUp = null;
+      });
+    this.catchingUp = tracked;
+    return tracked;
+  }
+
+  private async runCatchUp(): Promise<boolean> {
+    if (this.deps.checkAccess !== undefined
+      && (await this.deps.checkAccess('feed') === 'lost' || !this.running)) return false;
+    let cursor = await this.deps.store.cursor();
+    while (true) {
+      const previousCursor = cursor;
+      let page: FeedPage;
+      try {
+        page = await this.deps.api.getFeed(this.deps.rootId, cursor);
+      } catch (error) {
+        if (error instanceof SyncApiError && error.kind === 'not_found'
+          && await this.deps.checkAccess?.('refusal') === 'lost') return false;
+        throw error;
+      }
+      if (this.deps.checkAccess !== undefined && !this.running) return false;
+      if (page.reset || page.events.length > 0 || page.last_seq > cursor) {
+        await this.deps.onEvents(page.events, page.reset, page.last_seq);
+      }
+      cursor = await this.deps.store.cursor();
+      const target = this.targetSequence;
+      if (target !== null && cursor >= target) {
+        this.targetSequence = null;
+        return true;
+      }
+      if (page.events.length === 0 || cursor <= previousCursor) return target === null;
+    }
+  }
+
+  private hubStatus(status: FeedClientStatus): void {
+    if (!this.running) return;
+    if (status === 'connected') {
+      this.stopPolling();
+      this.setStatus('connected');
+      void this.catchUp().catch(() => undefined);
+    } else if (status === 'offline') {
+      this.setStatus('offline');
+      this.startPolling();
+    } else if (status === 'signed-out') {
+      this.running = false;
+      this.clearCatchUpRetry();
+      this.stopPolling();
+      this.setStatus('signed-out');
+    } else {
+      this.setStatus(status);
+    }
+  }
+
+  private catchUpCompleted(): void {
+    if (!this.running) return;
+    this.clearCatchUpRetry();
+    this.catchUpRetryMs = INITIAL_RETRY_MS;
+    this.deps.onCaughtUp?.();
+  }
+
+  private scheduleCatchUpRetry(): void {
+    if (!this.running || this.catchUpTimer !== null) return;
+    const delay = jitter(this.catchUpRetryMs, this.random());
+    this.catchUpRetryMs = Math.min(MAX_RETRY_MS, this.catchUpRetryMs * 2);
+    this.catchUpTimer = timerHost().setTimeout(() => {
+      this.catchUpTimer = null;
+      void this.catchUp().catch(() => undefined);
+    }, delay);
+  }
+
+  private clearCatchUpRetry(): void {
+    if (this.catchUpTimer !== null) timerHost().clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = null;
+  }
+
+  private startPolling(): void {
+    if (this.pollTimer !== null) return;
+    this.pollTimer = timerHost().setInterval(() => {
+      if (this.running && this.status !== 'connected') void this.catchUp().catch(() => undefined);
+    }, POLL_MS);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer !== null) timerHost().clearInterval(this.pollTimer);
+    this.pollTimer = null;
+  }
+
+  private setStatus(status: FeedClientStatus): void {
+    if (this.status === status) return;
+    this.status = status;
+    this.deps.onStatus?.(status);
   }
 }
 
@@ -344,4 +505,8 @@ function sequenceMessage(data: unknown): number | null {
 function jitter(base: number, entropy: number): number {
   const fraction = Number.isFinite(entropy) ? Math.min(1, Math.max(0, entropy)) : 0.5;
   return Math.max(1, Math.round(base * (0.75 + fraction / 2)));
+}
+
+function timerHost(): Pick<Window, 'setTimeout' | 'clearTimeout' | 'setInterval' | 'clearInterval'> {
+  return activeWindow;
 }

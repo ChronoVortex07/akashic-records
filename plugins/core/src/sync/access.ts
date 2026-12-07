@@ -8,7 +8,7 @@ export type CheckAccess = (reason: AccessReason) => Promise<AccessResult>;
 
 interface AccessMonitorDeps {
   binding: Binding;
-  api: Pick<SyncApi, 'listVaults'>;
+  api: Pick<SyncApi, 'listRoots'>;
   roleGate: Pick<RoleGate, 'setRole'>;
   active(): boolean;
   /** This monitor's generation was retired only by a role change for its still-live binding. */
@@ -20,7 +20,7 @@ interface AccessMonitorDeps {
   lost(message: string): void;
 }
 
-/** An authenticated listing distinguishes vault access from session authentication. */
+/** An authenticated root listing distinguishes root access from session authentication. */
 export class AccessMonitor {
   private flight: Promise<AccessResult> | null = null;
   private leftFlight: Promise<AccessResult> | null = null;
@@ -67,21 +67,21 @@ export class AccessMonitor {
       this.left ||= binding.accessLost === 'left';
       return this.lose();
     }
-    const listing = await this.deps.api.listVaults({ includeShared: true });
+    const roots = await this.deps.api.listRoots();
     // A successful server Leave belongs to this binding even if an earlier role
     // change retired its engine generation while the Leave check was queued.
     if (!this.active(honourLeft)) return 'unchanged';
-    const vault = listing.vaults.find((entry) => entry.id === binding.vaultId);
-    if (vault === undefined) return this.lose();
-    if (vault.role === binding.role) return 'unchanged';
+    const root = roots.find((entry) => entry.id === binding.vaultId);
+    if (root === undefined) return this.lose();
+    if (root.role === binding.role) return 'unchanged';
     // A notice claim belongs only to the transition that created it. Persisting a later
     // transition must leave that transition free to announce after recovery or restart.
     delete binding.accessNoticeClaimed;
-    if (vault.role === 'viewer') binding.accessReset = true;
+    if (root.role === 'viewer') binding.accessReset = true;
     // Disk changes from the viewer era were never admitted (including events the role change
     // interrupts): they are preserved before the writable role reconciles anything.
     else if (binding.role === 'viewer') binding.upgradeReset = true;
-    this.deps.roleGate.setRole(vault.role);
+    this.deps.roleGate.setRole(root.role);
     // Block old producers before persistence yields, including work on other nodes.
     this.deps.changed();
     await this.deps.persist();

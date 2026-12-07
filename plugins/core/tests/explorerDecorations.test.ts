@@ -7,6 +7,8 @@ import {
   type ExplorerSyncSource,
 } from '../src/ui/explorerDecorations';
 import { SyncEngine, type SyncStatus } from '../src/sync/engine';
+import { PlacementIndex } from '../src/sync/placements';
+import { RootRuntime } from '../src/sync/rootRuntime';
 
 function row(path: string): HTMLElement {
   const value = document.createElement('div');
@@ -200,8 +202,20 @@ describe('SyncEngine.badgeFor', () => {
       },
       filesSummary: null,
     };
+    const runtime = Object.create(RootRuntime.prototype) as RootRuntime;
+    Object.assign(runtime as unknown as { status: SyncStatus; incomingProgress: Map<string, never>;
+      clock: { now(): number }; tree: null }, {
+      status, incomingProgress: new Map(), clock: { now: () => 0 }, tree: null,
+    });
+    const rootId = 'f'.repeat(32);
     const engine = Object.create(SyncEngine.prototype) as SyncEngine;
-    Object.assign(engine as unknown as { status: SyncStatus }, { status });
+    const record = { rootId, name: 'Migrated', kind: 'folder' as const, role: 'owner' as const, ownerName: '',
+      storeName: 'legacy', path: '', state: 'active' as const };
+    Object.assign(engine as unknown as { index: PlacementIndex;
+      held: Map<string, { record: typeof record; runtime: RootRuntime }> }, {
+      index: new PlacementIndex([record], new Map(), '.obsidian'),
+      held: new Map([[rootId, { record, runtime }]]),
+    });
 
     expect(engine.badgeFor('manual.pdf')).toEqual({ badge: 'not-downloaded', detail: 'Not downloaded' });
     expect(engine.badgeFor('moving.pdf')).toEqual({

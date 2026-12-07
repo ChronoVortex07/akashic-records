@@ -106,6 +106,8 @@ export interface DocManagerDeps {
   adapter: VaultAdapter;
   syncUrl: string;
   createSocket: (url: string) => HocuspocusProviderWebsocket;
+  /** Engine-owned socket shared by every root runtime. This manager never destroys it. */
+  socket?: HocuspocusProviderWebsocket | (() => HocuspocusProviderWebsocket);
   now: () => number;
   onStatusChange?: () => void;
   /** A note's provider (and so its Awareness) was replaced; open editors must rebind to it. */
@@ -124,6 +126,8 @@ export class DocManager implements DocHooks {
   private readonly adapter: VaultAdapter;
   private readonly syncUrl: string;
   private readonly createSocket: (url: string) => HocuspocusProviderWebsocket;
+  private readonly sharedSocketSource: (() => HocuspocusProviderWebsocket) | null;
+  private readonly ownsSocket: boolean;
   private readonly passes: PassCache;
   private readonly retryScheduler: NonNullable<DocManagerDeps['retryScheduler']>;
   private readonly onStatusChange: () => void;
@@ -133,7 +137,8 @@ export class DocManager implements DocHooks {
   private readonly liveRequests = new Set<string>();
   private readonly revokedNodeIds = new Set<string>();
   private readonly startup: Promise<void>;
-  private socket: HocuspocusProviderWebsocket | null = null;
+  private socket: HocuspocusProviderWebsocket | null;
+  private observedSocket: HocuspocusProviderWebsocket | null = null;
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
 
@@ -146,6 +151,9 @@ export class DocManager implements DocHooks {
     this.adapter = deps.adapter;
     this.syncUrl = deps.syncUrl;
     this.createSocket = deps.createSocket;
+    this.sharedSocketSource = typeof deps.socket === 'function' ? deps.socket : null;
+    this.socket = typeof deps.socket === 'function' ? null : deps.socket ?? null;
+    this.ownsSocket = deps.socket === undefined;
     this.passes = new PassCache(deps.api, deps.now);
     this.onStatusChange = deps.onStatusChange ?? (() => undefined);
     this.onAwarenessChange = deps.onAwarenessChange ?? (() => undefined);
@@ -326,9 +334,11 @@ export class DocManager implements DocHooks {
       this.rejectSyncWaiters(state, error);
       if (state.provider !== null) this.destroyProvider(state, state.provider);
     }
-    const socket = this.socket;
-    this.socket = null;
-    socket?.destroy();
+    if (this.ownsSocket) {
+      const socket = this.socket;
+      this.socket = null;
+      socket?.destroy();
+    } else this.socket = null;
   }
 
   async resume(nodeIds: Iterable<string>): Promise<void> {
@@ -409,7 +419,7 @@ export class DocManager implements DocHooks {
       } finally {
         const socket = this.socket;
         this.socket = null;
-        socket?.destroy();
+        if (this.ownsSocket) socket?.destroy();
       }
     }
   }
@@ -889,18 +899,31 @@ export class DocManager implements DocHooks {
   }
 
   private sharedSocket(): HocuspocusProviderWebsocket {
-    if (this.socket !== null) return this.socket;
+    if (this.sharedSocketSource !== null) {
+      const shared = this.sharedSocketSource();
+      if (this.socket !== shared) this.socket = shared;
+    }
+    if (this.socket !== null) {
+      this.observeSocket(this.socket);
+      return this.socket;
+    }
     const socket = this.createSocket(this.syncUrl);
+    this.observeSocket(socket);
+    this.socket = socket;
+    return socket;
+  }
+
+  private observeSocket(socket: HocuspocusProviderWebsocket): void {
+    if (this.observedSocket === socket) return;
+    this.observedSocket = socket;
     socket.on('close', ({ event }: { event: CloseEvent }) => {
-      if (event.code !== 4403) return;
+      if (this.disposed || event.code !== 4403) return;
       socket.disconnect();
       for (const state of this.states.values()) {
         const provider = state.provider;
         if (provider !== null) this.queueRevocation(state, provider);
       }
     });
-    this.socket = socket;
-    return socket;
   }
 
   private receiveCloseSignal(
@@ -1032,7 +1055,7 @@ export class DocManager implements DocHooks {
     state.provider = null;
     provider.destroy();
     const socket = this.socket;
-    if (socket !== null && socket.configuration.providerMap.size === 0) {
+    if (this.ownsSocket && socket !== null && socket.configuration.providerMap.size === 0) {
       this.socket = null;
       socket.destroy();
     }

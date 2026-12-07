@@ -316,6 +316,9 @@ export class FileManager implements FileHooks {
       }
       this.needsReconciliation = false;
       await this.flushHooks();
+      // Durable transfers are already admitted work. Resume them on startup even
+      // before the shared feed transport reaches its first connected callback.
+      await this.drain();
     }).catch((error: unknown) => {
       this.scheduleRetry();
       throw error;

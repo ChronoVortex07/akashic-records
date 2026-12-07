@@ -5,6 +5,15 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 7 (2026-12-08): the required per-root access-cleanup
+mutation was detected and restored. Deliberately trashing every placement when
+one root lost access removed the unaffected root's note. The restored focused
+and full plugin gates are recorded in the Task 7 report. No mutation remains.
+
+| Task 7 mutation | Failing regression | Result |
+|---|---|---|
+| Let one root's access-loss callback trash every placed root | `access loss in one root leaves the other root's files and store untouched` | 1 failed: `B/Note.md` was removed with root A |
+
 Milestone 3R-1 Task 6 fix round 1 (2026-12-08): the required descendant-event
 suppression mutation was detected and restored. The complete-sequence move-out
 regression received four `moveBack` routes instead of exactly one. The restored
