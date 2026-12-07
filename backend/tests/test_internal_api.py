@@ -440,6 +440,44 @@ def test_pass_validation_recomputes_live_session_and_note_policy(
     assert trashed.status_code == 403 and trashed.content == b""
 
 
+def test_revision_6_pass_is_issued_then_validated_through_the_relay_path(
+    internal_app,
+) -> None:
+    with internal_app.state.documents._db.connect() as connection:
+        connection.execute(
+            "UPDATE vaults SET min_client_revision = 6 WHERE id = ?",
+            (VAULT_ID,),
+        )
+    grants = internal_app.state.pass_service.issue_batch(
+        OWNER_ID,
+        SESSION_ID,
+        [NOTE_ID],
+        client_revision=6,
+    )
+    assert [(grant.node_id, grant.mode) for grant in grants] == [
+        (NOTE_ID, "edit")
+    ]
+
+    with TestClient(internal_app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/internal/passes/validate",
+            headers=_auth(),
+            json={
+                "sid": SESSION_ID,
+                "sub": OWNER_ID,
+                "doc": NOTE_ID,
+                "mode": "edit",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "mode": "edit",
+        "vault_id": VAULT_ID,
+        "awareness_name": None,
+    }
+
+
 def test_pass_validation_rejects_revoked_session(internal_app) -> None:
     with internal_app.state.documents._db.connect() as connection:
         connection.execute(

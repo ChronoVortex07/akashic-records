@@ -233,7 +233,7 @@ def test_people_lists_only_active_grantees_with_active_accounts(sharing, databas
     assert {p.user_id for p in sharing.people(OWNER, VAULT).people} == {OWNER, f"{8:032x}"}
 
 
-def test_role_change_remove_and_leave_queue_user_vault_kick(sharing, database):
+def test_role_change_remove_and_leave_queue_user_root_kick(sharing, database):
     make_share(database, VAULT, FRIEND, "viewer")
     sharing.set_role(OWNER, SESSION, VAULT, FRIEND, "editor")
     sharing.set_role(OWNER, SESSION, VAULT, FRIEND, "viewer")
@@ -247,7 +247,7 @@ def test_role_change_remove_and_leave_queue_user_vault_kick(sharing, database):
     with database.connect() as conn:
         kicks = conn.execute("SELECT kind, target_id, created_at, next_attempt_at FROM kick_outbox").fetchall()
     assert len(kicks) == 4
-    assert all((r[0], r[1]) == ("user_vault", f"{FRIEND}:{VAULT}") and r[2] == r[3] for r in kicks)
+    assert all((r[0], r[1]) == ("user_root", f"{FRIEND}:{VAULT}") and r[2] == r[3] for r in kicks)
 
 
 def test_withdraw_only_waiting_and_scoped_to_vault(sharing, database, clock):

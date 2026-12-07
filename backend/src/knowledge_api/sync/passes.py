@@ -164,7 +164,6 @@ class PassService:
         user_id: str,
         node_id: str,
         mode: PassMode,
-        client_revision: int = 5,
     ) -> tuple[PassMode, str] | None:
         """Recompute admissibility and return the allowed mode and authoritative vault.
 
@@ -190,7 +189,6 @@ class PassService:
                 node = require_node(conn, user_id, node_id, Permission.READ)
             except NotVisible:
                 return None
-            require_root_revision(conn, node["vault_id"], client_revision)
             if node["kind"] != "note":
                 return None
 

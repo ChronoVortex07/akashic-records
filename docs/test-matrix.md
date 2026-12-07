@@ -5,6 +5,16 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 1 fix round 1 (2026-12-07): the required ingress-alias
+mutation was detected and restored. Removing the local feed target's
+`user_vault` to `user_root` normalization made the durable legacy-spelling
+drain regression fail; the final focused and full gate results are recorded in
+the Task 1 report. No mutation remains.
+
+| Task 1 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Drop `user_vault` ingress-alias normalization from `FeedSockets.close_matching` | `test_both_root_kick_spellings_drain_to_the_matching_feed[user_vault]` | 1 failed: timed out after 5 seconds waiting for the matching feed socket to unregister |
+
 Milestone 3R-1 Task 1 (2026-12-07): the three required security-control
 mutations were applied one at a time, detected by the named focused backend
 test, and immediately restored. The final focused Task 1 command passed 81

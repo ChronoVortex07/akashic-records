@@ -6,7 +6,8 @@ import { connect } from 'node:net';
 import { log } from './logger.js';
 import type { Editor } from './kapi.js';
 
-export type KickKind = 'session' | 'user' | 'node' | 'user_vault';
+export type KickKind = 'session' | 'user' | 'node' | 'user_root';
+export type KickIngressKind = KickKind | 'user_vault';
 
 export interface InternalHandlers {
   kick(kind: KickKind, id: string): number;
@@ -44,15 +45,18 @@ export function createInternalServer(
         if (
           !isRecord(body)
           || Object.keys(body).length !== 2
-          || (body.kind !== 'session' && body.kind !== 'user' && body.kind !== 'node' && body.kind !== 'user_vault')
+          || (body.kind !== 'session' && body.kind !== 'user' && body.kind !== 'node'
+            && body.kind !== 'user_root' && body.kind !== 'user_vault')
           || typeof body.id !== 'string'
           || body.id.length === 0
-          || (body.kind === 'user_vault' && !/^[0-9a-f]{32}:[0-9a-f]{32}$/.test(body.id))
+          || ((body.kind === 'user_root' || body.kind === 'user_vault')
+            && !/^[0-9a-f]{32}:[0-9a-f]{32}$/.test(body.id))
         ) {
           bare(response, 422);
           return;
         }
-        json(response, 200, { closed: handlers.kick(body.kind, body.id) });
+        const kind: KickKind = body.kind === 'user_vault' ? 'user_root' : body.kind;
+        json(response, 200, { closed: handlers.kick(kind, body.id) });
         return;
       }
 

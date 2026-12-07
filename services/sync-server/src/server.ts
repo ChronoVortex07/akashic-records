@@ -642,7 +642,7 @@ export function createSyncServer(
   }
 
   function kick(kind: KickKind, id: string): number {
-    if (kind === 'user_vault') {
+    if (kind === 'user_root') {
       const [userId, vaultId] = id.split(':');
       for (const validation of validatingAdmissions) {
         if (validation.userId === userId && vaultId !== undefined) {
@@ -680,7 +680,7 @@ export function createSyncServer(
     return closed;
   }
 
-  function rememberDenied(kind: Exclude<KickKind, 'user_vault'>, id: string): void {
+  function rememberDenied(kind: Exclude<KickKind, 'user_root'>, id: string): void {
     pruneDenied();
     denied[kind].set(id, {
       expiresAt: deps.now() + KICK_DENY_SECONDS,
@@ -921,7 +921,7 @@ function matchesKick(kind: KickKind, id: string, nodeId: string, context: SyncCo
     case 'node': return nodeId === id;
     case 'user': return context.userId === id;
     case 'session': return context.sessionId === id;
-    case 'user_vault': return `${context.userId}:${context.vaultId}` === id;
+    case 'user_root': return `${context.userId}:${context.vaultId}` === id;
   }
 }
 

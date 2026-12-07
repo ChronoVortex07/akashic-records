@@ -51,7 +51,12 @@ class UnixSyncClient:
         *,
         timeout: float | None = None,
     ) -> None:
-        self._post("/kick", {"kind": kind, "id": target_id}, timeout=timeout)
+        canonical_kind = "user_root" if kind == "user_vault" else kind
+        self._post(
+            "/kick",
+            {"kind": canonical_kind, "id": target_id},
+            timeout=timeout,
+        )
 
     def replace_text(self, node_id: str, text: str, *, user_id: str, session_id: str) -> str:
         try:

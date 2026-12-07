@@ -19,7 +19,7 @@ import {
 } from './server.js';
 import type { Editor, Kapi, PassValidation, StoreSnapshot, ValidatedPass } from './kapi.js';
 import { PassVerifier, type Jwk } from './passes.js';
-import type { KickKind } from './internal.js';
+import type { KickIngressKind } from './internal.js';
 
 export interface TestKeys {
   jwk: Jwk;
@@ -167,7 +167,7 @@ export interface TestServer {
   kapi: MemoryKapi;
   keys: TestKeys;
   internalSocketPath: string;
-  kick(kind: KickKind, id: string): Promise<{ closed: number }>;
+  kick(kind: KickIngressKind, id: string): Promise<{ closed: number }>;
   flush(nodeId: string): Promise<{ text: string }>;
   replaceText(nodeId: string, text: string): Promise<{ previous_text: string }>;
   isDocumentLoaded(nodeId: string): boolean;

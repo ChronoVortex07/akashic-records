@@ -156,7 +156,7 @@ class ShareService:
     def _kick(conn: sqlite3.Connection, user_id: str, vault_id: str, now: str) -> None:
         conn.execute(
             """INSERT INTO kick_outbox(kind, target_id, created_at, next_attempt_at)
-               VALUES ('user_vault', ?, ?, ?)""", (f"{user_id}:{vault_id}", now, now),
+               VALUES ('user_root', ?, ?, ?)""", (f"{user_id}:{vault_id}", now, now),
         )
 
     def set_role(self, actor_id: str, session_id: str, vault_id: str, user_id: str, role: str) -> Person:

@@ -444,7 +444,7 @@ def test_global_socket_saturation_closes_1013_and_recovers(
 
 
 @pytest.mark.parametrize("retry", [False, True], ids=["request-drain", "retry"])
-def test_user_vault_kick_closes_only_that_vault_feed(
+def test_user_root_kick_closes_only_that_root_feed(
     settings, tmp_path, mailer, kick_clock: ControlledKickClock,
     monkeypatch: pytest.MonkeyPatch, retry: bool,
 ) -> None:
@@ -512,7 +512,7 @@ def test_user_vault_kick_closes_only_that_vault_feed(
         assert len(closed_at) == 2, "the application's kick loop never closed the matching feeds"
         assert all(0 < closed - committed[0] <= 5 for closed in closed_at), closed_at
         assert sync.delivered_at and 0 < sync.delivered_at[0] - committed[0] <= 5
-        expected = [("user_vault", f"{member.user.id}:{VAULT_ID}")] * (2 if retry else 1)
+        expected = [("user_root", f"{member.user.id}:{VAULT_ID}")] * (2 if retry else 1)
         assert sync.calls == expected
         assert drain_kicks(app.database, sync, clock, app.feed_sockets) == 0
         assert sync.calls == expected
@@ -528,6 +528,37 @@ def test_user_vault_kick_closes_only_that_vault_feed(
             TreeOp(op_id="a" * 32, type="create", node_id="b" * 32, name="Own folder", kind="folder"),
         ])
         assert sockets[2].receive_json()["type"] == "seq"
+
+
+@pytest.mark.parametrize("kind", ["user_root", "user_vault"])
+def test_both_root_kick_spellings_drain_to_the_matching_feed(
+    feed_case: FeedCase,
+    kind: str,
+) -> None:
+    case = feed_case
+    target_id = f"{case.owner_id}:{VAULT_ID}"
+    with case.client.websocket_connect(
+        _url(), subprotocols=_protocols(case.owner_token)
+    ) as websocket:
+        websocket.receive_json()
+        now = format_utc(case.app.clock.now())
+        with case.app.database.connect() as connection:
+            connection.execute(
+                """INSERT INTO kick_outbox
+                   (kind, target_id, created_at, next_attempt_at)
+                   VALUES (?, ?, ?, ?)""",
+                (kind, target_id, now, now),
+            )
+        assert drain_kicks(
+            case.app.database,
+            case.sync,
+            case.app.clock,
+            case.app.feed_sockets,
+        ) == 1
+        _wait_for_no_admitted(case.app.feed_sockets)
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websocket.receive_json()
+        assert caught.value.code == 4401
 
 
 def test_user_kicks_close_feed_sockets_and_node_kicks_are_ignored(

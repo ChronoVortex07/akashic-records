@@ -862,7 +862,8 @@ describe('sync server', () => {
 
   it.each([
     ['session', 'pending-session', 'kicks an authenticated connection while its document is still loading'],
-    ['user_vault', `${USER_A}:${VAULT_A}`, 'pending admission in the kicked vault is revoked'],
+    ['user_root', `${USER_A}:${VAULT_A}`, 'canonical root kick revokes a pending admission'],
+    ['user_vault', `${USER_A}:${VAULT_A}`, 'legacy vault alias revokes a pending admission'],
   ] as const)('%s: %s — %s', async (kind, target, _description) => {
     const keys = testKeys();
     let releaseLoad!: () => void;
@@ -948,10 +949,10 @@ describe('sync server', () => {
     const waiter = openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
     try {
       const kickedAt = Date.now();
-      await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 1 });
+      await expect(server.kick('user_root', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 1 });
       await waitFor(() => closes.some((value) => (value as { code: number }).code === 4403), 'pending route did not close');
       expect(Date.now() - kickedAt).toBeLessThan(5_000);
-      await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 0 });
+      await expect(server.kick('user_root', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 0 });
       other.doc.getText('content').insert(0, 'other vault still works');
       await waitFor(() => !other.provider.hasUnsyncedChanges, 'other vault was disconnected');
       expect(other.closeEvents).toEqual([]);
@@ -1088,7 +1089,7 @@ describe('sync server', () => {
     client.provider.destroy();
   });
 
-  it("user_vault kick closes the user's connections in that vault only", async () => {
+  it("user_root kick closes the user's connections in that root only", async () => {
     const { keys, kapi, server } = await setup([DOC_A, DOC_B, DOC_C]);
     kapi.vaults.set(DOC_C, VAULT_B);
     const clients = await Promise.all([
@@ -1097,7 +1098,7 @@ describe('sync server', () => {
       openClient(server.url, DOC_C, pass(keys, DOC_C, { sub: USER_A, sid: 's3' })),
       openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B, sid: 's4' })),
     ]);
-    await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 2 });
+    await expect(server.kick('user_root', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 2 });
     await waitFor(() => clients.slice(0, 2).every((client) => client.closeEvents.includes(4403)), 'vault kick did not close');
     for (const client of clients.slice(0, 2)) {
       expect(client.stateless).toContainEqual({ type: 'akashic-close', code: 4403, reason: 'access-revoked' });
@@ -1109,14 +1110,14 @@ describe('sync server', () => {
     for (const client of clients) client.provider.destroy();
   });
 
-  it("user_vault kick leaves the user's other vault connected and admissible", async () => {
+  it("user_root kick leaves the user's other root connected and admissible", async () => {
     const { keys, kapi, server } = await setup([DOC_A, DOC_B]);
     kapi.vaults.set(DOC_B, VAULT_B);
     const websocketProvider = new HocuspocusProviderWebsocket({ url: server.url, WebSocketPolyfill: WebSocket, maxAttempts: 1 });
     const kicked = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }), { websocketProvider });
     const survivor = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sub: USER_A }), { websocketProvider });
     kapi.validatePassImpl = async (validation) => validation.doc === DOC_A ? 'read' : validation.mode;
-    await expect(server.kick('user_vault', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 1 });
+    await expect(server.kick('user_root', `${USER_A}:${VAULT_A}`)).resolves.toEqual({ closed: 1 });
     await waitFor(() => kicked.stateless.length === 1, 'multiplexed vault kick did not close');
     const freshOther = await openClient(server.url, DOC_B, pass(keys, DOC_B, { sub: USER_A }));
     const freshRead = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode: 'read' }));
@@ -1135,7 +1136,7 @@ describe('sync server', () => {
     const editor = await openClient(server.url, DOC_A, oldEditPass);
     const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
     kapi.validatePassImpl = async (validation) => validation.sub === USER_A ? 'read' : validation.mode;
-    await server.kick('user_vault', `${USER_A}:${VAULT_A}`);
+    await server.kick('user_root', `${USER_A}:${VAULT_A}`);
     await waitFor(() => editor.closeEvents.includes(4403), 'downgrade did not close');
     editor.provider.destroy();
     const reader = await openClient(server.url, DOC_A, oldEditPass);
@@ -1154,7 +1155,7 @@ describe('sync server', () => {
     const { keys, server } = await setup([DOC_A]);
     const reader = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A, mode: 'read' }));
     const observer = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_B }));
-    await server.kick('user_vault', `${USER_A}:${VAULT_A}`);
+    await server.kick('user_root', `${USER_A}:${VAULT_A}`);
     await waitFor(() => reader.closeEvents.includes(4403), 'upgrade did not close');
     reader.provider.destroy();
     const editor = await openClient(server.url, DOC_A, pass(keys, DOC_A, { sub: USER_A }));
@@ -1164,7 +1165,7 @@ describe('sync server', () => {
     observer.provider.destroy();
   });
 
-  it.each([DOC_A, DOC_B])('user_vault kick handles in-flight validation for %s without denying fresh passes', async (doc) => {
+  it.each([DOC_A, DOC_B])('user_root kick handles in-flight validation for %s without denying fresh passes', async (doc) => {
     const { keys, kapi, server } = await setup([DOC_A, DOC_B]);
     kapi.vaults.set(DOC_B, VAULT_B);
     let release!: () => void;
@@ -1182,7 +1183,7 @@ describe('sync server', () => {
       : openClient(server.url, doc, pass(keys, doc, { sub: USER_A }));
     try {
       await waitFor(() => waiting, 'validation did not start');
-      await server.kick('user_vault', `${USER_A}:${VAULT_A}`);
+      await server.kick('user_root', `${USER_A}:${VAULT_A}`);
     } finally {
       release();
     }
@@ -1410,7 +1411,7 @@ describe('sync server', () => {
 
   it.each([
     ['session', 'renewing'],
-    ['user_vault', `${USER_A}:${VAULT_A}`],
+    ['user_root', `${USER_A}:${VAULT_A}`],
   ] as const)('does not re-arm expiry after a %s kick during renewal', async (kind, target) => {
     const firstKeys = testKeys();
     const renewedKeys = testKeys();

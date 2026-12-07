@@ -17,6 +17,7 @@ from joserfc.jwt import JWTClaimsRegistry
 from knowledge_api import cli
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
+from knowledge_api.errors import ApiError, ErrorCode
 from knowledge_api.sync.passes import PassIssuer, PassService, load_pass_keys
 from tests.conftest import FakeClock, make_share
 
@@ -320,6 +321,55 @@ def test_issue_batch_only_returns_visible_live_notes(
     assert _decode_and_verify(grants[0].token, issuer, clock)["doc"] == NOTE_ID
     assert service.issue_batch(OWNER_ID, SESSION_ID, [OTHER_NOTE_ID]) == []
     assert service.issue_batch(OWNER_ID, SESSION_ID, [UNKNOWN_ID]) == []
+
+
+def test_revision_gate_applies_to_issuance_but_not_relay_validation(
+    database: Database,
+    clock: FakeClock,
+    issuer: PassIssuer,
+) -> None:
+    _insert_user(database, clock, OWNER_ID, "owner@example.com", "owner")
+    _insert_vault(database, clock, VAULT_ID, OWNER_ID)
+    _insert_node(database, clock, NOTE_ID, VAULT_ID, kind="note")
+    now = format_utc(clock.now())
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE vaults SET min_client_revision = 6 WHERE id = ?",
+            (VAULT_ID,),
+        )
+        conn.execute(
+            """INSERT INTO device_sessions
+               (id, user_id, created_at, last_seen_at, expires_at)
+               VALUES (?, ?, ?, ?, '2030-01-01T00:00:00Z')""",
+            (SESSION_ID, OWNER_ID, now, now),
+        )
+    service = PassService(database, issuer)
+
+    with pytest.raises(ApiError) as refused:
+        service.issue_batch(
+            OWNER_ID,
+            SESSION_ID,
+            [NOTE_ID],
+            client_revision=5,
+        )
+    assert (refused.value.status, refused.value.code) == (
+        426,
+        ErrorCode.UPDATE_REQUIRED,
+    )
+
+    grants = service.issue_batch(
+        OWNER_ID,
+        SESSION_ID,
+        [NOTE_ID],
+        client_revision=6,
+    )
+    assert [(grant.node_id, grant.mode) for grant in grants] == [
+        (NOTE_ID, "edit")
+    ]
+    assert service.validate(SESSION_ID, OWNER_ID, NOTE_ID, "edit") == (
+        "edit",
+        VAULT_ID,
+    )
 
 
 def test_another_users_note_response_equals_unknown(

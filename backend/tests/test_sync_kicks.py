@@ -43,7 +43,7 @@ VAULT_ID = "10" * 16
 
 @pytest.mark.parametrize("role", ["viewer", "manager"])
 @pytest.mark.parametrize("retry", [False, True], ids=["request-drain", "retry"])
-def test_user_vault_drained_to_sync_server(
+def test_user_root_drained_to_sync_server(
     settings: Settings, tmp_path: Path, database: Database,
     kick_clock: ControlledKickClock, monkeypatch: pytest.MonkeyPatch,
     role: str, retry: bool,
@@ -71,7 +71,7 @@ def test_user_vault_drained_to_sync_server(
         client.portal.call(clock.run_until, lambda: bool(sync.delivered_at))
         assert sync.delivered_at, "the application's kick loop never delivered the share change"
         assert 0 < sync.delivered_at[0] - committed[0] <= 5
-        expected = [("user_vault", f"{member.id}:{VAULT_ID}")] * (2 if retry else 1)
+        expected = [("user_root", f"{member.id}:{VAULT_ID}")] * (2 if retry else 1)
         assert sync.calls == local.calls == expected
         with database.connect() as conn:
             row = conn.execute("SELECT attempts, done_at FROM kick_outbox").fetchone()
@@ -242,6 +242,22 @@ def test_drain_kicks_sends_oldest_first_and_marks_success_done(
         (0, True),
         (0, True),
     ]
+
+
+@pytest.mark.parametrize("kind", ["user_root", "user_vault"])
+def test_both_root_kick_spellings_drain_to_local_and_relay_targets(
+    database: Database,
+    clock: FakeClock,
+    kind: str,
+) -> None:
+    target_id = f"{USER_ID}:{VAULT_ID}"
+    _enqueue(database, clock, kind=kind, target_id=target_id)
+    client = FakeSyncClient()
+    local = FakeLocalTarget()
+
+    assert drain_kicks(database, client, clock, local) == 1
+    assert local.calls == [(kind, target_id)]
+    assert client.calls == [(kind, target_id)]
 
 
 def test_drain_kicks_failure_uses_exponential_retry_backoff(
@@ -642,6 +658,7 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
 
     client.kick("session", SESSION_ID)
     client.kick("user", USER_ID, timeout=1.25)
+    client.kick("user_root", f"{USER_ID}:{VAULT_ID}")
     client.kick("user_vault", f"{USER_ID}:{VAULT_ID}")
     assert client.flush(NODE_ID) == "previous value"
     assert client.replace_text(NODE_ID, "replacement", user_id=USER_ID, session_id=SESSION_ID) == "previous value"
@@ -656,7 +673,8 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
             "/kick",
             {"json": {"kind": "user", "id": USER_ID}, "timeout": 1.25},
         ),
-        ("/kick", {"json": {"kind": "user_vault", "id": f"{USER_ID}:{VAULT_ID}"}}),
+        ("/kick", {"json": {"kind": "user_root", "id": f"{USER_ID}:{VAULT_ID}"}}),
+        ("/kick", {"json": {"kind": "user_root", "id": f"{USER_ID}:{VAULT_ID}"}}),
         (
             f"/documents/{NODE_ID}/flush",
             {},

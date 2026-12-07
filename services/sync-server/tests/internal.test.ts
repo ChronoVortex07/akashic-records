@@ -11,6 +11,35 @@ import { describe, expect, it } from 'vitest';
 import { createInternalServer } from '../src/internal.js';
 
 describe('internal Unix socket', () => {
+  it.each(['user_root', 'user_vault'] as const)(
+    'accepts %s and dispatches the canonical user_root kind',
+    async (kind) => {
+      const directory = await mkdtemp(join(tmpdir(), 'akashic-root-kick-'));
+      const socketPath = join(directory, 'sync.sock');
+      const secret = randomBytes(32);
+      const calls: Array<[string, string]> = [];
+      const internal = createInternalServer(socketPath, secret, {
+        kick: (receivedKind, id) => {
+          calls.push([receivedKind, id]);
+          return 1;
+        },
+        flush: async () => '',
+        replaceText: async () => '',
+      });
+      try {
+        await internal.listen();
+        const id = `${'1'.repeat(32)}:${'2'.repeat(32)}`;
+        const response = await post(socketPath, secret, '/kick', { kind, id });
+        expect(response.status).toBe(200);
+        expect(response.body).toBe('{"closed":1}');
+        expect(calls).toEqual([['user_root', id]]);
+      } finally {
+        await internal.destroy();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('reclaims a socket left by an unclean stop and applies mode 0660', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'akashic-internal-socket-'));
     const socketPath = join(directory, 'sync.sock');

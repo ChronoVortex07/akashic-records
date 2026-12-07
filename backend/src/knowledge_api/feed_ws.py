@@ -144,9 +144,11 @@ class FeedSockets:
             connection.close_sent.set()
 
     def close_matching(self, kind: str, target_id: str) -> None:
-        """Close session, user or user/vault matches; node kicks do not affect feeds."""
+        """Close session, user or user/root matches; node kicks do not affect feeds."""
 
-        if kind not in {"session", "user", "user_vault"}:
+        if kind == "user_vault":
+            kind = "user_root"
+        if kind not in {"session", "user", "user_root"}:
             return
         with self._lock:
             connections = [
@@ -157,7 +159,7 @@ class FeedSockets:
                     (kind == "session" and connection.session_id == target_id)
                     or (kind == "user" and connection.user_id == target_id)
                     or (
-                        kind == "user_vault"
+                        kind == "user_root"
                         and f"{connection.user_id}:{connection.vault_id}" == target_id
                     )
                 )
