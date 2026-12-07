@@ -854,7 +854,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
 ) -> None:
     enabled = sync_case.client.get("/v2/capabilities", headers=sync_case.headers)
     assert enabled.status_code == 200
-    assert enabled.json()["api"]["revision"] == 5
+    assert enabled.json()["api"]["revision"] == 6
     assert {item["id"] for item in enabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",
@@ -865,7 +865,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
     pair = _exchange(client, app)
     disabled = client.get("/v2/capabilities", headers=_auth(pair.access_token))
     assert disabled.status_code == 200
-    assert disabled.json()["api"]["revision"] == 5
+    assert disabled.json()["api"]["revision"] == 6
     assert {item["id"] for item in disabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",
@@ -984,6 +984,12 @@ def test_sync_route_inventory_is_complete_and_guarded(sync_case: SyncCase) -> No
         ("GET", "/v2/notes/{node_id}/versions"),
         ("GET", "/v2/notes/{node_id}/versions/{version_id}"),
         ("POST", "/v2/notes/{node_id}/versions/{version_id}/restore"),
+        ("GET", "/v2/roots"),
+        ("POST", "/v2/roots"),
+        ("PATCH", "/v2/roots/{root_id}"),
+        ("POST", "/v2/roots/{root_id}/trash"),
+        ("POST", "/v2/roots/{root_id}/restore"),
+        ("GET", "/v2/roots/trash"),
     }
     found = {
         (method, route.path)
@@ -993,3 +999,196 @@ def test_sync_route_inventory_is_complete_and_guarded(sync_case: SyncCase) -> No
         if (method, route.path) in expected
     }
     assert found == expected
+
+
+def test_root_routes_create_list_rename_trash_and_restore(sync_case: SyncCase) -> None:
+    root_id = "13" * 16
+    created = sync_case.client.post(
+        "/v2/roots",
+        headers=sync_case.headers,
+        json={"id": root_id, "name": "Project", "kind": "folder"},
+    )
+    assert created.status_code == 201
+    assert created.json() == {
+        "id": root_id,
+        "name": "Project",
+        "kind": "folder",
+        "role": "owner",
+        "owner_name": "owner",
+    }
+    repeated = sync_case.client.post(
+        "/v2/roots",
+        headers=sync_case.headers,
+        json={"id": root_id, "name": "Project", "kind": "folder"},
+    )
+    assert repeated.status_code == 200 and repeated.json() == created.json()
+
+    renamed = sync_case.client.patch(
+        f"/v2/roots/{root_id}",
+        headers=sync_case.headers,
+        json={"name": "Renamed"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Renamed"
+    listed = sync_case.client.get("/v2/roots", headers=sync_case.headers)
+    assert {root["id"] for root in listed.json()["roots"]} == {VAULT_ID, root_id}
+
+    trashed = sync_case.client.post(
+        f"/v2/roots/{root_id}/trash", headers=sync_case.headers, json={}
+    )
+    assert trashed.status_code == 204
+    assert [root["id"] for root in sync_case.client.get(
+        "/v2/roots/trash", headers=sync_case.headers
+    ).json()["roots"]] == [root_id]
+    restored = sync_case.client.post(
+        f"/v2/roots/{root_id}/restore", headers=sync_case.headers, json={}
+    )
+    assert restored.status_code == 204
+    assert sync_case.client.get(
+        "/v2/roots/trash", headers=sync_case.headers
+    ).json() == {"roots": []}
+
+
+def test_old_vault_listing_omits_revision_6_and_trashed_roots(
+    sync_case: SyncCase,
+) -> None:
+    trashed_id = "14" * 16
+    sync_case.app.root_service.create_root(
+        sync_case.owner_id,
+        sync_case.app.session_service.authenticate_access_token(
+            sync_case.owner_token
+        ).id,
+        root_id=trashed_id,
+        name="Trashed",
+        kind="folder",
+    )
+    sync_case.app.root_service.trash_root(
+        sync_case.owner_id,
+        sync_case.app.session_service.authenticate_access_token(
+            sync_case.owner_token
+        ).id,
+        trashed_id,
+    )
+    with sync_case.app.database.connect() as connection:
+        connection.execute(
+            "UPDATE vaults SET min_client_revision = 6 WHERE id = ?", (VAULT_ID,)
+        )
+
+    response = sync_case.client.get("/v2/vaults?include=shared", headers=sync_case.headers)
+    assert response.status_code == 200
+    assert response.json() == {"vaults": []}
+
+
+def test_revision_5_gets_update_required_across_root_data_routes(
+    sync_case: SyncCase,
+) -> None:
+    file_id = "23" * 16
+    sync_case.app.tree_service.apply_ops(
+        sync_case.owner_id,
+        sync_case.app.session_service.authenticate_access_token(
+            sync_case.owner_token
+        ).id,
+        VAULT_ID,
+        [TreeOp("45" * 16, "create", file_id, name="file.bin", kind="file")],
+    )
+    with sync_case.app.database.connect() as connection:
+        connection.execute(
+            "UPDATE vaults SET min_client_revision = 6 WHERE id = ?", (VAULT_ID,)
+        )
+
+    upload = {
+        "intent_id": "46" * 16,
+        "node_id": file_id,
+        "sha256": hashlib.sha256(b"").hexdigest(),
+        "size": 0,
+        "base_version_id": None,
+    }
+    old_requests = (
+        ("GET", f"/v2/vaults/{VAULT_ID}/tree", None),
+        ("POST", f"/v2/vaults/{VAULT_ID}/ops", {"ops": []}),
+        ("GET", f"/v2/vaults/{VAULT_ID}/feed?after=0", None),
+        ("POST", "/v2/passes", {"node_ids": [NOTE_ID]}),
+        ("POST", f"/v2/vaults/{VAULT_ID}/uploads", upload),
+    )
+    for method, path, body in old_requests:
+        kwargs: dict[str, Any] = {"headers": sync_case.headers}
+        if body is not None:
+            kwargs["json"] = body
+        _error(
+            sync_case.client.request(method, path, **kwargs),
+            426,
+            "update_required",
+        )
+
+    current_headers = {
+        **sync_case.headers,
+        "X-Akashic-Client-Revision": "6",
+    }
+    for method, path, body in old_requests:
+        kwargs = {"headers": current_headers}
+        if body is not None:
+            kwargs["json"] = body
+        response = sync_case.client.request(method, path, **kwargs)
+        assert response.status_code == 200, response.text
+
+
+def test_non_integer_client_revision_is_validation_failed(sync_case: SyncCase) -> None:
+    response = sync_case.client.get(
+        f"/v2/vaults/{VAULT_ID}/tree",
+        headers={
+            **sync_case.headers,
+            "X-Akashic-Client-Revision": "six",
+        },
+    )
+    _error(response, 400, "validation_failed")
+
+
+def test_trashed_root_data_routes_are_concealed_from_owner_and_grantee(
+    sync_case: SyncCase,
+) -> None:
+    file_id = "24" * 16
+    session_id = sync_case.app.session_service.authenticate_access_token(
+        sync_case.owner_token
+    ).id
+    make_share(sync_case.app.database, VAULT_ID, sync_case.other_id, "editor")
+    sync_case.app.tree_service.apply_ops(
+        sync_case.owner_id,
+        session_id,
+        VAULT_ID,
+        [TreeOp("47" * 16, "create", file_id, name="file.bin", kind="file")],
+    )
+    sync_case.app.root_service.trash_root(
+        sync_case.owner_id,
+        session_id,
+        VAULT_ID,
+    )
+
+    upload = {
+        "intent_id": "48" * 16,
+        "node_id": file_id,
+        "sha256": hashlib.sha256(b"hidden").hexdigest(),
+        "size": 6,
+        "base_version_id": None,
+    }
+    for token in (sync_case.owner_token, sync_case.other_token):
+        headers = {
+            **_auth(token),
+            "X-Akashic-Client-Revision": "6",
+        }
+        for method, path, body in (
+            ("GET", f"/v2/vaults/{VAULT_ID}/tree", None),
+            ("POST", f"/v2/vaults/{VAULT_ID}/ops", {"ops": []}),
+            ("GET", f"/v2/vaults/{VAULT_ID}/feed?after=0", None),
+            ("POST", f"/v2/vaults/{VAULT_ID}/uploads", upload),
+        ):
+            kwargs: dict[str, Any] = {"headers": headers}
+            if body is not None:
+                kwargs["json"] = body
+            _error(sync_case.client.request(method, path, **kwargs), 404, "not_found")
+
+        passes = sync_case.client.post(
+            "/v2/passes",
+            headers=headers,
+            json={"node_ids": [NOTE_ID, file_id]},
+        )
+        _error(passes, 404, "not_found")

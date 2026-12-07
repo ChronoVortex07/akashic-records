@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import sqlite3
 import warnings
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ from knowledge_api.config import ConfigError
 from knowledge_api.db import Database
 
 from .policy import NotVisible, Permission, require_node
+from .roots import require_root_revision
 
 PassMode = Literal["read", "edit"]
 
@@ -162,6 +164,7 @@ class PassService:
         user_id: str,
         node_id: str,
         mode: PassMode,
+        client_revision: int = 5,
     ) -> tuple[PassMode, str] | None:
         """Recompute admissibility and return the allowed mode and authoritative vault.
 
@@ -187,6 +190,7 @@ class PassService:
                 node = require_node(conn, user_id, node_id, Permission.READ)
             except NotVisible:
                 return None
+            require_root_revision(conn, node["vault_id"], client_revision)
             if node["kind"] != "note":
                 return None
 
@@ -203,6 +207,7 @@ class PassService:
         user_id: str,
         session_id: str,
         node_ids: list[str],
+        client_revision: int = 5,
     ) -> list[PassGrant]:
         grants: list[PassGrant] = []
         with self._db.connect() as conn:
@@ -215,7 +220,10 @@ class PassService:
                         Permission.READ,
                     )
                 except NotVisible:
+                    if self._is_member_of_trashed_root(conn, user_id, node_id):
+                        raise
                     continue
+                require_root_revision(conn, node["vault_id"], client_revision)
                 if node["kind"] != "note":
                     continue
                 mode: PassMode = "read"
@@ -244,3 +252,23 @@ class PassService:
                     )
                 )
         return grants
+
+    @staticmethod
+    def _is_member_of_trashed_root(
+        conn: sqlite3.Connection,
+        user_id: str,
+        node_id: str,
+    ) -> bool:
+        row = conn.execute(
+            """SELECT 1
+               FROM nodes AS n
+               JOIN vaults AS v ON v.id = n.vault_id
+               LEFT JOIN vault_shares AS s
+                 ON s.vault_id = v.id AND s.user_id = ?
+                    AND s.status = 'active'
+               WHERE n.id = ? AND v.deleted_at IS NOT NULL
+                 AND (v.owner_id = ? OR s.user_id IS NOT NULL)
+               LIMIT 1""",
+            (user_id, node_id, user_id),
+        ).fetchone()
+        return row is not None

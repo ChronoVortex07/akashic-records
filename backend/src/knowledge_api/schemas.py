@@ -158,6 +158,14 @@ class VaultInfo(_Model):
     owner_name: str
 
 
+class RootInfo(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    name: str
+    kind: Literal["folder", "file"]
+    role: Literal["owner", "manager", "editor", "viewer"]
+    owner_name: str
+
+
 class Person(_Model):
     user_id: str = Field(pattern=_ID_PATTERN)
     display_name: str
@@ -214,6 +222,20 @@ class SetRoleRequest(_Model):
 
 class VaultsResponse(_Model):
     vaults: list[VaultInfo]
+
+
+class RootsResponse(_Model):
+    roots: list[RootInfo]
+
+
+class CreateRootRequest(_Model):
+    id: str = Field(pattern=_ID_PATTERN)
+    name: str
+    kind: Literal["folder", "file"]
+
+
+class RenameRootRequest(_Model):
+    name: str
 
 
 class CreateVaultRequest(_Model):

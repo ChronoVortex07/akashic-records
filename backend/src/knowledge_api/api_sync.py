@@ -41,7 +41,14 @@ from .schemas import (
     VersionTextResponse,
 )
 from .sync.models import TreeOp as DomainTreeOp
-from .sync.policy import NotVisible, Permission, require_node, require_write_session
+from .sync.policy import (
+    NotVisible,
+    Permission,
+    require,
+    require_node,
+    require_write_session,
+)
+from .sync.roots import require_root_revision
 from .clock import format_utc
 from .sync.sync_client import RestoreDenied
 
@@ -89,6 +96,12 @@ def _fields(model: type[Any]) -> frozenset[str]:
 
 def _not_found() -> ApiError:
     return ApiError(404, ErrorCode.NOT_FOUND, "No such endpoint")
+
+
+def _require_root_access_revision(request: Request, root_id: str) -> None:
+    with request.app.state.database.connect() as connection:
+        require(connection, request.state.user.id, root_id, Permission.READ)
+        require_root_revision(connection, root_id, request.state.client_revision)
 
 
 def _node(value: Any) -> NodeView:
@@ -273,6 +286,7 @@ def build_sync_router(
     )
     def get_tree(vault_id: str, request: Request) -> TreeSnapshot:
         try:
+            _require_root_access_revision(request, vault_id)
             snapshot = request.app.state.tree_service.get_tree(
                 request.state.user.id, vault_id
             )
@@ -300,6 +314,7 @@ def build_sync_router(
             )
         ops = [DomainTreeOp(**item.model_dump()) for item in body.ops]
         try:
+            _require_root_access_revision(request, vault_id)
             results = await run_in_threadpool(
                 request.app.state.tree_service.apply_ops,
                 request.state.user.id,
@@ -324,6 +339,7 @@ def build_sync_router(
         limit: Annotated[int, Query(ge=1, le=500)] = 500,
     ) -> FeedPage:
         try:
+            _require_root_access_revision(request, vault_id)
             page = request.app.state.tree_service.feed(
                 request.state.user.id, vault_id, after, limit
             )
@@ -393,12 +409,16 @@ def build_sync_router(
                 ErrorCode.TOO_MANY_IDS,
                 "At most 200 node ids may be submitted at once",
             )
-        grants = await run_in_threadpool(
-            request.app.state.pass_service.issue_batch,
-            request.state.user.id,
-            request.state.device_session.id,
-            body.node_ids,
-        )
+        try:
+            grants = await run_in_threadpool(
+                request.app.state.pass_service.issue_batch,
+                request.state.user.id,
+                request.state.device_session.id,
+                body.node_ids,
+                request.state.client_revision,
+            )
+        except NotVisible:
+            raise _not_found() from None
         return PassesResponse(
             passes=[
                 PassGrant.model_validate(

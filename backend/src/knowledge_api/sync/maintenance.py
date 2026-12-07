@@ -21,6 +21,7 @@ class MaintenanceReport:
     idle_snapshots: int
     versions_deleted: int
     nodes_purged: int
+    roots_purged: int
     blobs_deleted: int
     tree_ops_deleted: int
     feed_events_deleted: int
@@ -123,6 +124,23 @@ def run_maintenance(
             (now,),
         ).rowcount
         for row in affected_owners:
+            quota.recompute(conn, row["owner_id"])
+
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        root_owners = conn.execute(
+            """SELECT DISTINCT owner_id
+               FROM vaults
+               WHERE deleted_at IS NOT NULL AND purge_after <= ?
+               ORDER BY owner_id""",
+            (now,),
+        ).fetchall()
+        roots_purged = conn.execute(
+            """DELETE FROM vaults
+               WHERE deleted_at IS NOT NULL AND purge_after <= ?""",
+            (now,),
+        ).rowcount
+        for row in root_owners:
             quota.recompute(conn, row["owner_id"])
 
     with db.connect() as conn:
@@ -254,6 +272,7 @@ def run_maintenance(
         idle_snapshots=idle_snapshots,
         versions_deleted=versions_deleted,
         nodes_purged=nodes_purged,
+        roots_purged=roots_purged,
         blobs_deleted=blobs_deleted,
         tree_ops_deleted=tree_ops_deleted,
         feed_events_deleted=feed_events_deleted,

@@ -11,6 +11,6 @@ API_VERSION = 1
 # Obsidian community directory, ADR-010); 3 added notes sync; 4 added attachment sync.
 # 5 added sharing routes and VaultInfo.owner_name.
 # Clients must check capabilities, never assume them.
-API_REVISION = 5
+API_REVISION = 6
 SUPPORTED_API_VERSIONS = (1, 2)
 API_VERSION_HEADER = "X-Knowledge-Api-Version"

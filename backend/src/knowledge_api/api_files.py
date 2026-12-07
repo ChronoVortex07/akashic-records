@@ -42,7 +42,8 @@ from .sync.files import (
     UploadCancelled,
     UploadMismatch,
 )
-from .sync.policy import NotVisible
+from .sync.policy import NotVisible, Permission, require, require_node
+from .sync.roots import require_root_revision
 
 _START_UPLOAD = TypeAdapter(StartUploadRequest)
 _COMMIT_UPLOAD = TypeAdapter(CommitUploadRequest)
@@ -130,6 +131,62 @@ PieceIndex = Annotated[int, BeforeValidator(_parse_piece_index)]
 
 def _not_found() -> ApiError:
     return ApiError(404, ErrorCode.NOT_FOUND, "No such endpoint")
+
+
+def _gate_root(request: Request, root_id: str) -> None:
+    try:
+        with request.app.state.database.connect() as connection:
+            require(connection, request.state.user.id, root_id, Permission.READ)
+            require_root_revision(
+                connection, root_id, request.state.client_revision
+            )
+    except NotVisible:
+        raise _not_found() from None
+
+
+def _gate_node(request: Request, node_id: str) -> None:
+    try:
+        with request.app.state.database.connect() as connection:
+            node = require_node(
+                connection, request.state.user.id, node_id, Permission.READ
+            )
+            require_root_revision(
+                connection, node["vault_id"], request.state.client_revision
+            )
+    except NotVisible:
+        raise _not_found() from None
+
+
+def _gate_upload(request: Request, upload_id: str) -> None:
+    try:
+        with request.app.state.database.connect() as connection:
+            row = connection.execute(
+                "SELECT vault_id FROM uploads WHERE id = ?", (upload_id,)
+            ).fetchone()
+            if row is None:
+                return
+            require(
+                connection,
+                request.state.user.id,
+                row["vault_id"],
+                Permission.READ,
+            )
+            require_root_revision(
+                connection, row["vault_id"], request.state.client_revision
+            )
+    except NotVisible:
+        raise _not_found() from None
+
+
+def _gate_upload_intent(request: Request, intent_id: str) -> None:
+    with request.app.state.database.connect() as connection:
+        row = connection.execute(
+            """SELECT vault_id FROM uploads
+               WHERE device_session_id = ? AND intent_id = ?""",
+            (request.state.device_session.id, intent_id),
+        ).fetchone()
+    if row is not None:
+        _gate_root(request, row["vault_id"])
 
 
 def _range_error(size: int) -> ApiError:
@@ -354,6 +411,7 @@ def build_file_router(
         body = await _json_body(
             request, _START_UPLOAD, _fields(StartUploadRequest)
         )
+        _gate_root(request, vault_id)
         value = await _service_call(
             request,
             request.app.state.files.start_upload,
@@ -381,6 +439,7 @@ def build_file_router(
         dependencies=[*authenticated, Depends(commit_rate_limit)],
     )
     async def cancel_upload(upload_id: str, request: Request) -> Response:
+        _gate_upload(request, upload_id)
         await _service_call(
             request, request.app.state.files.cancel_upload,
             request.state.user.id, request.state.device_session.id, upload_id,
@@ -396,6 +455,7 @@ def build_file_router(
     async def cancel_upload_intent(intent_id: str, request: Request) -> Response:
         if re.fullmatch(r"[0-9a-f]{32}", intent_id) is None:
             raise ApiError(422, ErrorCode.VALIDATION_FAILED, "Invalid upload intent")
+        _gate_upload_intent(request, intent_id)
         await _service_call(
             request, request.app.state.files.cancel_upload_intent,
             request.state.user.id, request.state.device_session.id, intent_id,
@@ -421,6 +481,7 @@ def build_file_router(
             ),
         ],
     ) -> PieceResponse:
+        _gate_upload(request, upload_id)
         content_type = request.headers.get("content-type", "")
         if content_type.split(";", 1)[0].strip().lower() != "application/octet-stream":
             raise ApiError(
@@ -463,6 +524,7 @@ def build_file_router(
         await _json_body(
             request, _COMMIT_UPLOAD, _fields(CommitUploadRequest)
         )
+        _gate_upload(request, upload_id)
         value = await _service_call(
             request,
             request.app.state.files.commit_upload,
@@ -502,6 +564,7 @@ def build_file_router(
         request: Request,
         range_header: Annotated[str | None, Header(alias="Range")] = None,
     ) -> Response:
+        _gate_node(request, node_id)
         if range_header is None:
             data, _size = await _small_whole_file(request, node_id, version_id)
             return Response(content=data, status_code=200, headers=_DOWNLOAD_HEADERS)
@@ -547,6 +610,7 @@ def build_file_router(
         dependencies=authenticated,
     )
     async def list_versions(node_id: str, request: Request) -> FileVersionsResponse:
+        _gate_node(request, node_id)
         values = await _service_call(
             request,
             request.app.state.files.list_versions,
@@ -569,6 +633,7 @@ def build_file_router(
         sha256: str,
         request: Request,
     ) -> Response:
+        _gate_node(request, node_id)
         content_type = request.headers.get("content-type", "")
         content_type = content_type.split(";", 1)[0].strip().lower()
         data = await request.body()
@@ -605,6 +670,7 @@ def build_file_router(
         sha256: str,
         request: Request,
     ) -> Response:
+        _gate_node(request, node_id)
         data = await _service_call(
             request,
             request.app.state.files.get_content_thumbnail,
@@ -626,6 +692,7 @@ def build_file_router(
         version_id: str,
         request: Request,
     ) -> Response:
+        _gate_node(request, node_id)
         content_type = request.headers.get("content-type", "")
         content_type = content_type.split(";", 1)[0].strip().lower()
         data = await request.body()
@@ -662,6 +729,7 @@ def build_file_router(
         version_id: str,
         request: Request,
     ) -> Response:
+        _gate_node(request, node_id)
         data = await _service_call(
             request,
             request.app.state.files.get_thumbnail,
@@ -682,6 +750,7 @@ def build_file_router(
         node_id: str, version_id: str, request: Request
     ) -> RestoreFileResponse:
         await _json_body(request, _RESTORE_FILE, _fields(RestoreFileRequest))
+        _gate_node(request, node_id)
         value = await _service_call(
             request,
             request.app.state.files.restore_version,

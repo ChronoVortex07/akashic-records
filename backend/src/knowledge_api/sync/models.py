@@ -8,6 +8,7 @@ from typing import Literal, TypeAlias
 from .policy import VaultRole
 
 NodeKind: TypeAlias = Literal["folder", "note", "file"]
+RootKind: TypeAlias = Literal["folder", "file"]
 TreeOpType: TypeAlias = Literal["create", "rename", "move", "delete", "restore"]
 OpStatus: TypeAlias = Literal[
     "ok",
@@ -24,6 +25,15 @@ FeedKind: TypeAlias = Literal["node.upsert", "node.removed", "note.content"]
 class Vault:
     id: str
     name: str
+    role: VaultRole
+    owner_name: str
+
+
+@dataclass(frozen=True)
+class Root:
+    id: str
+    name: str
+    kind: RootKind
     role: VaultRole
     owner_name: str
 

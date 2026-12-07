@@ -17,6 +17,8 @@ from .sync.policy import NotVisible, Permission, require
 WEB_SESSION_COOKIE = "__Host-kapi_session"
 FEED_SUBPROTOCOL = "akashic.feed.v1"
 _FEED_BEARER_PREFIX = "akashic.bearer."
+CLIENT_REVISION_HEADER = "X-Akashic-Client-Revision"
+LEGACY_CLIENT_REVISION = 5
 
 
 class WebSessionRequired(Exception):
@@ -100,7 +102,7 @@ def device_session(request: Request) -> DeviceSession:
     """Require an active device access token and publish its safe session id."""
 
     try:
-        return _authenticate_device_session(request, _bearer(request))
+        session = _authenticate_device_session(request, _bearer(request))
     except SessionError as exc:
         if exc.code == "session_revoked":
             raise ApiError(
@@ -115,6 +117,27 @@ def device_session(request: Request) -> DeviceSession:
             "Token is invalid or has expired",
             headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
         ) from None
+    request.state.client_revision = client_revision(request)
+    return session
+
+
+def client_revision(request: Request) -> int:
+    """Return the declared client revision, treating a missing header as revision 5."""
+
+    value = request.headers.get(CLIENT_REVISION_HEADER)
+    if value is None:
+        return LEGACY_CLIENT_REVISION
+    try:
+        revision = int(value.strip())
+    except ValueError:
+        revision = -1
+    if revision < 0:
+        raise ApiError(
+            400,
+            ErrorCode.VALIDATION_FAILED,
+            f"{CLIENT_REVISION_HEADER} must be a non-negative integer",
+        )
+    return revision
 
 
 def _websocket_bearer(websocket: WebSocket) -> str:

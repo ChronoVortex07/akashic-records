@@ -30,6 +30,7 @@ class ErrorCode(StrEnum):
     PIECE_MISMATCH = "piece_mismatch"
     UPLOAD_MISMATCH = "upload_mismatch"
     TOO_MANY_UPLOADS = "too_many_uploads"
+    UPDATE_REQUIRED = "update_required"
     RANGE_NOT_SATISFIABLE = "range_not_satisfiable"
     INTERNAL_ERROR = "internal_error"
 

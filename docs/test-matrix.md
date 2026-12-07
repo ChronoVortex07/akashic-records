@@ -5,6 +5,18 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 1 (2026-12-07): the three required security-control
+mutations were applied one at a time, detected by the named focused backend
+test, and immediately restored. The final focused Task 1 command passed 81
+tests; the full backend gate passed 1,890 tests, including OpenAPI drift. No
+mutation remains.
+
+| Task 1 mutation | Failing regression | Result |
+|---|---|---|
+| Drop the trashed-root branch from `vault_role` | `test_trash_conceals_every_policy_path_and_restore_within_30_days_restores_it` | 1 failed: the owner retained `VaultRole.OWNER` |
+| Skip the client-revision gate on the tree route | `test_revision_5_gets_update_required_across_root_data_routes` | 1 failed: revision 5 received the tree with HTTP 200 instead of 426 |
+| Let a manager trash a root | `test_only_the_owner_can_trash_a_root[manager]` | 1 failed: `NotVisible` was not raised |
+
 3A.1 fix round 3 (2026-12-07): all three re-review mutations were detected and
 restored. The final plugin gate passed 1,407 JavaScript tests (shared 55,
 sync-server 84, plugin 1,268; 43 live-service tests skipped). The one permitted

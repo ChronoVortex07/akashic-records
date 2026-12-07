@@ -16,7 +16,18 @@ SYNC_COLUMNS = {
         "id", "vault_id", "user_id", "email", "role", "status", "invited_by",
         "created_at", "updated_at", "expires_at",
     ],
-    "vaults": ["id", "owner_id", "name", "created_at", "updated_at"],
+    "vaults": [
+        "id",
+        "owner_id",
+        "name",
+        "created_at",
+        "updated_at",
+        "kind",
+        "deleted_at",
+        "deleted_by_session",
+        "purge_after",
+        "min_client_revision",
+    ],
     "nodes": [
         "id",
         "vault_id",
@@ -105,7 +116,7 @@ SYNC_COLUMNS = {
 def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "sync.db")
 
-    assert database.migrate() == 7
+    assert database.migrate() == 8
     with database.connect() as connection:
         tables = {
             row[0]
@@ -123,7 +134,7 @@ def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
 
     assert SYNC_COLUMNS.keys() <= tables
     assert columns == SYNC_COLUMNS
-    assert [row[0] for row in versions] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[0] for row in versions] == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) -> None:
@@ -152,7 +163,7 @@ def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) ->
         _insert_user(connection)
         _insert_session(connection)
 
-    assert database.migrate() == 7
+    assert database.migrate() == 8
     with database.connect() as connection:
         user = connection.execute(
             "select id, display_name from users where id = 'user-1'"
@@ -200,7 +211,7 @@ def test_migrate_from_schema_two_preserves_feed_and_adds_durable_state(
             (NOW,),
         )
 
-    assert database.migrate() == 7
+    assert database.migrate() == 8
     with database.connect() as connection:
         event = connection.execute(
             """SELECT vault_id, seq, node_id, kind
@@ -262,7 +273,7 @@ def test_migration_0004_from_schema_3_keeps_versions(tmp_path: Path) -> None:
             ),
         )
 
-    assert database.migrate() == 7
+    assert database.migrate() == 8
     with database.connect() as connection:
         rows = connection.execute(
             """SELECT id, kind, reason, sha256, size, content_seq
@@ -325,7 +336,7 @@ def test_migration_0005_from_schema_4(tmp_path: Path) -> None:
             (NOW, "a" * 64),
         )
 
-    assert database.migrate() == 7
+    assert database.migrate() == 8
     with database.connect() as connection:
         columns = [
             row[1] for row in connection.execute("PRAGMA table_info(thumbnails)")
@@ -346,7 +357,7 @@ def test_migration_0005_from_schema_4(tmp_path: Path) -> None:
         ("node_id", "nodes", "id", "CASCADE"),
         ("sha256", "blobs", "sha256", "NO ACTION"),
     }
-    assert applied == [1, 2, 3, 4, 5, 6, 7]
+    assert applied == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_migration_0006_from_schema_5(tmp_path: Path) -> None:
@@ -429,7 +440,7 @@ def test_migration_0006_from_schema_5(tmp_path: Path) -> None:
                )"""
         ).fetchone()[0]
 
-    assert database.migrate() == 7
+    assert database.migrate() == 8
     with database.connect() as connection:
         rows = connection.execute(
             """SELECT node_id, content_sha256, sha256, size, created_at
@@ -485,8 +496,8 @@ def test_migration_0007_from_schema_6(tmp_path: Path, keep_rows: bool) -> None:
             "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_kick'"
         ))
 
-    assert database.migrate() == 7
-    assert database.migrate() == 7
+    assert database.migrate() == 8
+    assert database.migrate() == 8
     with database.connect() as conn:
         assert [tuple(row) for row in conn.execute("SELECT * FROM kick_outbox ORDER BY id")] == before
         assert dict(conn.execute(
@@ -515,6 +526,139 @@ def test_migration_0007_from_schema_6(tmp_path: Path, keep_rows: bool) -> None:
             conn.execute(
                 """INSERT INTO kick_outbox(kind, target_id, created_at, next_attempt_at)
                    VALUES ('unknown', 'target', ?, ?)""", (NOW, NOW),
+            )
+
+
+def test_migration_0008_from_schema_7(tmp_path: Path) -> None:
+    database = Database(tmp_path / "sync.db")
+    preserved_tables = (
+        "nodes",
+        "documents",
+        "versions",
+        "vault_shares",
+        "vault_feed_state",
+        "feed_events",
+        "uploads",
+        "thumbnails",
+    )
+    with database.connect() as conn:
+        conn.execute(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        for version, path in Database._migrations():
+            if version > 7:
+                break
+            conn.executescript(f"BEGIN IMMEDIATE;\n{path.read_text(encoding='utf-8')}")
+            conn.execute("INSERT INTO schema_version VALUES (?, ?)", (version, NOW))
+
+        _insert_user(conn)
+        _insert_session(conn)
+        _insert_vault(conn)
+        _insert_node(conn, "note-1")
+        _insert_node(conn, "file-1", name="file.bin", kind="file")
+        conn.execute(
+            """INSERT INTO documents
+               (node_id, state, updated_at, pending_editors_json)
+               VALUES ('note-1', X'010203', ?, '[]')""",
+            (NOW,),
+        )
+        conn.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 3, ?)",
+            ("a" * 64, NOW),
+        )
+        conn.execute(
+            """INSERT INTO versions
+               (id, node_id, created_at, kind, reason, author_user_id,
+                device_session_id, sha256, size, content_seq)
+               VALUES ('version-1', 'file-1', ?, 'file', 'upload', 'user-1',
+                       'session-1', ?, 3, 1)""",
+            (NOW, "a" * 64),
+        )
+        conn.execute(
+            """INSERT INTO vault_shares
+               (id, vault_id, user_id, email, role, status, invited_by,
+                created_at, updated_at, expires_at)
+               VALUES ('share-1', 'vault-1', 'user-1', 'user@example.com',
+                       'viewer', 'active', 'user-1', ?, ?, ?)""",
+            (NOW, NOW, "2027-12-03T00:00:00Z"),
+        )
+        conn.execute(
+            """INSERT INTO feed_events(vault_id, seq, node_id, kind, at)
+               VALUES ('vault-1', 7, 'note-1', 'node.upsert', ?)""",
+            (NOW,),
+        )
+        conn.execute(
+            """UPDATE vault_feed_state
+               SET sequence = 7, prune_watermark = 2
+               WHERE vault_id = 'vault-1'"""
+        )
+        conn.execute(
+            """INSERT INTO uploads
+               (id, intent_id, vault_id, node_id, user_id, device_session_id,
+                sha256, size, base_version_id, received_json, status,
+                version_id, replaced_version_id, created_at, last_activity_at,
+                announced_received, announced_at)
+               VALUES ('upload-1', 'intent-1', 'vault-1', 'file-1', 'user-1',
+                       'session-1', ?, 3, NULL, '[0]', 'open', NULL, NULL,
+                       ?, ?, 1, ?)""",
+            ("a" * 64, NOW, NOW, NOW),
+        )
+        conn.execute(
+            """INSERT INTO thumbnails
+               (node_id, content_sha256, sha256, size, created_at)
+               VALUES ('file-1', ?, ?, 3, ?)""",
+            ("a" * 64, "a" * 64, NOW),
+        )
+        conn.executemany(
+            """INSERT INTO kick_outbox
+               (id, kind, target_id, created_at, attempts, next_attempt_at, done_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                (41, "user_vault", "user-1:vault-1", NOW, 2, NOW, None),
+                (90, "node", "note-1", NOW, 1, NOW, NOW),
+            ),
+        )
+        conn.execute("DELETE FROM kick_outbox WHERE id = 90")
+
+        before_vaults = [tuple(row) for row in conn.execute(
+            "SELECT id, owner_id, name, created_at, updated_at FROM vaults ORDER BY id"
+        )]
+        before = {
+            table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in preserved_tables
+        }
+        before_kicks = [tuple(row) for row in conn.execute(
+            "SELECT * FROM kick_outbox ORDER BY id"
+        )]
+        before_sequence = dict(conn.execute("SELECT name, seq FROM sqlite_sequence"))
+
+    assert database.migrate() == 8
+    with database.connect() as conn:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT id, owner_id, name, created_at, updated_at FROM vaults ORDER BY id"
+        )] == before_vaults
+        for table, rows in before.items():
+            assert [tuple(row) for row in conn.execute(
+                f"SELECT * FROM {table} ORDER BY rowid"
+            )] == rows
+        assert [tuple(row) for row in conn.execute(
+            "SELECT kind, deleted_at, deleted_by_session, purge_after, min_client_revision "
+            "FROM vaults ORDER BY id"
+        )] == [("folder", None, None, None, 0)]
+        assert [tuple(row) for row in conn.execute(
+            "SELECT * FROM kick_outbox ORDER BY id"
+        )] == [
+            tuple("user_root" if value == "user_vault" else value for value in row)
+            for row in before_kicks
+        ]
+        assert dict(conn.execute("SELECT name, seq FROM sqlite_sequence")) == before_sequence
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        for kind in ("user_vault", "user_root"):
+            conn.execute(
+                """INSERT INTO kick_outbox(kind, target_id, created_at, next_attempt_at)
+                   VALUES (?, 'user-1:vault-1', ?, ?)""",
+                (kind, NOW, NOW),
             )
 
 
@@ -556,7 +700,7 @@ def test_shares_constraints_and_vault_cascade(database: Database) -> None:
 
 def test_incoming_upload_selection_uses_partial_activity_index(tmp_path: Path) -> None:
     database = Database(tmp_path / "sync.db")
-    assert database.migrate() == 7
+    assert database.migrate() == 8
 
     with database.connect() as connection:
         plan = connection.execute(

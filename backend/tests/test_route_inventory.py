@@ -49,6 +49,14 @@ SHARING_ROUTES = {
     ("POST", "/v2/invitations/{id}/accept"),
     ("POST", "/v2/invitations/{id}/decline"),
 }
+ROOT_ROUTES = {
+    ("GET", "/v2/roots"),
+    ("POST", "/v2/roots"),
+    ("PATCH", "/v2/roots/{root_id}"),
+    ("POST", "/v2/roots/{root_id}/trash"),
+    ("POST", "/v2/roots/{root_id}/restore"),
+    ("GET", "/v2/roots/trash"),
+}
 
 
 def walk_dependants(dependant: Dependant) -> Iterator[Dependant]:
@@ -184,6 +192,22 @@ def test_sharing_route_inventory_is_complete_and_device_guarded(app) -> None:
                 assert [d.call for d in walk_dependants(route.dependant) if d.call in GUARDS] == [device_session]
                 found.add((method, route.path))
     assert found == SHARING_ROUTES
+
+
+def test_root_route_inventory_is_complete_and_device_guarded(app) -> None:
+    found = set()
+    for route in walk_routes(app.fastapi.routes):
+        if not isinstance(route, APIRoute):
+            continue
+        for method in route.methods:
+            if (method, route.path) in ROOT_ROUTES:
+                assert [
+                    dependant.call
+                    for dependant in walk_dependants(route.dependant)
+                    if dependant.call in GUARDS
+                ] == [device_session]
+                found.add((method, route.path))
+    assert found == ROOT_ROUTES
 
 
 def test_docs_routes_are_allowed_only_when_enabled(settings) -> None:

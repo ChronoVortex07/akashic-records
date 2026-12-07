@@ -67,6 +67,7 @@ _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
         413: "Request body too large",
         415: "Content-Type must be application/json",
         422: "Request body failed validation",
+        426: "Client update required",
         429: "Too many requests",
         503: "Service unavailable or request timed out",
     }.items()

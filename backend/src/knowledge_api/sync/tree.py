@@ -101,6 +101,8 @@ class TreeService:
             rows = conn.execute(
                 """SELECT v.id, v.name, u.display_name AS owner_name
                    FROM vaults AS v JOIN users AS u ON u.id = v.owner_id
+                   WHERE v.deleted_at IS NULL
+                     AND v.min_client_revision <= 5
                    ORDER BY v.name COLLATE NOCASE, v.id"""
             ).fetchall()
             visible: list[Vault] = []
