@@ -40,6 +40,14 @@ describe('placement index', () => {
     expect(index.resolve('Projects/Shared')).toEqual({ rootId: SECOND, rel: '' });
   });
 
+  it('exposes a root display name independently of its placement path', () => {
+    const index = new PlacementIndex([
+      root(FIRST, '', { name: 'My knowledge base' }),
+    ], new Map(), '.obsidian');
+
+    expect(index.rootName(FIRST)).toBe('My knowledge base');
+  });
+
   it('local items and Shared with me resolve to null', () => {
     const index = new PlacementIndex(
       [root(FIRST, '')],

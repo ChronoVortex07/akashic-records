@@ -2,7 +2,7 @@ import { nameKey } from '@akashic-records/sync-shared';
 
 import type { LocalChange } from './adapter';
 import { pathKey } from './paths';
-import type { PlacementIndex, ResolvedPlacement } from './placements';
+import type { PlacementIndex } from './placements';
 
 export type Routed =
   | { type: 'root'; rootId: string; change: LocalChange }
@@ -15,6 +15,7 @@ export type Routed =
 /** Instance-scoped receipts for rename events caused by executing a move-back route. */
 export class MoveBackReceipts {
   private readonly expected = new Map<string, number>();
+  private descendantRename: DescendantRename | null = null;
 
   record(from: string, to: string): void {
     const key = receiptKey(from, to);
@@ -29,6 +30,27 @@ export class MoveBackReceipts {
     else this.expected.set(key, count - 1);
     return true;
   }
+
+  /** Ignores the rest of one synchronous Obsidian folder-rename event sequence. */
+  consumeDescendant(change: LocalChange): boolean {
+    const suppression = this.descendantRename;
+    if (suppression === null) return false;
+    if (change.type === 'rename' && isDescendantRename(change, suppression)) return true;
+    this.descendantRename = null;
+    return false;
+  }
+
+  suppressDescendants(from: string, to: string): void {
+    // One prefix pair bounds memory independently of the number of descendants.
+    // Obsidian emits one folder's descendants contiguously; the next unrelated
+    // event clears this record before it is classified.
+    this.descendantRename = { from: from.split('/'), to: to.split('/') };
+  }
+}
+
+interface DescendantRename {
+  from: string[];
+  to: string[];
 }
 
 /** Classifies a vault-wide change before any root-specific runtime can observe it. */
@@ -37,7 +59,9 @@ export function routeChange(
   index: PlacementIndex,
   receipts: MoveBackReceipts,
 ): Routed[] {
+  if (receipts.consumeDescendant(change)) return [{ type: 'local' }];
   if (change.type === 'rename' && receipts.consume(change.oldPath, change.path)) {
+    if (change.kind === 'folder') receipts.suppressDescendants(change.oldPath, change.path);
     return [{ type: 'local' }];
   }
 
@@ -47,21 +71,27 @@ export function routeChange(
   }
   if (change.type !== 'rename') return routeSimple(change, index, exactTop);
 
+  let routes: Routed[];
   if (exactTop !== null) {
-    return [{
+    routes = [{
       type: 'placement',
       rootId: exactTop.rootId,
       from: exactTop.path,
       to: change.path,
     }];
+  } else {
+    const base = routeRename(change, index);
+    if (change.kind !== 'folder' || base.type !== 'root' && base.type !== 'local') {
+      routes = [base];
+    } else {
+      const placements = movedDescendantPlacements(change.oldPath, change.path, index);
+      routes = placements.length === 0
+        ? [base]
+        : base.type === 'local' ? placements : [...placements, base];
+    }
   }
-
-  const base = routeRename(change, index);
-  if (change.kind !== 'folder' || base.type !== 'root' && base.type !== 'local') return [base];
-
-  const placements = movedDescendantPlacements(change.oldPath, change.path, index);
-  if (placements.length === 0) return [base];
-  return base.type === 'local' ? placements : [...placements, base];
+  if (change.kind === 'folder') receipts.suppressDescendants(change.oldPath, change.path);
+  return routes;
 }
 
 function routeSimple(
@@ -94,7 +124,7 @@ function routeRename(change: Extract<LocalChange, { type: 'rename' }>, index: Pl
       type: 'moveBack',
       from: change.path,
       to: change.oldPath,
-      rootName: placementName(index, source),
+      rootName: index.rootName(source.rootId),
     };
   }
   return {
@@ -143,16 +173,21 @@ function movedDescendantPlacements(from: string, to: string, index: PlacementInd
   return routes;
 }
 
-function placementName(index: PlacementIndex, source: ResolvedPlacement): string {
-  for (const top of index.tops()) {
-    if (index.resolve(top)?.rootId !== source.rootId || top === '') continue;
-    return top.split('/').at(-1)!;
-  }
-  return source.rel.split('/')[0] ?? '';
-}
-
 function hasPrefix(path: readonly string[], prefix: readonly string[]): boolean {
   return prefix.every((part, offset) => nameKey(part) === nameKey(path[offset] ?? ''));
+}
+
+function isDescendantRename(
+  change: Extract<LocalChange, { type: 'rename' }>,
+  suppression: DescendantRename,
+): boolean {
+  const from = change.oldPath.split('/');
+  const to = change.path.split('/');
+  if (from.length <= suppression.from.length || to.length <= suppression.to.length) return false;
+  if (!hasPrefix(from, suppression.from) || !hasPrefix(to, suppression.to)) return false;
+  const fromSuffix = from.slice(suppression.from.length);
+  const toSuffix = to.slice(suppression.to.length);
+  return fromSuffix.length === toSuffix.length && hasPrefix(fromSuffix, toSuffix);
 }
 
 function receiptKey(from: string, to: string): string {

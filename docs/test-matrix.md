@@ -5,6 +5,16 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 6 fix round 1 (2026-12-08): the required descendant-event
+suppression mutation was detected and restored. The complete-sequence move-out
+regression received four `moveBack` routes instead of exactly one. The restored
+focused suites passed 35 tests; the final full plugin gate is recorded in the
+Task 6 report. No mutation remains.
+
+| Task 6 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Route matching folder descendants instead of suppressing them | `a folder moved out of a root routes the complete emitted sequence as one move-back` | 1 failed: the folder and all three descendants each produced a `moveBack` route |
+
 Milestone 3R-1 Task 6 (2026-12-08): the required local-path isolation
 mutation was detected and restored. The final focused and full plugin gates
 are recorded in the Task 6 report. No mutation remains.

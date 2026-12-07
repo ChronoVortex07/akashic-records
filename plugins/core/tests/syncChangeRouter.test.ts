@@ -86,6 +86,82 @@ describe('change router', () => {
     }]);
   });
 
+  it('a within-root folder move routes the complete emitted sequence as one root change', async () => {
+    const vault = new MemoryVault({
+      'Akashic/Before/Child.md': 'child',
+      'Akashic/Before/Sub/Deep.md': 'deep',
+    });
+    const { changes, routes } = captureRoutes(vault, placementIndex());
+
+    await vault.renameFolderFromVault('Akashic/Before', 'Akashic/After');
+
+    expect(changes).toEqual([
+      { type: 'rename', oldPath: 'Akashic/Before', path: 'Akashic/After', kind: 'folder' },
+      {
+        type: 'rename',
+        oldPath: 'Akashic/Before/Child.md',
+        path: 'Akashic/After/Child.md',
+        kind: 'file',
+      },
+      {
+        type: 'rename',
+        oldPath: 'Akashic/Before/Sub',
+        path: 'Akashic/After/Sub',
+        kind: 'folder',
+      },
+      {
+        type: 'rename',
+        oldPath: 'Akashic/Before/Sub/Deep.md',
+        path: 'Akashic/After/Sub/Deep.md',
+        kind: 'file',
+      },
+    ]);
+    expect(routes).toEqual([
+      {
+        type: 'root',
+        rootId: FIRST,
+        change: { type: 'rename', oldPath: 'Before', path: 'After', kind: 'folder' },
+      },
+      { type: 'local' },
+      { type: 'local' },
+      { type: 'local' },
+    ]);
+  });
+
+  it('folder descendant suppression clears on the next unrelated event', () => {
+    const vault = new MemoryVault();
+    const { routes } = captureRoutes(vault, placementIndex());
+
+    vault.emit({
+      type: 'rename', oldPath: 'Akashic/Before', path: 'Akashic/After', kind: 'folder',
+    });
+    vault.emit({
+      type: 'rename', oldPath: 'Local/Before.md', path: 'Local/After.md', kind: 'file',
+    });
+    vault.emit({
+      type: 'rename',
+      oldPath: 'Akashic/Before/Later.md',
+      path: 'Akashic/After/Later.md',
+      kind: 'file',
+    });
+
+    expect(routes).toEqual([
+      {
+        type: 'root',
+        rootId: FIRST,
+        change: { type: 'rename', oldPath: 'Before', path: 'After', kind: 'folder' },
+      },
+      { type: 'local' },
+      {
+        type: 'root',
+        rootId: FIRST,
+        change: {
+          type: 'rename', oldPath: 'Before/Later.md', path: 'After/Later.md', kind: 'file',
+        },
+      },
+    ]);
+  });
+
   it.each(['create', 'modify', 'delete'] as const)('within-root %s translates its path', (type) => {
     const vault = new MemoryVault({ 'Akashic/Note.md': 'note' });
     const { routes } = captureRoutes(vault, placementIndex());
@@ -155,6 +231,50 @@ describe('change router', () => {
     }]);
   });
 
+  it('a folder moved out of a root routes the complete emitted sequence as one move-back', async () => {
+    const vault = new MemoryVault({
+      'Akashic/Folder/Child.md': 'child',
+      'Akashic/Folder/Sub/Deep.md': 'deep',
+    });
+    const { changes, routes } = captureRoutes(vault, placementIndex());
+
+    await vault.renameFolderFromVault('Akashic/Folder', 'Local/Folder');
+
+    expect(changes).toHaveLength(4);
+    expect(routes).toEqual([
+      {
+        type: 'moveBack',
+        from: 'Local/Folder',
+        to: 'Akashic/Folder',
+        rootName: 'Akashic',
+      },
+      { type: 'local' },
+      { type: 'local' },
+      { type: 'local' },
+    ]);
+    expect(routes.filter(({ type }) => type === 'moveBack')).toHaveLength(1);
+  });
+
+  it('a move-back out of a whole-vault root uses the root display name', () => {
+    const records = [root(FIRST, '', 'My knowledge base')];
+    const vault = new MemoryVault({ 'Folder/Note.md': 'note' });
+    const { routes } = captureRoutes(
+      vault,
+      placementIndex(records, new Map([[FIRST, ['Local']]])),
+    );
+
+    vault.emit({
+      type: 'rename', oldPath: 'Folder/Note.md', path: 'Local/Note.md', kind: 'file',
+    });
+
+    expect(routes).toEqual([{
+      type: 'moveBack',
+      from: 'Local/Note.md',
+      to: 'Folder/Note.md',
+      rootName: 'My knowledge base',
+    }]);
+  });
+
   it('root A to root B moves back', () => {
     const vault = new MemoryVault({ 'Akashic A/Note.md': 'note', 'Akashic B/Other.md': 'other' });
     const index = placementIndex([root(FIRST, 'Akashic A'), root(SECOND, 'Akashic B')]);
@@ -187,12 +307,11 @@ describe('change router', () => {
       'Projects/Own.md': 'own',
       'Projects/Shared/Nested.md': 'nested',
     });
-    const emitted: LocalChange[] = [];
-    vault.onChange((change) => emitted.push(change));
+    const { changes, routes } = captureRoutes(vault, placementIndex(records));
 
     await vault.renameFolderFromVault('Projects', 'Archive');
 
-    expect(emitted).toEqual([
+    expect(changes).toEqual([
       { type: 'rename', oldPath: 'Projects', path: 'Archive', kind: 'folder' },
       { type: 'rename', oldPath: 'Projects/Own.md', path: 'Archive/Own.md', kind: 'file' },
       { type: 'rename', oldPath: 'Projects/Shared', path: 'Archive/Shared', kind: 'folder' },
@@ -203,13 +322,16 @@ describe('change router', () => {
         kind: 'file',
       },
     ]);
-    expect(routeChange(emitted[0]!, placementIndex(records), new MoveBackReceipts())).toEqual([
+    expect(routes).toEqual([
       { type: 'placement', rootId: SECOND, from: 'Projects/Shared', to: 'Archive/Shared' },
       {
         type: 'root',
         rootId: FIRST,
         change: { type: 'rename', oldPath: 'Projects', path: 'Archive', kind: 'folder' },
       },
+      { type: 'local' },
+      { type: 'local' },
+      { type: 'local' },
     ]);
   });
 
@@ -225,5 +347,26 @@ describe('change router', () => {
 
     expect(routes).toEqual([{ type: 'local' }]);
     expect(receipts.consume('Local/Note.md', 'Akashic/Note.md')).toBe(false);
+  });
+
+  it('a folder move-back echo and all emitted children are ignored', async () => {
+    const vault = new MemoryVault({
+      'Local/Folder/Child.md': 'child',
+      'Local/Folder/Sub/Deep.md': 'deep',
+    });
+    const receipts = new MoveBackReceipts();
+    const { changes, routes } = captureRoutes(vault, placementIndex(), receipts);
+    receipts.record('Local/Folder', 'Akashic/Folder');
+
+    await vault.renameFolderFromVault('Local/Folder', 'Akashic/Folder');
+
+    expect(changes).toHaveLength(4);
+    expect(routes).toEqual([
+      { type: 'local' },
+      { type: 'local' },
+      { type: 'local' },
+      { type: 'local' },
+    ]);
+    expect(receipts.consume('Local/Folder', 'Akashic/Folder')).toBe(false);
   });
 });

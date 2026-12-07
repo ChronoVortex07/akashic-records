@@ -78,6 +78,12 @@ export class PlacementIndex {
     return rel === '' ? placement.record.path : `${placement.record.path}/${rel}`;
   }
 
+  rootName(rootId: string): string {
+    const placement = this.byRootId.get(rootId);
+    if (placement === undefined) throw new Error(`Unknown root id: ${rootId}`);
+    return placement.record.name;
+  }
+
   tops(): string[] {
     return [...this.byRootId.values()]
       .map(({ record }) => record.path)
