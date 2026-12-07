@@ -224,11 +224,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    subagents (ruling R22). P1 re-review: all 5 ADDRESSED. **P2a committed `b9be94d`** (plugin data safety; 1,359
    passed; re-review: all 5 ADDRESSED, one new path closed by ruling R28 in P2b). **P1b committed `8dc93c4`** (owned
    vaults keep device labels R23; awareness identity cached per connection R24; an inactive owner's vault grants
-   nothing R25; backend 1,876; re-review: all ADDRESSED, one narrow awareness_name race parked for M4). **P2b running**
-   (UI/presence/e2e + R28 resume-on-role-change refusal + R30 an intermittent `files.test.ts:504` e2e assertion race).
-   The first P2b dispatch was interrupted on 2026-12-06 before it changed anything; it was re-dispatched on 2026-12-07
-   (Opus implementer, same brief `fix-P2b-spec.md`, base `8dc93c4`). If it is interrupted again, check
-   `git status` and the report's progress log before re-dispatching. Then: one full `scripts/check.sh`, the wave's
+   nothing R25; backend 1,876; re-review: all ADDRESSED, one narrow awareness_name race parked for M4). **P2b committed `e947380`**
+   (2026-12-07, Opus; UI/presence/e2e + R28 resume-on-role-change refusal + R30 the `files.test.ts:504` assertion
+   race; plugin 1,382 passed, e2e 43/43; the two new e2e markers added to `scripts/e2e.sh` log canaries). **P2b re-review
+   and the full `scripts/check.sh` are running.** Then: the wave's
    adjudication, and the owner decides push/deploy/beta. **Not mergeable until then.**
    Then: owner decides push/deploy/beta 0.5.0-beta.1. Rulings R1–R30 are in the SDD ledger. **Resume at the next open step** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
