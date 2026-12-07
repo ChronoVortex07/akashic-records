@@ -111,9 +111,9 @@ def build_internal_app(
         validated = passes.validate(body.sid, body.sub, body.doc, body.mode)
         if validated is None:
             raise StarletteHTTPException(status_code=403)
-        mode, vault_id = validated
-        return {"mode": mode, "vault_id": vault_id,
-                "awareness_name": passes.awareness_name(body.sub, vault_id)}
+        mode, root_id = validated
+        return {"mode": mode, "root_id": root_id,
+                "awareness_name": passes.awareness_name(body.sub, root_id)}
 
     @app.post(
         "/internal/documents/{node_id}/load",

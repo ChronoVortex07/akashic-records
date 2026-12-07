@@ -36,6 +36,7 @@ from .config import Settings
 from .credentials import load_secret_key
 from .db import Database
 from .errors import ApiError, ErrorCode, error_body
+from .feed_mux import build_feed_mux_router
 from .feed_ws import FeedSockets, build_feed_ws_router
 from .guards import WebSessionRequired, public
 from .middleware import (
@@ -295,6 +296,7 @@ def build_fastapi(
     api.include_router(build_roots_router(settings, require_api_version))
     api.include_router(build_account_sync_router(settings, require_api_version))
     api.include_router(build_feed_ws_router())
+    api.include_router(build_feed_mux_router())
     api.include_router(build_auth_router(settings))
     api.include_router(build_account_router())
     api.include_router(build_admin_router(settings))

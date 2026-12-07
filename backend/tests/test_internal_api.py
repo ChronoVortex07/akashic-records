@@ -435,8 +435,8 @@ def test_pass_validation_recomputes_live_session_and_note_policy(
         )
 
     # R23: the owner-only roster carries no people-list label (null on the wire).
-    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit", "vault_id": VAULT_ID, "awareness_name": None}
-    assert read_only.status_code == 200 and read_only.json() == {"mode": "read", "vault_id": VAULT_ID, "awareness_name": None}
+    assert accepted.status_code == 200 and accepted.json() == {"mode": "edit", "root_id": VAULT_ID, "awareness_name": None}
+    assert read_only.status_code == 200 and read_only.json() == {"mode": "read", "root_id": VAULT_ID, "awareness_name": None}
     assert trashed.status_code == 403 and trashed.content == b""
 
 
@@ -473,7 +473,7 @@ def test_revision_6_pass_is_issued_then_validated_through_the_relay_path(
     assert response.status_code == 200
     assert response.json() == {
         "mode": "edit",
-        "vault_id": VAULT_ID,
+        "root_id": VAULT_ID,
         "awareness_name": None,
     }
 

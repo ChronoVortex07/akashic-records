@@ -97,7 +97,7 @@ export class MemoryKapi implements Kapi {
   async validatePass(pass: PassValidation): Promise<ValidatedPass> {
     this.validations.push({ ...pass });
     return {
-      mode: await this.validatePassImpl(pass), vaultId: this.vaults.get(pass.doc) ?? '1'.repeat(32),
+      mode: await this.validatePassImpl(pass), rootId: this.vaults.get(pass.doc) ?? '1'.repeat(32),
       awarenessName: this.people.get(pass.sub) ?? null,
     };
   }

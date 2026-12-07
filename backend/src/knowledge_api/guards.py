@@ -16,7 +16,9 @@ from .sync.policy import NotVisible, Permission, require
 
 WEB_SESSION_COOKIE = "__Host-kapi_session"
 FEED_SUBPROTOCOL = "akashic.feed.v1"
+FEED_MUX_SUBPROTOCOL = "akashic.feed.v2"
 _FEED_BEARER_PREFIX = "akashic.bearer."
+_CLIENT_REVISION_PREFIX = "akashic.client-revision."
 CLIENT_REVISION_HEADER = "X-Akashic-Client-Revision"
 LEGACY_CLIENT_REVISION = 5
 
@@ -152,6 +154,20 @@ def _websocket_bearer(websocket: WebSocket) -> str:
     return candidates[0]
 
 
+def _websocket_client_revision(websocket: WebSocket) -> int:
+    offered = websocket.scope.get("subprotocols", ())
+    candidates = [
+        protocol[len(_CLIENT_REVISION_PREFIX) :]
+        for protocol in offered
+        if protocol.startswith(_CLIENT_REVISION_PREFIX)
+    ]
+    if not candidates:
+        return LEGACY_CLIENT_REVISION
+    if len(candidates) != 1 or not candidates[0].isdigit():
+        raise SessionError("invalid_grant")
+    return int(candidates[0])
+
+
 def _require_feed_vault(websocket: WebSocket, user_id: str, vault_id: str) -> None:
     with websocket.app.state.database.connect() as connection:
         require(connection, user_id, vault_id, Permission.READ)
@@ -189,6 +205,35 @@ async def device_session_ws(
         selected = (
             FEED_SUBPROTOCOL
             if FEED_SUBPROTOCOL in websocket.scope.get("subprotocols", ())
+            else None
+        )
+        await websocket.accept(subprotocol=selected)
+        raise WebSocketException(code=4401) from None
+
+
+async def device_session_mux_ws(websocket: WebSocket) -> DeviceSession:
+    """Authenticate one multiplexed feed socket without authorizing a root."""
+
+    try:
+        offered = websocket.scope.get("subprotocols", ())
+        if FEED_MUX_SUBPROTOCOL not in offered:
+            raise SessionError("invalid_grant")
+        if getattr(websocket.app.state, "tree_service", None) is None:
+            raise SessionError("invalid_grant")
+        token = _websocket_bearer(websocket)
+        revision = _websocket_client_revision(websocket)
+        session = await run_in_threadpool(
+            _authenticate_device_session,
+            websocket,
+            token,
+        )
+        websocket.state.feed_access_token = token
+        websocket.state.client_revision = revision
+        return session
+    except SessionError:
+        selected = (
+            FEED_MUX_SUBPROTOCOL
+            if FEED_MUX_SUBPROTOCOL in websocket.scope.get("subprotocols", ())
             else None
         )
         await websocket.accept(subprotocol=selected)
@@ -235,6 +280,7 @@ GUARDS = (
     public,
     device_session,
     device_session_ws,
+    device_session_mux_ws,
     web_session,
     web_admin,
     web_owner,

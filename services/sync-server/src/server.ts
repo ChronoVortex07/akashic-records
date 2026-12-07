@@ -28,7 +28,7 @@ import type { PassClaims, PassVerifier } from './passes.js';
 
 interface SyncContext extends AdmissionContext {
   userId?: string;
-  vaultId?: string;
+  rootId?: string;
   sessionId?: string;
   mode?: 'read' | 'edit';
   exp?: number;
@@ -66,7 +66,7 @@ interface PendingAdmission {
   id: string;
   nodeId: string;
   userId: string;
-  vaultId: string;
+  rootId: string;
   sessionId: string;
   revoked: boolean;
   route: AdmissionRoute;
@@ -118,7 +118,7 @@ export function createSyncServer(
   const connectionTimers = new Map<Connection<SyncContext>, ConnectionTimers>();
   const closedConnections = new WeakSet<Connection<SyncContext>>();
   const pendingAdmissions = new Map<string, PendingAdmission>();
-  const validatingAdmissions = new Set<{ userId: string; kickedVaults: Set<string> }>();
+  const validatingAdmissions = new Set<{ userId: string; kickedRoots: Set<string> }>();
   const revokedAdmissions = new Set<string>();
   // Keyed by admission id: queued awareness can be handled before `connected`.
   // Set at admission, refreshed at renewal, dropped on kicks and closes.
@@ -156,9 +156,9 @@ export function createSyncServer(
         claims = await deps.verifier.verify(token, documentName);
         if (destroyed) throw null;
         const priorNodeDenial = nodeDenialGeneration(claims.doc);
-        // Vault identity arrives from Python. Retain kicks only for this in-flight
+        // Root identity arrives from Python. Retain kicks only for this in-flight
         // validation so a stale response cannot admit it after a role change.
-        const validation = { userId: claims.sub, kickedVaults: new Set<string>() };
+        const validation = { userId: claims.sub, kickedRoots: new Set<string>() };
         validatingAdmissions.add(validation);
         try {
           validated = await deps.kapi.validatePass({
@@ -167,7 +167,7 @@ export function createSyncServer(
             doc: claims.doc,
             mode: claims.mode,
           });
-          if (validation.kickedVaults.has(validated.vaultId)) throw null;
+          if (validation.kickedRoots.has(validated.rootId)) throw null;
         } finally {
           validatingAdmissions.delete(validation);
         }
@@ -195,7 +195,7 @@ export function createSyncServer(
         id: admissionId,
         nodeId: documentName,
         userId: claims.sub,
-        vaultId: validated.vaultId,
+        rootId: validated.rootId,
         sessionId: claims.sid,
         revoked: false,
         route,
@@ -205,7 +205,7 @@ export function createSyncServer(
         userId: claims.sub,
         name: validated.awarenessName ?? null,
       });
-      return { ...contextFromClaims(claims, admissionId, validated.vaultId), admissionRoute: route };
+      return { ...contextFromClaims(claims, admissionId, validated.rootId), admissionRoute: route };
     },
     connected: async ({ connection, context }) => {
       connection.onClose(() => {
@@ -270,7 +270,7 @@ export function createSyncServer(
       if (
         claims.sub !== context.userId
         || claims.sid !== context.sessionId
-        || validated.vaultId !== context.vaultId
+        || validated.rootId !== context.rootId
       ) {
         terminate(connection, EXPIRED);
         return;
@@ -643,10 +643,10 @@ export function createSyncServer(
 
   function kick(kind: KickKind, id: string): number {
     if (kind === 'user_root') {
-      const [userId, vaultId] = id.split(':');
+      const [userId, rootId] = id.split(':');
       for (const validation of validatingAdmissions) {
-        if (validation.userId === userId && vaultId !== undefined) {
-          validation.kickedVaults.add(vaultId);
+        if (validation.userId === userId && rootId !== undefined) {
+          validation.kickedRoots.add(rootId);
         }
       }
     } else {
@@ -921,14 +921,14 @@ function matchesKick(kind: KickKind, id: string, nodeId: string, context: SyncCo
     case 'node': return nodeId === id;
     case 'user': return context.userId === id;
     case 'session': return context.sessionId === id;
-    case 'user_root': return `${context.userId}:${context.vaultId}` === id;
+    case 'user_root': return `${context.userId}:${context.rootId}` === id;
   }
 }
 
-function contextFromClaims(claims: PassClaims, admissionId: string, vaultId: string): SyncContext {
+function contextFromClaims(claims: PassClaims, admissionId: string, rootId: string): SyncContext {
   return {
     userId: claims.sub,
-    vaultId,
+    rootId,
     sessionId: claims.sid,
     mode: claims.mode,
     exp: claims.exp,
@@ -941,12 +941,12 @@ function completeContext(
 ): context is SyncContext & {
   userId: string;
   sessionId: string;
-  vaultId: string;
+  rootId: string;
   mode: 'read' | 'edit';
   exp: number;
 } {
   return completeEditorContext(context)
-    && typeof context.vaultId === 'string'
+    && typeof context.rootId === 'string'
     && (context.mode === 'read' || context.mode === 'edit')
     && typeof context.exp === 'number';
 }

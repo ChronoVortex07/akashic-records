@@ -5,6 +5,18 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 3 (2026-12-08): all three required multiplex-feed
+security mutations were applied one at a time, detected by the named focused
+backend test, and immediately restored. The restored controls passed together;
+the final focused and full gates are recorded in the Task 3 report. No mutation
+remains.
+
+| Task 3 mutation | Failing regression | Result |
+|---|---|---|
+| Close the whole multiplexed socket for a `user_root` kick | `test_user_root_kick_revokes_one_subscription_and_keeps_the_others` | 1 failed: the socket closed with 4401 instead of sending `revoked` and preserving the other root |
+| Send a distinct frame for a forbidden root | `test_denied_is_identical_for_unknown_trashed_and_forbidden_roots` | 1 failed: the forbidden response was `forbidden` while unknown and trashed responses were byte-identical `denied` frames |
+| Subscribe without the post-registration policy recheck | `test_subscribe_racing_a_removal_yields_denied_never_seq` | 1 failed: the removed member received a root sequence instead of `denied` |
+
 Milestone 3R-1 Task 2 fix round 1 (2026-12-08): the account-feed dependency
 pairing mutation was detected and restored. Removing the shared coordinator's
 feed/notifier pairing guard made both missing-dependency cases fail. The final

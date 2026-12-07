@@ -22,7 +22,7 @@ export interface PassValidation {
 
 export interface ValidatedPass {
   mode: 'read' | 'edit';
-  vaultId: string;
+  rootId: string;
   awarenessName?: string | null;
 }
 
@@ -99,13 +99,13 @@ export class KapiClient implements Kapi {
       !isRecord(value)
       || Object.keys(value).length !== 3
       || (value.mode !== 'read' && value.mode !== 'edit')
-      || typeof value.vault_id !== 'string'
-      || !ID_PATTERN.test(value.vault_id)
+      || typeof value.root_id !== 'string'
+      || !ID_PATTERN.test(value.root_id)
       || (value.awareness_name !== null && typeof value.awareness_name !== 'string')
     ) {
       throw new KapiError('pass validation response had the wrong shape');
     }
-    return { mode: value.mode, vaultId: value.vault_id, awarenessName: value.awareness_name };
+    return { mode: value.mode, rootId: value.root_id, awarenessName: value.awareness_name };
   }
 
   async load(nodeId: string): Promise<Uint8Array | null> {

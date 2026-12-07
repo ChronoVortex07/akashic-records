@@ -41,13 +41,17 @@ class _FeedConnection:
     websocket: WebSocket
     session_id: str
     user_id: str
-    vault_id: str
+    vault_id: str | None
     loop: asyncio.AbstractEventLoop
     order: int
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     close_sent: threading.Event = field(default_factory=threading.Event)
     close_code: int | None = None
     admitted: bool = True
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    subscriptions: set[str] = field(default_factory=set)
+    pending_subscriptions: set[str] = field(default_factory=set)
+    revoked_subscriptions: list[str] = field(default_factory=list)
 
 
 class FeedSockets:
@@ -68,7 +72,11 @@ class FeedSockets:
         self._next_order = 0
         self._lock = threading.Lock()
 
-    async def register(self, websocket: WebSocket, vault_id: str) -> _FeedConnection:
+    async def register(
+        self,
+        websocket: WebSocket,
+        vault_id: str | None,
+    ) -> _FeedConnection:
         evicted: _FeedConnection | None = None
         with self._lock:
             session_connections = [
@@ -126,6 +134,73 @@ class FeedSockets:
         with self._lock:
             return connection.close_code
 
+    def begin_subscription(
+        self,
+        connection: _FeedConnection,
+        root_id: str,
+        *,
+        limit: int = 512,
+    ) -> bool:
+        """Register a pending mux subscription before its final policy check."""
+
+        with self._lock:
+            if connection not in self._connections or not connection.admitted:
+                return False
+            if root_id in connection.subscriptions:
+                return True
+            if root_id in connection.pending_subscriptions:
+                return True
+            if (
+                len(connection.subscriptions)
+                + len(connection.pending_subscriptions)
+                >= limit
+            ):
+                return False
+            connection.pending_subscriptions.add(root_id)
+            return True
+
+    def finish_subscription(
+        self,
+        connection: _FeedConnection,
+        root_id: str,
+    ) -> bool:
+        """Promote a still-pending subscription after the second policy check."""
+
+        with self._lock:
+            if connection not in self._connections or not connection.admitted:
+                return False
+            if root_id in connection.subscriptions:
+                return True
+            if root_id not in connection.pending_subscriptions:
+                return False
+            connection.pending_subscriptions.remove(root_id)
+            connection.subscriptions.add(root_id)
+            return True
+
+    def unsubscribe(self, connection: _FeedConnection, root_id: str) -> None:
+        with self._lock:
+            connection.pending_subscriptions.discard(root_id)
+            connection.subscriptions.discard(root_id)
+            connection.revoked_subscriptions = [
+                revoked
+                for revoked in connection.revoked_subscriptions
+                if revoked != root_id
+            ]
+
+    def is_subscribed(self, connection: _FeedConnection, root_id: str) -> bool:
+        with self._lock:
+            return root_id in connection.subscriptions
+
+    def subscriptions(self, connection: _FeedConnection) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(connection.subscriptions))
+
+    def take_revocations(self, connection: _FeedConnection) -> list[str]:
+        with self._lock:
+            revoked = connection.revoked_subscriptions
+            connection.revoked_subscriptions = []
+            return revoked
+
     @staticmethod
     def _wake(connection: _FeedConnection) -> None:
         if connection.loop.is_closed():
@@ -143,6 +218,22 @@ class FeedSockets:
         except RuntimeError:
             connection.close_sent.set()
 
+    @staticmethod
+    def _wake_changed(connection: _FeedConnection) -> None:
+        if connection.loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is connection.loop:
+            connection.changed.set()
+            return
+        try:
+            connection.loop.call_soon_threadsafe(connection.changed.set)
+        except RuntimeError:
+            return
+
     def close_matching(self, kind: str, target_id: str) -> None:
         """Close session, user or user/root matches; node kicks do not affect feeds."""
 
@@ -150,25 +241,42 @@ class FeedSockets:
             kind = "user_root"
         if kind not in {"session", "user", "user_root"}:
             return
+        connections: list[_FeedConnection] = []
+        changed: list[_FeedConnection] = []
         with self._lock:
-            connections = [
-                connection
-                for connection in self._connections
-                if not connection.close_sent.is_set()
-                and (
+            for connection in self._connections:
+                if connection.close_sent.is_set():
+                    continue
+                close = (
                     (kind == "session" and connection.session_id == target_id)
                     or (kind == "user" and connection.user_id == target_id)
                     or (
                         kind == "user_root"
-                        and f"{connection.user_id}:{connection.vault_id}" == target_id
+                        and connection.vault_id is not None
+                        and f"{connection.user_id}:{connection.vault_id}"
+                        == target_id
                     )
                 )
-            ]
-            for connection in connections:
-                connection.close_code = _UNAUTHORIZED_CLOSE
+                if close:
+                    connection.close_code = _UNAUTHORIZED_CLOSE
+                    connections.append(connection)
+                    continue
+                if kind != "user_root" or connection.vault_id is not None:
+                    continue
+                user_id, separator, root_id = target_id.partition(":")
+                if not separator or connection.user_id != user_id:
+                    continue
+                if root_id in connection.pending_subscriptions:
+                    connection.pending_subscriptions.remove(root_id)
+                if root_id in connection.subscriptions:
+                    connection.subscriptions.remove(root_id)
+                    connection.revoked_subscriptions.append(root_id)
+                    changed.append(connection)
 
         for connection in connections:
             self._wake(connection)
+        for connection in changed:
+            self._wake_changed(connection)
 
         try:
             asyncio.get_running_loop()
@@ -187,7 +295,7 @@ async def _discard_client_messages(websocket: WebSocket) -> None:
             return
 
 
-def _authentication_is_live(websocket: WebSocket, vault_id: str) -> bool:
+def _session_authentication_is_live(websocket: WebSocket) -> bool:
     try:
         authentication = (
             websocket.app.state.session_service.authenticate_access_token_with_expiry(
@@ -204,16 +312,27 @@ def _authentication_is_live(websocket: WebSocket, vault_id: str) -> bool:
         return False
     if user.id != websocket.state.user.id:
         return False
+    websocket.state.access_token_expires_at = authentication.expires_at
+    websocket.state.device_session = session
+    websocket.state.user = user
+    return True
+
+
+def _authentication_is_live(websocket: WebSocket, vault_id: str) -> bool:
+    if not _session_authentication_is_live(websocket):
+        return False
     # A share can be removed after the route guard but before registration,
     # when the committed kick has no local connection to match yet.
     try:
         with websocket.app.state.database.connect() as connection:
-            require(connection, user.id, vault_id, Permission.READ)
+            require(
+                connection,
+                websocket.state.user.id,
+                vault_id,
+                Permission.READ,
+            )
     except NotVisible:
         return False
-    websocket.state.access_token_expires_at = authentication.expires_at
-    websocket.state.device_session = session
-    websocket.state.user = user
     return True
 
 

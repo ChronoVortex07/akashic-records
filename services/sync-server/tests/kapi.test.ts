@@ -14,10 +14,10 @@ afterEach(async () => {
 });
 
 describe('KapiClient', () => {
-  it.each(['read', 'edit'])('validates %s passes with the authoritative vault id', async (mode) => {
+  it.each(['read', 'edit'])('validate returns root_id for %s passes', async (mode) => {
     const directory = await mkdtemp(join(tmpdir(), 'akashic-kapi-validation-'));
     const socketPath = join(directory, 'kapi.sock');
-    let payload: unknown = { mode, vault_id: 'a'.repeat(32), awareness_name: null };
+    let payload: unknown = { mode, root_id: 'a'.repeat(32), awareness_name: null };
     const server = createServer((_request, response) => {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify(payload));
@@ -29,12 +29,12 @@ describe('KapiClient', () => {
     });
     const client = new KapiClient(socketPath, Buffer.alloc(32, 1));
     const validation = { sid: 's', sub: 'u', doc: 'b'.repeat(32), mode: 'edit' as const };
-    await expect(client.validatePass(validation)).resolves.toEqual({ mode, vaultId: 'a'.repeat(32), awarenessName: null });
+    await expect(client.validatePass(validation)).resolves.toEqual({ mode, rootId: 'a'.repeat(32), awarenessName: null });
     for (const invalid of [
-      { mode }, { mode, vault_id: null }, { mode, vault_id: 'a'.repeat(31) },
-      { mode, vault_id: 'A'.repeat(32) }, { mode, vault_id: 'z'.repeat(32) },
-      { mode: 'owner', vault_id: 'a'.repeat(32) },
-      { mode, vault_id: 'a'.repeat(32), extra: true },
+      { mode }, { mode, root_id: null }, { mode, root_id: 'a'.repeat(31) },
+      { mode, root_id: 'A'.repeat(32) }, { mode, root_id: 'z'.repeat(32) },
+      { mode: 'owner', root_id: 'a'.repeat(32) },
+      { mode, root_id: 'a'.repeat(32), extra: true },
     ]) {
       payload = invalid;
       await expect(client.validatePass(validation)).rejects.toThrow('wrong shape');

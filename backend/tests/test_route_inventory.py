@@ -63,6 +63,10 @@ ACCOUNT_ROUTES = {
     ("DELETE", "/v2/placements/{root_id}"),
     ("GET", "/v2/account/feed"),
 }
+FEED_WS_ROUTES = {
+    "/v2/vaults/{vault_id}/feed/ws",
+    "/v2/feed/ws",
+}
 
 
 def walk_dependants(dependant: Dependant) -> Iterator[Dependant]:
@@ -230,6 +234,22 @@ def test_account_route_inventory_is_complete_and_device_guarded(app) -> None:
                 ] == [device_session]
                 found.add((method, route.path))
     assert found == ACCOUNT_ROUTES
+
+
+def test_feed_websocket_route_inventory_is_complete_and_guarded(app) -> None:
+    found = set()
+    for route in walk_routes(app.fastapi.routes):
+        if not isinstance(route, APIWebSocketRoute):
+            continue
+        if route.path in FEED_WS_ROUTES:
+            guards = [
+                dependant.call
+                for dependant in walk_dependants(route.dependant)
+                if dependant.call in GUARDS
+            ]
+            assert len(guards) == 1
+            found.add(route.path)
+    assert found == FEED_WS_ROUTES
 
 
 def test_docs_routes_are_allowed_only_when_enabled(settings) -> None:
