@@ -27,7 +27,7 @@ dependencies).
 `docs/superpowers/specs/2026-12-07-akashic-folders-mockups/` (inline styles are reference only; implement with classes).
 The platform design and the 3A spec (`2026-12-05-m3-sharing-design.md`) still apply where these don't change them.
 
-**Branch:** `akashic-3r1` (from `main` `4ea3319`). Ledger: `.superpowers/sdd/2026-12-07-3r1/` (git-ignored; the
+**Branch:** `akashic-3r1` (from `main` `4ea3319`). Ledger: `.superpowers/sdd/2026-12-07-3r1-akashic-folders/` (git-ignored; the
 code maps `map-A..D-report.md` there carry `path:line` references for every module named below).
 
 **Planning rulings (owner, 2026-12-07):** P1: moving an item **out** of an Akashic folder into a local folder (it
