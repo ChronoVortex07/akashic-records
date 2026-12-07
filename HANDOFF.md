@@ -226,10 +226,14 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-016 
    vaults keep device labels R23; awareness identity cached per connection R24; an inactive owner's vault grants
    nothing R25; backend 1,876; re-review: all ADDRESSED, one narrow awareness_name race parked for M4). **P2b committed `e947380`**
    (2026-12-07, Opus; UI/presence/e2e + R28 resume-on-role-change refusal + R30 the `files.test.ts:504` assertion
-   race; plugin 1,382 passed, e2e 43/43; the two new e2e markers added to `scripts/e2e.sh` log canaries). **P2b re-review
-   and the full `scripts/check.sh` are running.** Then: the wave's
-   adjudication, and the owner decides push/deploy/beta. **Not mergeable until then.**
-   Then: owner decides push/deploy/beta 0.5.0-beta.1. Rulings R1–R30 are in the SDD ledger. **Resume at the next open step** in the SDD ledger
+   race; plugin 1,382 passed, e2e 43/43; the two new e2e markers added to `scripts/e2e.sh` log canaries). P2b re-review:
+   all nine ADDRESSED, two minors (matrix evidence → fixed `efb44b8`; an unisolated awareness-rebind listener chain with
+   no reachable trigger → parked M4). **Full `scripts/check.sh` green on `e947380`** (backend 1,876, shared 55, sync
+   server 84, plugin 1,243, e2e 43, log scans clean, compose OK). **FIX WAVE ADJUDICATED 2026-12-07: all final-review
+   findings addressed; the branch is mergeable.** Parked for M4 from the wave: listed at the end of the SDD ledger
+   (`- Fix wave: parked (M4)` lines). **Next: the owner decides push/deploy/beta 0.5.0-beta.1** — deploy = fast-forward
+   `main`, push (CI), backup + schema-7 roll of both images (gateway unchanged), test-matrix §9 deployment checks, then
+   the beta and the S1–S7 device check (owner + a second active account on Android/iPad). Rulings R1–R30 are in the SDD ledger. **Resume at the next open step** in the SDD ledger
    `.superpowers/sdd/2026-12-05-m3a-whole-vault-sharing/progress.md` (git-ignored; rulings, dispatch footer,
    per-task briefs/reports/reviews; its last lines say where it stopped). Owner allowed running until the
    Claude weekly budget is used up (2026-12-06); the work resumed on 2026-12-07 at the owner's request after the weekly
