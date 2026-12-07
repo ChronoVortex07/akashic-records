@@ -289,7 +289,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
      **Design APPROVED by the owner 2026-12-07.** Owner: implementation runs in a FRESH session — start with
      superpowers:writing-plans for stage **3R-1** (design §9), then subagent-driven execution as before. 3B
      (links/web reader) comes after the redesign (owner ruling). Owner standing rule: no helper text in any UI.
-     Codex: this session spent the 5h window from 81% to ~85% on the 3A.1 review and fixes (owner go-ahead). For 3R-1,
+     Codex: this session spent the 5h window from 81% to 83% on the 3A.1 review and fixes (owner go-ahead). For 3R-1,
      route by `ch roster` as before: Sol implementers, Astra (standing clearance for Akashic work, `--escalation-approved`)
      on the hard/security tasks and the final review; past 80% the quota go-ahead is still a separate ask.
 1. **Owner device check for 3A** — done 2026-12-07 (owner: "tests pass"; gaps above). Original row text:
