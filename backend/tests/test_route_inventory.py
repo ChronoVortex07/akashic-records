@@ -57,6 +57,12 @@ ROOT_ROUTES = {
     ("POST", "/v2/roots/{root_id}/restore"),
     ("GET", "/v2/roots/trash"),
 }
+ACCOUNT_ROUTES = {
+    ("GET", "/v2/placements"),
+    ("PUT", "/v2/placements/{root_id}"),
+    ("DELETE", "/v2/placements/{root_id}"),
+    ("GET", "/v2/account/feed"),
+}
 
 
 def walk_dependants(dependant: Dependant) -> Iterator[Dependant]:
@@ -208,6 +214,22 @@ def test_root_route_inventory_is_complete_and_device_guarded(app) -> None:
                 ] == [device_session]
                 found.add((method, route.path))
     assert found == ROOT_ROUTES
+
+
+def test_account_route_inventory_is_complete_and_device_guarded(app) -> None:
+    found = set()
+    for route in walk_routes(app.fastapi.routes):
+        if not isinstance(route, APIRoute):
+            continue
+        for method in route.methods:
+            if (method, route.path) in ACCOUNT_ROUTES:
+                assert [
+                    dependant.call
+                    for dependant in walk_dependants(route.dependant)
+                    if dependant.call in GUARDS
+                ] == [device_session]
+                found.add((method, route.path))
+    assert found == ACCOUNT_ROUTES
 
 
 def test_docs_routes_are_allowed_only_when_enabled(settings) -> None:

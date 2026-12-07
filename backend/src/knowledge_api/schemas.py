@@ -228,6 +228,38 @@ class RootsResponse(_Model):
     roots: list[RootInfo]
 
 
+class Placement(_Model):
+    root_id: str = Field(pattern=_ID_PATTERN)
+    path: str
+
+
+class PlacementsResponse(_Model):
+    placements: list[Placement]
+
+
+class PutPlacementRequest(_Model):
+    path: str
+
+
+class AccountFeedEvent(_Model):
+    seq: int = Field(ge=1)
+    kind: Literal[
+        "root.added",
+        "root.updated",
+        "root.removed",
+        "placement.changed",
+    ]
+    root_id: str = Field(pattern=_ID_PATTERN)
+    root: RootInfo | None
+    placement: str | None
+
+
+class AccountFeedPage(_Model):
+    events: list[AccountFeedEvent]
+    cursor: int = Field(ge=0)
+    reset: bool
+
+
 class CreateRootRequest(_Model):
     id: str = Field(pattern=_ID_PATTERN)
     name: str

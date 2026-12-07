@@ -25,6 +25,7 @@ class MaintenanceReport:
     blobs_deleted: int
     tree_ops_deleted: int
     feed_events_deleted: int
+    account_feed_events_deleted: int
     uploads_expired: int
     staging_orphans_deleted: int
     owners_recomputed: int
@@ -267,6 +268,24 @@ def run_maintenance(
             "DELETE FROM feed_events WHERE at < ?",
             (feed_cutoff,),
         ).rowcount
+        conn.execute(
+            """INSERT INTO account_feed_state
+               (user_id, sequence, prune_watermark)
+               SELECT user_id, max(seq), max(seq)
+               FROM account_feed_events
+               WHERE at < ?
+               GROUP BY user_id
+               ON CONFLICT(user_id) DO UPDATE SET
+                   sequence = max(sequence, excluded.sequence),
+                   prune_watermark = max(
+                       prune_watermark, excluded.prune_watermark
+                   )""",
+            (feed_cutoff,),
+        )
+        account_feed_events_deleted = conn.execute(
+            "DELETE FROM account_feed_events WHERE at < ?",
+            (feed_cutoff,),
+        ).rowcount
 
     return MaintenanceReport(
         idle_snapshots=idle_snapshots,
@@ -276,6 +295,7 @@ def run_maintenance(
         blobs_deleted=blobs_deleted,
         tree_ops_deleted=tree_ops_deleted,
         feed_events_deleted=feed_events_deleted,
+        account_feed_events_deleted=account_feed_events_deleted,
         uploads_expired=uploads_expired,
         staging_orphans_deleted=staging_orphans_deleted,
         owners_recomputed=owners_recomputed,

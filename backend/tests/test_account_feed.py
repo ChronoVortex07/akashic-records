@@ -1,0 +1,301 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import timedelta
+
+import pytest
+
+from knowledge_api.audit import AuditLog
+from knowledge_api.clock import format_utc
+from knowledge_api.db import Database
+from knowledge_api.sync.account_feed import AccountFeed
+from knowledge_api.sync.blobs import LocalBlobStore
+from knowledge_api.sync.feed_notify import FeedNotifier
+from knowledge_api.sync.maintenance import run_maintenance
+from knowledge_api.sync.roots import RootService
+from knowledge_api.sync.shares import ShareService
+from tests.conftest import FakeClock, make_share
+from tests.test_accounts import insert_user
+
+
+OWNER_ID = "01" * 16
+MEMBER_ID = "02" * 16
+OTHER_ID = "03" * 16
+SESSION_ID = "10" * 16
+ROOT_ID = "20" * 16
+
+
+class CommitCheckingNotifier:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+        self.account: list[tuple[str, int]] = []
+
+    def publish(self, root_id: str, seq: int) -> None:
+        pass
+
+    def publish_account(self, user_id: str, seq: int) -> None:
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT kind FROM account_feed_events WHERE user_id = ? AND seq = ?",
+                (user_id, seq),
+            ).fetchone()
+        assert row is not None, "account event was published before commit"
+        self.account.append((user_id, seq))
+
+
+@dataclass(frozen=True)
+class AccountCase:
+    database: Database
+    clock: FakeClock
+    feed: AccountFeed
+    notifier: CommitCheckingNotifier
+    roots: RootService
+    shares: ShareService
+
+
+@pytest.fixture
+def account_case(database: Database, clock: FakeClock) -> AccountCase:
+    for user_id, name in (
+        (OWNER_ID, "Owner"),
+        (MEMBER_ID, "Member"),
+        (OTHER_ID, "Other"),
+    ):
+        insert_user(
+            database,
+            clock,
+            user_id,
+            email=f"{name.lower()}@example.com",
+            display_name=name,
+        )
+    feed = AccountFeed(database, clock)
+    notifier = CommitCheckingNotifier(database)
+    roots = RootService(database, clock, notifier, account_feed=feed)
+    shares = ShareService(
+        database,
+        AuditLog(database, clock),
+        clock,
+        account_feed=feed,
+        notifier=notifier,
+    )
+    roots.create_root(
+        OWNER_ID,
+        SESSION_ID,
+        root_id=ROOT_ID,
+        name="Personal",
+        kind="folder",
+    )
+    return AccountCase(database, clock, feed, notifier, roots, shares)
+
+
+def append(case: AccountCase, user_id: str, kind: str = "root.updated") -> int:
+    with case.database.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return case.feed.append(conn, user_id, kind, ROOT_ID)
+
+
+def test_account_sequence_is_per_user(account_case: AccountCase) -> None:
+    assert append(account_case, MEMBER_ID) == 1
+    assert append(account_case, OWNER_ID) == 2
+    assert append(account_case, OWNER_ID) == 3
+    assert append(account_case, MEMBER_ID) == 2
+
+    member = account_case.feed.page(MEMBER_ID, after=0)
+    assert [event.seq for event in member.events] == [1, 2]
+    assert member.cursor == 2
+    with account_case.database.connect() as conn:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT user_id, sequence FROM account_feed_state ORDER BY user_id"
+        )] == [(OWNER_ID, 3), (MEMBER_ID, 2)]
+
+
+def test_root_removed_reaches_every_grantee_and_the_owner_on_trash(
+    account_case: AccountCase,
+) -> None:
+    make_share(account_case.database, ROOT_ID, MEMBER_ID, "editor")
+    make_share(account_case.database, ROOT_ID, OTHER_ID, "viewer")
+
+    account_case.roots.trash_root(OWNER_ID, SESSION_ID, ROOT_ID)
+
+    for user_id in (OWNER_ID, MEMBER_ID, OTHER_ID):
+        page = account_case.feed.page(user_id, after=0)
+        removed = [event for event in page.events if event.kind == "root.removed"]
+        assert [(event.root_id, event.root) for event in removed] == [(ROOT_ID, None)]
+    assert account_case.notifier.account[-3:] == [
+        (OWNER_ID, 2),
+        (MEMBER_ID, 1),
+        (OTHER_ID, 1),
+    ]
+
+
+def test_accept_adds_root_added_for_the_accepter_only(
+    account_case: AccountCase,
+) -> None:
+    account_case.shares.invite(
+        OWNER_ID,
+        SESSION_ID,
+        ROOT_ID,
+        "member@example.com",
+        "editor",
+    )
+    with account_case.database.connect() as conn:
+        invitation_id = conn.execute(
+            "SELECT id FROM vault_shares WHERE status = 'waiting'"
+        ).fetchone()[0]
+    owner_cursor = account_case.feed.page(OWNER_ID, after=0).cursor
+
+    account_case.shares.accept(MEMBER_ID, SESSION_ID, invitation_id)
+
+    assert account_case.feed.page(OWNER_ID, after=owner_cursor).events == []
+    event, = account_case.feed.page(MEMBER_ID, after=0).events
+    assert (event.kind, event.root_id, event.root.role) == (
+        "root.added",
+        ROOT_ID,
+        "editor",
+    )
+
+
+def test_role_change_emits_root_updated_with_the_new_role(
+    account_case: AccountCase,
+) -> None:
+    make_share(account_case.database, ROOT_ID, MEMBER_ID, "viewer")
+
+    account_case.shares.set_role(
+        OWNER_ID,
+        SESSION_ID,
+        ROOT_ID,
+        MEMBER_ID,
+        "manager",
+    )
+
+    owner = account_case.feed.page(OWNER_ID, after=1)
+    member = account_case.feed.page(MEMBER_ID, after=0)
+    assert [(event.kind, event.root.role) for event in owner.events] == [
+        ("root.updated", "owner")
+    ]
+    assert [(event.kind, event.root.role) for event in member.events] == [
+        ("root.updated", "manager")
+    ]
+
+
+@pytest.mark.parametrize("operation", ["remove", "leave"])
+def test_remove_and_leave_emit_root_removed_only_for_the_affected_user(
+    account_case: AccountCase,
+    operation: str,
+) -> None:
+    make_share(account_case.database, ROOT_ID, MEMBER_ID, "editor")
+    if operation == "remove":
+        account_case.shares.remove(OWNER_ID, SESSION_ID, ROOT_ID, MEMBER_ID)
+    else:
+        account_case.shares.leave(MEMBER_ID, SESSION_ID, ROOT_ID)
+
+    assert account_case.feed.page(OWNER_ID, after=1).events == []
+    event, = account_case.feed.page(MEMBER_ID, after=0).events
+    assert (event.kind, event.root_id, event.root) == (
+        "root.removed",
+        ROOT_ID,
+        None,
+    )
+
+
+def test_rename_and_restore_emit_updates_for_every_visible_user(
+    account_case: AccountCase,
+) -> None:
+    make_share(account_case.database, ROOT_ID, MEMBER_ID, "viewer")
+    account_case.roots.rename_root(OWNER_ID, ROOT_ID, "Renamed")
+    for user_id, role in ((OWNER_ID, "owner"), (MEMBER_ID, "viewer")):
+        event = account_case.feed.page(user_id, after=0).events[-1]
+        assert (event.kind, event.root.name, event.root.role) == (
+            "root.updated",
+            "Renamed",
+            role,
+        )
+
+    account_case.roots.trash_root(OWNER_ID, SESSION_ID, ROOT_ID)
+    account_case.roots.restore_root(OWNER_ID, SESSION_ID, ROOT_ID)
+    for user_id in (OWNER_ID, MEMBER_ID):
+        event = account_case.feed.page(user_id, after=0).events[-1]
+        assert (event.kind, event.root_id) == ("root.added", ROOT_ID)
+
+
+def test_pruned_cursor_answers_reset(
+    account_case: AccountCase,
+    tmp_path,
+) -> None:
+    append(account_case, MEMBER_ID)
+    account_case.clock.advance(timedelta(days=30, seconds=1).total_seconds())
+    append(account_case, MEMBER_ID)
+
+    report = run_maintenance(
+        account_case.database,
+        LocalBlobStore(tmp_path / "blobs"),
+        account_case.clock,
+    )
+
+    page = account_case.feed.page(MEMBER_ID, after=0)
+    assert report.account_feed_events_deleted == 2
+    assert page.reset is True
+    assert [event.seq for event in page.events] == [2]
+    assert page.cursor == 2
+
+
+def test_events_are_written_in_the_mutations_transaction(
+    account_case: AccountCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_append = account_case.feed.append
+
+    def fail_after_append(*args, **kwargs):
+        real_append(*args, **kwargs)
+        raise RuntimeError("injected account-feed failure")
+
+    monkeypatch.setattr(account_case.feed, "append", fail_after_append)
+    with pytest.raises(RuntimeError, match="injected account-feed failure"):
+        account_case.roots.rename_root(OWNER_ID, ROOT_ID, "Must roll back")
+
+    with account_case.database.connect() as conn:
+        assert conn.execute(
+            "SELECT name FROM vaults WHERE id = ?", (ROOT_ID,)
+        ).fetchone()[0] == "Personal"
+        assert conn.execute(
+            "SELECT sequence FROM account_feed_state WHERE user_id = ?", (OWNER_ID,)
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM account_feed_events WHERE user_id = ?", (OWNER_ID,)
+        ).fetchone()[0] == 1
+
+
+def test_publish_happens_after_commit(account_case: AccountCase) -> None:
+    # CommitCheckingNotifier opens a second connection and requires the event row
+    # to be visible each time publish_account is called.
+    account_case.roots.rename_root(OWNER_ID, ROOT_ID, "Committed")
+    assert account_case.notifier.account[-1] == (OWNER_ID, 2)
+
+
+def test_page_validates_cursor_and_limit(account_case: AccountCase) -> None:
+    with pytest.raises(ValueError, match="cursor"):
+        account_case.feed.page(OWNER_ID, after=-1)
+    for limit in (0, 501):
+        with pytest.raises(ValueError, match="limit"):
+            account_case.feed.page(OWNER_ID, after=0, limit=limit)
+
+
+def test_account_notifier_is_separate_from_root_channels() -> None:
+    notifier = FeedNotifier()
+    notifier.publish_account(OWNER_ID, 1)
+
+    async def scenario() -> None:
+        notifier.bind(asyncio.get_running_loop())
+        account_waiter = asyncio.create_task(
+            notifier.wait_account(OWNER_ID, after=1, timeout_s=1)
+        )
+        root_waiter = asyncio.create_task(
+            notifier.wait(OWNER_ID, after=1, timeout_s=0)
+        )
+        await asyncio.sleep(0)
+        notifier.publish_account(OWNER_ID, 3)
+        assert await account_waiter == 3
+        assert await root_waiter == 1
+
+    asyncio.run(scenario())
+

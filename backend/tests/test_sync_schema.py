@@ -94,6 +94,9 @@ SYNC_COLUMNS = {
     "blobs": ["sha256", "size", "created_at"],
     "feed_events": ["vault_id", "seq", "node_id", "kind", "at"],
     "vault_feed_state": ["vault_id", "sequence", "prune_watermark"],
+    "placements": ["user_id", "root_id", "path", "updated_at"],
+    "account_feed_state": ["user_id", "sequence", "prune_watermark"],
+    "account_feed_events": ["user_id", "seq", "kind", "root_id", "at"],
     "tree_ops": [
         "device_session_id",
         "op_id",
@@ -660,6 +663,11 @@ def test_migration_0008_from_schema_7(tmp_path: Path) -> None:
                    VALUES (?, 'user-1:vault-1', ?, ?)""",
                 (kind, NOW, NOW),
             )
+        assert [row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('placements', 'account_feed_state', 'account_feed_events') "
+            "ORDER BY name"
+        )] == ["account_feed_events", "account_feed_state", "placements"]
 
 
 def test_shares_constraints_and_vault_cascade(database: Database) -> None:

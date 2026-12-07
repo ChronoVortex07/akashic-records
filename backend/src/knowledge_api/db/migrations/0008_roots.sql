@@ -12,6 +12,33 @@ ADD COLUMN min_client_revision INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX vaults_root_purge ON vaults(purge_after)
 WHERE deleted_at IS NOT NULL;
 
+CREATE TABLE placements (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    root_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, root_id)
+);
+
+CREATE TABLE account_feed_state (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL DEFAULT 0 CHECK (sequence >= 0),
+    prune_watermark INTEGER NOT NULL DEFAULT 0 CHECK (prune_watermark >= 0)
+);
+
+CREATE TABLE account_feed_events (
+    user_id TEXT NOT NULL REFERENCES account_feed_state(user_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    kind TEXT NOT NULL CHECK (
+        kind IN ('root.added', 'root.updated', 'root.removed', 'placement.changed')
+    ),
+    root_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (user_id, seq)
+);
+
+CREATE INDEX account_feed_events_retention ON account_feed_events(at);
+
 DROP TRIGGER device_sessions_revoked_kick;
 DROP TRIGGER users_disabled_kick;
 DROP TRIGGER notes_trashed_kick;

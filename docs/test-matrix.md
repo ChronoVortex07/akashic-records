@@ -5,6 +5,19 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 2 (2026-12-08): all three required account isolation and
+transaction mutations, plus the account-feed revision gate, were applied one at
+a time, detected by the named focused backend test, and immediately restored.
+The restored controls passed together; the final focused and full backend gates
+are recorded in the Task 2 report. No mutation remains.
+
+| Task 2 mutation | Failing regression | Result |
+|---|---|---|
+| Allocate a new user's first cursor from the largest account sequence | `test_account_sequence_is_per_user` | 1 failed: user B received sequence 2 instead of 1 |
+| List every user's placement row to a grantee | `test_placement_path_is_private` | 1 failed: the grantee received the owner's private path |
+| Commit a placement before appending its account event | `test_placement_write_and_event_are_one_transaction` | 1 failed: the placement survived the injected post-append failure |
+| Treat every account-feed caller as client revision 6 | `test_account_feed_applies_each_roots_client_revision` | 1 failed: revision 5 received a revision-6 file root with HTTP 200 instead of 426 |
+
 Milestone 3R-1 Task 1 fix round 1 (2026-12-07): the required ingress-alias
 mutation was detected and restored. Removing the local feed target's
 `user_vault` to `user_root` normalization made the durable legacy-spelling

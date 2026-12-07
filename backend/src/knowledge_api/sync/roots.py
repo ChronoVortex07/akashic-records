@@ -62,6 +62,7 @@ class RootService:
     ) -> tuple[Root, bool]:
         self._validate_root(root_id, name, kind)
         now = format_utc(self._clock.now())
+        notification: tuple[str, int] | None = None
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
@@ -105,6 +106,10 @@ class RootService:
                 target_type="root",
                 target_id=root_id,
             )
+            notification = self._account_event(
+                conn, user_id, "root.added", root_id
+            )
+        self._publish_account(notification)
         return Root(root_id, name, kind, VaultRole.OWNER, owner["display_name"]), True
 
     def list_roots(self, user_id: str) -> list[Root]:
@@ -128,6 +133,7 @@ class RootService:
         if validate_name(name) is not None:
             raise ValueError("invalid root name")
         now = format_utc(self._clock.now())
+        notifications: list[tuple[str, int]] = []
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             role = vault_role(conn, user_id, root_id)
@@ -152,16 +158,23 @@ class RootService:
                 target_type="root",
                 target_id=root_id,
             )
-            return Root(root_id, name, row["kind"], role, row["owner_name"])
+            notifications = self._account_events(
+                conn, self._visible_users(conn, root_id), "root.updated", root_id
+            )
+            result = Root(root_id, name, row["kind"], role, row["owner_name"])
+        self._publish_accounts(notifications)
+        return result
 
     def trash_root(self, user_id: str, session_id: str, root_id: str) -> None:
         now_value = self._clock.now()
         now = format_utc(now_value)
         purge_after = format_utc(now_value + timedelta(days=30))
+        notifications: list[tuple[str, int]] = []
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if vault_role(conn, user_id, root_id) is not VaultRole.OWNER:
                 raise NotVisible()
+            visible_users = self._visible_users(conn, root_id)
             changed = conn.execute(
                 """UPDATE vaults
                    SET deleted_at = ?, deleted_by_session = ?, purge_after = ?,
@@ -180,9 +193,14 @@ class RootService:
                 target_type="root",
                 target_id=root_id,
             )
+            notifications = self._account_events(
+                conn, visible_users, "root.removed", root_id
+            )
+        self._publish_accounts(notifications)
 
     def restore_root(self, user_id: str, session_id: str, root_id: str) -> None:
         now = format_utc(self._clock.now())
+        notifications: list[tuple[str, int]] = []
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -209,6 +227,10 @@ class RootService:
                 target_type="root",
                 target_id=root_id,
             )
+            notifications = self._account_events(
+                conn, self._visible_users(conn, root_id), "root.added", root_id
+            )
+        self._publish_accounts(notifications)
 
     def list_root_trash(self, user_id: str) -> list[Root]:
         with self._db.connect() as conn:
@@ -240,6 +262,65 @@ class RootService:
             raise ValueError("invalid root name")
         if kind not in ("folder", "file"):
             raise ValueError("invalid root kind")
+
+    @staticmethod
+    def _visible_users(conn: sqlite3.Connection, root_id: str) -> list[str]:
+        return [
+            row["user_id"]
+            for row in conn.execute(
+                """SELECT user_id FROM (
+                       SELECT v.owner_id AS user_id, 0 AS sort_order
+                       FROM vaults AS v
+                       JOIN users AS u ON u.id = v.owner_id
+                       WHERE v.id = ? AND u.status = 'active'
+                       UNION ALL
+                       SELECT s.user_id, 1 AS sort_order
+                       FROM vault_shares AS s
+                       JOIN users AS u ON u.id = s.user_id
+                       WHERE s.vault_id = ? AND s.status = 'active'
+                         AND u.status = 'active'
+                         AND s.user_id <> (
+                             SELECT owner_id FROM vaults WHERE id = s.vault_id
+                         )
+                   )
+                   WHERE user_id IS NOT NULL
+                   ORDER BY sort_order, user_id""",
+                (root_id, root_id),
+            )
+        ]
+
+    def _account_event(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        kind: str,
+        root_id: str,
+    ) -> tuple[str, int] | None:
+        if self._account_feed is None:
+            return None
+        return user_id, self._account_feed.append(conn, user_id, kind, root_id)
+
+    def _account_events(
+        self,
+        conn: sqlite3.Connection,
+        user_ids: list[str],
+        kind: str,
+        root_id: str,
+    ) -> list[tuple[str, int]]:
+        return [
+            notification
+            for user_id in user_ids
+            if (notification := self._account_event(conn, user_id, kind, root_id))
+            is not None
+        ]
+
+    def _publish_account(self, notification: tuple[str, int] | None) -> None:
+        if notification is not None:
+            self._notifier.publish_account(*notification)
+
+    def _publish_accounts(self, notifications: list[tuple[str, int]]) -> None:
+        for notification in notifications:
+            self._publish_account(notification)
 
     @staticmethod
     def _enqueue_kicks(conn: sqlite3.Connection, root_id: str, now: str) -> None:

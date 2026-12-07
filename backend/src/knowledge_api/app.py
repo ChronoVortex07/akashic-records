@@ -25,6 +25,7 @@ from .accounts.oidc import OidcRegistry, load_providers
 from .accounts.service import AccountService
 from .accounts.sessions import SessionService
 from .api_v2 import build_v2_router, register_v2_openapi_schemas
+from .api_account import build_account_sync_router, register_account_openapi_schemas
 from .api_files import build_file_router, register_file_openapi_schemas
 from .api_roots import build_roots_router, register_root_openapi_schemas
 from .api_sync import build_sync_router, register_sync_openapi_schemas
@@ -57,12 +58,14 @@ from .schemas import (
 )
 from .tokens import Principal, TokenStore, TokenStoreError
 from .sync.blobs import LocalBlobStore
+from .sync.account_feed import AccountFeed
 from .sync.documents import DocumentService
 from .sync.feed_notify import FeedNotifier
 from .sync.files import FileService
 from .sync.kicks import KickDrainMiddleware, LocalKickTarget, drain_kicks
 from .sync.maintenance import run_maintenance
 from .sync.passes import PassIssuer, PassService, load_pass_keys
+from .sync.placements import PlacementService
 from .sync.roots import RootService
 from .sync.sync_client import SyncClient, UnixSyncClient
 from .sync.staging import StagingStore
@@ -290,6 +293,7 @@ def build_fastapi(
     api.include_router(build_shares_router(settings, require_api_version))
     api.include_router(build_file_router(settings, require_api_version))
     api.include_router(build_roots_router(settings, require_api_version))
+    api.include_router(build_account_sync_router(settings, require_api_version))
     api.include_router(build_feed_ws_router())
     api.include_router(build_auth_router(settings))
     api.include_router(build_account_router())
@@ -305,6 +309,7 @@ def build_fastapi(
         register_shares_openapi_schemas(document)
         register_file_openapi_schemas(document)
         register_root_openapi_schemas(document)
+        register_account_openapi_schemas(document)
         return document
 
     api.openapi = openapi  # type: ignore[method-assign]
@@ -344,11 +349,13 @@ def create_app(
         else _LocalKickTargets(feed_sockets, local)
     )
     notifier: FeedNotifier | None = None
+    account_feed: AccountFeed | None = None
     blob_store: LocalBlobStore | None = None
     documents: DocumentService | None = None
     files: FileService | None = None
     tree_service: TreeService | None = None
     root_service: RootService | None = None
+    placement_service: PlacementService | None = None
     share_service: ShareService | None = None
     pass_issuer: PassIssuer | None = None
     pass_service: PassService | None = None
@@ -367,6 +374,7 @@ def create_app(
             app_clock,
         )
         notifier = FeedNotifier()
+        account_feed = AccountFeed(database, app_clock)
         blob_store = LocalBlobStore(settings.data_dir / "blobs")
         documents = DocumentService(
             database,
@@ -389,9 +397,21 @@ def create_app(
             app_clock,
             notifier,
         )
-        root_service = RootService(database, app_clock, notifier, account_feed=None)
+        root_service = RootService(database, app_clock, notifier, account_feed)
+        placement_service = PlacementService(
+            database,
+            app_clock,
+            notifier,
+            account_feed,
+        )
         pass_service = PassService(database, pass_issuer)
-        share_service = ShareService(database, audit_log, app_clock)
+        share_service = ShareService(
+            database,
+            audit_log,
+            app_clock,
+            account_feed=account_feed,
+            notifier=notifier,
+        )
         app_sync_client = (
             sync_client
             if sync_client is not None
@@ -487,6 +507,8 @@ def create_app(
     api.state.files = files
     api.state.tree_service = tree_service
     api.state.root_service = root_service
+    api.state.placement_service = placement_service
+    api.state.account_feed = account_feed
     api.state.share_service = share_service
     api.state.pass_service = pass_service
     api.state.sync_client = app_sync_client
@@ -558,6 +580,8 @@ def create_app(
     app.files = files  # type: ignore[attr-defined]
     app.tree_service = tree_service  # type: ignore[attr-defined]
     app.root_service = root_service  # type: ignore[attr-defined]
+    app.placement_service = placement_service  # type: ignore[attr-defined]
+    app.account_feed = account_feed  # type: ignore[attr-defined]
     app.share_service = share_service  # type: ignore[attr-defined]
     app.pass_service = pass_service  # type: ignore[attr-defined]
     app.sync_client = app_sync_client  # type: ignore[attr-defined]
