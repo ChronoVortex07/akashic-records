@@ -87,6 +87,17 @@ const transfer: Transfer = {
   queuedAt: 1_700_000_000_100,
 };
 
+const root: RootRecord = {
+  rootId: ROOT_ID,
+  name: 'Projects',
+  kind: 'folder',
+  role: 'owner',
+  ownerName: 'Me',
+  storeName: `akashic-records-sync:${INSTALL_ID}:${ROOT_ID}`,
+  path: 'Projects',
+  state: 'active',
+};
+
 async function seedLegacy(idb: IDBFactory, pending = false): Promise<LocalStore> {
   const store = await openLocalStore(`akashic-records-sync:${INSTALL_ID}`, idb);
   if (pending) await store.setPendingBinding(binding);
@@ -120,6 +131,22 @@ function backupSpy() {
   return { backup, writes };
 }
 
+async function putRawRoot(idb: IDBFactory, record: RootRecord): Promise<void> {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = idb.open(`akashic-records-vault:${INSTALL_ID}`);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const transaction = database.transaction('roots', 'readwrite');
+  transaction.objectStore('roots').put(record);
+  await new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+  database.close();
+}
+
 describe('sync registry', () => {
   it('migration copies nothing', async () => {
     const idb = new IDBFactory();
@@ -146,7 +173,16 @@ describe('sync registry', () => {
     expect(writes[0]!.path.startsWith('Akashic Records backups/')).toBe(true);
     expect(writes[0]!.path.endsWith('.json')).toBe(true);
     const saved = JSON.parse(writes[0]!.contents) as Record<string, unknown>;
-    expect(saved).not.toHaveProperty('serviceUrl');
+    expect(Object.keys(saved).sort()).toEqual(['binding', 'counts', 'cursor', 'version']);
+    expect(Object.keys(saved.binding as Record<string, unknown>).sort()).toEqual([
+      'boundAt',
+      'name',
+      'ownerName',
+      'role',
+      'rootId',
+      'state',
+      'userId',
+    ]);
     expect(saved).toMatchObject({
       binding: { rootId: ROOT_ID, userId: binding.userId, state: 'active' },
       cursor: 41,
@@ -196,16 +232,6 @@ describe('sync registry', () => {
   it('persists roots, local items, modes, the account cursor and flags per vault', async () => {
     const idb = new IDBFactory();
     const registry = await openRegistry(INSTALL_ID, idb);
-    const root: RootRecord = {
-      rootId: ROOT_ID,
-      name: 'Projects',
-      kind: 'folder',
-      role: 'owner',
-      ownerName: 'Me',
-      storeName: `akashic-records-sync:${INSTALL_ID}:${ROOT_ID}`,
-      path: 'Projects',
-      state: 'active',
-    };
 
     expect(await registry.accountCursor()).toBe(0);
     expect(await registry.autoAdd()).toBe(true);
@@ -232,5 +258,34 @@ describe('sync registry', () => {
     expect(await reopened.localItems(ROOT_ID)).toEqual([]);
     expect(await reopened.downloadMode(ROOT_ID, '')).toBeNull();
     reopened.close();
+  });
+
+  it('rejects malformed root and non-empty folder-node ids at the persistence boundary', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    const malformedRootId = 'A'.repeat(32);
+    const malformedFolderNodeId = 'f'.repeat(31);
+
+    await expect(registry.putRoot({ ...root, rootId: malformedRootId })).rejects.toThrow();
+    await expect(registry.deleteRoot(malformedRootId)).rejects.toThrow();
+    await expect(registry.localItems(malformedRootId)).rejects.toThrow();
+    await expect(registry.addLocalItem(malformedRootId, 'Private')).rejects.toThrow();
+    await expect(registry.downloadMode(malformedRootId, '')).rejects.toThrow();
+    await expect(registry.setDownloadMode(malformedRootId, '', 'available-offline')).rejects.toThrow();
+    await expect(registry.downloadMode(ROOT_ID, malformedFolderNodeId)).rejects.toThrow();
+    await expect(
+      registry.setDownloadMode(ROOT_ID, malformedFolderNodeId, 'notes-downloaded'),
+    ).rejects.toThrow();
+    await expect(registry.downloadMode(ROOT_ID, '')).resolves.toBeNull();
+    registry.close();
+  });
+
+  it('refuses a stored root record with a malformed id', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    await putRawRoot(idb, { ...root, rootId: 'not-a-root-id' });
+
+    await expect(registry.roots()).rejects.toThrow('Invalid root registry records');
+    registry.close();
   });
 });

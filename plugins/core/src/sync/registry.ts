@@ -1,3 +1,5 @@
+import { ID_PATTERN } from '@akashic-records/sync-shared';
+
 import { pathKey } from './paths';
 import type { RootKind, RootRole } from './rootsContract';
 import type { Binding, LocalStore } from './store';
@@ -99,6 +101,7 @@ class IndexedDbRegistry implements Registry {
   }
 
   async deleteRoot(rootId: string): Promise<void> {
+    assertRootId(rootId);
     const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES], 'readwrite');
     transaction.objectStore(ROOTS).delete(rootId);
     deleteByRoot(transaction.objectStore(LOCAL_ITEMS), rootId);
@@ -107,6 +110,7 @@ class IndexedDbRegistry implements Registry {
   }
 
   async localItems(rootId: string): Promise<string[]> {
+    assertRootId(rootId);
     const transaction = this.database.transaction(LOCAL_ITEMS, 'readonly');
     const stored = await requestResult(transaction.objectStore(LOCAL_ITEMS).index(ROOT_ID).getAll(rootId));
     await transactionDone(transaction);
@@ -115,6 +119,7 @@ class IndexedDbRegistry implements Registry {
   }
 
   async addLocalItem(rootId: string, rel: string): Promise<void> {
+    assertRootId(rootId);
     const record: LocalItemRecord = { key: `${rootId}:${pathKey(rel)}`, rootId, rel };
     const transaction = this.database.transaction(LOCAL_ITEMS, 'readwrite');
     const store = transaction.objectStore(LOCAL_ITEMS);
@@ -124,6 +129,8 @@ class IndexedDbRegistry implements Registry {
   }
 
   async downloadMode(rootId: string, folderNodeId: string): Promise<DownloadMode | null> {
+    assertRootId(rootId);
+    assertFolderNodeId(folderNodeId);
     const transaction = this.database.transaction(DOWNLOAD_MODES, 'readonly');
     const stored = await requestResult(transaction.objectStore(DOWNLOAD_MODES).get(modeKey(rootId, folderNodeId)));
     await transactionDone(transaction);
@@ -133,6 +140,8 @@ class IndexedDbRegistry implements Registry {
   }
 
   async setDownloadMode(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
+    assertRootId(rootId);
+    assertFolderNodeId(folderNodeId);
     if (!isDownloadMode(mode)) throw new Error('Invalid download mode');
     const record: DownloadModeRecord = {
       key: modeKey(rootId, folderNodeId),
@@ -338,12 +347,28 @@ function isDownloadMode(value: unknown): value is DownloadMode {
   return value === 'available-offline' || value === 'notes-downloaded';
 }
 
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && ID_PATTERN.test(value);
+}
+
+function isFolderNodeId(value: unknown): value is string {
+  return value === '' || isId(value);
+}
+
+function assertRootId(rootId: string): void {
+  if (!isId(rootId)) throw new Error('Invalid root id');
+}
+
+function assertFolderNodeId(folderNodeId: string): void {
+  if (!isFolderNodeId(folderNodeId)) throw new Error('Invalid folder node id');
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isRootRecord(value: unknown): value is RootRecord {
-  return isObject(value) && typeof value.rootId === 'string' && typeof value.name === 'string' &&
+  return isObject(value) && isId(value.rootId) && typeof value.name === 'string' &&
     (value.kind === 'folder' || value.kind === 'file') &&
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer') &&
     typeof value.ownerName === 'string' && typeof value.storeName === 'string' && typeof value.path === 'string' &&
@@ -351,13 +376,13 @@ function isRootRecord(value: unknown): value is RootRecord {
 }
 
 function isLocalItemRecord(value: unknown): value is LocalItemRecord {
-  return isObject(value) && typeof value.key === 'string' && typeof value.rootId === 'string' &&
+  return isObject(value) && typeof value.key === 'string' && isId(value.rootId) &&
     typeof value.rel === 'string';
 }
 
 function isDownloadModeRecord(value: unknown): value is DownloadModeRecord {
-  return isObject(value) && typeof value.key === 'string' && typeof value.rootId === 'string' &&
-    typeof value.folderNodeId === 'string' && isDownloadMode(value.mode);
+  return isObject(value) && typeof value.key === 'string' && isId(value.rootId) &&
+    isFolderNodeId(value.folderNodeId) && isDownloadMode(value.mode);
 }
 
 function isMigrationState(value: unknown): value is MigrationState {

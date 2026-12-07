@@ -5,6 +5,15 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 5 fix round 1 (2026-12-08): both registry-boundary
+mutations were detected and restored. The final focused and full plugin gates
+are recorded in the Task 5 report. No mutation remains.
+
+| Task 5 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Accept any string in the registry ID predicate | `rejects malformed root and non-empty folder-node ids at the persistence boundary`; `refuses a stored root record with a malformed id` | 2 failed: malformed writes resolved and the corrupt stored root was returned |
+| Include `serviceUrl` in the migrated backup binding | `migration copies nothing` | 1 failed: the exact binding-key assertion reported the added `serviceUrl` key |
+
 Milestone 3R-1 Task 5 (2026-12-08): the required nested-placement isolation
 mutation was detected and restored. The final focused and full plugin gates are
 recorded in the Task 5 report. No mutation remains.
