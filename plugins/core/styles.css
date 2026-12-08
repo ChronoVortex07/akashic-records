@@ -308,22 +308,6 @@
   min-width: 0;
   flex: 1;
 }
-.akashic-panel-menu {
-  position: absolute;
-  right: var(--size-4-3);
-  bottom: calc(100% + var(--size-2-1));
-  z-index: var(--layer-menu);
-  min-width: 12rem;
-  gap: var(--size-2-1);
-  padding: var(--size-4-2);
-  border: var(--border-width) solid var(--background-modifier-border);
-  border-radius: var(--radius-s);
-  background: var(--background-primary);
-  box-shadow: var(--shadow-s);
-}
-.akashic-panel-menu button {
-  text-align: start;
-}
 .akashic-status-bar {
   color: var(--interactive-accent);
   cursor: pointer;

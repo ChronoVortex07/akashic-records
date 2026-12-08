@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Modal, Notice } from 'obsidian';
+import { Menu, Modal, Notice } from 'obsidian';
 
 import type { Invitation, Person } from '../src/sync/contract';
 import type { EngineStatus, SyncEngine, SyncStatus } from '../src/sync/engine';
@@ -14,6 +14,7 @@ import {
 import {
   AkashicUiState,
   type AkashicAccountView,
+  type AkashicUiChange,
   type AkashicUiStateHost,
   type AkashicUiStateReader,
   type OverallView,
@@ -38,7 +39,7 @@ class TestUiState implements AkashicUiStateReader {
   storage: StorageView | null = null;
   people = new Map<string, Person[]>();
   activeRoot: string | null = null;
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(change: AkashicUiChange) => void>();
 
   peopleFor(rootId: string): Promise<readonly Person[]> {
     return Promise.resolve(this.people.get(rootId) ?? []);
@@ -48,13 +49,13 @@ class TestUiState implements AkashicUiStateReader {
     return this.activeRoot;
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (change: AkashicUiChange) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
-  emit(): void {
-    for (const listener of this.listeners) listener();
+  emit(change: AkashicUiChange = { type: 'state' }): void {
+    for (const listener of this.listeners) listener(change);
   }
 }
 
@@ -96,6 +97,7 @@ function setup(state = new TestUiState()) {
     signOut: vi.fn(async () => undefined),
     listRoots: vi.fn(async () => []),
     addRoots: vi.fn(async () => undefined),
+    autoAdd: vi.fn(async () => true),
     setAutoAdd: vi.fn(async () => undefined),
     listDeletedRoots: vi.fn(async () => []),
     restoreDeletedRoot: vi.fn(async () => undefined),
@@ -117,12 +119,79 @@ function button(rootEl: FakeEl, label: string): FakeEl {
   return match;
 }
 
+function menuItem(label: string): { click(): void } {
+  const item = Menu.shown?.items.find(({ title }) => title === label);
+  if (item === undefined) throw new Error(`Missing menu item: ${label}`);
+  return { click: () => { item.callback?.(); } };
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   (Notice as unknown as { messages: string[] }).messages.length = 0;
+  Menu.shown = null;
 });
 
 describe('Akashic panel', () => {
+  it('P4 F25 opens the account More actions in an Obsidian Menu', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { panel, root: rootEl } = setup(state);
+    const show = vi.spyOn(Menu.prototype, 'showAtMouseEvent');
+    await panel.onOpen();
+    const event = { clientX: 24, clientY: 48 } as MouseEvent;
+
+    (panel as unknown as { openMoreMenu(event: MouseEvent): void }).openMoreMenu(event);
+
+    expect(show).toHaveBeenCalledExactlyOnceWith(event);
+    expect(rootEl.find('akashic-panel-menu')).toBeUndefined();
+  });
+
+  it('P4 F27 initializes later Add selection from the saved automatic-add preference', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { host, panel } = setup(state);
+    vi.mocked(host.autoAdd).mockResolvedValue(false);
+    vi.mocked(host.listRoots).mockResolvedValue([{
+      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    }]);
+    const originalOpen = Modal.prototype.open;
+    let opened: AddRootsModal | null = null;
+    vi.spyOn(AddRootsModal.prototype, 'open').mockImplementation(function (this: AddRootsModal) {
+      opened = this;
+      originalOpen.call(this);
+    });
+    await panel.onOpen();
+
+    await (panel as unknown as { openAddRoots(): Promise<void> }).openAddRoots();
+
+    expect(host.autoAdd).toHaveBeenCalledOnce();
+    const setting = (opened as unknown as { contentEl: FakeEl }).contentEl.settings
+      .find(({ nameEl }) => nameEl.text === 'Add new items automatically');
+    expect(setting?.controls[0]).toMatchObject({ value: false });
+  });
+
+  it('P4 F28 reloads active-root People from the shared people-change invalidation', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [{
+      userId: '1'.repeat(32), displayName: 'Alex', role: 'owner', email: null,
+    }]);
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const { panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+    expect(rootEl.textContent).toContain('Alex');
+
+    state.people.set(ROOT_A, [{
+      userId: '2'.repeat(32), displayName: 'Ana', role: 'editor', email: null,
+    }]);
+    state.emit({ type: 'people', rootId: ROOT_A, generation: state.generation });
+    await flush();
+
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    expect(rootEl.textContent).toContain('Ana');
+  });
+
   it('signed-out panel is the sign-in page', async () => {
     const { host, panel, root: rootEl } = setup();
     await panel.onOpen();
@@ -216,7 +285,7 @@ describe('Akashic panel', () => {
     await panel.onOpen();
 
     button(rootEl, 'More').click();
-    button(rootEl, 'Add from Akashic…').click();
+    menuItem('Add from Akashic…').click();
     await flush();
 
     expect(opened).not.toBeNull();
@@ -241,7 +310,7 @@ describe('Akashic panel', () => {
     await panel.onOpen();
 
     button(rootEl, 'More').click();
-    button(rootEl, 'Deleted Akashic folders').click();
+    menuItem('Deleted Akashic folders').click();
     await flush();
     expect(rootEl.textContent).toContain('Biology');
     button(rootEl, 'Restore').click();
@@ -291,13 +360,13 @@ describe('Akashic panel', () => {
     await panel.onOpen();
 
     button(rootEl, 'More').click();
-    button(rootEl, 'Deleted Akashic folders').click();
+    menuItem('Deleted Akashic folders').click();
     state.generation++;
     state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
     state.roots = [root(ROOT_A, 'Bea root')];
     state.emit();
     button(rootEl, 'More').click();
-    button(rootEl, 'Deleted Akashic folders').click();
+    menuItem('Deleted Akashic folders').click();
 
     oldTrash.resolve([{
       id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex',
@@ -327,7 +396,7 @@ describe('Akashic panel', () => {
     });
     await panel.onOpen();
     button(rootEl, 'More').click();
-    button(rootEl, 'Add from Akashic…').click();
+    menuItem('Add from Akashic…').click();
     await flush();
     expect(opened).not.toBeNull();
     expect((opened as unknown as { opened: boolean }).opened).toBe(true);
@@ -349,7 +418,7 @@ describe('Akashic panel', () => {
     await panel.onOpen();
 
     button(rootEl, 'More').click();
-    button(rootEl, 'Add from Akashic…').click();
+    menuItem('Add from Akashic…').click();
     state.generation++;
     state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
     state.emit();
@@ -374,10 +443,10 @@ describe('Akashic panel', () => {
     await flush();
 
     button(rootEl, 'More').click();
-    button(rootEl, 'Add from Akashic…').click();
+    menuItem('Add from Akashic…').click();
     await flush();
     button(rootEl, 'More').click();
-    button(rootEl, 'Deleted Akashic folders').click();
+    menuItem('Deleted Akashic folders').click();
     await flush();
 
     vi.mocked(host.listDeletedRoots).mockResolvedValueOnce([{
@@ -385,7 +454,7 @@ describe('Akashic panel', () => {
     }]);
     button(rootEl, 'Back').click();
     button(rootEl, 'More').click();
-    button(rootEl, 'Deleted Akashic folders').click();
+    menuItem('Deleted Akashic folders').click();
     await flush();
     button(rootEl, 'Restore').click();
     await flush();
@@ -418,6 +487,31 @@ describe('Akashic panel', () => {
 });
 
 describe('Akashic UI state', () => {
+  it.each([
+    ['pending note update', { pendingDocumentUpdates: 1 }, new Map([[ROOT_A, liveStatus()]]), 'syncing'],
+    ['queued tree operation', { queued: 1 }, new Map([[ROOT_A, liveStatus()]]), 'syncing'],
+    ['queued attachment', { files: { ...liveStatus().files, queued: 1 } }, new Map([[ROOT_A, liveStatus()]]), 'syncing'],
+    ['mixed live and offline roots', {}, new Map([
+      [ROOT_A, liveStatus()],
+      [ROOT_B, { ...liveStatus(), state: 'offline' as const }],
+    ]), 'offline'],
+  ] as const)('P4 F26 does not report Synced with %s', async (_scenario, aggregatePatch, roots, expected) => {
+    const aggregate = { ...liveStatus(), ...aggregatePatch };
+    const engine = {
+      status: () => ({ aggregate, roots }),
+      transfers: () => [],
+    } as unknown as SyncEngine;
+    const ui = new AkashicUiState(projectionHost(
+      engine,
+      async () => [...roots.keys()].map((rootId) => record(rootId, rootId === ROOT_A ? 'A' : 'B')),
+    ));
+
+    await ui.refresh();
+
+    expect(ui.overall.state).toBe(expected);
+    ui.dispose();
+  });
+
   it('projects only roots this account can see', async () => {
     const status = liveStatus();
     status.files.storage = { usedBytes: 12, quotaBytes: 50 };

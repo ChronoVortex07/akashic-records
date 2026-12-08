@@ -70,6 +70,7 @@ function setup() {
     loadLocalStorage: vi.fn<() => string | null>(() => INSTALL_ID),
     saveLocalStorage: vi.fn(),
     workspace: {
+      containerEl: { doc: { visibilityState: 'visible' } as Document },
       onLayoutReady: vi.fn((callback: () => void) => layoutReadyCallbacks.push(callback)),
       detachLeavesOfType: vi.fn(),
       on: vi.fn((name: string, callback: (...args: unknown[]) => unknown) => {
@@ -97,6 +98,90 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it('P4 F29 binds explorer and note-header DOM work to the main workspace document', async () => {
+    const { app, plugin } = setup();
+    const mainDocument = { visibilityState: 'visible' } as Document;
+    app.workspace.containerEl.doc = mainDocument;
+
+    await plugin.onload();
+
+    expect((plugin as unknown as { explorer: { document: Document } }).explorer.document).toBe(mainDocument);
+    expect((plugin as unknown as { noteHeader: { document: Document } }).noteHeader.document).toBe(mainDocument);
+    plugin.onunload();
+  });
+
+  it('P4 F24 opens item trash for the active held root without a legacy binding', async () => {
+    const { plugin, setActiveFile } = setup();
+    await plugin.onload();
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
+      kind: 'signed_in', user: { ...USER, role: 'member' },
+      deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop',
+    });
+    const generation = (plugin as unknown as { syncGeneration: number }).syncGeneration;
+    const rootId = 'b'.repeat(32);
+    const rootRecord = {
+      rootId, name: 'New root', kind: 'folder' as const, role: 'viewer' as const,
+      ownerName: 'Bea', storeName: `test:${rootId}`, path: 'New root', state: 'active' as const,
+    };
+    plugin.syncEngine = {
+      rootForPath: () => ({ rootId }),
+      rootRecord: (id: string) => id === rootId ? rootRecord : null,
+      stop: vi.fn(async () => undefined),
+    } as unknown as SyncEngine;
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      syncBinding: null,
+      syncEngineGeneration: generation,
+    });
+    setActiveFile({ path: 'New root/Deleted.md' });
+    const open = vi.spyOn(plugin as unknown as {
+      openTrashModal(rootId: string, generation: number): void;
+    }, 'openTrashModal').mockImplementation(() => undefined);
+    const command = (plugin as unknown as {
+      commands: Array<{ id: string; checkCallback?: (checking: boolean) => boolean }>;
+    }).commands.find(({ id }) => id === 'open-trash')!;
+
+    expect(command.checkCallback?.(true)).toBe(true);
+    expect(command.checkCallback?.(false)).toBe(true);
+    expect(open).toHaveBeenCalledExactlyOnceWith(rootId, generation);
+    plugin.syncEngine = null;
+    plugin.onunload();
+  });
+
+  it('P4 F28 publishes one people-change invalidation for every UI surface', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
+      kind: 'signed_in', user: { ...USER, role: 'member' },
+      deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop',
+    });
+    const generation = (plugin as unknown as { syncGeneration: number }).syncGeneration;
+    const rootId = 'a'.repeat(32);
+    const peopleChanged = vi.fn();
+    Object.assign(plugin.uiState, { peopleChanged });
+    plugin.syncEngine = {
+      rootRecord: () => ({
+        rootId, name: 'Research', kind: 'folder', role: 'owner', ownerName: 'Alex',
+        storeName: `test:${rootId}`, path: 'Research', state: 'active',
+      }),
+      stop: vi.fn(async () => undefined),
+    } as unknown as SyncEngine;
+    Object.assign(plugin as unknown as Record<string, unknown>, { syncEngineGeneration: generation });
+    vi.spyOn(plugin as unknown as { createSyncApi(): unknown }, 'createSyncApi').mockReturnValue({
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    });
+
+    plugin.openShareModalForRoot(rootId, generation);
+    const modal = (plugin as unknown as { activeShareModal: {
+      onPeopleChanged(rootId: string, generation: number): void;
+    } }).activeShareModal;
+    modal.onPeopleChanged(rootId, generation);
+
+    expect(peopleChanged).toHaveBeenCalledExactlyOnceWith(rootId, generation);
+    plugin.syncEngine = null;
+    plugin.onunload();
+  });
+
   it('P3 F21 sign-out retires Add immediately while an earlier startup transition is pending', async () => {
     const { plugin } = setup();
     await plugin.onload();

@@ -47,6 +47,7 @@ function setup(restarted = false) {
     loadLocalStorage: vi.fn<() => string | null>(() => ID),
     saveLocalStorage: vi.fn(),
     workspace: {
+      containerEl: { doc: { visibilityState: 'visible' } as Document },
       onLayoutReady: vi.fn(),
       on: vi.fn(() => ({ id: 1 })),
       getActiveFile: vi.fn(() => null),

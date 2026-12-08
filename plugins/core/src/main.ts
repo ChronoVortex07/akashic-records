@@ -246,6 +246,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       subscribeUi: (listener) => this.subscribeSyncUi(listener),
       subscribeInvitations: (listener) => this.subscribeInvitations(listener),
     });
+    const workspaceDocument = this.app.workspace.containerEl.doc;
     registerDownloadButtons(
       this,
       this.notDownloadedIndex,
@@ -255,7 +256,7 @@ export default class AkashicRecordsPlugin extends Plugin {
           this.syncEngine?.subscribeThumbnail(nodeId, sha256, listener) ?? (() => undefined),
       }),
     );
-    this.explorer = new Explorer(activeDocument, this.uiState, {
+    this.explorer = new Explorer(workspaceDocument, this.uiState, {
       openPanel: () => { void this.activateView(); },
       newNote: (path, generation) => this.createExplorerItem(path, 'note', generation),
       newFolder: (path, generation) => this.createExplorerItem(path, 'folder', generation),
@@ -263,7 +264,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       more: (path, generation, event) => this.openExplorerMenu(path, generation, event),
     });
     this.explorer.start();
-    this.noteHeader = new NoteHeader(this.app.workspace, this.uiState, {
+    this.noteHeader = new NoteHeader(this.app.workspace, workspaceDocument, this.uiState, {
       openPanel: () => { void this.activateView(); },
       share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
     });
@@ -298,8 +299,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       void this.startAccountServices(this.syncGeneration);
     });
 
-    this.registerDomEvent(activeDocument, 'visibilitychange', () => {
-      if (activeDocument.visibilityState === 'visible') void this.resumeSync();
+    this.registerDomEvent(workspaceDocument, 'visibilitychange', () => {
+      if (workspaceDocument.visibilityState === 'visible') void this.resumeSync();
     });
     if (typeof window !== 'undefined') {
       this.registerDomEvent(window, 'online', () => void this.resumeSync());
@@ -389,9 +390,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       name: 'Open trash',
       // Every role reads trash (spec §4.1); the dialog gates restore and empty by role.
       checkCallback: (checking) => {
-        const binding = this.syncBinding;
-        if (binding === null || this.sessions.getState().kind !== 'signed_in') return false;
-        if (!checking) this.openTrashModal(binding.vaultId);
+        const file = this.app.workspace.getActiveFile();
+        const context = file === null ? null : this.rootMenuContext(file.path);
+        if (context === null || this.sessions.getState().kind !== 'signed_in') return false;
+        if (!checking) this.openTrashModal(context.rootId, context.generation);
         return true;
       },
     });
@@ -620,7 +622,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       name,
       generation,
       (context) => this.rootContextCurrent(context.rootId, context.generation),
-      (changedRootId, changedGeneration) => this.explorer?.peopleChanged(changedRootId, changedGeneration),
+      (changedRootId, changedGeneration) => this.uiState.peopleChanged(changedRootId, changedGeneration),
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;
@@ -823,6 +825,11 @@ export default class AkashicRecordsPlugin extends Plugin {
   setAutoAdd(enabled: boolean): Promise<void> {
     this.requireSignedIn();
     return this.syncRegistry.setAutoAdd(enabled);
+  }
+
+  autoAdd(): Promise<boolean> {
+    this.requireSignedIn();
+    return this.syncRegistry.autoAdd();
   }
 
   async listDeletedRoots(): Promise<RootInfo[]> {
@@ -1826,7 +1833,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       void accountSync.start().catch(() => undefined);
       return;
     }
-    const modal = new AddRootsModal(this.app, roots, {
+    const modal = new AddRootsModal(this.app, roots, true, {
       addRoots: (rootIds) => actions.addRoots(rootIds),
       setAutoAdd: (enabled) => this.syncRegistry.setAutoAdd(enabled),
     });
@@ -1921,33 +1928,17 @@ export default class AkashicRecordsPlugin extends Plugin {
     ));
   }
 
-  private openTrashModal(vaultId: string): void {
-    const binding = this.syncBinding;
-    if (this.disposed || binding === null || binding.vaultId !== vaultId) return;
-    const generation = this.syncGeneration;
+  private openTrashModal(rootId: string, generation = this.syncGeneration): void {
+    if (!this.rootContextCurrent(rootId, generation)) return;
     this.trackSyncModal(new TrashModal(
       this.app,
       this.createSyncApi(),
-      vaultId,
+      rootId,
       undefined,
-      this.captureSyncContext(binding),
+      () => this.rootContextCurrent(rootId, generation),
       generation,
       (context) => this.rootContextCurrent(context.rootId, context.generation),
     ));
-  }
-
-  private captureSyncContext(binding: Binding): () => boolean {
-    const engine = this.syncEngine;
-    const session = this.sessions.getState();
-    if (engine === null || session.kind !== 'signed_in') return () => false;
-    const userId = session.user.id;
-    const deviceSessionId = session.deviceSessionId;
-    return () => {
-      const current = this.sessions.getState();
-      return !this.disposed && this.syncEngine === engine && this.syncBinding === binding
-        && current.kind === 'signed_in' && current.user.id === userId
-        && current.deviceSessionId === deviceSessionId;
-    };
   }
 
   private async refreshSyncNoteCache(engine: SyncEngine): Promise<void> {

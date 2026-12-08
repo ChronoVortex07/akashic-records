@@ -619,6 +619,7 @@ export class MenuItem {
 }
 
 export class Menu {
+  static shown: Menu | null = null;
   items: MenuItem[] = [];
   addItem(build: (item: MenuItem) => unknown): this {
     const item = new MenuItem();
@@ -627,7 +628,7 @@ export class Menu {
     return this;
   }
   addSeparator(): this { return this; }
-  showAtMouseEvent(_event: MouseEvent): this { return this; }
+  showAtMouseEvent(_event: MouseEvent): this { Menu.shown = this; return this; }
 }
 
 export class ItemView {

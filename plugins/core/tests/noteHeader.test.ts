@@ -54,6 +54,7 @@ function syncSource(): NoteHeaderSyncSource {
 describe('Akashic note header', () => {
   it('note header shows people and Share', async () => {
     const containerEl = document.createElement('div');
+    containerEl.doc = document;
     const view = Object.assign(Object.create(MarkdownView.prototype) as MarkdownView, {
       file: { path: 'Physics/Lecture 2.md' },
       containerEl,
@@ -64,7 +65,7 @@ describe('Akashic note header', () => {
       offref: vi.fn(),
     };
     const actions: NoteHeaderActions = { openPanel: vi.fn(), share: vi.fn() };
-    const header = new NoteHeader(workspace as never, state(), actions);
+    const header = new NoteHeader(workspace as never, document, state(), actions);
     header.start();
     header.setEngine(syncSource());
     await flush();
@@ -78,5 +79,33 @@ describe('Akashic note header', () => {
 
     header.stop();
     expect(containerEl.querySelector('.akashic-note-header')).toBeNull();
+  });
+
+  it('P4 F29 decorates the main workspace document, not a focused popout document', () => {
+    const main = document.createElement('div');
+    main.doc = document;
+    const popoutDocument = document.implementation.createHTMLDocument('Popout');
+    const popout = popoutDocument.createElement('div');
+    popout.doc = popoutDocument;
+    const views = [main, popout].map((containerEl) => Object.assign(
+      Object.create(MarkdownView.prototype) as MarkdownView,
+      { file: { path: 'Physics/Lecture 2.md' }, containerEl },
+    ));
+    const workspace = {
+      iterateAllLeaves: (visit: (leaf: { view: MarkdownView }) => void) => {
+        for (const view of views) visit({ view });
+      },
+      on: vi.fn(() => ({ id: 1 })),
+      offref: vi.fn(),
+    };
+    const header = new NoteHeader(workspace as never, document, state(), {
+      openPanel: vi.fn(), share: vi.fn(),
+    });
+
+    header.start();
+
+    expect(main.querySelector('.akashic-note-header')).not.toBeNull();
+    expect(popout.querySelector('.akashic-note-header')).toBeNull();
+    header.stop();
   });
 });

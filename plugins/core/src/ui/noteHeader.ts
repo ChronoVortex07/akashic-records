@@ -33,6 +33,7 @@ export class NoteHeader {
 
   constructor(
     private readonly workspace: Pick<Workspace, 'iterateAllLeaves' | 'on' | 'offref'>,
+    private readonly document: Document,
     private readonly state: AkashicUiStateReader,
     private readonly actions: NoteHeaderActions,
   ) {}
@@ -93,6 +94,10 @@ export class NoteHeader {
     this.workspace.iterateAllLeaves((leaf) => {
       if (!(leaf.view instanceof MarkdownView)) return;
       const view = leaf.view;
+      if (view.containerEl.doc !== this.document) {
+        view.containerEl.querySelector<HTMLElement>(':scope > .akashic-note-header')?.remove();
+        return;
+      }
       const path = view.file?.path;
       const root = path === undefined ? null : rootForPath(this.state, path);
       const existing = view.containerEl.querySelector<HTMLElement>(':scope > .akashic-note-header');

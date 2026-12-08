@@ -10,15 +10,17 @@ export interface AddRootsModalHost {
 /** First-vault root selection. It intentionally contains labels and actions only. */
 export class AddRootsModal extends Modal {
   private readonly selected = new Set<string>();
-  private autoAdd = true;
+  private autoAdd: boolean;
   private applying = false;
 
   constructor(
     app: App,
     private readonly roots: readonly RootInfo[],
+    initialAutoAdd: boolean,
     private readonly host: AddRootsModalHost,
   ) {
     super(app);
+    this.autoAdd = initialAutoAdd;
     for (const root of roots) this.selected.add(root.id);
   }
 
@@ -35,7 +37,7 @@ export class AddRootsModal extends Modal {
     }
     new Setting(this.contentEl)
       .setName('Add new items automatically')
-      .addToggle((toggle) => toggle.setValue(true).onChange((enabled) => {
+      .addToggle((toggle) => toggle.setValue(this.autoAdd).onChange((enabled) => {
         this.autoAdd = enabled;
       }));
     new Setting(this.contentEl)

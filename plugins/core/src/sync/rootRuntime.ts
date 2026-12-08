@@ -633,6 +633,10 @@ export class RootRuntime {
       if (!this.acceptingWork || tree === null || files === null) throw new Error('Sync engine is not running');
       if (this.roleGate?.role() === 'viewer') throw new Error('Write access is required');
       if (preparing) {
+        // A deferred upsert may not yet appear in trackedNodes. Apply it before
+        // checking readiness, while this same queue still owns the commit.
+        await tree.flush();
+        if ((await this.store.deferred()).length > 0) throw new Error('Item preparation is incomplete');
         for (const node of tree.trackedNodes().values()) {
           if ((node.path === path || node.path.startsWith(`${path}/`)) && node.kind === 'file' &&
               !await files.localCopyReady(node.id)) return;
@@ -656,11 +660,13 @@ export class RootRuntime {
   }
 
   async restoreRoot(): Promise<void> {
-    const tree = this.tree;
-    if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
-    await tree.relist();
-    this.notifyNodes();
-    await this.refreshStatus();
+    await this.queueChange(async () => {
+      const tree = this.tree;
+      if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
+      await tree.relist();
+      this.notifyNodes();
+      await this.refreshStatus();
+    });
   }
 
   private retryPendingDownloads(): void {
@@ -1142,10 +1148,7 @@ export class RootRuntime {
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
         preserveRemoved: async (node) => {
           if (this.rescue !== undefined) { await roleGate.preserve(node.path); return; }
-          const path = await tree.splitOccupiedFile(node.id, true);
-          // The split's journal protects the copy until the vault-wide reservation
-          // is published. Tree removal cannot advance past this local I/O boundary.
-          if (path !== null) await this.reserveLocal(path);
+          await tree.splitOccupiedFile(node.id, true, true);
         },
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
         afterAnnounce: (nodeId, sha256, path, stat) => {
@@ -1245,6 +1248,10 @@ export class RootRuntime {
         docs,
         files,
         maxFileBytes: () => limits.maxFileBytes,
+        runChange: (task) => this.queueChange(async () => {
+          if (generation === this.generation && this.tree === tree) await task();
+        }),
+        reserveLocal: this.reserveLocal,
       });
       this.docs = docs;
       this.tree = tree;

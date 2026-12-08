@@ -70,6 +70,8 @@ interface TreeSyncDeps {
   docs: DocHooks;
   files: FileHooks;
   maxFileBytes: () => number;
+  runChange?: (task: () => Promise<void>) => Promise<void>;
+  reserveLocal?: (path: string) => Promise<void>;
 }
 
 interface LocalCreateOptions {
@@ -93,6 +95,8 @@ export class TreeSync {
   private readonly docs: DocHooks;
   private readonly files: FileHooks;
   private readonly maxFileBytes: () => number;
+  private readonly runChange: (task: () => Promise<void>) => Promise<void>;
+  private readonly reserveLocal: ((path: string) => Promise<void>) | undefined;
   private readonly index = new PathIndex();
   private readonly localNodes = new Map<string, LocalNode>();
   private readonly unsyncableByPath = new Map<string, UnsyncableRecord>();
@@ -118,6 +122,8 @@ export class TreeSync {
     this.docs = deps.docs;
     this.files = deps.files;
     this.maxFileBytes = deps.maxFileBytes;
+    this.runChange = deps.runChange ?? ((task) => task());
+    this.reserveLocal = deps.reserveLocal;
   }
 
   bindingVaultId(): string {
@@ -164,7 +170,7 @@ export class TreeSync {
   }
 
   /** Preserves disk bytes without changing the tracked server node's placement. */
-  async splitOccupiedFile(nodeId: string, localOnly = false): Promise<string | null> {
+  async splitOccupiedFile(nodeId: string, localOnly = false, reserveLocal = false): Promise<string | null> {
     await this.ensureReady();
     const local = this.localNodes.get(nodeId);
     if (local?.kind !== 'file' || await this.adapter.stat(local.path) === null) return null;
@@ -181,7 +187,7 @@ export class TreeSync {
         size: local.contentSize ?? 0,
         seq: local.contentSeq ?? 0,
       },
-    }, local.path, undefined, localOnly);
+    }, local.path, undefined, localOnly, reserveLocal);
     // FileManager may call this from a removal inside runFlush; never await that flush recursively.
     if (!localOnly) this.scheduleRetry();
     return copyPath;
@@ -1420,6 +1426,7 @@ export class TreeSync {
     path: string,
     deferredKey?: string,
     localOnly = false,
+    reserveLocal = false,
   ): Promise<string> {
     if (this.roleGate?.role() === 'viewer') {
       const rescued = await this.roleGate.preserve(path);
@@ -1446,6 +1453,7 @@ export class TreeSync {
       conflictPath,
       conflictNodeId: newId(),
       ...(localOnly ? { localOnly: true } : {}),
+      ...(reserveLocal ? { reserveLocal: true } : {}),
       deviceLabel: this.deviceName,
       reservedPaths,
       ordinal,
@@ -1507,6 +1515,8 @@ export class TreeSync {
         await this.createRemoteEntry(journal.node.kind, journal.path);
       }
       const local = await this.localFromView(journal.node, journal.path);
+      // Keep the existing copy journal until its vault-wide reservation is durable.
+      if (journal.reserveLocal) await this.reserveLocal?.(journal.conflictPath);
       await this.store.mutate({
         putTreeNodes: [local],
         deleteBindingJournalIds: [journal.id],
@@ -1555,6 +1565,12 @@ export class TreeSync {
   }
 
   private async removeTrackedEntries(nodeId: string): Promise<Set<string>> {
+    // A prior preservation may have moved the source before reservation failed.
+    // Finish that journal before FileManager can skip the now-empty source.
+    for (const journal of await this.store.bindingJournal()) {
+      if (journal.vaultId === this.vaultId && journal.action === 'remote' && journal.reserveLocal &&
+          journal.stage === 'conflict-linked') await this.resumeRemoteConflict(journal);
+    }
     const ids = this.subtreeIds(nodeId);
     // Unsent creates belong to local edits, not to the remotely removed tree.
     for (const operation of await this.store.queued()) {
@@ -1837,7 +1853,7 @@ export class TreeSync {
     this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
-      void this.flush().catch(() => undefined);
+      void this.runChange(() => this.flush()).catch(() => undefined);
     }, delay);
   }
 

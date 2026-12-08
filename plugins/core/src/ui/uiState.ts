@@ -31,6 +31,10 @@ export interface StorageView {
   total: number;
 }
 
+export type AkashicUiChange =
+  | { type: 'state' }
+  | { type: 'people'; rootId: string; generation: number };
+
 export interface RootView {
   rootId: string;
   name: string;
@@ -52,7 +56,7 @@ export interface AkashicUiStateReader {
   readonly storage: StorageView | null;
   peopleFor(rootId: string): Promise<readonly Person[]>;
   rootIdForPath(path: string): string | null;
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: (change: AkashicUiChange) => void): () => void;
 }
 
 export interface AkashicUiStateHost {
@@ -81,7 +85,7 @@ export class AkashicUiState implements AkashicUiStateReader {
   invitations: readonly Invitation[] = [];
   storage: StorageView | null = null;
 
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(change: AkashicUiChange) => void>();
   private readonly cleanups: Array<() => void>;
   private refreshGeneration = 0;
   private projectedEngine: SyncEngine | null = null;
@@ -170,6 +174,14 @@ export class AkashicUiState implements AkashicUiStateReader {
     return people.map((person) => ({ ...person }));
   }
 
+  peopleChanged(rootId: string, generation: number): void {
+    if (
+      this.disposed || generation !== this.generation || this.host.generation() !== generation
+      || !this.roots.some((root) => root.rootId === rootId)
+    ) return;
+    this.emit({ type: 'people', rootId, generation });
+  }
+
   rootIdForPath(path: string): string | null {
     if (
       this.account.kind !== 'signed-in' || this.projectedEngine === null
@@ -179,7 +191,7 @@ export class AkashicUiState implements AkashicUiStateReader {
     return rootId !== null && this.roots.some((root) => root.rootId === rootId) ? rootId : null;
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (change: AkashicUiChange) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -192,8 +204,8 @@ export class AkashicUiState implements AkashicUiStateReader {
     this.listeners.clear();
   }
 
-  private emit(): void {
-    for (const listener of this.listeners) listener();
+  private emit(change: AkashicUiChange = { type: 'state' }): void {
+    for (const listener of this.listeners) listener(change);
   }
 
   private isCurrent(refreshGeneration: number, accountGeneration: number, engine: SyncEngine): boolean {
@@ -224,6 +236,10 @@ function overallView(
   const done = transfers.reduce((total, transfer) => total + transfer.done, 0);
   const total = transfers.reduce((sum, transfer) => sum + transfer.total, 0);
   if (transfers.some(({ state }) => state === 'failed')) return { state: 'error', done, total };
+  const rootStates = [...(status?.roots.values() ?? [])].map(({ state }) => state);
+  for (const state of ['error', 'signed-out', 'offline', 'starting', 'off'] as const) {
+    if (rootStates.includes(state)) return { state, done, total };
+  }
   if (transfers.length > 0) {
     return {
       state: transfers.every(({ state }) => state === 'paused') ? 'paused' : 'syncing',
@@ -231,10 +247,16 @@ function overallView(
       total,
     };
   }
+  if (
+    status !== null && (
+      status.aggregate.queued > 0
+      || status.aggregate.pendingDocumentUpdates > 0
+      || status.aggregate.files.queued > 0
+    )
+  ) return { state: 'syncing', done, total };
+  if (rootStates.length > 0 && rootStates.every((state) => state === 'live')) {
+    return { state: 'synced', done, total };
+  }
   const state = status?.aggregate.state ?? 'off';
-  return {
-    state: state === 'live' ? 'synced' : state,
-    done,
-    total,
-  };
+  return { state: state === 'live' ? 'synced' : state, done, total };
 }

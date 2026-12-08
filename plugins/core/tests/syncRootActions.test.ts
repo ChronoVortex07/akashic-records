@@ -29,6 +29,180 @@ const EMPTY_PLAN: BindingPlan = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RootActions', () => {
+  it('P3c F18rr keeps preparation pending when deferred work cannot drain', async () => {
+    const f = await realStopFixture(true);
+    try {
+      await f.engine.rootsSettled();
+      const runtime = f.engine.runtime(ROOT)!;
+      const apply = vi.mocked(f.runtimeApi.applyOps).getMockImplementation()!;
+      vi.mocked(f.runtimeApi.applyOps).mockRejectedValue(new Error('offline'));
+      await f.vault.createFolder('Projects/RetryFolder');
+      await runtime.handleChange({ type: 'create', path: 'RetryFolder', kind: 'folder' });
+      const late = { ...serverNode('8'.repeat(32), 'late.bin', 'file', null,
+        'e'.repeat(32), await hashText('remote cold'), 11), parent_id: '4'.repeat(32) };
+      // A previously persisted feed event still awaits the failed tree flush.
+      await runtime.store.mutate({ putDeferred: [{ key: 'feed:1',
+        event: { seq: 1, kind: 'node.upsert', node_id: late.id, node: late } }] });
+      f.prompt.mockResolvedValue('make-local');
+      await expect(f.actions.makeLocal(ROOT, 'Assets')).rejects.toThrow();
+      expect(await f.registry.pendingLocalItems()).toContainEqual({ rootId: ROOT, rel: 'Assets', preparing: true });
+      expect(await f.registry.localPaths()).not.toContain('Projects/Assets');
+      expect((await runtime.store.queued()).some((op) => op.type === 'delete')).toBe(false);
+      vi.mocked(f.runtimeApi.applyOps).mockImplementation(async (...args) => {
+        if (args[1].some((op) => op.type === 'delete')) {
+          expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/late.bin'))).toBe('remote cold');
+        }
+        return apply(...args);
+      });
+      await f.actions.retryPending();
+      expect(await f.registry.pendingLocalItems()).toEqual([]);
+      expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/late.bin'))).toBe('remote cold');
+    } finally {
+      f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close();
+    }
+  });
+
+  it('P3c F18rr restore relisting waits for the runtime change queue', async () => {
+    const f = await realStopFixture(true);
+    const gate = deferred<void>();
+    let restoring: Promise<void> | undefined;
+    try {
+      await f.engine.rootsSettled();
+      const runtime = f.engine.runtime(ROOT)!;
+      const inner = runtime as unknown as { tree: TreeSync; queueChange(task: () => Promise<void>): Promise<void> };
+      const relist = vi.spyOn(inner.tree, 'relist');
+      void inner.queueChange(() => gate.promise);
+      restoring = runtime.restoreRoot();
+      await Promise.resolve();
+      expect(relist).not.toHaveBeenCalled();
+      gate.resolve(); await restoring;
+      expect(relist).toHaveBeenCalledOnce();
+    } finally {
+      gate.resolve(); await restoring;
+      f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close();
+    }
+  });
+
+  it('P3c F18rr deferred retries share the Make-local commit queue and prepare late bytes', async () => {
+    const f = await realStopFixture(true);
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const runtime = f.engine.runtime(ROOT)!;
+    const inner = runtime as unknown as { feed: RootFeed; tree: TreeSync };
+    const retries: Array<() => void> = [];
+    let making: Promise<void> | undefined;
+    const nativeSetTimeout = window.setTimeout;
+    const timer = vi.spyOn(window, 'setTimeout').mockImplementation(((callback: () => void, delay: number) => {
+      if (delay === 1000) { retries.push(callback); return 123456; }
+      return nativeSetTimeout(callback, delay);
+    }) as typeof window.setTimeout);
+    try {
+      await f.engine.rootsSettled();
+      let deleteBytes: string | null = null;
+      vi.mocked(f.runtimeApi.applyOps).mockRejectedValueOnce(new Error('temporary network failure'));
+      vi.mocked(f.runtimeApi.applyOps).mockImplementation(async (_id, ops) => {
+        if (ops.some((op) => op.type === 'delete' && op.node_id === '4'.repeat(32))) {
+          deleteBytes = new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/late.bin'));
+        }
+        return { results: ops.map((op) => ({ op_id: op.op_id, status: 'ok' as const,
+          node: op.type === 'create' ? { id: op.node_id, parent_id: op.parent_id ?? null,
+            name: op.name!, kind: op.kind!, revision: 1, text_sha256: null, content: null } : null,
+        })) };
+      });
+      await f.vault.createFolder('Projects/RetryFolder');
+      await runtime.handleChange({ type: 'create', path: 'RetryFolder', kind: 'folder' });
+      expect(retries).toHaveLength(1);
+      const late = { ...serverNode('8'.repeat(32), 'late.bin', 'file', null,
+        'e'.repeat(32), await hashText('remote cold'), 11), parent_id: '4'.repeat(32) };
+      const mutate = runtime.store.mutate.bind(runtime.store);
+      let fail = true;
+      vi.spyOn(runtime.store, 'mutate').mockImplementation(async (change) => {
+        if (fail && change.putTreeNodes?.some((node) => node.id === late.id)) {
+          fail = false; throw new Error('temporary tree persistence failure');
+        }
+        return mutate(change);
+      });
+      vi.spyOn(f.runtimeApi, 'getFeed').mockImplementation(async (id, after) => ({
+        events: id === ROOT && after === 0 ? [{ seq: 1, kind: 'node.upsert', node_id: late.id, node: late }] : [],
+        last_seq: id === ROOT ? 1 : after, reset: false,
+      }));
+      await expect(inner.feed.catchUp()).rejects.toThrow('temporary tree persistence failure');
+      expect(await runtime.containsNode(late.id)).toBe(false);
+      expect(await runtime.store.deferred()).toHaveLength(1);
+      const reserve = f.registry.addLocalItem.bind(f.registry);
+      vi.spyOn(f.registry, 'addLocalItem').mockImplementationOnce(async (...args) => {
+        entered.resolve(); await gate.promise; await reserve(...args);
+      });
+      f.prompt.mockResolvedValue('make-local');
+      making = f.actions.makeLocal(ROOT, 'Assets');
+      void making.catch(() => undefined);
+      await entered.promise;
+      const flush = vi.spyOn(inner.tree, 'flush');
+      // Deliver the captured timer while COMMIT is awaiting its durable reservation.
+      retries[0]!();
+      const flushesDuringCommit = flush.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      gate.resolve();
+      await making;
+      await f.engine.rootsSettled();
+      expect(deleteBytes, 'all bytes must be prepared before subtree deletion').toBe('remote cold');
+      expect(flushesDuringCommit, 'the timer only enqueues behind COMMIT').toBe(0);
+      expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/late.bin'))).toBe('remote cold');
+    } finally {
+      gate.resolve(); await making?.catch(() => undefined); timer.mockRestore();
+      f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close();
+    }
+  });
+
+  it.each(['feed retry', 'restart'])('P3c F20rr completes a failed rescue reservation after %s', async (retry) => {
+    const f = await realStopFixture(true);
+    let engine = f.engine;
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const changed = vi.spyOn(DocManager.prototype, 'noteChangedRemotely').mockResolvedValue(undefined);
+    try {
+      await f.engine.rootsSettled();
+      changed.mockClear();
+      vi.mocked(f.runtimeApi.startUpload).mockImplementation(async () => {
+        entered.resolve(); await gate.promise; throw new Error('removed');
+      });
+      await f.vault.writeText('Projects/Assets/download.bin', 'unsent bytes');
+      let runtime = engine.runtime(ROOT)!;
+      await runtime.handleChange({ type: 'modify', path: 'Assets/download.bin', kind: 'file' });
+      await entered.promise;
+      const reserve = vi.spyOn(f.registry, 'reserveLocalPath').mockRejectedValueOnce(new Error('reservation unavailable'));
+      vi.spyOn(f.runtimeApi, 'getFeed').mockImplementation(async (id, after) => ({
+        events: id !== ROOT ? [] : after === 0 ? [
+          { seq: 1, kind: 'node.removed', node_id: 'b'.repeat(32), node: null },
+          { seq: 2, kind: 'note.content', node_id: 'a'.repeat(32), node: null },
+        ] : after === 2 ? [{ seq: 3, kind: 'note.content', node_id: 'a'.repeat(32), node: null }] : [],
+        last_seq: id !== ROOT ? after : after === 0 ? 2 : 3, reset: false,
+      }));
+      const feed = (runtime as unknown as { feed: RootFeed }).feed;
+      await expect(feed.catchUp()).rejects.toThrow('reservation unavailable');
+      const rescued = 'Projects/Assets/download (from Laptop).bin';
+      expect(await f.vault.readText(rescued)).toBe('unsent bytes');
+      if (retry === 'restart') {
+        gate.resolve(); f.actions.stop(); await engine.stop();
+        engine = new SyncEngine(f.engineDeps);
+        await engine.startAll();
+        await engine.rootsSettled();
+        runtime = engine.runtime(ROOT)!;
+      } else await feed.catchUp();
+      expect(await runtime.containsNode('b'.repeat(32))).toBe(false);
+      expect(changed).toHaveBeenCalled();
+      expect(await f.registry.localPaths(), 'rescued bytes must be reserved after retry').toContain(rescued);
+      expect(engine.rootForPath(rescued)).toBeNull();
+      expect(reserve).toHaveBeenCalledTimes(2);
+      expect(await f.vault.readText(rescued)).toBe('unsent bytes');
+      expect((await runtime.store.bindingJournal()).filter((row) => row.localOnly)).toEqual([]);
+      expect(f.runtimeApi.commitUpload).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve(); changed.mockRestore(); f.actions.stop(); await engine.stop();
+      f.otherStore.close(); f.registry.close();
+    }
+  });
+
   it('P3b F20r remote removal rescues bytes with vault-wide LR while startUpload is held', async () => {
     const f = await realStopFixture(true);
     const gate = deferred<void>();
@@ -280,7 +454,7 @@ describe('RootActions', () => {
   it('AddRootsModal shows one selected checkbox per root and the default-on auto-add toggle', async () => {
     const addRoots = vi.fn(async () => undefined);
     const setAutoAdd = vi.fn(async () => undefined);
-    const modal = new AddRootsModal({} as App, [rootInfo('One', ROOT), rootInfo('Two', OTHER)], {
+    const modal = new AddRootsModal({} as App, [rootInfo('One', ROOT), rootInfo('Two', OTHER)], true, {
       addRoots,
       setAutoAdd,
     });

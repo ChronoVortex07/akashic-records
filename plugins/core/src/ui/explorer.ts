@@ -2,7 +2,7 @@ import { setIcon } from 'obsidian';
 
 import type { FileSyncBadgeState, SyncEngine } from '../sync/engine';
 import { awarenessNames, roleRank, rootForPath } from './presenceProjection';
-import type { AkashicUiStateReader, OverallState, RootView } from './uiState';
+import type { AkashicUiChange, AkashicUiStateReader, OverallState, RootView } from './uiState';
 
 export interface ExplorerSyncSource {
   badgeFor: SyncEngine['badgeFor'];
@@ -54,7 +54,8 @@ export class Explorer {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.offState = this.state.subscribe(() => {
+    this.offState = this.state.subscribe((change) => {
+      this.consumeChange(change);
       this.prunePeople();
       this.refresh();
     });
@@ -115,16 +116,6 @@ export class Explorer {
       this.offNodes = engine.subscribeNodes(refreshPresence);
       this.offAwareness = engine.subscribeAwareness(refreshPresence);
     }
-    this.refresh();
-  }
-
-  /** Invalidates only the root whose people or roles actually changed. */
-  peopleChanged(rootId: string, generation: number): void {
-    if (!this.started || generation !== this.state.generation) return;
-    const root = this.state.roots.find((candidate) => candidate.rootId === rootId);
-    if (root === undefined) return;
-    const key = this.peopleKey(root);
-    this.people.delete(key);
     this.refresh();
   }
 
@@ -333,6 +324,12 @@ export class Explorer {
 
   private peopleKey(root: RootView): string {
     return `${this.state.generation}:${root.rootId}:${root.role}`;
+  }
+
+  private consumeChange(change: AkashicUiChange): void {
+    if (!this.started || change.type !== 'people' || change.generation !== this.state.generation) return;
+    const root = this.state.roots.find((candidate) => candidate.rootId === change.rootId);
+    if (root !== undefined) this.people.delete(this.peopleKey(root));
   }
 
   private prunePeople(): void {

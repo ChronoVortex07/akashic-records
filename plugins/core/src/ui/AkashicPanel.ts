@@ -1,10 +1,10 @@
-import { ItemView, Notice, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
+import { ItemView, Menu, Notice, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
 
 import type { CoreSettings } from '../settings';
 import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
 import { formatBytes } from './format';
-import type { AkashicUiStateReader, RootView } from './uiState';
+import type { AkashicUiChange, AkashicUiStateReader, RootView } from './uiState';
 
 export const VIEW_TYPE_AKASHIC = 'akashic-panel';
 
@@ -26,6 +26,7 @@ export interface AkashicPanelHost {
   signOut(): Promise<void>;
   listRoots(): Promise<RootInfo[]>;
   addRoots(rootIds: readonly string[]): Promise<unknown>;
+  autoAdd(): Promise<boolean>;
   setAutoAdd(enabled: boolean): Promise<void>;
   listDeletedRoots(): Promise<RootInfo[]>;
   restoreDeletedRoot(rootId: string): Promise<void>;
@@ -37,7 +38,6 @@ export interface AkashicPanelHost {
 /** Right-sidebar and mobile ribbon view for account and root activity. */
 export class AkashicPanel extends ItemView {
   private unsubscribe: (() => void) | null = null;
-  private menuOpen = false;
   private deletedOpen = false;
   private deletedRoots: RootInfo[] | null = null;
   private peopleRootId: string | null = null;
@@ -69,7 +69,10 @@ export class AkashicPanel extends ItemView {
   }
 
   override async onOpen(): Promise<void> {
-    this.unsubscribe = this.host.uiState.subscribe(() => this.render());
+    this.unsubscribe = this.host.uiState.subscribe((change) => {
+      this.consumeChange(change);
+      this.render();
+    });
     this.render();
   }
 
@@ -257,18 +260,26 @@ export class AkashicPanel extends ItemView {
     const settings = bar.createEl('button', { cls: 'clickable-icon', text: 'Settings' });
     settings.addEventListener('click', () => this.host.openSettings());
     const more = bar.createEl('button', { cls: 'clickable-icon', text: 'More' });
-    more.addEventListener('click', () => {
-      this.menuOpen = !this.menuOpen;
-      this.render();
-    });
-    if (!this.menuOpen) return;
-    const menu = root.createDiv({ cls: 'akashic-panel-menu' });
-    const add = menu.createEl('button', { text: 'Add from Akashic…' });
-    add.addEventListener('click', () => { void this.openAddRoots(); });
-    const deleted = menu.createEl('button', { text: 'Deleted Akashic folders' });
-    deleted.addEventListener('click', () => { void this.openDeletedRoots(); });
-    const signOut = menu.createEl('button', { text: 'Sign out' });
-    signOut.addEventListener('click', () => { void this.signOut(); });
+    more.addEventListener('click', (event) => this.openMoreMenu(event));
+  }
+
+  private openMoreMenu(event: MouseEvent): void {
+    const generation = this.currentGeneration();
+    const current = (action: () => void): void => {
+      if (this.isCurrent(generation)) action();
+    };
+    new Menu()
+      .addItem((item) => item.setTitle('Add from Akashic…').setIcon('folder-plus').onClick(() => {
+        current(() => { void this.openAddRoots(); });
+      }))
+      .addItem((item) => item.setTitle('Deleted Akashic folders').setIcon('trash-2').onClick(() => {
+        current(() => { void this.openDeletedRoots(); });
+      }))
+      .addSeparator()
+      .addItem((item) => item.setTitle('Sign out').setIcon('log-out').onClick(() => {
+        current(() => { void this.signOut(); });
+      }))
+      .showAtMouseEvent(event);
   }
 
   private section(parent: HTMLElement, title: string): HTMLElement {
@@ -332,11 +343,12 @@ export class AkashicPanel extends ItemView {
     const generation = this.currentGeneration();
     const request = ++this.addRootsRequest;
     const held = new Set(this.host.uiState.roots.map(({ rootId }) => rootId));
-    this.menuOpen = false;
-    this.render();
     let roots: RootInfo[];
+    let autoAdd: boolean;
     try {
-      roots = (await this.host.listRoots()).filter(({ id }) => !held.has(id));
+      const [listed, savedAutoAdd] = await Promise.all([this.host.listRoots(), this.host.autoAdd()]);
+      roots = listed.filter(({ id }) => !held.has(id));
+      autoAdd = savedAutoAdd;
     } catch {
       if (this.isCurrent(generation) && request === this.addRootsRequest) {
         new Notice('Could not load Akashic folders. Try again.');
@@ -344,7 +356,7 @@ export class AkashicPanel extends ItemView {
       return;
     }
     if (!this.isCurrent(generation) || request !== this.addRootsRequest) return;
-    const modal = new AddRootsModal(this.host.app, roots, {
+    const modal = new AddRootsModal(this.host.app, roots, autoAdd, {
       addRoots: async (rootIds) => {
         this.requireCurrent(generation);
         try {
@@ -391,7 +403,6 @@ export class AkashicPanel extends ItemView {
   private async openDeletedRoots(): Promise<void> {
     const generation = this.currentGeneration();
     const request = ++this.trashRequest;
-    this.menuOpen = false;
     this.deletedOpen = true;
     this.deletedRoots = null;
     this.render();
@@ -445,7 +456,6 @@ export class AkashicPanel extends ItemView {
   }
 
   private resetAccountState(): void {
-    this.menuOpen = false;
     this.deletedOpen = false;
     this.deletedRoots = null;
     this.peopleRootId = null;
@@ -458,6 +468,16 @@ export class AkashicPanel extends ItemView {
     this.restoringRoots.clear();
     this.addRootsModal?.close();
     this.addRootsModal = null;
+  }
+
+  private consumeChange(change: AkashicUiChange): void {
+    if (
+      change.type !== 'people' || change.generation !== this.host.uiState.generation
+      || change.rootId !== this.peopleRootId
+    ) return;
+    this.people = [];
+    const generation = ++this.peopleGeneration;
+    void this.loadPeople(change.rootId, generation);
   }
 
   private currentGeneration(): number {

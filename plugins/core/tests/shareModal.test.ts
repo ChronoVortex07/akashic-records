@@ -43,6 +43,7 @@ function setupPlugin() {
     loadLocalStorage: () => '0123456789abcdef',
     saveLocalStorage: vi.fn(),
     workspace: {
+      containerEl: { doc: { visibilityState: 'visible' } as Document },
       onLayoutReady: vi.fn(),
       detachLeavesOfType: vi.fn(),
       on: vi.fn((name: string, callback: (...args: unknown[]) => unknown) => {

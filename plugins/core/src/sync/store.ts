@@ -178,6 +178,8 @@ export interface BindingJournalEntry {
   pendingFileRename?: boolean;
   /** Removal preservation that must stay local even when within the upload size limit. */
   localOnly?: boolean;
+  /** Retain the copy journal until its vault-wide rescue reservation succeeds. */
+  reserveLocal?: boolean;
 }
 
 export interface TreeMutation {
@@ -930,7 +932,8 @@ function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
       typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1) &&
     (value.deferredKey === undefined || typeof value.deferredKey === 'string') &&
     (value.pendingFileRename === undefined || typeof value.pendingFileRename === 'boolean') &&
-    (value.localOnly === undefined || typeof value.localOnly === 'boolean');
+    (value.localOnly === undefined || typeof value.localOnly === 'boolean') &&
+    (value.reserveLocal === undefined || typeof value.reserveLocal === 'boolean');
 }
 
 function isRetryCount(value: unknown): value is number {

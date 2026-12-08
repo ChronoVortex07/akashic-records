@@ -10,6 +10,23 @@ const ROOT_ID = '1'.repeat(32);
 const NODE_ID = '2'.repeat(32);
 
 describe('trash modal', () => {
+  it('P4 F24 looks up permissions for the captured root, not another held root', async () => {
+    const service = api('viewer');
+    vi.mocked(service.listVaults).mockResolvedValue({ vaults: [
+      { id: 'f'.repeat(32), name: 'Other', role: 'owner', ownerName: '' },
+      { id: ROOT_ID, name: 'Notes', role: 'viewer', ownerName: 'Owner' },
+    ] });
+    const modal = new TrashModal({} as App, service, ROOT_ID, vi.fn(async () => true));
+
+    modal.open();
+    await flush();
+
+    const content = modal.contentEl as unknown as FakeEl;
+    const row = content.settings.find((setting) => setting.nameEl.text === 'Deleted.md');
+    expect(row?.controls).toHaveLength(0);
+    expect(content.settings.some((setting) => setting.nameEl.text === 'Empty trash')).toBe(false);
+  });
+
   it('restores with a restore operation', async () => {
     const service = api('owner');
     const modal = new TrashModal({} as App, service, ROOT_ID, vi.fn(async () => true));

@@ -13,6 +13,7 @@ import {
 } from '../src/ui/explorer';
 import type {
   AkashicAccountView,
+  AkashicUiChange,
   AkashicUiStateReader,
   OverallView,
   RootView,
@@ -34,17 +35,19 @@ class TestUiState implements AkashicUiStateReader {
   invitations: Invitation[] = [];
   storage: StorageView | null = null;
   people: Person[] = [];
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(change: AkashicUiChange) => void>();
 
   peopleFor(): Promise<readonly Person[]> { return Promise.resolve(this.people); }
   rootIdForPath(path: string): string | null {
     return path === 'Physics' || path.startsWith('Physics/') ? ROOT : null;
   }
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (change: AkashicUiChange) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  emit(): void { for (const listener of this.listeners) listener(); }
+  emit(change: AkashicUiChange = { type: 'state' }): void {
+    for (const listener of this.listeners) listener(change);
+  }
 }
 
 function root(role: RootView['role'] = 'owner'): RootView {
@@ -369,6 +372,30 @@ describe('Akashic explorer', () => {
     state.emit();
     await flush();
     expect(peopleFor).toHaveBeenCalledTimes(2);
+    integration.stop();
+  });
+
+  it('P4 F28 reloads a root badge from the shared people-change invalidation', async () => {
+    const folder = row('Physics', 'folder');
+    explorer(folder);
+    const state = new TestUiState();
+    state.people = [{ userId: '1', displayName: 'Alex', role: 'owner', email: null }];
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const integration = new Explorer(document, state, actions());
+    integration.start();
+    await flush();
+    expect(peopleFor).toHaveBeenCalledOnce();
+
+    state.people = [
+      { userId: '1', displayName: 'Alex', role: 'owner', email: null },
+      { userId: '2', displayName: 'Ana', role: 'editor', email: null },
+    ];
+    state.emit({ type: 'people', rootId: ROOT, generation: state.generation });
+    await flush();
+
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    expect(folder.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label'))
+      .toBe('Shared with 2 people');
     integration.stop();
   });
 
