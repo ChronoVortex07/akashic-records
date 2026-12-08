@@ -466,7 +466,7 @@ async function bindRuntime(
       this.addEventListener('close', () => { record.closedAt = performance.now(); });
     }
   }
-  const engine = new SyncEngine({
+  const createEngine = () => new SyncEngine({
     api: auth.api,
     registry,
     openStore: async () => store,
@@ -492,6 +492,7 @@ async function bindRuntime(
       jitter: false,
     }),
   });
+  const engine = createEngine();
   const runtime = { auth, vault, store, engine, registry, binding, feedSockets, rawDocSockets };
   runtimes.push(runtime);
   const plan = planBinding(
@@ -504,7 +505,8 @@ async function bindRuntime(
   await engine.stop();
   await registry.deleteRoot(binding.vaultId);
   await migrateLegacyBinding(registry, store, installId, async () => undefined);
-  await engine.startAll();
+  runtime.engine = createEngine();
+  await runtime.engine.startAll();
   await waitFor(async () => await store.filesReconciledAt() !== null,
     'migrated sharing root did not finish first reconciliation');
   return runtime;

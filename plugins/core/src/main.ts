@@ -703,7 +703,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       || this.rootMenuContext(path) !== null || !this.canMakeAkashic(path, kind)
     ) return null;
     const record = await actions.makeAkashic(path, kind);
-    if (generation !== this.syncGeneration || actions !== this.currentRootActions()) return null;
+    if (record === null || generation !== this.syncGeneration || actions !== this.currentRootActions()) return null;
     this.notifySyncUi();
     return { rootId: record.rootId, generation };
   }
@@ -1401,6 +1401,25 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.notifySyncUi();
   }
 
+  pendingSetup(): { name: string } | null {
+    return this.pendingSyncBinding === null ? null : { name: this.pendingSyncBinding.vaultName };
+  }
+
+  async resumeSyncSetup(): Promise<void> {
+    const pending = this.pendingSyncBinding;
+    const generation = this.syncGeneration;
+    if (pending === null || this.bindingInFlight) return;
+    this.requireSignedIn();
+    const root = (await this.createSyncApi().listRoots()).find(({ id }) => id === pending.vaultId);
+    if (this.disposed || generation !== this.syncGeneration || pending !== this.pendingSyncBinding) return;
+    if (root === undefined) throw new Error('Pending root is no longer available');
+    const preview = await this.previewBinding({ kind: 'existing', vault: {
+      id: root.id, name: root.name, role: root.role, ownerName: root.ownerName,
+    } });
+    if (this.disposed || generation !== this.syncGeneration || pending !== this.pendingSyncBinding) return;
+    await this.startBinding(preview, false, () => undefined);
+  }
+
   async cancelSyncSetup(): Promise<void> {
     const pending = this.pendingSyncBinding;
     if (pending === null || this.bindingInFlight) return;
@@ -1410,6 +1429,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     );
     if (!confirmed || this.disposed || this.pendingSyncBinding !== pending || this.bindingInFlight) return;
     await (await this.openSyncStore()).cancelPendingBinding();
+    await this.syncEngine?.rollbackRootSetup(pending.vaultId);
     this.pendingSyncBinding = null;
     this.restartInvitationPolling();
     this.notifySyncUi();
@@ -1497,6 +1517,9 @@ export default class AkashicRecordsPlugin extends Plugin {
   private setSyncState(state: SessionState): Promise<void> {
     this.syncAccountIdentity = this.syncIdentity(state);
     const generation = ++this.syncGeneration;
+    // Invalidate actions now; an earlier network startup may still own the transition queue.
+    this.rootActions?.stop();
+    this.syncEngine?.retire();
     this.updateRequiredNotices.clear();
     this.restoredRootsAwaitingAdd.clear();
     this.closeAccountModals();
@@ -1685,6 +1708,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.noteHeader?.setEngine(null);
       await engine.stop();
       return;
+    }
+    // Recover cancellation interrupted between clearing the legacy journal and
+    // removing its setting-up registry row. No binding means no runtime may start.
+    if (binding === null && pendingBinding === null) {
+      for (const record of await this.syncRegistry.roots()) {
+        if (record.state === 'setting-up' && record.storeName === `akashic-records-sync:${this.installId}`) {
+          await this.syncRegistry.deleteRoot(record.rootId);
+        }
+      }
     }
     await engine.startAll(() => {
       if (this.disposed || generation !== this.syncGeneration || this.syncEngine !== engine) return;

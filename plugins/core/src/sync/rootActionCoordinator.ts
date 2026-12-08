@@ -19,7 +19,7 @@ export class RootActionCoordinator {
 
   claim(rootId: string): RootActionClaim {
     if (this.disposed) throw new Error('Root action coordinator is disposed');
-    if (this.claims.has(rootId)) throw new Error(`Root action is already pending: ${rootId}`);
+    if (this.claims.get(rootId)?.result === null) throw new Error(`Root action is already pending: ${rootId}`);
     let resolve!: (result: RootActionResult) => void;
     const state: ClaimState = {
       result: null,

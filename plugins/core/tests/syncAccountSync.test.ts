@@ -259,6 +259,7 @@ function setup(
   let accountListener: ((seq: number) => void) | null = null;
   let accountError: string | null = null;
   const registry: Registry = {
+    prepareLocalItem: vi.fn(async () => undefined),
     close: vi.fn(),
     stopped: vi.fn(async () => false),
     setStopped: vi.fn(async () => undefined),

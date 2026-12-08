@@ -632,46 +632,15 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   async beforeRemoteRemoval(nodeId: string): Promise<void> {
-    // Preservation is allowed before start(), but only for this node. Bound the attempts
-    // so a refused or unreachable upload cannot retain the feed's shared queue forever.
-    let finished = false;
+    // Tree changes must never wait for a transfer (including a paused lane).
+    // Preserve dirty bytes through the durable local-only split before removing the node.
     await this.run(async () => {
       const node = this.node(nodeId);
-      if (!node || await this.deleteEmptyPlaceholder(node)) { finished = true; return; }
-      await this.reconcile(nodeId, false);
-    });
-    for (let attempt = this.uploadFailures.get(nodeId) ?? 0; !finished && attempt < 3 && !this.disposed; attempt++) {
-      let wait = false;
-      await this.run(async () => {
-        const node = this.node(nodeId);
-        if (node === null || this.states.get(nodeId)?.status === 'too-large' || this.quotaBlocked !== null) return;
-        if (!this.uploads.has(nodeId)) {
-          finished = await this.localBytesCommitted(nodeId);
-          return;
-        }
-        this.updateStart('clear');
-        this.addJob(nodeId, 'up', 'demand');
-        await this.drain(new Set([nodeId]));
-        wait = true;
-      });
-      if (!wait) break;
-      try {
-        await this.waitForLaneJobs(new Set([`up:${nodeId}`]));
-        await this.run(async () => {
-          if (!this.uploads.has(nodeId)) finished = await this.localBytesCommitted(nodeId);
-        });
-      } catch (error: unknown) {
-        if (error instanceof SyncApiError && (error.kind === 'quota_exceeded' || error.kind === 'file_too_large')) break;
+      if (!node || await this.deleteEmptyPlaceholder(node)) return;
+      if (this.uploads.has(nodeId) || !await this.localBytesCommitted(nodeId)) {
+        if (await this.deps.adapter.stat(node.path) !== null) await this.split(node, true);
       }
-    }
-    await this.run(async () => {
-      if (finished) return;
-      const node = this.node(nodeId);
-      if (!node) return;
-      if (this.disposed) return;
-      if (await this.deps.adapter.stat(node.path) !== null) await this.split(node, true);
-      // Retain Transfer until cancellation succeeds in the removal hook. Cleanup is
-      // durable and retryable, but cannot delay a removal after bytes are safely beside.
+      // The removal hook owns retryable upload cancellation after tree commit.
       this.removeJobs(nodeId);
     });
     if (this.disposed) throw new Error('File synchronization was disposed');
@@ -712,6 +681,27 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   download(nodeId: string): Promise<void> {
     return this.downloadOrWait(nodeId, false).then(() => undefined);
+  }
+
+  /** Make local uses the ordinary demand lane and its shared byte/hash budget. */
+  async prepareLocalCopy(nodeId: string): Promise<void> {
+    let needsDownload = false;
+    await this.run(async () => {
+      const node = this.node(nodeId);
+      if (node === null) throw new Error('File is no longer tracked');
+      const state = this.states.get(nodeId);
+      needsDownload = state?.status === 'placeholder' || state?.status === 'placeholder-pending' ||
+        await this.deps.adapter.stat(node.path) === null;
+      if (!needsDownload) await this.pin(nodeId);
+    });
+    if (needsDownload) await this.download(nodeId);
+    if (this.disposed) throw new Error('File synchronization was disposed');
+    await this.run(async () => {
+      const node = this.node(nodeId);
+      if (node === null || this.ownsPlaceholder(node) || await this.deps.adapter.stat(node.path) === null) {
+        throw new Error('Local file preparation is incomplete');
+      }
+    });
   }
 
   private async downloadOrWait(nodeId: string, allowIncoming: boolean): Promise<'downloaded' | 'incoming'> {

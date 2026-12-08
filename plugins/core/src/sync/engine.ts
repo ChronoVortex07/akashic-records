@@ -155,6 +155,8 @@ export class SyncEngine {
   private idleState: SyncStatus['state'] = 'off';
   private hostError: string | null = null;
   private accountError: string | null = null;
+  private retired = false;
+  private readonly rootStarts = new Map<string, Promise<void>>();
 
   constructor(deps: SyncEngineDeps) {
     if (deps.registry.scope !== undefined && (deps.serviceUrl === undefined || deps.userId === undefined ||
@@ -189,12 +191,15 @@ export class SyncEngine {
   }
 
   async startAll(onReady?: () => void): Promise<void> {
+    this.checkActive();
     this.idleState = 'off';
     this.hostError = null;
     const records = await this.registry.roots();
+    this.checkActive();
     this.records.clear();
     for (const record of records) this.records.set(record.rootId, record);
     await this.refreshIndex();
+    this.checkActive();
     this.ensureVaultListener();
     const active = records.filter((record) => record.state === 'active');
     const prepared = await Promise.allSettled(active.map((record) => this.prepareRootRecord(record)));
@@ -232,12 +237,33 @@ export class SyncEngine {
   subscribeTransfers(listener: () => void): () => void { return this.transferLane.subscribe(listener); }
 
   async startRoot(record: RootRecord): Promise<void> {
+    this.checkActive();
+    const previous = this.rootStarts.get(record.rootId) ?? Promise.resolve();
+    const starting = previous.catch(() => undefined).then(() => this.startRootNow(record));
+    this.rootStarts.set(record.rootId, starting);
+    try { await starting; }
+    finally { if (this.rootStarts.get(record.rootId) === starting) this.rootStarts.delete(record.rootId); }
+  }
+
+  private async startRootNow(record: RootRecord): Promise<void> {
+    this.checkActive();
+    const held = this.held.get(record.rootId);
+    if (held !== undefined) {
+      if (held.record.path !== record.path && !await this.moveRootLocally(record.rootId, record.path)) {
+        throw new Error('Root placement is occupied');
+      }
+      this.checkActive();
+      return;
+    }
     this.idleState = 'off';
     await this.registry.putRoot(record);
+    this.checkActive();
     this.records.set(record.rootId, record);
     await this.refreshIndex();
+    this.checkActive();
     this.ensureVaultListener();
     await this.startRootRecord(record);
+    this.checkActive();
     await this.registry.setStopped(record.rootId, false);
   }
 
@@ -296,19 +322,28 @@ export class SyncEngine {
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
   ): Promise<InitialBindResult> {
+    this.checkActive();
     this.records.set(record.rootId, record);
     await this.registry.putRoot(record);
+    this.checkActive();
     await this.refreshIndex();
+    this.checkActive();
     this.ensureVaultListener();
     const store = await this.storeFor(record);
+    this.checkActive();
     const binding = await this.bindingFor(record, store.store);
+    this.checkActive();
     await this.seedFileNode(record, store.store);
+    this.checkActive();
     const held = this.createHeld(record, store.store, store.owned, binding);
     const result = await held.runtime.bind(binding, plan, onProgress);
+    this.checkActive();
     if (result.committed) {
       held.record = { ...record, state: 'active' };
       this.records.set(record.rootId, held.record);
       await this.registry.putRoot(held.record);
+      this.checkActive();
+      await this.registry.setStopped(record.rootId, false);
     }
     return result;
   }
@@ -380,6 +415,12 @@ export class SyncEngine {
     const runtime = this.held.get(rootId)?.runtime;
     if (runtime === undefined) throw new Error('Root is not running');
     await runtime.forgetSubtree(rel);
+  }
+
+  async prepareLocalSubtree(rootId: string, rel: string): Promise<void> {
+    const runtime = this.held.get(rootId)?.runtime;
+    if (runtime === undefined) throw new Error('Root is not running');
+    await runtime.prepareLocalSubtree(rel);
   }
 
   async restoreRoot(rootId: string): Promise<void> {
@@ -533,6 +574,7 @@ export class SyncEngine {
 
   /** One-root setup entry point retained until Task 8 replaces the 3A setup UI. */
   async start(binding: Binding): Promise<void> {
+    this.checkActive();
     this.idleState = 'off';
     for (const held of [...this.held.values()]) {
       if (held.record.rootId !== binding.vaultId) await this.removeHeldRoot(held, false);
@@ -561,17 +603,21 @@ export class SyncEngine {
     beforeApply?: () => Promise<void>,
     beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
+    this.checkActive();
     this.idleState = 'off';
     const record = rootRecord(binding,
       this.legacyStoreName ?? `akashic-records-sync:${binding.vaultId}`, 'setting-up');
     this.records.set(record.rootId, record);
     await this.registry.putRoot(record);
+    this.checkActive();
     await this.refreshIndex();
+    this.checkActive();
     this.ensureVaultListener();
-    const store = await this.storeFor(record);
-    await this.seedFileNode(record, store.store);
-    const held = this.createHeld(record, store.store, store.owned, binding);
+    const { held } = await this.prepareRootRecord(record, binding);
+    await this.seedFileNode(record, held.store);
+    this.checkActive();
     const result = await held.runtime.bind(binding, plan, onProgress, beforeApply, beforeCommit);
+    this.checkActive();
     if (result.committed) {
       held.record = { ...record, state: 'active' };
       this.records.set(record.rootId, held.record);
@@ -580,11 +626,16 @@ export class SyncEngine {
     return result;
   }
 
-  async stop(): Promise<void> {
-    this.replayGeneration++;
-    this.idleState = 'signed-out';
+  retire(): void {
+    this.retired = true;
     this.offVault?.();
     this.offVault = null;
+  }
+
+  async stop(): Promise<void> {
+    this.retire();
+    this.replayGeneration++;
+    this.idleState = 'signed-out';
     const deferred = [...this.arrivals.entries()].sort((a, b) => a[1] - b[1])
       .map(([change]) => change).filter((change) => change.type !== 'delete');
     this.discardDeleteQuietWindow();
@@ -744,12 +795,17 @@ export class SyncEngine {
     await Promise.all([...this.held.values()].map(({ runtime }) => runtime.downloadAllFiles()));
   }
 
+  private checkActive(): void {
+    if (this.retired) throw new Error('Sync engine is retired');
+  }
+
   private async startRootRecord(record: RootRecord, bindingOverride?: Binding, storeOverride?: LocalStore): Promise<void> {
     await this.startPreparedRoot(await this.prepareRootRecord(record, bindingOverride, storeOverride));
   }
 
   private async startPreparedRoot({ held, binding }: { held: HeldRoot; binding: Binding }): Promise<void> {
     await this.seedFileNode(held.record, held.store);
+    this.checkActive();
     // Removal/sign-out can retire a root while its identity request is pending.
     if (this.held.get(held.record.rootId) !== held) return;
     await held.runtime.start(binding);
@@ -760,12 +816,15 @@ export class SyncEngine {
     bindingOverride?: Binding,
     storeOverride?: LocalStore,
   ): Promise<{ held: HeldRoot; binding: Binding }> {
+    this.checkActive();
     const existing = this.held.get(record.rootId);
     if (existing !== undefined) await this.removeHeldRoot(existing, false);
     const opened = storeOverride === undefined ? await this.storeFor(record)
       : { store: storeOverride, owned: false };
     try {
+      this.checkActive();
       const binding = bindingOverride ?? await this.bindingFor(record, opened.store);
+      this.checkActive();
       this.validateBinding(binding);
       const held = this.createHeld(record, opened.store, opened.owned, binding);
       return { held, binding };
@@ -778,6 +837,7 @@ export class SyncEngine {
     ownedStore: boolean,
     binding: Binding,
   ): HeldRoot {
+    this.checkActive();
     this.validateBinding(binding);
     const existing = this.held.get(record.rootId);
     if (existing !== undefined) throw new Error(`Root is already running: ${record.rootId}`);
@@ -982,6 +1042,7 @@ export class SyncEngine {
   }
 
   private ensureVaultListener(): void {
+    this.checkActive();
     if (this.offVault !== null) return;
     this.offVault = this.adapter.onChange((change) => {
       if (this.consumePluginDelete(change)) return;

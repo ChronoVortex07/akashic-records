@@ -198,6 +198,12 @@ export class AccountSync {
     const heldRoots = await this.registry.roots();
     this.checkpoint(generation);
     for (const held of heldRoots) {
+      const pending = this.coordinator.wait(held.rootId);
+      if (pending !== null) {
+        await pending;
+        this.checkpoint(generation);
+        continue; // The snapshot's placement predates the coordinated action.
+      }
       const current = visible.get(held.rootId);
       if (current === undefined) {
         await this.engine.stopRoot(held.rootId, 'removed');
@@ -215,6 +221,9 @@ export class AccountSync {
     if (!await this.registry.autoAdd()) return;
     this.checkpoint(generation);
     for (const root of roots) {
+      const pending = this.coordinator.wait(root.id);
+      if (pending !== null && await pending === 'cancelled') continue;
+      this.checkpoint(generation);
       if (this.engine.rootRecord(root.id) === null && !await this.registry.stopped(root.id)) {
         await this.add(root, paths.get(root.id) ?? null, generation);
         this.checkpoint(generation);
@@ -272,11 +281,17 @@ export async function selectPlacement(
   preferred: string,
   fallback: string,
   rootId?: string,
+  check: () => void = () => undefined,
 ): Promise<string> {
-  if (await engine.placementAvailable(preferred, rootId)) return preferred;
+  check();
+  const available = await engine.placementAvailable(preferred, rootId);
+  check();
+  if (available) return preferred;
   for (let ordinal = 1; ; ordinal++) {
     const candidate = ordinal === 1 ? fallback : keepBothPath(fallback, ordinal);
-    if (await engine.placementAvailable(candidate, rootId)) return candidate;
+    const available = await engine.placementAvailable(candidate, rootId);
+    check();
+    if (available) return candidate;
   }
 }
 

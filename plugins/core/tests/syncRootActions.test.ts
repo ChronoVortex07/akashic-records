@@ -3,6 +3,7 @@ import type { App } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BindingPlan } from '../src/sync/binding';
+import { AccountSync } from '../src/sync/accountSync';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import { sha256Bytes } from '../src/sync/hash';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
@@ -26,6 +27,125 @@ const EMPTY_PLAN: BindingPlan = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RootActions', () => {
+  it.each(['listRoots', 'listPlacements', 'placementAvailable', 'startRoot'] as const)(
+    'P3 F21 retirement cancels Add while %s is pending', async (step) => {
+      const f = setup();
+      f.engine.rootRecord.mockReturnValue(null);
+      const roots = [rootInfo('A', ROOT), rootInfo('B', OTHER)];
+      f.api.listRoots.mockResolvedValue(roots);
+      const gate = deferred<void>();
+      const entered = deferred<void>();
+      if (step === 'listRoots') f.api.listRoots.mockImplementation(async () => { entered.resolve(); await gate.promise; return roots; });
+      if (step === 'listPlacements') f.api.listPlacements.mockImplementation(async () => { entered.resolve(); await gate.promise; return []; });
+      if (step === 'placementAvailable') f.engine.placementAvailable.mockImplementation(async () => { entered.resolve(); await gate.promise; return true; });
+      if (step === 'startRoot') f.engine.startRoot.mockImplementation(async () => { entered.resolve(); await gate.promise; });
+      const adding = f.actions.addRoots([ROOT, OTHER]);
+      await entered.promise;
+      f.actions.stop(); gate.resolve();
+      await expect(adding).rejects.toThrow();
+      expect(f.engine.startRoot).toHaveBeenCalledTimes(step === 'startRoot' ? 1 : 0);
+    },
+  );
+
+  it.each([false, true])('P3 F19 acceptance claims the root before the server publishes its account event (reset=%s)', async (reset) => {
+    const f = setup();
+    f.engine.rootRecord.mockImplementation((id) => held?.rootId === id ? held : null);
+    let held: RootRecord | null = null;
+    f.engine.startRoot.mockImplementation(async (record) => { held = record; });
+    const root = { ...rootInfo('Research', OTHER), role: 'editor' as const, ownerName: 'Alex' };
+    f.api.listRoots.mockResolvedValue([root]);
+    const response = deferred<void>();
+    const entered = deferred<void>();
+    f.api.acceptInvitation.mockImplementation(async () => {
+      entered.resolve(); await response.promise;
+      return { vault: { id: OTHER, name: root.name, role: root.role, ownerName: root.ownerName } };
+    });
+    const account = new AccountSync({ ...f.engine, updateRootFromAccount: vi.fn(),
+      moveRootLocally: vi.fn(), setAccountSyncError: vi.fn() }, f.registry, {
+      ...f.api, getAccountFeed: async (after) => ({ cursor: 1, reset: reset && after === 0, events: !reset && after === 0 ? [{
+        seq: 1, kind: 'root.added', rootId: OTHER, root, placement: null,
+      }] : [] }),
+    }, { onAccount: () => () => undefined }, f.coordinator, new FakeClock());
+    const accepting = f.actions.acceptInvitation(INVITE);
+    await entered.promise;
+    const catching = account.start();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(f.engine.startRoot).not.toHaveBeenCalled();
+    } finally { response.resolve(); await accepting; await catching; await account.stop(); }
+    expect(f.engine.startRoot).toHaveBeenCalledOnce();
+    expect(held).toMatchObject({ path: 'Shared with me/Alex · Research' });
+  });
+
+  it.each(['existing', 'new', 'cancel'] as const)('P3 F23 matching unheld owned roots offer reuse or creation (%s)', async (choice) => {
+    const f = setup();
+    f.engine.rootRecord.mockReturnValue(null);
+    f.api.listRoots.mockResolvedValue([rootInfo('Folder', OTHER)]);
+    f.prompt.mockResolvedValue(choice === 'existing' ? `add:${OTHER}` : choice);
+    const result = await f.actions.makeAkashic('Folder', 'folder');
+    expect(f.prompt).toHaveBeenCalledWith(expect.objectContaining({ actions: expect.arrayContaining([
+      { id: `add:${OTHER}`, label: 'Add the existing one' }, { id: 'new', label: 'Create new' },
+    ]) }));
+    expect(f.api.createRoot).toHaveBeenCalledTimes(choice === 'new' ? 1 : 0);
+    if (choice === 'existing') {
+      expect(result).toMatchObject({ rootId: OTHER, path: 'Folder' });
+      expect(f.engine.planRootBinding).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }));
+      expect(f.engine.bindRoot).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }), EMPTY_PLAN, expect.any(Function));
+    }
+    if (choice === 'cancel') expect(result).toBeNull();
+  });
+
+  it('P3 F18 mobile Make local materializes a mixed folder before reservation and deletion', async () => {
+    const f = await realStopFixture(true);
+    try {
+      await f.engine.rootsSettled();
+      f.prompt.mockResolvedValue('make-local');
+      const deleting = vi.spyOn(f.engine, 'forgetSubtree').mockImplementation(async () => {
+        expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/cold.bin'))).toBe('remote cold');
+        expect(await f.vault.readText('Projects/Assets/download.bin')).toBe('download stays');
+        expect(await f.registry.localPaths()).toContain('Projects/Assets');
+      });
+      await f.actions.makeLocal(ROOT, 'Assets');
+      expect(deleting).toHaveBeenCalledOnce();
+      expect(f.runtimeApi.downloadRange).toHaveBeenCalled();
+      expect(await f.registry.pendingLocalItems()).toEqual([]);
+    } finally { f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close(); }
+  });
+
+  it('P3 F18 failed verification keeps the server subtree and resumes durable preparation after restart', async () => {
+    const f = await realStopFixture(true);
+    let restarted: SyncEngine | null = null;
+    let registry: Registry | null = null;
+    try {
+      await f.engine.rootsSettled();
+      f.prompt.mockResolvedValue('make-local');
+      vi.mocked(f.runtimeApi.downloadRange).mockResolvedValueOnce(new TextEncoder().encode('wrong bytes'));
+      await expect(f.actions.makeLocal(ROOT, 'Assets')).rejects.toThrow();
+      expect(f.runtimeApi.applyOps).not.toHaveBeenCalled();
+      expect(await f.registry.localItems(ROOT)).toEqual([]);
+      expect(await f.registry.localPaths()).toEqual([]);
+      expect(await f.registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Assets', preparing: true }]);
+      f.actions.stop(); await f.engine.stop(); f.registry.close();
+      registry = await openRegistry('stop-real-engine', f.idb);
+      restarted = new SyncEngine({ ...f.engineDeps, registry });
+      await restarted.startAll();
+      const actions = new RootActions({ engine: restarted, registry, api: f.api, prompt: f.prompt,
+        coordinator: new RootActionCoordinator(), clock: new FakeClock() });
+      try {
+        await actions.retryPending();
+        expect(f.runtimeApi.applyOps).toHaveBeenCalledWith(ROOT, expect.arrayContaining([
+          expect.objectContaining({ type: 'delete', node_id: '4'.repeat(32) }),
+        ]));
+        expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/cold.bin'))).toBe('remote cold');
+        expect(await f.vault.readText('Projects/Assets/download.bin')).toBe('download stays');
+        expect(await registry.pendingLocalItems()).toEqual([]);
+      } finally { actions.stop(); }
+    } finally {
+      f.actions.stop(); await f.engine.stop(); await restarted?.stop();
+      f.otherStore.close(); registry?.close(); f.registry.close();
+    }
+  });
+
   it('P2c F31 retries an unresolved root after restart and completes the pending server delete', async () => {
     const idb = new IDBFactory();
     const first = await openRegistry('p2c-pending', idb);
@@ -281,6 +401,7 @@ describe('RootActions', () => {
     fixture.engine.planRootBinding.mockResolvedValue(planned);
 
     const made = await fixture.actions.makeAkashic('Folder', 'folder');
+    if (made === null) throw new Error('Setup was cancelled');
 
     expect(fixture.api.createRoot).toHaveBeenCalledWith(expect.stringMatching(/^[0-9a-f]{32}$/), 'Folder', 'folder');
     expect(fixture.api.putPlacement).toHaveBeenCalledWith(made.rootId, 'Folder');
@@ -485,6 +606,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
       if (index >= 0) roots.splice(index, 1);
     }),
     localItems: vi.fn(async (rootId) => [...(localItems.get(rootId) ?? [])]),
+    prepareLocalItem: vi.fn(async () => undefined),
     addLocalItem: vi.fn(async (rootId, rel) => {
       localItems.set(rootId, [...(localItems.get(rootId) ?? []), rel]);
       order.push(`local:${rel}`);
@@ -521,6 +643,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
       order.push(`rollback:${rootId}`);
     }),
     placeholderCount: vi.fn(() => 0),
+    prepareLocalSubtree: vi.fn(async () => undefined),
     refreshPlacements: vi.fn(async () => { order.push('refresh'); }),
     forgetSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`forget:${rel}`); }),
     restoreRoot: vi.fn(async () => undefined),
@@ -546,6 +669,8 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     trashRoot: vi.fn(async (rootId: string) => { order.push(`trash:${rootId}`); }),
     leave: vi.fn(async () => undefined),
     acceptInvitation: vi.fn(),
+    myInvitations: vi.fn(async () => ({ invitations: [{ id: INVITE, vaultId: OTHER, vaultName: 'Research',
+      fromName: 'Alex', role: 'editor' as const, createdAt: '' }] })),
     listRoots: vi.fn(async (): Promise<RootInfo[]> => []),
     listPlacements: vi.fn(async () => []),
   };
@@ -598,7 +723,7 @@ function tree(
   });
 }
 
-async function realStopFixture() {
+async function realStopFixture(forLocal = false) {
   vi.stubGlobal('window', { setTimeout, clearTimeout });
   const idb = new IDBFactory();
   const registry = await openRegistry('stop-real-engine', idb);
@@ -631,6 +756,13 @@ async function realStopFixture() {
   await storeA.putFileState({ nodeId: placeholder, versionId: version, sha256: await hashText('remote cold'),
     size: 25 * 1024 * 1024, mtime: 0, status: 'placeholder', pinned: false,
     placeholderPath: 'cold.bin' } as FileState & { placeholderPath: string });
+  if (forLocal) {
+    const items = await storeA.nodes();
+    await storeA.mutate({ putNodes: [node('4'.repeat(32), null, 'Assets', 'Assets', 'folder'),
+      ...items.map((item) => ({ ...item, path: `Assets/${item.path}`, parentId: '4'.repeat(32) }))] });
+    const cold = (await storeA.fileStates())[0]!;
+    await storeA.putFileState({ ...cold, size: 11, placeholderPath: 'Assets/cold.bin' } as FileState);
+  }
   storeA.close();
   const storeB = await openLocalStore('stop-store-b', idb);
   await storeB.setBinding(testBinding(OTHER, 'Other', userId));
@@ -652,6 +784,20 @@ async function realStopFixture() {
     ]],
     [OTHER, [serverNode(noteB, 'Note.md', 'note', otherHash)]],
   ]);
+  if (forLocal) {
+    await vault.rename('Projects', 'Temp');
+    await vault.createFolder('Projects');
+    await vault.rename('Temp', 'Projects/Assets');
+    roots.set(ROOT, [{ id: '4'.repeat(32), parent_id: null, name: 'Assets', kind: 'folder',
+      revision: 1, text_sha256: null, content: null }, ...roots.get(ROOT)!.map((item) => ({
+      ...item, parent_id: '4'.repeat(32), ...(item.id === placeholder ? {
+        content: { version_id: version, sha256: '', size: 11, seq: 1 },
+      } : {}),
+    }))]);
+    roots.get(ROOT)!.find((item) => item.id === placeholder)!.content = {
+      version_id: version, sha256: await hashText('remote cold'), size: 11, seq: 1,
+    };
+  }
   const runtimeApi = {
     listVaults: async () => ({ vaults: [] }),
     listRoots: async () => records.map((item) => ({ id: item.rootId, name: item.name,
@@ -666,7 +812,9 @@ async function realStopFixture() {
       sync: { url: 'ws://service.test/v2/sync' },
     }),
     getTree: async (rootId: string) => ({ seq: 0, nodes: roots.get(rootId) ?? [] }),
-    applyOps: vi.fn(async () => ({ results: [] })),
+    applyOps: vi.fn(async (_id: string, ops: Array<{ op_id: string }>) => ({
+      results: ops.map(({ op_id }) => ({ op_id, status: 'ok', node: null })),
+    })),
     getAccessToken: async () => 'token',
     onUnauthorized: async () => null,
     getFeed: async (_rootId: string, after: number) => ({ events: [], last_seq: after, reset: false }),
@@ -678,13 +826,13 @@ async function realStopFixture() {
     commitUpload: vi.fn(async () => { throw new Error('unexpected commit'); }),
     cancelUpload: vi.fn(async () => undefined),
     cancelUploadIntent: vi.fn(async () => undefined),
-    downloadRange: vi.fn(async () => new Uint8Array()),
+    downloadRange: vi.fn(async () => new TextEncoder().encode('remote cold')),
     putContentThumbnail: vi.fn(async () => undefined),
     getContentThumbnail: vi.fn(async () => null),
     putVersionThumbnail: vi.fn(async () => undefined),
     getVersionThumbnail: vi.fn(async () => null),
   } as unknown as SyncEngineApi;
-  const engine = new SyncEngine({
+  const engineDeps: ConstructorParameters<typeof SyncEngine>[0] = {
     api: runtimeApi,
     registry,
     openStore: (name) => openLocalStore(name, idb),
@@ -699,11 +847,13 @@ async function realStopFixture() {
     clock: new FakeClock(),
     isMobile: true,
     createThumbnailRenderer: () => ({ render: async () => null }),
-  });
+  };
+  const engine = new SyncEngine(engineDeps);
   await engine.startAll();
   const api = {
     createRoot: vi.fn(), putPlacement: vi.fn(async () => undefined), renameRoot: vi.fn(),
     trashRoot: vi.fn(), leave: vi.fn(), acceptInvitation: vi.fn(),
+    myInvitations: vi.fn(async () => ({ invitations: [] })),
     listRoots: vi.fn(async () => []), listPlacements: vi.fn(async () => []),
   };
   const prompt = vi.fn<RootActionPrompt>(async () => 'stop');
@@ -711,7 +861,7 @@ async function realStopFixture() {
     engine, registry, api, prompt, coordinator: new RootActionCoordinator(), clock: new FakeClock(),
   });
   const otherStore = await openLocalStore('stop-store-b', idb);
-  return { idb, registry, vault, engine, api, prompt, actions, otherStore, otherNoteId: noteB };
+  return { idb, registry, vault, engine, engineDeps, runtimeApi, api, prompt, actions, otherStore, otherNoteId: noteB };
 }
 
 function testBinding(rootId: string, name: string, userId: string): Binding {

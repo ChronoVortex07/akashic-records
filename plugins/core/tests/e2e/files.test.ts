@@ -70,6 +70,7 @@ interface Runtime {
   vault: MemoryVault;
   store: LocalStore;
   engine: SyncEngine;
+  restart(): Promise<void>;
   registry: Registry;
   binding: Binding;
 }
@@ -216,12 +217,12 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     ]);
     noticeMessages().length = 0;
 
-    await fixture.a.engine.start(fixture.a.binding);
+    await fixture.a.restart();
     await waitFor(
       async () => (await fileNode(fixture.a, path))?.content?.sha256 === hashA,
       'device A offline replacement did not commit first',
     );
-    await fixture.b.engine.start(fixture.b.binding);
+    await fixture.b.restart();
     await waitFor(
       async () => (await fileNode(fixture.b, path))?.content?.sha256 === hashB,
       'device B offline replacement did not become the later commit',
@@ -1051,7 +1052,7 @@ async function bindRuntime(
   if (options.legacy) await seedLegacyStore(idb, storeName, binding, options.legacy.nodes, options.legacy.cursor);
   const store = await openLocalStore(storeName, idb);
   const registry = await openRegistry(installId, idb);
-  const engine = new SyncEngine({
+  const createEngine = () => new SyncEngine({
     api: auth.api,
     registry,
     openStore: async () => store,
@@ -1073,7 +1074,13 @@ async function bindRuntime(
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
     ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
   });
-  const runtime = { auth, vault, store, engine, registry, binding };
+  const engine = createEngine();
+  const restart = async () => {
+    await runtime.engine.stop();
+    runtime.engine = createEngine();
+    await runtime.engine.startAll();
+  };
+  const runtime = { auth, vault, store, engine, registry, binding, restart };
   runtimes.push(runtime);
   if (options.legacy === undefined) {
     const plan = planBinding(
@@ -1091,7 +1098,8 @@ async function bindRuntime(
     expect(await store.filesReconciledAt()).toBeNull();
   }
   await migrateLegacyBinding(registry, store, installId, async () => undefined);
-  await engine.startAll();
+  runtime.engine = createEngine();
+  await runtime.engine.startAll();
   await waitFor(async () => await store.filesReconciledAt() !== null,
     'migrated file root did not finish first reconciliation');
   return runtime;

@@ -99,6 +99,9 @@ function setup(state = new TestUiState()) {
     setAutoAdd: vi.fn(async () => undefined),
     listDeletedRoots: vi.fn(async () => []),
     restoreDeletedRoot: vi.fn(async () => undefined),
+    pendingSetup: () => null,
+    resumeSyncSetup: vi.fn(async () => undefined),
+    cancelSyncSetup: vi.fn(async () => undefined),
   };
   const panel = new AkashicPanel({} as never, host);
   return { host, panel, root: panel.contentEl as unknown as FakeEl, state };

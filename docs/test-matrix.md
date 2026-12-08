@@ -5,6 +5,46 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 final-review P3 (2026-12-09): fixed F18–F23 with **22
+regression cases**. Make local durably prepares and verifies placeholders through
+the existing demand lane before the vault-wide LR commit; invitation acceptance
+claims its root before the server mutation; root startup serializes and reuses
+held runtimes; remote removal preserves unsent bytes without a transfer wait;
+retirement cancels Add; the panel resumes/cancels legacy setup through its
+existing journal; matching unheld owned roots can be reused with collision
+planning. The restored seven-suite run passed **468/468** (spool 1758), the
+lifecycle suite **121/121** (1776), and the full plugin gate passed after
+gate-forced fixture corrections: **exit 0, 30.7 seconds** (1783), including lint,
+production/test typechecks, **55 shared + 87 relay + 1,522 plugin tests**, builds,
+package and release checks. The live gate then passed **53/53** with **exit 0,
+59.7 seconds** (`1784-scripts-e2e-sh.log`): 9 API, 5 sharing, 9 note-sync,
+20 file-sync and 10 roots tests, plus log-canary checks; note propagation p95
+was **20.9 ms**. The first live run forced the same fresh-engine lifecycle
+correction in its old migration/offline helpers; no live assertions were removed.
+All 16 mutations below failed at their intended assertions and were restored.
+Exact commands, original RED/GREEN excerpts, gate history, changed files and
+lifecycle handoff:
+`.superpowers/sdd/2026-12-07-3r1-akashic-folders/final-P3-report.md`.
+
+| Final-review P3 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| M1: omit Make-local subtree preparation | Both `P3 F18` mobile mixed-folder/failed-verification cases | 2 failed; empty bytes / corrupt action resolved (`1761-scripts-plugin-sh-filter-akashic-records.log`) |
+| M2: omit durable preparation row | `P3 F18 failed verification keeps the server subtree and resumes durable preparation after restart` | 1 failed; pending preparation absent (`1762-scripts-plugin-sh-filter-akashic-records.log`) |
+| M3: bypass both demand-download SHA checks | Same failed-verification regression | 1 failed; corrupt action resolved (`1763-scripts-plugin-sh-filter-akashic-records.log`) |
+| M4: omit invitation acceptance claim | Both `P3 F19 acceptance claims the root before the server publishes its account event` event/reset cases | 2 failed; root started before acceptance response (`1764-scripts-plugin-sh-filter-akashic-records.log`) |
+| M5: bypass AccountSync claim waits | Same event/reset cases | 2 failed; premature root start (`1765-scripts-plugin-sh-filter-akashic-records.log`) |
+| M6: omit held-runtime reconciliation | `P3 F19 concurrent starts reconcile a held placement without replacing its runtime or duplicating bytes` | 1 failed; runtime identity changed (`1766-scripts-plugin-sh-filter-akashic-records.log`) |
+| M7: restore upload/network wait in remote removal | Both `P3 F20 a %s upload cannot block removal and the following note edit` cases | 2 failed; following note blocked (`1767-scripts-plugin-sh-filter-akashic-records.log`) |
+| M8: bypass RootActions retirement guard | Four `P3 F21 retirement cancels Add while %s is pending` cases | 4 failed; retired Add resolved (`1768-scripts-plugin-sh-filter-akashic-records.log`) |
+| M9: bypass SyncEngine retirement guard | Four `P3 F21` engine retirement/start cases | 4 failed; retired startup resolved (`1769-scripts-plugin-sh-filter-akashic-records.log`) |
+| M10: omit immediate main lifecycle retirement | `P3 F21 sign-out retires Add immediately while an earlier startup transition is pending` | 1 failed; late registry write (`1770-scripts-plugin-sh-filter-akashic-records.log`) |
+| M11: hide pending setup controls | Both `P3 F22 real startup exposes an interrupted legacy journal in the panel` cases | 2 failed; Resume/Cancel missing (`1771-scripts-plugin-sh-filter-akashic-records.log`) |
+| M12: omit cancelled setup registry cleanup | F22 Cancel case | 1 failed; setting-up row remains (`1772-scripts-plugin-sh-filter-akashic-records.log`) |
+| M13: bypass existing-root chooser | Three `P3 F23 matching unheld owned roots offer reuse or creation` cases | 3 failed; choice never offered (`1773-scripts-plugin-sh-filter-akashic-records.log`) |
+| M14: bypass existing-root collision planner | F23 action reuse and `P3 F23 reusing a stopped folder keeps both conflicting notes and its server identity` | 2 failed; planner unused / server note empty (`1774-scripts-plugin-sh-filter-akashic-records.log`) |
+| M15: replace journal resume with ordinary root startup | F22 Resume case | 1 failed; pending binding remains (`1777-scripts-plugin-sh-filter-akashic-records.log`) |
+| M16: expose preparing rows as local exclusions | F18 failed-verification case | 1 failed; Assets excluded prematurely (`1778-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-1 final-review P2c (2026-12-09): fixed F14r, F17r and F31
 with eight regression cases. File identity network preparation runs outside the
 account startup barrier; physical local reservations live in the unscoped vault

@@ -118,6 +118,7 @@ interface Runtime {
   vault: MemoryVault;
   store: LocalStore;
   engine: SyncEngine;
+  restart(): Promise<void>;
   registry: Registry;
   binding: Binding;
   feedSockets: Array<{ path: string; socket: WebSocket }>;
@@ -211,8 +212,8 @@ describe.skipIf(!URL_)('live two-device note sync', () => {
     await fixture.b.vault.writeText(fixture.path, 'middle right');
 
     await Promise.all([
-      fixture.a.engine.start(fixture.a.binding),
-      fixture.b.engine.start(fixture.b.binding),
+      fixture.a.restart(),
+      fixture.b.restart(),
     ]);
     const [left, right] = await Promise.all([
       fixture.a.engine.attach(fixture.noteId, 'live'),
@@ -533,7 +534,7 @@ async function bindRuntime(
       rawDocSockets.push({ path: `document:${new URL(url).pathname}`, socket: this });
     }
   }
-  const engine = new SyncEngine({
+  const createEngine = () => new SyncEngine({
     api: auth.api,
     registry,
     openStore: async () => store,
@@ -560,7 +561,13 @@ async function bindRuntime(
       return socket;
     },
   });
-  const runtime = { auth, vault, store, engine, registry, binding, feedSockets, rawDocSockets, docSockets };
+  const engine = createEngine();
+  const restart = async () => {
+    await runtime.engine.stop();
+    runtime.engine = createEngine();
+    await runtime.engine.startAll();
+  };
+  const runtime = { auth, vault, store, engine, registry, binding, restart, feedSockets, rawDocSockets, docSockets };
   runtimes.push(runtime);
   const plan = planBinding(
     await inventoryLocalNotes(vault),
@@ -572,7 +579,8 @@ async function bindRuntime(
   await engine.stop();
   await registry.deleteRoot(binding.vaultId);
   await migrateLegacyBinding(registry, store, installId, async () => undefined);
-  await engine.startAll();
+  runtime.engine = createEngine();
+  await runtime.engine.startAll();
   await waitFor(async () => await store.filesReconciledAt() !== null,
     'migrated sync root did not finish first reconciliation');
   return runtime;

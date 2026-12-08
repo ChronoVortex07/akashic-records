@@ -1093,7 +1093,7 @@ describe('SyncEngine lifecycle', () => {
     const capabilities = fixture.api.capabilities;
     fixture.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
     await fixture.start(binding(fixture.server)).catch(() => undefined);
-    return { ...fixture, capabilities };
+    return { ...fixture, get engine() { return fixture.engine; }, capabilities };
   }
 
   it('a cold offline incoming placeholder retains its open intent through reconnect and commit', async () => {
@@ -2960,7 +2960,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   }
   api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault',
     role: (await store.getBinding())?.role ?? 'editor', ownerName: 'Alex' }] });
-  const engine = new SyncEngine({
+  const createEngine = () => new SyncEngine({
     api,
     registry,
     openStore: async (name) => {
@@ -3001,9 +3001,18 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });
+  let engine = createEngine();
   runningEngines.push(engine);
+  let started = false;
   let migrationAttempted = false;
   const start = async (selected: Binding): Promise<void> => {
+    // Production replaces the host on a new lifecycle; a retired host cannot restart.
+    if (started) {
+      await engine.stop();
+      engine = createEngine();
+      runningEngines.push(engine);
+    }
+    started = true;
     await durableStore.setBinding(selected);
     if (!migrationAttempted) {
       await migrateLegacyBinding(registry, durableStore, installId, async () => undefined);
@@ -3025,7 +3034,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     await engine.startAll();
   };
   return { server, store, durableStore, reopenStore: () => openLocalStore(dbName, idb),
-    vault, engine, registry, storeName: dbName, start, api, feedSockets, docSockets, clock };
+    vault, get engine() { return engine; }, registry, storeName: dbName, start, api, feedSockets, docSockets, clock };
 }
 
 async function startRegistered(engine: SyncEngine, registry: Registry, selected: Binding): Promise<void> {

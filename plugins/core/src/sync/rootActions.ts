@@ -1,13 +1,13 @@
-import { newId } from '@akashic-records/sync-shared';
+import { nameKey, newId } from '@akashic-records/sync-shared';
 import { Modal, Setting, type App } from 'obsidian';
 
 import { defaultClock, type Clock } from '../client/connection';
 import type { BindingPlan, BindingProgress } from './binding';
-import type { AcceptInvitationResponse } from './contract';
+import type { AcceptInvitationResponse, InvitationsResponse } from './contract';
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
 import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
-import type { RootActionCoordinator } from './rootActionCoordinator';
+import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
 export interface RootActionEngine {
@@ -25,6 +25,7 @@ export interface RootActionEngine {
   rollbackRootSetup(rootId: string): Promise<void>;
   placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
+  prepareLocalSubtree(rootId: string, rel: string): Promise<void>;
   forgetSubtree(rootId: string, rel: string): Promise<void>;
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
@@ -39,6 +40,7 @@ export interface RootActionsApi {
   trashRoot(rootId: string): Promise<void>;
   leave(rootId: string): Promise<void>;
   acceptInvitation(id: string): Promise<AcceptInvitationResponse>;
+  myInvitations(): Promise<InvitationsResponse>;
   listRoots(): Promise<RootInfo[]>;
   listPlacements(): Promise<Placement[]>;
 }
@@ -79,10 +81,12 @@ export class RootActions {
   private readonly coordinator: RootActionCoordinator;
   private readonly clock: Clock;
   private running = false;
+  private retired = false;
   private retryTimer: unknown = null;
   private retryDelay = 1_000;
   private retryPromise: Promise<void> | null = null;
   private readonly placementJobs = new Map<string, PlacementSyncJob>();
+  private readonly localJobs = new Map<string, Promise<void>>();
 
   constructor(deps: RootActionsDeps) {
     this.engine = deps.engine;
@@ -94,19 +98,36 @@ export class RootActions {
   }
 
   start(): void {
+    this.checkActive();
     if (this.running) return;
     this.running = true;
     void this.retryPending().catch(() => this.scheduleRetry());
   }
 
   stop(): void {
+    this.retired = true;
     this.running = false;
     this.coordinator.dispose();
     if (this.retryTimer !== null) this.clock.clearTimeout(this.retryTimer);
     this.retryTimer = null;
   }
 
-  async makeAkashic(vaultPath: string, kind: RootKind): Promise<RootRecord> {
+  async makeAkashic(vaultPath: string, kind: RootKind): Promise<RootRecord | null> {
+    this.checkActive();
+    const matches = (await this.api.listRoots()).filter((root) => root.role === 'owner' && root.kind === kind &&
+      nameKey(root.name) === nameKey(fileName(vaultPath)) && this.engine.rootRecord(root.id) === null);
+    this.checkActive();
+    if (matches.length > 0) {
+      const choice = await this.prompt({ message: fileName(vaultPath), actions: [
+        ...matches.map((root) => ({ id: `add:${root.id}`, label: matches.length === 1
+          ? 'Add the existing one' : `Add the existing one · ${root.id}` })),
+        { id: 'new', label: 'Create new' }, { id: 'cancel', label: 'Cancel' },
+      ] });
+      this.checkActive();
+      const existing = matches.find((root) => choice === `add:${root.id}`);
+      if (existing !== undefined) return this.bindExisting(existing, vaultPath);
+      if (choice !== 'new') return null;
+    }
     const rootId = newId();
     const claim = this.coordinator.claim(rootId);
     let created = false;
@@ -160,6 +181,7 @@ export class RootActions {
   }
 
   async makeLocal(rootId: string, rel: string): Promise<void> {
+    this.checkActive();
     if (this.requiredRoot(rootId).role === 'viewer') return;
     const choice = await this.prompt({
       message: `Make ‘${fileName(rel)}’ local? It leaves your other devices and everyone it's shared with.`,
@@ -169,13 +191,12 @@ export class RootActions {
       ],
     });
     if (choice !== 'make-local') return;
+    this.checkActive();
     if (this.requiredRoot(rootId).role === 'viewer') return;
 
-    // This is the crash boundary: routing must become local before a delete can reach the server.
-    await this.registry.addLocalItem(rootId, rel);
-    await this.engine.refreshPlacements();
-    await this.engine.forgetSubtree(rootId, rel);
-    await this.registry.completeLocalItem(rootId, rel);
+    await this.registry.prepareLocalItem(rootId, rel);
+    try { await this.finishLocalItem(rootId, rel, true); }
+    catch (error) { this.scheduleRetry(); throw error; }
   }
 
   async onTopDeleted(rootId: string): Promise<'left' | 'kept'> {
@@ -216,38 +237,95 @@ export class RootActions {
   }
 
   async acceptInvitation(id: string): Promise<RootRecord> {
-    const { vault } = await this.api.acceptInvitation(id);
-    const info = (await this.api.listRoots()).find((root) => root.id === vault.id);
-    if (info === undefined) throw new Error('Accepted root is not visible to this account');
-    const preferred = `Shared with me/${info.ownerName} · ${info.name}`;
-    const path = await selectPlacement(this.engine, preferred, preferred, info.id);
-    await this.api.putPlacement(info.id, path);
-    const record = this.engine.createRootRecord(info, path);
-    await this.engine.startRoot(record);
-    return record;
+    this.checkActive();
+    const invitation = (await this.api.myInvitations()).invitations.find((item) => item.id === id);
+    this.checkActive();
+    if (invitation === undefined) throw new Error('Invitation is no longer available');
+    const claim = this.coordinator.claim(invitation.vaultId);
+    try {
+      const { vault } = await this.api.acceptInvitation(id);
+      claim.checkActive();
+      if (vault.id !== invitation.vaultId) throw new Error('Accepted root does not match invitation');
+      const info = (await this.api.listRoots()).find((root) => root.id === vault.id);
+      claim.checkActive();
+      if (info === undefined) throw new Error('Accepted root is not visible to this account');
+      const preferred = `Shared with me/${info.ownerName} · ${info.name}`;
+      const path = await selectPlacement(this.engine, preferred, preferred, info.id, () => claim.checkActive());
+      claim.checkActive();
+      await this.api.putPlacement(info.id, path);
+      claim.checkActive();
+      const record = this.engine.createRootRecord(info, path);
+      await this.engine.startRoot(record);
+      claim.checkActive();
+      claim.complete();
+      return record;
+    } catch (error) { claim.cancel(); throw error; }
   }
 
   async addRoots(rootIds: readonly string[]): Promise<RootRecord[]> {
+    this.checkActive();
     const selected = new Set(rootIds);
-    const [roots, placements] = await Promise.all([
-      this.api.listRoots(),
-      this.api.listPlacements(),
-    ]);
-    const accountPaths = new Map(placements.map(({ rootId, path }) => [rootId, path]));
-    const added: RootRecord[] = [];
-    for (const root of roots) {
-      if (!selected.has(root.id) || this.engine.rootRecord(root.id) !== null) continue;
-      const path = await selectPlacement(
-        this.engine,
-        accountPaths.get(root.id) ?? root.name,
-        root.name,
-        root.id,
-      );
-      const record = this.engine.createRootRecord(root, path);
-      await this.engine.startRoot(record);
-      added.push(record);
+    const claims: RootActionClaim[] = [];
+    try {
+      for (const id of selected) claims.push(this.coordinator.claim(id));
+      const [roots, placements] = await Promise.all([
+        this.api.listRoots(),
+        this.api.listPlacements(),
+      ]);
+      this.checkActive();
+      const accountPaths = new Map(placements.map(({ rootId, path }) => [rootId, path]));
+      const added: RootRecord[] = [];
+      for (const root of roots) {
+        if (!selected.has(root.id) || this.engine.rootRecord(root.id) !== null) continue;
+        const path = await selectPlacement(
+          this.engine,
+          accountPaths.get(root.id) ?? root.name,
+          root.name,
+          root.id,
+          () => this.checkActive(),
+        );
+        this.checkActive();
+        const record = this.engine.createRootRecord(root, path);
+        await this.engine.startRoot(record);
+        this.checkActive();
+        added.push(record);
+      }
+      for (const claim of claims) claim.complete();
+      return added;
+    } catch (error) { for (const claim of claims) claim.cancel(); throw error; }
+  }
+
+  private async bindExisting(info: RootInfo, path: string): Promise<RootRecord> {
+    const claim = this.coordinator.claim(info.id);
+    let provisional = false;
+    try {
+      if (this.engine.rootRecord(info.id) !== null) {
+        const record = this.engine.createRootRecord(info, path);
+        await this.engine.startRoot(record);
+        claim.checkActive();
+        claim.complete();
+        return record;
+      }
+      const record = this.engine.createRootRecord(info, path, 'setting-up');
+      const plan = await this.engine.planRootBinding(record);
+      claim.checkActive();
+      await this.api.putPlacement(info.id, path);
+      claim.checkActive();
+      provisional = true;
+      const result = await this.engine.bindRoot(record, plan, () => undefined);
+      claim.checkActive();
+      if (!result.committed) throw new Error('Akashic folder setup was interrupted');
+      claim.complete();
+      return { ...record, state: 'active' };
+    } catch (error) {
+      try { if (provisional) await this.engine.rollbackRootSetup(info.id); }
+      finally { claim.cancel(); }
+      throw error;
     }
-    return added;
+  }
+
+  private checkActive(): void {
+    if (this.retired) throw new Error('Root action lifecycle ended');
   }
 
   retryPending(): Promise<void> {
@@ -261,12 +339,11 @@ export class RootActions {
   }
 
   private async runPending(): Promise<void> {
+    this.checkActive();
     let unresolved = false;
-    for (const { rootId, rel } of await this.registry.pendingLocalItems()) {
+    for (const { rootId, rel, preparing } of await this.registry.pendingLocalItems()) {
       if (this.engine.rootRecord(rootId) === null) { unresolved = true; continue; }
-      await this.engine.refreshPlacements();
-      await this.engine.forgetSubtree(rootId, rel);
-      await this.registry.completeLocalItem(rootId, rel);
+      await this.finishLocalItem(rootId, rel, preparing === true);
     }
     // Discovery retains only root IDs. Pending values can change while earlier roots await I/O.
     const rootIds = (await this.registry.roots()).map(({ rootId }) => rootId);
@@ -275,6 +352,33 @@ export class RootActions {
       await this.queuePlacementSync(rootId);
     }
     if (unresolved) this.scheduleRetry();
+  }
+
+  private async finishLocalItem(rootId: string, rel: string, preparing: boolean): Promise<void> {
+    const key = `${rootId}:${rel}`;
+    const existing = this.localJobs.get(key);
+    if (existing !== undefined) return existing;
+    const pending = this.commitLocalItem(rootId, rel, preparing);
+    this.localJobs.set(key, pending);
+    try { await pending; }
+    finally { this.localJobs.delete(key); }
+  }
+
+  private async commitLocalItem(rootId: string, rel: string, preparing: boolean): Promise<void> {
+    this.checkActive();
+    if (preparing) {
+      await this.engine.prepareLocalSubtree(rootId, rel);
+      this.checkActive();
+      if (this.requiredRoot(rootId).role === 'viewer') throw new Error('Write access is required');
+      // Commit LR only after every placeholder has verified bytes on disk.
+      await this.registry.addLocalItem(rootId, rel);
+      this.checkActive();
+    }
+    await this.engine.refreshPlacements();
+    this.checkActive();
+    await this.engine.forgetSubtree(rootId, rel);
+    this.checkActive();
+    await this.registry.completeLocalItem(rootId, rel);
   }
 
   private queuePlacementSync(rootId: string): Promise<void> {

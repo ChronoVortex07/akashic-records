@@ -29,6 +29,9 @@ export interface AkashicPanelHost {
   setAutoAdd(enabled: boolean): Promise<void>;
   listDeletedRoots(): Promise<RootInfo[]>;
   restoreDeletedRoot(rootId: string): Promise<void>;
+  pendingSetup(): { name: string } | null;
+  resumeSyncSetup(): Promise<void>;
+  cancelSyncSetup(): Promise<void>;
 }
 
 /** Right-sidebar and mobile ribbon view for account and root activity. */
@@ -47,6 +50,7 @@ export class AkashicPanel extends ItemView {
   private readonly invitationsInFlight = new Set<string>();
   private readonly settledInvitations = new Set<string>();
   private readonly restoringRoots = new Set<string>();
+  private setupBusy = false;
 
   constructor(leaf: WorkspaceLeaf, private readonly host: AkashicPanelHost) {
     super(leaf);
@@ -116,6 +120,15 @@ export class AkashicPanel extends ItemView {
 
   private renderSignedIn(root: HTMLElement): void {
     const body = root.createDiv({ cls: 'akashic-panel-body' });
+    const pending = this.host.pendingSetup();
+    if (pending !== null) {
+      const setup = this.section(body, pending.name);
+      for (const label of ['Resume', 'Cancel'] as const) {
+        const button = setup.createEl('button', { text: label });
+        button.disabled = this.setupBusy;
+        button.addEventListener('click', () => { void this.finishSetup(label); });
+      }
+    }
     if (this.deletedOpen) this.renderDeleted(body);
     else {
       this.renderTransfers(body);
@@ -356,6 +369,23 @@ export class AkashicPanel extends ItemView {
     });
     this.addRootsModal = modal;
     modal.open();
+  }
+
+  private async finishSetup(choice: 'Resume' | 'Cancel'): Promise<void> {
+    if (this.setupBusy) return;
+    const generation = this.currentGeneration();
+    this.setupBusy = true;
+    this.render();
+    try {
+      this.requireCurrent(generation);
+      if (choice === 'Resume') await this.host.resumeSyncSetup();
+      else await this.host.cancelSyncSetup();
+    } catch {
+      if (this.isCurrent(generation)) new Notice('Could not finish setup. Try again.');
+    } finally {
+      this.setupBusy = false;
+      if (this.isCurrent(generation)) this.render();
+    }
   }
 
   private async openDeletedRoots(): Promise<void> {

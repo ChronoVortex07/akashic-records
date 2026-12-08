@@ -11,6 +11,7 @@ import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { SyncEngine } from '../src/sync/engine';
+import { SyncApi } from '../src/sync/api';
 import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
 import type { BindingPlan } from '../src/sync/binding';
 import { FileManager, type FilesApi } from '../src/sync/files';
@@ -24,6 +25,7 @@ import type { RootInfo } from '../src/sync/rootsContract';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
+import { AkashicPanel } from '../src/ui/AkashicPanel';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
 import { FakeEl } from './stubs/obsidian';
@@ -95,6 +97,95 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it('P3 F21 sign-out retires Add immediately while an earlier startup transition is pending', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const state = { kind: 'signed_in' as const, user: { ...USER, role: 'member' as const },
+      deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop' };
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue(state);
+    const ready = deferred<void>();
+    const startup = deferred<void>();
+    vi.spyOn(SyncEngine.prototype, 'startAll').mockImplementation(async (onReady) => {
+      onReady?.(); ready.resolve(); await startup.promise;
+    });
+    const roots = deferred<RootInfo[]>();
+    const listing = vi.spyOn(SyncApi.prototype, 'listRoots').mockReturnValue(roots.promise);
+    vi.spyOn(SyncApi.prototype, 'listPlacements').mockResolvedValue([]);
+    const transition = plugin as unknown as { setSyncState(s: typeof state | { kind: 'signed_out' }): Promise<void> };
+    const starting = transition.setSyncState(state);
+    await ready.promise;
+    const add = plugin.addRoots(['a'.repeat(32)]);
+    await vi.waitFor(() => expect(listing).toHaveBeenCalled());
+    const put = vi.spyOn(plugin.syncRegistry, 'putRoot');
+    const signingOut = transition.setSyncState({ kind: 'signed_out' });
+    roots.resolve([{ id: 'a'.repeat(32), name: 'Late', kind: 'folder', role: 'owner', ownerName: '' }]);
+    try {
+      await expect(add).rejects.toThrow();
+      expect(put).not.toHaveBeenCalled();
+    } finally { startup.resolve(); await starting; await signingOut; plugin.onunload(); }
+  });
+
+  it.each(['Resume', 'Cancel'] as const)('P3 F22 real startup exposes an interrupted legacy journal in the panel (%s)', async (choice) => {
+    const { plugin, app, secrets } = setup();
+    const rootId = 'a'.repeat(32);
+    const nodeId = 'b'.repeat(32);
+    const store = await syncStore.openLocalStore(`akashic-records-sync:${INSTALL_ID}`, indexedDB);
+    await store.setPendingBinding({ serviceUrl: BASE, userId: USER.id, vaultId: rootId,
+      vaultName: 'Interrupted', boundAt: 1 });
+    const serverNode = { id: nodeId, parent_id: null, name: 'Recovered', kind: 'folder' as const,
+      revision: 1, text_sha256: null, content: null };
+    await store.mutate({ putBindingJournal: [{ id: `${rootId}:server:${nodeId}`, vaultId: rootId,
+      action: 'folder', stage: 'planned', path: 'Recovered', nodeId, kind: 'folder', node: serverNode }] });
+    store.close();
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({ v: 1, base_url: BASE,
+      refresh_token: 'refresh-token', device_session_id: '1'.repeat(32), user: USER, device_name: 'Linux desktop' }));
+    vi.spyOn(SyncApi.prototype, 'listRoots').mockResolvedValue([{ id: rootId, name: 'Interrupted',
+      kind: 'folder', role: 'owner', ownerName: 'Alex' }]);
+    vi.spyOn(SyncApi.prototype, 'people').mockResolvedValue({ people: [], invitations: null });
+    vi.spyOn(SyncApi.prototype, 'getTree').mockResolvedValue({ seq: 0, nodes: [serverNode] });
+    vi.spyOn(SyncApi.prototype, 'getFeed').mockResolvedValue({ last_seq: 0, reset: false, events: [] });
+    vi.spyOn(SyncApi.prototype, 'storage').mockResolvedValue({ used_bytes: 0, quota_bytes: 1_000_000,
+      max_file_bytes: 1_000_000, piece_bytes: 1024, mobile_download_bytes: 1024 });
+    vi.spyOn(SyncApi.prototype, 'capabilities').mockResolvedValue({ service: { name: 'knowledge-api', instance: 'test', version: 'test' },
+      api: { version: 2, revision: 0, supported_versions: [2] }, capabilities: [],
+      auth: { user: { ...USER, role: 'member' }, device_session_id: '1'.repeat(32), device_name: 'Linux desktop' }, sync: { url: 'ws://service.test/v2/sync' } });
+    vi.spyOn(SyncApi.prototype, 'getAccessToken').mockResolvedValue('token');
+    const creates = vi.spyOn(SyncApi.prototype, 'applyOps');
+    await app.vault.createFolder('.obsidian');
+    await app.vault.create('.obsidian/keep', 'local settings');
+    await plugin.onload();
+    const panel = new AkashicPanel({} as WorkspaceLeaf, plugin);
+    try {
+      expect(await plugin.syncRegistry.roots()).toMatchObject([{ rootId, state: 'setting-up' }]);
+      await panel.onOpen();
+      const elements = (el: FakeEl): FakeEl[] => [el, ...el.children.flatMap(elements)];
+      const controls = elements(panel.contentEl as unknown as FakeEl);
+      expect(controls.filter((el) => el.tagName === 'button').map((el) => el.textContent)).toEqual(
+        expect.arrayContaining(['Resume', 'Cancel']));
+      if (choice === 'Cancel') {
+        const originalOpen = Modal.prototype.open;
+        vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
+          originalOpen.call(this);
+          const confirm = (this.contentEl as unknown as FakeEl).settings[0]!.controls[1] as unknown as { handler(): void };
+          confirm.handler();
+        });
+      }
+      controls.find((el) => el.tagName === 'button' && el.textContent === choice)!.click();
+      await vi.waitFor(async () => expect((await plugin.syncRegistry.roots()).map(({ state }) => state))
+        .toEqual(choice === 'Resume' ? ['active'] : []));
+      const reopened = await syncStore.openLocalStore(`akashic-records-sync:${INSTALL_ID}`, indexedDB);
+      expect(await reopened.getPendingBinding()).toBeNull();
+      expect((await reopened.bindingJournal()).map(({ stage }) => stage)).toEqual(choice === 'Resume' ? ['done'] : []);
+      if (choice === 'Resume') {
+        expect(await reopened.getBinding()).toMatchObject({ vaultId: rootId });
+        expect(app.vault.getAbstractFileByPath('Recovered')).not.toBeNull();
+      }
+      reopened.close();
+      expect(creates).not.toHaveBeenCalled();
+      expect(await app.vault.read(app.vault.getAbstractFileByPath('.obsidian/keep') as import('obsidian').TFile)).toBe('local settings');
+    } finally { await panel.onClose(); plugin.onunload(); }
+  });
+
   it('P2c F31 loads engine records before starting pending-work retries', async () => {
     const { plugin } = setup();
     await plugin.onload();
@@ -195,6 +286,7 @@ describe('plugin account wiring', () => {
       trashRoot: vi.fn(),
       leave: vi.fn(),
       acceptInvitation: vi.fn(),
+      myInvitations: vi.fn(async () => ({ invitations: [] })),
       listRoots: vi.fn(async () => [restored]),
       listPlacements: vi.fn(async () => []),
     };
@@ -214,6 +306,7 @@ describe('plugin account wiring', () => {
       await plugin.syncRegistry.putRoot(record);
     });
     const engine: RootActionEngine = {
+      prepareLocalSubtree: vi.fn(),
       rootRecord: (rootId) => records.get(rootId) ?? null,
       createRootRecord: (root, path, state = 'active') => ({
         rootId: root.id,

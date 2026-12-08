@@ -538,6 +538,7 @@ async function makeAkashic(
   await fixture.a.vault.createFolder(rootPath);
   await fixture.a.vault.writeText(`${rootPath}/${relativeNote}`, text);
   const root = await fixture.a.actions!.makeAkashic(rootPath, 'folder');
+  if (root === null) throw new Error('Setup was cancelled');
   createdRootIds.add(root.rootId);
   return root;
 }

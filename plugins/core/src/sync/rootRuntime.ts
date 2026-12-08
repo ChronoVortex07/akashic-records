@@ -592,6 +592,25 @@ export class RootRuntime {
     await files.downloadAll();
   }
 
+  async prepareLocalSubtree(path: string): Promise<void> {
+    const tree = this.tree;
+    const files = this.files;
+    if (!this.acceptingWork || tree === null || files === null) throw new Error('Sync engine is not running');
+    const subtree = () => [...tree.trackedNodes().values()].filter((node) =>
+      node.path === path || node.path.startsWith(`${path}/`));
+    const nodes = subtree();
+    if (nodes.length === 0) throw new Error('Item is no longer tracked');
+    for (const node of nodes) {
+      if (node.kind === 'file') await files.prepareLocalCopy(node.id);
+      if (!this.acceptingWork) throw new Error('Sync engine is not running');
+    }
+    const current = subtree();
+    if (current.length !== nodes.length || current.some((node, i) =>
+      node.id !== nodes[i]!.id || node.path !== nodes[i]!.path || node.contentVersionId !== nodes[i]!.contentVersionId)) {
+      throw new Error('Item changed during local preparation');
+    }
+  }
+
   async forgetSubtree(path: string): Promise<void> {
     const tree = this.tree;
     if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');

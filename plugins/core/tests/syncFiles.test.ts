@@ -1845,10 +1845,9 @@ describe('FileManager', () => {
     if (refused) f.api.startUpload.mockRejectedValue(quotaError());
     await f.manager.beforeRemoteRemoval(FILE);
     expect(f.vault.calls.some((call) => call.method === 'deleteFile')).toBe(false);
-    if (refused) {
-      expect(f.splitOccupied).toHaveBeenCalledWith(FILE, true);
-      expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('local'));
-    } else expect(f.api.committed[0]!.data).toEqual(bytes('local'));
+    expect(f.splitOccupied).toHaveBeenCalledWith(FILE, true);
+    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('local'));
+    expect(f.api.startUpload).not.toHaveBeenCalled();
   });
 
   it('upgrade: not-downloaded states become placeholders without transfers', async () => {
@@ -2087,15 +2086,10 @@ describe('FileManager', () => {
     f.deps.nodes = () => tree.trackedNodes();
     f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
     Object.assign(f.manager, { started: false });
-    const piece = f.api.putPiece.getMockImplementation()!;
-    f.api.putPiece.mockImplementationOnce(async (...args) => {
-      await piece(...args);
-      await f.vault.writeBinary('asset.bin', bytes('now too large'));
-      return { missing: [] };
-    });
+    await f.vault.writeBinary('asset.bin', bytes('now too large'));
     try {
       await tree.applyRemotePage([{ seq: 1, kind: 'node.removed', node_id: FILE, node: null }], false, 1);
-      expect(f.api.startUpload).toHaveBeenCalledTimes(2);
+      expect(f.api.startUpload).not.toHaveBeenCalled();
       expect(f.api.commitUpload).not.toHaveBeenCalled();
       expect(f.vault.binary('asset (from iPad).bin')).toEqual(bytes('now too large'));
       expect(f.splitOccupied).toHaveBeenCalledWith(FILE, true);
@@ -2210,7 +2204,7 @@ describe('FileManager', () => {
     expect(f.api.committed).toHaveLength(0);
   });
 
-  it('preservation counts prior consecutive upload failures toward its three-attempt bound', async () => {
+  it('preservation after consecutive upload failures does not retry the network', async () => {
     const f = await fixture({ local: 'unsent' });
     f.api.startUpload.mockRejectedValue(networkError());
     await changed(f.manager, FILE);
@@ -2218,8 +2212,46 @@ describe('FileManager', () => {
     await idle(f.manager);
     expect(f.api.startUpload).toHaveBeenCalledTimes(3); // Early announce plus two sender attempts.
     await f.manager.beforeRemoteRemoval(FILE);
-    expect(f.api.startUpload).toHaveBeenCalledTimes(4);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(3);
     expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
+  });
+
+  it.each(['paused', 'pending'] as const)('P3 F20 a %s upload cannot block removal and the following note edit', async (state) => {
+    const lane = new TransferLane();
+    const f = await fixture({ local: 'old', remote: 'old', transferLane: lane });
+    await f.baseline('old');
+    await f.manager.start();
+    const note = { ...f.nodes.get(FILE)!, id: OTHER, name: 'Note.md', path: 'Note.md', kind: 'note' as const };
+    await f.vault.writeText('Note.md', 'note');
+    await f.store.mutate({ putTreeNodes: [note] });
+    const docs = { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() };
+    const tree = new TreeSync({
+      api: { getTree: vi.fn(), applyOps: vi.fn() }, store: f.store, adapter: f.vault,
+      vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100, docs,
+    });
+    await tree.start();
+    f.deps.nodes = () => tree.trackedNodes();
+    f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
+    const gate = deferred<void>();
+    const putPiece = f.api.putPiece.getMockImplementation()!;
+    if (state === 'paused') lane.pause();
+    else f.api.putPiece.mockImplementation(async (...args) => { await gate.promise; return putPiece(...args); });
+    await f.vault.writeBinary('asset.bin', bytes('unsent'));
+    await f.manager.localChanged(FILE);
+    await waitFor(() => lane.transfers().length > 0);
+    const applying = tree.applyRemotePage([
+      { seq: 1, kind: 'node.removed', node_id: FILE, node: null },
+      { seq: 2, kind: 'note.content', node_id: OTHER, node: null },
+    ], false, 2);
+    try {
+      await waitFor(() => docs.noteChangedRemotely.mock.calls.length === 1);
+      await applying;
+      expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
+      expect(await f.store.cursor()).toBe(2);
+      expect(await f.store.unsyncable()).toMatchObject([{ reason: 'preserved-local' }]);
+    } finally {
+      f.manager.dispose(); gate.resolve(); await applying.catch(() => undefined); tree.dispose();
+    }
   });
 
   it.each(['quota', 'network'] as const)('a %s-blocked removal preserves bytes locally and processes the following note event', async (failure) => {
@@ -2245,7 +2277,7 @@ describe('FileManager', () => {
     try {
       await waitFor(() => docs.noteChangedRemotely.mock.calls.length === 1);
       await applying;
-      expect(f.api.startUpload).toHaveBeenCalledTimes(failure === 'quota' ? 2 : 4);
+      expect(f.api.startUpload).not.toHaveBeenCalled();
       expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
       expect(await f.vault.stat('asset.bin')).toBeNull();
       expect(await f.store.unsyncable()).toMatchObject([{ path: 'asset (from iPad).bin', reason: 'preserved-local' }]);
@@ -2762,12 +2794,13 @@ describe('FileManager', () => {
     expect(f.notices).toEqual([{ kind: 'too-large', path: 'asset.bin' }]);
   });
 
-  it('beforeRemoteRemoval uploads the unsent change first', async () => {
+  it('beforeRemoteRemoval preserves the unsent change locally before cleanup', async () => {
     const f = await fixture({ local: 'old' });
     await f.baseline('old');
     await f.vault.writeBinary('asset.bin', bytes('unsent'));
     await f.manager.beforeRemoteRemoval(FILE);
-    expect(f.api.committed[0]!.data).toEqual(bytes('unsent'));
+    expect(f.api.committed).toHaveLength(0);
+    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
     // TreeSync removes the durable node and its in-memory descriptor before the hook.
     await f.store.mutate({ deleteNodeIds: [FILE] });
     f.nodes.delete(FILE);
@@ -3301,7 +3334,7 @@ describe('FileManager', () => {
     expect(f.splitOccupied).not.toHaveBeenCalled();
   });
 
-  it('local batch admission times out when its completion awaits remote removal', async () => {
+  it('local batch admission advances when removal preserves bytes without a transfer', async () => {
     const f = await fixture({ local: 'abcdefgh' });
     const batch = deferred<void>();
     f.deps.localCreatesPending = () => batch.promise;
@@ -3313,7 +3346,8 @@ describe('FileManager', () => {
     f.clock.advance(1);
     await removing;
     await idle(f.manager);
-    expect(f.api.committed).toHaveLength(1);
+    expect(f.api.committed).toHaveLength(0);
+    expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('abcdefgh'));
     expect(f.clock.timers.size).toBe(0);
   });
 

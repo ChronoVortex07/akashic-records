@@ -10,6 +10,7 @@ import { AccountSync } from '../src/sync/accountSync';
 import { SyncApiError } from '../src/sync/api';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
+import { DocManager } from '../src/sync/docs';
 import { FileManager, type FileManagerDeps, type FileManagerStartState } from '../src/sync/files';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
@@ -51,6 +52,87 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it('P3 F23 reusing a stopped folder keeps both conflicting notes and its server identity', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.engine.stopRoot(ROOT_A, 'stop');
+    await f.vault.writeText('A/Note.md', 'local changed');
+    const { actions, api } = actionFixture(f, async () => `add:${ROOT_A}`);
+    f.api.applyOps = vi.fn(async (rootId: string, operations: TreeOp[]) => ({ results: operations.map((op) => {
+      const node = nodeView(op.node_id, op.name!, op.kind!);
+      f.nodes.set(rootId, [...f.nodes.get(rootId)!, node]);
+      return { op_id: op.op_id, status: 'ok' as const, node };
+    }) }));
+    vi.spyOn(DocManager.prototype, 'upload').mockResolvedValue(undefined);
+    vi.spyOn(DocManager.prototype, 'attach').mockImplementation(async (id) => {
+      if (id === NOTE_A) await f.vault.writeText('A/Note.md', 'alpha');
+      return new Y.Doc();
+    });
+    vi.spyOn(DocManager.prototype, 'noteChangedRemotely').mockImplementation(async (ids) => {
+      if (ids.includes(NOTE_A)) await f.vault.writeText('A/Note.md', 'alpha');
+    });
+    try {
+      const added = await actions.makeAkashic('A', 'folder');
+      expect(added?.rootId).toBe(ROOT_A);
+      expect(api.createRoot).not.toHaveBeenCalled();
+      expect(await f.registry.stopped(ROOT_A)).toBe(false);
+      expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+      const copies = (await f.vault.list()).filter(({ path }) => path.startsWith('A/') && path !== 'A/Note.md');
+      expect(await Promise.all(copies.filter(({ kind }) => kind === 'file').map(({ path }) => f.vault.readText(path))))
+        .toContain('local changed');
+      expect(await f.engine.nodeIdForPath('A/Note.md')).toBe(NOTE_A);
+    } finally { actions.stop(); }
+  });
+
+  it.each(['storage', 'index', 'open'] as const)('P3 F21 retirement during root %s preparation prevents runtime resurrection', async (step) => {
+    const f = await twoRootFixture();
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const root = f.engine.createRootRecord({ id: '9'.repeat(32), name: 'Late',
+      role: 'owner', ownerName: '', kind: 'folder' }, 'Late');
+    if (step === 'storage') {
+      const put = f.registry.putRoot.bind(f.registry);
+      vi.spyOn(f.registry, 'putRoot').mockImplementation(async (record) => {
+        await put(record); entered.resolve(); await gate.promise;
+      });
+    } else if (step === 'index') {
+      const paths = f.registry.localPaths.bind(f.registry);
+      vi.spyOn(f.registry, 'localPaths').mockImplementation(async () => { entered.resolve(); await gate.promise; return paths(); });
+    } else {
+      const open = (f.engine as unknown as { openStore(name: string): Promise<LocalStore> }).openStore;
+      Object.assign(f.engine, { openStore: async (name: string) => { entered.resolve(); await gate.promise; return open(name); } });
+    }
+    const starting = f.engine.startRoot(root);
+    await entered.promise;
+    await f.engine.stop();
+    gate.resolve();
+    await expect(starting).rejects.toThrow('retired');
+    expect(f.engine.runtime(root.rootId)).toBeNull();
+    expect(f.feedSockets).toHaveLength(0);
+  });
+  it('P3 F21 a retired engine rejects new root starts before storage or listener mutation', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.engine.stop();
+    const put = vi.spyOn(f.registry, 'putRoot');
+    const listen = vi.spyOn(f.vault, 'onChange');
+    await expect(f.engine.startRoot(f.engine.createRootRecord({ id: '9'.repeat(32), name: 'Late',
+      role: 'owner', ownerName: '', kind: 'folder' }, 'Late'))).rejects.toThrow();
+    expect(put).not.toHaveBeenCalled();
+    expect(listen).not.toHaveBeenCalled();
+  });
+
+  it('P3 F19 concurrent starts reconcile a held placement without replacing its runtime or duplicating bytes', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    const runtime = f.engine.runtime(ROOT_B);
+    const record = { ...f.engine.rootRecord(ROOT_B)!, path: 'Shared with me/Alex · B' };
+    await Promise.all([f.engine.startRoot(record), f.engine.startRoot(record)]);
+    expect(f.engine.runtime(ROOT_B)).toBe(runtime);
+    expect(await f.vault.pathExists('B/Note.md')).toBe(false);
+    expect(await f.vault.readText('Shared with me/Alex · B/Note.md')).toBe('bravo');
+  });
 
   it('P2c F14r applies other account removals and additions while uncached file identity is pending', async () => {
     const fixture = await fileRootFixture();
@@ -1627,6 +1709,7 @@ function actionApiFixture(engineApi: SyncEngineApi) {
     trashRoot: vi.fn(async () => undefined),
     leave: vi.fn(async () => undefined),
     acceptInvitation: vi.fn(),
+    myInvitations: vi.fn(async () => ({ invitations: [] })),
     listRoots: vi.fn(() => engineApi.listRoots?.() ?? Promise.resolve([])),
     listPlacements: vi.fn(async () => []),
   };
