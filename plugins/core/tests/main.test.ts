@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { MarkdownView, Modal, Notice, requestUrl, Vault } from 'obsidian';
 import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
-import AkashicRecordsPlugin, { workspaceOpenFiles } from '../src/main';
+import AkashicRecordsPlugin, {
+  SHARED_SETUP_ROLE_CHANGED,
+  SHARED_VAULT_EMPTY_REFUSAL,
+  workspaceOpenFiles,
+} from '../src/main';
 import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
@@ -17,10 +21,9 @@ import { migrateLegacyBinding, type RootRecord } from '../src/sync/registry';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
-import { SHARED_SETUP_ROLE_CHANGED, SHARED_VAULT_EMPTY_REFUSAL } from '../src/ui/BindModal';
 import { AkashicSettingTab } from '../src/ui/SettingsTab';
 import { SignInCodeModal } from '../src/ui/SignInCodeModal';
-import { FakeEl, Setting } from './stubs/obsidian';
+import { FakeEl } from './stubs/obsidian';
 import { BASE, FakeClock, deferred, flush } from './helpers';
 
 const INSTALL_ID = '0123456789abcdef';
@@ -1690,38 +1693,6 @@ describe('plugin account wiring', () => {
       expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set());
     });
     expect(command.checkCallback?.(true)).toBe(false);
-  });
-
-  it('the mobile threshold setting reads the current value in render', async () => {
-    const { app, plugin } = setup();
-    await plugin.onload();
-    vi.spyOn(plugin, 'getSyncSectionState').mockReturnValue({
-      kind: 'bound',
-      binding: {
-        serviceUrl: BASE,
-        vaultId: 'a'.repeat(32),
-        vaultName: 'Notes',
-        userId: USER.id,
-        boundAt: 1,
-      },
-      status: {
-        state: 'live', queued: 0, notSynced: [], pendingDocumentUpdates: 0, documentFailures: [],
-        files: {
-          transfer: null, queued: 0, placeholders: [], incoming: [], tooLarge: [], storage: null,
-          quotaBlocked: null, maxFileBytes: 268_435_456,
-        },
-        filesSummary: null,
-      },
-    });
-    const definitions = new AkashicSettingTab(app as unknown as App, plugin).getSettingDefinitions();
-    plugin.settings.mobileDownloadMb = 37;
-    const definition = definitions.find(({ name }) => name === 'Mobile download threshold')!;
-    const setting = new Setting().setName(definition.name).setDesc(definition.desc);
-
-    definition.render(setting as never);
-
-    expect(setting.settingEl.cls).not.toContain('akashic-hidden');
-    expect(setting.controls[0]).toMatchObject({ value: '37' });
   });
 
   it('opens the install-scoped sync store and wires editor, resume and unload lifecycles', async () => {

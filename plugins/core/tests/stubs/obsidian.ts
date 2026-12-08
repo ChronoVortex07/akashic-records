@@ -288,6 +288,11 @@ export class FakeEl {
   readonly attributes: Record<string, string>;
   dataset: Record<string, string> = {};
   href = '';
+  disabled = false;
+  value = 0;
+  max = 0;
+  removed = false;
+  private readonly listeners = new Map<string, Array<() => unknown>>();
   /** Settings created with this element as their container, in order. */
   settings: Setting[] = [];
 
@@ -329,7 +334,17 @@ export class FakeEl {
     if (enabled) this.addClass(cls);
     else this.removeClass(cls);
   }
-  addEventListener(_event: string, _handler: () => unknown): void {}
+  addEventListener(event: string, handler: () => unknown): void {
+    const handlers = this.listeners.get(event) ?? [];
+    handlers.push(handler);
+    this.listeners.set(event, handlers);
+  }
+  click(): void {
+    for (const handler of this.listeners.get('click') ?? []) handler();
+  }
+  remove(): void {
+    this.removed = true;
+  }
   empty(): void {
     this.children = [];
     this.text = '';
@@ -608,6 +623,9 @@ export class Plugin {
     editorCheckCallback?: (...args: unknown[]) => boolean | void;
   }> = [];
   readonly protocolHandlers = new Map<string, (params: Record<string, string>) => unknown>();
+  readonly registeredViews = new Map<string, (leaf: unknown) => unknown>();
+  readonly statusBarItems: FakeEl[] = [];
+  readonly ribbonItems: Array<{ icon: string; title: string; callback: () => unknown; el: FakeEl }> = [];
   constructor(
     public app: Record<string, unknown>,
     public manifest: Record<string, unknown>,
@@ -627,10 +645,19 @@ export class Plugin {
     this.app.pluginData = data;
     return Promise.resolve();
   }
-  registerView(_type: string, _creator: (leaf: unknown) => unknown): void {}
+  registerView(type: string, creator: (leaf: unknown) => unknown): void {
+    this.registeredViews.set(type, creator);
+  }
   addSettingTab(_tab: unknown): void {}
-  addRibbonIcon(_icon: string, _title: string, _callback: () => unknown): FakeEl {
-    return new FakeEl();
+  addRibbonIcon(icon: string, title: string, callback: () => unknown): FakeEl {
+    const el = new FakeEl();
+    this.ribbonItems.push({ icon, title, callback, el });
+    return el;
+  }
+  addStatusBarItem(): FakeEl {
+    const item = new FakeEl();
+    this.statusBarItems.push(item);
+    return item;
   }
   addCommand<T extends (typeof this.commands)[number]>(command: T): T {
     this.commands.push(command);

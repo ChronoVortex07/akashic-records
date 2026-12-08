@@ -166,3 +166,178 @@
   width: 100%;
   min-width: 0;
 }
+
+/* Akashic panel and desktop aggregate status. */
+.akashic-panel {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+  color: var(--text-normal);
+  background: var(--background-secondary);
+}
+.akashic-panel-header,
+.akashic-panel-account,
+.akashic-panel-line,
+.akashic-panel-person,
+.akashic-panel-actions,
+.akashic-panel-server {
+  display: flex;
+  align-items: center;
+}
+.akashic-panel-header {
+  gap: var(--size-4-2);
+  padding: var(--size-4-3) var(--size-4-4);
+}
+.akashic-panel-header h2,
+.akashic-panel-section h3,
+.akashic-panel-sign-in h3 {
+  margin: 0;
+}
+.akashic-panel-header h2 {
+  font-size: var(--font-ui-medium);
+}
+.akashic-panel-logo {
+  color: var(--interactive-accent);
+}
+.akashic-panel-logo svg,
+.akashic-panel-sign-in-mark svg {
+  width: var(--icon-m);
+  height: var(--icon-m);
+}
+.akashic-panel-sign-in {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--size-4-4);
+  padding: var(--size-4-6);
+}
+.akashic-panel-sign-in-mark {
+  display: grid;
+  width: 4rem;
+  height: 4rem;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--interactive-accent);
+  background: var(--background-modifier-hover);
+}
+.akashic-panel-stack,
+.akashic-panel-body,
+.akashic-panel-section,
+.akashic-panel-transfer,
+.akashic-panel-identity,
+.akashic-panel-menu {
+  display: flex;
+  flex-direction: column;
+}
+.akashic-panel-stack {
+  width: 100%;
+  gap: var(--size-4-2);
+}
+.akashic-panel-server {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--size-4-2);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  overflow-wrap: anywhere;
+}
+.akashic-panel-server button {
+  color: var(--link-color);
+}
+.akashic-panel-body {
+  flex: 1;
+  gap: var(--size-4-5);
+  padding: 0 var(--size-4-4) var(--size-4-4);
+  overflow-y: auto;
+}
+.akashic-panel-section {
+  gap: var(--size-4-2);
+}
+.akashic-panel-section h3 {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.akashic-panel-transfer {
+  gap: var(--size-2-2);
+}
+.akashic-panel-line,
+.akashic-panel-person {
+  min-width: 0;
+  gap: var(--size-4-2);
+  font-size: var(--font-ui-small);
+}
+.akashic-panel-file-name,
+.akashic-panel-account-name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--font-semibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.akashic-panel-value {
+  margin-inline-start: auto;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+.akashic-panel progress {
+  width: 100%;
+  height: var(--size-4-2);
+  accent-color: var(--interactive-accent);
+}
+.akashic-panel-card {
+  display: grid;
+  gap: var(--size-4-2);
+  padding: var(--size-4-3);
+  border-radius: var(--radius-s);
+  background: var(--background-primary-alt);
+}
+.akashic-panel-actions {
+  gap: var(--size-4-2);
+}
+.akashic-panel-avatar {
+  display: inline-grid;
+  width: 1.5rem;
+  height: 1.5rem;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-semibold);
+}
+.akashic-panel-account {
+  position: relative;
+  gap: var(--size-4-2);
+  margin-top: auto;
+  padding: var(--size-4-2) var(--size-4-3);
+  border-top: var(--border-width) solid var(--background-modifier-border);
+}
+.akashic-panel-identity {
+  min-width: 0;
+  flex: 1;
+}
+.akashic-panel-menu {
+  position: absolute;
+  right: var(--size-4-3);
+  bottom: calc(100% + var(--size-2-1));
+  z-index: var(--layer-menu);
+  min-width: 12rem;
+  gap: var(--size-2-1);
+  padding: var(--size-4-2);
+  border: var(--border-width) solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s);
+}
+.akashic-panel-menu button {
+  text-align: start;
+}
+.akashic-status-bar {
+  color: var(--interactive-accent);
+  cursor: pointer;
+}

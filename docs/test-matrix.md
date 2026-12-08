@@ -5,6 +5,25 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 10 (2026-12-08): the Akashic UI projection filters
+registry records through the current engine's account-visible root map before
+exposing roots or allowing a people lookup. The required mutation removed that
+filter; the named projection regression exposed the stale root. The filter was
+restored immediately and the named control passed. The final focused command
+passed 11/11. The plugin gate passed 1,378 tests with 43 live tests skipped;
+lint, types, builds, package and release checks passed. The live gate passed
+43/43 with health, fixed-string canary and token-material checks clean. No
+mutation remains.
+Evidence: `.claude/spool/1426-scripts-plugin-sh-filter-akashic-records.log`
+(mutation) and `.claude/spool/1427-scripts-plugin-sh-filter-akashic-records.log`
+(restored control), `.claude/spool/1429-scripts-plugin-sh-filter-akashic-records.log`
+(focused), `.claude/spool/1430-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1431-scripts-e2e-sh.log` (live gate).
+
+| Task 10 mutation | Failing regression | Result |
+|---|---|---|
+| Project every registry root instead of filtering through the current account-visible engine roots | `projects only roots this account can see` | 1 failed, 6 skipped: the stale root id appeared beside the visible root id |
+
 Milestone 3R-1 Task 9 fix round 4 (2026-12-08): removed the mode-generation
 and eviction-retry mechanism. Registry writes and complete eviction decisions
 use the active root's FileManager serial queue; offline changes scan file
