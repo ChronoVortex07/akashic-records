@@ -2118,6 +2118,64 @@ describe('FileManager', () => {
     expect(f.api.committed).toHaveLength(1);
   });
 
+  it.each(['download', 'downloadAll'] as const)('%s demand joins an in-flight start and coalesces one follow-up reconciliation', async (method) => {
+    const f = await fixture({ local: 'same', remote: 'same' });
+    await f.baseline('same');
+    const first = deferred<void>();
+    const second = deferred<void>();
+    const probe = f.manager as unknown as {
+      waitForLaneJobs(keys?: ReadonlySet<string>, throwErrors?: boolean): Promise<void>;
+    };
+    const wait = probe.waitForLaneJobs.bind(f.manager);
+    let passes = 0;
+    let active = 0;
+    let maximum = 0;
+    vi.spyOn(probe, 'waitForLaneJobs').mockImplementation(async (keys, throwErrors) => {
+      if (keys === undefined && throwErrors === false) {
+        const pass = ++passes;
+        maximum = Math.max(maximum, ++active);
+        try { await (pass === 1 ? first : second).promise; }
+        finally { active--; }
+      }
+      await wait(keys, throwErrors);
+    });
+    const starts = vi.spyOn(f.manager, 'start');
+    const initial = f.manager.start();
+    const completed = vi.fn();
+    let demand: Promise<void> | undefined;
+    const joined: Promise<void>[] = [];
+    try {
+      await vi.waitFor(() => expect(passes).toBe(1));
+      demand = (method === 'download' ? f.manager.download(FILE) : f.manager.downloadAll()).then(completed);
+      await vi.waitFor(() => expect(starts).toHaveBeenCalledTimes(2));
+      expect(starts.mock.results[1]?.value).toBe(initial);
+      joined.push(f.manager.start(), f.manager.start());
+      for (const promise of joined) expect(promise).toBe(initial);
+      expect(passes).toBe(1);
+      // Finish the demand's serial work, then add a file only a full new pass sees.
+      await f.manager.hydrateStatus();
+      f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, name: 'late.bin', path: 'late.bin' });
+      await f.remote('arrived during startup', '5'.repeat(32), OTHER);
+      await f.store.mutate({ putTreeNodes: [f.nodes.get(OTHER)!] });
+      first.resolve();
+      await vi.waitFor(() => expect(passes).toBe(2));
+      expect(maximum).toBe(1);
+      expect(completed).not.toHaveBeenCalled();
+      expect(f.startStates.some(({ state }) => state === 'started')).toBe(false);
+      second.resolve();
+      await Promise.all([initial, demand, ...joined]);
+      expect(passes).toBe(2);
+      expect(completed).toHaveBeenCalledOnce();
+      expect(f.startStates.at(-1)).toEqual({ state: 'started' });
+      expect(await f.vault.readBinary('asset.bin')).toEqual(bytes('same'));
+      expect(f.vault.binary('late.bin')).toEqual(bytes('arrived during startup'));
+    } finally {
+      first.resolve();
+      second.resolve();
+      await Promise.allSettled([initial, demand, ...joined]);
+    }
+  });
+
   it.each(['download', 'downloadAll'] as const)('publishes cancelled startup retry before %s demand work', async (method) => {
     const f = await fixture({ remote: 'remote bytes' });
     const failure = new Error('disk temporarily unavailable');

@@ -98,6 +98,7 @@ export interface FileManagerDeps {
 
 interface HookJob { nodeId: string; kind: 'local' | 'remote' | 'removed' }
 interface Job { nodeId: string; direction: 'up' | 'down' }
+interface StartJob { dirty: boolean; waitForTransfers: boolean; promise: Promise<void> }
 interface DiskSnapshot { data: Uint8Array | null; sha256: string; size: number; mtime: number; path: string }
 // Stored with FileState (the store preserves extra fields). Older completed rows
 // without an exact creation path must use occupied-path recovery, just like pending rows.
@@ -159,6 +160,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private loading: Promise<void> | null = null;
   private started = false;
   private needsReconciliation = false;
+  private startJob: StartJob | null = null;
+  private startAttempt = 0;
   private disposed = false;
   private retryTimer: unknown = null;
   private startState: FileManagerStartState = { state: 'idle' };
@@ -392,33 +395,58 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       ? { ...state, status: 'placeholder-pending' } : state;
   }
 
-  async start(waitForTransfers = true): Promise<void> {
-    if (this.disposed) return;
-    this.updateStart('clear', { state: 'starting' });
-    this.started = true;
-    this.needsReconciliation = true;
+  start(waitForTransfers = true): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.startJob !== null) {
+      this.startJob.dirty = true;
+      this.startJob.waitForTransfers ||= waitForTransfers;
+      return this.startJob.promise;
+    }
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<void>((onResolve, onReject) => { resolve = onResolve; reject = onReject; });
+    const job: StartJob = { dirty: false, waitForTransfers, promise };
+    this.startJob = job;
+    // Install the shared promise before publishing anything that can request work.
+    void this.runStart(job).then(resolve, reject);
+    return job.promise;
+  }
+
+  private async runStart(job: StartJob): Promise<void> {
     try {
-      await this.run(async () => {
-        // A removed node is durable removal intent even if its hook was interrupted.
-        for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
-          if (!this.node(nodeId)) await this.forget(nodeId);
-        }
-        for (const node of this.deps.nodes().values()) {
+      do {
+        if (this.disposed) return;
+        job.dirty = false;
+        const attempt = ++this.startAttempt;
+        this.updateStart('clear', { state: 'starting' }, attempt);
+        this.started = true;
+        try {
+          await this.run(async () => {
+            // A removed node is durable removal intent even if its hook was interrupted.
+            for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
+              if (!this.node(nodeId)) await this.forget(nodeId);
+            }
+            for (const node of this.deps.nodes().values()) {
+              if (this.disposed) return;
+              if (node.kind === 'file') await this.reconcile(node.id, true);
+            }
+            await this.flushHooks();
+            // Resume durable transfers before the feed's first connected callback.
+            await this.drain();
+          });
+          if (job.waitForTransfers) await this.waitForLaneJobs(undefined, false);
           if (this.disposed) return;
-          if (node.kind === 'file') await this.reconcile(node.id, true);
+          // Readiness covers the coalesced work, not an intermediate success.
+          if (!job.dirty) this.updateStart('keep', { state: 'started' }, attempt);
+        } catch (error: unknown) {
+          if (this.disposed) return;
+          this.updateStart('arm', { state: 'failed', error, retryPending: false }, attempt);
+          if (!job.dirty) throw error;
         }
-        await this.flushHooks();
-        // Durable transfers are already admitted work. Resume them on startup even
-        // before the shared feed transport reaches its first connected callback.
-        await this.drain();
-      });
-      if (waitForTransfers) await this.waitForLaneJobs(undefined, false);
-      if (this.disposed) return;
-      this.needsReconciliation = false;
-      this.updateStart('keep', { state: 'started' });
-    } catch (error: unknown) {
-      this.updateStart('arm', { state: 'failed', error, retryPending: false });
-      throw error;
+      } while (job.dirty);
+    } finally {
+      // A new request must never join an already completed drain.
+      this.startJob = null;
     }
   }
 
@@ -448,6 +476,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   dispose(): void {
     this.disposed = true;
+    ++this.startAttempt;
     this.transferLane.cancel(this.laneScope);
     this.settleCreates?.();
     this.updateStart('clear', { state: 'failed', error: new Error('Attachment initialization was interrupted'),
@@ -816,13 +845,18 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   private async runDemand(task: () => Promise<void>): Promise<void> {
-    await this.run(async () => {
+    const work = this.run(async () => {
       // Cancellation is observable even if pinning/reconciliation fails before a new start.
       this.updateStart('clear');
       await task();
     });
+    // Record demand at arrival, even if its serial work outlives the current pass.
+    const starting = this.startJob === null ? null : this.start();
+    void starting?.catch(() => undefined);
+    await work;
     // A successful demand cannot stand in for the root's unfinished initial reconciliation.
-    if (this.needsReconciliation) await this.start();
+    if (starting !== null) await starting;
+    else if (this.needsReconciliation) await this.start();
   }
 
   private serialize(task: () => Promise<void>): Promise<void> {
@@ -1865,14 +1899,17 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   /** The sole writer of the retry timer and publisher of startup state. */
-  private updateStart(retry: 'arm' | 'clear' | 'keep', state = this.startState): void {
+  private updateStart(retry: 'arm' | 'clear' | 'keep', state = this.startState, attempt = this.startAttempt): void {
+    if (attempt !== this.startAttempt) return;
     if (retry === 'clear') {
       if (this.retryTimer !== null) this.deps.clock.clearTimeout(this.retryTimer);
       this.retryTimer = null;
     } else if (retry === 'arm' && !this.disposed && this.retryTimer === null) {
       this.retryTimer = this.deps.clock.setTimeout(() => {
-        // start() atomically clears the fired timer and publishes the new attempt.
+        // A new attempt clears the fired timer while publishing starting. A
+        // joined attempt already reports starting but still must release the handle.
         if (this.started && this.needsReconciliation) {
+          if (this.startJob !== null) this.updateStart('clear');
           void this.start().catch(() => undefined);
         } else {
           this.updateStart('clear');
@@ -1881,6 +1918,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       }, this.retryMs);
       this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
     }
+    if (state.state === 'starting') this.needsReconciliation = true;
+    else if (state.state === 'started') this.needsReconciliation = false;
     this.startState = state.state === 'failed' ? { ...state, retryPending: this.retryTimer !== null } : state;
     this.deps.onStartState?.(this.startState);
   }

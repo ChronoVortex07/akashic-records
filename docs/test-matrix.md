@@ -5,6 +5,34 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 12 fix round 5 (2026-12-09): `FileManager.start()`
+returns one shared promise while reconciliation is active. Demand marks that
+job dirty at arrival; multiple requests coalesce into one full follow-up pass,
+including after a failed pass. Readiness stays pending until the final pass
+settles. Every pass has an increasing attempt ID; `updateStart()` drops stale
+results before changing the retry timer, reconciliation requirement or published
+state. It remains the sole writer of those fields. Five new cases cover both
+demand methods, shared promise identity, concurrency bounded to one, coalescing,
+full reconciliation of a newly arrived file, initial failure followed by success
+or failure, and an old success delivered after a newer failure. The restored
+required unit command passed **297/297**; lint and both TypeScript configurations
+passed. Evidence: `.claude/spool/1604-scripts-plugin-sh-filter-akashic-records.log`
+(5 RED cases), `.claude/spool/1606-scripts-plugin-sh-filter-akashic-records.log`
+(required units), `.claude/spool/1607-scripts-plugin-sh-filter-akashic-records.log`
+(typechecks), `.claude/spool/1608-scripts-plugin-sh-lint.log` (lint),
+`.claude/spool/1609-scripts-plugin-sh-filter-akashic-records.log` (mutation),
+and `.claude/spool/1610-scripts-plugin-sh-filter-akashic-records.log` (restored
+required units). The single full-gate run passed in
+`.claude/spool/1611-scripts-check-sh.log` (**exit 0, 310.4 seconds**): 1,970
+backend, 55 shared-package, 87 relay and 1,463 plugin tests, then all 53 live
+tests. Package/release, all 82 log-privacy mutations, clean service logs,
+compose and both production-safety checks passed. The production bundle is
+606,205 bytes under the unchanged 700,000-byte guard. No mutation remains.
+
+| Task 12 fix round 5 mutation | Failing regression | Result |
+|---|---|---|
+| Remove the attempt-ID guard from `updateStart()` so a stale attempt may publish | `drops an older attempt success delivered after a newer failure` | 1 failed, 33 skipped: expected the newer failed state with its error and `retryPending: true`, received `{ state: 'started' }` from the delayed older success |
+
 Milestone 3R-1 Task 12 fix round 4 (2026-12-08): one private
 `FileManager.updateStart` method owns every retry-timer write and publishes the
 resulting startup state, including demand cancellation and disposal. Successful

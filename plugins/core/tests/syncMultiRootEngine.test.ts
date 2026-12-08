@@ -10,7 +10,7 @@ import { AccountSync } from '../src/sync/accountSync';
 import { SyncApiError } from '../src/sync/api';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
-import { FileManager, type FileManagerDeps } from '../src/sync/files';
+import { FileManager, type FileManagerDeps, type FileManagerStartState } from '../src/sync/files';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
@@ -218,6 +218,126 @@ describe('SyncEngine multi-root core', () => {
     expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({ state: 'live' });
     expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
     expect(fixture.vault.binary('A/asset.bin')).toEqual(new TextEncoder().encode('remote bytes'));
+  });
+
+  it.each([false, true])('readiness follows the demand-requested pass after initial start fails (follow-up fails: %s)', async (fails) => {
+    const fixture = await twoRootFixture();
+    const first = deferred<void>();
+    const second = deferred<void>();
+    const prototype = FileManager.prototype as unknown as StartupProbe;
+    const wait = prototype.waitForLaneJobs;
+    let passes = 0;
+    let active = 0;
+    let maximum = 0;
+    vi.spyOn(prototype, 'waitForLaneJobs').mockImplementation(async function (this: StartupProbe, keys, throwErrors) {
+      if (this.deps.vaultId === ROOT_A && this.startState.state === 'starting' && keys === undefined && throwErrors === false) {
+        const pass = ++passes;
+        maximum = Math.max(maximum, ++active);
+        try { await (pass === 1 ? first : second).promise; }
+        finally { active--; }
+      }
+      await wait.call(this, keys, throwErrors);
+    });
+    const starts = vi.spyOn(FileManager.prototype, 'start');
+    await fixture.engine.startAll();
+    await vi.waitFor(() => expect(passes).toBe(1));
+    const ready = vi.fn();
+    const failed = vi.fn();
+    const settling = fixture.engine.rootsSettled().then(ready, failed);
+    const calls = starts.mock.calls.length;
+    const demand = fixture.engine.runtime(ROOT_A)!.downloadAllFiles();
+    const outcome = demand.catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => expect(starts.mock.calls.length).toBe(calls + 1));
+      expect(passes).toBe(1);
+      first.reject(new Error('initial drain failed'));
+      await vi.waitFor(() => expect(passes).toBe(2));
+      expect(maximum).toBe(1);
+      expect(ready).not.toHaveBeenCalled();
+      expect(failed).not.toHaveBeenCalled();
+      if (fails) {
+        second.reject(new Error('follow-up drain failed'));
+        expect(await outcome).toMatchObject({ message: 'follow-up drain failed' });
+        await vi.waitFor(() => expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({
+          state: 'error', lastError: 'Could not initialize attachments: follow-up drain failed',
+        }));
+        expect(ready).not.toHaveBeenCalled();
+        expect(failed).not.toHaveBeenCalled();
+        // Cancelling the actual retry makes the latest failure terminal.
+        const manager = (fixture.engine.runtime(ROOT_A) as unknown as { files: FileManager }).files;
+        (manager as unknown as StartupProbe).updateStart('clear');
+        await settling;
+        expect(failed).toHaveBeenCalledWith(expect.objectContaining({ message: 'follow-up drain failed' }));
+      } else {
+        second.resolve();
+        await demand;
+        await settling;
+        expect(ready).toHaveBeenCalledOnce();
+        expect(failed).not.toHaveBeenCalled();
+        expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({ state: 'live' });
+        expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
+      }
+      expect(passes).toBe(2);
+    } finally {
+      first.resolve();
+      second.resolve();
+      await outcome;
+    }
+  });
+
+  it('drops an older attempt success delivered after a newer failure', async () => {
+    const fixture = await twoRootFixture();
+    const prototype = FileManager.prototype as unknown as StartupProbe;
+    const update = prototype.updateStart;
+    const delayed = deferred<void>();
+    let delivery: Promise<void> | undefined;
+    let manager: FileManager | undefined;
+    const attempts: number[] = [];
+    vi.spyOn(prototype, 'updateStart').mockImplementation(function (this: StartupProbe, retry, state, attempt) {
+      if (this.deps.vaultId === ROOT_A) {
+        if (state?.state === 'starting') attempts.push(attempt!);
+        if (state?.state === 'started' && delivery === undefined) {
+          manager = this as unknown as FileManager;
+          // Delay the result at the publication boundary so the attempt-id guard
+          // is exercised independently of the single-flight exclusion above.
+          delivery = delayed.promise.then(() => update.call(this, retry, state, attempt));
+          return;
+        }
+      }
+      update.call(this, retry, state, attempt);
+    });
+    await fixture.engine.startAll();
+    await vi.waitFor(() => expect(delivery).toBeDefined());
+    const ready = vi.fn();
+    const failed = vi.fn();
+    const settling = fixture.engine.rootsSettled().then(ready, failed);
+    const probe = manager! as unknown as StartupProbe;
+    vi.spyOn(probe, 'waitForLaneJobs').mockRejectedValueOnce(new Error('newer reconciliation failed'));
+    await expect(manager!.start()).rejects.toThrow('newer reconciliation failed');
+    await vi.waitFor(() => expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({
+      state: 'error', lastError: 'Could not initialize attachments: newer reconciliation failed',
+    }));
+    const timers = [...fixture.clock.timers.keys()];
+    delayed.resolve();
+    await delivery;
+    await tick();
+    expect(probe.startState).toMatchObject({
+      state: 'failed', error: expect.objectContaining({ message: 'newer reconciliation failed' }), retryPending: true,
+    });
+    expect(ready).not.toHaveBeenCalled();
+    expect(failed).not.toHaveBeenCalled();
+    expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({
+      state: 'error', lastError: 'Could not initialize attachments: newer reconciliation failed',
+    });
+    expect([...fixture.clock.timers.keys()]).toEqual(timers);
+    expect(attempts).toEqual([1, 2]);
+    fixture.clock.advance(1_000);
+    await settling;
+    expect(attempts).toEqual([1, 2, 3]);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(failed).not.toHaveBeenCalled();
+    expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({ state: 'live' });
+    expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
   });
 
   it.each(['download', 'downloadAll'] as const)('rejects attachment readiness after %s demand cancels its retry and fails, then recovers', async (method) => {
@@ -860,6 +980,13 @@ describe('SyncEngine multi-root core', () => {
     expect(await fixture.vault.readText('B/Note.md')).toBe('bravo');
   });
 });
+
+interface StartupProbe {
+  deps: FileManagerDeps;
+  startState: FileManagerStartState;
+  waitForLaneJobs(keys?: ReadonlySet<string>, throwErrors?: boolean): Promise<void>;
+  updateStart(retry: 'arm' | 'clear' | 'keep', state?: FileManagerStartState, attempt?: number): void;
+}
 
 async function failedAttachmentsFixture() {
   const fixture = await twoRootFixture();
