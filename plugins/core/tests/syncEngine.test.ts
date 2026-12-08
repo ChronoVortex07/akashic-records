@@ -2234,13 +2234,17 @@ describe('SyncEngine lifecycle', () => {
 
   it('an explicit resume refreshes storage and resumes a quota-refused attachment', async () => {
     let usedBytes = 100;
-    const storage = vi.fn(async () => ({
-      used_bytes: usedBytes,
+    const staleStorage = deferred<Awaited<ReturnType<SyncEngineApi['storage']>>>();
+    const storageInfo = (used: number): Awaited<ReturnType<SyncEngineApi['storage']>> => ({
+      used_bytes: used,
       quota_bytes: 100,
       max_file_bytes: 268_435_456,
       piece_bytes: 4_194_304,
       mobile_download_bytes: 20_971_520,
-    }));
+    });
+    const storage = vi.fn(() => storage.mock.calls.length === 2
+      ? staleStorage.promise
+      : Promise.resolve(storageInfo(usedBytes)));
     const content = {
       seq: 1,
       version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
@@ -2276,14 +2280,29 @@ describe('SyncEngine lifecycle', () => {
     await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.getStatus().files.quotaBlocked !== null,
       'attachment was not quota blocked');
+    expect(storage).toHaveBeenCalledOnce();
 
+    const runtime = runtimeOf(fixture.engine);
+    const refreshStorage = (runtime as unknown as {
+      refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null;
+    }).refreshCurrentStorage;
+    if (refreshStorage === null) throw new Error('storage reader was not started');
+    const inFlight = refreshStorage();
+    await waitFor(() => storage.mock.calls.length === 2, 'pre-restore storage request did not start');
     usedBytes = 0;
-    await fixture.engine.onResume();
+    const readerRefresh = vi.spyOn((runtime as unknown as {
+      storageReader: { refresh(): Promise<Awaited<ReturnType<SyncEngineApi['storage']>>> };
+    }).storageReader, 'refresh');
+    const resumed = fixture.engine.onResume();
+    await waitFor(() => readerRefresh.mock.calls.length === 1, 'resume did not force the in-flight storage request');
+    staleStorage.resolve(storageInfo(100));
+    await Promise.all([inFlight, resumed]);
     await waitForAsync(async () => (await fixture.store.fileStates()).some((state) => state.status === 'synced'),
       'attachment did not resume after quota recovery');
 
     expect(startUpload.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(storage.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(storage.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(fixture.engine.getStatus().files.storage).toEqual({ usedBytes: 0, quotaBytes: 100 });
     expect(fixture.engine.getStatus().files.quotaBlocked).toBeNull();
   });
 

@@ -43,17 +43,35 @@ describe('StorageReader', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it('shares concurrent explicit refreshes', async () => {
-    const response = deferred<StorageInfo>();
-    const fetch = vi.fn(() => response.promise);
+  it('coalesces forced refreshes behind an in-flight read into one trailing request', async () => {
+    const beforeRefresh = deferred<StorageInfo>();
+    const afterRefresh = deferred<StorageInfo>();
+    const fetch = vi.fn()
+      .mockReturnValueOnce(beforeRefresh.promise)
+      .mockReturnValueOnce(afterRefresh.promise);
     const reader = new StorageReader(fetch, new FakeClock());
 
+    const initial = reader.read();
     const first = reader.refresh();
     const second = reader.refresh();
     expect(fetch).toHaveBeenCalledOnce();
-    response.resolve(storageInfo(56));
+    beforeRefresh.resolve(storageInfo(56));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    afterRefresh.resolve(storageInfo(78));
 
-    await expect(Promise.all([first, second])).resolves.toEqual([storageInfo(56), storageInfo(56)]);
-    expect(fetch).toHaveBeenCalledOnce();
+    await expect(Promise.all([initial, first, second]))
+      .resolves.toEqual([storageInfo(78), storageInfo(78), storageInfo(78)]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not cache rejected reads', async () => {
+    const fetch = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValueOnce(storageInfo(90));
+    const reader = new StorageReader(fetch, new FakeClock());
+
+    await expect(reader.read()).rejects.toThrow('temporary failure');
+    await expect(reader.read()).resolves.toEqual(storageInfo(90));
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });

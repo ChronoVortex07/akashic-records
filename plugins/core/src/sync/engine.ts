@@ -94,7 +94,6 @@ export interface EngineRootActions {
 }
 
 const DELETE_QUIET_WINDOW_MS = 250;
-const defaultStorageReaders = new WeakMap<SyncEngineApi, StorageReader>();
 
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
@@ -188,11 +187,7 @@ export class SyncEngine {
     this.isMobile = deps.isMobile ?? Platform.isMobile;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
     this.clock = deps.clock ?? defaultClock();
-    const sharedStorageReader = deps.clock === undefined ? defaultStorageReaders.get(this.api) : undefined;
-    this.storageReader = sharedStorageReader ?? new StorageReader(() => this.api.storage(), this.clock);
-    if (deps.clock === undefined && sharedStorageReader === undefined) {
-      defaultStorageReaders.set(this.api, this.storageReader);
-    }
+    this.storageReader = new StorageReader(() => this.api.storage(), this.clock);
     this.createThumbnailRenderer = deps.createThumbnailRenderer;
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
     this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);

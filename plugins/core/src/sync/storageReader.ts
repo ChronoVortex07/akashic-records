@@ -4,7 +4,7 @@ import type { StorageInfo } from './contract';
 const STORAGE_CACHE_MS = 5_000;
 
 interface ActiveRead {
-  revision: number;
+  dirty: boolean;
   promise: Promise<StorageInfo>;
 }
 
@@ -20,46 +20,46 @@ export class StorageReader {
   ) {}
 
   read(): Promise<StorageInfo> {
-    return this.readAtLeast(this.revision);
+    const cached = this.cached;
+    if (cached !== null && cached.revision >= this.revision) {
+      const age = this.clock.monotonic() - cached.at;
+      if (age >= 0 && age < STORAGE_CACHE_MS) return Promise.resolve(cached.info);
+    }
+    return this.active?.promise ?? this.startRead();
   }
 
-  /** Bypasses an idle cache while still joining a request already fresh enough. */
+  /** Bypasses an idle cache and dirties a request which started before the refresh. */
   refresh(): Promise<StorageInfo> {
-    if (this.active !== null && this.active.revision >= this.revision) return this.active.promise;
-    if (this.active === null) this.invalidate();
-    return this.readAtLeast(this.revision);
+    this.invalidate();
+    return this.active?.promise ?? this.startRead();
   }
 
   /** Marks reads started before a storage-affecting event as stale. */
   invalidate(): void {
     this.revision++;
     this.cached = null;
-  }
-
-  private readAtLeast(revision: number): Promise<StorageInfo> {
-    const cached = this.cached;
-    if (cached !== null && cached.revision >= revision) {
-      const age = this.clock.monotonic() - cached.at;
-      if (age >= 0 && age < STORAGE_CACHE_MS) return Promise.resolve(cached.info);
-    }
-    const active = this.active;
-    if (active !== null) {
-      if (active.revision >= revision) return active.promise;
-      return active.promise.then(
-        () => this.readAtLeast(revision),
-        () => this.readAtLeast(revision),
-      );
-    }
-    return this.startRead();
+    if (this.active !== null) this.active.dirty = true;
   }
 
   private startRead(): Promise<StorageInfo> {
-    const revision = this.revision;
-    const promise = this.fetch().then((info) => {
-      this.cached = { info, at: this.clock.monotonic(), revision };
-      return info;
-    });
-    const active = { revision, promise };
+    const active = { dirty: false } as ActiveRead;
+    const promise = (async () => {
+      for (;;) {
+        active.dirty = false;
+        const revision = this.revision;
+        try {
+          const info = await this.fetch();
+          if (active.dirty) continue;
+          this.cached = { info, at: this.clock.monotonic(), revision };
+          return info;
+        } catch (error: unknown) {
+          // A forced refresh which arrived after this request began still owns a
+          // trailing attempt. Otherwise expose the rejection so a later caller retries.
+          if (!active.dirty) throw error;
+        }
+      }
+    })();
+    active.promise = promise;
     this.active = active;
     void promise.then(
       () => { if (this.active === active) this.active = null; },

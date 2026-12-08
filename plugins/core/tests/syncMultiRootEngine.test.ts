@@ -701,6 +701,38 @@ describe('SyncEngine multi-root core', () => {
     expect(storage).toHaveBeenCalledOnce();
   });
 
+  it('owns storage caches per engine when one API object serves different scopes', async () => {
+    const idb = new IDBFactory();
+    const firstScope = { serviceUrl: SERVICE_URL, userId: USER_ID };
+    const secondScope = { serviceUrl: SERVICE_URL, userId: '6'.repeat(32) };
+    const firstRegistry = await openRegistry('storage-scope', idb, firstScope);
+    const secondRegistry = await openRegistry('storage-scope', idb, secondScope);
+    registries.push(firstRegistry, secondRegistry);
+    const api = apiFixture(new Map());
+    const storage = vi.fn()
+      .mockResolvedValueOnce({ used_bytes: 11, quota_bytes: 100,
+        max_file_bytes: 50, piece_bytes: 10, mobile_download_bytes: 20 })
+      .mockResolvedValueOnce({ used_bytes: 22, quota_bytes: 200,
+        max_file_bytes: 60, piece_bytes: 12, mobile_download_bytes: 24 });
+    api.storage = storage;
+    const vault = new MemoryVault();
+    const first = engineFixture({ idb, registry: firstRegistry, vault, api,
+      scope: firstScope, defaultClock: true });
+    const second = engineFixture({ idb, registry: secondRegistry, vault, api,
+      scope: secondScope, defaultClock: true });
+    const firstReader = (first.engine as unknown as {
+      storageReader: { read(): ReturnType<SyncEngineApi['storage']> };
+    }).storageReader;
+    const secondReader = (second.engine as unknown as {
+      storageReader: { read(): ReturnType<SyncEngineApi['storage']> };
+    }).storageReader;
+
+    expect(firstReader).not.toBe(secondReader);
+    await expect(firstReader.read()).resolves.toMatchObject({ used_bytes: 11 });
+    await expect(secondReader.read()).resolves.toMatchObject({ used_bytes: 22 });
+    expect(storage).toHaveBeenCalledTimes(2);
+  });
+
   it('reads fresh storage explicitly after a quota refusal', async () => {
     const fixture = await twoRootFixture();
     const storage = vi.spyOn(fixture.api, 'storage');
@@ -1610,6 +1642,7 @@ interface FixtureOptions {
   deleteStore?: (name: string) => Promise<void>;
   isMobile?: boolean;
   scope?: { serviceUrl: string; userId: string };
+  defaultClock?: boolean;
 }
 
 function engineFixture(options: FixtureOptions) {
@@ -1643,7 +1676,7 @@ function engineFixture(options: FixtureOptions) {
       docSockets.push(socket);
       return socket;
     },
-    clock,
+    ...(options.defaultClock === true ? {} : { clock }),
     createThumbnailRenderer: () => ({ render: async () => null }),
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });

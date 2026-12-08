@@ -1051,6 +1051,7 @@ export class RootRuntime {
       type StorageInfo = Awaited<ReturnType<RootRuntimeApi['storage']>>;
       let latestStorage: StorageInfo | null = null;
       let storageInFlight: Promise<void> | null = null;
+      let storageDirty = false;
       let storageInvalidatedPending = false;
       let storageRetryTimer: unknown = null;
       let storageRetryMs = INITIAL_STORAGE_RETRY_MS;
@@ -1077,34 +1078,54 @@ export class RootRuntime {
       const refreshStorage = (force = false): Promise<void> => {
         if (storageStopped || generation !== this.generation) return Promise.resolve();
         if (force) clearStorageRetry();
-        if (storageInFlight !== null) return storageInFlight;
+        if (storageInFlight !== null) {
+          if (force) {
+            storageDirty = true;
+            // Extends the reader's active promise with one fresh request. The
+            // runtime flight below therefore cannot settle with the old value.
+            void this.storageReader.refresh();
+          }
+          return storageInFlight;
+        }
         let runInvalidatedRefresh = false;
         let tracked!: Promise<void>;
         tracked = (async () => {
+          let read = force ? this.storageReader.refresh() : this.storageReader.read();
           try {
-            const info = await (force ? this.storageReader.refresh() : this.storageReader.read());
-            if (storageStopped || generation !== this.generation || this.files !== files) return;
-            applyLimits(info);
-            latestStorage = info;
-            if (this.filesStartState !== null && this.filesStartState.state !== 'idle') await files.refreshStorage(info);
-            if (storageStopped || generation !== this.generation || this.files !== files) return;
-            this.storageError = null;
-            storageRetryMs = INITIAL_STORAGE_RETRY_MS;
-            clearStorageRetry();
-          } catch (error: unknown) {
-            if (storageStopped || generation !== this.generation || this.files !== files) return;
-            const detail = error instanceof Error ? error.message : 'unknown error';
-            this.storageError = `Could not refresh attachment storage: ${detail}`;
-            scheduleStorageRetry();
+            for (;;) {
+              storageDirty = false;
+              try {
+                const info = await read;
+                if (storageStopped || generation !== this.generation || this.files !== files) return;
+                applyLimits(info);
+                latestStorage = info;
+                if (this.filesStartState !== null && this.filesStartState.state !== 'idle') await files.refreshStorage(info);
+                if (storageStopped || generation !== this.generation || this.files !== files) return;
+                this.storageError = null;
+                storageRetryMs = INITIAL_STORAGE_RETRY_MS;
+                clearStorageRetry();
+              } catch (error: unknown) {
+                if (storageStopped || generation !== this.generation || this.files !== files) return;
+                const detail = error instanceof Error ? error.message : 'unknown error';
+                this.storageError = `Could not refresh attachment storage: ${detail}`;
+                scheduleStorageRetry();
+              }
+              if (!storageStopped && generation === this.generation && this.files === files) {
+                await this.refreshStatus();
+              }
+              if (!storageDirty) break;
+              // refresh() already dirtied or started the shared reader. Join it
+              // without dirtying the trailing request a second time. This read
+              // also satisfies any commit invalidation raised during the apply.
+              storageInvalidatedPending = false;
+              read = this.storageReader.read();
+            }
           } finally {
             if (storageInFlight === tracked) {
               storageInFlight = null;
               runInvalidatedRefresh = storageInvalidatedPending;
               storageInvalidatedPending = false;
             }
-          }
-          if (!storageStopped && generation === this.generation && this.files === files) {
-            await this.refreshStatus();
           }
           if (runInvalidatedRefresh) await refreshStorage();
         })();
