@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
-import { Modal, Notice, requestUrl, Vault } from 'obsidian';
-import type { App, PluginManifest } from 'obsidian';
-import AkashicRecordsPlugin from '../src/main';
+import { MarkdownView, Modal, Notice, requestUrl, Vault } from 'obsidian';
+import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
+import AkashicRecordsPlugin, { workspaceOpenFiles } from '../src/main';
 import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
@@ -89,6 +89,22 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it('tracks open attachments from every workspace leaf', () => {
+    const { app } = setup();
+    const note = new MarkdownView({} as WorkspaceLeaf);
+    note.file = { path: 'Note.md' } as never;
+    const attachment = { file: { path: 'manual.pdf' } };
+    Object.assign(app.workspace, {
+      iterateAllLeaves: (visit: (leaf: unknown) => void) => {
+        visit({ view: note });
+        visit({ view: attachment });
+        visit({ view: {} });
+      },
+    });
+
+    expect(workspaceOpenFiles(app as unknown as App).current()).toEqual(['Note.md', 'manual.pdf']);
+  });
+
   it.each(['navigation', 'tab close'])('an offline opened placeholder shows its cached preview and releases it on %s', async (action) => {
     const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();

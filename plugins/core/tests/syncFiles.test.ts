@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SyncApiError } from '../src/sync/api';
 import { ByteBudget } from '../src/sync/byteBudget';
 import { ThumbnailService } from '../src/sync/thumbnails';
+import { TransferLane } from '../src/sync/transferLane';
 import type { CommitResponse, FileContent, StartUploadRequest, StartUploadResponse, StorageInfo } from '../src/sync/contract';
 import { FileManager, resolvePlaceholdersBeforeUnbind, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
@@ -125,7 +126,7 @@ class FakeFilesApi implements FilesApi {
 }
 
 async function fixture(options: { local?: string; remote?: string; mobile?: boolean; threshold?: number; max?: number;
-  legacy?: boolean; mode?: DownloadMode } = {}) {
+  legacy?: boolean; mode?: DownloadMode; transferLane?: TransferLane } = {}) {
   const idb = new IDBFactory();
   if (options.legacy) {
     const legacy = {
@@ -172,6 +173,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   const deps = {
     roleGate: undefined as RoleGate | undefined,
     byteBudget: new ByteBudget(),
+    ...(options.transferLane === undefined ? {} : { transferLane: options.transferLane }),
     localCreatesPending: (): Promise<void> | null => null,
     api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
     afterCommit, afterAnnounce, prefetchThumbnail, thumbnailSignal,
@@ -281,6 +283,99 @@ describe('FileManager', () => {
     f.deps.roleGate = gate;
     return gate;
   }
+
+  it('disposing a manager settles its paused jobs without resuming another scope', async () => {
+    const lane = new TransferLane();
+    lane.pause();
+    const otherRun = vi.fn(async () => undefined);
+    const other = lane.submit({
+      rootId: OTHER,
+      nodeId: OTHER,
+      path: 'other.bin',
+      direction: 'down',
+      size: 1,
+      priority: 'download',
+      scope: {},
+      run: otherRun,
+    });
+    const f = await fixture({ remote: 'remote', mode: 'available-offline', transferLane: lane });
+    await f.manager.fileContentChanged(FILE);
+    await waitFor(() => lane.transfers().some(({ nodeId }) => nodeId === FILE));
+
+    f.manager.dispose();
+    const outcome = await Promise.race([
+      f.manager.settled().then(() => 'settled'),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 50)),
+    ]);
+    try {
+      expect(outcome).toBe('settled');
+      expect(lane.transfers()).toMatchObject([{ nodeId: OTHER, state: 'paused' }]);
+      expect(otherRun).not.toHaveBeenCalled();
+    } finally {
+      lane.resume();
+      await Promise.allSettled([other, f.manager.settled()]);
+    }
+  });
+
+  it('opening a queued background file promotes it ahead of an upload', async () => {
+    const lane = new TransferLane();
+    const activeStarted = deferred<void>();
+    const releaseActive = deferred<void>();
+    const active = lane.submit({
+      rootId: OTHER,
+      nodeId: 'active',
+      path: 'active.bin',
+      direction: 'down',
+      size: 1,
+      priority: 'download',
+      run: async () => {
+        activeStarted.resolve();
+        await releaseActive.promise;
+      },
+    });
+    await activeStarted.promise;
+    const order: string[] = [];
+    const upload = lane.submit({
+      rootId: OTHER,
+      nodeId: 'upload',
+      path: 'upload.bin',
+      direction: 'up',
+      size: 1,
+      priority: 'upload',
+      run: async () => { order.push('upload'); },
+    });
+    const f = await fixture({ remote: 'remote', mode: 'available-offline', transferLane: lane });
+    const downloadRange = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementation(async (...args) => {
+      order.push('opened');
+      return downloadRange(...args);
+    });
+    await f.manager.fileContentChanged(FILE);
+    await waitFor(() => lane.transfers().some(({ nodeId, state }) => nodeId === FILE && state === 'queued'));
+    const opening = f.manager.openPlaceholder(FILE);
+    await waitFor(async () => (await f.store.fileStates()).some(({ nodeId, pinned }) => nodeId === FILE && pinned));
+
+    releaseActive.resolve();
+    await Promise.all([active, upload, opening]);
+
+    expect(order[0]).toBe('opened');
+  });
+
+  it('a failing FileManager transfer remains failed in the shared lane', async () => {
+    const lane = new TransferLane();
+    const f = await fixture({ remote: 'remote', mode: 'available-offline', transferLane: lane });
+    f.api.downloadRange.mockRejectedValueOnce(networkError());
+
+    await f.manager.fileContentChanged(FILE);
+    await f.manager.settled();
+
+    expect(lane.transfers()).toMatchObject([{
+      rootId: VAULT,
+      nodeId: FILE,
+      direction: 'down',
+      state: 'failed',
+    }]);
+  });
 
   it('the single upload entry refuses rescue paths including resumed transfers after upgrade', async () => {
     const f = await fixture({ local: 'private' });

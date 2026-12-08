@@ -1,6 +1,5 @@
 import { nameKey, newId } from '@akashic-records/sync-shared';
 import {
-  MarkdownView,
   Notice,
   Plugin,
   type App,
@@ -1290,7 +1289,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       deviceName: state.deviceName,
       deviceSessionId: state.deviceSessionId,
       createThumbnailRenderer: () => createBrowserThumbnailRenderer(this.app),
-      openNotes: workspaceOpenNotes(this.app),
+      openNotes: workspaceOpenFiles(this.app),
       mobileDownloadMb: () => this.settings.mobileDownloadMb,
     });
     const actions = new RootActions({
@@ -1799,12 +1798,13 @@ class EditorEngineHost implements EditorSyncEngine {
   }
 }
 
-function workspaceOpenNotes(app: App): OpenNotesSource {
+export function workspaceOpenFiles(app: App): OpenNotesSource {
   return {
     current: () => {
       const paths = new Set<string>();
       app.workspace.iterateAllLeaves((leaf) => {
-        if (leaf.view instanceof MarkdownView && leaf.view.file !== null) paths.add(leaf.view.file.path);
+        const file = (leaf.view as Partial<FileView>).file;
+        if (file !== null && file !== undefined) paths.add(file.path);
       });
       return [...paths];
     },

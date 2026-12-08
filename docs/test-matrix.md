@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 9 fix round 1 (2026-12-08): both required eviction
+mutations were detected and restored. Moving the final stat ahead of hashing
+deleted an edit made while hashing was suspended. Restricting open-path
+tracking to `MarkdownView` omitted an attachment open in its native viewer.
+The restored focused suite passed 319/319; the final plugin and live gates
+passed; no mutation remains. Evidence:
+`.claude/spool/1368-scripts-plugin-sh-filter-akashic-records.log` (stat
+mutation), `.claude/spool/1369-scripts-plugin-sh-filter-akashic-records.log`
+(open-view mutation), `.claude/spool/1371-scripts-plugin-sh-filter-akashic-records.log`
+(focused), `.claude/spool/1374-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1373-scripts-e2e-sh.log` (live gate).
+
+| Task 9 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Take the eviction's final stat before hashing | `an edit while eviction hashing is suspended is kept` | 1 failed, 6 skipped: the edited file was replaced by a 0-byte placeholder |
+| Track only `MarkdownView` leaves as open | `tracks open attachments from every workspace leaf` | 1 failed, 78 skipped: `manual.pdf` was absent from the open-path set |
+
 Milestone 3R-1 Task 9 (2026-12-08): the required download-mode disk-hash
 mutation was detected and restored. Removing the baseline hash comparison made
 the mode change replace a locally modified file with a placeholder. The

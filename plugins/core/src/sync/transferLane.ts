@@ -13,6 +13,8 @@ export interface TransferJob {
   direction: TransferDirection;
   size: number;
   priority: TransferPriority;
+  /** Lifecycle owner used to retire one manager without disturbing another root. */
+  scope?: object;
   run(signal: TransferSignal): Promise<void>;
 }
 
@@ -41,11 +43,16 @@ class TransferPaused extends Error {
   constructor() { super('Transfer lane paused'); }
 }
 
+class TransferCancelled extends Error {
+  constructor() { super('Transfer lane job cancelled'); }
+}
+
 /** One cooperative attachment lane. Pausing aborts the active piece runner; its
  * durable job is retained and restarted when the lane resumes. */
 export class TransferLane {
   private readonly entries: LaneEntry[] = [];
   private readonly controllers = new Map<LaneEntry, AbortController>();
+  private readonly cancelled = new Set<LaneEntry>();
   private readonly listeners = new Set<() => void>();
   private readonly lastRoot = new Map<TransferPriority, string>();
   private sequence = 0;
@@ -54,6 +61,9 @@ export class TransferLane {
   private paused = false;
 
   submit(job: TransferJob): Promise<void> {
+    for (const entry of [...this.entries]) {
+      if (entry.state === 'failed' && sameJob(entry.job, job)) this.remove(entry);
+    }
     let resolve!: () => void;
     let reject!: (error: unknown) => void;
     const result = new Promise<void>((onResolve, onReject) => {
@@ -72,6 +82,46 @@ export class TransferLane {
     this.schedule();
     this.scheduleInterleavedThumbnails();
     return result;
+  }
+
+  /** Promotes already-submitted work at its next scheduling boundary. */
+  reprioritize(
+    scope: object,
+    nodeId: string,
+    direction: TransferDirection,
+    priority: TransferPriority,
+  ): void {
+    let changed = false;
+    for (const entry of this.entries) {
+      if (entry.job.scope !== scope || entry.job.nodeId !== nodeId || entry.job.direction !== direction ||
+          entry.state === 'failed' || entry.job.priority === priority) continue;
+      entry.job = { ...entry.job, priority };
+      changed = true;
+    }
+    if (!changed) return;
+    this.emit();
+    this.schedule();
+  }
+
+  /** Settles every queued/paused job owned by one retiring manager. */
+  cancel(scope: object): void {
+    let changed = false;
+    for (const entry of [...this.entries]) {
+      if (entry.job.scope !== scope) continue;
+      changed = true;
+      const controller = this.controllers.get(entry);
+      if (controller !== undefined) {
+        this.cancelled.add(entry);
+        controller.abort(new TransferCancelled());
+      } else {
+        this.remove(entry);
+        entry.resolve();
+      }
+    }
+    if (!changed) return;
+    this.emit();
+    this.schedule();
+    this.scheduleInterleavedThumbnails();
   }
 
   pause(): void {
@@ -169,6 +219,11 @@ export class TransferLane {
       entry.resolve();
       return 'done';
     } catch (error: unknown) {
+      if (this.cancelled.has(entry) || controller.signal.reason instanceof TransferCancelled) {
+        this.remove(entry);
+        entry.resolve();
+        return 'done';
+      }
       if (controller.signal.reason instanceof TransferPaused) {
         entry.state = this.paused ? 'paused' : 'queued';
         return 'paused';
@@ -177,6 +232,7 @@ export class TransferLane {
       entry.reject(error);
       return 'done';
     } finally {
+      this.cancelled.delete(entry);
       this.controllers.delete(entry);
       this.emit();
     }
@@ -209,4 +265,9 @@ export class TransferLane {
   private emit(): void {
     for (const listener of [...this.listeners]) listener();
   }
+}
+
+function sameJob(left: TransferJob, right: TransferJob): boolean {
+  return left.rootId === right.rootId && left.nodeId === right.nodeId && left.direction === right.direction &&
+    (left.scope === undefined || right.scope === undefined || left.scope === right.scope);
 }

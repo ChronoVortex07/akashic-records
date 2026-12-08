@@ -79,7 +79,7 @@ export interface RootRuntimeApi extends TreeApi, FeedApi, PassApi, FilesApi,
 }
 
 export interface OpenNotesSource {
-  /** Vault-relative paths currently shown by MarkdownView leaves. */
+  /** Vault-relative paths currently shown by any workspace view with a file. */
   current(): string[];
   onChange(cb: () => void): () => void;
 }

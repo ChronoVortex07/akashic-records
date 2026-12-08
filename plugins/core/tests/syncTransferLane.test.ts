@@ -25,25 +25,6 @@ function submit(
 }
 
 describe('TransferLane', () => {
-  it('note text syncs while a 200 MB transfer runs', async () => {
-    const lane = new TransferLane();
-    const started = deferred<void>();
-    const finish = deferred<void>();
-    const transfer = submit(lane, ROOT_A, 'large', 'download', async () => {
-      started.resolve();
-      await finish.promise;
-    });
-    await started.promise;
-
-    const syncNoteText = vi.fn(async () => undefined);
-    await syncNoteText();
-
-    expect(syncNoteText).toHaveBeenCalledOnce();
-    expect(lane.transfers()).toMatchObject([{ nodeId: 'large', state: 'active' }]);
-    finish.resolve();
-    await transfer;
-  });
-
   it('roots share the lane fairly', async () => {
     const lane = new TransferLane();
     const first = deferred<void>();

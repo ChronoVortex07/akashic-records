@@ -6,7 +6,7 @@ import type { LocalChange, VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
 import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { CommitResponse, FileContent, StartUploadResponse } from './contract';
-import { folderChain, type DownloadModeTarget, type PlaceholderBaseline } from './downloadModes';
+import { folderChain, type DownloadModeTarget } from './downloadModes';
 import { sha256Bytes } from './hash';
 import type { DownloadMode } from './registry';
 import type { RoleGate } from './roleGate';
@@ -134,6 +134,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private readonly jobs: Job[] = [];
   private readonly jobPriorities = new Map<Job, TransferPriority>();
   private readonly transferLane: TransferLane;
+  private readonly laneScope = {};
   private readonly laneJobs = new Map<string, Promise<void>>();
   private readonly jobErrors = new Map<string, unknown>();
   private readonly uploadFailures = new Map<string, number>();
@@ -239,11 +240,10 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   fileStates(): Promise<FileState[]> { return this.deps.store.fileStates(); }
 
-  stat(path: string): Promise<{ size: number; mtime: number } | null> { return this.deps.adapter.stat(path); }
-
-  readBinary(path: string): Promise<Uint8Array> { return this.deps.adapter.readBinary(path); }
-
-  isOpen(path: string): boolean { return this.deps.isOpen?.(path) ?? false; }
+  effectiveDownloadMode(nodeId: string): Promise<DownloadMode | null> {
+    const node = this.node(nodeId);
+    return node === null ? Promise.resolve(null) : this.downloadMode(node);
+  }
 
   queueDownload(nodeId: string): Promise<void> {
     return this.run(async () => {
@@ -254,30 +254,46 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     });
   }
 
-  replaceWithPlaceholder(nodeId: string, baseline: PlaceholderBaseline): Promise<void> {
+  replaceWithPlaceholder(nodeId: string): Promise<void> {
     return this.run(async () => {
       const node = this.node(nodeId);
       const state = node === null ? undefined : this.states.get(nodeId);
-      if (node === null || node.path !== baseline.path || state?.status !== 'synced' || state.pinned ||
-          state.sha256 !== baseline.sha256 || state.versionId !== baseline.versionId) return;
-      await this.saveState(remoteState(node, false));
+      const content = node === null ? null : contentOf(node);
+      if (node === null || content === null || state?.status !== 'synced' || state.pinned ||
+          state.sha256 === null || state.versionId === null || state.sha256 !== content.sha256 ||
+          state.versionId !== content.version_id || state.size !== content.size ||
+          await this.downloadMode(node) !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false)) return;
       const before = await this.deps.adapter.stat(node.path);
-      const data = before === null ? null : await this.deps.adapter.readBinary(node.path);
-      const after = await this.deps.adapter.stat(node.path);
-      if (before === null || data === null || after === null || !sameStat(before, baseline) ||
-          !sameStat(before, after) || data.length !== after.size || await sha256Bytes(data) !== baseline.sha256) {
-        await this.saveState(state);
-        return;
+      if (before === null || before.size !== state.size) return;
+      const release = await this.deps.byteBudget.read(before.size);
+      let sha256: string;
+      try {
+        if (this.disposed) return;
+        const data = await this.deps.adapter.readBinary(node.path);
+        if (data.length !== before.size) return;
+        sha256 = await sha256Bytes(data);
+      } finally {
+        release();
       }
+      const current = this.node(nodeId);
+      const mode = current === null ? null : await this.downloadMode(current);
+      const after = await this.deps.adapter.stat(node.path);
+      const finalNode = this.node(nodeId);
+      const finalState = finalNode === null ? undefined : this.states.get(nodeId);
+      if (this.disposed || current !== node || finalNode !== current || finalNode.path !== node.path ||
+          !sameContent(contentOf(finalNode), content) || finalState?.status !== 'synced' || finalState.pinned ||
+          finalState.sha256 !== state.sha256 || finalState.versionId !== state.versionId ||
+          mode !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false) ||
+          after === null || !sameStat(before, after) || sha256 !== state.sha256) return;
       this.placeholderDeletes.add(node.path);
       try {
         await this.mutate(() => this.deps.adapter.deleteFile(node.path));
       } catch (error: unknown) {
         if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
-        await this.saveState(state);
         throw error;
       }
-      await this.materializePlaceholder(node);
+      const replacement = this.node(nodeId);
+      if (replacement !== null) await this.materializePlaceholder(replacement);
     });
   }
 
@@ -412,6 +428,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   dispose(): void {
     this.disposed = true;
+    this.transferLane.cancel(this.laneScope);
     this.settleCreates?.();
     this.clearRetry();
     this.clearQuotaTimer();
@@ -1216,10 +1233,13 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (state?.pinned === true || state?.status === 'synced' || state?.status === 'too-large' || content.size === 0) {
       return true;
     }
-    const mode = this.deps.downloadMode === undefined
+    return await this.downloadMode(node) === 'available-offline';
+  }
+
+  private async downloadMode(node: LocalNode): Promise<DownloadMode> {
+    return this.deps.downloadMode === undefined
       ? this.deps.isMobile ? 'notes-downloaded' : 'available-offline'
-      : await this.deps.downloadMode(folderChain(node, this.deps.nodes()));
-    return mode === 'available-offline';
+      : this.deps.downloadMode(folderChain(node, this.deps.nodes()));
   }
 
   private async materializePlaceholder(node: LocalNode): Promise<void> {
@@ -1277,8 +1297,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   ): void {
     const existing = this.jobs.find((job) => job.nodeId === nodeId && job.direction === direction);
     if (existing !== undefined) {
-      if (priority === 'demand' && !this.laneJobs.has(this.jobKey(existing))) {
+      if (priority === 'demand') {
         this.jobPriorities.set(existing, priority);
+        this.transferLane.reprioritize(this.laneScope, existing.nodeId, existing.direction, priority);
       }
       return;
     }
@@ -1301,8 +1322,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private async drain(requested?: ReadonlySet<string>): Promise<void> {
     if (requested !== undefined) {
       for (const job of this.jobs) {
-        if (requested.has(job.nodeId) && !this.laneJobs.has(this.jobKey(job))) {
+        if (requested.has(job.nodeId)) {
           this.jobPriorities.set(job, 'demand');
+          this.transferLane.reprioritize(this.laneScope, job.nodeId, job.direction, 'demand');
         }
       }
     }
@@ -1327,6 +1349,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         direction: job.direction,
         size,
         priority: this.jobPriorities.get(job) ?? (job.direction === 'up' ? 'upload' : 'download'),
+        scope: this.laneScope,
         run: (signal) => this.executeJob(job, signal),
       });
       this.laneJobs.set(key, pending);
@@ -1378,6 +1401,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       if (this.disposed) return;
       this.jobErrors.set(key, error);
       if (job.direction === 'up') this.uploadFailures.set(job.nodeId, (this.uploadFailures.get(job.nodeId) ?? 0) + 1);
+      let failLane = false;
       try {
         if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'quota_exceeded') {
           this.parkQuota(node, error);
@@ -1405,10 +1429,12 @@ export class FileManager implements FileHooks, DownloadModeTarget {
             }
           }
           this.scheduleRetry();
+          failLane = true;
         }
       } catch (handlingError: unknown) {
         if (!this.disposed) throw handlingError;
       }
+      if (failLane) throw error;
     } finally {
       release();
       this.activeJob = null;

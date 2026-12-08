@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import AkashicRecordsPlugin from '../src/main';
 import type { CapabilitiesV2 } from '../src/client/contract';
 import { AccountSync } from '../src/sync/accountSync';
+import { SyncApiError } from '../src/sync/api';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import type { FileManager } from '../src/sync/files';
@@ -225,6 +226,56 @@ describe('SyncEngine multi-root core', () => {
     expect(docsA.docs.sharedSocket()).toBe(docsB.docs.sharedSocket());
     expect(fixture.docSockets).toHaveLength(1);
     expect(fixture.vault.calls.filter(({ method }) => method === 'onChange')).toHaveLength(1);
+  });
+
+  it('note text syncs while a 200 MB transfer runs', async () => {
+    const fixture = await twoRootFixture();
+    const attachment = 'attachment payload';
+    const attachmentHash = await hash(attachment);
+    fixture.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'large.bin', 'file'));
+    await fixture.vault.writeText('A/large.bin', attachment);
+    const seeded = await openLocalStore('store-a', fixture.idb);
+    await seeded.mutate({ putNodes: [localNode(FILE_A, 'large.bin', 'file', null, attachment.length)] });
+    await seeded.putTransfer({
+      nodeId: FILE_A,
+      uploadId: null,
+      intentId: '89898989898989898989898989898989',
+      sha256: attachmentHash,
+      size: 200 * 1024 * 1024,
+      baseVersionId: null,
+      queuedAt: 1,
+    });
+    seeded.close();
+    fixture.api.startUpload = vi.fn(async () => ({
+      status: 'open' as const,
+      upload_id: UPLOAD_A,
+      piece_bytes: 4_194_304,
+      missing: [0],
+      result: null,
+    }));
+    const releasePiece = deferred<void>();
+    fixture.api.putPiece = vi.fn(async () => {
+      await releasePiece.promise;
+      throw new SyncApiError('network', 'released test transfer');
+    });
+
+    try {
+      await fixture.engine.startAll();
+      await waitFor(() => vi.mocked(fixture.api.putPiece).mock.calls.length === 1,
+        'attachment piece did not enter the shared lane');
+      expect(fixture.engine.transfers()).toMatchObject([{ nodeId: FILE_A, state: 'active' }]);
+
+      await fixture.vault.writeText('A/Note.md', 'edited while the attachment is held');
+      fixture.vault.emit({ type: 'modify', path: 'A/Note.md', kind: 'file' });
+      await waitForAsync(async () => (await fixture.stores.get('store-a')!.updates(NOTE_A)).length > 0,
+        'real note change waited for the attachment lane');
+
+      expect(fixture.engine.runtime(ROOT_A)?.ydoc(NOTE_A)?.getText('content').toString())
+        .toBe('edited while the attachment is held');
+      expect(fixture.engine.transfers()).toMatchObject([{ nodeId: FILE_A, state: 'active' }]);
+    } finally {
+      releasePiece.resolve();
+    }
   });
 
   it("access loss in one root leaves the other root's files and store untouched", async () => {

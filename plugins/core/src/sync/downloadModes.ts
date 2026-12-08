@@ -1,23 +1,12 @@
-import { sha256Bytes } from './hash';
 import type { DownloadMode, Registry } from './registry';
 import type { FileState, LocalNode } from './store';
-
-export interface PlaceholderBaseline {
-  path: string;
-  sha256: string;
-  size: number;
-  mtime: number;
-  versionId: string;
-}
 
 export interface DownloadModeTarget {
   nodes(): ReadonlyMap<string, LocalNode>;
   fileStates(): Promise<FileState[]>;
-  stat(path: string): Promise<{ size: number; mtime: number } | null>;
-  readBinary(path: string): Promise<Uint8Array>;
-  isOpen(path: string): boolean;
+  effectiveDownloadMode(nodeId: string): Promise<DownloadMode | null>;
   queueDownload(nodeId: string): Promise<void>;
-  replaceWithPlaceholder(nodeId: string, baseline: PlaceholderBaseline): Promise<void>;
+  replaceWithPlaceholder(nodeId: string): Promise<void>;
 }
 
 /** folderChain is ordered from the root towards the nearest containing folder. */
@@ -51,27 +40,15 @@ export class DownloadModeController {
     for (const state of states) {
       const node = nodes.get(state.nodeId);
       if (node?.kind !== 'file' || !insideFolder(node, folderNodeId, nodes)) continue;
-      if (mode === 'available-offline') {
+      const effective = await target.effectiveDownloadMode(node.id);
+      if (effective === null) continue;
+      if (effective === 'available-offline') {
         if (state.status === 'placeholder' || state.status === 'placeholder-pending') {
           await target.queueDownload(node.id);
         }
         continue;
       }
-      if (state.status !== 'synced' || state.pinned || state.sha256 === null || state.versionId === null ||
-          target.isOpen(node.path)) continue;
-      const before = await target.stat(node.path);
-      if (before === null || before.size !== state.size) continue;
-      const data = await target.readBinary(node.path);
-      const after = await target.stat(node.path);
-      if (after === null || !sameStat(before, after) || data.length !== after.size ||
-          await sha256Bytes(data) !== state.sha256) continue;
-      await target.replaceWithPlaceholder(node.id, {
-        path: node.path,
-        sha256: state.sha256,
-        size: after.size,
-        mtime: after.mtime,
-        versionId: state.versionId,
-      });
+      if (state.status === 'synced') await target.replaceWithPlaceholder(node.id);
     }
   }
 }
@@ -97,8 +74,4 @@ function insideFolder(
 ): boolean {
   if (folderNodeId === '') return true;
   return folderChain(node, nodes).includes(folderNodeId);
-}
-
-function sameStat(left: { size: number; mtime: number }, right: { size: number; mtime: number }): boolean {
-  return left.size === right.size && left.mtime === right.mtime;
 }
