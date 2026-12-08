@@ -14,6 +14,7 @@ import type { FileManager } from '../src/sync/files';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
+import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions } from '../src/sync/rootActions';
 import { RootRuntime } from '../src/sync/rootRuntime';
 import { openLocalStore, type Binding, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
@@ -708,7 +709,7 @@ describe('SyncEngine multi-root core', () => {
       listPlacements: vi.fn(async () => []),
     };
     const account = new AccountSync(fixture.engine, fixture.registry, accountApi,
-      { onAccount: () => () => undefined } as never, new FakeClock());
+      { onAccount: () => () => undefined } as never, new RootActionCoordinator(), new FakeClock());
 
     await account.catchUp();
     const afterRemoval = await fixture.vault.list();
@@ -905,7 +906,10 @@ function actionFixture(
   existingApi?: ReturnType<typeof actionApiFixture>,
 ) {
   const api = existingApi ?? actionApiFixture(fixture.api);
-  const actions = new RootActions({ engine: fixture.engine, registry: fixture.registry, api, prompt });
+  const actions = new RootActions({
+    engine: fixture.engine, registry: fixture.registry, api, prompt,
+    coordinator: new RootActionCoordinator(),
+  });
   return { actions, api };
 }
 

@@ -18,6 +18,7 @@ import { ByteBudget } from '../src/sync/byteBudget';
 import { sha256Bytes } from '../src/sync/hash';
 import { MemoryVault } from './memoryVault';
 import { migrateLegacyBinding, type RootRecord } from '../src/sync/registry';
+import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions, type RootActionEngine } from '../src/sync/rootActions';
 import type { RootInfo } from '../src/sync/rootsContract';
 import * as syncStore from '../src/sync/store';
@@ -150,6 +151,7 @@ describe('plugin account wiring', () => {
       bindRoot: vi.fn(),
       startRoot,
       stopRoot: vi.fn(),
+      rollbackRootSetup: vi.fn(),
       placeholderCount: () => 0,
       refreshPlacements: vi.fn(),
       forgetSubtree: vi.fn(),
@@ -163,6 +165,7 @@ describe('plugin account wiring', () => {
       registry: plugin.syncRegistry,
       api,
       prompt: async () => null,
+      coordinator: new RootActionCoordinator(),
     });
     Object.assign(plugin as unknown as Record<string, unknown>, {
       rootActions: actions,
@@ -1931,7 +1934,7 @@ describe('plugin account wiring', () => {
     };
     const accountSync = new AccountSync(engine, plugin.syncRegistry, api, {
       onAccount: () => () => undefined,
-    } as never);
+    } as never, new RootActionCoordinator());
     const start = vi.spyOn(accountSync, 'start');
     const generation = 41;
     const signedIn = {
@@ -1947,6 +1950,7 @@ describe('plugin account wiring', () => {
       syncGeneration: generation,
       syncEngine: engine,
       rootActions: actions,
+      rootActionCoordinator: new RootActionCoordinator(),
       accountSync,
     });
     const setCursor = vi.spyOn(plugin.syncRegistry, 'setAccountCursor');

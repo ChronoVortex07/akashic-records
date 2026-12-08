@@ -33,6 +33,7 @@ import { classify } from './sync/paths';
 import { InvitationPoller } from './sync/invitations';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
 import { RootActions, createRootActionPrompt } from './sync/rootActions';
+import { RootActionCoordinator } from './sync/rootActionCoordinator';
 import type { RootInfo, RootKind } from './sync/rootsContract';
 import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
 import { isSharedBinding, openLocalStore, type Binding, type LocalStore } from './sync/store';
@@ -129,6 +130,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private offSyncTransfers: (() => void) | null = null;
   private offSyncNodes: (() => void) | null = null;
   private accountSync: AccountSync | null = null;
+  private rootActionCoordinator: RootActionCoordinator | null = null;
   private invitationPoller: InvitationPoller | null = null;
   private invitationAccount: string | null = null;
   private invitationBinding: string | null = null;
@@ -412,6 +414,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.accountSync = null;
     this.rootActions?.stop();
     this.rootActions = null;
+    this.rootActionCoordinator?.dispose();
+    this.rootActionCoordinator = null;
     this.rootActionsGeneration = -1;
     this.pendingPlaceholderOpens.clear();
     for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
@@ -1530,6 +1534,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.accountSync = null;
     this.rootActions?.stop();
     this.rootActions = null;
+    this.rootActionCoordinator?.dispose();
+    this.rootActionCoordinator = null;
     this.rootActionsGeneration = -1;
     this.editorSync.setEngine(null);
     this.syncEngine = null;
@@ -1590,16 +1596,19 @@ export default class AkashicRecordsPlugin extends Plugin {
       openNotes: workspaceOpenFiles(this.app),
       mobileDownloadMb: () => this.settings.mobileDownloadMb,
     });
+    const coordinator = new RootActionCoordinator();
     const actions = new RootActions({
       engine,
       registry: this.syncRegistry,
       api,
       prompt: createRootActionPrompt(this.app),
+      coordinator,
     });
     engine.setRootActions(actions);
     this.syncEngine = engine;
     this.syncEngineGeneration = generation;
     this.rootActions = actions;
+    this.rootActionCoordinator = coordinator;
     this.rootActionsGeneration = generation;
     this.explorer?.setEngine(engine);
     this.noteHeader?.setEngine(engine);
@@ -1663,6 +1672,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.syncEngineGeneration = -1;
       actions.stop();
       this.rootActions = null;
+      if (this.rootActionCoordinator === coordinator) this.rootActionCoordinator = null;
       this.rootActionsGeneration = -1;
       this.explorer?.setEngine(null);
       this.noteHeader?.setEngine(null);
@@ -1718,18 +1728,20 @@ export default class AkashicRecordsPlugin extends Plugin {
   private async startAccountServices(generation: number): Promise<void> {
     const engine = this.syncEngine;
     const actions = this.rootActions;
+    const coordinator = this.rootActionCoordinator;
     if (
       !this.workspaceReady || this.disposed || generation !== this.syncGeneration
-      || engine === null || actions === null
+      || engine === null || actions === null || coordinator === null
       || this.sessions.getState().kind !== 'signed_in'
     ) return;
     let accountSync = this.accountSync;
     if (accountSync === null) {
       const api = this.createSyncApi();
-      accountSync = new AccountSync(engine, this.syncRegistry, api, engine.accountFeedHub());
+      accountSync = new AccountSync(engine, this.syncRegistry, api, engine.accountFeedHub(), coordinator);
       if (
         this.disposed || generation !== this.syncGeneration
         || this.syncEngine !== engine || this.rootActions !== actions
+        || this.rootActionCoordinator !== coordinator
       ) {
         await accountSync.stop();
         return;

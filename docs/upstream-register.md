@@ -40,7 +40,7 @@ from installed package metadata on 2026-11-30, 2026-12-02 and 2026-12-03, not fr
 
 The sync libraries below are approved for the plugin bundle. `obsidian`, `@codemirror/state`, and
 `@codemirror/view` remain external and are provided by Obsidian. The packaging gate rejects any other external
-`require`, Node `process` APIs, inline source maps, or a bundle at least 600 KB. It also requires the complete
+`require`, Node `process` APIs, inline source maps, or a bundle at least 700 KB. It also requires the complete
 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) inventory and copies it into every release package. Installed
 package metadata and license files were checked on 2026-12-03. The lock resolves one `yjs@13.6.33` for the
 workspace.

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
 import type { FeedHub } from '../src/sync/feedHub';
+import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import type { Registry, RootRecord } from '../src/sync/registry';
 import type { AccountFeedPage, RootInfo } from '../src/sync/rootsContract';
 import { deferred, FakeClock } from './helpers';
@@ -174,6 +175,76 @@ describe('AccountSync', () => {
     expect(fixture.api.getAccountFeed).toHaveBeenCalledTimes(3);
     await fixture.sync.stop();
   });
+
+  it('waits for a successful local setup before applying its root-added echo', async () => {
+    const coordinator = new RootActionCoordinator();
+    const claim = coordinator.claim(FIRST);
+    const fixture = setup([], [{
+      seq: 1,
+      kind: 'root.added',
+      rootId: FIRST,
+      root: root('First', FIRST),
+      placement: 'First',
+    }], [], undefined, coordinator);
+
+    const catchingUp = fixture.sync.catchUp();
+    await flushPromises();
+    expect(fixture.engine.startRoot).not.toHaveBeenCalled();
+    fixture.records.push(record(root('First', FIRST), 'First'));
+    claim.complete();
+    await catchingUp;
+
+    expect(fixture.engine.updateRootFromAccount).toHaveBeenCalledWith(root('First', FIRST));
+    expect(fixture.engine.startRoot).not.toHaveBeenCalled();
+    expect(await fixture.registry.accountCursor()).toBe(1);
+  });
+
+  it('skips adoption when the local setup claim is cancelled after failure', async () => {
+    const coordinator = new RootActionCoordinator();
+    const claim = coordinator.claim(FIRST);
+    const fixture = setup([], [{
+      seq: 1,
+      kind: 'root.added',
+      rootId: FIRST,
+      root: root('First', FIRST),
+      placement: 'First',
+    }], [], undefined, coordinator);
+
+    const catchingUp = fixture.sync.catchUp();
+    await flushPromises();
+    claim.cancel();
+    await catchingUp;
+
+    expect(fixture.engine.startRoot).not.toHaveBeenCalled();
+    expect(fixture.engine.updateRootFromAccount).not.toHaveBeenCalled();
+    expect(await fixture.registry.accountCursor()).toBe(1);
+  });
+
+  it('a disposed lifecycle unblocks its waiter without blocking a separate device coordinator', async () => {
+    const firstCoordinator = new RootActionCoordinator();
+    firstCoordinator.claim(FIRST);
+    const event = {
+      seq: 1,
+      kind: 'root.added' as const,
+      rootId: FIRST,
+      root: root('First', FIRST),
+      placement: 'First',
+    };
+    const stale = setup([], [event], [], undefined, firstCoordinator);
+    const fresh = setup([], [event], [], undefined, new RootActionCoordinator());
+
+    const staleCatchUp = stale.sync.catchUp();
+    const freshCatchUp = fresh.sync.catchUp();
+    await vi.waitFor(() => expect(fresh.engine.startRoot)
+      .toHaveBeenCalledWith(expect.objectContaining({ rootId: FIRST })));
+
+    expect(stale.engine.startRoot).not.toHaveBeenCalled();
+    firstCoordinator.dispose();
+    await Promise.all([staleCatchUp, freshCatchUp]);
+
+    expect(stale.engine.startRoot).not.toHaveBeenCalled();
+    expect(await stale.registry.accountCursor()).toBe(1);
+  });
 });
 
 function setup(
@@ -181,6 +252,7 @@ function setup(
   events: AccountFeedPage['events'],
   order: string[] = [],
   clock?: FakeClock,
+  coordinator = new RootActionCoordinator(),
 ) {
   const records = [...initial];
   let cursor = 0;
@@ -241,7 +313,7 @@ function setup(
       return () => { accountListener = null; };
     }),
   } as unknown as FeedHub;
-  const sync = new AccountSync(engine, registry, api, hub, clock);
+  const sync = new AccountSync(engine, registry, api, hub, coordinator, clock);
   return { sync, registry, records, engine, api,
     accountListener: () => accountListener, accountError: () => accountError };
 }

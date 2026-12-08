@@ -1,6 +1,7 @@
 import type { FeedHub } from './feedHub';
 import { defaultClock, type Clock } from '../client/connection';
 import type { Registry, RootRecord, RootState } from './registry';
+import type { RootActionCoordinator } from './rootActionCoordinator';
 import type {
   AccountFeedEvent,
   AccountFeedPage,
@@ -25,8 +26,6 @@ export interface AccountSyncApi {
   listPlacements(): Promise<Placement[]>;
 }
 
-export const pendingRootActions = new Map<string, Promise<void>>();
-
 /** Applies the account-scoped feed without allowing one root's work to cross another root. */
 export class AccountSync {
   private offAccount: (() => void) | null = null;
@@ -46,6 +45,7 @@ export class AccountSync {
     private readonly registry: Registry,
     private readonly api: AccountSyncApi,
     private readonly feedHub: Pick<FeedHub, 'onAccount'>,
+    private readonly coordinator: RootActionCoordinator,
     private readonly clock: Clock = defaultClock(),
   ) {}
 
@@ -152,7 +152,8 @@ export class AccountSync {
     this.checkpoint(generation);
     if (event.kind === 'root.added') {
       if (event.root === null) return;
-      await pendingRootActions.get(event.rootId);
+      const pending = this.coordinator.wait(event.rootId);
+      if (pending !== null && await pending === 'cancelled') return;
       this.checkpoint(generation);
       const held = this.engine.rootRecord(event.rootId);
       if (held !== null) {

@@ -1,5 +1,8 @@
 // Two headless 0.6 devices exercising Akashic folders through the real API and relay.
 // Run only through scripts/e2e.sh; the ordinary unit suite has no KAPI_E2E_URL.
+import { readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { newId, TEXT_KEY } from '@akashic-records/sync-shared';
 import { IDBFactory } from 'fake-indexeddb';
@@ -18,7 +21,9 @@ import { SyncApi } from '../../src/sync/api';
 import type { NodeView, TreeOp } from '../../src/sync/contract';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
+import type { FileManager } from '../../src/sync/files';
 import { migrateLegacyBinding, openRegistry, type Registry } from '../../src/sync/registry';
+import { RootActionCoordinator } from '../../src/sync/rootActionCoordinator';
 import { RootActions } from '../../src/sync/rootActions';
 import {
   openLocalStore,
@@ -69,6 +74,18 @@ interface FeedSocketRecord {
   path: string;
   protocols: string[];
   socket: WebSocket;
+  sent: string[];
+}
+
+interface ServerSyncObservations {
+  uploadRequests: number;
+  pieceRequests: number;
+  commitRequests: number;
+  downloadRangeRequests: number;
+  uploads: number;
+  pieces: number;
+  fileVersions: number;
+  nodes: number;
 }
 
 interface Runtime {
@@ -222,10 +239,12 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
 
   it('one feed socket per device with three roots', async () => {
     const fixture = await createFixture();
+    const roots: Array<{ rootId: string; path: string }> = [];
     for (const suffix of ['One-34c7', 'Two-45d8', 'Three-56e9']) {
       const path = `ARSocketRoot-${suffix}`;
       const root = await makeAkashic(fixture, path, NOTE_NAME, NOTE_TEXT);
       await waitForRootFile(fixture.b, root.rootId, `${path}/${NOTE_NAME}`, NOTE_TEXT);
+      roots.push({ rootId: root.rootId, path });
     }
 
     await waitFor(() => openFeedSockets(fixture.a).length === 1 && openFeedSockets(fixture.b).length === 1,
@@ -234,6 +253,21 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
       expect(openFeedSockets(runtime)).toHaveLength(1);
       expect(openFeedSockets(runtime)[0]).toMatchObject({ path: '/v2/feed/ws' });
       expect(openFeedSockets(runtime)[0]!.protocols).toContain('akashic.client-revision.6');
+      await waitFor(() => subscribeFrames(runtime).length === 3,
+        'device did not send three root subscriptions');
+      expect(subscribeFrames(runtime)).toEqual(roots.map(({ rootId }) => rootId));
+    }
+
+    for (const { rootId, path } of roots) {
+      const fromA = `${path}/${REMOTE_NOTE}`;
+      await fixture.a.vault.writeText(fromA, 'AR_AFTER_MIGRATION_TEXT_ef61');
+      fixture.a.vault.emit({ type: 'create', path: fromA, kind: 'file' });
+      await waitForRootFile(fixture.b, rootId, fromA, 'AR_AFTER_MIGRATION_TEXT_ef61');
+
+      const fromB = `${path}/ARStillSyncing-12a5.md`;
+      await fixture.b.vault.writeText(fromB, 'AR_STILL_SYNCING_TEXT_23b6');
+      fixture.b.vault.emit({ type: 'create', path: fromB, kind: 'file' });
+      await waitForRootFile(fixture.a, rootId, fromB, 'AR_STILL_SYNCING_TEXT_23b6');
     }
   }, TEST_TIMEOUT);
 
@@ -316,10 +350,17 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     const startUpload = vi.spyOn(deviceB.api, 'startUpload');
     const downloadRange = vi.spyOn(deviceB.api, 'downloadRange');
     const applyOps = vi.spyOn(deviceB.api, 'applyOps');
+    const serverBefore = await serverSyncObservations();
     await migrated.engine.startAll();
     await waitFor(() => migrated.engine.runtime(root.rootId)?.getStatus().state === 'live',
       'migrated root did not become live');
-    await waitFor(() => migrated.engine.transfers().length === 0, 'migration started a transfer');
+    const migratedFiles = (migrated.engine.runtime(root.rootId) as unknown as { files: FileManager }).files;
+    await migratedFiles.settled();
+    await waitFor(() => migrated.engine.transfers().length === 0,
+      'migrated root file lane did not become idle');
+    const serverAfter = await serverSyncObservations();
+
+    expect(serverAfter).toEqual(serverBefore);
 
     const sourceRemotePath = `${ROOT_NAME}/${REMOTE_NOTE}`;
     await fixture.a.vault.writeText(sourceRemotePath, 'AR_AFTER_MIGRATION_TEXT_ef61');
@@ -349,6 +390,9 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     expect(oldVisible.vaults.some(({ id }) => id === fileRootId)).toBe(false);
     expect(oldVisible.vaults.some(({ id }) => id === folderRootId)).toBe(true);
 
+    const legacyFeed = await openLegacyFeed(deviceA, folderRootId);
+    const before = await legacySequenceAfter(legacyFeed, -1);
+
     const operation: TreeOp = {
       op_id: newId(),
       type: 'create',
@@ -357,14 +401,21 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
       name: 'AROldClientNote-f071.md',
       kind: 'note',
     };
-    const applied = await revision5.applyOps(folderRootId, [operation]);
-    expect(applied.results).toMatchObject([{ op_id: operation.op_id, status: 'ok' }]);
-    const tree = await revision5.getTree(folderRootId);
-    expect(tree.nodes).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: operation.node_id, name: operation.name }),
-    ]));
-    const feed = await revision5.getFeed(folderRootId, 0);
-    expect(feed.events.some(({ node_id }) => node_id === operation.node_id)).toBe(true);
+    try {
+      const applied = await deviceA.api.applyOps(folderRootId, [operation]);
+      expect(applied.results).toMatchObject([{ op_id: operation.op_id, status: 'ok' }]);
+      const hinted = await legacySequenceAfter(legacyFeed, before);
+      expect(hinted).toBeGreaterThan(before);
+
+      const feed = await revision5.getFeed(folderRootId, before);
+      expect(feed.events.some(({ node_id }) => node_id === operation.node_id)).toBe(true);
+      const tree = await revision5.getTree(folderRootId);
+      expect(tree.nodes).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: operation.node_id, name: operation.name }),
+      ]));
+    } finally {
+      legacyFeed.socket.close(1000, 'complete');
+    }
   }, TEST_TIMEOUT);
 });
 
@@ -397,8 +448,9 @@ async function createRuntime(auth: SignedInDevice, vault: MemoryVault): Promise<
     createThumbnailRenderer: () => ({ render: async () => null }),
     openFeedSocket: (url, protocols) => {
       const socket = new WebSocket(url, protocols);
-      feedSockets.push({ path: new URL(url).pathname, protocols: [...protocols], socket });
-      return socket as unknown as WebSocketLike;
+      const record = { path: new URL(url).pathname, protocols: [...protocols], socket, sent: [] };
+      feedSockets.push(record);
+      return observedSocket(record);
     },
     createDocSocket: (url) => new HocuspocusProviderWebsocket({
       url,
@@ -409,10 +461,12 @@ async function createRuntime(auth: SignedInDevice, vault: MemoryVault): Promise<
       jitter: false,
     }),
   });
+  const coordinator = new RootActionCoordinator();
   const actions = new RootActions({
     engine,
     registry,
     api: auth.api,
+    coordinator,
     prompt: async ({ actions: choices }) => {
       for (const id of ['make-local', 'stop', 'move-back']) {
         if (choices.some((choice) => choice.id === id)) return id;
@@ -421,7 +475,7 @@ async function createRuntime(auth: SignedInDevice, vault: MemoryVault): Promise<
     },
   });
   engine.setRootActions(actions);
-  const account = new AccountSync(engine, registry, auth.api, engine.accountFeedHub());
+  const account = new AccountSync(engine, registry, auth.api, engine.accountFeedHub(), coordinator);
   const runtime = { auth, vault, idb, registry, engine, actions, account, stores, feedSockets };
   runtimes.push(runtime);
   await account.prime();
@@ -466,8 +520,9 @@ async function createMigratedRuntime(
     createThumbnailRenderer: () => ({ render: async () => null }),
     openFeedSocket: (url, protocols) => {
       const socket = new WebSocket(url, protocols);
-      feedSockets.push({ path: new URL(url).pathname, protocols: [...protocols], socket });
-      return socket as unknown as WebSocketLike;
+      const record = { path: new URL(url).pathname, protocols: [...protocols], socket, sent: [] };
+      feedSockets.push(record);
+      return observedSocket(record);
     },
     createDocSocket: (url) => new HocuspocusProviderWebsocket({ url, WebSocketPolyfill: WebSocket }),
   });
@@ -599,6 +654,105 @@ function removeRuntime(runtime: Runtime): void {
 
 function openFeedSockets(runtime: Runtime): FeedSocketRecord[] {
   return runtime.feedSockets.filter(({ socket }) => socket.readyState === WebSocket.OPEN);
+}
+
+function subscribeFrames(runtime: Runtime): string[] {
+  return openFeedSockets(runtime).flatMap(({ sent }) => sent.flatMap((frame) => {
+    try {
+      const value: unknown = JSON.parse(frame);
+      if (typeof value === 'object' && value !== null && 'type' in value && 'root_id' in value
+        && value.type === 'subscribe' && typeof value.root_id === 'string') return [value.root_id];
+    } catch {
+      return [];
+    }
+    return [];
+  }));
+}
+
+function observedSocket(record: FeedSocketRecord): WebSocketLike {
+  const observed: WebSocketLike = {
+    get readyState() { return record.socket.readyState; },
+    send: (data) => { record.sent.push(data); record.socket.send(data); },
+    close: (code, reason) => record.socket.close(code, reason),
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+  };
+  record.socket.addEventListener('open', (event) => observed.onopen?.(event));
+  record.socket.addEventListener('message', (event) => observed.onmessage?.({ data: event.data }));
+  record.socket.addEventListener('close', (event) => observed.onclose?.(event));
+  record.socket.addEventListener('error', (event) => observed.onerror?.(event));
+  return observed;
+}
+
+async function openLegacyFeed(
+  auth: SignedInDevice,
+  rootId: string,
+): Promise<{ socket: WebSocket; sequences: number[] }> {
+  const token = await auth.sessions.getAccessToken(URL_!);
+  if (token === null) throw new Error('Legacy feed requires an access token');
+  const endpoint = new URL(`/v2/vaults/${rootId}/feed/ws`, URL_!);
+  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(endpoint, [
+    'akashic.feed.v1',
+    `akashic.bearer.${token}`,
+    'akashic.client-revision.5',
+  ]);
+  const sequences: number[] = [];
+  socket.addEventListener('message', ({ data }) => {
+    try {
+      const value: unknown = JSON.parse(String(data));
+      if (typeof value === 'object' && value !== null && 'type' in value && 'seq' in value
+        && value.type === 'seq' && typeof value.seq === 'number') sequences.push(value.seq);
+    } catch {
+      // Malformed frames are not sequence hints.
+    }
+  });
+  await waitFor(() => socket.readyState === WebSocket.OPEN, 'legacy feed socket did not open');
+  return { socket, sequences };
+}
+
+async function legacySequenceAfter(
+  feed: { socket: WebSocket; sequences: number[] },
+  after: number,
+): Promise<number> {
+  await waitFor(() => feed.sequences.some((seq) => seq > after),
+    'legacy feed socket did not receive the sequence hint');
+  return feed.sequences.find((seq) => seq > after)!;
+}
+
+async function serverSyncObservations(): Promise<ServerSyncObservations> {
+  const socketPath = process.env.KAPI_E2E_INTERNAL_SOCKET;
+  const secretPath = process.env.KAPI_E2E_INTERNAL_SECRET_FILE;
+  if (socketPath === undefined || secretPath === undefined) {
+    throw new Error('Internal E2E observation socket is not configured');
+  }
+  const authorization = `Bearer ${readFileSync(secretPath).toString('hex')}`;
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({
+      socketPath,
+      path: '/internal/e2e/sync-observations',
+      method: 'GET',
+      headers: { Authorization: authorization },
+    }, (response) => {
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.on('end', () => {
+        if (response.statusCode !== 200) {
+          reject(new Error(`Server observations returned ${response.statusCode ?? 0}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) as ServerSyncObservations);
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    request.on('error', reject);
+    request.end();
+  });
 }
 
 async function engineChanges(runtime: Runtime): Promise<void> {

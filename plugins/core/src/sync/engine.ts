@@ -213,6 +213,37 @@ export class SyncEngine {
     await this.stopRootNow(rootId, mode);
   }
 
+  /** Removes provisional metadata/runtime without changing any vault files. */
+  async rollbackRootSetup(rootId: string): Promise<void> {
+    await this.changeTail;
+    const held = this.held.get(rootId);
+    const record = held?.record ?? this.records.get(rootId);
+    if (record === undefined) return;
+    let cleanupError: Error | undefined;
+    if (held !== undefined) {
+      this.held.delete(rootId);
+      held.offStatus(); held.offNodes(); held.offAwareness();
+      try {
+        await held.runtime.stop();
+      } catch (error) {
+        cleanupError = error instanceof Error ? error : new Error('Root setup rollback failed');
+      } finally {
+        if (held.ownedStore) held.store.close();
+      }
+    }
+    try {
+      await this.deleteRootStorage(record);
+    } catch (error) {
+      await this.registry.deleteRoot(record.rootId);
+      this.records.delete(record.rootId);
+      await this.refreshIndex();
+      cleanupError ??= error instanceof Error ? error : new Error('Root setup rollback failed');
+    }
+    this.editorBindingToken = {};
+    this.emitStatus();
+    if (cleanupError !== undefined) throw cleanupError;
+  }
+
   private async stopRootNow(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void> {
     const held = this.held.get(rootId);
     if (held === undefined) {

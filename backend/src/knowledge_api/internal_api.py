@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI
@@ -12,6 +13,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .db import Database
 from .guards import _internal_authorized, internal_service
 from .middleware import BodyLimitMiddleware
 from .sync.documents import DocumentService, Editor, InvalidDocument
@@ -76,6 +78,8 @@ def build_internal_app(
     issuer: PassIssuer,
     passes: PassService,
     secret: bytes,
+    database: Database | None = None,
+    sync_observations: dict[str, int] | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="knowledge-api-internal",
@@ -154,6 +158,29 @@ def build_internal_app(
         if not stored:
             raise StarletteHTTPException(status_code=404)
         return Response(status_code=204)
+
+    if database is not None and sync_observations is not None:
+        @app.get(
+            "/internal/e2e/sync-observations",
+            dependencies=[Depends(internal_service)],
+        )
+        def e2e_sync_observations() -> dict[str, int]:
+            with database.connect() as connection:
+                uploads = connection.execute("SELECT received_json FROM uploads").fetchall()
+                file_versions = connection.execute(
+                    "SELECT count(*) FROM versions WHERE kind = 'file'"
+                ).fetchone()[0]
+                nodes = connection.execute("SELECT count(*) FROM nodes").fetchone()[0]
+            return {
+                "uploadRequests": sync_observations.get("upload_requests", 0),
+                "pieceRequests": sync_observations.get("piece_requests", 0),
+                "commitRequests": sync_observations.get("commit_requests", 0),
+                "downloadRangeRequests": sync_observations.get("download_range_requests", 0),
+                "uploads": len(uploads),
+                "pieces": sum(len(json.loads(row["received_json"])) for row in uploads),
+                "fileVersions": file_versions,
+                "nodes": nodes,
+            }
 
     # Starlette applies the most recently added middleware outermost. Concealment
     # therefore runs before the body limit, while the named dependency remains on

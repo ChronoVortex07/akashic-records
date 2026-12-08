@@ -5,6 +5,32 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 12 fix round 1 (2026-12-08): root-action/account-feed
+coordination is now owned by one plugin lifecycle, with disposal cancelling
+waiters and separate simulated devices receiving separate coordinators. Failed
+Make Akashic binding rolls back the provisional runtime, store and registry
+record, trashes the provisional server root, leaves user files untouched, and
+cancels the account echo. The three-root live proof captures three distinct
+subscribe frames per device and sends a post-start change through every root in
+both directions. Migration compares server-side upload, piece, file-version,
+node and download-range observations before/after a real files-lane settle.
+Revision 5 now opens the legacy per-vault socket, receives a new-client sequence
+hint and catches up through revision-5 HTTP feed/tree. The focused unit command
+passed 111/111; the live gate passed 53/53; the full gate passed 1,968 backend,
+55 shared-package, 87 relay and 1,446 plugin tests plus all live, package,
+compose and production-safety checks. Evidence:
+`.claude/spool/1544-scripts-plugin-sh-filter-akashic-records.log` (unit RED),
+`.claude/spool/1547-scripts-e2e-sh.log` and
+`.claude/spool/1549-scripts-e2e-sh.log` (live RED boundaries),
+`.claude/spool/1551-scripts-plugin-sh-filter-akashic-records.log` (mutation),
+`.claude/spool/1552-scripts-e2e-sh.log` (live green),
+`.claude/spool/1554-scripts-plugin-sh-filter-akashic-records.log` (focused green),
+and `.claude/spool/1559-scripts-check-sh.log` (full green). No mutation remains.
+
+| Task 12 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Share one coordinator between the two simulated devices | `a disposed lifecycle unblocks its waiter without blocking a separate device coordinator` | 1 failed, 8 passed: the fresh device made zero `startRoot` calls while waiting on the other device's claim |
+
 Milestone 3R-1 Task 12 (2026-12-08): the new live Akashic-folders suite
 passed 10/10 against the real backend and relay on two headless devices. The
 complete live gate passed 53/53: existing sync, sharing, and file fixtures now

@@ -131,6 +131,31 @@ class RequestContextMiddleware:
             )
 
 
+class SyncObservationMiddleware:
+    """Counts sync byte requests only when the insecure E2E feature gate is enabled."""
+
+    _ROUTES = (
+        ("POST", re.compile(r"/v2/vaults/[^/]+/uploads"), "upload_requests"),
+        ("PUT", re.compile(r"/v2/uploads/[^/]+/pieces/[0-9]+"), "piece_requests"),
+        ("POST", re.compile(r"/v2/uploads/[^/]+/commit"), "commit_requests"),
+        ("GET", re.compile(r"/v2/files/[^/]+/content"), "download_range_requests"),
+    )
+
+    def __init__(self, app: ASGIApp, counts: dict[str, int]) -> None:
+        self.app = app
+        self.counts = counts
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            method = str(scope.get("method", ""))
+            path = str(scope.get("path", ""))
+            for expected_method, pattern, key in self._ROUTES:
+                if method == expected_method and pattern.fullmatch(path) is not None:
+                    self.counts[key] = self.counts.get(key, 0) + 1
+                    break
+        await self.app(scope, receive, send)
+
+
 class TimeoutMiddleware:
     """Bound total request handling time (including slow request bodies)."""
 

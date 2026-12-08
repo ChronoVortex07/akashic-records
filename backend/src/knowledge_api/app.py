@@ -43,6 +43,7 @@ from .middleware import (
     AdminConcealmentMiddleware,
     BodyLimitMiddleware,
     RequestContextMiddleware,
+    SyncObservationMiddleware,
     TimeoutMiddleware,
 )
 from .ratelimit import RateLimiter
@@ -363,6 +364,7 @@ def create_app(
     pass_service: PassService | None = None
     app_sync_client: SyncClient | None = None
     internal_app: FastAPI | None = None
+    sync_observations = {} if settings.allow_insecure_test_features else None
     if settings.sync_enabled:
         assert settings.internal_secret_file is not None
         assert settings.pass_signing_key_file is not None
@@ -425,6 +427,8 @@ def create_app(
             pass_issuer,
             pass_service,
             internal_secret,
+            database,
+            sync_observations,
         )
     background_mailer: BackgroundMailer | None
     if mailer is None:
@@ -536,28 +540,31 @@ def create_app(
             settings.file_request_timeout_s,
         ),
     ]
+    guarded_app: Any = (
+        KickDrainMiddleware(
+            BodyLimitMiddleware(
+                api,
+                settings.max_body_bytes,
+                body_limit_overrides,
+            ),
+            database,
+            app_sync_client,
+            app_clock,
+            local_target,
+        )
+        if app_sync_client is not None
+        else BodyLimitMiddleware(
+            api,
+            settings.max_body_bytes,
+            body_limit_overrides,
+        )
+    )
+    if sync_observations is not None:
+        guarded_app = SyncObservationMiddleware(guarded_app, sync_observations)
     app = RequestContextMiddleware(
         TimeoutMiddleware(
             AdminConcealmentMiddleware(
-                (
-                    KickDrainMiddleware(
-                        BodyLimitMiddleware(
-                            api,
-                            settings.max_body_bytes,
-                            body_limit_overrides,
-                        ),
-                        database,
-                        app_sync_client,
-                        app_clock,
-                        local_target,
-                    )
-                    if app_sync_client is not None
-                    else BodyLimitMiddleware(
-                        api,
-                        settings.max_body_bytes,
-                        body_limit_overrides,
-                    )
-                ),
+                guarded_app,
                 session_service,
                 account_service,
             ),

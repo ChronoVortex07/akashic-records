@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BindingPlan } from '../src/sync/binding';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import { sha256Bytes } from '../src/sync/hash';
+import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions, type RootActionEngine, type RootActionPrompt } from '../src/sync/rootActions';
 import { openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
 import type { RootInfo } from '../src/sync/rootsContract';
@@ -255,6 +256,45 @@ describe('RootActions', () => {
     expect(planned.reservedLocalPaths).not.toContain('Sibling.md');
   });
 
+  it('failed Make Akashic rolls back locally and trashes the provisional server root', async () => {
+    const fixture = setup();
+    const vault = new MemoryVault({ 'Folder/Note.md': 'user bytes stay' });
+    fixture.engine.bindRoot.mockImplementation(async (record: RootRecord) => {
+      await fixture.registry.putRoot(record);
+      throw new Error('binding failed');
+    });
+
+    await expect(fixture.actions.makeAkashic('Folder', 'folder')).rejects.toThrow('binding failed');
+
+    const rootId = fixture.api.createRoot.mock.calls[0]![0];
+    expect(fixture.engine.rollbackRootSetup).toHaveBeenCalledExactlyOnceWith(rootId);
+    expect(fixture.api.trashRoot).toHaveBeenCalledExactlyOnceWith(rootId);
+    expect(fixture.order.slice(-2)).toEqual([`rollback:${rootId}`, `trash:${rootId}`]);
+    await expect(fixture.coordinator.wait(rootId)).resolves.toBe('cancelled');
+    expect(fixture.engine.rootRecord(rootId)).toBeNull();
+    expect((await fixture.registry.roots()).some((root) => root.rootId === rootId)).toBe(false);
+    expect(await vault.readText('Folder/Note.md')).toBe('user bytes stay');
+  });
+
+  it('an uncommitted Make Akashic restores the descriptive interruption message', async () => {
+    const fixture = setup();
+    fixture.engine.bindRoot.mockResolvedValue({ committed: false, connected: false });
+
+    await expect(fixture.actions.makeAkashic('Folder', 'folder'))
+      .rejects.toThrow('Akashic folder setup was interrupted');
+  });
+
+  it('stopping root actions cancels outstanding setup claims', async () => {
+    const fixture = setup();
+    const claim = fixture.coordinator.claim(ROOT);
+    const waiting = fixture.coordinator.wait(ROOT);
+
+    fixture.actions.stop();
+
+    await expect(waiting).resolves.toBe('cancelled');
+    expect(() => claim.complete()).not.toThrow();
+  });
+
   it('owner deleting a top trashes the root', async () => {
     const fixture = setup();
 
@@ -361,7 +401,10 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
       if (index < 0) roots.push(root);
       else roots[index] = root;
     }),
-    deleteRoot: vi.fn(async () => undefined),
+    deleteRoot: vi.fn(async (rootId) => {
+      const index = roots.findIndex((root) => root.rootId === rootId);
+      if (index >= 0) roots.splice(index, 1);
+    }),
     localItems: vi.fn(async (rootId) => [...(localItems.get(rootId) ?? [])]),
     addLocalItem: vi.fn(async (rootId, rel) => {
       localItems.set(rootId, [...(localItems.get(rootId) ?? []), rel]);
@@ -385,9 +428,13 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     })),
     placementAvailable: vi.fn(async () => true),
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
-    bindRoot: vi.fn(async () => ({ committed: true, connected: true })),
+    bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
     stopRoot: vi.fn(async () => undefined),
+    rollbackRootSetup: vi.fn(async (rootId: string) => {
+      await registry.deleteRoot(rootId);
+      order.push(`rollback:${rootId}`);
+    }),
     placeholderCount: vi.fn(() => 0),
     refreshPlacements: vi.fn(async () => { order.push('refresh'); }),
     forgetSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`forget:${rel}`); }),
@@ -411,15 +458,16 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     createRoot: vi.fn(async (id: string, name: string) => rootInfo(name, id)),
     putPlacement: vi.fn(async () => undefined),
     renameRoot: vi.fn(async (id: string, name: string) => rootInfo(name, id)),
-    trashRoot: vi.fn(async () => undefined),
+    trashRoot: vi.fn(async (rootId: string) => { order.push(`trash:${rootId}`); }),
     leave: vi.fn(async () => undefined),
     acceptInvitation: vi.fn(),
     listRoots: vi.fn(async (): Promise<RootInfo[]> => []),
     listPlacements: vi.fn(async () => []),
   };
   const prompt = vi.fn<RootActionPrompt>(async () => null);
-  const actions = new RootActions({ engine: engine as RootActionEngine, registry, api, prompt });
-  return { actions, engine, registry, api, prompt, order };
+  const coordinator = new RootActionCoordinator();
+  const actions = new RootActions({ engine: engine as RootActionEngine, registry, api, prompt, coordinator });
+  return { actions, engine, registry, api, prompt, coordinator, order };
 }
 
 function record(rootId = ROOT, name = 'Projects'): RootRecord {
@@ -574,7 +622,9 @@ async function realStopFixture() {
     listRoots: vi.fn(async () => []), listPlacements: vi.fn(async () => []),
   };
   const prompt = vi.fn<RootActionPrompt>(async () => 'stop');
-  const actions = new RootActions({ engine, registry, api, prompt, clock: new FakeClock() });
+  const actions = new RootActions({
+    engine, registry, api, prompt, coordinator: new RootActionCoordinator(), clock: new FakeClock(),
+  });
   const otherStore = await openLocalStore('stop-store-b', idb);
   return { idb, registry, vault, engine, api, prompt, actions, otherStore, otherNoteId: noteB };
 }

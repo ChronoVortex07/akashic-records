@@ -5,8 +5,9 @@ import { defaultClock, type Clock } from '../client/connection';
 import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse } from './contract';
 import type { InitialBindResult } from './engine';
-import { pendingRootActions, selectPlacement } from './accountSync';
+import { selectPlacement } from './accountSync';
 import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
+import type { RootActionCoordinator } from './rootActionCoordinator';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
 export interface RootActionEngine {
@@ -21,6 +22,7 @@ export interface RootActionEngine {
   ): Promise<InitialBindResult>;
   startRoot(record: RootRecord): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
+  rollbackRootSetup(rootId: string): Promise<void>;
   placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
   forgetSubtree(rootId: string, rel: string): Promise<void>;
@@ -59,6 +61,7 @@ export interface RootActionsDeps {
   registry: Registry;
   api: RootActionsApi;
   prompt: RootActionPrompt;
+  coordinator: RootActionCoordinator;
   clock?: Clock;
 }
 
@@ -73,6 +76,7 @@ export class RootActions {
   private readonly registry: Registry;
   private readonly api: RootActionsApi;
   private readonly prompt: RootActionPrompt;
+  private readonly coordinator: RootActionCoordinator;
   private readonly clock: Clock;
   private running = false;
   private retryTimer: unknown = null;
@@ -85,6 +89,7 @@ export class RootActions {
     this.registry = deps.registry;
     this.api = deps.api;
     this.prompt = deps.prompt;
+    this.coordinator = deps.coordinator;
     this.clock = deps.clock ?? defaultClock();
   }
 
@@ -96,25 +101,42 @@ export class RootActions {
 
   stop(): void {
     this.running = false;
+    this.coordinator.dispose();
     if (this.retryTimer !== null) this.clock.clearTimeout(this.retryTimer);
     this.retryTimer = null;
   }
 
   async makeAkashic(vaultPath: string, kind: RootKind): Promise<RootRecord> {
     const rootId = newId();
-    let release!: () => void;
-    pendingRootActions.set(rootId, new Promise<void>((resolve) => { release = resolve; }));
+    const claim = this.coordinator.claim(rootId);
+    let created = false;
     try {
-      const created = await this.api.createRoot(rootId, fileName(vaultPath), kind);
-      const record = this.engine.createRootRecord(created, vaultPath, 'setting-up');
+      const createdRoot = await this.api.createRoot(rootId, fileName(vaultPath), kind);
+      created = true;
+      const record = this.engine.createRootRecord(createdRoot, vaultPath, 'setting-up');
       await this.api.putPlacement(record.rootId, vaultPath);
       const plan = await this.engine.planRootBinding(record);
       const result = await this.engine.bindRoot(record, plan, () => undefined);
-      if (!result.committed) throw new Error('Setup error');
+      if (!result.committed) throw new Error('Akashic folder setup was interrupted');
+      claim.complete();
       return { ...record, state: 'active' };
-    } finally {
-      pendingRootActions.delete(rootId);
-      release();
+    } catch (error) {
+      let cleanupError: Error | undefined;
+      if (created) {
+        try {
+          await this.engine.rollbackRootSetup(rootId);
+        } catch (failure) {
+          cleanupError = failure instanceof Error ? failure : new Error('Root setup cleanup failed');
+        }
+        try {
+          await this.api.trashRoot(rootId);
+        } catch (failure) {
+          cleanupError ??= failure instanceof Error ? failure : new Error('Root setup cleanup failed');
+        }
+      }
+      claim.cancel();
+      if (cleanupError !== undefined) throw cleanupError;
+      throw error;
     }
   }
 
