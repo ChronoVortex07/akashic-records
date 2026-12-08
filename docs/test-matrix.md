@@ -5,6 +5,17 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 8 fix round 2 (2026-12-08): the required disk-state
+deletion mutation was detected and restored. Dropping the placement-top stat
+check made descendant callbacks without a top callback become an ordinary
+server delete instead of the root-top deletion flow. The restored
+`syncMultiRootEngine.test.ts` file passed 18/18 on its own; the focused, full
+plugin, and live gates are recorded in the Task 8 report. No mutation remains.
+
+| Task 8 fix round 2 mutation | Failing regression | Result |
+|---|---|---|
+| Drop the `adapter.stat(top) === null` top-deletion check | `child callbacks alone run top deletion when the root top is gone on disk` | 1 failed: `trashRoot` was not called and the descendant was routed as an ordinary delete |
+
 Milestone 3R-1 Task 7 K1 (2026-12-08): the required order-independent socket
 retirement mutation was detected and restored. Reverting the revoked-frame root
 predicate left the socket open when unsubscribe preceded `revoked`; the focused

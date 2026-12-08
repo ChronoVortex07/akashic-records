@@ -1,5 +1,5 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
-import { nameKey } from '@akashic-records/sync-shared';
+import { nameKey, newId } from '@akashic-records/sync-shared';
 import { Notice, Platform } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
@@ -87,6 +87,8 @@ export interface EngineRootActions {
   placementMoved(rootId: string, to: string): Promise<void>;
 }
 
+const DELETE_QUIET_WINDOW_MS = 250;
+
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
   private readonly api: SyncEngineApi;
@@ -118,7 +120,6 @@ export class SyncEngine {
   private readonly listeners = new Set<() => void>();
   private readonly nodeListeners = new Set<() => void>();
   private readonly awarenessListeners = new Set<(nodeId: string) => void>();
-  private readonly suppressDeletedRootEvents = new Set<string>();
   private index: PlacementIndex;
   private rootActions: EngineRootActions | null = null;
   private hub: FeedHub | null = null;
@@ -128,8 +129,12 @@ export class SyncEngine {
   private docSocketUrl: string | null = null;
   private offVault: (() => void) | null = null;
   private changeTail: Promise<void> = Promise.resolve();
+  private placementTail: Promise<void> = Promise.resolve();
   private readonly pendingChanges: Parameters<typeof routeChange>[0][] = [];
   private routingChanges = false;
+  private deleteQuietPromise: Promise<void> | null = null;
+  private deleteQuietResolve: (() => void) | null = null;
+  private deleteQuietTimer: unknown = null;
   private editorBindingToken: object = {};
   private accessSettledOverride: Promise<void> | null = null;
   private idleState: SyncStatus['state'] = 'off';
@@ -303,21 +308,26 @@ export class SyncEngine {
     await this.updateRootRecord(updated);
   }
 
-  async stagePlacement(rootId: string, to: string, name?: string): Promise<void> {
-    const record = this.records.get(rootId);
-    if (record === undefined) throw new Error('Root is not held on this device');
-    const pendingPlacement: PendingPlacement = { path: to,
-      ...(name === undefined ? {} : { name }) };
-    await this.updateRootRecord({ ...record, path: to,
-      ...(name === undefined ? {} : { name }), pendingPlacement });
+  stagePlacement(rootId: string, to: string, name?: string): Promise<PendingPlacement> {
+    return this.queuePlacement(async () => {
+      const record = this.records.get(rootId);
+      if (record === undefined) throw new Error('Root is not held on this device');
+      const pendingPlacement: PendingPlacement = { intentId: newId(), path: to,
+        ...(name === undefined ? {} : { name }) };
+      await this.updateRootRecord({ ...record, path: to,
+        ...(name === undefined ? {} : { name }), pendingPlacement });
+      return pendingPlacement;
+    });
   }
 
-  async completePlacement(rootId: string): Promise<void> {
-    const record = this.records.get(rootId);
-    if (record === undefined) return;
-    const updated = { ...record };
-    delete updated.pendingPlacement;
-    await this.updateRootRecord(updated);
+  completePlacement(rootId: string, intentId: string): Promise<void> {
+    return this.queuePlacement(async () => {
+      const record = this.records.get(rootId);
+      if (record === undefined || record.pendingPlacement?.intentId !== intentId) return;
+      const updated = { ...record };
+      delete updated.pendingPlacement;
+      await this.updateRootRecord(updated);
+    });
   }
 
   setAccountSyncError(error: string | null): void {
@@ -338,6 +348,12 @@ export class SyncEngine {
       held.runtime.updateMetadata(updated.name, updated.ownerName);
     }
     this.index = nextIndex;
+  }
+
+  private queuePlacement<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.placementTail.then(task);
+    this.placementTail = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   async moveRootLocally(rootId: string, to: string): Promise<boolean> {
@@ -452,6 +468,7 @@ export class SyncEngine {
     this.idleState = 'signed-out';
     this.offVault?.();
     this.offVault = null;
+    this.releaseDeleteQuietWindow();
     await this.changeTail;
     const held = [...this.held.values()];
     await Promise.allSettled(held.map(async (entry) => {
@@ -782,10 +799,11 @@ export class SyncEngine {
     if (this.offVault !== null) return;
     this.offVault = this.adapter.onChange((change) => {
       this.pendingChanges.push(change);
+      if (change.type === 'delete' && this.index.resolve(change.path) !== null) {
+        this.resetDeleteQuietWindow();
+      }
       if (!this.routingChanges) {
         this.routingChanges = true;
-        // Obsidian emits one deletion event per descendant synchronously. Defer
-        // classification one microtask so the complete batch is visible first.
         this.changeTail = Promise.resolve().then(() => this.drainVaultChanges());
       }
     });
@@ -794,31 +812,87 @@ export class SyncEngine {
   private async drainVaultChanges(): Promise<void> {
     try {
       while (this.pendingChanges.length > 0) {
-        const batch = this.pendingChanges.splice(0);
-        for (const change of batch) {
-          if (change.type !== 'delete') continue;
-          const resolved = this.index.resolve(change.path);
-          if (resolved?.rel === '') this.suppressDeletedRootEvents.add(resolved.rootId);
+        if (this.deleteQuietPromise !== null) {
+          await this.deleteQuietPromise;
+          continue;
         }
+        const batch = this.pendingChanges.splice(0);
+        const deletedRoots = await this.deletedRoots(batch);
         for (const change of batch) {
           try {
+            if (change.type === 'delete' && deletedRoots.has(this.index.resolve(change.path)?.rootId ?? '')) continue;
             await this.routeVaultChange(change);
           } catch (error: unknown) {
-            this.hostError = error instanceof Error ? error.message : String(error);
-            this.emitStatus();
+            this.recordHostError(error);
           }
         }
       }
     } finally {
-      this.suppressDeletedRootEvents.clear();
       this.routingChanges = false;
     }
+  }
+
+  private async deletedRoots(batch: readonly Parameters<typeof routeChange>[0][]): Promise<Set<string>> {
+    const candidates = new Map<string, boolean>();
+    for (const change of batch) {
+      if (change.type !== 'delete') continue;
+      const resolved = this.index.resolve(change.path);
+      if (resolved === null) continue;
+      candidates.set(resolved.rootId, (candidates.get(resolved.rootId) ?? false) || resolved.rel === '');
+    }
+    const deleted = new Set<string>();
+    for (const [rootId, topEvent] of candidates) {
+      const record = this.records.get(rootId);
+      if (record === undefined) continue;
+      try {
+        if (topEvent || record.path !== '' && await this.adapter.stat(record.path) === null) deleted.add(rootId);
+      } catch (error: unknown) {
+        this.recordHostError(error);
+        continue;
+      }
+    }
+    for (const rootId of deleted) {
+      try {
+        const outcome = await this.rootActions?.onTopDeleted(rootId);
+        if (outcome === 'left') await this.stopRootNow(rootId, 'left');
+      } catch (error: unknown) {
+        this.recordHostError(error);
+      }
+    }
+    return deleted;
+  }
+
+  private resetDeleteQuietWindow(): void {
+    if (this.deleteQuietPromise === null) {
+      this.deleteQuietPromise = new Promise((resolve) => { this.deleteQuietResolve = resolve; });
+    }
+    if (this.deleteQuietTimer !== null) this.clock.clearTimeout(this.deleteQuietTimer);
+    this.deleteQuietTimer = this.clock.setTimeout(() => {
+      this.deleteQuietTimer = null;
+      const resolve = this.deleteQuietResolve;
+      this.deleteQuietPromise = null;
+      this.deleteQuietResolve = null;
+      resolve?.();
+    }, DELETE_QUIET_WINDOW_MS);
+  }
+
+  private releaseDeleteQuietWindow(): void {
+    if (this.deleteQuietTimer !== null) this.clock.clearTimeout(this.deleteQuietTimer);
+    this.deleteQuietTimer = null;
+    const resolve = this.deleteQuietResolve;
+    this.deleteQuietPromise = null;
+    this.deleteQuietResolve = null;
+    resolve?.();
+  }
+
+  private recordHostError(error: unknown): void {
+    this.hostError = error instanceof Error ? error.message : String(error);
+    this.emitStatus();
   }
 
   private async routeVaultChange(change: Parameters<typeof routeChange>[0]): Promise<void> {
     for (const routed of routeChange(change, this.index, this.receipts)) {
       if (routed.type === 'root' || routed.type === 'into') {
-        if (routed.change.type === 'delete' && this.suppressDeletedRootEvents.has(routed.rootId)) continue;
         void this.held.get(routed.rootId)?.runtime.handleChange(routed.change).catch(() => undefined);
       } else if (routed.type === 'moveBack') {
         this.receipts.record(routed.from, routed.to);
@@ -830,7 +904,6 @@ export class SyncEngine {
           else await this.rootActions.placementMoved(routed.rootId, routed.to);
         }
       } else if (routed.type === 'topDeleted') {
-        this.suppressDeletedRootEvents.add(routed.rootId);
         const outcome = await this.rootActions?.onTopDeleted(routed.rootId);
         if (outcome === 'left') await this.stopRootNow(routed.rootId, 'left');
       }

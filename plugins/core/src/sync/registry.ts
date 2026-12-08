@@ -35,6 +35,7 @@ export interface RootRecord {
 }
 
 export interface PendingPlacement {
+  intentId: string;
   path: string;
   name?: string;
 }
@@ -424,7 +425,7 @@ function isLocalItemRecord(value: unknown): value is LocalItemRecord {
 }
 
 function isPendingPlacement(value: unknown): value is PendingPlacement {
-  return isObject(value) && typeof value.path === 'string' &&
+  return isObject(value) && isId(value.intentId) && typeof value.path === 'string' &&
     (value.name === undefined || typeof value.name === 'string');
 }
 

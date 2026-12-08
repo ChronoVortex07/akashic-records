@@ -1414,6 +1414,11 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.accountSync = accountSync;
     }
     const firstRootSelection = (await this.syncRegistry.roots()).length === 0;
+    if (
+      this.disposed || generation !== this.syncGeneration
+      || this.syncEngine !== engine || this.rootActions !== actions
+      || this.accountSync !== accountSync
+    ) return;
     if (!firstRootSelection) {
       void accountSync.start().catch(() => undefined);
       return;
@@ -1421,13 +1426,23 @@ export default class AkashicRecordsPlugin extends Plugin {
     try {
       await accountSync.prime();
     } catch {
-      void accountSync.start().catch(() => undefined);
+      if (
+        !this.disposed && generation === this.syncGeneration
+        && this.syncEngine === engine && this.rootActions === actions
+        && this.accountSync === accountSync
+      ) void accountSync.start().catch(() => undefined);
       return;
     }
+    if (
+      this.disposed || generation !== this.syncGeneration
+      || this.syncEngine !== engine || this.rootActions !== actions
+      || this.accountSync !== accountSync
+    ) return;
     const roots = await this.createSyncApi().listRoots().catch(() => []);
     if (
       this.disposed || generation !== this.syncGeneration
       || this.syncEngine !== engine || this.rootActions !== actions
+      || this.accountSync !== accountSync
     ) return;
     if (roots.length === 0) {
       void accountSync.start().catch(() => undefined);

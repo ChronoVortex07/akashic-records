@@ -788,6 +788,7 @@ describe('SyncEngine lifecycle', () => {
     await waitForAsync(async () => await f.vault.stat('Note.md') !== null, 'viewer move was not undone');
     await f.vault.trash('Note.md');
     f.vault.emit({ type: 'delete', path: 'Note.md', kind: 'file' });
+    advanceDeleteWindow(f);
     await waitForAsync(async () => await f.vault.stat('Note.md') !== null, 'viewer delete was not undone');
     expect(await f.vault.readText('Note.md')).toBe('hello');
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
@@ -1121,7 +1122,10 @@ describe('SyncEngine lifecycle', () => {
   it.each(['fill', 'delete'] as const)('a cold offline incoming snapshot excludes a placeholder after %s', async (change) => {
     const f = await offlinePlaceholderFixture(true);
     if (change === 'fill') await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('user bytes'));
-    else await f.vault.deleteFile('scan.pdf');
+    else {
+      await f.vault.deleteFile('scan.pdf');
+      advanceDeleteWindow(f);
+    }
     expect(await f.engine.openPlaceholder('scan.pdf')).toBeNull();
     expect(await f.engine.nodeIdForPath('scan.pdf')).toBeNull();
     await waitFor(() => f.engine.getStatus().files.incoming.length === 0, 'stale incoming snapshot');
@@ -1138,6 +1142,7 @@ describe('SyncEngine lifecycle', () => {
       } else {
         await f.vault.deleteFile('scan.pdf');
         await f.vault.writeBinary('scan.pdf', new Uint8Array());
+        advanceDeleteWindow(f);
       }
       await f.engine.clearBinding();
       expect(await f.store.fileStates()).toEqual([]);
@@ -1240,7 +1245,10 @@ describe('SyncEngine lifecycle', () => {
   it.each(['replace', 'fill'] as const)('N7 offline ownership changes invalidate snapshot and open intent (%s)', async (change) => {
     const f = await offlinePlaceholderFixture();
     expect(await f.engine.openPlaceholder('scan.pdf')).toBe('offline');
-    if (change === 'replace') await f.vault.deleteFile('scan.pdf');
+    if (change === 'replace') {
+      await f.vault.deleteFile('scan.pdf');
+      advanceDeleteWindow(f);
+    }
     await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('user bytes'));
     expect(await f.engine.openPlaceholder('scan.pdf')).toBeNull();
     await waitFor(() => f.engine.getStatus().files.placeholders.length === 0, 'stale offline placeholder');
@@ -1718,7 +1726,10 @@ describe('SyncEngine lifecycle', () => {
     if (operation === 'rename') {
       await fixture.vault.rename('scan.pdf', 'renamed.pdf');
       fixture.vault.emit({ type: 'rename', oldPath: 'scan.pdf', path: 'renamed.pdf', kind: 'file' });
-    } else await fixture.vault.deleteFile('scan.pdf');
+    } else {
+      await fixture.vault.deleteFile('scan.pdf');
+      advanceDeleteWindow(fixture);
+    }
     await waitForAsync(async () => (await fixture.store.queued()).some((op) => op.type === operation), 'local operation was suppressed');
     expect(await fixture.store.queued()).toEqual(expect.arrayContaining([expect.objectContaining({ type: operation, node_id: FILE_ID })]));
     expect(fixture.api.startUpload).not.toHaveBeenCalled();
@@ -2891,6 +2902,7 @@ interface Fixture {
   api: SyncEngineApi;
   feedSockets: FeedSocket[];
   docSockets: HocuspocusProviderWebsocket[];
+  clock: Clock;
 }
 
 interface FixtureOptions {
@@ -2935,6 +2947,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   runningRegistries.push(registry);
   const feedSockets: FeedSocket[] = [];
   const docSockets: HocuspocusProviderWebsocket[] = [];
+  const clock = options.clock ?? new FakeClock();
   const api = apiFor(server);
   if (options.getTree !== undefined) api.getTree = options.getTree;
   if (options.getFeed !== undefined) api.getFeed = options.getFeed;
@@ -2984,7 +2997,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
       docSockets.push(socket);
       return socket;
     }),
-    clock: options.clock ?? new FakeClock(),
+    clock,
     ...(options.mobileDownloadMb === undefined ? {} : { mobileDownloadMb: options.mobileDownloadMb }),
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });
@@ -3012,7 +3025,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     await engine.startAll();
   };
   return { server, store, durableStore, reopenStore: () => openLocalStore(dbName, idb),
-    vault, engine, registry, storeName: dbName, start, api, feedSockets, docSockets };
+    vault, engine, registry, storeName: dbName, start, api, feedSockets, docSockets, clock };
 }
 
 async function startRegistered(engine: SyncEngine, registry: Registry, selected: Binding): Promise<void> {
@@ -3215,4 +3228,9 @@ async function waitForAsync(check: () => Promise<boolean>, message: string, time
     if (Date.now() >= deadline) throw new Error(message);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+function advanceDeleteWindow(fixture: Pick<Fixture, 'clock'>): void {
+  if (!(fixture.clock instanceof FakeClock)) throw new Error('Delete-window test requires a manual clock');
+  fixture.clock.advance(250);
 }

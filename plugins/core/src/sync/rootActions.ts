@@ -6,7 +6,7 @@ import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse } from './contract';
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
-import type { Registry, RootRecord, RootState } from './registry';
+import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
 export interface RootActionEngine {
@@ -26,8 +26,8 @@ export interface RootActionEngine {
   forgetSubtree(rootId: string, rel: string): Promise<void>;
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
-  stagePlacement(rootId: string, to: string, name?: string): Promise<void>;
-  completePlacement(rootId: string): Promise<void>;
+  stagePlacement(rootId: string, to: string, name?: string): Promise<PendingPlacement>;
+  completePlacement(rootId: string, intentId: string): Promise<void>;
 }
 
 export interface RootActionsApi {
@@ -166,9 +166,9 @@ export class RootActions {
     if (root.role === 'owner' && parentPath(root.path) === parentPath(to) && fileName(root.path) !== fileName(to)) {
       renamed = fileName(to);
     }
-    await this.engine.stagePlacement(rootId, to, renamed);
+    const pending = await this.engine.stagePlacement(rootId, to, renamed);
     try {
-      await this.syncPlacement(rootId, { path: to, ...(renamed === undefined ? {} : { name: renamed }) });
+      await this.syncPlacement(rootId, pending);
     } catch (error) {
       this.scheduleRetry();
       throw error;
@@ -233,10 +233,10 @@ export class RootActions {
     }
   }
 
-  private async syncPlacement(rootId: string, pending: { path: string; name?: string }): Promise<void> {
+  private async syncPlacement(rootId: string, pending: PendingPlacement): Promise<void> {
     await this.api.putPlacement(rootId, pending.path);
     if (pending.name !== undefined) await this.api.renameRoot(rootId, pending.name);
-    await this.engine.completePlacement(rootId);
+    await this.engine.completePlacement(rootId, pending.intentId);
   }
 
   private scheduleRetry(): void {

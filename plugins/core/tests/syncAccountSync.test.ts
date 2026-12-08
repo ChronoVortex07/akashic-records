@@ -115,6 +115,32 @@ describe('AccountSync', () => {
     expect(await fixture.registry.accountCursor()).toBe(0);
   });
 
+  it('stop during a pending prime drains it without applying an event or writing a cursor', async () => {
+    const page = deferred<AccountFeedPage>();
+    const fixture = setup([], []);
+    fixture.api.getAccountFeed.mockReturnValueOnce(page.promise);
+
+    const priming = fixture.sync.prime();
+    const primed = priming.then(() => 'completed' as const, () => 'stopped' as const);
+    await Promise.resolve();
+    let stopped = false;
+    const stopping = fixture.sync.stop().then(() => { stopped = true; });
+    await flushPromises();
+    expect(stopped).toBe(false);
+
+    page.resolve({
+      events: [{ seq: 1, kind: 'root.added', rootId: FIRST, root: root('Late', FIRST), placement: 'Late' }],
+      cursor: 1,
+      reset: false,
+    });
+    await stopping;
+    expect(await primed).toBe('stopped');
+
+    expect(fixture.engine.startRoot).not.toHaveBeenCalled();
+    expect(fixture.registry.setAccountCursor).not.toHaveBeenCalled();
+    expect(await fixture.registry.accountCursor()).toBe(0);
+  });
+
   it('a rejecting account feed retries with bounded backoff and exposes persistent failure', async () => {
     const clock = new FakeClock();
     const fixture = setup([], [], [], clock);

@@ -322,7 +322,7 @@ describe('RootActions', () => {
     expect(fixture.api.putPlacement).toHaveBeenCalledWith(ROOT, 'Renamed');
     expect(fixture.api.renameRoot).toHaveBeenCalledWith(ROOT, 'Renamed');
     expect(fixture.engine.stagePlacement).toHaveBeenCalledWith(ROOT, 'Renamed', 'Renamed');
-    expect(fixture.engine.completePlacement).toHaveBeenCalledWith(ROOT);
+    expect(fixture.engine.completePlacement).toHaveBeenCalledWith(ROOT, 'f'.repeat(32));
   });
 });
 
@@ -366,7 +366,9 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     forgetSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`forget:${rel}`); }),
     restoreRoot: vi.fn(async () => undefined),
     updatePlacement: vi.fn(async () => undefined),
-    stagePlacement: vi.fn(async () => undefined),
+    stagePlacement: vi.fn(async (_rootId: string, path: string, name?: string) => ({
+      intentId: 'f'.repeat(32), path, ...(name === undefined ? {} : { name }),
+    })),
     completePlacement: vi.fn(async () => undefined),
   };
   const api = {

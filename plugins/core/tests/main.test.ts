@@ -7,6 +7,7 @@ import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { SyncEngine } from '../src/sync/engine';
+import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
 import type { BindingPlan } from '../src/sync/binding';
 import { FileManager, type FilesApi } from '../src/sync/files';
 import { ByteBudget } from '../src/sync/byteBudget';
@@ -1746,6 +1747,92 @@ describe('plugin account wiring', () => {
     plugin.onunload();
 
     expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('stopping the first-vault prime never applies its late page or restarts the stale AccountSync', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const page = deferred<{
+      events: [{ seq: number; kind: 'root.added'; rootId: string; root: {
+        id: string; name: string; kind: 'folder'; role: 'owner'; ownerName: string;
+      }; placement: string }];
+      cursor: number;
+      reset: false;
+    }>();
+    const startRoot = vi.fn(async () => undefined);
+    const engine: AccountSyncEngine = {
+      rootRecord: () => null,
+      createRootRecord: (root, path, state = 'active') => ({
+        rootId: root.id, name: root.name, kind: root.kind, role: root.role,
+        ownerName: root.ownerName, storeName: `test:${root.id}`, path, state,
+      }),
+      placementAvailable: async () => true,
+      startRoot,
+      updateRootFromAccount: async () => undefined,
+      stopRoot: async () => undefined,
+      moveRootLocally: async () => true,
+      setAccountSyncError: () => undefined,
+    };
+    const api = {
+      getAccountFeed: vi.fn(() => page.promise),
+      listRoots: vi.fn(async () => []),
+      listPlacements: vi.fn(async () => []),
+    };
+    const accountSync = new AccountSync(engine, plugin.syncRegistry, api, {
+      onAccount: () => () => undefined,
+    } as never);
+    const start = vi.spyOn(accountSync, 'start');
+    const generation = 41;
+    const signedIn = {
+      kind: 'signed_in' as const,
+      user: { ...USER, role: 'member' as const },
+      deviceSessionId: '1'.repeat(32),
+      deviceName: 'Linux desktop',
+    };
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue(signedIn);
+    const actions = { addRoots: vi.fn(async () => []) };
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      workspaceReady: true,
+      syncGeneration: generation,
+      syncEngine: engine,
+      rootActions: actions,
+      accountSync,
+    });
+    const setCursor = vi.spyOn(plugin.syncRegistry, 'setAccountCursor');
+
+    const starting = (plugin as unknown as {
+      startAccountServices(generation: number): Promise<void>;
+    }).startAccountServices(generation);
+    await vi.waitFor(() => expect(api.getAccountFeed).toHaveBeenCalledOnce());
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      syncGeneration: generation + 1,
+      syncEngine: null,
+      rootActions: null,
+      accountSync: null,
+    });
+    let stopped = false;
+    const stopping = accountSync.stop().then(() => { stopped = true; });
+    await flush();
+    expect(stopped).toBe(false);
+
+    page.resolve({
+      events: [{
+        seq: 1,
+        kind: 'root.added',
+        rootId: 'a'.repeat(32),
+        root: { id: 'a'.repeat(32), name: 'Late', kind: 'folder', role: 'owner', ownerName: 'Me' },
+        placement: 'Late',
+      }],
+      cursor: 1,
+      reset: false,
+    });
+    await Promise.all([starting, stopping]);
+
+    expect(start).not.toHaveBeenCalled();
+    expect(startRoot).not.toHaveBeenCalled();
+    expect(setCursor).not.toHaveBeenCalled();
+    expect(await plugin.syncRegistry.accountCursor()).toBe(0);
+    plugin.onunload();
   });
 
   it('closes the sync store only after the engine drain settles on unload', async () => {

@@ -29,6 +29,7 @@ export interface AccountSyncApi {
 export class AccountSync {
   private offAccount: (() => void) | null = null;
   private catchUpPromise: Promise<void> | null = null;
+  private primePromise: Promise<void> | null = null;
   private target = 0;
   private running = false;
   private generation = 0;
@@ -64,7 +65,10 @@ export class AccountSync {
     this.offAccount = null;
     if (this.retryTimer !== null) this.clock.clearTimeout(this.retryTimer);
     this.retryTimer = null;
-    await this.catchUpPromise?.catch(() => undefined);
+    await Promise.all([
+      this.catchUpPromise?.catch(() => undefined),
+      this.primePromise?.catch(() => undefined),
+    ]);
   }
 
   catchUp(): Promise<void> {
@@ -89,8 +93,17 @@ export class AccountSync {
   }
 
   /** Establishes a first-vault baseline before AddRootsModal chooses existing roots. */
-  async prime(): Promise<void> {
+  prime(): Promise<void> {
+    if (this.primePromise !== null) return this.primePromise;
     const generation = this.generation;
+    const tracked = this.runPrime(generation).finally(() => {
+      if (this.primePromise === tracked) this.primePromise = null;
+    });
+    this.primePromise = tracked;
+    return tracked;
+  }
+
+  private async runPrime(generation: number): Promise<void> {
     let cursor = await this.registry.accountCursor();
     this.checkpoint(generation);
     while (true) {

@@ -298,6 +298,7 @@ describe('SyncEngine multi-root core', () => {
     fixture.engine.setRootActions(actions);
 
     fixture.vault.emit({ type: 'delete', path: 'A', kind: 'folder' });
+    fixture.clock.advance(250);
     await delay(40);
     const stopped = fixture.engine.runtime(ROOT_A) === null;
     if (!stopped) removeCleanupEngine(fixture.engine);
@@ -313,25 +314,39 @@ describe('SyncEngine multi-root core', () => {
     expect(laterRouted).toBe(true);
   });
 
-  it.each([
-    ['child-first', 'leave'],
-    ['top-first', 'leave'],
-    ['child-first', 'move-back'],
-    ['top-first', 'move-back'],
-  ] as const)('%s top deletion sends no server delete before %s is decided', async (ordering, choice) => {
+  it.each(['leave', 'move-back'] as const)(
+    'child deletes in separate macrotasks send no server delete before %s is decided', async (choice) => {
     const fixture = await twoRootFixture({ roleA: 'editor' });
     await fixture.engine.startAll();
     const decision = deferred<string | null>();
     const prompted = deferred<void>();
-    const { actions } = actionFixture(fixture, async () => {
+    const prompt = vi.fn(async () => {
       prompted.resolve();
       return decision.promise;
     });
-    fixture.engine.setRootActions(actions);
+    const action = actionFixture(fixture, prompt);
+    fixture.engine.setRootActions(action.actions);
 
+    await fixture.vault.trash('A');
     const child = { type: 'delete', path: 'A/Note.md', kind: 'file' } as const;
+    const secondChild = { type: 'delete', path: 'A/Other.md', kind: 'file' } as const;
     const top = { type: 'delete', path: 'A', kind: 'folder' } as const;
-    for (const change of ordering === 'child-first' ? [child, top] : [top, child]) fixture.vault.emit(change);
+    fixture.vault.emit(child);
+    await tick();
+    fixture.clock.advance(75);
+    fixture.vault.emit(secondChild);
+    await tick();
+    fixture.clock.advance(150);
+    await tick();
+    expect(prompt).not.toHaveBeenCalled();
+    expect(vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_A && operations.some(({ type }) => type === 'delete'))).toBe(false);
+
+    fixture.vault.emit(top);
+    fixture.clock.advance(249);
+    await tick();
+    expect(action.api.leave).not.toHaveBeenCalled();
+    fixture.clock.advance(1);
     await prompted.promise;
     await delay(40);
     const leaked = vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
@@ -343,11 +358,31 @@ describe('SyncEngine multi-root core', () => {
     expect(leaked).toBe(false);
   });
 
-  it('deleting a child alone still sends its server delete', async () => {
+  it('child callbacks alone run top deletion when the root top is gone on disk', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    const { actions, api } = actionFixture(fixture, async () => null);
+    fixture.engine.setRootActions(actions);
+
+    await fixture.vault.trash('A');
+    fixture.vault.emit({ type: 'delete', path: 'A/Note.md', kind: 'file' });
+    fixture.clock.advance(250);
+    await vi.waitFor(() => expect(api.trashRoot).toHaveBeenCalledExactlyOnceWith(ROOT_A));
+
+    expect(vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_A && operations.some(({ type }) => type === 'delete'))).toBe(false);
+  });
+
+  it('deleting a child alone sends its server delete only after the quiet window', async () => {
     const fixture = await twoRootFixture({ roleA: 'editor' });
     await fixture.engine.startAll();
 
     fixture.vault.emit({ type: 'delete', path: 'A/Note.md', kind: 'file' });
+    fixture.clock.advance(249);
+    await tick();
+    expect(vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_A && operations.some(({ type }) => type === 'delete'))).toBe(false);
+    fixture.clock.advance(1);
 
     await waitFor(() => vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
       rootId === ROOT_A && operations.some(({ type }) => type === 'delete')),
@@ -366,7 +401,8 @@ describe('SyncEngine multi-root core', () => {
     await waitFor(() => first.api.putPlacement.mock.calls.length === 1, 'placement request was not attempted');
     await waitFor(() => fixture.engine.rootRecord(ROOT_A)?.path === 'C', 'local placement did not follow disk');
     expect(fixture.engine.rootForPath('C/Note.md')).toBe(fixture.engine.runtime(ROOT_A));
-    expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toEqual({ path: 'C', name: 'C' });
+    expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toMatchObject({ path: 'C', name: 'C' });
+    expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement?.intentId).toMatch(/^[0-9a-f]{32}$/);
 
     first.actions.stop();
     await fixture.engine.stop();
@@ -382,6 +418,37 @@ describe('SyncEngine multi-root core', () => {
     expect(restarted.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
     expect(first.api.putPlacement).toHaveBeenLastCalledWith(ROOT_A, 'C');
     expect(first.api.renameRoot).toHaveBeenCalledWith(ROOT_A, 'C');
+  });
+
+  it('a stale placement retry cannot clear a newer move intent', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    const remoteA = deferred<void>();
+    const remoteB = deferred<void>();
+    const action = actionFixture(fixture, async () => null);
+    action.api.putPlacement.mockImplementation(async (_rootId, path) => {
+      if (path === 'C') return remoteA.promise;
+      if (path === 'D') return remoteB.promise;
+    });
+    fixture.engine.setRootActions(action.actions);
+    await fixture.engine.stagePlacement(ROOT_A, 'C', 'C');
+
+    const retryingA = action.actions.retryPending();
+    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'C'));
+    const movingToB = action.actions.placementMoved(ROOT_A, 'D');
+    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'D'));
+
+    remoteA.resolve();
+    await retryingA;
+    expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toMatchObject({ path: 'D', name: 'D' });
+
+    remoteB.resolve();
+    await movingToB;
+    expect(action.api.putPlacement.mock.calls).toEqual(expect.arrayContaining([
+      [ROOT_A, 'C'],
+      [ROOT_A, 'D'],
+    ]));
+    expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
   });
 
   it('pins vault-top placement changes to the current path in both directions', async () => {
@@ -479,6 +546,7 @@ function engineFixture(options: FixtureOptions) {
   const deleted: string[] = [];
   const feedSockets: Socket[] = [];
   const docSockets: HocuspocusProviderWebsocket[] = [];
+  const clock = new FakeClock();
   const engine = new SyncEngine({
     api: options.api,
     registry: options.registry,
@@ -504,12 +572,12 @@ function engineFixture(options: FixtureOptions) {
       docSockets.push(socket);
       return socket;
     },
-    clock: new FakeClock(),
+    clock,
     createThumbnailRenderer: () => ({ render: async () => null }),
     ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });
   engines.push(engine);
-  return { engine, stores, deleted, feedSockets, docSockets,
+  return { engine, stores, deleted, feedSockets, docSockets, clock,
     idb: options.idb, registry: options.registry, vault: options.vault, api: options.api };
 }
 
@@ -638,7 +706,7 @@ function actionApiFixture(engineApi: SyncEngineApi) {
     createRoot: vi.fn(async (id: string, name: string, kind: 'folder' | 'file') => ({
       id, name, kind, role: 'owner' as const, ownerName: 'Me',
     })),
-    putPlacement: vi.fn(async () => undefined),
+    putPlacement: vi.fn(async (_rootId: string, _path: string): Promise<void> => undefined),
     renameRoot: vi.fn(async (id: string, name: string) => ({
       id, name, kind: 'folder' as const, role: 'owner' as const, ownerName: 'Me',
     })),
