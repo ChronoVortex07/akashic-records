@@ -22,6 +22,8 @@ const MODIFIED = '5'.repeat(32);
 const VERSION = '6'.repeat(32);
 const OPEN = '7'.repeat(32);
 const OFFLINE = '8'.repeat(32);
+const UNRELATED_FOLDER = '9'.repeat(32);
+const UNRELATED = 'a'.repeat(32);
 const SERVER_BYTES = 'server bytes';
 
 const managers: FileManager[] = [];
@@ -80,19 +82,22 @@ async function modeFixture() {
     'Folder/modified.bin': 'local change',
     'Folder/open.pdf': SERVER_BYTES,
     'Folder/Child/offline.bin': SERVER_BYTES,
+    'Other/other.bin': SERVER_BYTES,
   });
   const nodes = new Map<string, LocalNode>([
     [FOLDER, folder(FOLDER, null, 'Folder')],
     [NESTED, folder(NESTED, FOLDER, 'Folder/Child')],
+    [UNRELATED_FOLDER, folder(UNRELATED_FOLDER, null, 'Other')],
     [CLEAN, file(CLEAN, FOLDER, 'Folder/clean.bin', baseline)],
     [MODIFIED, file(MODIFIED, FOLDER, 'Folder/modified.bin', baseline)],
     [OPEN, file(OPEN, FOLDER, 'Folder/open.pdf', baseline)],
     [OFFLINE, file(OFFLINE, NESTED, 'Folder/Child/offline.bin', baseline)],
+    [UNRELATED, file(UNRELATED, UNRELATED_FOLDER, 'Other/other.bin', baseline)],
   ]);
   const store = await openLocalStore(`download-modes-${Math.random()}`, new IDBFactory());
   stores.push(store);
   await store.mutate({ putTreeNodes: [...nodes.values()] });
-  for (const nodeId of [CLEAN, MODIFIED, OPEN, OFFLINE]) {
+  for (const nodeId of [CLEAN, MODIFIED, OPEN, OFFLINE, UNRELATED]) {
     const node = nodes.get(nodeId)!;
     const stat = await vault.stat(node.path);
     await store.putFileState({
@@ -251,6 +256,37 @@ describe('download modes', () => {
     expect(await fixture.vault.readText('Folder/clean.bin')).toBe(SERVER_BYTES);
     expect((await fixture.store.fileStates()).find(({ nodeId }) => nodeId === CLEAN)?.status).toBe('synced');
     expect(await fixture.modes.downloadMode(ROOT, FOLDER)).toBe('available-offline');
+  });
+
+  it('an unrelated mode request during eviction revalidates and still replaces the file', async () => {
+    const fixture = await modeFixture();
+    await fixture.modes.setDownloadMode(ROOT, FOLDER, 'notes-downloaded');
+    const finalStatStarted = deferred<void>();
+    const releaseFinalStat = deferred<void>();
+    const stat = fixture.vault.stat.bind(fixture.vault);
+    let cleanStats = 0;
+    vi.spyOn(fixture.vault, 'stat').mockImplementation(async (path) => {
+      const result = await stat(path);
+      if (path === 'Folder/clean.bin' && ++cleanStats === 2) {
+        finalStatStarted.resolve();
+        await releaseFinalStat.promise;
+      }
+      return result;
+    });
+    const controller = new DownloadModeController(fixture.modes,
+      (rootId) => rootId === ROOT ? fixture.manager : null);
+
+    const eviction = fixture.manager.replaceWithPlaceholder(CLEAN);
+    await finalStatStarted.promise;
+    const modeChange = controller.applyModeChange(ROOT, UNRELATED_FOLDER, 'notes-downloaded');
+    releaseFinalStat.resolve();
+    await Promise.all([eviction, modeChange]);
+
+    expect((await fixture.vault.stat('Folder/clean.bin'))?.size).toBe(0);
+    expect((await fixture.store.fileStates()).find(({ nodeId }) => nodeId === CLEAN)?.status)
+      .toBe('placeholder');
+    expect((await fixture.vault.stat('Other/other.bin'))?.size).toBe(0);
+    expect(await fixture.modes.downloadMode(ROOT, UNRELATED_FOLDER)).toBe('notes-downloaded');
   });
 
   it('eviction reads and hashes once under the shared byte budget', async () => {

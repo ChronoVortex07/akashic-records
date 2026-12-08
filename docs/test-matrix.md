@@ -5,6 +5,22 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 9 fix round 3 (2026-12-08): the required eviction
+revalidation mutation was detected and restored. Treating a root-wide mode
+generation change as abandonment left folder A byte-bearing after an unrelated
+folder B mode write; restoring the serial-path retry made A repeat its complete
+mode, identity, pin, open, stat, and hash eligibility checks. The restored
+focused suite passed 251/251; the final plugin and live gates passed; no
+mutation remains. Evidence:
+`.claude/spool/1394-scripts-plugin-sh-filter-akashic-records.log` (mutation),
+`.claude/spool/1395-scripts-plugin-sh-filter-akashic-records.log` (focused),
+`.claude/spool/1396-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1397-scripts-e2e-sh.log` (live gate).
+
+| Task 9 fix round 3 mutation | Failing regression | Result |
+|---|---|---|
+| Abandon an eviction invalidated by a mode write instead of re-validating it on the serial path | `an unrelated mode request during eviction revalidates and still replaces the file` | 1 failed, 8 skipped: folder A's file retained 12 bytes instead of becoming a placeholder |
+
 Milestone 3R-1 Task 9 fix round 2 (2026-12-08): the required serialized
 download-mode-write mutation was detected and restored. Moving the registry
 write outside the per-root FileManager serial path let an eviction use its

@@ -262,49 +262,57 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     });
   }
 
-  replaceWithPlaceholder(nodeId: string): Promise<void> {
-    const downloadModeGeneration = this.downloadModeGeneration;
-    return this.run(async () => {
-      const node = this.node(nodeId);
-      const state = node === null ? undefined : this.states.get(nodeId);
-      const content = node === null ? null : contentOf(node);
-      if (node === null || content === null || state?.status !== 'synced' || state.pinned ||
-          state.sha256 === null || state.versionId === null || state.sha256 !== content.sha256 ||
-          state.versionId !== content.version_id || state.size !== content.size ||
-          await this.downloadMode(node) !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false)) return;
-      const before = await this.deps.adapter.stat(node.path);
-      if (before === null || before.size !== state.size) return;
-      const release = await this.deps.byteBudget.read(before.size);
-      let sha256: string;
-      try {
+  async replaceWithPlaceholder(nodeId: string): Promise<void> {
+    let revalidate: boolean;
+    do {
+      revalidate = false;
+      await this.run(async () => {
+        const downloadModeGeneration = this.downloadModeGeneration;
+        const node = this.node(nodeId);
+        const state = node === null ? undefined : this.states.get(nodeId);
+        const content = node === null ? null : contentOf(node);
+        if (node === null || content === null || state?.status !== 'synced' || state.pinned ||
+            state.sha256 === null || state.versionId === null || state.sha256 !== content.sha256 ||
+            state.versionId !== content.version_id || state.size !== content.size ||
+            await this.downloadMode(node) !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false)) return;
+        const before = await this.deps.adapter.stat(node.path);
+        if (before === null || before.size !== state.size) return;
+        const release = await this.deps.byteBudget.read(before.size);
+        let sha256: string;
+        try {
+          if (this.disposed) return;
+          const data = await this.deps.adapter.readBinary(node.path);
+          if (data.length !== before.size) return;
+          sha256 = await sha256Bytes(data);
+        } finally {
+          release();
+        }
+        const current = this.node(nodeId);
+        const mode = current === null ? null : await this.downloadMode(current);
+        const after = await this.deps.adapter.stat(node.path);
+        const finalNode = this.node(nodeId);
+        const finalState = finalNode === null ? undefined : this.states.get(nodeId);
         if (this.disposed) return;
-        const data = await this.deps.adapter.readBinary(node.path);
-        if (data.length !== before.size) return;
-        sha256 = await sha256Bytes(data);
-      } finally {
-        release();
-      }
-      const current = this.node(nodeId);
-      const mode = current === null ? null : await this.downloadMode(current);
-      const after = await this.deps.adapter.stat(node.path);
-      const finalNode = this.node(nodeId);
-      const finalState = finalNode === null ? undefined : this.states.get(nodeId);
-      if (this.disposed || downloadModeGeneration !== this.downloadModeGeneration ||
-          current !== node || finalNode !== current || finalNode.path !== node.path ||
-          !sameContent(contentOf(finalNode), content) || finalState?.status !== 'synced' || finalState.pinned ||
-          finalState.sha256 !== state.sha256 || finalState.versionId !== state.versionId ||
-          mode !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false) ||
-          after === null || !sameStat(before, after) || sha256 !== state.sha256) return;
-      this.placeholderDeletes.add(node.path);
-      try {
-        await this.mutate(() => this.deps.adapter.deleteFile(node.path));
-      } catch (error: unknown) {
-        if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
-        throw error;
-      }
-      const replacement = this.node(nodeId);
-      if (replacement !== null) await this.materializePlaceholder(replacement);
-    });
+        if (downloadModeGeneration !== this.downloadModeGeneration) {
+          revalidate = true;
+          return;
+        }
+        if (current !== node || finalNode !== current || finalNode.path !== node.path ||
+            !sameContent(contentOf(finalNode), content) || finalState?.status !== 'synced' || finalState.pinned ||
+            finalState.sha256 !== state.sha256 || finalState.versionId !== state.versionId ||
+            mode !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false) ||
+            after === null || !sameStat(before, after) || sha256 !== state.sha256) return;
+        this.placeholderDeletes.add(node.path);
+        try {
+          await this.mutate(() => this.deps.adapter.deleteFile(node.path));
+        } catch (error: unknown) {
+          if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
+          throw error;
+        }
+        const replacement = this.node(nodeId);
+        if (replacement !== null) await this.materializePlaceholder(replacement);
+      });
+    } while (revalidate && !this.disposed);
   }
 
   private observePlaceholderChange(change: LocalChange): void {
