@@ -301,3 +301,68 @@ describe('sync registry', () => {
     registry.close();
   });
 });
+
+
+it('P2b F13 isolates roots cursor preferences and deferred work by service and account', async () => {
+  const idb = new IDBFactory();
+  const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };
+  const first = await openRegistry(INSTALL_ID, idb, scope);
+  await first.putRoot(root);
+  await first.setAccountCursor(100);
+  await first.setAutoAdd(false);
+  await first.setStopped(ROOT_ID, true);
+  await first.deferVaultChanges([{ type: 'create', path: 'Projects/New.md', kind: 'file' }]);
+  first.close();
+  for (const other of [{ ...scope, userId: '6'.repeat(32) }, { ...scope, serviceUrl: 'https://elsewhere.test' }]) {
+    const registry = await openRegistry(INSTALL_ID, idb, other);
+    expect(await registry.roots()).toEqual([]);
+    expect(await registry.accountCursor()).toBe(0);
+    expect(await registry.autoAdd()).toBe(true);
+    expect(await registry.deferredVaultChanges()).toEqual([]);
+    expect(await registry.stopped(ROOT_ID)).toBe(false);
+    registry.close();
+  }
+  const restored = await openRegistry(INSTALL_ID, idb, { ...scope, serviceUrl: `${scope.serviceUrl}/` });
+  expect(await restored.roots()).toEqual([root]);
+  expect(await restored.accountCursor()).toBe(100);
+  expect(await restored.autoAdd()).toBe(false);
+  expect(await restored.stopped(ROOT_ID)).toBe(true);
+  expect(await restored.deferredVaultChanges()).toHaveLength(1);
+  restored.close();
+});
+
+
+it('P2b F13 imports only legacy bindings with proven scope and does not resurrect retired roots', async () => {
+  const idb = new IDBFactory();
+  const legacy = await seedLegacy(idb);
+  const old = await openRegistry(INSTALL_ID, idb);
+  await migrateLegacyBinding(old, legacy, INSTALL_ID, async () => undefined);
+  await old.setAccountCursor(100);
+  await old.setAutoAdd(false);
+  old.close(); legacy.close();
+  const wrong = await openRegistry(INSTALL_ID, idb, { serviceUrl: binding.serviceUrl, userId: '6'.repeat(32) });
+  expect(await wrong.roots()).toEqual([]);
+  wrong.close();
+  const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };
+  const own = await openRegistry(INSTALL_ID, idb, scope);
+  expect(await own.roots()).toHaveLength(1);
+  // The legacy cursor/preference carry no ownership proof; rescan instead of guessing.
+  expect(await own.accountCursor()).toBe(0);
+  expect(await own.autoAdd()).toBe(true);
+  await own.setStopped(ROOT_ID, true);
+  await own.deleteRoot(ROOT_ID);
+  own.close();
+  const again = await openRegistry(INSTALL_ID, idb, scope);
+  expect(await again.roots()).toEqual([]);
+  expect(await again.stopped(ROOT_ID)).toBe(true);
+  again.close();
+});
+
+it('P2b F11r preserves repeated arrivals separated by a rename', async () => {
+  const registry = await openRegistry(INSTALL_ID, new IDBFactory());
+  const first = { type: 'create' as const, path: 'New.md', kind: 'file' as const };
+  const rename = { type: 'rename' as const, oldPath: 'New.md', path: 'Fresh.md', kind: 'file' as const };
+  await registry.deferVaultChanges([first, rename, first]);
+  expect((await registry.deferredVaultChanges()).map(({ change }) => change)).toEqual([first, rename, first]);
+  registry.close();
+});

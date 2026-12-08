@@ -14,7 +14,10 @@ import type { WebSocketLike } from './feed';
 import { PlacedRootAdapter } from './placedAdapter';
 import { PlacementIndex } from './placements';
 import { isAlwaysLocal, pathKey } from './paths';
-import type { DownloadMode, PendingPlacement, Registry, RootRecord, RootState } from './registry';
+import {
+  accountScopeKey, serviceIdentity,
+  type DownloadMode, type PendingPlacement, type Registry, type RootRecord, type RootState,
+} from './registry';
 import type { RootInfo } from './rootsContract';
 import {
   RootRuntime,
@@ -121,9 +124,13 @@ export class SyncEngine {
   private readonly receipts = new MoveBackReceipts();
   private readonly pluginDeletes = new PluginDeleteReceipts();
   private readonly routedWork = new Map<Promise<void>, Parameters<typeof routeChange>[0]>();
+  private readonly arrivals = new Map<Parameters<typeof routeChange>[0], number>();
+  private arrivalSequence = 0;
+  private readonly routingArrivals = new Set<Parameters<typeof routeChange>[0]>();
   private replayGeneration = 0;
   private readonly held = new Map<string, HeldRoot>();
   private readonly records = new Map<string, RootRecord>();
+  private readonly fileNodes = new Map<string, { id: string; path: string }>();
   private readonly listeners = new Set<() => void>();
   private readonly nodeListeners = new Set<() => void>();
   private readonly awarenessListeners = new Set<(nodeId: string) => void>();
@@ -150,6 +157,10 @@ export class SyncEngine {
   private accountError: string | null = null;
 
   constructor(deps: SyncEngineDeps) {
+    if (deps.registry.scope !== undefined && (deps.serviceUrl === undefined || deps.userId === undefined ||
+      accountScopeKey(deps.registry.scope) !== accountScopeKey({ serviceUrl: deps.serviceUrl, userId: deps.userId }))) {
+      throw new Error('Registry belongs to another service or account');
+    }
     this.api = deps.api;
     this.registry = deps.registry;
     this.downloadModes = new DownloadModeController(this.registry,
@@ -177,7 +188,7 @@ export class SyncEngine {
     this.index = new PlacementIndex([], new Map(), this.adapter.configDir);
   }
 
-  async startAll(): Promise<void> {
+  async startAll(onReady?: () => void): Promise<void> {
     this.idleState = 'off';
     this.hostError = null;
     const records = await this.registry.roots();
@@ -186,7 +197,14 @@ export class SyncEngine {
     await this.refreshIndex();
     this.ensureVaultListener();
     const active = records.filter((record) => record.state === 'active');
-    const starts = await Promise.allSettled(active.map((record) => this.startRootRecord(record)));
+    const prepared = await Promise.allSettled(active.map((record) => this.prepareRootRecord(record)));
+    // All local records/runtimes exist before account removal can arrive. Root
+    // network startup runs independently, so a failed tree cannot block its removal.
+    const starting = prepared.map((result) => result.status === 'fulfilled'
+      ? result.value.held.runtime.start(result.value.binding) : Promise.reject(result.reason instanceof Error ? result.reason : new Error('Root preparation failed')));
+    const settled = Promise.allSettled(starting);
+    onReady?.();
+    const starts = await settled;
     void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
     this.emitStatus();
     if (active.length === 1 && starts[0]?.status === 'rejected') throw starts[0].reason;
@@ -220,10 +238,12 @@ export class SyncEngine {
     await this.refreshIndex();
     this.ensureVaultListener();
     await this.startRootRecord(record);
+    await this.registry.setStopped(record.rootId, false);
   }
 
   async stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void> {
     await this.changeTail;
+    if (mode === 'stop') await this.registry.setStopped(rootId, true);
     await this.stopRootNow(rootId, mode);
   }
 
@@ -282,7 +302,8 @@ export class SyncEngine {
     this.ensureVaultListener();
     const store = await this.storeFor(record);
     const binding = await this.bindingFor(record, store.store);
-    const held = this.createHeld(record, store.store, store.owned, binding.serviceUrl);
+    await this.seedFileNode(record, store.store);
+    const held = this.createHeld(record, store.store, store.owned, binding);
     const result = await held.runtime.bind(binding, plan, onProgress);
     if (result.committed) {
       held.record = { ...record, state: 'active' };
@@ -314,7 +335,8 @@ export class SyncEngine {
       kind: root.kind,
       role: root.role,
       ownerName: root.ownerName,
-      storeName: `${storePrefix}:${root.id}`,
+      storeName: `${storePrefix}:${this.serviceUrl === undefined || this.accountUserId === undefined ? ''
+        : `${accountScopeKey({ serviceUrl: this.serviceUrl, userId: this.accountUserId })}:`}${root.id}`,
       path,
       state,
     };
@@ -333,12 +355,14 @@ export class SyncEngine {
 
   async planRootBinding(record: RootRecord): Promise<BindingPlan> {
     const candidate = new Map(this.records).set(record.rootId, record);
+    const server = await this.api.getTree(record.rootId);
+    if (record.kind === 'file' && server.nodes.length === 1) {
+      const node = server.nodes[0]!;
+      this.fileNodes.set(record.rootId, { id: node.id, path: node.name });
+    }
     const index = await this.buildIndex(candidate);
     const adapter = new PlacedRootAdapter(this.adapter, record, index);
-    const [local, server] = await Promise.all([
-      inventoryLocalNotes(adapter),
-      this.api.getTree(record.rootId),
-    ]);
+    const local = await inventoryLocalNotes(adapter);
     return planBinding(local, server, adapter.configDir);
   }
 
@@ -545,7 +569,8 @@ export class SyncEngine {
     await this.refreshIndex();
     this.ensureVaultListener();
     const store = await this.storeFor(record);
-    const held = this.createHeld(record, store.store, store.owned, binding.serviceUrl);
+    await this.seedFileNode(record, store.store);
+    const held = this.createHeld(record, store.store, store.owned, binding);
     const result = await held.runtime.bind(binding, plan, onProgress, beforeApply, beforeCommit);
     if (result.committed) {
       held.record = { ...record, state: 'active' };
@@ -560,13 +585,14 @@ export class SyncEngine {
     this.idleState = 'signed-out';
     this.offVault?.();
     this.offVault = null;
-    const deferred = this.pendingChanges.filter((change) => change.type !== 'delete');
+    const deferred = [...this.arrivals.entries()].sort((a, b) => a[1] - b[1])
+      .map(([change]) => change).filter((change) => change.type !== 'delete');
     this.discardDeleteQuietWindow();
     await this.registry.deferVaultChanges(deferred);
     await this.changeTail;
     // Persist before Runtime.stop invalidates queued handlers. Do not await
     // document/transfer network waits: stop must still cancel those promptly.
-    await this.registry.deferVaultChanges([...this.routedWork.values()]);
+    this.arrivals.clear();
     const held = [...this.held.values()];
     await Promise.allSettled(held.map(async (entry) => {
       const retain = entry.record.storeName === this.legacyStoreName;
@@ -718,29 +744,39 @@ export class SyncEngine {
     await Promise.all([...this.held.values()].map(({ runtime }) => runtime.downloadAllFiles()));
   }
 
-  private async startRootRecord(
+  private async startRootRecord(record: RootRecord, bindingOverride?: Binding, storeOverride?: LocalStore): Promise<void> {
+    const { held, binding } = await this.prepareRootRecord(record, bindingOverride, storeOverride);
+    await held.runtime.start(binding);
+  }
+
+  private async prepareRootRecord(
     record: RootRecord,
     bindingOverride?: Binding,
     storeOverride?: LocalStore,
-  ): Promise<void> {
+  ): Promise<{ held: HeldRoot; binding: Binding }> {
     const existing = this.held.get(record.rootId);
     if (existing !== undefined) await this.removeHeldRoot(existing, false);
     const opened = storeOverride === undefined ? await this.storeFor(record)
       : { store: storeOverride, owned: false };
-    const binding = bindingOverride ?? await this.bindingFor(record, opened.store);
-    const held = this.createHeld(record, opened.store, opened.owned, binding.serviceUrl);
-    await held.runtime.start(binding);
+    try {
+      const binding = bindingOverride ?? await this.bindingFor(record, opened.store);
+      this.validateBinding(binding);
+      await this.seedFileNode(record, opened.store);
+      const held = this.createHeld(record, opened.store, opened.owned, binding);
+      return { held, binding };
+    } catch (error) { if (opened.owned) opened.store.close(); throw error; }
   }
 
   private createHeld(
     record: RootRecord,
     store: LocalStore,
     ownedStore: boolean,
-    serviceUrl: string,
+    binding: Binding,
   ): HeldRoot {
+    this.validateBinding(binding);
     const existing = this.held.get(record.rootId);
     if (existing !== undefined) throw new Error(`Root is already running: ${record.rootId}`);
-    const hub = this.ensureHub(serviceUrl);
+    const hub = this.ensureHub(this.serviceUrl ?? binding.serviceUrl);
     let held!: HeldRoot;
     const runtime = new RootRuntime({
       api: this.api,
@@ -751,6 +787,18 @@ export class SyncEngine {
         () => this.index,
         this.pluginDeletes,
       ),
+      ...(record.kind === 'file' ? { rescue: {
+        adapter: this.adapter,
+        reserve: async (path: string) => {
+          await this.registry.reserveLocalPath(path);
+          await this.refreshIndex();
+        },
+        preserve: (from: string, to: string) => {
+          const source = this.index.toVault(record.rootId, from);
+          this.receipts.record(source, to);
+          return this.adapter.rename(source, to);
+        },
+      } } : {}),
       feedHub: hub,
       byteBudget: this.byteBudget,
       transferLane: this.transferLane,
@@ -767,7 +815,7 @@ export class SyncEngine {
       isMobile: this.isMobile,
       mobileDownloadMb: this.mobileDownloadMb,
       onAccessLost: (rescueFolder) => {
-        const vaultFolder = rescueFolder === undefined ? undefined : this.toVault(record.rootId, rescueFolder);
+        const vaultFolder = rescueFolder === undefined ? undefined : record.kind === 'file' ? rescueFolder : this.toVault(record.rootId, rescueFolder);
         this.onAccessLost(vaultFolder);
         const current = this.held.get(record.rootId);
         if (current !== undefined && current.removal === null) {
@@ -777,7 +825,7 @@ export class SyncEngine {
           });
         }
       },
-      onRescueFolderReady: (path, nonce) => this.onRescueFolderReady(this.toVault(record.rootId, path), nonce),
+      onRescueFolderReady: (path, nonce) => this.onRescueFolderReady(record.kind === 'file' ? path : this.toVault(record.rootId, path), nonce),
     });
     held = {
       record,
@@ -786,6 +834,11 @@ export class SyncEngine {
       ownedStore,
       offStatus: runtime.subscribe(() => this.emitStatus()),
       offNodes: runtime.subscribeNodes(() => {
+        if (record.kind === 'file') {
+          const node = runtime.singleFileNode();
+          const previous = this.fileNodes.get(record.rootId);
+          if (node !== null && (previous === undefined || previous.id === node.id)) this.fileNodes.set(record.rootId, node);
+        }
         for (const listener of this.nodeListeners) listener();
       }),
       offAwareness: runtime.subscribeAwareness((nodeId) => {
@@ -820,6 +873,20 @@ export class SyncEngine {
     await this.refreshIndex();
   }
 
+  private async seedFileNode(record: RootRecord, store: LocalStore): Promise<void> {
+    if (record.kind !== 'file') return;
+    const cached = (await store.nodes()).filter((node) => node.parentId === null && node.kind !== 'folder');
+    if (cached.length === 1) {
+      this.fileNodes.set(record.rootId, { id: cached[0]!.id, path: cached[0]!.path });
+      return;
+    }
+    const server = await this.api.getTree(record.rootId);
+    if (server.nodes.length === 1) {
+      const node = server.nodes[0]!;
+      this.fileNodes.set(record.rootId, { id: node.id, path: node.name });
+    } else if (server.nodes.length > 1 || cached.length > 1) throw new Error('Invalid file-root node identity');
+  }
+
   private async storeFor(record: RootRecord): Promise<{ store: LocalStore; owned: boolean }> {
     return {
       store: await this.openStore(record.storeName),
@@ -831,10 +898,9 @@ export class SyncEngine {
     const saved = await store.getBinding() ?? await store.getPendingBinding();
     if (saved !== null) {
       if (saved.vaultId !== record.rootId) throw new Error('Root registry and local store disagree');
-      if (this.accountUserId !== undefined && saved.userId !== this.accountUserId) {
-        throw new Error('Root belongs to another account');
-      }
-      return { ...saved, vaultName: record.name, role: record.role, ownerName: record.ownerName };
+      this.validateBinding(saved);
+      return { ...saved, serviceUrl: this.serviceUrl ?? saved.serviceUrl,
+        vaultName: record.name, role: record.role, ownerName: record.ownerName };
     }
     if (this.serviceUrl === undefined || this.accountUserId === undefined) {
       throw new Error('Root local store has no binding');
@@ -850,7 +916,19 @@ export class SyncEngine {
     };
   }
 
+  private validateBinding(binding: Binding): void {
+    if (this.accountUserId !== undefined && binding.userId !== this.accountUserId) {
+      throw new Error('Root belongs to another account');
+    }
+    if (this.serviceUrl !== undefined && serviceIdentity(binding.serviceUrl) !== serviceIdentity(this.serviceUrl)) {
+      throw new Error('Root belongs to another service');
+    }
+  }
+
   private ensureHub(serviceUrl: string): FeedHub {
+    if (this.serviceUrl !== undefined && serviceIdentity(serviceUrl) !== serviceIdentity(this.serviceUrl)) {
+      throw new Error('Feed belongs to another service');
+    }
     if (this.hub !== null) {
       if (this.hubServiceUrl !== serviceIdentity(serviceUrl)) {
         throw new Error('All running roots must use the same sync service');
@@ -902,6 +980,7 @@ export class SyncEngine {
     if (this.offVault !== null) return;
     this.offVault = this.adapter.onChange((change) => {
       if (this.consumePluginDelete(change)) return;
+      this.arrivals.set(change, ++this.arrivalSequence);
       this.pendingChanges.push(change);
       if (change.type === 'delete' && this.index.resolve(change.path) !== null) {
         this.resetDeleteQuietWindow();
@@ -932,10 +1011,17 @@ export class SyncEngine {
         const deletedRoots = await this.deletedRoots(batch);
         for (const change of batch) {
           try {
-            if (change.type === 'delete' && deletedRoots.has(this.index.resolve(change.path)?.rootId ?? '')) continue;
+            if (change.type === 'delete' && deletedRoots.has(this.index.resolve(change.path)?.rootId ?? '')) {
+              this.arrivals.delete(change);
+              continue;
+            }
+            this.routingArrivals.add(change);
             await this.routeVaultChange(change);
+            if (![...this.routedWork.values()].includes(change)) this.arrivals.delete(change);
           } catch (error: unknown) {
             this.recordHostError(error);
+          } finally {
+            this.routingArrivals.delete(change);
           }
         }
       }
@@ -1009,6 +1095,10 @@ export class SyncEngine {
 
   private async routeVaultChange(change: Parameters<typeof routeChange>[0], waitForWork = false): Promise<void> {
     if (this.placementPending > 0) await this.placementTail;
+    if (change.type === 'rename' && this.receipts.consume(change.oldPath, change.path)) {
+      if (change.kind === 'folder') this.receipts.suppressDescendants(change.oldPath, change.path);
+      return;
+    }
     const routes = routeChange(change, this.index, this.receipts);
     if (change.type === 'rename' && this.index.hasBoundariesWithin(change.oldPath) &&
       !routes.some((route) => route.type === 'moveBack') &&
@@ -1052,7 +1142,10 @@ export class SyncEngine {
 
   private trackRoutedWork(work: Promise<void>, change: Parameters<typeof routeChange>[0]): void {
     this.routedWork.set(work, change);
-    void work.catch(() => undefined).finally(() => this.routedWork.delete(work));
+    void work.catch(() => undefined).finally(() => {
+      this.routedWork.delete(work);
+      if (!this.routingArrivals.has(change) && ![...this.routedWork.values()].includes(change)) this.arrivals.delete(change);
+    });
   }
 
   private async replayDeferredChanges(): Promise<void> {
@@ -1092,7 +1185,12 @@ export class SyncEngine {
     await Promise.all([...records.keys()].map(async (rootId) => {
       localItems.set(rootId, await this.registry.localItems(rootId));
     }));
-    return new PlacementIndex([...records.values()], localItems, this.adapter.configDir, await this.registry.localPaths());
+    return new PlacementIndex([...records.values()], localItems, this.adapter.configDir, await this.registry.localPaths(),
+      (rootId) => {
+        const node = this.fileNodes.get(rootId);
+        if (node === undefined) return null;
+        return { id: node.id, path: this.runtime(rootId)?.trackedPath(node.id) ?? node.path };
+      });
   }
 
   private translateStatus(rootId: string, status: SyncStatus): SyncStatus {
@@ -1220,11 +1318,6 @@ function feedHubUrl(serviceUrl: string): string {
   url.search = '';
   url.hash = '';
   return url.toString();
-}
-
-function serviceIdentity(serviceUrl: string): string {
-  const url = new URL(serviceUrl);
-  return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
 }
 
 function fileName(path: string): string {

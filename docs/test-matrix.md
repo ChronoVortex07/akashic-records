@@ -5,6 +5,66 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 final-review P2b (2026-12-09): fixed F12–F17 and residual
+F11r with 16 added regression cases. Service/account validation precedes runtime
+construction; persistent registries and new root stores use the same scope.
+Account reconciliation starts before root network startup completes and can
+rescue cached owner edits after offline removal. Device stop tombstones survive
+reset. Single-file paths follow node identity across either rename-feed order.
+File-root rescue uses a raw vault namespace with durable LR reservation and
+authored-rename receipts. Unload persists one arrival-ordered non-delete journal.
+The restored focused command passed **460/460**
+(`.claude/spool/1715-scripts-plugin-sh-filter-akashic-records.log`). The single
+required `ch run "scripts/plugin.sh check"` passed with **exit 0, 30.2 seconds**
+(`.claude/spool/1716-scripts-plugin-sh-check.log`): lint, production/test
+typechecks, **55 shared-package, 87 relay and 1,492 plugin tests**, builds,
+package and release checks. All 53 live tests remain for the controller's
+integration gate. All 13 final mutations were killed and restored. The early
+removal-gate mutation initially survived; an explicit pre-gate removal test
+was added and the final mutation failed. RED/GREEN commands, captured output,
+fixture corrections, changed files and handoff interfaces are recorded in
+`.superpowers/sdd/2026-12-07-3r1-akashic-folders/final-P2b-report.md`.
+Conservative migration concern: legacy cursor/auto-add metadata has no account
+ownership proof, so scoped migration uses defaults for those two values and
+imports roots only when their saved binding proves service/account ownership.
+
+| Final-review P2b mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| M1: bypass saved binding service validation | `P2b F12 rejects a different service before constructing a runtime or obtaining a feed bearer` | 1 failed, 1 passed; mismatch accepted (`1695-scripts-plugin-sh-filter-akashic-records.log`) |
+| M2: bypass saved binding account validation | F12 account case | 1 failed, 1 passed; mismatch accepted (`1696-scripts-plugin-sh-filter-akashic-records.log`) |
+| M3: collapse service/account registry namespace to one key | F13 direct registry, legacy migration and plugin account-switch cases | 3 failed; scope isolation lost (`1697-scripts-plugin-sh-filter-akashic-records.log`) |
+| M4: omit local-ready account startup callback | `P2b F14 failed owned-root startup still reconciles removal and rescues disk edits` | 1 failed, 1 passed; account cursor remained 0 (`1713-scripts-plugin-sh-filter-akashic-records.log`) |
+| M5: skip removal when no role gate has initialized | `P2b F14 rescues removal received before the local role gate initializes` | 1 failed, 1 passed; gate remained null (`1714-scripts-plugin-sh-filter-akashic-records.log`) |
+| M6: omit persistent Stop syncing tombstone | `P2b F15 stopped selections survive restart and account reset until explicitly added` | 1 failed; stopped root re-added (`1700-scripts-plugin-sh-filter-akashic-records.log`) |
+| M7: omit stopped-root check during account reset | Same F15 regression | 1 failed; stopped root re-added (`1701-scripts-plugin-sh-filter-akashic-records.log`) |
+| M8: translate file paths through root name instead of node identity | Both `P2b F16 file-root rename preserves node identity through edit and restart` feed orders | 2 failed; renamed file lost its node lookup (`1702-scripts-plugin-sh-filter-akashic-records.log`) |
+| M9: remove external file-root rescue namespace | F17 note, attachment and viewer cases | 3 failed (`1703-scripts-plugin-sh-filter-akashic-records.log`) |
+| M10: skip durable rescue reservation | Same three F17 cases | 3 failed; LR reservation absent (`1704-scripts-plugin-sh-filter-akashic-records.log`) |
+| M11: omit raw rescue-rename receipt | F17 viewer case with emitted rename callbacks | 1 failed, 2 passed; placement followed the rescue move (`1705-scripts-plugin-sh-filter-akashic-records.log`) |
+| M12: reverse deferred event arrival order | `P2b F11r journals routed unfinished work before later pending renames and follows the surviving path` | 1 failed; Fresh.md create absent (`1706-scripts-plugin-sh-filter-akashic-records.log`) |
+| M13: deduplicate equal deferred event payloads | `P2b F11r preserves repeated arrivals separated by a rename` | 1 failed; repeated arrival lost (`1711-scripts-plugin-sh-filter-akashic-records.log`) |
+
+Milestone 3R-1 final-review P1b F2r (2026-12-09): legacy
+`POST /v2/vaults` now selects the legacy name policy at the shared root-creation
+validator while retaining the single transactional `root.added` write and the
+original-name response on retries. The concurrent-repeat regression now wraps
+the route's actual `RootService.create_legacy_root` entry point and asserts that
+both requests entered its barrier. The initial focused RED was **2 failed**
+(`.claude/spool/1671-scripts-test-backend-sh-tests-test-api-s.log`): a `:` name
+returned 500, and the obsolete `TreeService` barrier had zero calls. The
+restored focused run passed **3/3**
+(`.claude/spool/1678-scripts-test-backend-sh-tests-test-api-s.log`). The single
+required full backend gate reached 100% with **1,983 passed / 1 unrelated
+failure** in the pre-existing 100 ms OIDC timing test
+(`.claude/spool/1679-scripts-test-backend-sh-q.log`); that exact test passed in
+isolation (`.claude/spool/1682-scripts-test-backend-sh-tests-test-auth-.log`).
+No F2r mutation remains.
+
+| Final-review P1b mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Reapply modern root-name validation to the legacy compatibility path | `test_legacy_create_vault_preserves_legacy_name_rules_and_single_event` | 1 failed: `Legacy: root` raised `ValueError` and returned 500 (`1673-scripts-test-backend-sh-tests-test-api-s.log`) |
+| Point the concurrency wrapper back at obsolete `TreeService.create_vault` | `test_concurrent_vault_repeats_return_one_created_and_one_existing` | 1 failed: the asserted barrier call count was 0 rather than 2 (`1674-scripts-test-backend-sh-tests-test-api-s.log`) |
+
 Milestone 3R-1 final-review P2a (2026-12-09): fixed F6–F11 with 13
 regression cases. Cleanup checks raw physical emptiness; plugin delete receipts
 are consumed at the engine listener before root-top classification; the registry

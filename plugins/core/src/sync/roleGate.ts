@@ -6,7 +6,14 @@ import { sha256Bytes } from './hash';
 import { classify } from './paths';
 import { isSharedBinding, type Binding, type LocalNode, type LocalStore } from './store';
 
+export interface RescueNamespace {
+  adapter: VaultAdapter;
+  reserve(path: string): Promise<void>;
+  preserve(from: string, to: string): Promise<void>;
+}
+
 interface RoleGateDeps {
+  rescue?: RescueNamespace;
   adapter: VaultAdapter;
   tree: { trackedNodes(): ReadonlyMap<string, LocalNode>; restore(node: LocalNode): Promise<void> };
   store: LocalStore;
@@ -184,6 +191,7 @@ export class RoleGate {
   setRole(role: VaultRole): void {
     if (this.binding === null) return;
     this.binding.role = role;
+    this.shared ||= isSharedBinding(this.binding);
     for (const listener of this.listeners) listener();
   }
   subscribe(listener: () => void): () => void {
@@ -192,6 +200,7 @@ export class RoleGate {
   }
   rescueFolder(): string { return this.binding?.rescueFolder ?? 'Unsynced changes'; }
   isRescuePath(path: string): boolean {
+    if (this.deps.rescue !== undefined) return false;
     return this.shared && (this.isRecordedRescuePath(path)
       || [...this.rescueEntries].some((entry) => within(path, entry.path)));
   }
@@ -309,8 +318,8 @@ export class RoleGate {
   rescue(path: string, bytes: Uint8Array | string): Promise<string> {
     return this.serializeRescue(async () => {
       const destination = await this.destination(path);
-      if (typeof bytes === 'string') await this.adapter.writeText(destination, bytes);
-      else await this.adapter.writeBinary(destination, bytes);
+      if (typeof bytes === 'string') await this.rescueAdapter.writeText(destination, bytes);
+      else await this.rescueAdapter.writeBinary(destination, bytes);
       this.notify(path);
       return destination;
     });
@@ -320,7 +329,8 @@ export class RoleGate {
   preserve(path: string): Promise<string> {
     return this.serializeRescue(async () => {
       const destination = await this.destination(path);
-      await this.adapter.rename(path, destination);
+      if (this.deps.rescue !== undefined) await this.deps.rescue.preserve(path, destination);
+      else await this.adapter.rename(path, destination);
       this.notify(path);
       return destination;
     });
@@ -377,8 +387,10 @@ export class RoleGate {
       else await this.deps.tree.restore(entry);
     }
   }
+  private get rescueAdapter(): VaultAdapter { return this.deps.rescue?.adapter ?? this.adapter; }
+
   private async rootNames(): Promise<string[]> {
-    const listing = await this.adapter.listPath('');
+    const listing = await this.rescueAdapter.listPath('');
     return [...listing.files, ...listing.folders,
       ...[...this.deps.tree.trackedNodes().values()].map((node) => node.path.split('/')[0]!)];
   }
@@ -392,28 +404,35 @@ export class RoleGate {
     const date = new Date(this.deps.clock.now());
     const pad = (value: number) => String(value).padStart(2, '0');
     const stamp = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}-${pad(date.getMinutes())}`;
-    const listing = await this.adapter.listPath(folder);
+    const listing = await this.rescueAdapter.listPath(folder);
     const occupied = new Set([...listing.files, ...listing.folders].map(nameKey));
     for (let ordinal = 1; ; ordinal++) {
       const candidate = `${folder}/${base} (${stamp})${ordinal === 1 ? '' : ` ${ordinal}`}${ext}`;
-      if (!occupied.has(nameKey(candidate)) && !await this.adapter.pathExists(candidate)) return candidate;
+      if (!occupied.has(nameKey(candidate)) && !await this.rescueAdapter.pathExists(candidate)) return candidate;
     }
   }
 
   /** Creates and marks a new rescue root; an occupied chosen root stays local-only but unrecorded. */
   private async ensureRescueFolder(): Promise<void> {
     const binding = this.binding;
-    if (binding === null || !this.shared || binding.rescueFolderNonce !== undefined) return;
+    if (binding === null) return;
+    if (binding.rescueFolder === undefined) {
+      binding.rescueFolder = chooseRescueFolder(await this.rootNames());
+      if (await this.deps.store.getBinding() !== null) await this.deps.store.setBinding({ ...binding });
+    }
+    // LR precedes directory creation and is renewed even for an existing rescue root.
+    await this.deps.rescue?.reserve(this.rescueFolder());
+    if (binding.rescueFolderNonce !== undefined) return;
     for (;;) {
-      const root = await this.adapter.listPath('');
+      const root = await this.rescueAdapter.listPath('');
       const folder = this.rescueFolder();
       const matches = [...root.files, ...root.folders].filter((entry) => nameKey(entry) === nameKey(folder));
       // The binding already excludes this root, but its existence does not prove who created it.
       // Never write a marker or durable adoption record into it retroactively.
       if (matches.length > 0) return;
       const nonce = newId();
-      if (!await this.adapter.createFolderExclusive(folder)) continue;
-      await this.adapter.writeText(`${folder}/${RESCUE_MARKER}`, nonce);
+      if (!await this.rescueAdapter.createFolderExclusive(folder)) continue;
+      await this.rescueAdapter.writeText(`${folder}/${RESCUE_MARKER}`, nonce);
       binding.rescueFolderNonce = nonce;
       if (await this.deps.store.getBinding() !== null) await this.deps.store.setBinding({ ...binding });
       this.deps.onRescueFolderReady?.(folder, nonce);

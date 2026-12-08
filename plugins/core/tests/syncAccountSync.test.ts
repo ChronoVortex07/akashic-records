@@ -260,6 +260,8 @@ function setup(
   let accountError: string | null = null;
   const registry: Registry = {
     close: vi.fn(),
+    stopped: vi.fn(async () => false),
+    setStopped: vi.fn(async () => undefined),
     roots: vi.fn(async () => [...records]),
     putRoot: vi.fn(async (next) => {
       const index = records.findIndex(({ rootId }) => rootId === next.rootId);

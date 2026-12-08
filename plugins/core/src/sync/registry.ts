@@ -3,7 +3,7 @@ import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-
 import { pathKey } from './paths';
 import type { LocalChange } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
-import type { Binding, LocalStore } from './store';
+import { openLocalStore, type Binding, type LocalStore } from './store';
 
 export const DATABASE_VERSION = 1;
 const ROOTS = 'roots';
@@ -13,6 +13,7 @@ const META = 'meta';
 const ROOT_ID = 'rootId';
 const ACCOUNT_CURSOR = 'accountCursor';
 const AUTO_ADD = 'autoAdd';
+const STOPPED_ROOTS = 'stoppedRoots';
 const LOCAL_PATHS = 'localPaths';
 const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
 const REGISTRY_PREFIX = 'akashic-records-vault:';
@@ -53,7 +54,27 @@ export interface DeferredVaultChange {
   change: LocalChange;
 }
 
+export interface AccountScope {
+  serviceUrl: string;
+  userId: string;
+}
+
+export function serviceIdentity(serviceUrl: string): string {
+  const url = new URL(serviceUrl);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('Invalid sync service URL');
+  }
+  return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
+}
+
+export function accountScopeKey(scope: AccountScope): string {
+  return encodeURIComponent(JSON.stringify([serviceIdentity(scope.serviceUrl), scope.userId]));
+}
+
 export interface Registry {
+  readonly scope?: AccountScope;
+  stopped(rootId: string): Promise<boolean>;
+  setStopped(rootId: string, stopped: boolean): Promise<void>;
   close(): void;
   roots(): Promise<RootRecord[]>;
   putRoot(record: RootRecord): Promise<void>;
@@ -110,7 +131,7 @@ interface MigrationRegistry extends Registry {
 }
 
 class IndexedDbRegistry implements Registry {
-  constructor(private readonly database: IDBDatabase) {}
+  constructor(private readonly database: IDBDatabase, readonly scope?: AccountScope) {}
 
   close(): void {
     this.database.close();
@@ -206,11 +227,9 @@ class IndexedDbRegistry implements Registry {
     const store = transaction.objectStore(META);
     const current = await requestResult(store.get(DEFERRED_VAULT_CHANGES)) as MetaRecord | undefined;
     const pending = (current?.value ?? []) as DeferredVaultChange[];
-    const existing = new Set(pending.map(({ change }) => JSON.stringify(change)));
     for (const change of changes) {
-      if (change.type === 'delete' || existing.has(JSON.stringify(change))) continue;
+      if (change.type === 'delete') continue;
       pending.push({ id: newId(), change });
-      existing.add(JSON.stringify(change));
     }
     store.put({ key: DEFERRED_VAULT_CHANGES, value: pending });
     await transactionDone(transaction);
@@ -308,6 +327,23 @@ class IndexedDbRegistry implements Registry {
     await transactionDone(transaction);
   }
 
+  async stopped(rootId: string): Promise<boolean> {
+    assertRootId(rootId);
+    return ((await this.readMeta(STOPPED_ROOTS) ?? []) as string[]).includes(rootId);
+  }
+
+  async setStopped(rootId: string, stopped: boolean): Promise<void> {
+    assertRootId(rootId);
+    const transaction = this.database.transaction(META, 'readwrite');
+    const store = transaction.objectStore(META);
+    const current = await requestResult(store.get(STOPPED_ROOTS)) as MetaRecord | undefined;
+    const ids = new Set((current?.value ?? []) as string[]);
+    if (stopped) ids.add(rootId);
+    else ids.delete(rootId);
+    store.put({ key: STOPPED_ROOTS, value: [...ids] });
+    await transactionDone(transaction);
+  }
+
   async accountCursor(): Promise<number> {
     const value = await this.readMeta(ACCOUNT_CURSOR);
     if (value === undefined) return 0;
@@ -358,8 +394,53 @@ class IndexedDbRegistry implements Registry {
   }
 }
 
-export async function openRegistry(installId: string, idb: IDBFactory): Promise<Registry> {
-  return new IndexedDbRegistry(await openDatabase(`${REGISTRY_PREFIX}${installId}`, idb));
+export async function openRegistry(installId: string, idb: IDBFactory, scope?: AccountScope): Promise<Registry> {
+  const name = `${REGISTRY_PREFIX}${installId}`;
+  const database = await openDatabase(scope === undefined ? name : `${name}:${accountScopeKey(scope)}`, idb);
+  try {
+    if (scope !== undefined) await importUnscoped(database, name, idb, scope);
+    return new IndexedDbRegistry(database, scope);
+  } catch (error) { database.close(); throw error; }
+}
+
+/** Unowned pre-scope metadata is never used as an account cursor or preference.
+ * Adopt only roots whose persisted binding proves both service and account. */
+async function importUnscoped(database: IDBDatabase, name: string, idb: IDBFactory, scope: AccountScope): Promise<void> {
+  const marker = 'unscopedImported';
+  const check = database.transaction(META, 'readonly');
+  const imported = await requestResult(check.objectStore(META).get(marker));
+  await transactionDone(check);
+  if (imported !== undefined) return;
+  const source = await openDatabase(name, idb);
+  try {
+    const read = source.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readonly');
+    const [roots, items, modes, meta] = await Promise.all([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META]
+      .map((store) => requestResult(read.objectStore(store).getAll())));
+    await transactionDone(read);
+    const owned: RootRecord[] = [];
+    for (const record of roots as RootRecord[]) {
+      const store = await openLocalStore(record.storeName, idb);
+      try {
+        const binding = await store.getBinding() ?? await store.getPendingBinding();
+        if (binding !== null && binding.userId === scope.userId &&
+          serviceIdentity(binding.serviceUrl) === serviceIdentity(scope.serviceUrl)) owned.push(record);
+      } finally { store.close(); }
+    }
+    const ids = new Set(owned.map(({ rootId }) => rootId));
+    const write = database.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readwrite');
+    for (const root of owned) write.objectStore(ROOTS).put(root);
+    for (const item of items as LocalItemRecord[]) if (ids.has(item.rootId)) write.objectStore(LOCAL_ITEMS).put(item);
+    for (const mode of modes as DownloadModeRecord[]) if (ids.has(mode.rootId)) write.objectStore(DOWNLOAD_MODES).put(mode);
+    // Reservations protect physical bytes even when their former root has gone.
+    const reservations = (meta as MetaRecord[]).find(({ key }) => key === LOCAL_PATHS);
+    if (reservations !== undefined) write.objectStore(META).put(reservations);
+    const deferred = (meta as MetaRecord[]).find(({ key }) => key === DEFERRED_VAULT_CHANGES);
+    if (deferred !== undefined) write.objectStore(META).put({ ...deferred,
+      value: (deferred.value as DeferredVaultChange[]).filter(({ change }) => owned.some(({ path, kind }) =>
+        kind === 'file' ? pathKey(path) === pathKey(change.path) : relativePath(change.path, path) !== null)) });
+    write.objectStore(META).put({ key: marker, value: true });
+    await transactionDone(write);
+  } finally { source.close(); }
 }
 
 export async function migrateLegacyBinding(

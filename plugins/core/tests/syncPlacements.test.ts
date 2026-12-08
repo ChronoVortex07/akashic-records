@@ -134,9 +134,9 @@ describe('placed root adapter', () => {
     expect(await adapter.listPath('')).toEqual({ files: ['Own.md'], folders: [] });
   });
 
-  it('file root maps its name to the placement path', async () => {
-    const record = root(FILE, 'Inbox/Placed.md', { kind: 'file', name: 'Original.md' });
-    const index = new PlacementIndex([record], new Map(), '.obsidian');
+  it('file root maps its node to the placement path independently of its display name', async () => {
+    const record = root(FILE, 'Inbox/Placed.md', { kind: 'file', name: 'Display.md' });
+    const index = new PlacementIndex([record], new Map(), '.obsidian', [], () => ({ id: FIRST, path: 'Original.md' }));
     const vault = new MemoryVault({ 'Inbox/Placed.md': 'text' });
     const adapter = new PlacedRootAdapter(vault, record, index);
 

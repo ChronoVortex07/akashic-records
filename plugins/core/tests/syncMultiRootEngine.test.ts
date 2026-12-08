@@ -51,6 +51,216 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+
+  it.each(['service', 'account'] as const)('P2b F12 rejects a different %s before constructing a runtime or obtaining a feed bearer', async (changed) => {
+    const fixture = await twoRootFixture();
+    const store = await openLocalStore('store-a', fixture.idb);
+    await store.setBinding({ ...rootBinding(ROOT_A, 'A'), ...(changed === 'service'
+      ? { serviceUrl: 'https://old-service.test/' } : { userId: '5'.repeat(32) }) });
+    store.close();
+    const token = vi.spyOn(fixture.api, 'getAccessToken');
+    const record = (await fixture.registry.roots())[0]!;
+    await expect(fixture.engine.startRoot(record)).rejects.toThrow(changed);
+    expect(fixture.engine.runtime(ROOT_A)).toBeNull();
+    expect(fixture.feedSockets).toHaveLength(0);
+    expect(token).not.toHaveBeenCalled();
+  });
+
+  it('P2b F14 failed owned-root startup still reconciles removal and rescues disk edits', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.registry.deleteRoot(ROOT_B);
+    await fixture.vault.writeText('A/Note.md', 'offline owner edit');
+    fixture.api.getTree = vi.fn(async () => { throw new SyncApiError('not_found', 'removed'); });
+    fixture.api.getFeed = vi.fn(async () => { throw new SyncApiError('not_found', 'removed'); });
+    const removal = deferred<void>();
+    const account = new AccountSync(fixture.engine, fixture.registry, {
+      getAccountFeed: async (after) => {
+        await removal.promise;
+        return { events: after === 0 ? [{ seq: 1, kind: 'root.removed',
+          rootId: ROOT_A, root: null, placement: null }] : [], cursor: 1, reset: false };
+      },
+      listRoots: async () => [], listPlacements: async () => [],
+    }, { onAccount: () => () => undefined }, new RootActionCoordinator(), fixture.clock);
+    let reconciliation: Promise<void> = Promise.resolve();
+    await expect(fixture.engine.startAll(() => { reconciliation = account.start(); })).rejects.toThrow('removed');
+    expect(fixture.engine.status().roots.get(ROOT_A)?.state).toBe('error');
+    removal.resolve();
+    await reconciliation;
+    expect(await fixture.registry.accountCursor()).toBe(1);
+    expect(fixture.engine.rootRecord(ROOT_A)).toBeNull();
+    const rescues = (await fixture.vault.list()).filter(({ path }) => path.includes('Unsynced changes/') && path.endsWith('.md'));
+    expect(await Promise.all(rescues.map(({ path }) => fixture.vault.readText(path)))).toContain('offline owner edit');
+    expect(await fixture.vault.pathExists('A/Note.md')).toBe(false);
+    await account.stop();
+  });
+
+  it('P2b F14 rescues removal received before the local role gate initializes', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.registry.deleteRoot(ROOT_B);
+    await fixture.vault.writeText('A/Note.md', 'early removal edit');
+    const people = deferred<{ people: []; invitations: null }>();
+    const entered = deferred<void>();
+    fixture.api.people = vi.fn(() => { entered.resolve(); return people.promise; });
+    const starting = fixture.engine.startAll();
+    await entered.promise;
+    const runtime = fixture.engine.runtime(ROOT_A)!;
+    expect(runtime.roleGate).toBeNull();
+    const removing = fixture.engine.stopRoot(ROOT_A, 'removed');
+    try {
+      await vi.waitFor(() => expect(runtime.roleGate).not.toBeNull());
+    } finally {
+      people.resolve({ people: [], invitations: null });
+      await starting;
+      await removing;
+    }
+    const rescues = (await fixture.vault.list()).filter(({ path }) => path.includes('Unsynced changes/') && path.endsWith('.md'));
+    expect(await Promise.all(rescues.map(({ path }) => fixture.vault.readText(path)))).toContain('early removal edit');
+    expect(fixture.engine.rootRecord(ROOT_A)).toBeNull();
+  });
+
+  it('P2b F15 stopped selections survive restart and account reset until explicitly added', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    await fixture.engine.stopRoot(ROOT_A, 'stop');
+    await fixture.engine.stop();
+    const restart = engineFixture(fixture);
+    await restart.engine.startAll();
+    let reset = true;
+    const account = new AccountSync(restart.engine, fixture.registry, {
+      getAccountFeed: async (after) => ({ events: [], cursor: Math.max(after, 10), reset }),
+      listRoots: async () => fixture.visibleRoots, listPlacements: async () => [],
+    }, { onAccount: () => () => undefined }, new RootActionCoordinator(), fixture.clock);
+    await account.catchUp();
+    expect(restart.engine.rootRecord(ROOT_A)).toBeNull();
+    expect(await fixture.vault.readText('A/Note.md')).toBe('alpha');
+    const { actions } = actionFixture(restart, async () => null);
+    await actions.addRoots([ROOT_A]);
+    expect(restart.engine.rootRecord(ROOT_A)).not.toBeNull();
+    reset = false;
+    await account.catchUp();
+  });
+
+  it.each(['account first', 'node first'] as const)('P2b F16 file-root rename preserves node identity through edit and restart (%s)', async (order) => {
+    const seededFileRoot = async () => {
+      const current = await fileRootFixture();
+      const store = await openLocalStore('store-a', current.idb);
+      const document = new Y.Doc();
+      document.getText('content').insert(0, 'alpha');
+      const update = Y.encodeStateAsUpdate(document);
+      await store.appendUpdate(NOTE_A, update);
+      await store.mutate({ putNodes: (await store.nodes()).map((node) => ({ ...node, diskBaseline: update })) });
+      document.destroy(); store.close();
+      return current;
+    };
+    const fixture = await seededFileRoot();
+    await fixture.engine.startAll();
+    const { actions, api } = actionFixture(fixture, async () => null);
+    fixture.engine.setRootActions(actions);
+    await fixture.vault.rename('Note.md', 'Fresh.md');
+    await actions.placementMoved(ROOT_A, 'Fresh.md');
+    expect(api.renameRoot).toHaveBeenCalledWith(ROOT_A, 'Fresh.md');
+    // The owner can edit before the node feed catches up with root metadata.
+    expect(await fixture.engine.nodeIdForPath('Fresh.md')).toBe(NOTE_A);
+    await fixture.engine.ingestDisk(NOTE_A, 'edit during rename');
+    await fixture.engine.stop();
+    // A second device receives the two independent feeds in either order.
+    const second = await seededFileRoot();
+    await second.engine.startAll();
+    const renamed = { ...second.nodes.get(ROOT_A)![0]!, name: 'Fresh.md', revision: 2 };
+    const accountRename = () => second.engine.updateRootFromAccount({ id: ROOT_A, name: 'Fresh.md',
+      kind: 'file', role: 'owner', ownerName: '' });
+    const nodeRename = async () => {
+      second.nodes.set(ROOT_A, [renamed]);
+      second.api.getFeed = vi.fn(async (id, after): Promise<FeedPage> => ({ events: id === ROOT_A && after < 1 ? [{ seq: 1,
+        kind: 'node.upsert', node_id: NOTE_A, node: renamed }] : [], last_seq: id === ROOT_A ? 1 : after, reset: false }));
+      await second.engine.onResume();
+    };
+    if (order === 'account first') { await accountRename(); await nodeRename(); }
+    else { await nodeRename(); await accountRename(); }
+    expect(await second.engine.nodeIdForPath('Fresh.md')).toBe(NOTE_A);
+    expect(await second.stores.get('store-a')!.nodes()).toContainEqual(expect.objectContaining({
+      id: NOTE_A, path: 'Fresh.md', name: 'Fresh.md', revision: 2,
+    }));
+    await second.vault.writeText('Fresh.md', 'second device edit');
+    await second.engine.ingestDisk(NOTE_A, 'second device edit');
+    const document = new Y.Doc();
+    for (const update of await second.stores.get('store-a')!.updates(NOTE_A)) Y.applyUpdate(document, update);
+    expect(document.getText('content').toString()).toBe('second device edit');
+    document.destroy();
+    await second.engine.stop();
+    const restart = engineFixture(second);
+    await restart.engine.startAll();
+    expect(await restart.engine.nodeIdForPath('Fresh.md')).toBe(NOTE_A);
+    expect(await second.vault.pathExists('Note.md')).toBe(false);
+    expect(await second.vault.readText('Fresh.md')).toBe('second device edit');
+  });
+
+  it.each(['note', 'file', 'viewer'] as const)('P2b F17 file-root %s rescue is vault-local and survives removal and restart', async (kind) => {
+    const fixture = await fileRootFixture(kind === 'viewer' ? 'viewer' : 'owner');
+    if (kind === 'file') {
+      fixture.nodes.set(ROOT_A, [nodeView(NOTE_A, 'Note.md', 'file')]);
+      const store = await openLocalStore('store-a', fixture.idb);
+      await store.mutate({ putNodes: [localNode(NOTE_A, 'Note.md', 'file', null, 5)] });
+      store.close();
+      fixture.engine.pauseTransfers();
+    }
+    await fixture.engine.startAll();
+    const rename = fixture.vault.rename.bind(fixture.vault);
+    vi.spyOn(fixture.vault, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to);
+      fixture.vault.emit({ type: 'rename', oldPath: from, path: to, kind: 'file' });
+    });
+    await fixture.vault.writeText('Note.md', 'private unsynced bytes');
+    if (kind === 'viewer') {
+      fixture.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
+      await vi.waitFor(async () => expect((await fixture.vault.list()).some(({ path }) =>
+        path.includes('Unsynced changes/') && path.endsWith('.md'))).toBe(true));
+    } else await fixture.engine.stopRoot(ROOT_A, 'removed');
+    const rescues = (await fixture.vault.list()).filter(({ path }) => path.includes('Unsynced changes/') && path.endsWith('.md'));
+    expect(rescues.length).toBeGreaterThan(0);
+    expect(await fixture.vault.readText(rescues[0]!.path)).toBe('private unsynced bytes');
+    expect(await fixture.registry.localPaths()).toContain(rescues[0]!.path.split('/')[0]);
+    if (kind === 'viewer') expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
+    else {
+      const restored = fixture.engine.createRootRecord({ id: ROOT_A, name: 'Note.md', kind: 'file',
+        role: 'owner', ownerName: '' }, 'Note.md');
+      await fixture.engine.startRoot(restored);
+      expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
+      expect(await fixture.engine.nodeIdForPath('Note.md')).toBe(NOTE_A);
+      expect(await fixture.vault.readText(rescues[0]!.path)).toBe('private unsynced bytes');
+    }
+    await fixture.engine.stop();
+    // A vault-top containing root must never adopt the external rescue namespace.
+    const remaining = (await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_B)!;
+    await fixture.registry.putRoot({ ...remaining, path: '' });
+    const restart = engineFixture(fixture);
+    await restart.engine.startAll();
+    expect(restart.engine.rootForPath(rescues[0]!.path)).toBeNull();
+    expect(await fixture.vault.readText(rescues[0]!.path)).toBe('private unsynced bytes');
+  });
+
+  it('P2b F11r journals routed unfinished work before later pending renames and follows the surviving path', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    const blocked = deferred<void>();
+    const handler = vi.spyOn(fixture.engine.runtime(ROOT_A)!, 'handleChange').mockReturnValue(blocked.promise);
+    await fixture.vault.writeText('A/New.md', 'new text');
+    fixture.vault.emit({ type: 'create', path: 'A/New.md', kind: 'file' });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalled());
+    fixture.vault.emit({ type: 'delete', path: 'A/Note.md', kind: 'file' });
+    await fixture.vault.rename('A/New.md', 'A/Fresh.md');
+    fixture.vault.emit({ type: 'rename', oldPath: 'A/New.md', path: 'A/Fresh.md', kind: 'file' });
+    await fixture.engine.stop();
+    handler.mockRestore();
+    blocked.resolve();
+    const restart = engineFixture(fixture);
+    await restart.engine.startAll();
+    await vi.waitFor(async () => expect(await fixture.registry.deferredVaultChanges()).toEqual([]));
+    expect(vi.mocked(fixture.api.applyOps).mock.calls.flatMap(([, ops]) => ops)
+      .some((op) => op.type === 'create' && op.name === 'Fresh.md')).toBe(true);
+    expect(await restart.engine.nodeIdForPath('A/Fresh.md')).not.toBeNull();
+  });
+
   it.each(['vault top', 'ordinary ancestor', 'account placement', 'account rename'] as const)(
     'P2a F7 rebases descendant placements and exclusions durably after %s moves', async (source) => {
       const fixture = await twoRootFixture();
@@ -1370,4 +1580,12 @@ async function waitForAsync(check: () => Promise<boolean>, message: string, time
     if (Date.now() >= deadline) throw new Error(message);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+async function fileRootFixture(role: RootRecord['role'] = 'owner') {
+  const fixture = await twoRootFixture({ roleA: role });
+  const record = (await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_A)!;
+  await fixture.registry.putRoot({ ...record, kind: 'file', name: 'Note.md', path: 'Note.md' });
+  await fixture.vault.rename('A/Note.md', 'Note.md');
+  return fixture;
 }

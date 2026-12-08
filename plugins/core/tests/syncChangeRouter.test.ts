@@ -175,10 +175,11 @@ describe('change router', () => {
     }]);
   });
 
-  it('a file-root modification routes with the root file name', () => {
+  it('a file-root modification routes with the file node path', () => {
     const record = { ...root(FIRST, 'Inbox/Placed.md', 'Original.md'), kind: 'file' as const };
     const vault = new MemoryVault({ 'Inbox/Placed.md': 'note' });
-    const { routes } = captureRoutes(vault, placementIndex([record]));
+    const { routes } = captureRoutes(vault, new PlacementIndex([record], new Map(), '.obsidian', [],
+      () => ({ id: SECOND, path: 'Original.md' })));
 
     vault.emit({ type: 'modify', path: 'Inbox/Placed.md', kind: 'file' });
 

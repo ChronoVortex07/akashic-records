@@ -95,6 +95,58 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it('P2b F14 starts account reconciliation while a root startup is still pending', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const signedIn = { kind: 'signed_in' as const, user: { ...USER, role: 'member' as const },
+      deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop' };
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue(signedIn);
+    Object.assign(plugin, { workspaceReady: true });
+    const pending = deferred<void>();
+    const started = vi.spyOn(SyncEngine.prototype, 'startAll').mockImplementation(async (ready) => {
+      ready?.();
+      await pending.promise;
+    });
+    const account = vi.spyOn(plugin as unknown as { startAccountServices(g: number): Promise<void> },
+      'startAccountServices').mockResolvedValue(undefined);
+    const transition = (plugin as unknown as { setSyncState(s: typeof signedIn): Promise<void> }).setSyncState(signedIn);
+    try {
+      await vi.waitFor(() => expect(started).toHaveBeenCalled());
+      await vi.waitFor(() => expect(account).toHaveBeenCalled());
+    } finally { pending.resolve(); await transition; plugin.onunload(); }
+  });
+
+  it('P2b F13 plugin account switches use only the selected service-account registry', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const signedIn = { kind: 'signed_in' as const, user: { ...USER, role: 'member' as const },
+      deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop' };
+    const state = vi.spyOn(plugin.sessions, 'getState').mockReturnValue(signedIn);
+    const observed: Array<{ cursor: number; auto: boolean; roots: string[] }> = [];
+    vi.spyOn(SyncEngine.prototype, 'startAll').mockImplementation(async () => {
+      observed.push({ cursor: await plugin.syncRegistry.accountCursor(), auto: await plugin.syncRegistry.autoAdd(),
+        roots: (await plugin.syncRegistry.roots()).map(({ rootId }) => rootId) });
+    });
+    const transition = (next: typeof signedIn) => (plugin as unknown as {
+      setSyncState(s: typeof signedIn): Promise<void> }).setSyncState(next);
+    await transition(signedIn);
+    await plugin.syncRegistry.setAccountCursor(100);
+    await plugin.syncRegistry.setAutoAdd(false);
+    await plugin.syncRegistry.putRoot({ rootId: 'a'.repeat(32), name: 'A', kind: 'folder', role: 'owner',
+      ownerName: '', path: 'A', storeName: 'scope-a', state: 'active' });
+    const second = { ...signedIn, user: { ...signedIn.user, id: '3'.repeat(32) } };
+    state.mockReturnValue(second);
+    await transition(second);
+    expect(observed.at(-1)).toEqual({ cursor: 0, auto: true, roots: [] });
+    state.mockReturnValue(signedIn);
+    await transition(signedIn);
+    expect(observed.at(-1)).toEqual({ cursor: 100, auto: false, roots: ['a'.repeat(32)] });
+    plugin.settings.serviceUrl = 'https://different.test/';
+    await transition(signedIn);
+    expect(observed.at(-1)).toEqual({ cursor: 0, auto: true, roots: [] });
+    plugin.onunload();
+  });
+
   it('requires root actions before restore and retries only the local add after the server commit', async () => {
     const { plugin } = setup();
     await plugin.onload();
@@ -1581,7 +1633,7 @@ describe('plugin account wiring', () => {
     expect(plugin.getSyncSectionState()).toEqual({ kind: 'unbound' });
   });
 
-  it('shows a pending setup from another account and service so it can be cancelled', async () => {
+  it('keeps another account and service pending setup private and preserves its journal', async () => {
     const store = await syncStore.openLocalStore(`akashic-records-sync:${INSTALL_ID}`, indexedDB);
     const pendingBinding: Binding = {
       serviceUrl: 'https://previous.example.test',
@@ -1604,7 +1656,9 @@ describe('plugin account wiring', () => {
 
     await plugin.onload();
 
-    expect(plugin.getSyncSectionState()).toEqual({ kind: 'pending', binding: pendingBinding });
+    expect(plugin.getSyncSectionState()).toEqual({ kind: 'unbound' });
+    expect(await plugin.syncStore.getPendingBinding()).toEqual(pendingBinding);
+    expect(await plugin.syncRegistry.roots()).toEqual([]);
   });
 
   it('closes tracked sync modals immediately on sign-out', async () => {

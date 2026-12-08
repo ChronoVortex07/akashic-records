@@ -161,7 +161,7 @@ export class AccountSync {
         this.checkpoint(generation);
         return;
       }
-      if (!await this.registry.autoAdd()) return;
+      if (!await this.registry.autoAdd() || await this.registry.stopped(event.rootId)) return;
       this.checkpoint(generation);
       await this.add(event.root, event.placement, generation);
       this.checkpoint(generation);
@@ -215,7 +215,7 @@ export class AccountSync {
     if (!await this.registry.autoAdd()) return;
     this.checkpoint(generation);
     for (const root of roots) {
-      if (this.engine.rootRecord(root.id) === null) {
+      if (this.engine.rootRecord(root.id) === null && !await this.registry.stopped(root.id)) {
         await this.add(root, paths.get(root.id) ?? null, generation);
         this.checkpoint(generation);
       }

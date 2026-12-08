@@ -432,6 +432,8 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
   const order: string[] = [];
   const memoryRegistry: Registry = {
     close: vi.fn(),
+    stopped: vi.fn(async () => false),
+    setStopped: vi.fn(async () => undefined),
     roots: vi.fn(async () => roots),
     putRoot: vi.fn(async (root) => {
       const index = roots.findIndex(({ rootId }) => rootId === root.rootId);

@@ -1556,6 +1556,13 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (previous !== null) await previous.stop();
     if (this.disposed || generation !== this.syncGeneration || state.kind !== 'signed_in') return;
 
+    const scopedRegistry = await openRegistry(this.installId, indexedDB, {
+      serviceUrl: this.settings.serviceUrl, userId: state.user.id,
+    });
+    if (this.disposed || generation !== this.syncGeneration) { scopedRegistry.close(); return; }
+    this.syncRegistry.close();
+    this.syncRegistry = scopedRegistry;
+
     const api = new SyncApi(
       obsidianTransport,
       this.sessions,
@@ -1679,14 +1686,16 @@ export default class AkashicRecordsPlugin extends Plugin {
       await engine.stop();
       return;
     }
-    await engine.startAll();
+    actions.start();
+    await engine.startAll(() => {
+      if (this.workspaceReady) void this.startAccountServices(generation);
+    }).catch(() => undefined);
     if (this.disposed || generation !== this.syncGeneration || this.syncEngine !== engine) {
       actions.stop();
       await engine.stop();
       return;
     }
-    actions.start();
-    if (this.workspaceReady) void this.startAccountServices(generation);
+
     if (
       binding !== null
       && binding.userId === state.user.id
@@ -1695,9 +1704,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.syncBinding = binding;
       await this.refreshSyncNoteCache(engine);
     }
-    // A setup from a previous service/account must remain visible so the user can
-    // cancel the local journal that would otherwise block every new binding.
-    if (binding === null && pendingBinding !== null) this.pendingSyncBinding = pendingBinding;
+    if (binding === null && pendingBinding !== null && pendingBinding.userId === state.user.id &&
+      serviceUrlIdentity(pendingBinding.serviceUrl) === serviceUrlIdentity(this.settings.serviceUrl)) {
+      this.pendingSyncBinding = pendingBinding;
+    }
     this.notifySyncUi();
     this.restartInvitationPolling();
   }

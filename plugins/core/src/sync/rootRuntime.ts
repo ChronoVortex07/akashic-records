@@ -27,7 +27,7 @@ import { isSharedBinding, type Binding, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
-import { RoleGate } from './roleGate';
+import { RoleGate, type RescueNamespace } from './roleGate';
 import { TreeSync, trashSyncedEntries, type TreeApi } from './tree';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
@@ -85,6 +85,7 @@ export interface OpenNotesSource {
 }
 
 export interface RootRuntimeDeps {
+  rescue?: RescueNamespace;
   /** Called once access is gone; `rescueFolder` is the vault's local-only rescue folder, which stays on disk. */
   onAccessLost?: (rescueFolder?: string) => void;
   /** Called only after the engine created a rescue root and wrote its nonce marker. */
@@ -193,6 +194,7 @@ export class RootRuntime {
   private stopFilesStart: (() => void) | null = null;
   private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
   private stopStorageRefresh: (() => void) | null = null;
+  private readonly rescue?: RescueNamespace;
   private readonly isMobile: boolean;
   private readonly mobileDownloadMb: () => number | null;
 
@@ -200,6 +202,7 @@ export class RootRuntime {
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
     this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
     this.api = deps.api;
+    this.rescue = deps.rescue;
     this.store = deps.store;
     this.adapter = new RoutedRootAdapter(deps.adapter);
     this.feedHub = deps.feedHub;
@@ -363,10 +366,21 @@ export class RootRuntime {
     return this.accessMonitor?.check(reason) ?? Promise.resolve('unchanged');
   }
 
-  loseAccess(mode: 'removed' | 'left'): Promise<void> {
-    const binding = this.binding;
-    const gate = this.roleGate;
-    if (binding === null || gate === null) return Promise.resolve();
+  async loseAccess(mode: 'removed' | 'left'): Promise<void> {
+    const binding = this.binding ?? await this.store.getBinding();
+    if (binding === null) return;
+    let gate = this.roleGate;
+    if (gate === null) {
+      const nodes = new Map((await this.store.nodes()).map((node) => [node.id, node]));
+      gate = new RoleGate({ adapter: this.adapter, store: this.store, clock: this.clock,
+        ...(this.rescue === undefined ? {} : { rescue: this.rescue }),
+        onRescueFolderReady: this.onRescueFolderReady,
+        notice: (message) => { new Notice(message); },
+        tree: { trackedNodes: () => nodes, restore: async () => { throw new Error('Removed root cannot restore'); } },
+      });
+      await gate.initialize(binding);
+      this.roleGate = gate;
+    }
     const message = mode === 'left' ? `You left ${binding.vaultName}`
       : `${binding.ownerName ?? 'The owner'} stopped sharing ${binding.vaultName} with you`;
     this.changeAccess(binding, gate, message);
@@ -376,6 +390,13 @@ export class RootRuntime {
   async containsNode(nodeId: string): Promise<boolean> {
     return this.tree?.trackedNodes().has(nodeId) ?? (await this.store.nodes()).some((node) => node.id === nodeId);
   }
+
+  singleFileNode(): { id: string; path: string } | null {
+    const nodes = [...(this.tree?.trackedNodes().values() ?? [])];
+    return nodes.length === 1 && nodes[0]!.kind !== 'folder' ? { id: nodes[0]!.id, path: nodes[0]!.path } : null;
+  }
+
+  trackedPath(nodeId: string): string | null { return this.tree?.trackedNodes().get(nodeId)?.path ?? null; }
 
   containsNodeNow(nodeId: string): boolean {
     return this.tree?.trackedNodes().has(nodeId) === true || this.docs !== null && this.docs.ydoc(nodeId) !== null;
@@ -659,7 +680,7 @@ export class RootRuntime {
   ): Promise<boolean> {
     let failure: { error: unknown } | null = null;
     try {
-      await monitor?.check('feed');
+      if (message === undefined) await monitor?.check('feed');
     } catch (error) {
       failure = { error };
     } finally {
@@ -866,6 +887,7 @@ export class RootRuntime {
       const nodes = () => treeReady ? tree.trackedNodes() : cachedNodes;
       const roleGate = new RoleGate({
         adapter: this.adapter, store: this.store, clock: this.clock,
+        ...(this.rescue === undefined ? {} : { rescue: this.rescue }),
         notice: (message) => { new Notice(message); },
         onRescueFolderReady: this.onRescueFolderReady,
         tree: { trackedNodes: nodes, restore: async (node) => {

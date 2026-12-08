@@ -27,6 +27,7 @@ export class PlacementIndex {
     localItems: LocalItemsByRoot,
     private readonly configDir: string,
     localPaths: readonly string[] = [],
+    private readonly fileNode: (rootId: string) => { id: string; path: string } | null = () => null,
   ) {
     this.localPaths = localPaths.map((path) => checkedPath(path, true));
     const occupied = new Set<string>();
@@ -60,8 +61,9 @@ export class PlacementIndex {
         item.length > parts.length && hasPrefix(vaultParts, item))) return null;
       if (record.kind === 'file') {
         if (!sameParts(vaultParts, parts)) continue;
-        if (placement.localItems.some((item) => sameParts([record.name], item))) return null;
-        return { rootId: record.rootId, rel: record.name };
+        const rel = this.fileNode(record.rootId)?.path ?? parts.at(-1)!;
+        if (placement.localItems.some((item) => sameParts([rel], item))) return null;
+        return { rootId: record.rootId, rel };
       }
       if (!hasPrefix(vaultParts, parts)) continue;
       const relParts = vaultParts.slice(parts.length);
@@ -76,8 +78,9 @@ export class PlacementIndex {
     if (placement === undefined) throw new Error(`Unknown root id: ${rootId}`);
     const relParts = checkedPath(rel, placement.record.kind === 'folder');
     if (placement.record.kind === 'file') {
-      if (relParts.length !== 1 || nameKey(relParts[0]!) !== nameKey(placement.record.name)) {
-        throw new Error('A file root path must be its root name');
+      const nodePath = this.fileNode(rootId)?.path ?? placement.parts.at(-1)!;
+      if (relParts.length !== 1 || nameKey(relParts[0]!) !== nameKey(nodePath)) {
+        throw new Error('A file root path must identify its single node');
       }
       return placement.record.path;
     }

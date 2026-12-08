@@ -1,3 +1,5 @@
+import { validateName } from '@akashic-records/sync-shared';
+
 import type {
   LocalChange,
   LocalDirectoryListing,
@@ -89,6 +91,12 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   rename(from: string, to: string): Promise<void> {
+    if (this.root().kind === 'file') {
+      this.requiredVaultPath(from);
+      if (validateName(to) !== null) throw new Error('A file root has only one node');
+      // FR: node.upsert changes the node name; account placement owns the disk top.
+      return Promise.resolve();
+    }
     return this.adapter.rename(this.requiredVaultPath(from), this.requiredVaultPath(to));
   }
 
