@@ -27,6 +27,9 @@ import { deferred, flush } from './helpers';
 const ROOT_A = 'a'.repeat(32);
 const ROOT_B = 'b'.repeat(32);
 const INVITATION = 'c'.repeat(32);
+type StubMenuStatic = {
+  shown: { items: Array<{ title: string; callback?: () => void }> } | null;
+};
 
 class TestUiState implements AkashicUiStateReader {
   generation = 1;
@@ -120,7 +123,7 @@ function button(rootEl: FakeEl, label: string): FakeEl {
 }
 
 function menuItem(label: string): { click(): void } {
-  const item = Menu.shown?.items.find(({ title }) => title === label);
+  const item = (Menu as unknown as StubMenuStatic).shown?.items.find(({ title }) => title === label);
   if (item === undefined) throw new Error(`Missing menu item: ${label}`);
   return { click: () => { item.callback?.(); } };
 }
@@ -128,7 +131,7 @@ function menuItem(label: string): { click(): void } {
 afterEach(() => {
   vi.restoreAllMocks();
   (Notice as unknown as { messages: string[] }).messages.length = 0;
-  Menu.shown = null;
+  (Menu as unknown as StubMenuStatic).shown = null;
 });
 
 describe('Akashic panel', () => {
