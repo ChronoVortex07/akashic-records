@@ -26,6 +26,7 @@ export const VERSION_RESTORE_NEEDS_EDIT = 'Restoring a version needs edit access
 export class HistoryModal extends Modal {
   private generation = 0;
   private readonly confirm: ConfirmAction;
+  private readonly context: { rootId: string; generation: number };
 
   constructor(
     app: App,
@@ -36,9 +37,14 @@ export class HistoryModal extends Modal {
     private readonly mode: 'note' | 'file' = 'note',
     /** Every role may read history; restoring a version needs `WRITE` (editor and above). */
     private readonly canRestore: () => boolean = () => true,
+    context: { rootId: string; generation: number } = { rootId: '', generation: 0 },
+    private readonly isContextCurrent: (
+      context: { rootId: string; generation: number },
+    ) => boolean = () => true,
   ) {
     super(app);
     this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
+    this.context = { ...context };
   }
 
   override onOpen(): void {
@@ -54,19 +60,22 @@ export class HistoryModal extends Modal {
   }
 
   private async load(generation: number): Promise<void> {
+    if (!this.contextCurrent()) return;
     try {
       if (this.mode === 'file') {
         if (this.api.listFileVersions === undefined) throw new Error('File history is unavailable');
         const response = await this.api.listFileVersions(this.nodeId);
-        if (generation !== this.generation) return;
+        if (generation !== this.generation || !this.contextCurrent()) return;
         this.renderFileVersions([...response.versions].sort(newestFileFirst), generation);
         return;
       }
       const response = await this.api.listVersions(this.nodeId);
-      if (generation !== this.generation) return;
+      if (generation !== this.generation || !this.contextCurrent()) return;
       this.renderVersions([...response.versions].sort(newestFirst), generation);
     } catch {
-      if (generation === this.generation) this.showError('Could not load version history. Try again.');
+      if (generation === this.generation && this.contextCurrent()) {
+        this.showError('Could not load version history. Try again.');
+      }
     }
   }
 
@@ -95,7 +104,7 @@ export class HistoryModal extends Modal {
           setting.setDesc(VERSION_RESTORE_NEEDS_EDIT);
           return;
         }
-        if (!this.isCurrent()) {
+        if (!this.isCurrent() || !this.contextCurrent()) {
           setting.setDesc('Sync changed. Open version history again.');
           return;
         }
@@ -106,9 +115,9 @@ export class HistoryModal extends Modal {
         button.setDisabled(true);
         try {
           await this.api.restoreFileVersion(this.nodeId, version.id);
-          if (generation === this.generation) this.close();
+          if (generation === this.generation && this.contextCurrent()) this.close();
         } catch {
-          if (generation === this.generation) {
+          if (generation === this.generation && this.contextCurrent()) {
             setting.setDesc('Could not restore this version. Try again.');
             button.setDisabled(false);
           }
@@ -138,12 +147,12 @@ export class HistoryModal extends Modal {
           previewSetting.setDesc('Loading version text…');
           try {
             const response = await this.api.getVersion(this.nodeId, version.id);
-            if (generation !== this.generation || selected !== version) return;
+            if (generation !== this.generation || selected !== version || !this.contextCurrent()) return;
             setPreview(response.text);
             previewSetting.setDesc(`${reasonLabel(version.reason)} · ${authorLabel(version)}`);
             setRestoreDisabled(false);
           } catch {
-            if (generation === this.generation && selected === version) {
+            if (generation === this.generation && selected === version && this.contextCurrent()) {
               previewSetting.setDesc('Could not load this version. Try again.');
             }
           }
@@ -152,8 +161,7 @@ export class HistoryModal extends Modal {
     const restorable = this.canRestore();
     if (!restorable) this.contentEl.createEl('p', { text: VERSION_RESTORE_NEEDS_EDIT });
     previewSetting = new Setting(this.contentEl)
-      .setName('Selected version')
-      .setDesc('Select a version above to preview its text.');
+      .setName('Selected version');
     previewSetting.addTextArea((text) => {
       text.inputEl.readOnly = true;
       text.inputEl.addClass('akashic-history-preview');
@@ -172,16 +180,16 @@ export class HistoryModal extends Modal {
           previewSetting.setDesc(VERSION_RESTORE_NEEDS_EDIT);
           return;
         }
-        if (!this.isCurrent()) {
+        if (!this.isCurrent() || !this.contextCurrent()) {
           previewSetting.setDesc('Sync changed. Open version history again.');
           return;
         }
         button.setDisabled(true);
         try {
           await this.api.restoreVersion(this.nodeId, version.id);
-          if (generation === this.generation) this.close();
+          if (generation === this.generation && this.contextCurrent()) this.close();
         } catch {
-          if (generation === this.generation) {
+          if (generation === this.generation && this.contextCurrent()) {
             previewSetting.setDesc('Could not restore this version. Try again.');
             button.setDisabled(false);
           }
@@ -193,6 +201,10 @@ export class HistoryModal extends Modal {
   private showError(message: string): void {
     this.contentEl.empty();
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
+  }
+
+  private contextCurrent(): boolean {
+    return this.isContextCurrent(this.context);
   }
 }
 

@@ -25,16 +25,22 @@ export const TRASH_RESTORE_NEEDS_MANAGER = 'Restoring from trash needs manager a
 export class TrashModal extends Modal {
   private generation = 0;
   private readonly confirm: ConfirmAction;
+  private readonly context: { rootId: string; generation: number };
 
   constructor(
     app: App,
     private readonly api: TrashApi,
-    private readonly vaultId: string,
+    rootId: string,
     confirm?: ConfirmAction,
     private readonly isCurrent: () => boolean = () => true,
+    generation = 0,
+    private readonly isContextCurrent: (
+      context: { rootId: string; generation: number },
+    ) => boolean = () => true,
   ) {
     super(app);
     this.confirm = confirm ?? ((message) => confirmAction(this.app, message));
+    this.context = { rootId, generation };
   }
 
   override onOpen(): void {
@@ -48,19 +54,20 @@ export class TrashModal extends Modal {
   }
 
   private async refresh(generation: number): Promise<void> {
+    if (!this.contextCurrent()) return;
     this.contentEl.setText('Loading trash…');
     try {
       // A shared vault is listed only with include=shared; its role there decides the actions.
       const [vaults, trash] = await Promise.all([
         this.api.listVaults({ includeShared: true }),
-        this.api.listTrash(this.vaultId),
+        this.api.listTrash(this.context.rootId),
       ]);
-      if (generation !== this.generation) return;
-      const role = vaults.vaults.find(({ id }) => id === this.vaultId)?.role;
+      if (generation !== this.generation || !this.contextCurrent()) return;
+      const role = vaults.vaults.find(({ id }) => id === this.context.rootId)?.role;
       // Every role reads trash; restoring needs RESTORE (manager, owner), emptying is owner-only.
       this.renderEntries(trash.entries, role === 'owner' || role === 'manager', role === 'owner', generation);
     } catch {
-      if (generation === this.generation) this.showError('Could not load trash. Try again.');
+      if (generation === this.generation && this.contextCurrent()) this.showError('Could not load trash. Try again.');
     }
   }
 
@@ -77,7 +84,7 @@ export class TrashModal extends Modal {
       row.addButton((button) => button.setButtonText('Restore').onClick(async () => {
         if (generation !== this.generation) return;
         errorEl.setText('');
-        if (!this.isCurrent()) {
+        if (!this.isCurrent() || !this.contextCurrent()) {
           errorEl.setText('Sync changed. Open trash again.');
           return;
         }
@@ -89,18 +96,18 @@ export class TrashModal extends Modal {
           parent_id: entry.original_parent_id,
         };
         try {
-          const response = await this.api.applyOps(this.vaultId, [operation]);
+          const response = await this.api.applyOps(this.context.rootId, [operation]);
           const result = response.results.find(({ op_id }) => op_id === operation.op_id);
           if (result?.status !== 'ok') {
-            if (generation === this.generation) {
+            if (generation === this.generation && this.contextCurrent()) {
               errorEl.setText(restoreFailureMessage(result?.status));
               button.setDisabled(false);
             }
             return;
           }
-          if (generation === this.generation) await this.refresh(generation);
+          if (generation === this.generation && this.contextCurrent()) await this.refresh(generation);
         } catch {
-          if (generation === this.generation) {
+          if (generation === this.generation && this.contextCurrent()) {
             errorEl.setText('Could not restore this item. Check your connection and try again.');
             button.setDisabled(false);
           }
@@ -110,21 +117,20 @@ export class TrashModal extends Modal {
     if (owner && entries.length > 0) {
       new Setting(this.contentEl)
         .setName('Empty trash')
-        .setDesc('Permanently delete every item in trash.')
         .addButton((button) => button.setButtonText('Empty trash').setWarning().onClick(async () => {
           if (!await this.confirm(`Permanently delete ${entries.length} items? This cannot be undone.`)) return;
           if (generation !== this.generation) return;
           errorEl.setText('');
-          if (!this.isCurrent()) {
+          if (!this.isCurrent() || !this.contextCurrent()) {
             errorEl.setText('Sync changed. Open trash again.');
             return;
           }
           button.setDisabled(true);
           try {
-            await this.api.emptyTrash(this.vaultId);
-            if (generation === this.generation) await this.refresh(generation);
+            await this.api.emptyTrash(this.context.rootId);
+            if (generation === this.generation && this.contextCurrent()) await this.refresh(generation);
           } catch {
-            if (generation === this.generation) {
+            if (generation === this.generation && this.contextCurrent()) {
               errorEl.setText('Could not empty trash. Check your connection and try again.');
               button.setDisabled(false);
             }
@@ -136,6 +142,10 @@ export class TrashModal extends Modal {
   private showError(message: string): void {
     this.contentEl.empty();
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
+  }
+
+  private contextCurrent(): boolean {
+    return this.isContextCurrent(this.context);
   }
 }
 

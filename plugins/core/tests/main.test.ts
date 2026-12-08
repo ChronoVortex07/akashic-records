@@ -1617,7 +1617,7 @@ describe('plugin account wiring', () => {
     expect(syncModals).toHaveLength(0);
   });
 
-  it('opens version history for the active tracked note or file', async () => {
+  it('opens version history for the active held-root item', async () => {
     const { plugin, setActiveFile } = setup();
     await plugin.onload();
     const command = (plugin as unknown as {
@@ -1628,25 +1628,33 @@ describe('plugin account wiring', () => {
     }).commands.find(({ id }) => id === 'show-version-history')!;
     const openHistory = vi.fn();
     (plugin as unknown as { openHistoryModal: typeof openHistory }).openHistoryModal = openHistory;
+    const generation = (plugin as unknown as { syncGeneration: number }).syncGeneration;
+    vi.spyOn(plugin as unknown as {
+      rootMenuContext(path: string): unknown;
+    }, 'rootMenuContext').mockReturnValue({
+      rootId: 'a'.repeat(32), rootPath: '', path: 'scan.pdf', rel: 'scan.pdf',
+      role: 'owner', generation,
+    });
+    plugin.syncEngine = {
+      nodeIdForPath: async () => '3'.repeat(32),
+    } as unknown as SyncEngine;
 
     setActiveFile({ path: 'scan.pdf' });
-    expect(command.checkCallback?.(true)).toBe(false);
-    (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
-      .set('scan.pdf', '33333333333333333333333333333333');
-    (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add('scan.pdf');
     expect(command.checkCallback?.(true)).toBe(true);
     expect(command.checkCallback?.(false)).toBe(true);
-    expect(openHistory).toHaveBeenCalledExactlyOnceWith('33333333333333333333333333333333', 'file');
+    await flush();
+    expect(openHistory).toHaveBeenCalledExactlyOnceWith(
+      'a'.repeat(32), '3'.repeat(32), 'file', generation,
+    );
 
     setActiveFile({ path: 'Note.md' });
-    (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
-      .set('Note.md', '44444444444444444444444444444444');
     expect(command.checkCallback?.(true)).toBe(true);
     setActiveFile(null);
     expect(command.checkCallback?.(true)).toBe(false);
+    plugin.syncEngine = null;
   });
 
-  it('the file menu offers version history only for tracked files', async () => {
+  it('the file menu offers the two local-item actions without consulting legacy tracking', async () => {
     const { plugin, workspaceHandlers } = setup();
     await plugin.onload();
     const callback = workspaceHandlers.get('file-menu');
@@ -1672,15 +1680,16 @@ describe('plugin account wiring', () => {
     };
 
     callback?.(menu, { path: 'untracked.pdf' }, 'file-explorer');
-    expect(items).toEqual([]);
+    expect(items.map(({ title }) => title)).toEqual(['Make it an Akashic folder', 'Share…']);
+    items.length = 0;
     (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
       .set('tracked.pdf', '33333333333333333333333333333333');
     (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add('tracked.pdf');
     callback?.(menu, { path: 'tracked.pdf' }, 'file-explorer');
-    expect(items.map(({ title }) => title)).toEqual(['Show version history']);
+    expect(items.map(({ title }) => title)).toEqual(['Make it an Akashic folder', 'Share…']);
   });
 
-  it('the file menu offers Download, history, and a disabled state explanation', async () => {
+  it('the file menu does not expose an internal transfer state as helper text', async () => {
     const { plugin, workspaceHandlers } = setup();
     await plugin.onload();
     const path = 'manual.pdf';
@@ -1715,14 +1724,9 @@ describe('plugin account wiring', () => {
 
     workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
     expect(records.map(({ title, disabled }) => ({ title, disabled }))).toEqual([
-      { title: 'Download', disabled: false },
-      { title: 'Show version history', disabled: false },
-      { title: 'Not downloaded', disabled: true },
+      { title: 'Make it an Akashic folder', disabled: false },
+      { title: 'Share…', disabled: false },
     ]);
-
-    records[0]?.click();
-    await flush();
-    expect(downloadFile).toHaveBeenCalledExactlyOnceWith(nodeId);
 
     for (const [badge, detail] of [
       ['transferring', 'Uploading — 25%'],
@@ -1737,14 +1741,17 @@ describe('plugin account wiring', () => {
       } as unknown as SyncEngine;
       workspaceHandlers.get('file-menu')?.(menu, { path: 'other.pdf' }, 'file-explorer');
       expect(records.map(({ title, disabled }) => ({ title, disabled }))).toEqual([
-        { title: detail, disabled: true },
+        { title: 'Make it an Akashic folder', disabled: false },
+        { title: 'Share…', disabled: false },
       ]);
+      expect(records.some(({ title }) => title === detail)).toBe(false);
     }
+    expect(downloadFile).not.toHaveBeenCalled();
     plugin.syncEngine = null;
   });
 
   it('refreshes tracked file paths after remote rename and delete notifications', async () => {
-    const { plugin, secrets, setActiveFile } = setup();
+    const { app, plugin, secrets, setActiveFile } = setup();
     secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
       v: 1,
       base_url: BASE,
@@ -1759,9 +1766,6 @@ describe('plugin account wiring', () => {
       return () => undefined;
     });
     await plugin.onload();
-    const command = (plugin as unknown as {
-      commands: Array<{ id: string; checkCallback?: (checking: boolean) => boolean }>;
-    }).commands.find(({ id }) => id === 'show-version-history')!;
     const tracked: LocalNode = {
       id: '33333333333333333333333333333333',
       parentId: null,
@@ -1780,7 +1784,6 @@ describe('plugin account wiring', () => {
       expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['scan.pdf']));
     });
     setActiveFile({ path: 'scan.pdf' });
-    expect(command.checkCallback?.(true)).toBe(true);
 
     await plugin.syncStore.mutate({
       putTreeNodes: [{ ...tracked, name: 'renamed.pdf', path: 'renamed.pdf', revision: 2 }],
@@ -1789,16 +1792,14 @@ describe('plugin account wiring', () => {
     await vi.waitFor(() => {
       expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set(['renamed.pdf']));
     });
-    expect(command.checkCallback?.(true)).toBe(false);
     setActiveFile({ path: 'renamed.pdf' });
-    expect(command.checkCallback?.(true)).toBe(true);
 
     await plugin.syncStore.mutate({ deleteNodeIds: [tracked.id] });
     nodesChanged();
     await vi.waitFor(() => {
       expect((plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths).toEqual(new Set());
     });
-    expect(command.checkCallback?.(true)).toBe(false);
+    expect(app.workspace.getActiveFile()).toEqual({ path: 'renamed.pdf' });
   });
 
   it('opens the install-scoped sync store and wires editor, resume and unload lifecycles', async () => {
@@ -1926,6 +1927,47 @@ describe('plugin account wiring', () => {
     expect(setCursor).not.toHaveBeenCalled();
     expect(await plugin.syncRegistry.accountCursor()).toBe(0);
     plugin.onunload();
+  });
+
+  it('shows one update-required notice per root', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const rootId = 'a'.repeat(32);
+    const syncStatus = {
+      state: 'error' as const,
+      queued: 0,
+      notSynced: [],
+      pendingDocumentUpdates: 0,
+      documentFailures: [],
+      files: {
+        transfer: null,
+        queued: 0,
+        placeholders: [],
+        incoming: [],
+        tooLarge: [],
+        storage: null,
+        quotaBlocked: null,
+        maxFileBytes: 268_435_456,
+      },
+      filesSummary: null,
+      lastError: 'Update Akashic Records',
+    };
+    const engine = {
+      rootRecord: () => ({ rootId, name: 'Research', kind: 'folder', role: 'owner', ownerName: 'Alex',
+        storeName: `test:${rootId}`, path: 'Research', state: 'active' }),
+    } as unknown as SyncEngine;
+    plugin.syncEngine = engine;
+    const show = (plugin as unknown as {
+      showUpdateRequiredNotices(engine: SyncEngine, status: unknown): void;
+    }).showUpdateRequiredNotices.bind(plugin);
+
+    show(engine, { aggregate: syncStatus, roots: new Map([[rootId, syncStatus]]) });
+    show(engine, { aggregate: syncStatus, roots: new Map([[rootId, syncStatus]]) });
+
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Update Akashic Records to open ‘Research’.',
+    ]);
+    plugin.syncEngine = null;
   });
 
   it('closes the sync store only after the engine drain settles on unload', async () => {

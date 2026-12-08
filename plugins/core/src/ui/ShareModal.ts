@@ -20,14 +20,18 @@ export class ShareModal extends Modal {
   private error = '';
   /** The outcome of the last sharing change, or its progress while it runs. */
   private status = '';
+  private readonly context: { rootId: string; generation: number };
 
   constructor(
     app: App,
     private readonly api: ShareApi,
-    private readonly vaultId: string,
-    private readonly vaultName: string,
+    rootId: string,
+    private readonly rootName: string,
+    generation = 0,
+    private readonly isContextCurrent: (context: { rootId: string; generation: number }) => boolean = () => true,
   ) {
     super(app);
+    this.context = { rootId, generation };
   }
 
   override onOpen(): void {
@@ -37,7 +41,7 @@ export class ShareModal extends Modal {
     this.error = '';
     this.status = '';
     const generation = ++this.generation;
-    this.setTitle(`Share ${this.vaultName}`);
+    this.setTitle(`Share ${this.rootName}`);
     this.contentEl.setText('Loading people with access…');
     void this.refresh(generation);
   }
@@ -49,7 +53,7 @@ export class ShareModal extends Modal {
   }
 
   private current(generation: number): boolean {
-    return this.active && generation === this.generation;
+    return this.active && generation === this.generation && this.isContextCurrent(this.context);
   }
 
   private async refresh(generation: number): Promise<void> {
@@ -66,7 +70,7 @@ export class ShareModal extends Modal {
   /** Loads the people list into `view`; false when the request failed. */
   private async load(generation: number): Promise<boolean> {
     try {
-      const view = await this.api.people(this.vaultId);
+      const view = await this.api.people(this.context.rootId);
       if (this.current(generation)) this.view = view;
       return true;
     } catch {
@@ -80,7 +84,6 @@ export class ShareModal extends Modal {
     if (this.status !== '') this.contentEl.createDiv({ cls: 'akashic-sync-progress', text: this.status });
     const invite = new Setting(this.contentEl)
       .setName('Invite someone')
-      .setDesc('Enter the exact email address for the person you want to invite.')
       .addText((text) => {
         // The address gets a full-width row of its own (styles.css), so it stays readable on narrow modals.
         text.inputEl.addClass('akashic-share-email');
@@ -103,15 +106,11 @@ export class ShareModal extends Modal {
           return;
         }
         await this.act(generation, async () => {
-          await this.api.invite(this.vaultId, email, this.role);
+          await this.api.invite(this.context.rootId, email, this.role);
           this.email = '';
         }, 'Invitation sent.');
       }));
     invite.settingEl.addClass('akashic-share-invite');
-
-    this.contentEl.createEl('p', {
-      text: "Copies already on someone's device can't be recalled.",
-    });
 
     for (const person of view.people) {
       const email = person.email === null ? '' : ` · ${person.email}`;
@@ -125,7 +124,7 @@ export class ShareModal extends Modal {
           if (!isShareRole(value) || value === person.role) return;
           await this.act(
             generation,
-            () => this.api.setRole(this.vaultId, person.userId, value),
+            () => this.api.setRole(this.context.rootId, person.userId, value),
             `${person.displayName} is now ${withArticle(value)}.`,
           );
         });
@@ -133,7 +132,7 @@ export class ShareModal extends Modal {
       row.addButton((button) => button.setButtonText('Remove').setWarning().setDisabled(this.busy)
         .onClick(() => this.act(
           generation,
-          () => this.api.removePerson(this.vaultId, person.userId),
+          () => this.api.removePerson(this.context.rootId, person.userId),
           `Removed ${person.displayName}.`,
         )));
     }
@@ -148,7 +147,7 @@ export class ShareModal extends Modal {
       row.addButton((button) => button.setButtonText('Withdraw').setWarning().setDisabled(this.busy)
         .onClick(() => this.act(
           generation,
-          () => this.api.withdrawInvitation(this.vaultId, invitation.id),
+          () => this.api.withdrawInvitation(this.context.rootId, invitation.id),
           'Invitation withdrawn.',
         )));
     }

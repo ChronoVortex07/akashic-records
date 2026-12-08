@@ -74,6 +74,38 @@ afterEach(() => {
 });
 
 describe('share modal', () => {
+  it('drops a people response for a captured root generation after the account changes', async () => {
+    const response = deferred<PeopleViewStub>();
+    const api: ShareApiStub = {
+      people: vi.fn(() => response.promise),
+      invite: vi.fn(),
+      withdrawInvitation: vi.fn(),
+      setRole: vi.fn(),
+      removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    let generation = 4;
+    const modal = new ShareModal(
+      {} as App,
+      api,
+      VAULT_ID,
+      'Research',
+      generation,
+      (context) => context.rootId === VAULT_ID && context.generation === generation,
+    );
+    modal.open();
+
+    generation++;
+    response.resolve({
+      people: [{ userId: USER_ID, displayName: 'Alex', role: 'owner', email: 'alex@example.com' }],
+      invitations: [],
+    });
+    await flush();
+
+    expect(api.people).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
+    expect(rowsOf(modal)).toHaveLength(0);
+    expect(textOf(modal)).not.toContain('Alex');
+  });
+
   it('invites and shows the waiting row', async () => {
     let invitations: Array<{
       id: string;
@@ -114,7 +146,7 @@ describe('share modal', () => {
     expect(rows.find((row) => row.nameEl.text === 'friend@example.com')?.descEl.textContent)
       .toContain('Waiting · editor');
     expect((modal.contentEl as unknown as FakeEl).textContent)
-      .toContain("Copies already on someone's device can't be recalled.");
+      .not.toContain("Copies already on someone's device can't be recalled.");
   });
 
   it('gives the email field its own full-width row above the role picker and Invite button', async () => {
@@ -341,7 +373,24 @@ describe('share modal', () => {
       role: 'viewer', ownerName: 'Owner',
     };
     Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: binding });
-    plugin.syncEngine = { badgeFor: () => null } as unknown as SyncEngine;
+    const root = {
+      rootId: VAULT_ID,
+      name: 'Research',
+      kind: 'folder' as const,
+      role: 'viewer' as const,
+      ownerName: 'Owner',
+      storeName: `test:${VAULT_ID}`,
+      path: '',
+      state: 'active' as const,
+    };
+    plugin.syncEngine = {
+      rootForPath: () => ({ rootId: VAULT_ID }),
+      rootRecord: () => root,
+      nodeIdForPath: async () => '3'.repeat(32),
+    } as unknown as SyncEngine;
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      syncEngineGeneration: (plugin as unknown as { syncGeneration: number }).syncGeneration,
+    });
     const titles: string[] = [];
     const menu = {
       addItem: (build: (item: { setTitle(title: string): unknown; setIcon(icon: string): unknown;
@@ -382,7 +431,7 @@ describe('share modal', () => {
     });
 
     workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
-    expect(titles).toContain('Show version history');
+    expect(titles).toContain('Version history');
     const commands = (plugin as unknown as {
       commands: Array<{ id: string; checkCallback?: (checking: boolean) => boolean | void }>;
     }).commands;
@@ -394,7 +443,9 @@ describe('share modal', () => {
     showHistory.checkCallback?.(false);
     openTrash.checkCallback?.(false);
     await flush();
-    const [historyModal, trashModal] = opened.map((modal) => modal.contentEl as unknown as FakeEl);
+    const contents = opened.map((modal) => modal.contentEl as unknown as FakeEl);
+    const historyModal = contents.find((content) => content.settings.some((row) => row.nameEl.text.includes('iPad')));
+    const trashModal = contents.find((content) => content.settings.some((row) => row.nameEl.text === 'Deleted.md'));
     expect(history.listFileVersions).toHaveBeenCalledExactlyOnceWith('3'.repeat(32));
     expect(historyModal?.settings[0]?.nameEl.text).toContain('iPad');
     expect(historyModal?.settings[0]?.controls).toHaveLength(0);
@@ -402,9 +453,10 @@ describe('share modal', () => {
     expect(trashModal?.settings.some((row) => row.nameEl.text === 'Empty trash')).toBe(false);
 
     binding.role = 'editor';
+    Object.assign(root, { role: 'editor' as const });
     titles.length = 0;
     workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
-    expect(titles).toContain('Show version history');
+    expect(titles).toContain('Version history');
     showHistory.checkCallback?.(false);
     await flush();
     const editorHistory = opened.at(-1)!.contentEl as unknown as FakeEl;

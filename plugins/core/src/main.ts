@@ -1,6 +1,8 @@
 import { nameKey, newId } from '@akashic-records/sync-shared';
 import {
+  Menu,
   Notice,
+  Platform,
   Plugin,
   type App,
   type EventRef,
@@ -25,13 +27,13 @@ import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
 import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
 import { resolvePlaceholdersBeforeUnbind } from './sync/files';
-import { SyncEngine, type OpenNotesSource, type SyncStatus } from './sync/engine';
+import { SyncEngine, type EngineStatus, type OpenNotesSource, type SyncStatus } from './sync/engine';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
 import { InvitationPoller } from './sync/invitations';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
 import { RootActions, createRootActionPrompt } from './sync/rootActions';
-import type { RootInfo } from './sync/rootsContract';
+import type { RootInfo, RootKind } from './sync/rootsContract';
 import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
 import { isSharedBinding, openLocalStore, type Binding, type LocalStore } from './sync/store';
 import { createBrowserThumbnailRenderer } from './sync/thumbnailRenderer';
@@ -43,8 +45,10 @@ import { AddRootsModal } from './ui/AddRootsModal';
 import { AkashicPanel, VIEW_TYPE_AKASHIC } from './ui/AkashicPanel';
 import { confirmAction } from './ui/ConfirmModal';
 import { DevicesModal } from './ui/DevicesModal';
-import { ExplorerDecorations } from './ui/explorerDecorations';
+import { Explorer } from './ui/explorer';
 import { HistoryModal } from './ui/HistoryModal';
+import { addAkashicFileMenu, type AkashicMenuHost, type MenuRootContext } from './ui/menus';
+import { NoteHeader } from './ui/noteHeader';
 import type { PreviewCardInput } from './ui/PreviewCard';
 import { PlaceholderOpenView } from './ui/PlaceholderOpenView';
 import { ShareModal } from './ui/ShareModal';
@@ -144,7 +148,9 @@ export default class AkashicRecordsPlugin extends Plugin {
   private syncFilePaths = new Set<string>();
   private bindingNotSynced: NotSyncedFile[] = [];
   private browserContinuationModal: BrowserContinuationModal | null = null;
-  private explorerDecorations: ExplorerDecorations | null = null;
+  private explorer: Explorer | null = null;
+  private noteHeader: NoteHeader | null = null;
+  private readonly updateRequiredNotices = new Set<string>();
   private filesSummaryNoticeShown = false;
   private readonly pendingPlaceholderOpens = new Map<WorkspaceLeaf, { engine: SyncEngine; file: TFile }>();
   private readonly placeholderOpenViews = new Map<WorkspaceLeaf, {
@@ -247,11 +253,24 @@ export default class AkashicRecordsPlugin extends Plugin {
           this.syncEngine?.subscribeThumbnail(nodeId, sha256, listener) ?? (() => undefined),
       }),
     );
-    this.explorerDecorations = new ExplorerDecorations(activeDocument);
-    this.explorerDecorations.start();
+    this.explorer = new Explorer(activeDocument, this.uiState, {
+      openPanel: () => { void this.activateView(); },
+      newNote: (path, generation) => this.createExplorerItem(path, 'note', generation),
+      newFolder: (path, generation) => this.createExplorerItem(path, 'folder', generation),
+      share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
+      more: (path, generation, event) => this.openExplorerMenu(path, generation, event),
+    });
+    this.explorer.start();
+    this.noteHeader = new NoteHeader(this.app.workspace, this.uiState, {
+      openPanel: () => { void this.activateView(); },
+      share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
+    });
+    this.noteHeader.start();
     this.register(() => {
-      this.explorerDecorations?.stop();
-      this.explorerDecorations = null;
+      this.explorer?.stop();
+      this.explorer = null;
+      this.noteHeader?.stop();
+      this.noteHeader = null;
     });
     this.registerEvent(this.app.workspace.on('file-open', (file) => {
       this.notifySyncUi();
@@ -335,10 +354,18 @@ export default class AkashicRecordsPlugin extends Plugin {
       // Every role reads version history (spec §4.1); the dialog offers restore to writers only.
       checkCallback: (checking) => {
         const file = this.app.workspace.getActiveFile();
-        const nodeId = file === null ? undefined : this.syncNoteIdsByPath.get(file.path);
-        if (nodeId === undefined) return false;
-        const mode = file !== null && this.syncFilePaths.has(file.path) ? 'file' : 'note';
-        if (!checking) this.openHistoryModal(nodeId, mode);
+        const context = file === null ? null : this.rootMenuContext(file.path);
+        if (file === null || context === null) return false;
+        if (!checking) {
+          void this.syncEngine?.nodeIdForPath(file.path).then((nodeId) => {
+            if (nodeId !== null) this.openHistoryModal(
+              context.rootId,
+              nodeId,
+              file.path.toLocaleLowerCase().endsWith('.md') ? 'note' : 'file',
+              context.generation,
+            );
+          }).catch(() => undefined);
+        }
         return true;
       },
     });
@@ -351,27 +378,9 @@ export default class AkashicRecordsPlugin extends Plugin {
         return true;
       },
     });
+    const menuHost = this.createMenuHost();
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
-      const badge = this.syncEngine?.badgeFor(file.path) ?? null;
-      if (badge?.badge === 'not-downloaded') {
-        menu.addItem((item) => item
-          .setTitle('Download')
-          .setIcon('download')
-          .onClick(() => { void this.downloadPath(file.path); }));
-      }
-      const nodeId = this.syncNoteIdsByPath.get(file.path);
-      if (nodeId !== undefined && this.syncFilePaths.has(file.path)) {
-        menu.addItem((item) => item
-          .setTitle('Show version history')
-          .setIcon('history')
-          .onClick(() => this.openHistoryModal(nodeId, 'file')));
-      }
-      if (badge !== null) {
-        menu.addItem((item) => item
-          .setTitle(badge.detail)
-          .setIcon('info')
-          .setDisabled(true));
-      }
+      addAkashicFileMenu(menu, file, menuHost);
     }));
     this.addCommand({
       id: 'open-trash',
@@ -406,8 +415,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.rootActionsGeneration = -1;
     this.pendingPlaceholderOpens.clear();
     for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
-    this.explorerDecorations?.stop();
-    this.explorerDecorations = null;
+    this.explorer?.stop();
+    this.explorer = null;
+    this.noteHeader?.stop();
+    this.noteHeader = null;
     this.editorSync.setEngine(null);
     const engine = this.syncEngine;
     this.syncEngine = null;
@@ -589,13 +600,14 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (binding !== null) this.openShareModalForRoot(binding.vaultId);
   }
 
-  openShareModalForRoot(rootId: string): void {
+  openShareModalForRoot(rootId: string, generation = this.syncGeneration): void {
     const record = this.syncEngine?.rootRecord(rootId);
     const binding = this.syncBinding?.vaultId === rootId ? this.syncBinding : null;
     const role = record?.role ?? binding?.role ?? (binding === null ? null : 'owner');
     const name = record?.name ?? binding?.vaultName;
     if (
-      this.disposed || name === undefined || (role !== 'owner' && role !== 'manager')
+      this.disposed || generation !== this.syncGeneration || name === undefined
+      || (role !== 'owner' && role !== 'manager')
       || this.sessions.getState().kind !== 'signed_in' || this.activeShareModal !== null
     ) return;
     const modal = new ShareModal(
@@ -603,6 +615,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.createSyncApi(),
       rootId,
       name,
+      generation,
+      (context) => this.rootContextCurrent(context.rootId, context.generation),
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;
@@ -612,6 +626,161 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.activeShareRootId = null;
       }
     });
+  }
+
+  private createMenuHost(): AkashicMenuHost {
+    return {
+      generation: () => this.syncGeneration,
+      canMakeAkashic: (path, kind) => this.canMakeAkashic(path, kind),
+      rootForPath: (path) => this.rootMenuContext(path),
+      nodeIdForPath: (path) => this.syncEngine?.nodeIdForPath(path) ?? Promise.resolve(null),
+      resolvedMode: (rootId, folderNodeId, generation) =>
+        this.resolvedDownloadMode(rootId, folderNodeId, generation),
+      makeAkashic: (path, kind, generation) => this.makeAkashicFromMenu(path, kind, generation),
+      applyModeChange: (rootId, folderNodeId, mode, generation) =>
+        this.applyMenuMode(rootId, folderNodeId, mode, generation),
+      stopSyncing: (rootId, generation) => this.stopSyncingFromMenu(rootId, generation),
+      makeLocal: (rootId, rel, generation) => this.makeLocalFromMenu(rootId, rel, generation),
+      share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
+      history: (rootId, nodeId, mode, generation) =>
+        this.openHistoryModal(rootId, nodeId, mode, generation),
+      showTransfers: () => { void this.activateView(); },
+    };
+  }
+
+  private canMakeAkashic(path: string, kind: RootKind): boolean {
+    const classification = classify(path, kind, this.app.vault.configDir);
+    if (classification === 'excluded' || classification === 'not-synced') return false;
+    return !this.uiState.roots.some((root) => root.kind === 'folder' && pathInside(path, root.path));
+  }
+
+  private rootMenuContext(path: string): MenuRootContext | null {
+    const generation = this.syncGeneration;
+    const engine = this.syncEngineGeneration === generation ? this.syncEngine : null;
+    const rootId = engine?.rootForPath(path)?.rootId ?? null;
+    const record = rootId === null ? null : engine?.rootRecord(rootId) ?? null;
+    if (record === null || rootId === null) return null;
+    const rootTop = nameKey(path) === nameKey(record.path);
+    const rel = rootTop ? '' : record.path === '' ? path : path.slice(record.path.length + 1);
+    return {
+      rootId,
+      rootPath: record.path,
+      path,
+      rel,
+      role: record.role,
+      generation,
+    };
+  }
+
+  private async resolvedDownloadMode(
+    rootId: string,
+    folderNodeId: string,
+    generation: number,
+  ): Promise<'available-offline' | 'notes-downloaded'> {
+    const engine = this.requireMenuEngine(rootId, generation);
+    if (folderNodeId !== '') {
+      const resolved = await engine.runtime(rootId)?.downloadModeTarget()?.effectiveDownloadMode(folderNodeId) ?? null;
+      if (!this.rootContextCurrent(rootId, generation)) throw new Error('Akashic account changed');
+      if (resolved !== null) return resolved;
+    }
+    const mode = await this.syncRegistry.downloadMode(rootId, '');
+    if (!this.rootContextCurrent(rootId, generation)) throw new Error('Akashic account changed');
+    return mode ?? (Platform.isMobile ? 'notes-downloaded' : 'available-offline');
+  }
+
+  private async makeAkashicFromMenu(
+    path: string,
+    kind: RootKind,
+    generation: number,
+  ): Promise<{ rootId: string; generation: number } | null> {
+    const actions = this.currentRootActions();
+    if (
+      actions === null || generation !== this.syncGeneration
+      || this.rootMenuContext(path) !== null || !this.canMakeAkashic(path, kind)
+    ) return null;
+    const record = await actions.makeAkashic(path, kind);
+    if (generation !== this.syncGeneration || actions !== this.currentRootActions()) return null;
+    this.notifySyncUi();
+    return { rootId: record.rootId, generation };
+  }
+
+  private async applyMenuMode(
+    rootId: string,
+    folderNodeId: string,
+    mode: 'available-offline' | 'notes-downloaded',
+    generation: number,
+  ): Promise<void> {
+    const engine = this.requireMenuEngine(rootId, generation);
+    await engine.applyModeChange(rootId, folderNodeId, mode);
+  }
+
+  private async stopSyncingFromMenu(rootId: string, generation: number): Promise<void> {
+    const actions = this.requireMenuActions(rootId, generation);
+    await actions.stopSyncing(rootId);
+  }
+
+  private async makeLocalFromMenu(rootId: string, rel: string, generation: number): Promise<void> {
+    const actions = this.requireMenuActions(rootId, generation);
+    await actions.makeLocal(rootId, rel);
+  }
+
+  private requireMenuEngine(rootId: string, generation: number): SyncEngine {
+    const engine = this.syncEngine;
+    if (
+      engine === null || this.syncEngineGeneration !== generation
+      || !this.rootContextCurrent(rootId, generation)
+    ) throw new Error('Akashic account changed');
+    return engine;
+  }
+
+  private requireMenuActions(rootId: string, generation: number): RootActions {
+    const actions = this.currentRootActions();
+    if (actions === null || !this.rootContextCurrent(rootId, generation)) {
+      throw new Error('Akashic account changed');
+    }
+    return actions;
+  }
+
+  private rootContextCurrent(rootId: string, generation: number): boolean {
+    const engine = this.syncEngine;
+    return !this.disposed && generation === this.syncGeneration
+      && this.syncEngineGeneration === generation
+      && engine !== null && engine.rootRecord(rootId) !== null
+      && this.sessions.getState().kind === 'signed_in';
+  }
+
+  private async createExplorerItem(
+    parentPath: string,
+    kind: 'note' | 'folder',
+    generation: number,
+  ): Promise<void> {
+    if (generation !== this.syncGeneration || this.rootMenuContext(parentPath) === null) return;
+    const base = kind === 'note' ? 'Untitled' : 'New folder';
+    const extension = kind === 'note' ? '.md' : '';
+    let suffix = 1;
+    let path = joinPath(parentPath, `${base}${extension}`);
+    while (this.app.vault.getAbstractFileByPath(path) !== null) {
+      suffix++;
+      path = joinPath(parentPath, `${base} ${suffix}${extension}`);
+    }
+    try {
+      if (kind === 'folder') await this.app.vault.createFolder(path);
+      else {
+        const file = await this.app.vault.create(path, '');
+        if (generation === this.syncGeneration) await this.app.workspace.getLeaf(false).openFile(file);
+      }
+    } catch {
+      if (!this.disposed && generation === this.syncGeneration) new Notice(`Could not create the ${kind}.`);
+    }
+  }
+
+  private openExplorerMenu(path: string, generation: number, event: MouseEvent): void {
+    if (generation !== this.syncGeneration || this.rootMenuContext(path) === null) return;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (file === null) return;
+    const menu = new Menu();
+    this.app.workspace.trigger('file-menu', menu, file, 'file-explorer');
+    menu.showAtMouseEvent(event);
   }
 
   openSettings(): void {
@@ -1323,6 +1492,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private setSyncState(state: SessionState): Promise<void> {
     this.syncAccountIdentity = this.syncIdentity(state);
     const generation = ++this.syncGeneration;
+    this.updateRequiredNotices.clear();
     this.restoredRootsAwaitingAdd.clear();
     this.closeAccountModals();
     this.notifySyncUi();
@@ -1365,7 +1535,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncEngineGeneration = -1;
     this.pendingPlaceholderOpens.clear();
     for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
-    this.explorerDecorations?.setEngine(null);
+    this.explorer?.setEngine(null);
+    this.noteHeader?.setEngine(null);
     this.syncCacheGeneration++;
     this.syncBinding = null;
     this.pendingSyncBinding = null;
@@ -1429,9 +1600,11 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.syncEngineGeneration = generation;
     this.rootActions = actions;
     this.rootActionsGeneration = generation;
-    this.explorerDecorations?.setEngine(engine);
+    this.explorer?.setEngine(engine);
+    this.noteHeader?.setEngine(engine);
     this.offSyncStatus = engine.subscribe(() => {
       const status = engine.getStatus();
+      this.showUpdateRequiredNotices(engine, engine.status());
       this.notDownloadedIndex.update([
         ...status.files.placeholders,
         ...status.files.incoming.map((file) => {
@@ -1490,7 +1663,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       actions.stop();
       this.rootActions = null;
       this.rootActionsGeneration = -1;
-      this.explorerDecorations?.setEngine(null);
+      this.explorer?.setEngine(null);
+      this.noteHeader?.setEngine(null);
       await engine.stop();
       return;
     }
@@ -1524,6 +1698,17 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.settings.serviceUrl,
       this.settings.timeoutSeconds * 1_000,
     );
+  }
+
+  private showUpdateRequiredNotices(engine: SyncEngine, status: EngineStatus): void {
+    if (engine !== this.syncEngine || this.disposed) return;
+    for (const [rootId, rootStatus] of status.roots) {
+      if (rootStatus.lastError !== 'Update Akashic Records' || this.updateRequiredNotices.has(rootId)) continue;
+      const root = engine.rootRecord(rootId);
+      if (root === null) continue;
+      this.updateRequiredNotices.add(rootId);
+      new Notice(`Update Akashic Records to open ‘${root.name}’.`);
+    }
   }
 
   private async startAccountServices(generation: number): Promise<void> {
@@ -1657,30 +1842,39 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.activeShareRootId = null;
   }
 
-  private openHistoryModal(nodeId: string, mode: 'note' | 'file' = 'note'): void {
-    const binding = this.syncBinding;
-    if (this.disposed || binding === null) return;
+  private openHistoryModal(
+    rootId: string,
+    nodeId: string,
+    mode: 'note' | 'file' = 'note',
+    generation = this.syncGeneration,
+  ): void {
+    const record = this.syncEngine?.rootRecord(rootId);
+    if (record === null || record === undefined || !this.rootContextCurrent(rootId, generation)) return;
     this.trackSyncModal(new HistoryModal(
       this.app,
       this.createSyncApi(),
       nodeId,
       undefined,
-      this.captureSyncContext(binding),
+      () => this.rootContextCurrent(rootId, generation),
       mode,
-      // Read live: a role change updates the binding in place while the dialog is open.
-      () => (binding.role ?? 'owner') !== 'viewer',
+      () => this.syncEngine?.rootRecord(rootId)?.role !== 'viewer',
+      { rootId, generation },
+      (context) => this.rootContextCurrent(context.rootId, context.generation),
     ));
   }
 
   private openTrashModal(vaultId: string): void {
     const binding = this.syncBinding;
     if (this.disposed || binding === null || binding.vaultId !== vaultId) return;
+    const generation = this.syncGeneration;
     this.trackSyncModal(new TrashModal(
       this.app,
       this.createSyncApi(),
       vaultId,
       undefined,
       this.captureSyncContext(binding),
+      generation,
+      (context) => this.rootContextCurrent(context.rootId, context.generation),
     ));
   }
 
@@ -1969,6 +2163,18 @@ export function workspaceOpenFiles(app: App): OpenNotesSource {
       };
     },
   };
+}
+
+function joinPath(parent: string, name: string): string {
+  return parent === '' ? name : `${parent}/${name}`;
+}
+
+function pathInside(path: string, ancestor: string): boolean {
+  if (ancestor === '') return true;
+  const pathParts = path.split('/');
+  const ancestorParts = ancestor.split('/');
+  return ancestorParts.length <= pathParts.length
+    && ancestorParts.every((part, index) => nameKey(part) === nameKey(pathParts[index] ?? ''));
 }
 
 function serviceUrlIdentity(value: string): string {

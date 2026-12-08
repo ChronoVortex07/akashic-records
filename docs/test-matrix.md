@@ -5,6 +5,31 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 11 (2026-12-08): explorer, Markdown note-header,
+context-menu, modal-generation and notice behavior was added through public
+Obsidian seams. Three security mutations were detected and restored: allowing
+a captured Share response after its root generation changed exposed the old
+account's people, allowing Make local to a viewer exposed a destructive action,
+and allowing an always-local/Make-local item into the local action menu exposed
+root-creation actions. The exact focused command passed 90/90. The plugin gate
+passed 1,413 tests with 43 live tests skipped; lint, types, builds, package and
+release checks passed. The live gate passed with health, fixed-string canary and
+token-material checks clean. No mutation remains. Evidence:
+`.claude/spool/1453-scripts-plugin-sh-filter-akashic-records.log` (RED),
+`.claude/spool/1464-scripts-plugin-sh-filter-akashic-records.log`,
+`.claude/spool/1465-scripts-plugin-sh-filter-akashic-records.log`, and
+`.claude/spool/1466-scripts-plugin-sh-filter-akashic-records.log` (mutations),
+`.claude/spool/1467-scripts-plugin-sh-filter-akashic-records.log` (restored
+controls), `.claude/spool/1470-scripts-plugin-sh-filter-akashic-records.log`
+(final focused), `.claude/spool/1471-scripts-plugin-sh-check.log` (plugin gate),
+and `.claude/spool/1472-scripts-e2e-sh.log` (live gate).
+
+| Task 11 mutation | Failing regression | Result |
+|---|---|---|
+| Skip the captured root-generation check when Share people resolve | `drops a people response for a captured root generation after the account changes` | 1 failed, 12 skipped: two stale people rows rendered instead of none |
+| Offer Make local inside a viewer root | `menu items per item kind` | 1 failed, 3 skipped: the viewer menu exposed Make local |
+| Offer root-creation actions for an always-local or Make-local path | `always-local and Make-local items do not get root actions` | 1 failed, 3 skipped: both root-creation actions appeared |
+
 Milestone 3R-1 Task 10 fix round 1 (2026-12-08): account and engine
 transitions now use one plugin-owned generation token across the UI projection
 and panel requests. The required mutation removed the generation check from a

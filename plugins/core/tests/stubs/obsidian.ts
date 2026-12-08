@@ -605,6 +605,31 @@ export class Modal {
   onClose(): void {}
 }
 
+export class MenuItem {
+  title = '';
+  icon = '';
+  checked = false;
+  disabled = false;
+  callback: (() => unknown) | null = null;
+  setTitle(title: string): this { this.title = title; return this; }
+  setIcon(icon: string): this { this.icon = icon; return this; }
+  setChecked(checked: boolean): this { this.checked = checked; return this; }
+  setDisabled(disabled: boolean): this { this.disabled = disabled; return this; }
+  onClick(callback: () => unknown): this { this.callback = callback; return this; }
+}
+
+export class Menu {
+  items: MenuItem[] = [];
+  addItem(build: (item: MenuItem) => unknown): this {
+    const item = new MenuItem();
+    this.items.push(item);
+    build(item);
+    return this;
+  }
+  addSeparator(): this { return this; }
+  showAtMouseEvent(_event: MouseEvent): this { return this; }
+}
+
 export class ItemView {
   contentEl = new FakeEl();
   constructor(public leaf: unknown) {}
@@ -612,6 +637,10 @@ export class ItemView {
 
 export class MarkdownView {
   file: TFile | null = null;
+  containerEl: HTMLElement;
+  constructor(public leaf?: unknown) {
+    this.containerEl = typeof document === 'undefined' ? {} as HTMLElement : document.createElement('div');
+  }
 }
 
 export class Plugin {
@@ -636,6 +665,12 @@ export class Plugin {
     }
     if (workspace !== null && typeof workspace === 'object' && !('updateOptions' in workspace)) {
       (workspace as { updateOptions: () => void }).updateOptions = () => {};
+    }
+    if (workspace !== null && typeof workspace === 'object' && !('iterateAllLeaves' in workspace)) {
+      (workspace as { iterateAllLeaves: (visit: (leaf: unknown) => void) => void }).iterateAllLeaves = () => undefined;
+    }
+    if (workspace !== null && typeof workspace === 'object' && !('offref' in workspace)) {
+      (workspace as { offref: (_ref: unknown) => void }).offref = () => undefined;
     }
   }
   loadData(): Promise<unknown> {
