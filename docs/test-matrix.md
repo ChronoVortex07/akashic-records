@@ -5,6 +5,31 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 12 fix round 2 (2026-12-08): an in-flight Make
+Akashic action now checks its lifecycle after every setup await and uses the
+existing local rollback/server-trash path when disposal wins. Initial
+attachment reconciliation is tracked per root lifecycle; `rootsSettled()`
+waits until every held root has queued and drained that work, while startup
+failure is visible in root status and through the rejected readiness API. The
+live migration proof now awaits that public boundary before taking its server
+observation snapshot. Backend regressions prove the observation route and
+middleware are absent with insecure test features off, and present plus
+internal-authenticated with the flag on. Focused backend passed 72/72; the
+required plugin set passed 139/139. The full gate passed 1,970 backend, 55
+shared-package, 87 relay and 1,450 plugin tests plus all 53 live tests, package,
+compose and production-safety checks. Evidence:
+`.claude/spool/1563-scripts-plugin-sh-filter-akashic-records.log` (RED),
+`.claude/spool/1567-scripts-plugin-sh-filter-akashic-records.log` (mutation),
+`.claude/spool/1568-scripts-plugin-sh-filter-akashic-records.log` (restored
+control), `.claude/spool/1569-scripts-plugin-sh-filter-akashic-records.log`
+(focused plugin), `.claude/spool/1570-scripts-test-backend-sh-tests-test-inter.log`
+(focused backend), and `.claude/spool/1573-scripts-check-sh.log` (full gate).
+No mutation remains.
+
+| Task 12 fix round 2 mutation | Failing regression | Result |
+|---|---|---|
+| Resolve `rootsSettled()` before initial attachment reconciliation runs | `rootsSettled waits for every initial attachment reconcile to drain` | 1 failed, 25 skipped: the readiness callback ran once while both held `FileManager.start()` calls were still blocked |
+
 Milestone 3R-1 Task 12 fix round 1 (2026-12-08): root-action/account-feed
 coordination is now owned by one plugin lifecycle, with disposal cancelling
 waiters and separate simulated devices receiving separate coordinators. Failed

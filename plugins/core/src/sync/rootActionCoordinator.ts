@@ -3,6 +3,7 @@ export type RootActionResult = 'completed' | 'cancelled';
 export interface RootActionClaim {
   complete(): void;
   cancel(): void;
+  checkActive(): void;
 }
 
 interface ClaimState {
@@ -29,6 +30,9 @@ export class RootActionCoordinator {
     return {
       complete: () => this.settle(rootId, state, 'completed'),
       cancel: () => this.settle(rootId, state, 'cancelled'),
+      checkActive: () => {
+        if (this.disposed || state.result !== null) throw new Error('Root action lifecycle ended');
+      },
     };
   }
 

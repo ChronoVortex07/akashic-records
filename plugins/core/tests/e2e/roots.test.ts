@@ -21,7 +21,6 @@ import { SyncApi } from '../../src/sync/api';
 import type { NodeView, TreeOp } from '../../src/sync/contract';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
-import type { FileManager } from '../../src/sync/files';
 import { migrateLegacyBinding, openRegistry, type Registry } from '../../src/sync/registry';
 import { RootActionCoordinator } from '../../src/sync/rootActionCoordinator';
 import { RootActions } from '../../src/sync/rootActions';
@@ -354,10 +353,7 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     await migrated.engine.startAll();
     await waitFor(() => migrated.engine.runtime(root.rootId)?.getStatus().state === 'live',
       'migrated root did not become live');
-    const migratedFiles = (migrated.engine.runtime(root.rootId) as unknown as { files: FileManager }).files;
-    await migratedFiles.settled();
-    await waitFor(() => migrated.engine.transfers().length === 0,
-      'migrated root file lane did not become idle');
+    await migrated.engine.rootsSettled();
     const serverAfter = await serverSyncObservations();
 
     expect(serverAfter).toEqual(serverBefore);

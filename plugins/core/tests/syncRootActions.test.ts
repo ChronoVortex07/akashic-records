@@ -13,7 +13,7 @@ import { openLocalStore, type Binding, type FileState, type LocalNode } from '..
 import { NOOP_FILE_HOOKS, TreeSync } from '../src/sync/tree';
 import { AddRootsModal } from '../src/ui/AddRootsModal';
 import { MemoryVault } from './memoryVault';
-import { FakeClock } from './helpers';
+import { deferred, FakeClock } from './helpers';
 import { FakeEl } from './stubs/obsidian';
 
 const ROOT = '11111111111111111111111111111111';
@@ -275,6 +275,43 @@ describe('RootActions', () => {
     expect((await fixture.registry.roots()).some((root) => root.rootId === rootId)).toBe(false);
     expect(await vault.readText('Folder/Note.md')).toBe('user bytes stay');
   });
+
+  it.each(['createRoot', 'putPlacement'] as const)(
+    'disposing while %s is pending rolls back without binding or touching user files',
+    async (pendingCall) => {
+      const fixture = setup();
+      const gate = deferred<void>();
+      const vault = new MemoryVault({ 'Folder/Note.md': 'user bytes stay' });
+      fixture.api.createRoot.mockImplementation(async (id: string, name: string) => {
+        if (pendingCall === 'createRoot') await gate.promise;
+        return rootInfo(name, id);
+      });
+      fixture.api.putPlacement.mockImplementation(async () => {
+        if (pendingCall === 'putPlacement') await gate.promise;
+      });
+      fixture.engine.bindRoot.mockImplementation(async () => {
+        await vault.writeText('Folder/Note.md', 'binding touched user bytes');
+        return { committed: true, connected: true };
+      });
+
+      const making = fixture.actions.makeAkashic('Folder', 'folder');
+      await vi.waitFor(() => {
+        expect(fixture.api[pendingCall]).toHaveBeenCalledOnce();
+      });
+      fixture.actions.stop();
+      gate.resolve();
+
+      await expect(making).rejects.toThrow();
+      const rootId = fixture.api.createRoot.mock.calls[0]![0];
+      expect(fixture.engine.bindRoot).not.toHaveBeenCalled();
+      expect(fixture.engine.rollbackRootSetup).toHaveBeenCalledExactlyOnceWith(rootId);
+      expect(fixture.api.trashRoot).toHaveBeenCalledExactlyOnceWith(rootId);
+      expect(fixture.order.slice(-2)).toEqual([`rollback:${rootId}`, `trash:${rootId}`]);
+      expect(fixture.engine.rootRecord(rootId)).toBeNull();
+      expect((await fixture.registry.roots()).some((root) => root.rootId === rootId)).toBe(false);
+      expect(await vault.readText('Folder/Note.md')).toBe('user bytes stay');
+    },
+  );
 
   it('an uncommitted Make Akashic restores the descriptive interruption message', async () => {
     const fixture = setup();

@@ -187,6 +187,15 @@ export class SyncEngine {
     if (active.length === 1 && starts[0]?.status === 'rejected') throw starts[0].reason;
   }
 
+  /** Waits for every held root's initial attachment reconcile and transfer drain. */
+  async rootsSettled(): Promise<void> {
+    const results = await Promise.allSettled(
+      [...this.held.values()].map(({ runtime }) => runtime.attachmentsReady()),
+    );
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failed !== undefined) throw failed.reason;
+  }
+
   applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
     return this.downloadModes.applyModeChange(rootId, folderNodeId, mode);
   }

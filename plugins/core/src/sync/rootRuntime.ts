@@ -109,6 +109,14 @@ export interface RootRuntimeDeps {
   createThumbnailRenderer: () => ThumbnailRenderer;
 }
 
+interface AttachmentsReadyState {
+  generation: number;
+  promise: Promise<void>;
+  resolve(): void;
+  reject(error: unknown): void;
+  settled: boolean;
+}
+
 /** Composes one root's tree, feed, document, role and transfer lifecycles. */
 export class RootRuntime {
   presence: Presence | null = null;
@@ -179,6 +187,7 @@ export class RootRuntime {
   private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
   private storageError: string | null = null;
   private filesStartError: string | null = null;
+  private attachmentsReadyState: AttachmentsReadyState | null = null;
   private retryFilesStart: (() => Promise<void>) | null = null;
   private stopFilesStart: (() => void) | null = null;
   private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
@@ -235,6 +244,7 @@ export class RootRuntime {
     this.editorBindingToken = {};
     this.binding = { ...binding };
     const generation = ++this.generation;
+    this.beginAttachmentsReady(generation);
     this.acceptingWork = false;
     this.quiesceComponents();
     return this.enqueueLifecycle(() => this.startNow(binding, generation)).then(() => undefined);
@@ -252,6 +262,7 @@ export class RootRuntime {
     this.editorBindingToken = {};
     this.binding = { ...binding };
     const generation = ++this.generation;
+    this.beginAttachmentsReady(generation);
     this.acceptingWork = false;
     this.quiesceComponents();
     return this.enqueueLifecycle(() => this.startNow(binding, generation, {
@@ -264,6 +275,7 @@ export class RootRuntime {
     this.editorBindingToken = {};
     this.binding = null;
     this.generation++;
+    this.interruptAttachmentsReady();
     this.acceptingWork = false;
     this.quiesceComponents();
     return this.enqueueLifecycle(async () => {
@@ -302,6 +314,7 @@ export class RootRuntime {
         const binding = this.binding;
         if (binding === null) return;
         const generation = ++this.generation;
+        this.beginAttachmentsReady(generation);
         await this.startNow(binding, generation);
         return;
       }
@@ -364,6 +377,11 @@ export class RootRuntime {
       documentFailures: this.status.documentFailures.map((failure) => ({ ...failure })),
       files: cloneFilesStatus(this.status.files),
     };
+  }
+
+  /** Resolves after this lifecycle's first attachment reconciliation has queued and drained its work. */
+  attachmentsReady(): Promise<void> {
+    return this.attachmentsReadyState?.promise ?? Promise.resolve();
   }
 
   badgeFor(path: string): FileSyncBadgeState | null {
@@ -1220,16 +1238,36 @@ export class RootRuntime {
               if (!filesStartActive()) return;
               this.filesSummary = `${adopted.linked} attachments matched, ${adopted.created} queued, ${adopted.copies} kept beside`;
             }
-            // Tree reconciliation completes before activation; transfers remain background work.
+            // Tree reconciliation completes before activation. Keep the initial attachment
+            // reconcile/drain independently awaitable without blocking note/feed startup.
             filesStarted = true;
             this.localFilesStatus = null;
-            void files.start().then(() => {
+            const startingAttachments = files.start().then(async () => {
+              if (!filesStartActive()) return;
               if (filesStartActive() && this.thumbnails === thumbnails) {
                 if (roleGate.role() !== 'viewer') thumbnails.startBackfill();
                 this.retryPendingDownloads();
               }
-            }).catch(() => undefined);
-            this.filesStartError = null;
+              this.filesStartError = null;
+              await this.refreshStatus(this.transportState());
+              this.resolveAttachmentsReady(generation);
+            }, async (error: unknown) => {
+              if (!filesStartActive()) return;
+              const detail = error instanceof Error ? error.message : 'unknown error';
+              this.filesStartError = `Could not initialize attachments: ${detail}`;
+              try {
+                await this.refreshStatus();
+              } finally {
+                this.rejectAttachmentsReady(generation, error);
+              }
+            });
+            void startingAttachments.catch((error: unknown) => {
+              if (!filesStartActive()) return;
+              const detail = error instanceof Error ? error.message : 'unknown error';
+              this.filesStartError = `Could not initialize attachments: ${detail}`;
+              this.rejectAttachmentsReady(generation, error);
+              void this.refreshStatus().catch(() => undefined);
+            });
             filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
             await this.refreshStatus(this.transportState());
           } catch (error: unknown) {
@@ -1322,6 +1360,7 @@ export class RootRuntime {
       return { committed, connected };
     } catch (error) {
       if (generation !== this.generation) return { committed, connected: false };
+      this.rejectAttachmentsReady(generation, error);
       const message = error instanceof Error ? error.message : 'Note synchronization failed';
       const state = error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')
         ? 'offline'
@@ -1446,6 +1485,41 @@ export class RootRuntime {
     if (count <= 1) this.explicitLive.delete(nodeId);
     else this.explicitLive.set(nodeId, count - 1);
     if (detach && !this.explicitLive.has(nodeId) && !this.workspaceLive.has(nodeId)) this.docs?.detach(nodeId);
+  }
+
+  private beginAttachmentsReady(generation: number): void {
+    this.interruptAttachmentsReady();
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<void>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    // Most callers need live note sync, not attachment quiescence. Keep the tracked
+    // rejection observable through attachmentsReady() without creating an unhandled one.
+    void promise.catch(() => undefined);
+    this.attachmentsReadyState = { generation, promise, resolve, reject, settled: false };
+  }
+
+  private resolveAttachmentsReady(generation: number): void {
+    const state = this.attachmentsReadyState;
+    if (state === null || state.generation !== generation || state.settled) return;
+    state.settled = true;
+    state.resolve();
+  }
+
+  private rejectAttachmentsReady(generation: number, error: unknown): void {
+    const state = this.attachmentsReadyState;
+    if (state === null || state.generation !== generation || state.settled) return;
+    state.settled = true;
+    state.reject(error);
+  }
+
+  private interruptAttachmentsReady(): void {
+    const state = this.attachmentsReadyState;
+    if (state === null || state.settled) return;
+    state.settled = true;
+    state.reject(new Error('Attachment initialization was interrupted'));
   }
 
   private feedStatus(status: FeedClientStatus): void {

@@ -113,10 +113,14 @@ export class RootActions {
     try {
       const createdRoot = await this.api.createRoot(rootId, fileName(vaultPath), kind);
       created = true;
+      claim.checkActive();
       const record = this.engine.createRootRecord(createdRoot, vaultPath, 'setting-up');
       await this.api.putPlacement(record.rootId, vaultPath);
+      claim.checkActive();
       const plan = await this.engine.planRootBinding(record);
+      claim.checkActive();
       const result = await this.engine.bindRoot(record, plan, () => undefined);
+      claim.checkActive();
       if (!result.committed) throw new Error('Akashic folder setup was interrupted');
       claim.complete();
       return { ...record, state: 'active' };

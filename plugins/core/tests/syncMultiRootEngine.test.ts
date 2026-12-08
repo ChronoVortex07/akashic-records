@@ -10,7 +10,7 @@ import { AccountSync } from '../src/sync/accountSync';
 import { SyncApiError } from '../src/sync/api';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
-import type { FileManager } from '../src/sync/files';
+import { FileManager } from '../src/sync/files';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
@@ -109,11 +109,9 @@ describe('SyncEngine multi-root core', () => {
     const fixture = engineFixture({ idb, registry, vault, api, isMobile: true });
 
     await fixture.engine.startAll();
+    await fixture.engine.rootsSettled();
     expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
-    await waitFor(() => vi.mocked(api.startUpload).mock.calls.length === 1, 'queued upload did not resume');
     const store = fixture.stores.get(legacyName)!;
-    await waitForAsync(async () => (await store.transfers()).length === 0, 'resumed upload did not finish');
-    await (fixture.engine.runtime(ROOT_A) as unknown as { files: FileManager }).files.settled();
 
     expect(applied).toEqual([[{ op_id: OP_A, type: 'restore', node_id: NOTE_A, expected_revision: 1 }]]);
     expect(api.startUpload).toHaveBeenCalledTimes(1);
@@ -122,6 +120,39 @@ describe('SyncEngine multi-root core', () => {
     expect((await store.fileStates()).find(({ nodeId }) => nodeId === PLACEHOLDER_A)?.status).toBe('placeholder');
     expect(applied.flat().some(({ type }) => type === 'create' || type === 'delete')).toBe(false);
     expect(await store.updates(NOTE_A)).toHaveLength(1);
+  });
+
+  it('rootsSettled waits for every initial attachment reconcile to drain', async () => {
+    const gate = deferred<void>();
+    const starts = vi.spyOn(FileManager.prototype, 'start').mockImplementation(async () => {
+      await gate.promise;
+    });
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    const ready = vi.fn();
+    const settling = fixture.engine.rootsSettled().then(ready);
+
+    await tick();
+    expect(starts).toHaveBeenCalledTimes(2);
+    expect(ready).not.toHaveBeenCalled();
+
+    gate.resolve();
+    await settling;
+    expect(ready).toHaveBeenCalledOnce();
+  });
+
+  it('surfaces an initial attachment reconcile failure in root status', async () => {
+    vi.spyOn(FileManager.prototype, 'start').mockRejectedValue(new Error('attachment reconcile failed'));
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+
+    await expect(fixture.engine.rootsSettled()).rejects.toThrow('attachment reconcile failed');
+    for (const status of fixture.engine.status().roots.values()) {
+      expect(status).toMatchObject({
+        state: 'error',
+        lastError: 'Could not initialize attachments: attachment reconcile failed',
+      });
+    }
   });
 
   it('two roots run independently', async () => {

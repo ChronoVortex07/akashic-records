@@ -4,6 +4,7 @@ import base64
 import stat
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -14,10 +15,13 @@ from pycrdt import Doc, Text
 
 from knowledge_api import cli
 from knowledge_api.__main__ import _bind_unix_socket, build_servers
+from knowledge_api.app import create_app
 from knowledge_api.clock import format_utc
 from knowledge_api.config import ConfigError, Settings
+from knowledge_api.db import Database
 from knowledge_api.guards import internal_service
 from knowledge_api.internal_api import build_internal_app
+from knowledge_api.middleware import SyncObservationMiddleware
 from knowledge_api.sync.blobs import LocalBlobStore
 from knowledge_api.sync.documents import DocumentService
 from knowledge_api.sync.feed_notify import FeedNotifier
@@ -537,6 +541,87 @@ def test_every_internal_route_has_exactly_the_internal_guard(internal_app) -> No
         expose_docs=False,
         internal=True,
     )
+
+
+def test_sync_observations_are_absent_when_insecure_features_are_off(
+    settings: Settings,
+    tmp_path: Path,
+    clock: FakeClock,
+    mailer,
+) -> None:
+    from tests.test_api_sync import FakeSyncClient, _sync_settings
+
+    configured = _sync_settings(settings, tmp_path)
+    assert configured.allow_insecure_test_features is False
+    database = Database(configured.data_dir / "akashic.db")
+    database.migrate()
+    app = create_app(
+        configured,
+        clock=clock,
+        mailer=mailer,
+        sync_client=FakeSyncClient(),
+    )
+    assert app.internal_app is not None
+
+    paths = {getattr(route, "path", None) for route in app.internal_app.routes}
+    assert "/internal/e2e/sync-observations" not in paths
+    with TestClient(app.internal_app, raise_server_exceptions=False) as client:
+        response = client.get(
+            "/internal/e2e/sync-observations",
+            headers=_auth(b"i" * 32),
+        )
+    assert response.status_code == 404
+    assert all(
+        not isinstance(layer, SyncObservationMiddleware)
+        for layer in _public_middleware_stack(app)
+    )
+
+
+def test_sync_observations_require_flag_and_internal_auth(
+    settings: Settings,
+    tmp_path: Path,
+    clock: FakeClock,
+    mailer,
+) -> None:
+    from tests.test_api_sync import FakeSyncClient, _sync_settings
+
+    configured = replace(
+        _sync_settings(settings, tmp_path),
+        allow_insecure_test_features=True,
+    )
+    database = Database(configured.data_dir / "akashic.db")
+    database.migrate()
+    app = create_app(
+        configured,
+        clock=clock,
+        mailer=mailer,
+        sync_client=FakeSyncClient(),
+    )
+    assert app.internal_app is not None
+
+    paths = {getattr(route, "path", None) for route in app.internal_app.routes}
+    assert "/internal/e2e/sync-observations" in paths
+    with TestClient(app.internal_app, raise_server_exceptions=False) as client:
+        concealed = client.get("/internal/e2e/sync-observations")
+        allowed = client.get(
+            "/internal/e2e/sync-observations",
+            headers=_auth(b"i" * 32),
+        )
+    assert concealed.status_code == 404
+    assert allowed.status_code == 200
+    assert sum(
+        isinstance(layer, SyncObservationMiddleware)
+        for layer in _public_middleware_stack(app)
+    ) == 1
+
+
+def _public_middleware_stack(app: Any) -> list[Any]:
+    layers: list[Any] = []
+    current = app
+    while current is not None and current not in layers:
+        layers.append(current)
+        current = getattr(current, "app", None)
+    return layers
 
 
 def test_public_inventory_rejects_internal_service_guard(app) -> None:
