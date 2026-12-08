@@ -236,9 +236,14 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
     expect(versions.versions.map(({ sha256 }) => sha256)).toEqual(
       expect.arrayContaining([hashA, hashB]),
     );
-    expect(noticeMessages()).toContain(
-      `${path}: your version replaced a newer one from E2E File Device A. Theirs is in the file's history.`,
+    const replacementNotice =
+      `${path}: your version replaced a newer one from E2E File Device A. Theirs is in the file's history.`;
+    await waitFor(
+      () => noticeMessages().includes(replacementNotice),
+      'later committer replacement notice did not appear',
+      30_000,
     );
+    expect(noticeMessages().filter((message) => message === replacementNotice)).toHaveLength(1);
   }, TEST_TIMEOUT);
 
   it('a large file becomes a 0-byte placeholder on B and is never uploaded', async () => {

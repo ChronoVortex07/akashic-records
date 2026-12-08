@@ -23,6 +23,7 @@ import type { PassApi } from './passes';
 import { Presence } from './presence';
 import { classify, PathIndex } from './paths';
 import type { Registry } from './registry';
+import type { StorageReader } from './storageReader';
 import { isSharedBinding, type Binding, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
@@ -98,6 +99,7 @@ export interface RootRuntimeDeps {
   activateFeed: () => void;
   byteBudget: ByteBudget;
   transferLane: TransferLane;
+  storageReader: StorageReader;
   registry: Registry;
   docSocket: (url: string) => HocuspocusProviderWebsocket;
   deviceName: string;
@@ -142,6 +144,7 @@ export class RootRuntime {
   private readonly activateFeed: () => void;
   private readonly byteBudget: ByteBudget;
   private readonly transferLane: TransferLane;
+  private readonly storageReader: StorageReader;
   private readonly registry: Registry;
   private readonly docSocket: (url: string) => HocuspocusProviderWebsocket;
   private readonly openNotes?: OpenNotesSource;
@@ -193,6 +196,7 @@ export class RootRuntime {
   };
   private binding: Binding | null = null;
   private acceptingWork = false;
+  private resuming = false;
   private editorBindingToken: object = {};
   private filesSummary: string | null = null;
   private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
@@ -221,6 +225,7 @@ export class RootRuntime {
     this.feedHub = deps.feedHub;
     this.byteBudget = deps.byteBudget;
     this.transferLane = deps.transferLane;
+    this.storageReader = deps.storageReader;
     this.registry = deps.registry;
     this.docSocket = deps.docSocket;
     this.deviceName = deps.deviceName;
@@ -342,24 +347,29 @@ export class RootRuntime {
         return;
       }
       const generation = this.generation;
-      await this.accessMonitor?.check('feed');
-      if (generation !== this.generation) return;
-      const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
-      await this.refreshStatus('starting');
-      feed.stop();
-      docs.resetNetwork(live);
-      await this.changeTail;
-      feed.start();
-      await Promise.all([
-        feed.catchUp(),
-        docs.resume(live),
-      ]);
-      if (generation !== this.generation || this.feed !== feed) return;
-      await this.refreshCurrentStorage?.(true);
-      await this.retryFilesStart?.();
-      if (generation !== this.generation || this.feed !== feed) return;
-      this.retryPendingDownloads();
-      await this.refreshFeedStatus(generation, feed);
+      this.resuming = true;
+      try {
+        await this.accessMonitor?.check('feed');
+        if (generation !== this.generation) return;
+        const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
+        await this.refreshStatus('starting');
+        feed.stop();
+        docs.resetNetwork(live);
+        await this.changeTail;
+        feed.start();
+        await Promise.all([
+          feed.catchUp(),
+          docs.resume(live),
+        ]);
+        if (generation !== this.generation || this.feed !== feed) return;
+        await this.refreshCurrentStorage?.(true);
+        await this.retryFilesStart?.();
+        if (generation !== this.generation || this.feed !== feed) return;
+        this.retryPendingDownloads();
+        await this.refreshFeedStatus(generation, feed);
+      } finally {
+        this.resuming = false;
+      }
     });
   }
 
@@ -1039,9 +1049,9 @@ export class RootRuntime {
       });
       this.thumbnails = thumbnails;
       type StorageInfo = Awaited<ReturnType<RootRuntimeApi['storage']>>;
-      let cachedStorage: StorageInfo | null = null;
+      let latestStorage: StorageInfo | null = null;
       let storageInFlight: Promise<void> | null = null;
-      let storageForcePending = false;
+      let storageInvalidatedPending = false;
       let storageRetryTimer: unknown = null;
       let storageRetryMs = INITIAL_STORAGE_RETRY_MS;
       let storageStopped = false;
@@ -1067,19 +1077,16 @@ export class RootRuntime {
       const refreshStorage = (force = false): Promise<void> => {
         if (storageStopped || generation !== this.generation) return Promise.resolve();
         if (force) clearStorageRetry();
-        if (storageInFlight !== null) {
-          if (force) storageForcePending = true;
-          return storageInFlight;
-        }
-        let runForcedRefresh = false;
+        if (storageInFlight !== null) return storageInFlight;
+        let runInvalidatedRefresh = false;
         let tracked!: Promise<void>;
         tracked = (async () => {
           try {
-            const info = await this.api.storage();
+            const info = await (force ? this.storageReader.refresh() : this.storageReader.read());
             if (storageStopped || generation !== this.generation || this.files !== files) return;
             applyLimits(info);
-            cachedStorage = info;
-            if (this.filesStartState !== null && this.filesStartState.state !== 'idle') await files.refreshStorage();
+            latestStorage = info;
+            if (this.filesStartState !== null && this.filesStartState.state !== 'idle') await files.refreshStorage(info);
             if (storageStopped || generation !== this.generation || this.files !== files) return;
             this.storageError = null;
             storageRetryMs = INITIAL_STORAGE_RETRY_MS;
@@ -1092,14 +1099,14 @@ export class RootRuntime {
           } finally {
             if (storageInFlight === tracked) {
               storageInFlight = null;
-              runForcedRefresh = storageForcePending;
-              storageForcePending = false;
+              runInvalidatedRefresh = storageInvalidatedPending;
+              storageInvalidatedPending = false;
             }
           }
           if (!storageStopped && generation === this.generation && this.files === files) {
             await this.refreshStatus();
           }
-          if (runForcedRefresh) await refreshStorage(true);
+          if (runInvalidatedRefresh) await refreshStorage();
         })();
         storageInFlight = tracked;
         return tracked;
@@ -1110,27 +1117,39 @@ export class RootRuntime {
         clearStorageRetry();
       };
       const refreshStorageAfterCommit = (): void => {
-        void refreshStorage(true);
+        this.storageReader.invalidate();
+        clearStorageRetry();
+        if (storageInFlight !== null) storageInvalidatedPending = true;
+        else void refreshStorage();
       };
       const filesApi: FilesApi = {
         storage: async () => {
-          const info = cachedStorage ?? await this.api.storage();
-          cachedStorage = null;
+          const info = await this.storageReader.refresh();
           applyLimits(info);
           return info;
         },
         startUpload: async (vaultId, request) => {
-          const result = await this.api.startUpload(vaultId, request);
-          if (result.status === 'committed') refreshStorageAfterCommit();
-          return result;
+          try {
+            const result = await this.api.startUpload(vaultId, request);
+            if (result.status === 'committed') refreshStorageAfterCommit();
+            return result;
+          } catch (error: unknown) {
+            if (error instanceof SyncApiError && error.kind === 'quota_exceeded') this.storageReader.invalidate();
+            throw error;
+          }
         },
         cancelUpload: (uploadId) => this.api.cancelUpload(uploadId),
         cancelUploadIntent: (intentId) => this.api.cancelUploadIntent(intentId),
         putPiece: (uploadId, index, data, sha256) => this.api.putPiece(uploadId, index, data, sha256),
         commitUpload: async (uploadId) => {
-          const result = await this.api.commitUpload(uploadId);
-          refreshStorageAfterCommit();
-          return result;
+          try {
+            const result = await this.api.commitUpload(uploadId);
+            refreshStorageAfterCommit();
+            return result;
+          } catch (error: unknown) {
+            if (error instanceof SyncApiError && error.kind === 'quota_exceeded') this.storageReader.invalidate();
+            throw error;
+          }
         },
         downloadRange: (nodeId, versionId, start, end) =>
           this.api.downloadRange(nodeId, versionId, start, end),
@@ -1385,7 +1404,7 @@ export class RootRuntime {
             }
             const adopted = await tree.adoptUntrackedFiles();
             if (!filesStartActive()) return;
-            if (cachedStorage !== null) await files.refreshStorage();
+            if (latestStorage !== null) await files.refreshStorage(latestStorage);
             if (!filesStartActive()) return;
             if (firstReconciliation) {
               await this.store.setFilesReconciledAt(this.now());
@@ -1680,7 +1699,7 @@ export class RootRuntime {
     if (status === 'connected') {
       void this.presence?.refresh();
       this.setState('live');
-      if (this.acceptingWork) void this.refreshCurrentStorage?.(true);
+      if (this.acceptingWork && !this.resuming) void this.refreshCurrentStorage?.(true);
       void this.retryFilesStart?.().catch(() => undefined);
     }
     else if (status === 'offline') this.setState('offline');

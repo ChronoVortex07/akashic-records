@@ -127,7 +127,7 @@ afterEach(async () => {
     createdRootIds.clear();
   }
   vi.restoreAllMocks();
-});
+}, TEST_TIMEOUT);
 
 afterAll(() => {
   deviceA?.sessions.dispose();
@@ -140,6 +140,10 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     const root = await makeAkashic(fixture, ROOT_PATH, NOTE_NAME, NOTE_TEXT);
 
     await waitForRootFile(fixture.b, root.rootId, `${ROOT_PATH}/${NOTE_NAME}`, NOTE_TEXT);
+    await waitFor(
+      () => fixture.b.engine.rootRecord(root.rootId)?.path === ROOT_PATH,
+      'root placement did not reach the nested path',
+    );
 
     expect(fixture.b.engine.rootRecord(root.rootId)?.path).toBe(ROOT_PATH);
     expect(await fixture.b.vault.readText(`${ROOT_PATH}/${NOTE_NAME}`)).toBe(NOTE_TEXT);

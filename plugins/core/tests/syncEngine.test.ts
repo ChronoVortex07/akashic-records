@@ -2232,6 +2232,61 @@ describe('SyncEngine lifecycle', () => {
     expect(storage.mock.calls.length).toBeLessThanOrEqual(3);
   });
 
+  it('an explicit resume refreshes storage and resumes a quota-refused attachment', async () => {
+    let usedBytes = 100;
+    const storage = vi.fn(async () => ({
+      used_bytes: usedBytes,
+      quota_bytes: 100,
+      max_file_bytes: 268_435_456,
+      piece_bytes: 4_194_304,
+      mobile_download_bytes: 20_971_520,
+    }));
+    const content = {
+      seq: 1,
+      version_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      sha256: await sha256('local attachment'),
+      size: new TextEncoder().encode('local attachment').length,
+    };
+    const startUpload = vi.fn(async () => {
+      if (usedBytes === 100) {
+        throw new SyncApiError('quota_exceeded', 'full', {
+          usedBytes: 100,
+          quotaBytes: 100,
+          owner: 'you',
+        });
+      }
+      return {
+        status: 'committed' as const,
+        upload_id: null,
+        piece_bytes: 4_194_304,
+        missing: [],
+        result: {
+          node: { ...fileNodeView(), content },
+          version_id: content.version_id,
+          replaced: null,
+        },
+      };
+    });
+    const fixture = await makeFixture({
+      storage,
+      startUpload,
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+    });
+    await putFile(fixture.durableStore, fixture.vault);
+    await fixture.start(binding(fixture.server));
+    await waitFor(() => fixture.engine.getStatus().files.quotaBlocked !== null,
+      'attachment was not quota blocked');
+
+    usedBytes = 0;
+    await fixture.engine.onResume();
+    await waitForAsync(async () => (await fixture.store.fileStates()).some((state) => state.status === 'synced'),
+      'attachment did not resume after quota recovery');
+
+    expect(startUpload.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(storage.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(fixture.engine.getStatus().files.quotaBlocked).toBeNull();
+  });
+
   it('live creates announce the whole admitted batch before pieces despite a delayed tree acknowledgement', async () => {
     const acknowledged = deferred<void>();
     const releaseAck = deferred<void>();

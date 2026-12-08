@@ -691,6 +691,45 @@ describe('SyncEngine multi-root core', () => {
     expect(ready).toHaveBeenCalledOnce();
   });
 
+  it('starts every root with one account storage request', async () => {
+    const fixture = await twoRootFixture();
+    const storage = vi.spyOn(fixture.api, 'storage');
+
+    await fixture.engine.startAll();
+    await fixture.engine.rootsSettled();
+
+    expect(storage).toHaveBeenCalledOnce();
+  });
+
+  it('reads fresh storage explicitly after a quota refusal', async () => {
+    const fixture = await twoRootFixture();
+    const storage = vi.spyOn(fixture.api, 'storage');
+    await fixture.engine.startAll();
+    await fixture.engine.rootsSettled();
+    expect(storage).toHaveBeenCalledOnce();
+
+    fixture.api.startUpload = vi.fn(async () => {
+      throw new SyncApiError('quota_exceeded', 'full', {
+        usedBytes: 1_000_000_000,
+        quotaBytes: 1_000_000_000,
+        owner: 'you',
+      });
+    });
+    const manager = (fixture.engine.runtime(ROOT_A) as unknown as { files: FileManager }).files;
+    const filesApi = (manager as unknown as { deps: FileManagerDeps }).deps.api;
+    await expect(filesApi.startUpload(ROOT_A, {
+      intent_id: '8'.repeat(32),
+      node_id: FILE_A,
+      sha256: '7'.repeat(64),
+      size: 1,
+      base_version_id: null,
+    })).rejects.toMatchObject({ kind: 'quota_exceeded' });
+
+    await manager.refreshStorage();
+
+    expect(storage).toHaveBeenCalledTimes(2);
+  });
+
   it('surfaces an initial attachment reconcile failure in root status', async () => {
     vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager) {
       const error = new Error('attachment reconcile failed');

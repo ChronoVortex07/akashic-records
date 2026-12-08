@@ -5,6 +5,7 @@ import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
+import type { VaultAdapter } from './adapter';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
@@ -29,8 +30,8 @@ import {
   type SyncStatus,
 } from './rootRuntime';
 import type { Binding, LocalStore } from './store';
+import { StorageReader } from './storageReader';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
-import type { VaultAdapter } from './adapter';
 import { TransferLane, type TransferView } from './transferLane';
 
 export { fileNoticeText };
@@ -93,6 +94,7 @@ export interface EngineRootActions {
 }
 
 const DELETE_QUIET_WINDOW_MS = 250;
+const defaultStorageReaders = new WeakMap<SyncEngineApi, StorageReader>();
 
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
@@ -115,6 +117,7 @@ export class SyncEngine {
   private readonly isMobile: boolean;
   private readonly mobileDownloadMb: () => number | null;
   private readonly clock: Clock;
+  private readonly storageReader: StorageReader;
   private readonly createThumbnailRenderer: () => ThumbnailRenderer;
   private readonly onAccessLost: (rescueFolder?: string) => void;
   private readonly onRescueFolderReady: (path: string, nonce: string) => void;
@@ -185,6 +188,11 @@ export class SyncEngine {
     this.isMobile = deps.isMobile ?? Platform.isMobile;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
     this.clock = deps.clock ?? defaultClock();
+    const sharedStorageReader = deps.clock === undefined ? defaultStorageReaders.get(this.api) : undefined;
+    this.storageReader = sharedStorageReader ?? new StorageReader(() => this.api.storage(), this.clock);
+    if (deps.clock === undefined && sharedStorageReader === undefined) {
+      defaultStorageReaders.set(this.api, this.storageReader);
+    }
     this.createThumbnailRenderer = deps.createThumbnailRenderer;
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
     this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
@@ -917,6 +925,7 @@ export class SyncEngine {
       activateFeed: () => this.activateHub(hub),
       byteBudget: this.byteBudget,
       transferLane: this.transferLane,
+      storageReader: this.storageReader,
       registry: this.registry,
       docSocket: (url) => this.sharedDocSocket(url),
       deviceName: this.deviceName,

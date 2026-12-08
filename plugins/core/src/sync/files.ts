@@ -5,7 +5,7 @@ import type { Clock } from '../client/connection';
 import type { LocalChange, VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
 import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
-import type { CommitResponse, FileContent, StartUploadResponse } from './contract';
+import type { CommitResponse, FileContent, StartUploadResponse, StorageInfo } from './contract';
 import { folderChain, type DownloadModeTarget } from './downloadModes';
 import { sha256Bytes } from './hash';
 import type { DownloadMode } from './registry';
@@ -837,9 +837,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     };
   }
 
-  async refreshStorage(): Promise<void> {
+  async refreshStorage(current?: StorageInfo): Promise<void> {
     await this.run(async () => {
-      const info = await this.deps.api.storage();
+      const info = current ?? await this.deps.api.storage();
       if (this.disposed) return;
       this.storageInfo = { usedBytes: info.used_bytes, quotaBytes: info.quota_bytes };
       this.serverMaxBytes = info.max_file_bytes;
