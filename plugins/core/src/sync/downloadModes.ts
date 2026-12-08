@@ -5,6 +5,8 @@ export interface DownloadModeTarget {
   nodes(): ReadonlyMap<string, LocalNode>;
   fileStates(): Promise<FileState[]>;
   effectiveDownloadMode(nodeId: string): Promise<DownloadMode | null>;
+  /** Orders the registry write with this root's final eviction decisions. */
+  serializeDownloadModeWrite(write: () => Promise<void>): Promise<void>;
   queueDownload(nodeId: string): Promise<void>;
   replaceWithPlaceholder(nodeId: string): Promise<void>;
 }
@@ -32,9 +34,14 @@ export class DownloadModeController {
   ) {}
 
   async applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
-    await this.registry.setDownloadMode(rootId, folderNodeId, mode);
     const target = this.target(rootId);
-    if (target === null) return;
+    if (target === null) {
+      await this.registry.setDownloadMode(rootId, folderNodeId, mode);
+      return;
+    }
+    await target.serializeDownloadModeWrite(
+      () => this.registry.setDownloadMode(rootId, folderNodeId, mode),
+    );
     const nodes = target.nodes();
     const states = await target.fileStates();
     for (const state of states) {

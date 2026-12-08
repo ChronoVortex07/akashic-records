@@ -5,6 +5,21 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 9 fix round 2 (2026-12-08): the required serialized
+download-mode-write mutation was detected and restored. Moving the registry
+write outside the per-root FileManager serial path let an eviction use its
+stale pre-stat mode and replace the file after the offline request. The
+restored focused suite passed 321/321; the final plugin and live gates passed;
+no mutation remains. Evidence:
+`.claude/spool/1380-scripts-plugin-sh-filter-akashic-records.log` (mutation),
+`.claude/spool/1384-scripts-plugin-sh-filter-akashic-records.log` (focused),
+`.claude/spool/1385-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1386-scripts-e2e-sh.log` (live gate).
+
+| Task 9 fix round 2 mutation | Failing regression | Result |
+|---|---|---|
+| Write the requested mode directly instead of through the root's FileManager serial path | `an offline mode requested during the final eviction stat keeps the file` | 1 failed, 7 skipped: the file became a 0-byte placeholder instead of retaining `server bytes` |
+
 Milestone 3R-1 Task 9 fix round 1 (2026-12-08): both required eviction
 mutations were detected and restored. Moving the final stat ahead of hashing
 deleted an edit made while hashing was suspended. Restricting open-path

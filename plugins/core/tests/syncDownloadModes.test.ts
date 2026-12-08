@@ -224,6 +224,35 @@ describe('download modes', () => {
     expect(await fixture.vault.readText('Folder/clean.bin')).toBe(SERVER_BYTES);
   });
 
+  it('an offline mode requested during the final eviction stat keeps the file', async () => {
+    const fixture = await modeFixture();
+    await fixture.modes.setDownloadMode(ROOT, FOLDER, 'notes-downloaded');
+    const finalStatStarted = deferred<void>();
+    const releaseFinalStat = deferred<void>();
+    const stat = fixture.vault.stat.bind(fixture.vault);
+    let cleanStats = 0;
+    vi.spyOn(fixture.vault, 'stat').mockImplementation(async (path) => {
+      const result = await stat(path);
+      if (path === 'Folder/clean.bin' && ++cleanStats === 2) {
+        finalStatStarted.resolve();
+        await releaseFinalStat.promise;
+      }
+      return result;
+    });
+    const controller = new DownloadModeController(fixture.modes,
+      (rootId) => rootId === ROOT ? fixture.manager : null);
+
+    const eviction = fixture.manager.replaceWithPlaceholder(CLEAN);
+    await finalStatStarted.promise;
+    const modeChange = controller.applyModeChange(ROOT, FOLDER, 'available-offline');
+    releaseFinalStat.resolve();
+    await Promise.all([eviction, modeChange]);
+
+    expect(await fixture.vault.readText('Folder/clean.bin')).toBe(SERVER_BYTES);
+    expect((await fixture.store.fileStates()).find(({ nodeId }) => nodeId === CLEAN)?.status).toBe('synced');
+    expect(await fixture.modes.downloadMode(ROOT, FOLDER)).toBe('available-offline');
+  });
+
   it('eviction reads and hashes once under the shared byte budget', async () => {
     const fixture = await modeFixture();
     await fixture.modes.setDownloadMode(ROOT, FOLDER, 'notes-downloaded');

@@ -361,7 +361,7 @@ describe('FileManager', () => {
     expect(order[0]).toBe('opened');
   });
 
-  it('a failing FileManager transfer remains failed in the shared lane', async () => {
+  it('a thumbnail submission keeps a failed FileManager row until its own retry clears it', async () => {
     const lane = new TransferLane();
     const f = await fixture({ remote: 'remote', mode: 'available-offline', transferLane: lane });
     f.api.downloadRange.mockRejectedValueOnce(networkError());
@@ -375,6 +375,26 @@ describe('FileManager', () => {
       direction: 'down',
       state: 'failed',
     }]);
+
+    await lane.submit({
+      rootId: VAULT,
+      nodeId: FILE,
+      path: 'asset.bin',
+      direction: 'down',
+      size: 1,
+      priority: 'thumbnail',
+      run: async () => undefined,
+    });
+    expect(lane.transfers()).toMatchObject([{
+      rootId: VAULT,
+      nodeId: FILE,
+      direction: 'down',
+      state: 'failed',
+    }]);
+
+    f.clock.advance(1_000);
+    await f.manager.settled();
+    expect(lane.transfers()).toEqual([]);
   });
 
   it('the single upload entry refuses rescue paths including resumed transfers after upgrade', async () => {

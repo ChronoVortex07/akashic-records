@@ -94,7 +94,7 @@ export class TransferLane {
     let changed = false;
     for (const entry of this.entries) {
       if (entry.job.scope !== scope || entry.job.nodeId !== nodeId || entry.job.direction !== direction ||
-          entry.state === 'failed' || entry.job.priority === priority) continue;
+          entry.job.priority === priority) continue;
       entry.job = { ...entry.job, priority };
       changed = true;
     }
@@ -269,5 +269,5 @@ export class TransferLane {
 
 function sameJob(left: TransferJob, right: TransferJob): boolean {
   return left.rootId === right.rootId && left.nodeId === right.nodeId && left.direction === right.direction &&
-    (left.scope === undefined || right.scope === undefined || left.scope === right.scope);
+    left.priority === right.priority && left.scope === right.scope;
 }

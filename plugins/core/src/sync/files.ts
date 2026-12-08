@@ -144,6 +144,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private activeSignal: TransferSignal | null = null;
   private transferActive = false;
   private downloadBufferHeld = false;
+  private downloadModeGeneration = 0;
   // Scoped to hook servicing in the serial section, including recursive reconciliation.
   private interleavedReadLimit = Infinity;
   private tail: Promise<void> = Promise.resolve();
@@ -245,6 +246,13 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     return node === null ? Promise.resolve(null) : this.downloadMode(node);
   }
 
+  serializeDownloadModeWrite(write: () => Promise<void>): Promise<void> {
+    // The request itself invalidates an eviction already awaiting its final
+    // stat; the durable write then takes its place on the same serial path.
+    this.downloadModeGeneration++;
+    return this.serialize(write);
+  }
+
   queueDownload(nodeId: string): Promise<void> {
     return this.run(async () => {
       const node = this.node(nodeId);
@@ -255,6 +263,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   replaceWithPlaceholder(nodeId: string): Promise<void> {
+    const downloadModeGeneration = this.downloadModeGeneration;
     return this.run(async () => {
       const node = this.node(nodeId);
       const state = node === null ? undefined : this.states.get(nodeId);
@@ -280,7 +289,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       const after = await this.deps.adapter.stat(node.path);
       const finalNode = this.node(nodeId);
       const finalState = finalNode === null ? undefined : this.states.get(nodeId);
-      if (this.disposed || current !== node || finalNode !== current || finalNode.path !== node.path ||
+      if (this.disposed || downloadModeGeneration !== this.downloadModeGeneration ||
+          current !== node || finalNode !== current || finalNode.path !== node.path ||
           !sameContent(contentOf(finalNode), content) || finalState?.status !== 'synced' || finalState.pinned ||
           finalState.sha256 !== state.sha256 || finalState.versionId !== state.versionId ||
           mode !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false) ||
@@ -788,12 +798,16 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   /** Serializes state changes with disk writes, including synchronous and delayed write echoes. */
   private run(task: () => Promise<void>): Promise<void> {
-    const operation = this.tail.then(async () => {
+    return this.serialize(async () => {
       if (this.disposed) return;
       await this.load();
       await this.flushOwnership();
       if (!this.disposed) await task();
     });
+  }
+
+  private serialize(task: () => Promise<void>): Promise<void> {
+    const operation = this.tail.then(task);
     this.tail = operation.catch(() => undefined);
     return operation;
   }

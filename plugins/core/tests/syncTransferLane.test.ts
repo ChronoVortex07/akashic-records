@@ -89,4 +89,18 @@ describe('TransferLane', () => {
 
     expect(order[1]).toBe('opened');
   });
+
+  it('failed job identity distinguishes an unscoped thumbnail from an unscoped download', async () => {
+    const lane = new TransferLane();
+    const failed = submit(lane, ROOT_A, 'same-node', 'download', async () => {
+      throw new Error('offline');
+    });
+    await expect(failed).rejects.toThrow('offline');
+
+    await submit(lane, ROOT_A, 'same-node', 'thumbnail', async () => undefined);
+    expect(lane.transfers()).toMatchObject([{ nodeId: 'same-node', state: 'failed' }]);
+
+    await submit(lane, ROOT_A, 'same-node', 'download', async () => undefined);
+    expect(lane.transfers()).toEqual([]);
+  });
 });
