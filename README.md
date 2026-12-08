@@ -4,9 +4,9 @@ An Obsidian plugin, and the self-hosted service behind it, for turning what you 
 well-linked knowledge and remembering it: **capture → processing and verification → notes → active recall →
 feedback.** Your notes stay plain Markdown in your vault. The server does the processing.
 
-> **Status: early (Phase 1).** Accounts, live Markdown sync and whole-file attachment sync are deployed in beta.
-> The 2B.1 attachments-in-place follow-up is built on branch `m2b1-in-place`, but is not merged or deployed.
-> Sharing, capture, processing, and recall arrive in later phases ([roadmap](docs/roadmap.md)).
+> **Status: early (Phase 1).** Accounts, live Markdown and attachment sync, previews and sharing are deployed in
+> beta. Independently placed Akashic folders are prepared for the 0.6 beta; capture, processing and recall arrive in
+> later phases ([roadmap](docs/roadmap.md)).
 
 ## Requirements and disclosures
 
@@ -20,18 +20,17 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
   In 2B.1, it also stores device-made attachment thumbnails as opaque blobs.
 - **The operator can read server-side notes and attachments.** Akashic Records is not end-to-end encrypted.
   Whoever operates the server can read every note and attachment version stored there.
-- **Whole-vault sharing uses the owner's storage.** Notes, attachments and thumbnails added to a shared vault count
-  against that vault owner's storage quota, including bytes added by another member. Copies already on someone's
-  device can't be recalled.
-- **What syncs in milestone 2B.** Markdown (`.md`) notes sync live; every other vault file syncs as a whole-file
-  attachment up to the operator's limit (256 MiB by default). On phones and tablets, attachments above 20 MiB by
-  default download only when requested. In 2B.1, those not-yet-downloaded attachments occupy their real paths as
-  plugin-owned 0-byte placeholders, appear in the explorer, and render a device-made thumbnail or an info card in
-  notes; downloading replaces the placeholder with the real bytes. The server stores and serves thumbnails but never
-  decodes media, and sync state lives in the explorer, note previews and settings instead of a separate Sync panel.
-  Larger files stay local and are listed as too large to sync. The Obsidian config directory, Obsidian's `.trash`,
-  `Akashic Records backups/`, invalid names, and their contents are always excluded; those files remain local and are
-  never uploaded or deleted by sync.
+- **Shared roots use the owner's storage.** Notes, attachments and thumbnails added to a shared root count against
+  that root owner's storage quota, including bytes added by another member. Copies already on someone's device
+  can't be recalled.
+- **What syncs.** Only folders or files made into Akashic roots sync. Markdown (`.md`) notes sync live; other files
+  sync as whole-file attachments up to the operator's limit (256 MiB by default). Desktop roots default to
+  **Available offline**. Phones and tablets default to **Notes downloaded, files on open**: note text downloads,
+  while other files occupy their real paths as plugin-owned 0-byte placeholders until opened, embedded or pinned,
+  regardless of the old 20 MiB threshold. The server stores and serves device-made thumbnails but never decodes
+  media. Root and transfer state appears in the Akashic panel, explorer, note header and desktop status bar. The
+  Obsidian config directory, `.trash`, `Akashic Records backups`, the top-level `Shared with me` folder, items made
+  local, invalid names and their contents never route to a root.
 - **Network use.** The plugin connects to the service URL you configure for sign-in, session refresh, API requests,
   and sync. A browser sign-in may also contact an identity provider configured by the operator. There is no
   telemetry or advertising traffic.

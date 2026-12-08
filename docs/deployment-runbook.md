@@ -33,6 +33,8 @@ range 1 MiB–2 GiB), `KAPI_MOBILE_DOWNLOAD_BYTES=20971520` (20 MiB, allowed ran
 `KAPI_FILE_REQUEST_TIMEOUT_S=60`. Override them in `.env` before `docker compose up`; lowering the file limit
 affects new uploads only. The fixed piece size advertised to clients is 4,194,304 bytes (4 MiB). Blobs are stored
 under `/data/blobs/`, and incomplete resumable uploads under `/data/staging/`, on the same data volume as SQLite.
+The mobile byte threshold remains for pre-0.6 clients; 0.6 `notes-downloaded` mode deliberately ignores it and
+leaves every eligible non-note file on demand regardless of size.
 
 Milestone 2B.2 stores opaque thumbnails per file and content SHA-256. A device that has the attachment bytes creates
 a JPEG or WebP thumbnail no larger than 49,152 bytes or 320 px on the long side; the server checks only the declared
@@ -192,6 +194,166 @@ owner-gated step in section C.
    accounts; the owned set and order must be unchanged, and a shared vault must appear only with
    `?include=shared`. Verify all nine new sharing routes return 401 `auth_missing` without a session as shown in
    section D.
+
+   **Milestone 3R-1 schema-8 roll (owner approval required; preparation only):** build both images from the same
+   reviewed commit, but do not change either tag until the following stopped-service backup and pre-roll evidence
+   are complete. The working production recipe copies SQLite through its backup API into the persistent `/data`
+   bind. Do not copy a database to the container's `/tmp`: that directory is tmpfs, and `docker cp` cannot recover
+   the backup from the removed one-off container.
+
+   ```bash
+   S=/srv/prod/stacks/akashic-records
+   D=/srv/prod/data/akashic-records
+   ROLL_DATE=$(date -u +%Y%m%d)
+   ARCHIVE="/srv/dev/archives/akashic-records-pre-3r1-$ROLL_DATE"
+   BACKUP_NAME="akashic-pre-3r1-$ROLL_DATE.db"
+
+   test ! -e "$ARCHIVE"
+   test ! -e "$D/$BACKUP_NAME"
+   install -d -m 0700 "$ARCHIVE"
+   cd "$S"
+   docker compose stop knowledge-api sync-server
+   docker compose run --rm -T --entrypoint python \
+     -e AKASHIC_BACKUP_FILE="/data/$BACKUP_NAME" tokens -c '
+   import os, sqlite3
+   source = sqlite3.connect("file:/data/akashic.db?mode=ro", uri=True)
+   target = sqlite3.connect(os.environ["AKASHIC_BACKUP_FILE"])
+   with target:
+       source.backup(target)
+   print(target.execute("PRAGMA integrity_check").fetchone()[0])
+   '
+
+   cp -a "$D/$BACKUP_NAME" "$ARCHIVE/akashic.db"
+   cp -a "$D/blobs" "$ARCHIVE/blobs"
+   cp -a "$D/tokens.json" "$ARCHIVE/tokens.json"
+   cp -a "$S/.env" "$ARCHIVE/.env"
+   cp -a "$S/compose.yaml" "$ARCHIVE/compose.yaml"
+   cp -a "$S/config" "$ARCHIVE/config"
+   ```
+
+   The backup command must print `ok`. The archive contains the consistent database plus `blobs/`, `tokens.json`,
+   `.env`, `compose.yaml` and `config/`; it deliberately excludes disposable `staging/` and does not duplicate
+   service secrets into this archive. With the services still stopped, capture table-by-table counts and kick-kind
+   counts from the backup. This function prints schema names and counts only—never row values.
+
+   ```bash
+   count_3r1_db() {
+     docker compose run --rm -T --entrypoint python tokens - "$1" <<'PY'
+   import sqlite3, sys
+
+   connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+   tables = [
+       row[0]
+       for row in connection.execute(
+           "SELECT name FROM sqlite_schema "
+           "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+       )
+   ]
+   for table in tables:
+       quoted = '"' + table.replace('"', '""') + '"'
+       count = connection.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
+       print(f"table,{table},{count}")
+   print(f"schema_version,{connection.execute('SELECT max(version) FROM schema_version').fetchone()[0]}")
+   for kind, count in connection.execute(
+       "SELECT kind, count(*) FROM kick_outbox GROUP BY kind ORDER BY kind"
+   ):
+       print(f"kick_kind,{kind},{count}")
+   print(f"kick_max_id,{connection.execute('SELECT coalesce(max(id), 0) FROM kick_outbox').fetchone()[0]}")
+   kick_sequence = connection.execute(
+       "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'kick_outbox'), 0)"
+   ).fetchone()[0]
+   print(f"kick_sequence,{kick_sequence}")
+   PY
+   }
+
+   count_3r1_db "/data/$BACKUP_NAME" > "$ARCHIVE/pre-counts.txt"
+   ```
+
+   Record the pre-roll maximum `kick_outbox.id` and its `sqlite_sequence` high-water mark as counts/ids only. Then
+   perform step 5 with both tags set to the same reviewed commit. Startup applies `0008_roots.sql`: it adds root
+   kind/trash/revision columns to `vaults`, creates `placements`, `account_feed_state` and `account_feed_events`,
+   and rebuilds `kick_outbox`, rewriting every `user_vault` kind to `user_root` without changing its id or target.
+   After both services are healthy, capture the post-roll counts and run the migration proof before any device test
+   or root mutation:
+
+   ```bash
+   cd "$S"
+   count_3r1_db /data/akashic.db > "$ARCHIVE/post-counts.txt"
+   docker compose run --rm -T --entrypoint python tokens - \
+     /data/akashic.db "/data/$BACKUP_NAME" <<'PY' > "$ARCHIVE/migration-0008.txt"
+   import sqlite3, sys
+
+   connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+   connection.execute("ATTACH DATABASE ? AS old", (sys.argv[2],))
+   print("integrity", connection.execute("PRAGMA integrity_check").fetchone()[0])
+   print("foreign_key_violations", len(connection.execute("PRAGMA foreign_key_check").fetchall()))
+   print("schema_version", connection.execute("SELECT max(version) FROM schema_version").fetchone()[0])
+
+   old_tables = [
+       row[0]
+       for row in connection.execute(
+           "SELECT name FROM old.sqlite_schema "
+           "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+       )
+   ]
+   count_mismatches = 0
+   for table in old_tables:
+       quoted = '"' + table.replace('"', '""') + '"'
+       before = connection.execute(f"SELECT count(*) FROM old.{quoted}").fetchone()[0]
+       after = connection.execute(f"SELECT count(*) FROM main.{quoted}").fetchone()[0]
+       expected = before + 1 if table == "schema_version" else before
+       if after != expected:
+           count_mismatches += 1
+           print("count_mismatch", table, before, after)
+   print("preexisting_table_count_mismatches", count_mismatches)
+
+   kick_mismatches = connection.execute(
+       """SELECT count(*) FROM old.kick_outbox AS o
+          LEFT JOIN main.kick_outbox AS n ON n.id = o.id
+          WHERE n.id IS NULL OR n.target_id <> o.target_id
+             OR n.created_at <> o.created_at OR n.attempts <> o.attempts
+             OR n.next_attempt_at <> o.next_attempt_at
+             OR coalesce(n.done_at, '') <> coalesce(o.done_at, '')
+             OR n.kind <> CASE WHEN o.kind = 'user_vault' THEN 'user_root' ELSE o.kind END"""
+   ).fetchone()[0]
+   print("kick_rewrite_mismatches", kick_mismatches)
+   print("old_kick_rows", connection.execute("SELECT count(*) FROM old.kick_outbox").fetchone()[0])
+   print("kick_rows", connection.execute("SELECT count(*) FROM kick_outbox").fetchone()[0])
+   print("old_kick_max_id", connection.execute("SELECT coalesce(max(id), 0) FROM old.kick_outbox").fetchone()[0])
+   print("kick_max_id", connection.execute("SELECT coalesce(max(id), 0) FROM kick_outbox").fetchone()[0])
+   print("old_kick_sequence", connection.execute(
+       "SELECT seq FROM old.sqlite_sequence WHERE name = 'kick_outbox'"
+   ).fetchone()[0])
+   print("kick_sequence", connection.execute(
+       "SELECT seq FROM sqlite_sequence WHERE name = 'kick_outbox'"
+   ).fetchone()[0])
+   print("non_folder_migrated_roots", connection.execute(
+       "SELECT count(*) FROM vaults WHERE kind <> 'folder'"
+   ).fetchone()[0])
+   print("nonzero_migrated_root_revision", connection.execute(
+       "SELECT count(*) FROM vaults WHERE min_client_revision <> 0"
+   ).fetchone()[0])
+   print("migrated_trashed_roots", connection.execute(
+       "SELECT count(*) FROM vaults "
+       "WHERE deleted_at IS NOT NULL OR deleted_by_session IS NOT NULL OR purge_after IS NOT NULL"
+   ).fetchone()[0])
+   for table in ("placements", "account_feed_state", "account_feed_events"):
+       print(table, connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+   PY
+   ```
+
+   Expect schema 7 → 8, integrity `ok`, zero foreign-key violations, zero pre-existing-table count mismatches, zero
+   kick rewrite mismatches, the same kick row count/max id/high-water mark, and every migrated vault row at
+   `kind='folder'`, `min_client_revision=0` with no root-trash timestamp. The three new account tables start empty.
+   Retain `pre-counts.txt` and `post-counts.txt` for the table-by-table record; the public matrix records only counts
+   and statuses. Do not roll back to an image pair that is not schema-8-compatible.
+
+   Schema 8 requires **no gateway edit**. The checked-in Caddy evidence is the existing
+   `@akashic_api path /healthz /v1/* /v2/*` matcher, which already sends every new root, placement and account-feed
+   HTTP route and the multiplexed `/v2/feed/ws` WebSocket upgrade to `knowledge-api:8080`; Caddy's `reverse_proxy`
+   handles the upgrade automatically. The separate `/sync` matcher remains only for document collaboration at
+   `akashic-sync:8090`. All new request bodies fit the ordinary 64 KB handle. Validate the unchanged live Caddyfile,
+   but do not edit or reload it for 3R-1.
 
 5. Roll both images. Build and verify them from the worktree, update both staged tags to the same commit, validate
    all configuration before starting, then recreate the services. Python startup applies database migrations
@@ -424,6 +586,10 @@ Record the release: `/srv/bootstrap/scripts/record-release.sh akashic-records $S
 
    **Milestone 3A also requires no gateway edit:** every sharing route stays in the ordinary 64 KB handle. Do not
    add a sharing matcher or change either existing request-body limit.
+
+   **Milestone 3R-1 also requires no gateway edit:** its HTTP routes and multiplexed feed socket all begin `/v2/`,
+   so the existing `@akashic_api` matcher sends them to `knowledge-api:8080` and preserves WebSocket upgrades. Do not
+   route `/v2/feed/ws` to `akashic-sync`; that service continues to own only `/sync` document sockets.
    ```bash
    cd /srv/infra/gateway
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
@@ -505,6 +671,39 @@ accepts a share, repeat the request for the second account: the default result m
 vaults, while `GET /v2/vaults?include=shared` must add the active shared vault. Record only ids, counts, statuses and
 response sizes, never access tokens, email addresses, names or content. Put the sanitized schema, route and listing
 results in [test-matrix.md](test-matrix.md) §9.
+
+After the owner-approved 3R-1 schema-8 roll and before publishing the beta, verify every new route through the
+public API path. Without authorization, the ten HTTP requests below must return 401 `auth_missing` with
+`WWW-Authenticate: Bearer` before id or body validation. A WebSocket attempt on `/v2/feed/ws` without the existing
+bearer subprotocol must not receive a usable subscription and must close as unauthenticated; with a short-lived
+session it must negotiate `akashic.feed.v2` plus `akashic.client-revision.6`.
+
+```bash
+API=https://api.chronovortex.dev/akashic-records
+ZERO_ID=00000000000000000000000000000000
+
+curl -si "$API/v2/roots"
+curl -si -X POST "$API/v2/roots"
+curl -si -X PATCH "$API/v2/roots/$ZERO_ID"
+curl -si -X POST "$API/v2/roots/$ZERO_ID/trash"
+curl -si -X POST "$API/v2/roots/$ZERO_ID/restore"
+curl -si "$API/v2/roots/trash"
+curl -si "$API/v2/placements"
+curl -si -X PUT "$API/v2/placements/$ZERO_ID"
+curl -si -X DELETE "$API/v2/placements/$ZERO_ID"
+curl -si "$API/v2/account/feed"
+
+unset ZERO_ID
+```
+
+With short-lived authenticated sessions kept out of commands and logs, confirm revision 6 capabilities, create one
+disposable file root and one untouched folder root, and exercise tree, ops, feed, upload start, pass issuance and
+feed subscription. Revision 6 must succeed. Repeating with `X-Akashic-Client-Revision: 5` (or no header) must return
+426 `update_required` for the file root while the untouched folder root still works; old `GET /v2/vaults` must omit
+the file root. Confirm an unknown, trashed and forbidden root each produces the same `denied` mux frame, account
+sequences are contiguous per user, and a malformed frame closes with 4400. Record only ids, counts, sizes, statuses,
+timing bounds, sequence numbers and audit actions in [test-matrix.md](test-matrix.md) §10—never credentials, passes,
+names, paths or content.
 
 After the owner-approved 2B.2 roll, and before publishing the beta, verify the new content-thumbnail route and the
 retained 2B.1 version alias through the public path. Use a disposable owner-controlled file version that does not
@@ -588,7 +787,14 @@ scripts/release.sh --beta 0.4.0-beta.2
 scripts/release.sh --beta 0.4.0-beta.3
 # Milestone 3A controller step only after final review, merge, approved schema-7 rollout, and §9 deployment checks (device rows S1–S7 run on the beta):
 scripts/release.sh --beta 0.5.0-beta.1
+# Milestone 3R-1 controller step only after final review, merge, approved schema-8 roll, and §10 deployment checks (device rows R1–R10 run on the beta):
+scripts/release.sh --beta 0.6.0-beta.1
 ```
+
+Beta releases use `AKASHIC_RELEASE_VERSION` while packaging, so `0.6.0-beta.1` does not change the stable
+`manifest.json`, `versions.json` or plugin package version and does not create `manifest-beta.json`. The release
+workflow supplies the 0.6.0-beta.1 notes and packaged manifest from the tag. Do not invoke this command during roll
+preparation: it tags and pushes after running the gate.
 
 The tag triggers `.github/workflows/release.yml`. It verifies the tag equals `manifest.json`'s version, runs lint
 (Obsidian's rules), typecheck, tests and build, attests build provenance, and publishes the release: `main.js`,

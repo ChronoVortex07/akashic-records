@@ -2,7 +2,7 @@
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
 project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and the **Phase 1
-platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 is the latest), and evidence is in
+platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
 ## State (Phase 0, 2026-12-01)
@@ -284,27 +284,9 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-017 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0b. 3R-1 "Akashic folders" — IN PROGRESS (subagent-driven), local branch `akashic-3r1` (NOT pushed).**
-     Design `docs/superpowers/specs/2026-12-07-akashic-folders-design.md` (approved; planning rulings appended to §9:
-     out-to-local moves to 3R-2, Make local is in 3R-1). Plan `docs/superpowers/plans/2026-12-07-3r1-akashic-folders.md`
-     (13 tasks, owner said "Go" 2026-12-07; owner: stop at the phase end or when Codex runs out, then hand off).
-     **Resume:** invoke superpowers:subagent-driven-development; its ledger
-     `.superpowers/sdd/2026-12-07-3r1-akashic-folders/progress.md` (git-ignored) says which tasks are complete and holds
-     every ruling; read `references/resuming.md` first. Dispatch helpers in that folder: `make-dispatch.sh N "<context>"
-     [notes]` (task spec = brief + Global Constraints + `impl-tail.md`), `make-review.sh N BASE HEAD`,
-     `make-rereview.sh N ROUND FIX_BASE HEAD findings.md`; code maps `map-{A,B,C,D}-report.md`. Codex workers cannot
-     commit: the controller commits each task (`git add -A <dirs>`; chmod a+r new files first), then reviews BASE..HEAD.
-     **State at hand-off (2026-12-08, stopped at Codex 98% per the owner):** Tasks **1–7 complete** and reviewed
-     (server: schema 8 roots + root trash + client-revision gate, placements + per-user account feed, multiplexed feed
-     socket + `user_root` kicks; plugin: contracts, registry + zero-copy migration + placements, change router,
-     multi-root engine). **OPEN, do first:** the full `check.sh` failed ONE plugin test under load —
-     `syncMultiRootEngine.test.ts` › "migrated binding resumes with no transfers" saw one `downloadRange` (passes 6/6 in
-     isolation). Treat it as a real re-download race (Review Focus 2), not a flake: debug, fix, prove with ≥128 loaded
-     runs, re-run `ch run scripts/check.sh`. Then Task 8 (its `task-8-notes.md` carries the Task 7 finding on top
-     delete + owner rename). Deferred minors for the final review are listed in the ledger. Ledger copy:
-     `/srv/dev/archives/akashic-records-3r1-sdd-ledger-wip-20261208.md` (the workspace is git-ignored).
-     Codex ran 85% → 98% on Tasks 1–7 (the owner's quota go-ahead covered that session only; a new session asks again
-     past 80%). Astra standing clearance holds for Akashic work.
+   - **0b. 3R-1 "Akashic folders" — IMPLEMENTED** on local branch `akashic-3r1` (not pushed). Final whole-branch
+     review is pending; after that, the remaining steps are the owner-approved schema-8 roll, BRAT beta
+     `0.6.0-beta.1`, and the Android + iPad device check in `docs/test-matrix.md` §10.
 1. **Owner device check for 3A** — done 2026-12-07 (owner: "tests pass"; gaps above). Original row text:
    test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
    iPhone skipped by ruling). Needs the owner plus a second active account (e.g. the `Zedong Lin` member) signed in on

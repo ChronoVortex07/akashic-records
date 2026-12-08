@@ -303,3 +303,55 @@ binding**; a crash between recording and displaying it may omit the notice, but 
 state remains visible. Removal or leave trashes synced local files, retains rescue copies, and unbinds. Copies
 already present on another person's device cannot be recalled.
 
+## ADR-018 — Milestone 3R-1 Akashic folders (2026-12-09)
+
+An Obsidian vault can now hold many independently synchronized roots instead of being one server container. The
+server deliberately keeps the `vaults` table and internal `vault_id` names, while every new public surface says
+root (`RootInfo`, `/v2/roots`, `root_id`); one root is one `vaults` row and its kind is `folder` or `file`. API
+revision 6 identifies the new model. Revision-6 clients send `X-Akashic-Client-Revision: 6` on HTTP and
+`akashic.client-revision.6` on WebSockets; a missing revision means 5. A visible root above the caller's
+`min_client_revision` returns 426 `update_required` on every data route and subscription, old vault listings omit
+such roots, and file roots start at revision 6. Untouched folder roots remain usable by 0.5.0-beta.2 and directory
+0.1.1 clients. Owners can trash a root for 30 days; the single `vault_role` policy makes a trashed root invisible
+everywhere else, including to former grantees, until owner restore or maintenance purge.
+
+Placements are private account metadata: one `(user_id, root_id)` row carries a vault-relative path, with `''`
+meaning the vault top. A placement never grants access and is never disclosed to another user. If a device cannot
+use the account path, it chooses a keep-both local path and does not rewrite the account row. In particular, a root
+already at `''` stays there on `placement.changed`, and another root is never moved to `''`: a vault-top root has no
+disk entry to rename, and an account-side change must not unexpectedly move an entire migrated vault. Accepted
+shares use a keep-both child under `Shared with me`; there is no empty-vault rule.
+
+Root and placement discovery use a retained, per-user account feed. `root.added`, `root.updated`, `root.removed`
+and `placement.changed` take the same transaction as their change and publish only after commit; pruning produces
+`reset`. Invitation events remain polled because per-invitation events would violate 3A's equal-query privacy rule.
+One `WS /v2/feed/ws` connection multiplexes the account high-water mark and up to 512 root subscriptions with
+`akashic.feed.v2`. Unknown, trashed and forbidden subscriptions receive byte-identical `denied` frames; access loss
+uses `revoked`, malformed frames close with 4400, and old per-vault sockets remain. The canonical kick is
+`user_root`; migration rewrites queued `user_vault` rows, while the relay accepts the old spelling as an ingress
+alias and installs no 300-second denial. The K1 socket rule retires a lone-root transport when it holds no root
+other than the revoked one, including when unsubscribe wins the race, but keeps a transport that still holds any
+other root.
+
+Device-local state is split without copying sync history. The install registry
+`akashic-records-vault:{installId}` owns roots, local-item exclusions, per-folder download modes, account cursor and
+flags. Each root retains a full `LocalStore`: the migrated root keeps `akashic-records-sync:{installId}` and its
+existing binding, cursor, journals, queued operations, uploads and placeholders; later roots use
+`akashic-records-sync:{installId}:{rootId}`. Migration therefore performs zero uploads, downloads, creates or
+deletes apart from ordinary catch-up, and removing one root deletes only that root's database. Shutdown discards a
+pending 250 ms delete batch rather than routing an incomplete top-delete observation; the server copy restores it
+on the next start.
+
+Only paths inside a placement route to that root. The config directory, `.trash`, `Akashic Records backups`, the
+top-level `Shared with me` folder and registry local items remain local. Download modes are inherited by folder node
+id: desktop defaults to `available-offline`, while mobile `notes-downloaded` always downloads note text and leaves
+other files as placeholders until opened, embedded or pinned, regardless of the old 20 MiB threshold. Online-only
+notes remain 3R-3.
+
+Planning ruling P1 defers splitting to 3R-2: in 3R-1 every drag out of a root or between roots moves back with one
+notice; moves within a root remain ordinary, local-to-root creates there, and moving a root top changes only its
+placement. Planning ruling P2 keeps Make local in 3R-1: it preserves this device's copy while removing the root for
+other devices and grantees. The bundle guard was raised from 600 KB to 700 KB because 3R-1 legitimately adds the
+multi-root engine and its UI; it still guards against accidentally bundling a large dependency without forcing
+user-facing copy to be shortened.
+

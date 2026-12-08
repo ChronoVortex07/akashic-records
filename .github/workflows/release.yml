@@ -55,6 +55,23 @@ jobs:
             # BRAT requires the release title, tag and packaged manifest version to be identical.
             release_title="$GITHUB_REF_NAME"
             release_options+=(--prerelease)
+            if [[ "$GITHUB_REF_NAME" == "0.6.0-beta.1" ]]; then
+              cat > notes.md <<NOTES
+          **Akashic folders beta for BRAT testers.** Turn folders and files into independently synced roots, place
+          several roots in one Obsidian vault, and accept shared roots without requiring an empty vault. Existing
+          0.5 bindings migrate in place without re-uploading or re-downloading their contents.
+
+          This beta adds the Akashic panel, explorer and note-header actions, the desktop status bar, per-folder
+          **Notes downloaded, files on open** / **Available offline** modes, Make local, Stop syncing, and 30-day
+          owner root trash. Untouched folder roots remain compatible with 0.5.0-beta.2; file roots and placements an
+          old client cannot represent ask that device to update.
+
+          In BRAT, add ChronoVortex07/akashic-records and track the latest release. The Obsidian community directory
+          remains on the stable release.
+
+          Built by GitHub Actions from ${GITHUB_SHA:0:12} with a build-provenance attestation.
+          NOTES
+            else
             cat > notes.md <<NOTES
           **Beta for BRAT testers.** In BRAT, add \`ChronoVortex07/akashic-records\` and track the latest release.
           The Obsidian community directory remains on the stable release.
@@ -62,6 +79,7 @@ jobs:
           Built by GitHub Actions from \`${GITHUB_SHA:0:12}\` with a build-provenance attestation
           (\`gh attestation verify main.js -R ChronoVortex07/akashic-records\`).
           NOTES
+            fi
           else
             cat > notes.md <<NOTES
           Install from Obsidian: **Settings → Community plugins → Browse → "Akashic Records"** (once listed),
