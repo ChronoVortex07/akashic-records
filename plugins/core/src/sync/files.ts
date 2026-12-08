@@ -76,6 +76,8 @@ export interface FileManagerDeps {
   nodes: () => ReadonlyMap<string, LocalNode>;
   /** May await FileHooks, but must never call beforeRemoteRemoval from inside a split. */
   splitOccupied: (nodeId: string, localOnly?: boolean) => Promise<string | null>;
+  /** Local I/O only, called on the tree queue before its removal commit. */
+  preserveRemoved?: (node: LocalNode) => Promise<void>;
   /** Durably updates TreeSync's content fields before FileState/Transfer acknowledge a commit. */
   recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
   /** Requests optional preview work without waiting for it to finish. */
@@ -137,6 +139,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private readonly initialDeletes: Array<Pick<LocalChange, 'path' | 'kind'>> = [];
   private readonly stopOwnershipTracking: () => void;
   private readonly uploads = new Map<string, Transfer>();
+  private readonly removing = new Set<string>();
+  private readonly uploadEpochs = new Map<string, number>();
   private readonly announced = new Set<string>();
   private readonly jobs: Job[] = [];
   private readonly jobPriorities = new Map<Job, TransferPriority>();
@@ -533,7 +537,10 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   fileContentChanged(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'remote'); }
 
-  fileRemoved(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'removed'); }
+  fileRemoved(nodeId: string): Promise<void> {
+    this.removing.delete(nodeId);
+    return this.enqueueHook(nodeId, 'removed');
+  }
 
   private enqueueHook(nodeId: string, kind: HookJob['kind']): Promise<void> {
     if (this.disposed) return Promise.resolve();
@@ -632,35 +639,45 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   async beforeRemoteRemoval(nodeId: string): Promise<void> {
-    // Tree changes must never wait for a transfer (including a paused lane).
-    // Preserve dirty bytes through the durable local-only split before removing the node.
-    await this.run(async () => {
-      const node = this.node(nodeId);
-      if (!node || await this.deleteEmptyPlaceholder(node)) return;
-      if (this.uploads.has(nodeId) || !await this.localBytesCommitted(nodeId)) {
-        if (await this.deps.adapter.stat(node.path) !== null) await this.split(node, true);
+    if (this.disposed) throw new Error('File synchronization was disposed');
+    // This is owned by the tree queue, never FileManager's transfer/announcement queue.
+    const node = this.deps.nodes().get(nodeId);
+    if (!node) return;
+    this.removing.add(nodeId);
+    this.uploadEpochs.set(nodeId, (this.uploadEpochs.get(nodeId) ?? 0) + 1);
+    this.removeJobs(nodeId);
+    await this.load(); // Local metadata only; no transfer/budget lease or network wait.
+    if (!await this.deleteEmptyPlaceholder(node) &&
+        (this.uploads.has(nodeId) || !await this.localBytesCommitted(node))) {
+      if (await this.deps.adapter.stat(node.path) !== null) {
+        if (this.deps.preserveRemoved !== undefined) await this.deps.preserveRemoved(node);
+        else await this.split(node, true);
       }
-      // The removal hook owns retryable upload cancellation after tree commit.
-      this.removeJobs(nodeId);
-    });
+    }
+    // fileRemoved queues retryable cancellation after tree commit, off the tree queue.
     if (this.disposed) throw new Error('File synchronization was disposed');
   }
 
-  private async localBytesCommitted(nodeId: string): Promise<boolean> {
-    const node = this.node(nodeId);
-    if (!node) return true;
+  private async localBytesCommitted(node: LocalNode): Promise<boolean> {
     const stat = await this.deps.adapter.stat(node.path);
     if (stat === null) return true;
-    const state = this.states.get(nodeId);
+    const state = this.states.get(node.id);
     if (stat.size > this.maxBytes() || state?.status !== 'synced' || state.versionId === null) return false;
-    const disk = await this.readDisk(nodeId);
-    return disk !== null && disk.sha256 === state.sha256;
+    // If a transfer owns the byte budget, keep a conservative copy instead of waiting.
+    const release = this.deps.byteBudget.tryRead(stat.size);
+    if (release === null) return false;
+    try {
+      const data = await this.deps.adapter.readBinary(node.path);
+      const hash = await sha256Bytes(data);
+      const after = await this.deps.adapter.stat(node.path);
+      return after !== null && sameStat(stat, after) && data.length === stat.size && hash === state.sha256;
+    } finally { release(); }
   }
 
   private async deleteEmptyPlaceholder(node: LocalNode, abandonedIncoming = false): Promise<boolean> {
     if (!this.ownsPlaceholder(node)) return false;
     const stat = await this.deps.adapter.stat(node.path);
-    const current = this.node(node.id);
+    const current = this.deps.nodes().get(node.id);
     if (stat?.size !== 0 || current?.path !== node.path || !this.ownsPlaceholder(node)) return false;
     // A commit or a new announcement can supersede incoming cleanup during stat.
     if (abandonedIncoming && (contentOf(current) !== null || current.incoming)) return false;
@@ -681,6 +698,15 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   download(nodeId: string): Promise<void> {
     return this.downloadOrWait(nodeId, false).then(() => undefined);
+  }
+
+  /** COMMIT reads local readiness without joining the transfer queue. */
+  async localCopyReady(nodeId: string): Promise<boolean> {
+    const node = this.node(nodeId);
+    const state = this.states.get(nodeId);
+    return node !== null && state !== undefined && state.status !== 'placeholder' &&
+      state.status !== 'placeholder-pending' && !this.ownsPlaceholder(node) &&
+      await this.deps.adapter.stat(node.path) !== null;
   }
 
   /** Make local uses the ordinary demand lane and its shared byte/hash budget. */
@@ -912,6 +938,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   private node(nodeId: string): LocalNode | null {
+    if (this.removing.has(nodeId)) return null;
     const node = this.deps.nodes().get(nodeId);
     return node?.kind === 'file' ? node : null;
   }
@@ -1215,7 +1242,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         this.uploads.set(later.nodeId, fresh);
       }
     }
-    const started = await this.mutate(() => this.deps.api.startUpload(this.deps.vaultId, {
+    const started = await this.uploadMutation(nodeId, () => this.deps.api.startUpload(this.deps.vaultId, {
       intent_id: intentId,
       node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
     }));
@@ -1242,6 +1269,20 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private uploadBase(nodeId: string): string | null {
     const state = this.states.get(nodeId);
     return state?.status === 'placeholder' ? this.node(nodeId)?.contentVersionId ?? null : state?.versionId ?? null;
+  }
+
+  /** Removal revokes both early announcements and lane uploads across their awaits. */
+  private async uploadMutation<T>(nodeId: string, write: () => Promise<T>): Promise<T> {
+    const epoch = this.uploadEpochs.get(nodeId) ?? 0;
+    const check = () => {
+      if (this.node(nodeId) === null || (this.uploadEpochs.get(nodeId) ?? 0) !== epoch) {
+        throw new Error('Attachment upload was removed');
+      }
+    };
+    check();
+    const result = await this.mutate(write);
+    check();
+    return result;
   }
 
   private async deleteUpload(nodeId: string, reconcileRemote = false, acknowledged = false): Promise<void> {
@@ -1616,7 +1657,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         if (this.disposed) return;
         if (!latest) { await this.deleteUpload(nodeId, true); return; }
         if (latest.sha256 !== disk.sha256) continue;
-        const committed = await this.mutate(() => this.deps.api.commitUpload(sent));
+        const committed = await this.uploadMutation(nodeId, () => this.deps.api.commitUpload(sent));
         if (this.disposed) return;
         await this.finishUpload(nodeId, latest, committed);
       } else await this.finishUpload(nodeId, disk, sent);
@@ -1674,7 +1715,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         const piece = disk.data.subarray(index * pieceBytes, Math.min((index + 1) * pieceBytes, disk.size));
         const hash = await sha256Bytes(piece);
         if (this.disposed) return null;
-        await this.mutate(() => this.deps.api.putPiece(uploadId, index, piece, hash));
+        await this.uploadMutation(nodeId, () => this.deps.api.putPiece(uploadId, index, piece, hash));
         if (this.disposed) return null;
         done += piece.length;
         this.setProgress(disk.path, 'up', done, disk.size);

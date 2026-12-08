@@ -86,6 +86,7 @@ export interface OpenNotesSource {
 
 export interface RootRuntimeDeps {
   rescue?: RescueNamespace;
+  reserveLocal: (path: string) => Promise<void>;
   /** Called once access is gone; `rescueFolder` is the vault's local-only rescue folder, which stays on disk. */
   onAccessLost?: (rescueFolder?: string) => void;
   /** Called only after the engine created a rescue root and wrote its nonce marker. */
@@ -94,6 +95,7 @@ export interface RootRuntimeDeps {
   store: LocalStore;
   adapter: VaultAdapter;
   feedHub: FeedHub;
+  activateFeed: () => void;
   byteBudget: ByteBudget;
   transferLane: TransferLane;
   registry: Registry;
@@ -137,6 +139,7 @@ export class RootRuntime {
   readonly store: LocalStore;
   private readonly adapter: RoutedRootAdapter;
   private readonly feedHub: FeedHub;
+  private readonly activateFeed: () => void;
   private readonly byteBudget: ByteBudget;
   private readonly transferLane: TransferLane;
   private readonly registry: Registry;
@@ -181,6 +184,13 @@ export class RootRuntime {
   private changeTail: Promise<void> = Promise.resolve();
   private lifecycleTail: Promise<void> = Promise.resolve();
   private generation = 0;
+  private lifecycleSignal: AbortSignal | null = null;
+  private readonly abortLifecycle = (): void => {
+    this.generation++;
+    this.acceptingWork = false;
+    this.interruptAttachmentsReady();
+    this.quiesceComponents();
+  };
   private binding: Binding | null = null;
   private acceptingWork = false;
   private editorBindingToken: object = {};
@@ -195,6 +205,7 @@ export class RootRuntime {
   private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
   private stopStorageRefresh: (() => void) | null = null;
   private readonly rescue?: RescueNamespace;
+  private readonly reserveLocal: (path: string) => Promise<void>;
   private readonly isMobile: boolean;
   private readonly mobileDownloadMb: () => number | null;
 
@@ -202,7 +213,9 @@ export class RootRuntime {
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
     this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
     this.api = deps.api;
+    this.activateFeed = deps.activateFeed;
     this.rescue = deps.rescue;
+    this.reserveLocal = deps.reserveLocal;
     this.store = deps.store;
     this.adapter = new RoutedRootAdapter(deps.adapter);
     this.feedHub = deps.feedHub;
@@ -242,7 +255,8 @@ export class RootRuntime {
     this.binding = { ...this.binding, vaultName: name, ownerName };
   }
 
-  start(binding: Binding): Promise<void> {
+  start(binding: Binding, signal: AbortSignal): Promise<void> {
+    this.followLifecycle(signal);
     if (this.binding?.vaultId !== binding.vaultId || this.binding.userId !== binding.userId
       || this.binding.serviceUrl !== binding.serviceUrl) this.pendingDownloads.clear();
     this.editorBindingToken = {};
@@ -257,11 +271,13 @@ export class RootRuntime {
   /** Applies an initial non-destructive plan before making the binding durable and starting live sync. */
   bind(
     binding: Binding,
+    signal: AbortSignal,
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
     beforeApply?: () => Promise<void>,
     beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
+    this.followLifecycle(signal);
     this.pendingDownloads.clear();
     this.editorBindingToken = {};
     this.binding = { ...binding };
@@ -275,6 +291,7 @@ export class RootRuntime {
   }
 
   stop(): Promise<void> {
+    this.lifecycleSignal?.removeEventListener('abort', this.abortLifecycle);
     this.pendingDownloads.clear();
     this.editorBindingToken = {};
     this.binding = null;
@@ -310,6 +327,7 @@ export class RootRuntime {
   }
 
   onResume(): Promise<void> {
+    this.lifecycleSignal?.throwIfAborted();
     const requestedGeneration = this.generation;
     return this.enqueueLifecycle(async () => {
       if (requestedGeneration !== this.generation) return;
@@ -604,11 +622,27 @@ export class RootRuntime {
       if (node.kind === 'file') await files.prepareLocalCopy(node.id);
       if (!this.acceptingWork) throw new Error('Sync engine is not running');
     }
-    const current = subtree();
-    if (current.length !== nodes.length || current.some((node, i) =>
-      node.id !== nodes[i]!.id || node.path !== nodes[i]!.path || node.contentVersionId !== nodes[i]!.contentVersionId)) {
-      throw new Error('Item changed during local preparation');
-    }
+  }
+
+  /** The same queue owns remote events and the complete reservation/delete commit. */
+  async commitLocalSubtree(path: string, preparing: boolean, reserve: () => Promise<void>): Promise<boolean> {
+    let committed = false;
+    await this.queueChange(async () => {
+      const tree = this.tree;
+      const files = this.files;
+      if (!this.acceptingWork || tree === null || files === null) throw new Error('Sync engine is not running');
+      if (this.roleGate?.role() === 'viewer') throw new Error('Write access is required');
+      if (preparing) {
+        for (const node of tree.trackedNodes().values()) {
+          if ((node.path === path || node.path.startsWith(`${path}/`)) && node.kind === 'file' &&
+              !await files.localCopyReady(node.id)) return;
+        }
+      }
+      await reserve();
+      await this.forgetSubtree(path);
+      committed = true;
+    });
+    return committed;
   }
 
   async forgetSubtree(path: string): Promise<void> {
@@ -856,6 +890,19 @@ export class RootRuntime {
     for (const node of nodes) this.pendingAccessSnapshots.delete(node.id);
   }
 
+  private followLifecycle(signal: AbortSignal): void {
+    signal.throwIfAborted();
+    this.lifecycleSignal?.removeEventListener('abort', this.abortLifecycle);
+    this.lifecycleSignal = signal;
+    signal.addEventListener('abort', this.abortLifecycle, { once: true });
+  }
+
+  private async startupStep<T>(pending: Promise<T>): Promise<T> {
+    const result = await pending;
+    this.lifecycleSignal?.throwIfAborted();
+    return result;
+  }
+
   private async startNow(
     binding: Binding,
     generation: number,
@@ -866,9 +913,10 @@ export class RootRuntime {
       beforeCommit?: () => Promise<void>;
     },
   ): Promise<InitialBindResult> {
+    this.lifecycleSignal?.throwIfAborted();
     let committed = initial === undefined;
-    await this.stopComponents();
-    await this.drainRetiredFiles();
+    await this.startupStep(this.stopComponents());
+    await this.startupStep(this.drainRetiredFiles());
     if (generation !== this.generation) return { committed, connected: false };
     this.filesSummary = null;
     this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
@@ -885,12 +933,13 @@ export class RootRuntime {
       filesSummary: null,
     });
     try {
+      this.lifecycleSignal?.throwIfAborted();
       const presence = new Presence(async () => (await this.api.people(binding.vaultId)).people,
         isSharedBinding(binding) ? undefined : binding.userId);
       this.presence = presence;
-      await presence.refresh();
+      await this.startupStep(presence.refresh());
       if (generation !== this.generation) return { committed, connected: false };
-      const cachedNodes = new Map((await this.store.nodes()).map((node) => [node.id, node]));
+      const cachedNodes = new Map((await this.startupStep(this.store.nodes())).map((node) => [node.id, node]));
       if (generation !== this.generation) return { committed, connected: false };
       const limits = {
         maxFileBytes: DEFAULT_MAX_FILE_BYTES,
@@ -914,9 +963,10 @@ export class RootRuntime {
           else await files.download(node.id);
         } },
       });
-      await roleGate.initialize(binding, initial === undefined);
+      await this.startupStep(roleGate.initialize(binding, initial === undefined));
       this.roleGate = roleGate;
       this.binding = binding;
+      this.lifecycleSignal?.throwIfAborted();
       roleGate.subscribe(() => { for (const listener of this.listeners) listener(); });
       let accessReady = false;
       let roleChangeGeneration: number | null = null;
@@ -936,25 +986,25 @@ export class RootRuntime {
       }) : null;
       this.accessMonitor = monitor;
       const checkAccess = monitor === null ? {} : { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason) };
-      await monitor?.check('feed');
+      await this.startupStep<unknown>(monitor?.check('feed') ?? Promise.resolve());
       if (generation !== this.generation) return { committed, connected: false };
       // An initial bind has no viewer era to preserve: its plan runs under the current role.
       if (initial !== undefined) delete binding.upgradeReset;
       if (binding.accessReset === true || binding.upgradeReset === true) {
-        const rescued = await this.rescueAccessEdits(roleGate, this.pendingAccessSnapshots, binding.accessReset === true);
+        const rescued = await this.startupStep(this.rescueAccessEdits(roleGate, this.pendingAccessSnapshots, binding.accessReset === true));
         if (this.accessRescued !== null) this.accessRescued += rescued;
         // Started after an access change settled elsewhere (e.g. a restart): announce it here, once.
         else if (roleGate.role() === 'viewer' || rescued > 0) {
           this.accessRescued = rescued;
           try {
-            await this.announceAccessChange(roleGate, binding);
+            await this.startupStep(this.announceAccessChange(roleGate, binding));
           } finally {
             this.accessRescued = null;
           }
         }
         this.restoreAfterAccessChange = true;
         cachedNodes.clear();
-        for (const node of await this.store.nodes()) cachedNodes.set(node.id, node);
+        for (const node of await this.startupStep(this.store.nodes())) cachedNodes.set(node.id, node);
       }
       accessReady = true;
       const adapter = isSharedBinding(binding) ? roleGate.adapter : this.adapter;
@@ -1090,6 +1140,13 @@ export class RootRuntime {
         adapter,
         nodes,
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
+        preserveRemoved: async (node) => {
+          if (this.rescue !== undefined) { await roleGate.preserve(node.path); return; }
+          const path = await tree.splitOccupiedFile(node.id, true);
+          // The split's journal protects the copy until the vault-wide reservation
+          // is published. Tree removal cannot advance past this local I/O boundary.
+          if (path !== null) await this.reserveLocal(path);
+        },
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
         afterAnnounce: (nodeId, sha256, path, stat) => {
           void thumbnails.afterAnnounce(nodeId, sha256, path, stat);
@@ -1144,16 +1201,17 @@ export class RootRuntime {
       });
       this.files = files;
       this.localFilesStatus = emptyFilesStatus();
-      if (initial === undefined) this.localFilesStatus = await files.hydrateStatus();
+      if (initial === undefined) this.localFilesStatus = await this.startupStep(files.hydrateStatus());
       if (generation !== this.generation) return { committed, connected: false };
-      await this.refreshStatus();
-      const capabilities = await this.api.capabilities();
+      await this.startupStep(this.refreshStatus());
+      const capabilities = await this.startupStep(this.api.capabilities());
       if (capabilities.sync === undefined) throw new Error('The service does not advertise note sync');
       const syncUrl = capabilities.sync.url;
       if (generation !== this.generation) return { committed, connected: false };
       // Seed ownership before DocManager's startup microtask can ingest changed disk files.
-      if (this.openNotes !== undefined) this.workspaceLive = await this.resolveOpenNotes();
+      if (this.openNotes !== undefined) this.workspaceLive = await this.startupStep(this.resolveOpenNotes());
       if (generation !== this.generation) return { committed, connected: false };
+      this.lifecycleSignal?.throwIfAborted();
       const docs = new DocManager({
         ...checkAccess,
         roleGate,
@@ -1161,8 +1219,8 @@ export class RootRuntime {
         store: this.store,
         adapter,
         syncUrl,
-        createSocket: this.createDocSocket,
-        socket: () => this.docSocket(syncUrl),
+        createSocket: (url) => { this.lifecycleSignal?.throwIfAborted(); return this.createDocSocket(url); },
+        socket: () => { this.lifecycleSignal?.throwIfAborted(); return this.docSocket(syncUrl); },
         now: this.now,
         onStatusChange: () => {
           if (generation === this.generation) {
@@ -1191,25 +1249,25 @@ export class RootRuntime {
       this.docs = docs;
       this.tree = tree;
       this.files = files;
-      await refreshStorage();
+      await this.startupStep(refreshStorage());
       if (generation !== this.generation) return { committed, connected: false };
-      await tree.start();
+      await this.startupStep(tree.start());
       if (generation !== this.generation) return { committed, connected: false };
       treeReady = true;
       if (this.restoreAfterAccessChange) {
-        await tree.relist();
+        await this.startupStep(tree.relist());
         for (const node of tree.trackedNodes().values()) {
-          if (node.kind === 'note') await docs.restoreSynced(node.id);
-          else if (node.kind === 'file' && !await adapter.pathExists(node.path)) await files.download(node.id);
+          if (node.kind === 'note') await this.startupStep(docs.restoreSynced(node.id));
+          else if (node.kind === 'file' && !await this.startupStep(adapter.pathExists(node.path))) await this.startupStep(files.download(node.id));
         }
         this.restoreAfterAccessChange = false;
         // A live transition announces first, then clears the reset and its notice claim.
         // Restart recovery has no outer batch and can finish the reset here.
-        if (initial === undefined && this.accessRescued === null) await this.completeAccessReset(binding);
+        if (initial === undefined && this.accessRescued === null) await this.startupStep(this.completeAccessReset(binding));
       }
-      await files.recoverPlaceholderRenames(async (change) => {
+      await this.startupStep(files.recoverPlaceholderRenames(async (change) => {
         if (await roleGate.admit(change) === 'pass') await tree.onLocalChange(change);
-      });
+      }));
       if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined) {
         for await (const progress of applyBinding(initial.plan, {
@@ -1220,6 +1278,7 @@ export class RootRuntime {
           deviceName: this.deviceName,
           ...(initial.beforeApply === undefined ? {} : { beforeApply: initial.beforeApply }),
         })) {
+          this.lifecycleSignal?.throwIfAborted();
           if (generation !== this.generation) return { committed, connected: false };
           initial.onProgress(progress);
         }
@@ -1267,13 +1326,14 @@ export class RootRuntime {
         return changing;
       };
       if (this.openNotes !== undefined) {
+        this.lifecycleSignal?.throwIfAborted();
         this.offOpenNotes = this.openNotes.onChange(() => {
           void this.queueChange(async () => {
             await this.reconcileOpenNotes();
             await this.refreshStatus();
           });
         });
-        await this.reconcileOpenNotes(true);
+        await this.startupStep(this.reconcileOpenNotes(true));
       }
 
       let filesStart: Promise<void> | null = null;
@@ -1396,25 +1456,27 @@ export class RootRuntime {
       if (initial !== undefined) {
         // Persistence is the binding commit boundary. Everything that can still fail after
         // this point is owned by RootFeed, which keeps its catch-up backoff alive.
-        await initial.beforeCommit?.();
+        await this.startupStep(initial.beforeCommit?.() ?? Promise.resolve());
         if (generation !== this.generation) return { committed, connected: false };
-        await this.store.setBinding(binding);
+        await this.startupStep(this.store.setBinding(binding));
         committed = true;
         if (generation !== this.generation) return { committed, connected: false };
       }
       startingFeed = true;
+      this.lifecycleSignal?.throwIfAborted();
+      this.activateFeed();
       feed.start();
       startingFeed = false;
-      await feed.catchUp();
+      await this.startupStep(feed.catchUp());
       if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
       filesStartReady = true;
-      await initializeFiles();
+      await this.startupStep(initializeFiles());
       if (this.feedRecoveryState(generation, feed) === null) return { committed, connected: false };
       this.acceptingWork = true;
       this.retryPendingDownloads();
       // Status may already be live from the socket; editor hosts still need the readiness transition.
       for (const listener of this.listeners) listener();
-      const connected = await this.refreshFeedStatus(generation, feed);
+      const connected = await this.startupStep(this.refreshFeedStatus(generation, feed));
       return { committed, connected };
     } catch (error) {
       if (generation !== this.generation) return { committed, connected: false };
@@ -1427,13 +1489,13 @@ export class RootRuntime {
         // RootFeed has already scheduled its catch-up retry. Keep the durable binding and
         // initialized tree/doc components available while startup recovers in the background.
         this.acceptingWork = this.docs !== null && this.tree !== null;
-        await this.refreshStatus(state, message);
+        await this.startupStep(this.refreshStatus(state, message));
         return { committed: true, connected: false };
       }
       if (initial !== undefined) this.binding = null;
       this.acceptingWork = false;
-      await this.stopComponents(state === 'offline' && initial === undefined && this.localFilesStatus !== null);
-      await this.refreshStatus(state, message);
+      await this.startupStep(this.stopComponents(state === 'offline' && initial === undefined && this.localFilesStatus !== null));
+      await this.startupStep(this.refreshStatus(state, message));
       throw error;
     }
   }

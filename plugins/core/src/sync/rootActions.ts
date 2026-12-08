@@ -26,6 +26,7 @@ export interface RootActionEngine {
   placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
   prepareLocalSubtree(rootId: string, rel: string): Promise<void>;
+  commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean>;
   forgetSubtree(rootId: string, rel: string): Promise<void>;
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
@@ -366,17 +367,13 @@ export class RootActions {
 
   private async commitLocalItem(rootId: string, rel: string, preparing: boolean): Promise<void> {
     this.checkActive();
-    if (preparing) {
-      await this.engine.prepareLocalSubtree(rootId, rel);
+    for (;;) {
+      if (preparing) await this.engine.prepareLocalSubtree(rootId, rel);
       this.checkActive();
       if (this.requiredRoot(rootId).role === 'viewer') throw new Error('Write access is required');
-      // Commit LR only after every placeholder has verified bytes on disk.
-      await this.registry.addLocalItem(rootId, rel);
+      if (await this.engine.commitLocalSubtree(rootId, rel, preparing)) break;
       this.checkActive();
     }
-    await this.engine.refreshPlacements();
-    this.checkActive();
-    await this.engine.forgetSubtree(rootId, rel);
     this.checkActive();
     await this.registry.completeLocalItem(rootId, rel);
   }

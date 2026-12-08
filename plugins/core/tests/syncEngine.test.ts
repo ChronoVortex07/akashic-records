@@ -2780,7 +2780,8 @@ describe('SyncEngine lifecycle', () => {
     );
     const stopping = fixture.engine.stop();
 
-    await Promise.all([starting, stopping]);
+    await expect(starting).rejects.toThrow('retired');
+    await stopping;
     expect(fixture.engine.getStatus().state).toBe('signed-out');
   });
 

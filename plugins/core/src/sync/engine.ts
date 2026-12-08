@@ -155,7 +155,8 @@ export class SyncEngine {
   private idleState: SyncStatus['state'] = 'off';
   private hostError: string | null = null;
   private accountError: string | null = null;
-  private retired = false;
+  private readonly lifecycle = new AbortController();
+  private readonly starts = new Set<Promise<unknown>>();
   private readonly rootStarts = new Map<string, Promise<void>>();
 
   constructor(deps: SyncEngineDeps) {
@@ -190,7 +191,11 @@ export class SyncEngine {
     this.index = new PlacementIndex([], new Map(), this.adapter.configDir);
   }
 
-  async startAll(onReady?: () => void): Promise<void> {
+  startAll(onReady?: () => void): Promise<void> {
+    return this.trackStart(this.startAllNow(onReady));
+  }
+
+  private async startAllNow(onReady?: () => void): Promise<void> {
     this.checkActive();
     this.idleState = 'off';
     this.hostError = null;
@@ -203,6 +208,7 @@ export class SyncEngine {
     this.ensureVaultListener();
     const active = records.filter((record) => record.state === 'active');
     const prepared = await Promise.allSettled(active.map((record) => this.prepareRootRecord(record)));
+    this.checkActive();
     // Only local preparation belongs on the account barrier. In particular, an
     // uncached file identity can need the network and must run independently.
     const starting = prepared.map((result) => result.status === 'fulfilled'
@@ -210,6 +216,7 @@ export class SyncEngine {
     const settled = Promise.allSettled(starting);
     onReady?.();
     const starts = await settled;
+    this.checkActive();
     void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
     this.emitStatus();
     if (active.length === 1 && starts[0]?.status === 'rejected') throw starts[0].reason;
@@ -317,11 +324,16 @@ export class SyncEngine {
     else if (this.held.get(rootId) === held) await this.removeHeldRoot(held, true);
   }
 
-  async bindRoot(
+  bindRoot(
     record: RootRecord,
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
   ): Promise<InitialBindResult> {
+    return this.trackStart(this.bindRootNow(record, plan, onProgress));
+  }
+
+  private async bindRootNow(record: RootRecord, plan: BindingPlan,
+    onProgress: (progress: BindingProgress) => void): Promise<InitialBindResult> {
     this.checkActive();
     this.records.set(record.rootId, record);
     await this.registry.putRoot(record);
@@ -336,7 +348,7 @@ export class SyncEngine {
     await this.seedFileNode(record, store.store);
     this.checkActive();
     const held = this.createHeld(record, store.store, store.owned, binding);
-    const result = await held.runtime.bind(binding, plan, onProgress);
+    const result = await held.runtime.bind(binding, this.lifecycle.signal, plan, onProgress);
     this.checkActive();
     if (result.committed) {
       held.record = { ...record, state: 'active' };
@@ -421,6 +433,19 @@ export class SyncEngine {
     const runtime = this.held.get(rootId)?.runtime;
     if (runtime === undefined) throw new Error('Root is not running');
     await runtime.prepareLocalSubtree(rel);
+  }
+
+  async commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean> {
+    this.checkActive();
+    const runtime = this.held.get(rootId)?.runtime;
+    if (runtime === undefined) throw new Error('Root is not running');
+    return runtime.commitLocalSubtree(rel, preparing, async () => {
+      this.checkActive();
+      if (preparing) await this.registry.addLocalItem(rootId, rel);
+      this.checkActive();
+      await this.refreshPlacements();
+      this.checkActive();
+    });
   }
 
   async restoreRoot(rootId: string): Promise<void> {
@@ -573,7 +598,9 @@ export class SyncEngine {
   }
 
   /** One-root setup entry point retained until Task 8 replaces the 3A setup UI. */
-  async start(binding: Binding): Promise<void> {
+  start(binding: Binding): Promise<void> { return this.trackStart(this.startNow(binding)); }
+
+  private async startNow(binding: Binding): Promise<void> {
     this.checkActive();
     this.idleState = 'off';
     for (const held of [...this.held.values()]) {
@@ -596,13 +623,18 @@ export class SyncEngine {
   }
 
   /** Compatibility entry point retained until Task 8 replaces the 3A setup UI. */
-  async bind(
+  bind(
     binding: Binding,
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
     beforeApply?: () => Promise<void>,
     beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
+    return this.trackStart(this.bindNow(binding, plan, onProgress, beforeApply, beforeCommit));
+  }
+
+  private async bindNow(binding: Binding, plan: BindingPlan, onProgress: (progress: BindingProgress) => void,
+    beforeApply?: () => Promise<void>, beforeCommit?: () => Promise<void>): Promise<InitialBindResult> {
     this.checkActive();
     this.idleState = 'off';
     const record = rootRecord(binding,
@@ -616,7 +648,7 @@ export class SyncEngine {
     const { held } = await this.prepareRootRecord(record, binding);
     await this.seedFileNode(record, held.store);
     this.checkActive();
-    const result = await held.runtime.bind(binding, plan, onProgress, beforeApply, beforeCommit);
+    const result = await held.runtime.bind(binding, this.lifecycle.signal, plan, onProgress, beforeApply, beforeCommit);
     this.checkActive();
     if (result.committed) {
       held.record = { ...record, state: 'active' };
@@ -626,14 +658,17 @@ export class SyncEngine {
     return result;
   }
 
-  retire(): void {
-    this.retired = true;
+  retire(): Promise<void> {
+    this.lifecycle.abort(new Error('Sync engine is retired'));
     this.offVault?.();
     this.offVault = null;
+    this.hub?.stop();
+    this.docSocket?.disconnect();
+    return Promise.allSettled([...this.starts, ...this.rootStarts.values()]).then(() => undefined);
   }
 
   async stop(): Promise<void> {
-    this.retire();
+    const retiring = this.retire();
     this.replayGeneration++;
     this.idleState = 'signed-out';
     const deferred = [...this.arrivals.entries()].sort((a, b) => a[1] - b[1])
@@ -641,6 +676,7 @@ export class SyncEngine {
     this.discardDeleteQuietWindow();
     await this.registry.deferVaultChanges(deferred);
     await this.changeTail;
+    await retiring;
     // Persist before Runtime.stop invalidates queued handlers. Do not await
     // document/transfer network waits: stop must still cancel those promptly.
     this.arrivals.clear();
@@ -685,7 +721,9 @@ export class SyncEngine {
 
   accountFeedHub(): FeedHub {
     if (this.serviceUrl === undefined) throw new Error('Sync service URL is not configured');
-    return this.ensureHub(this.serviceUrl);
+    const hub = this.ensureHub(this.serviceUrl);
+    this.activateHub(hub);
+    return hub;
   }
 
   getStatus(): SyncStatus { return this.status().aggregate; }
@@ -796,7 +834,13 @@ export class SyncEngine {
   }
 
   private checkActive(): void {
-    if (this.retired) throw new Error('Sync engine is retired');
+    this.lifecycle.signal.throwIfAborted();
+  }
+
+  private trackStart<T>(starting: Promise<T>): Promise<T> {
+    this.starts.add(starting);
+    void starting.then(() => this.starts.delete(starting), () => this.starts.delete(starting));
+    return starting;
   }
 
   private async startRootRecord(record: RootRecord, bindingOverride?: Binding, storeOverride?: LocalStore): Promise<void> {
@@ -808,7 +852,8 @@ export class SyncEngine {
     this.checkActive();
     // Removal/sign-out can retire a root while its identity request is pending.
     if (this.held.get(held.record.rootId) !== held) return;
-    await held.runtime.start(binding);
+    await held.runtime.start(binding, this.lifecycle.signal);
+    this.checkActive();
   }
 
   private async prepareRootRecord(
@@ -864,7 +909,12 @@ export class SyncEngine {
           return this.adapter.rename(source, to);
         },
       } } : {}),
+      reserveLocal: async (path) => {
+        await this.registry.reserveLocalPath(this.index.toVault(record.rootId, path));
+        await this.refreshIndex();
+      },
       feedHub: hub,
+      activateFeed: () => this.activateHub(hub),
       byteBudget: this.byteBudget,
       transferLane: this.transferLane,
       registry: this.registry,
@@ -1003,15 +1053,19 @@ export class SyncEngine {
     const hub = new FeedHub({
       api: this.api,
       wsUrl: feedHubUrl(serviceUrl),
-      openSocket: this.openFeedSocket,
+      openSocket: (url, protocols) => { this.checkActive(); return this.openFeedSocket(url, protocols); },
       ...(this.random === undefined ? {} : { random: this.random }),
     });
     this.hub = hub;
     this.hubServiceUrl = serviceIdentity(serviceUrl);
-    this.offRevoked = hub.onRevoked((rootId) => {
+    return hub;
+  }
+
+  private activateHub(hub: FeedHub): void {
+    this.checkActive();
+    this.offRevoked ??= hub.onRevoked((rootId) => {
       void this.held.get(rootId)?.runtime.checkAccess('kick');
     });
-    return hub;
   }
 
   private sharedDocSocket(url: string): HocuspocusProviderWebsocket {

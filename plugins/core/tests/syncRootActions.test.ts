@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BindingPlan } from '../src/sync/binding';
 import { AccountSync } from '../src/sync/accountSync';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
+import type { RootFeed } from '../src/sync/feed';
+import { DocManager } from '../src/sync/docs';
 import { sha256Bytes } from '../src/sync/hash';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions, type RootActionEngine, type RootActionPrompt } from '../src/sync/rootActions';
@@ -27,6 +29,95 @@ const EMPTY_PLAN: BindingPlan = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RootActions', () => {
+  it('P3b F20r remote removal rescues bytes with vault-wide LR while startUpload is held', async () => {
+    const f = await realStopFixture(true);
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    let catching: Promise<void> | undefined;
+    const noteChanged = vi.spyOn(DocManager.prototype, 'noteChangedRemotely').mockResolvedValue(undefined);
+    try {
+      await f.engine.rootsSettled();
+      noteChanged.mockClear();
+      vi.mocked(f.runtimeApi.startUpload).mockImplementation(async () => {
+        entered.resolve(); await gate.promise; throw new Error('removed');
+      });
+      await f.vault.writeText('Projects/Assets/download.bin', 'unsent bytes');
+      const runtime = f.engine.runtime(ROOT)!;
+      await runtime.handleChange({ type: 'modify', path: 'Assets/download.bin', kind: 'file' });
+      await entered.promise;
+      vi.spyOn(f.runtimeApi, 'getFeed').mockImplementation(async (id, after) => ({
+        events: id === ROOT && after === 0 ? [
+          { seq: 1, kind: 'node.removed', node_id: 'b'.repeat(32), node: null },
+          { seq: 2, kind: 'note.content', node_id: 'a'.repeat(32), node: null },
+        ] : [], last_seq: id === ROOT ? 2 : after, reset: false,
+      }));
+      catching = (runtime as unknown as { feed: RootFeed }).feed.catchUp();
+      await vi.waitFor(() => expect(noteChanged).toHaveBeenCalled());
+      await catching;
+      const reservations = await f.registry.localPaths();
+      expect(reservations).toContain('Projects/Assets/download (from Laptop).bin');
+      const rescued = (await f.vault.list()).filter(({ path, kind }) => kind === 'file' && reservations.includes(path));
+      expect(await Promise.all(rescued.map(({ path }) => f.vault.readText(path)))).toContain('unsent bytes');
+      for (const { path } of rescued) expect(f.engine.rootForPath(path)).toBeNull();
+      expect(f.runtimeApi.commitUpload).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve(); await catching;
+      noteChanged.mockRestore(); f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close();
+    }
+  });
+
+  it('P3b F18r rechecks queued remote placeholders inside the Make-local commit', async () => {
+    const f = await realStopFixture(true);
+    const gate = deferred<void>();
+    const prepared = deferred<void>();
+    const runtime = f.engine.runtime(ROOT)! as unknown as {
+      feed: RootFeed; queueChange(task: () => Promise<void>): Promise<void>;
+    };
+    let catching: Promise<void> | undefined;
+    try {
+      await f.engine.rootsSettled();
+      f.prompt.mockResolvedValue('make-local');
+      const prepare = f.engine.prepareLocalSubtree.bind(f.engine);
+      vi.spyOn(f.engine, 'prepareLocalSubtree').mockImplementationOnce(async (...args) => {
+        await prepare(...args);
+        void runtime.queueChange(() => gate.promise);
+        const queued = deferred<void>();
+        const queue = runtime.queueChange.bind(runtime);
+        const spy = vi.spyOn(runtime, 'queueChange').mockImplementation((task) => {
+          const pending = queue(task); queued.resolve(); return pending;
+        });
+        const late = { ...serverNode('8'.repeat(32), 'late.bin', 'file', null,
+          'e'.repeat(32), await hashText('remote cold'), 11), parent_id: '4'.repeat(32) };
+        vi.spyOn(f.runtimeApi, 'getFeed').mockImplementation(async (id, after) => ({
+          events: id === ROOT && after === 0 ? [{ seq: 1, kind: 'node.upsert', node_id: late.id, node: late }] : [],
+          last_seq: id === ROOT ? 1 : after, reset: false,
+        }));
+        catching = runtime.feed.catchUp();
+        await queued.promise;
+        spy.mockRestore();
+        prepared.resolve();
+      });
+      const apply = vi.mocked(f.runtimeApi.applyOps).getMockImplementation()!;
+      vi.mocked(f.runtimeApi.applyOps).mockImplementation(async (...args) => {
+        expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/late.bin'))).toBe('remote cold');
+        expect(await f.registry.localPaths()).toContain('Projects/Assets');
+        return apply(...args);
+      });
+      const making = f.actions.makeLocal(ROOT, 'Assets');
+      // Let COMMIT queue behind the already-arrived feed event while its predecessor is held.
+      void making.catch(() => undefined);
+      await prepared.promise;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      gate.resolve();
+      await making;
+      expect(f.runtimeApi.applyOps).toHaveBeenCalledOnce();
+      expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/late.bin'))).toBe('remote cold');
+    } finally {
+      gate.resolve(); await catching;
+      f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close();
+    }
+  });
+
   it.each(['listRoots', 'listPlacements', 'placementAvailable', 'startRoot'] as const)(
     'P3 F21 retirement cancels Add while %s is pending', async (step) => {
       const f = setup();
@@ -100,7 +191,7 @@ describe('RootActions', () => {
     try {
       await f.engine.rootsSettled();
       f.prompt.mockResolvedValue('make-local');
-      const deleting = vi.spyOn(f.engine, 'forgetSubtree').mockImplementation(async () => {
+      const deleting = vi.spyOn(f.engine.runtime(ROOT)!, 'forgetSubtree').mockImplementation(async () => {
         expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/cold.bin'))).toBe('remote cold');
         expect(await f.vault.readText('Projects/Assets/download.bin')).toBe('download stays');
         expect(await f.registry.localPaths()).toContain('Projects/Assets');
@@ -644,6 +735,12 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     }),
     placeholderCount: vi.fn(() => 0),
     prepareLocalSubtree: vi.fn(async () => undefined),
+    commitLocalSubtree: vi.fn(async (rootId: string, rel: string, preparing: boolean) => {
+      if (preparing) await registry.addLocalItem(rootId, rel);
+      await engine.refreshPlacements();
+      await engine.forgetSubtree(rootId, rel);
+      return true;
+    }),
     refreshPlacements: vi.fn(async () => { order.push('refresh'); }),
     forgetSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`forget:${rel}`); }),
     restoreRoot: vi.fn(async () => undefined),

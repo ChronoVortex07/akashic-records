@@ -307,6 +307,7 @@ describe('plugin account wiring', () => {
     });
     const engine: RootActionEngine = {
       prepareLocalSubtree: vi.fn(),
+      commitLocalSubtree: vi.fn(),
       rootRecord: (rootId) => records.get(rootId) ?? null,
       createRootRecord: (root, path, state = 'active') => ({
         rootId: root.id,

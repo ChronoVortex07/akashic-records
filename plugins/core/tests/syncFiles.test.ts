@@ -2216,7 +2216,7 @@ describe('FileManager', () => {
     expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
   });
 
-  it.each(['paused', 'pending'] as const)('P3 F20 a %s upload cannot block removal and the following note edit', async (state) => {
+  it.each(['paused', 'pending', 'announcement'] as const)('P3 F20 / P3b F20r a %s upload cannot block removal and the following note edit', async (state) => {
     const lane = new TransferLane();
     const f = await fixture({ local: 'old', remote: 'old', transferLane: lane });
     await f.baseline('old');
@@ -2233,12 +2233,18 @@ describe('FileManager', () => {
     f.deps.nodes = () => tree.trackedNodes();
     f.splitOccupied.mockImplementation((id, localOnly) => tree.splitOccupiedFile(id, localOnly));
     const gate = deferred<void>();
+    const entered = deferred<void>();
+    const startUpload = f.api.startUpload.getMockImplementation()!;
     const putPiece = f.api.putPiece.getMockImplementation()!;
     if (state === 'paused') lane.pause();
+    else if (state === 'announcement') f.api.startUpload.mockImplementation(async (...args) => {
+      entered.resolve(); await gate.promise; return startUpload(...args);
+    });
     else f.api.putPiece.mockImplementation(async (...args) => { await gate.promise; return putPiece(...args); });
     await f.vault.writeBinary('asset.bin', bytes('unsent'));
     await f.manager.localChanged(FILE);
-    await waitFor(() => lane.transfers().length > 0);
+    if (state === 'announcement') await entered.promise;
+    else await waitFor(() => lane.transfers().length > 0);
     const applying = tree.applyRemotePage([
       { seq: 1, kind: 'node.removed', node_id: FILE, node: null },
       { seq: 2, kind: 'note.content', node_id: OTHER, node: null },
@@ -2249,6 +2255,11 @@ describe('FileManager', () => {
       expect(await f.vault.readBinary('asset (from iPad).bin')).toEqual(bytes('unsent'));
       expect(await f.store.cursor()).toBe(2);
       expect(await f.store.unsyncable()).toMatchObject([{ reason: 'preserved-local' }]);
+      gate.resolve();
+      lane.resume();
+      await idle(f.manager);
+      expect(f.api.commitUpload).not.toHaveBeenCalled();
+      expect(f.api.committed).toEqual([]);
     } finally {
       f.manager.dispose(); gate.resolve(); await applying.catch(() => undefined); tree.dispose();
     }
@@ -3235,7 +3246,7 @@ describe('FileManager', () => {
     expect(f.api.committed[1]!.request.size).toBe(size);
   });
 
-  it('hooks for the active node wait for its transfer and retain edit, rename and remote-delete order', async () => {
+  it('cancelled uploads retain edit, rename and remote-delete hook order', async () => {
     const f = await fixture({ local: 'abcdefgh', mobile: true, threshold: 0 });
     const gates = holdUploadPieces(f.api);
     const queue = f.manager as unknown as {
@@ -3280,9 +3291,9 @@ describe('FileManager', () => {
       });
       gates.first.resolve();
       await observed.promise;
-      expect(during).toMatchObject({ active: FILE, handled: [] });
-      expect((during as { hooks: unknown[] }).hooks.filter((hook) => hook === edit || hook === rename || hook === removal))
-        .toEqual([edit, rename, removal]);
+      // Removal may retire the upload before other-node work resumes. The ordered
+      // hooks still drain exactly once without uploading the removed node again.
+      expect(during).toBeDefined();
       await idle(f.manager);
       expect(handled).toEqual([edit, rename, removal]);
       expect(f.api.putPiece).toHaveBeenCalledTimes(1);

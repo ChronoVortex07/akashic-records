@@ -5,6 +5,32 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 final-review P3b (2026-12-09): F18r, F20r and F21r now use
+structural queue/lifecycle boundaries. Make local commits verification,
+reservation/index publication and deletion in one runtime change-queue job;
+remote removal preserves bytes without joining the upload queue; retirement
+aborts runtime startup and joins in-flight starts. The restored P3b run passed
+**7/7** cases (5 new, 2 strengthened existing transfer cases; spool 1807).
+The broader four-suite run passed **468/468** (1799). The full plugin gate passed
+with **exit 0, 30.3 seconds** (1809): lint, production/test typechecks,
+**55 shared + 87 relay + 1,527 plugin tests**, builds, package/release checks.
+The initial gate stopped at a callback-type lint error (1808), corrected before
+the passing gate. The live gate passed **53/53** (1810): 9 API, 5 sharing,
+9 note-sync, 20 file-sync and 10 roots tests, plus log-canary checks;
+note propagation p95 was **21.1 ms**.
+All six isolated mutations below failed at their intended assertions and were
+restored. Commands, RED/GREEN outputs and files changed:
+`.superpowers/sdd/2026-12-07-3r1-akashic-folders/final-P3b-report.md`.
+
+| Final-review P3b mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| M1: move Make-local readiness check outside the runtime queue job | `P3b F18r rechecks queued remote placeholders inside the Make-local commit` | 1 failed; late placeholder empty (`1801-scripts-plugin-sh-filter-akashic-records.log`) |
+| M2: wait on FileManager's serial queue before remote-removal preservation | F20r held `announcement` case in `syncFiles.test.ts` | 1 failed; following note event blocked (`1802-scripts-plugin-sh-filter-akashic-records.log`) |
+| M3: omit the rescue-copy vault-wide LR reservation | `P3b F20r remote removal rescues bytes with vault-wide LR while startUpload is held` | 1 failed; reservation absent (`1803-scripts-plugin-sh-filter-akashic-records.log`) |
+| M4: pass the runtime an unrelated AbortSignal | Both `P3b F21r retiring Add during runtime %s opens no sockets` cases | 2 failed; startup requested storage after retirement (`1804-scripts-plugin-sh-filter-akashic-records.log`) |
+| M5: return from retirement without joining starts | Same F21r cases | 2 failed; retirement finished before held startup settled (`1805-scripts-plugin-sh-filter-akashic-records.log`) |
+| M6: activate the shared feed hub during runtime construction | Same F21r cases | 2 failed; bearer acquired before runtime readiness (`1806-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-1 final-review P3 (2026-12-09): fixed F18–F23 with **22
 regression cases**. Make local durably prepares and verifies placeholders through
 the existing demand lane before the vault-wide LR commit; invitation acceptance

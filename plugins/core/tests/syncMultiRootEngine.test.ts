@@ -52,6 +52,44 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it.each(['people', 'capabilities'] as const)('P3b F21r retiring Add during runtime %s opens no sockets', async (step) => {
+    const f = await twoRootFixture();
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const token = deferred<void>();
+    const bearer = vi.spyOn(f.api, 'getAccessToken').mockImplementation(async () => {
+      await token.promise; return 'token';
+    });
+    const storage = vi.spyOn(f.api, 'storage');
+    if (step === 'people') {
+      const people = f.api.people;
+      f.api.people = async (id) => { entered.resolve(); await gate.promise; return people(id); };
+    } else {
+      const capabilities = f.api.capabilities;
+      f.api.capabilities = async () => { entered.resolve(); await gate.promise; return capabilities(); };
+    }
+    const { actions } = actionFixture(f, async () => null);
+    const adding = actions.addRoots([ROOT_A]);
+    void adding.catch(() => undefined);
+    await entered.promise;
+    let retired = false;
+    const retiring = Promise.resolve(f.engine.retire()).then(() => { retired = true; });
+    const storageCalls = storage.mock.calls.length;
+    await delay(10);
+    const retiredBeforeRelease = retired;
+    gate.resolve();
+    token.resolve();
+    try {
+      await expect(adding).rejects.toThrow();
+      await retiring;
+      expect(f.feedSockets).toHaveLength(0);
+      expect(f.docSockets).toHaveLength(0);
+      expect(bearer).not.toHaveBeenCalled();
+      expect(storage).toHaveBeenCalledTimes(storageCalls);
+      expect(retiredBeforeRelease).toBe(false);
+    } finally { actions.stop(); await adding.catch(() => undefined); }
+  });
+
   it('P3 F23 reusing a stopped folder keeps both conflicting notes and its server identity', async () => {
     vi.stubGlobal('window', { setTimeout, clearTimeout });
     const f = await twoRootFixture();
@@ -105,9 +143,10 @@ describe('SyncEngine multi-root core', () => {
     }
     const starting = f.engine.startRoot(root);
     await entered.promise;
-    await f.engine.stop();
+    const stopping = f.engine.stop();
     gate.resolve();
     await expect(starting).rejects.toThrow('retired');
+    await stopping;
     expect(f.engine.runtime(root.rootId)).toBeNull();
     expect(f.feedSockets).toHaveLength(0);
   });
@@ -876,9 +915,9 @@ describe('SyncEngine multi-root core', () => {
   it('two roots run independently', async () => {
     const fixture = await twoRootFixture();
     const start = RootRuntime.prototype.start;
-    vi.spyOn(RootRuntime.prototype, 'start').mockImplementation(function (this: RootRuntime, selected) {
+    vi.spyOn(RootRuntime.prototype, 'start').mockImplementation(function (this: RootRuntime, selected, signal) {
       if (selected.vaultId === ROOT_A) return Promise.reject(new Error('root startup failed'));
-      return start.call(this, selected);
+      return start.call(this, selected, signal);
     });
     await fixture.engine.startAll();
 

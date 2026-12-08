@@ -1519,7 +1519,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const generation = ++this.syncGeneration;
     // Invalidate actions now; an earlier network startup may still own the transition queue.
     this.rootActions?.stop();
-    this.syncEngine?.retire();
+    void this.syncEngine?.retire();
     this.updateRequiredNotices.clear();
     this.restoredRootsAwaitingAdd.clear();
     this.closeAccountModals();
