@@ -5,6 +5,33 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 12 fix round 4 (2026-12-08): one private
+`FileManager.updateStart` method owns every retry-timer write and publishes the
+resulting startup state, including demand cancellation and disposal. Successful
+demand recovery completes the normal initial reconciliation before publishing
+`started`. Runtime readiness and its startup error follow the latest publication;
+a cancelled retry rejects the old wait, and a later successful attempt supplies
+a fresh resolved readiness promise. Both single-file and download-all demand
+paths have success, failure and recovery regressions. The restored required unit
+command passed 292/292, including the round-3 ordinary retry and root-action
+cancellation/rollback controls. Lint and production/test TypeScript checks passed.
+Evidence: `.claude/spool/1591-scripts-plugin-sh-filter-akashic-records.log`
+(7 RED regressions), `.claude/spool/1596-scripts-plugin-sh-filter-akashic-records.log`
+(mutation), `.claude/spool/1597-scripts-plugin-sh-filter-akashic-records.log`
+(restored required unit command), `.claude/spool/1599-scripts-plugin-sh-filter-akashic-records.log`
+(final required unit command), `.claude/spool/1595-scripts-plugin-sh-lint.log`
+(lint), and `.claude/spool/1594-scripts-plugin-sh-filter-akashic-records.log`
+(typechecks). The full gate passed in
+`.claude/spool/1598-scripts-check-sh.log`: 1,970 backend, 55 shared-package,
+87 relay and 1,458 plugin tests, then all 53 live tests. Package/release,
+all 82 log mutations, clean service logs, compose and both production-safety
+checks passed. The production bundle is 605,428 bytes under the unchanged
+700,000-byte guard. No mutation remains.
+
+| Task 12 fix round 4 mutation | Failing regression | Result |
+|---|---|---|
+| Clear the retry timer directly in the shared demand path, bypassing `updateStart` and its publication | `publishes cancelled startup retry before %s demand work`; `rejects attachment readiness after %s demand cancels its retry and fails, then recovers` (both `download` and `downloadAll`) | 4 failed, 268 skipped: timer count reached zero while `retryPending` remained true; neither runtime rejection callback ran |
+
 Milestone 3R-1 Task 12 fix round 3 (2026-12-08): `FileManager` now reports
 every startup attempt as starting, failed (including whether its internal retry
 is pending), or started-and-drained. Root readiness remains pending across a

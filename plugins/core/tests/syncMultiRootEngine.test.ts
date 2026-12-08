@@ -10,7 +10,7 @@ import { AccountSync } from '../src/sync/accountSync';
 import { SyncApiError } from '../src/sync/api';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
-import { FileManager } from '../src/sync/files';
+import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
@@ -201,6 +201,45 @@ describe('SyncEngine multi-root core', () => {
     fixture.clock.advance(1_000);
     await settling;
     expect(rootAStarts).toBe(2);
+    expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({ state: 'live' });
+    expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
+  });
+
+  it.each(['download', 'downloadAll'] as const)('clears attachment startup failure after %s demand cancels its retry and succeeds', async (method) => {
+    const fixture = await failedAttachmentsFixture();
+    const runtime = fixture.engine.runtime(ROOT_A)!;
+    await (method === 'download' ? runtime.downloadFile(FILE_A) : runtime.downloadAllFiles());
+
+    const ready = vi.fn();
+    const failed = vi.fn();
+    void fixture.engine.rootsSettled().then(ready, failed);
+    await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce());
+    expect(failed).not.toHaveBeenCalled();
+    expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({ state: 'live' });
+    expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
+    expect(fixture.vault.binary('A/asset.bin')).toEqual(new TextEncoder().encode('remote bytes'));
+  });
+
+  it.each(['download', 'downloadAll'] as const)('rejects attachment readiness after %s demand cancels its retry and fails, then recovers', async (method) => {
+    const fixture = await failedAttachmentsFixture();
+    const runtime = fixture.engine.runtime(ROOT_A)!;
+    const ready = vi.fn();
+    const failed = vi.fn();
+    void fixture.engine.rootsSettled().then(ready, failed);
+    vi.spyOn(fixture.stores.get('store-a')!, 'putFileState').mockRejectedValueOnce(new Error('pin failed'));
+    await expect(method === 'download' ? runtime.downloadFile(FILE_A) : runtime.downloadAllFiles())
+      .rejects.toThrow('pin failed');
+
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'disk temporarily unavailable',
+    })));
+    expect(ready).not.toHaveBeenCalled();
+    expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({
+      state: 'error', lastError: 'Could not initialize attachments: disk temporarily unavailable',
+    });
+    // Recovery must use a fresh readiness promise, including through the outer resume path.
+    await fixture.engine.onResume();
+    await fixture.engine.rootsSettled();
     expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({ state: 'live' });
     expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
   });
@@ -821,6 +860,33 @@ describe('SyncEngine multi-root core', () => {
     expect(await fixture.vault.readText('B/Note.md')).toBe('bravo');
   });
 });
+
+async function failedAttachmentsFixture() {
+  const fixture = await twoRootFixture();
+  const bytes = new TextEncoder().encode('remote bytes');
+  const content = { version_id: VERSION_A, sha256: await sha256Bytes(bytes), size: bytes.length, seq: 1 };
+  fixture.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'asset.bin', 'file', null, content));
+  const store = await openLocalStore('store-a', fixture.idb);
+  await store.mutate({ putNodes: [{ ...localNode(FILE_A, 'asset.bin', 'file', content.sha256, bytes.length),
+    contentVersionId: VERSION_A, contentSize: bytes.length, contentSeq: 1 }] });
+  store.close();
+  fixture.api.downloadRange = vi.fn(async () => bytes);
+  const start = FileManager.prototype.start;
+  let injected = false;
+  vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager, waitForTransfers) {
+    const deps = (this as unknown as { deps: FileManagerDeps }).deps;
+    if (deps.vaultId === ROOT_A && !injected) {
+      injected = true;
+      vi.spyOn(deps.adapter, 'stat').mockRejectedValueOnce(new Error('disk temporarily unavailable'));
+    }
+    return start.call(this, waitForTransfers);
+  });
+  await fixture.engine.startAll();
+  await vi.waitFor(() => expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({
+    state: 'error', lastError: 'Could not initialize attachments: disk temporarily unavailable',
+  }));
+  return fixture;
+}
 
 interface FixtureOptions {
   idb: IDBFactory;

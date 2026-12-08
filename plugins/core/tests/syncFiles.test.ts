@@ -2118,6 +2118,40 @@ describe('FileManager', () => {
     expect(f.api.committed).toHaveLength(1);
   });
 
+  it.each(['download', 'downloadAll'] as const)('publishes cancelled startup retry before %s demand work', async (method) => {
+    const f = await fixture({ remote: 'remote bytes' });
+    const failure = new Error('disk temporarily unavailable');
+    vi.spyOn(f.vault, 'stat').mockRejectedValueOnce(failure);
+    await expect(f.manager.start()).rejects.toThrow(failure);
+    expect(f.clock.timers.size).toBe(1);
+    const pin = deferred<void>();
+    vi.spyOn(f.store, 'putFileState').mockImplementationOnce(async () => { await pin.promise; });
+    const demand = method === 'download' ? f.manager.download(FILE) : f.manager.downloadAll();
+    const outcome = demand.catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => expect(f.clock.timers.size).toBe(0));
+      expect(f.startStates.at(-1)).toEqual({ state: 'failed', error: failure, retryPending: false });
+    } finally {
+      pin.reject(new Error('pin failed'));
+      await outcome;
+    }
+    expect(await outcome).toMatchObject({ message: 'pin failed' });
+    await (method === 'download' ? f.manager.download(FILE) : f.manager.downloadAll());
+    expect(f.startStates.at(-1)).toEqual({ state: 'started' });
+    expect(f.vault.binary('asset.bin')).toEqual(bytes('remote bytes'));
+  });
+
+  it('publishes terminal startup failure when disposal cancels its retry', async () => {
+    const f = await fixture({ local: 'unsent' });
+    vi.spyOn(f.vault, 'stat').mockRejectedValueOnce(new Error('disk temporarily unavailable'));
+    await expect(f.manager.start()).rejects.toThrow('disk temporarily unavailable');
+    f.manager.dispose();
+    expect(f.clock.timers.size).toBe(0);
+    expect(f.startStates.at(-1)).toMatchObject({ state: 'failed', retryPending: false });
+    f.clock.advance(1_000);
+    expect(f.api.committed).toHaveLength(0);
+  });
+
   it('preservation counts prior consecutive upload failures toward its three-attempt bound', async () => {
     const f = await fixture({ local: 'unsent' });
     f.api.startUpload.mockRejectedValue(networkError());

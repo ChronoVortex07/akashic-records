@@ -18,7 +18,7 @@ import { resolveDownloadMode, type DownloadModeTarget } from './downloadModes';
 import { DocManager } from './docs';
 import { RootFeed, type FeedApi, type FeedClientStatus } from './feed';
 import type { FeedHub } from './feedHub';
-import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileNotice, type FilesApi, type FilesStatus } from './files';
+import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileManagerStartState, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
 import { Presence } from './presence';
 import { classify, PathIndex } from './paths';
@@ -186,7 +186,8 @@ export class RootRuntime {
   private filesSummary: string | null = null;
   private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
   private storageError: string | null = null;
-  private filesStartError: string | null = null;
+  private filesStartState: FileManagerStartState | null = null;
+  private filesPreparationError: string | null = null;
   private attachmentsReadyState: AttachmentsReadyState | null = null;
   private retryFilesStart: (() => Promise<void>) | null = null;
   private stopFilesStart: (() => void) | null = null;
@@ -282,7 +283,8 @@ export class RootRuntime {
       await this.stopComponents();
       this.roleGate = null;
       this.storageError = null;
-      this.filesStartError = null;
+      this.filesStartState = null;
+      this.filesPreparationError = null;
       await this.refreshStatus('signed-out');
     });
   }
@@ -820,7 +822,8 @@ export class RootRuntime {
     this.filesSummary = null;
     this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
     this.storageError = null;
-    this.filesStartError = null;
+    this.filesStartState = null;
+    this.filesPreparationError = null;
     this.setStatus({
       state: 'starting',
       queued: 0,
@@ -929,7 +932,6 @@ export class RootRuntime {
       this.thumbnails = thumbnails;
       type StorageInfo = Awaited<ReturnType<RootRuntimeApi['storage']>>;
       let cachedStorage: StorageInfo | null = null;
-      let filesStarted = false;
       let storageInFlight: Promise<void> | null = null;
       let storageForcePending = false;
       let storageRetryTimer: unknown = null;
@@ -969,7 +971,7 @@ export class RootRuntime {
             if (storageStopped || generation !== this.generation || this.files !== files) return;
             applyLimits(info);
             cachedStorage = info;
-            if (filesStarted) await files.refreshStorage();
+            if (this.filesStartState !== null && this.filesStartState.state !== 'idle') await files.refreshStorage();
             if (storageStopped || generation !== this.generation || this.files !== files) return;
             this.storageError = null;
             storageRetryMs = INITIAL_STORAGE_RETRY_MS;
@@ -1062,33 +1064,29 @@ export class RootRuntime {
         },
         onStartState: (state) => {
           if (generation !== this.generation || this.files !== files) return;
-          if (state.state === 'starting') {
-            this.beginAttachmentsAttempt(generation);
+          this.filesStartState = state;
+          this.followAttachmentsStart(generation, state);
+          if (state.state === 'starting' || state.state === 'idle') {
+            void this.refreshStatus(this.transportState()).catch(() => undefined);
             return;
           }
           if (state.state === 'failed') {
-            const detail = state.error instanceof Error ? state.error.message : 'unknown error';
-            this.filesStartError = `Could not initialize attachments: ${detail}`;
-            this.failAttachmentsReady(generation, state.error, state.retryPending);
             void this.refreshStatus().catch(() => undefined);
             return;
           }
           void (async () => {
-            if (generation !== this.generation || this.files !== files) return;
-            if (this.thumbnails === thumbnails) {
-              if (roleGate.role() !== 'viewer') thumbnails.startBackfill();
-              this.retryPendingDownloads();
+            try {
+              if (this.thumbnails === thumbnails) {
+                if (roleGate.role() !== 'viewer') thumbnails.startBackfill();
+                this.retryPendingDownloads();
+              }
+              await this.refreshStatus(this.transportState());
+            } finally {
+              if (generation === this.generation && this.files === files && this.filesStartState === state) {
+                this.resolveAttachmentsReady(generation);
+              }
             }
-            this.filesStartError = null;
-            await this.refreshStatus(this.transportState());
-            this.resolveAttachmentsReady(generation);
-          })().catch((error: unknown) => {
-            if (generation !== this.generation || this.files !== files) return;
-            const detail = error instanceof Error ? error.message : 'unknown error';
-            this.filesStartError = `Could not initialize attachments: ${detail}`;
-            this.failAttachmentsReady(generation, error, false);
-            void this.refreshStatus().catch(() => undefined);
-          });
+          })().catch(() => undefined);
         },
         clock: this.clock,
       });
@@ -1239,6 +1237,13 @@ export class RootRuntime {
       };
       const initializeFiles = (force = false): Promise<void> => {
         if (!filesStartActive()) return Promise.resolve();
+        // The published manager state decides whether it needs another start. The
+        // preparation promise below only deduplicates work while it is in flight.
+        if (this.filesStartState !== null && this.filesStartState.state !== 'idle') {
+          const state = this.filesStartState;
+          if (state.state === 'failed' && !state.retryPending) void files.start().catch(() => undefined);
+          return Promise.resolve();
+        }
         if (filesStart !== null) return filesStart;
         if (force) clearFilesStartRetry();
         if (filesStartRetry !== null) return Promise.resolve();
@@ -1270,16 +1275,14 @@ export class RootRuntime {
             }
             // Tree reconciliation completes before activation. Keep the initial attachment
             // reconcile/drain independently awaitable without blocking note/feed startup.
-            filesStarted = true;
             this.localFilesStatus = null;
+            this.filesPreparationError = null;
             void files.start().catch(() => undefined);
             filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
-            await this.refreshStatus(this.transportState());
           } catch (error: unknown) {
             if (!filesStartActive()) return;
-            filesStart = null;
             const detail = error instanceof Error ? error.message : 'unknown error';
-            this.filesStartError = `Could not initialize attachments: ${detail}`;
+            this.filesPreparationError = `Could not initialize attachments: ${detail}`;
             const delay = filesStartRetryMs;
             filesStartRetryMs = Math.min(MAX_STORAGE_RETRY_MS, filesStartRetryMs * 2);
             filesStartRetry = this.clock.setTimeout(() => {
@@ -1288,9 +1291,7 @@ export class RootRuntime {
             }, delay);
             await this.refreshStatus();
           } finally {
-            // An interrupted relist (for example, sign-out during the snapshot)
-            // also needs a fresh attempt when this binding resumes.
-            if (!filesStarted) filesStart = null;
+            filesStart = null;
           }
         })();
         return filesStart;
@@ -1497,10 +1498,22 @@ export class RootRuntime {
     this.attachmentsReadyState = this.createAttachmentsReady(generation);
   }
 
-  private beginAttachmentsAttempt(generation: number): void {
+  private get filesStartError(): string | null {
+    const state = this.filesStartState;
+    if (state?.state !== 'failed') return null;
+    const detail = state.error instanceof Error ? state.error.message : 'unknown error';
+    return `Could not initialize attachments: ${detail}`;
+  }
+
+  private followAttachmentsStart(generation: number, start: FileManagerStartState): void {
     const state = this.attachmentsReadyState;
-    if (state === null || state.generation !== generation || state.phase === 'pending') return;
-    this.attachmentsReadyState = this.createAttachmentsReady(generation);
+    if (state === null || state.generation !== generation) return;
+    const phase = start.state === 'started' ? 'started'
+      : start.state === 'failed' && !start.retryPending ? 'failed' : 'pending';
+    if (state.phase !== 'pending' && (state.phase !== phase || phase === 'failed')) {
+      this.attachmentsReadyState = this.createAttachmentsReady(generation);
+    }
+    if (start.state === 'failed') this.failAttachmentsReady(generation, start.error, start.retryPending);
   }
 
   private createAttachmentsReady(generation: number): AttachmentsReadyState {
@@ -1592,10 +1605,11 @@ export class RootRuntime {
     const documentError = documentFailures.length === 0
       ? undefined
       : `${documentFailures.length} note${documentFailures.length === 1 ? '' : 's'} need attention`;
-    const statusError = lastError ?? documentError ?? this.filesStartError ?? this.storageError ?? undefined;
-    const requestedState = state ?? this.status.state;
-    const initializationFailed = this.filesStartError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
     await this.refreshLocalFiles();
+    const startError = this.filesStartError ?? this.filesPreparationError;
+    const statusError = lastError ?? documentError ?? startError ?? this.storageError ?? undefined;
+    const requestedState = state ?? this.status.state;
+    const initializationFailed = startError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
     const managerFiles = this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus();
     const tooLarge = new Set(managerFiles.tooLarge);
     for (const record of unsyncable) {

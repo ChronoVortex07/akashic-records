@@ -59,7 +59,7 @@ export interface FilesStatus {
 }
 
 export type FileManagerStartState =
-  | { state: 'starting' }
+  | { state: 'idle' | 'starting' }
   | { state: 'failed'; error: unknown; retryPending: boolean }
   | { state: 'started' };
 
@@ -161,6 +161,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private needsReconciliation = false;
   private disposed = false;
   private retryTimer: unknown = null;
+  private startState: FileManagerStartState = { state: 'idle' };
   private quotaTimer: unknown = null;
   private retryMs = INITIAL_RETRY_MS;
   private queuedAt = 0;
@@ -392,7 +393,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   async start(waitForTransfers = true): Promise<void> {
-    this.deps.onStartState?.({ state: 'starting' });
+    if (this.disposed) return;
+    this.updateStart('clear', { state: 'starting' });
     this.started = true;
     this.needsReconciliation = true;
     try {
@@ -411,11 +413,11 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         await this.drain();
       });
       if (waitForTransfers) await this.waitForLaneJobs(undefined, false);
+      if (this.disposed) return;
       this.needsReconciliation = false;
-      this.deps.onStartState?.({ state: 'started' });
+      this.updateStart('keep', { state: 'started' });
     } catch (error: unknown) {
-      this.scheduleRetry();
-      this.deps.onStartState?.({ state: 'failed', error, retryPending: this.retryTimer !== null });
+      this.updateStart('arm', { state: 'failed', error, retryPending: false });
       throw error;
     }
   }
@@ -448,7 +450,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     this.disposed = true;
     this.transferLane.cancel(this.laneScope);
     this.settleCreates?.();
-    this.clearRetry();
+    this.updateStart('clear', { state: 'failed', error: new Error('Attachment initialization was interrupted'),
+      retryPending: false });
     this.clearQuotaTimer();
     this.progress = null;
     this.placeholderDeletes.clear();
@@ -617,7 +620,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
           finished = await this.localBytesCommitted(nodeId);
           return;
         }
-        this.clearRetry();
+        this.updateStart('clear');
         this.addJob(nodeId, 'up', 'demand');
         await this.drain(new Set([nodeId]));
         wait = true;
@@ -684,8 +687,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   private async downloadOrWait(nodeId: string, allowIncoming: boolean): Promise<'downloaded' | 'incoming'> {
     if (this.disposed) return 'downloaded';
-    await this.run(async () => {
-      this.clearRetry();
+    await this.runDemand(async () => {
       await this.pin(nodeId);
       await this.reconcile(nodeId, true);
       const node = this.node(nodeId);
@@ -736,8 +738,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   async downloadAll(): Promise<void> {
     if (this.disposed) return;
     const requested = new Set<string>();
-    await this.run(async () => {
-      this.clearRetry();
+    await this.runDemand(async () => {
       for (const node of this.deps.nodes().values()) {
         if (this.disposed) return;
         if (node.kind !== 'file' || contentOf(node) === null) continue;
@@ -812,6 +813,16 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       await this.flushOwnership();
       if (!this.disposed) await task();
     });
+  }
+
+  private async runDemand(task: () => Promise<void>): Promise<void> {
+    await this.run(async () => {
+      // Cancellation is observable even if pinning/reconciliation fails before a new start.
+      this.updateStart('clear');
+      await task();
+    });
+    // A successful demand cannot stand in for the root's unfinished initial reconciliation.
+    if (this.needsReconciliation) await this.start();
   }
 
   private serialize(task: () => Promise<void>): Promise<void> {
@@ -1850,19 +1861,28 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   private scheduleRetry(): void {
-    if (this.disposed || this.retryTimer !== null) return;
-    this.retryTimer = this.deps.clock.setTimeout(() => {
-      this.retryTimer = null;
-      if (!this.started) return;
-      const retry = this.needsReconciliation ? this.start() : this.run(() => this.flushHooks());
-      void retry.catch(() => this.scheduleRetry());
-    }, this.retryMs);
-    this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
+    this.updateStart('arm');
   }
 
-  private clearRetry(): void {
-    if (this.retryTimer !== null) this.deps.clock.clearTimeout(this.retryTimer);
-    this.retryTimer = null;
+  /** The sole writer of the retry timer and publisher of startup state. */
+  private updateStart(retry: 'arm' | 'clear' | 'keep', state = this.startState): void {
+    if (retry === 'clear') {
+      if (this.retryTimer !== null) this.deps.clock.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    } else if (retry === 'arm' && !this.disposed && this.retryTimer === null) {
+      this.retryTimer = this.deps.clock.setTimeout(() => {
+        // start() atomically clears the fired timer and publishes the new attempt.
+        if (this.started && this.needsReconciliation) {
+          void this.start().catch(() => undefined);
+        } else {
+          this.updateStart('clear');
+          if (this.started) void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
+        }
+      }, this.retryMs);
+      this.retryMs = Math.min(MAX_RETRY_MS, this.retryMs * 2);
+    }
+    this.startState = state.state === 'failed' ? { ...state, retryPending: this.retryTimer !== null } : state;
+    this.deps.onStartState?.(this.startState);
   }
 
   private parkQuota(node: LocalNode, error: SyncApiError): void {
