@@ -333,7 +333,11 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
   const memoryRegistry: Registry = {
     close: vi.fn(),
     roots: vi.fn(async () => roots),
-    putRoot: vi.fn(async () => undefined),
+    putRoot: vi.fn(async (root) => {
+      const index = roots.findIndex(({ rootId }) => rootId === root.rootId);
+      if (index < 0) roots.push(root);
+      else roots[index] = root;
+    }),
     deleteRoot: vi.fn(async () => undefined),
     localItems: vi.fn(async (rootId) => [...(localItems.get(rootId) ?? [])]),
     addLocalItem: vi.fn(async (rootId, rel) => {
@@ -366,10 +370,19 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     forgetSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`forget:${rel}`); }),
     restoreRoot: vi.fn(async () => undefined),
     updatePlacement: vi.fn(async () => undefined),
-    stagePlacement: vi.fn(async (_rootId: string, path: string, name?: string) => ({
-      intentId: 'f'.repeat(32), path, ...(name === undefined ? {} : { name }),
-    })),
-    completePlacement: vi.fn(async () => undefined),
+    stagePlacement: vi.fn(async (rootId: string, path: string, name?: string) => {
+      const pendingPlacement = { intentId: 'f'.repeat(32), path, ...(name === undefined ? {} : { name }) };
+      const root = roots.find((candidate) => candidate.rootId === rootId)!;
+      await registry.putRoot({ ...root, path, pendingPlacement });
+      return pendingPlacement;
+    }),
+    completePlacement: vi.fn(async (rootId: string, intentId: string) => {
+      const root = (await registry.roots()).find((candidate) => candidate.rootId === rootId);
+      if (root?.pendingPlacement?.intentId !== intentId) return;
+      const updated = { ...root };
+      delete updated.pendingPlacement;
+      await registry.putRoot(updated);
+    }),
   };
   const api = {
     createRoot: vi.fn(async (id: string, name: string) => rootInfo(name, id)),

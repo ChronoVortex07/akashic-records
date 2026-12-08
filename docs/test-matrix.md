@@ -5,6 +5,18 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 8 fix round 4 (2026-12-08): the N1 retry-snapshot
+mutation was detected and restored. Passing the sweep's saved placement into
+the per-root job instead of reading the registry at send time sent `Old` after
+the newer `New` placement had completed. The restored exact focused command
+passed 121/121; no mutation remains. Evidence:
+`.claude/spool/1331-scripts-plugin-sh-filter-akashic-records.log` (mutation),
+`.claude/spool/1332-scripts-plugin-sh-filter-akashic-records.log` (restored).
+
+| Task 8 fix round 4 mutation | Failing regression | Result |
+|---|---|---|
+| Send the retry sweep's snapshotted intent instead of re-reading the current pending intent | `retry sweep sends only the current placement after a newer move (already completed: true)` | 1 failed, 1 passed, 21 skipped: target-root calls were `New`, `Old` instead of only `New` |
+
 Milestone 3R-1 Task 8 fix round 3 (2026-12-08): both shutdown/placement
 mutations were detected and restored. Retaining the pending quiet-window batch
 made both engine-stop and sign-out regressions route the child delete. Bypassing

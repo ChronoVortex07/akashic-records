@@ -462,6 +462,56 @@ describe('SyncEngine multi-root core', () => {
     expect(first.api.renameRoot).toHaveBeenCalledWith(ROOT_A, 'C');
   });
 
+  it.each([false, true])('retry sweep sends only the current placement after a newer move (already completed: %s)', async (completed) => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    await fixture.engine.stagePlacement(ROOT_A, 'Blocking', 'Blocking');
+    await fixture.engine.stagePlacement(ROOT_B, 'Old', 'Old');
+    const blocker = deferred<void>();
+    const newer = deferred<void>();
+    let remotePath = 'B';
+    let remoteName = 'B';
+    const action = actionFixture(fixture, async () => null);
+    action.api.putPlacement.mockImplementation(async (rootId, path) => {
+      if (rootId === ROOT_A) await blocker.promise;
+      else {
+        if (path === 'New') await newer.promise;
+        remotePath = path;
+      }
+    });
+    action.api.renameRoot.mockImplementation(async (id, name) => {
+      if (id === ROOT_B) remoteName = name;
+      return { id, name, kind: 'folder', role: 'owner', ownerName: 'Me' };
+    });
+
+    // The sweep discovers Old, then waits on the earlier root before visiting it.
+    const retrying = action.actions.retryPending();
+    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'Blocking'));
+    const moving = action.actions.placementMoved(ROOT_B, 'New');
+    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_B, 'New'));
+    if (completed) {
+      newer.resolve();
+      await moving;
+    }
+    blocker.resolve();
+    if (!completed) {
+      await vi.waitFor(() => expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined());
+      expect(action.api.putPlacement.mock.calls.filter(([rootId]) => rootId === ROOT_B))
+        .toEqual([[ROOT_B, 'New']]);
+      newer.resolve();
+    }
+    await Promise.all([retrying, moving]);
+
+    expect(action.api.putPlacement.mock.calls.filter(([rootId]) => rootId === ROOT_B))
+      .toEqual([[ROOT_B, 'New']]);
+    expect(action.api.renameRoot.mock.calls.filter(([rootId]) => rootId === ROOT_B))
+      .toEqual([[ROOT_B, 'New']]);
+    expect(remotePath).toBe('New');
+    expect(remoteName).toBe('New');
+    expect((await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_B)?.pendingPlacement)
+      .toBeUndefined();
+  });
+
   it('serializes placement calls so the newest intent commits remotely last and clears pending last', async () => {
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
@@ -499,13 +549,14 @@ describe('SyncEngine multi-root core', () => {
     expect(action.api.putPlacement).not.toHaveBeenCalledWith(ROOT_A, 'D');
     expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toMatchObject({ path: 'D', name: 'D' });
     renameA.resolve();
-    await movingToA;
     await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'D'));
     expect(remotePath).toBe('C');
     expect(remoteName).toBe('C');
+    expect((await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_A)?.pendingPlacement)
+      .toMatchObject({ path: 'D', name: 'D' });
 
     remoteB.resolve();
-    await movingToB;
+    await Promise.all([movingToA, movingToB]);
     expect(action.api.putPlacement.mock.calls).toEqual([
       [ROOT_A, 'C'],
       [ROOT_A, 'D'],
@@ -513,6 +564,8 @@ describe('SyncEngine multi-root core', () => {
     expect(remotePath).toBe('D');
     expect(remoteName).toBe('D');
     expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+    expect((await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_A)?.pendingPlacement)
+      .toBeUndefined();
   });
 
   it('sends a newer placement after the in-flight intent fails and never retries the superseded intent', async () => {
@@ -539,12 +592,13 @@ describe('SyncEngine multi-root core', () => {
     expect(action.api.putPlacement).not.toHaveBeenCalledWith(ROOT_A, 'D');
 
     remoteA.reject(new Error('A failed'));
-    await expect(movingToA).rejects.toThrow('A failed');
     await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'D'));
     expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toMatchObject({ path: 'D' });
+    expect((await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_A)?.pendingPlacement)
+      .toMatchObject({ path: 'D' });
 
     remoteB.resolve();
-    await movingToB;
+    await Promise.all([movingToA, movingToB]);
     await action.actions.retryPending();
     expect(action.api.putPlacement.mock.calls).toEqual([
       [ROOT_A, 'C'],

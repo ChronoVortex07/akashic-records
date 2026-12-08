@@ -62,6 +62,11 @@ export interface RootActionsDeps {
   clock?: Clock;
 }
 
+interface PlacementSyncJob {
+  dirty: boolean;
+  promise: Promise<void>;
+}
+
 /** Per-root user actions. Confirmation is injected so ordering is deterministic under test. */
 export class RootActions {
   private readonly engine: RootActionEngine;
@@ -73,7 +78,7 @@ export class RootActions {
   private retryTimer: unknown = null;
   private retryDelay = 1_000;
   private retryPromise: Promise<void> | null = null;
-  private readonly placementTails = new Map<string, Promise<void>>();
+  private readonly placementJobs = new Map<string, PlacementSyncJob>();
 
   constructor(deps: RootActionsDeps) {
     this.engine = deps.engine;
@@ -167,9 +172,9 @@ export class RootActions {
     if (root.role === 'owner' && parentPath(root.path) === parentPath(to) && fileName(root.path) !== fileName(to)) {
       renamed = fileName(to);
     }
-    const pending = await this.engine.stagePlacement(rootId, to, renamed);
+    await this.engine.stagePlacement(rootId, to, renamed);
     try {
-      await this.queuePlacementSync(rootId, pending);
+      await this.queuePlacementSync(rootId);
     } catch (error) {
       this.scheduleRetry();
       throw error;
@@ -228,27 +233,47 @@ export class RootActions {
       await this.engine.forgetSubtree(rootId, rel);
       await this.registry.completeLocalItem(rootId, rel);
     }
-    for (const root of await this.registry.roots()) {
-      if (root.pendingPlacement === undefined || this.engine.rootRecord(root.rootId) === null) continue;
-      await this.queuePlacementSync(root.rootId, root.pendingPlacement);
+    // Discovery retains only root IDs. Pending values can change while earlier roots await I/O.
+    const rootIds = (await this.registry.roots()).map(({ rootId }) => rootId);
+    for (const rootId of rootIds) {
+      if (this.engine.rootRecord(rootId) === null) continue;
+      await this.queuePlacementSync(rootId);
     }
   }
 
-  private queuePlacementSync(rootId: string, pending: PendingPlacement): Promise<void> {
-    const previous = this.placementTails.get(rootId) ?? Promise.resolve();
-    const result = previous.then(() => this.syncPlacement(rootId, pending));
-    const tail = result.then(() => undefined, () => undefined);
-    this.placementTails.set(rootId, tail);
-    void tail.then(() => {
-      if (this.placementTails.get(rootId) === tail) this.placementTails.delete(rootId);
-    });
-    return result;
+  private queuePlacementSync(rootId: string): Promise<void> {
+    const existing = this.placementJobs.get(rootId);
+    if (existing !== undefined) {
+      existing.dirty = true;
+      return existing.promise;
+    }
+    const job: PlacementSyncJob = { dirty: true, promise: Promise.resolve() };
+    this.placementJobs.set(rootId, job);
+    job.promise = this.syncPlacement(rootId, job);
+    return job.promise;
   }
 
-  private async syncPlacement(rootId: string, pending: PendingPlacement): Promise<void> {
-    await this.api.putPlacement(rootId, pending.path);
-    if (pending.name !== undefined) await this.api.renameRoot(rootId, pending.name);
-    await this.engine.completePlacement(rootId, pending.intentId);
+  private async syncPlacement(rootId: string, job: PlacementSyncJob): Promise<void> {
+    try {
+      while (job.dirty) {
+        job.dirty = false;
+        const pending = (await this.registry.roots()).find((root) => root.rootId === rootId)?.pendingPlacement;
+        if (pending === undefined || this.engine.rootRecord(rootId) === null) continue;
+        try {
+          await this.api.putPlacement(rootId, pending.path);
+          if (pending.name !== undefined) await this.api.renameRoot(rootId, pending.name);
+          await this.engine.completePlacement(rootId, pending.intentId);
+        } catch (error) {
+          const current = (await this.registry.roots()).find((root) => root.rootId === rootId)?.pendingPlacement;
+          if (current?.intentId === pending.intentId && !job.dirty) throw error;
+        }
+        // Completion only clears the sent ID; drain any newer durable intent, even after a failure.
+        job.dirty = true;
+      }
+    } finally {
+      // Remove the job before yielding so a newly staged move cannot join a finished drain.
+      this.placementJobs.delete(rootId);
+    }
   }
 
   private scheduleRetry(): void {
