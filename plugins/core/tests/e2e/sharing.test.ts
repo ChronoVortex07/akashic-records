@@ -21,7 +21,7 @@ import { SyncApi } from '../../src/sync/api';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
 import { RESCUE_MARKER } from '../../src/sync/roleGate';
-import { openRegistry, type Registry } from '../../src/sync/registry';
+import { migrateLegacyBinding, openRegistry, type Registry } from '../../src/sync/registry';
 import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
 import { MemoryVault } from '../memoryVault';
 import {
@@ -451,9 +451,10 @@ async function bindRuntime(
   binding: Binding,
 ): Promise<Runtime> {
   const idb = new IDBFactory();
-  const storeName = `akashic-sharing-e2e-${runtimes.length}`;
+  const installId = `sharing-e2e-${installSequence++}`;
+  const storeName = `akashic-records-sync:${installId}`;
   const store = await openLocalStore(storeName, idb);
-  const registry = await openRegistry(`sharing-e2e-${installSequence++}`, idb);
+  const registry = await openRegistry(installId, idb);
   const feedSockets: Runtime['feedSockets'] = [];
   const rawDocSockets: Runtime['rawDocSockets'] = [];
   class InstrumentedDocWebSocket extends WebSocket {
@@ -499,7 +500,13 @@ async function bindRuntime(
     vault.configDir,
   );
   const result = await engine.bind(binding, plan, () => undefined);
-  if (!result.committed) throw new Error('E2E sharing binding was not committed');
+  if (!result.committed) throw new Error('E2E legacy sharing binding was not committed');
+  await engine.stop();
+  await registry.deleteRoot(binding.vaultId);
+  await migrateLegacyBinding(registry, store, installId, async () => undefined);
+  await engine.startAll();
+  await waitFor(async () => await store.filesReconciledAt() !== null,
+    'migrated sharing root did not finish first reconciliation');
   return runtime;
 }
 

@@ -19,7 +19,7 @@ import { SyncApi } from '../../src/sync/api';
 import type { TreeOp } from '../../src/sync/contract';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
-import { openRegistry, type Registry } from '../../src/sync/registry';
+import { migrateLegacyBinding, openRegistry, type Registry } from '../../src/sync/registry';
 import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
 import { MemoryVault } from '../memoryVault';
 
@@ -520,9 +520,10 @@ async function bindRuntime(
   binding: Binding,
   idb: IDBFactory,
 ): Promise<Runtime> {
-  const storeName = 'akashic-sync-e2e';
+  const installId = `sync-e2e-${installSequence++}`;
+  const storeName = `akashic-records-sync:${installId}`;
   const store = await openLocalStore(storeName, idb);
-  const registry = await openRegistry(`sync-e2e-${installSequence++}`, idb);
+  const registry = await openRegistry(installId, idb);
   const feedSockets: Runtime['feedSockets'] = [];
   const rawDocSockets: Runtime['rawDocSockets'] = [];
   const docSockets: Runtime['docSockets'] = [];
@@ -567,7 +568,13 @@ async function bindRuntime(
     vault.configDir,
   );
   const result = await engine.bind(binding, plan, () => undefined);
-  if (!result.committed) throw new Error('E2E binding was not committed');
+  if (!result.committed) throw new Error('E2E legacy binding was not committed');
+  await engine.stop();
+  await registry.deleteRoot(binding.vaultId);
+  await migrateLegacyBinding(registry, store, installId, async () => undefined);
+  await engine.startAll();
+  await waitFor(async () => await store.filesReconciledAt() !== null,
+    'migrated sync root did not finish first reconciliation');
   return runtime;
 }
 

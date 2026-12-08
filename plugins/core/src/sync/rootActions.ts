@@ -5,7 +5,7 @@ import { defaultClock, type Clock } from '../client/connection';
 import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse } from './contract';
 import type { InitialBindResult } from './engine';
-import { selectPlacement } from './accountSync';
+import { pendingRootActions, selectPlacement } from './accountSync';
 import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
@@ -101,14 +101,21 @@ export class RootActions {
   }
 
   async makeAkashic(vaultPath: string, kind: RootKind): Promise<RootRecord> {
-    const name = fileName(vaultPath);
-    const created = await this.api.createRoot(newId(), name, kind);
-    const record = this.engine.createRootRecord(created, vaultPath, 'setting-up');
-    await this.api.putPlacement(record.rootId, vaultPath);
-    const plan = await this.engine.planRootBinding(record);
-    const result = await this.engine.bindRoot(record, plan, () => undefined);
-    if (!result.committed) throw new Error('Akashic folder setup was interrupted');
-    return { ...record, state: 'active' };
+    const rootId = newId();
+    let release!: () => void;
+    pendingRootActions.set(rootId, new Promise<void>((resolve) => { release = resolve; }));
+    try {
+      const created = await this.api.createRoot(rootId, fileName(vaultPath), kind);
+      const record = this.engine.createRootRecord(created, vaultPath, 'setting-up');
+      await this.api.putPlacement(record.rootId, vaultPath);
+      const plan = await this.engine.planRootBinding(record);
+      const result = await this.engine.bindRoot(record, plan, () => undefined);
+      if (!result.committed) throw new Error('Setup error');
+      return { ...record, state: 'active' };
+    } finally {
+      pendingRootActions.delete(rootId);
+      release();
+    }
   }
 
   async stopSyncing(rootId: string): Promise<void> {

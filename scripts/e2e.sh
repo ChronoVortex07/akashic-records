@@ -120,6 +120,13 @@ wait_healthy "$NAME" "API before file sync"
 docker restart "$SYNC_NAME" >/dev/null
 wait_healthy "$SYNC_NAME" "sync server before file sync"
 run_live_test tests/e2e/files.test.ts
+# The Akashic-folders proof signs in two fresh devices and intentionally creates several
+# roots. Reset both in-memory limiter and relay transport state before the suite.
+docker restart "$NAME" >/dev/null
+wait_healthy "$NAME" "API before Akashic folders"
+docker restart "$SYNC_NAME" >/dev/null
+wait_healthy "$SYNC_NAME" "sync server before Akashic folders"
+run_live_test tests/e2e/roots.test.ts
 
 docker logs "$NAME" > "$WORK/api.log" 2>&1
 docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
@@ -175,6 +182,35 @@ LOG_CANARIES=(
   'preview-dedup-seed.bin'
   'preview-deduplicated-thumbnail.png'
   'preview-beta2-thumbnail.png'
+  'E2E Roots Device A'
+  'E2E Roots Device B'
+  'ARLiveRoot-12a4'
+  'ARLiveParent-23b5'
+  'ARLiveParent-23b5/ARLiveRoot-12a4'
+  'ARLiveNote-34c6.md'
+  'AR_LIVE_NOTE_TEXT_45d7'
+  'ARLocalSibling-56e8.md'
+  'AR_LOCAL_SIBLING_TEXT_ef71'
+  'ARLocalOnly-67f9'
+  'ARPrivateNote-780a.md'
+  'AR_PRIVATE_NOTE_TEXT_f082'
+  'AR_PRIVATE_NOTE_EDIT_0193'
+  'ARStillSyncing-12a5.md'
+  'AR_STILL_SYNCING_TEXT_23b6'
+  'ARMovedParent-891b'
+  'ARSocketRoot-One-34c7'
+  'ARSocketRoot-Two-45d8'
+  'ARSocketRoot-Three-56e9'
+  'ARLargeTransfer-9a2c.bin'
+  'AR_LIVE_MIDDLE_34c8'
+  'AR_LEFT_45d9'
+  'AR_RIGHT_56ea'
+  'ARMigratedFile-ab3d.bin'
+  'ARAfterMigration-bc4e.md'
+  'AR_AFTER_MIGRATION_TEXT_ef61'
+  'AROldFolder-cd5f'
+  'AROldFile-de60.md'
+  'AROldClientNote-f071.md'
 )
 scan_log() {
   if grep -qiE "$LOG_PATTERN" "$1" || grep -qF "$INTERNAL_BEARER_HEX" "$1"; then

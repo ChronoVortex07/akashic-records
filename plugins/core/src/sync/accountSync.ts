@@ -25,6 +25,8 @@ export interface AccountSyncApi {
   listPlacements(): Promise<Placement[]>;
 }
 
+export const pendingRootActions = new Map<string, Promise<void>>();
+
 /** Applies the account-scoped feed without allowing one root's work to cross another root. */
 export class AccountSync {
   private offAccount: (() => void) | null = null;
@@ -150,6 +152,8 @@ export class AccountSync {
     this.checkpoint(generation);
     if (event.kind === 'root.added') {
       if (event.root === null) return;
+      await pendingRootActions.get(event.rootId);
+      this.checkpoint(generation);
       const held = this.engine.rootRecord(event.rootId);
       if (held !== null) {
         await this.engine.updateRootFromAccount(event.root);

@@ -1075,21 +1075,25 @@ async function bindRuntime(
   });
   const runtime = { auth, vault, store, engine, registry, binding };
   runtimes.push(runtime);
-  if (options.legacy) {
+  if (options.legacy === undefined) {
+    const plan = planBinding(
+      await inventoryLocalNotes(vault),
+      await auth.api.getTree(binding.vaultId),
+      vault.configDir,
+    );
+    const result = await engine.bind(binding, plan, () => undefined);
+    if (!result.committed) throw new Error('E2E legacy file binding was not committed');
+    await engine.stop();
+    await registry.deleteRoot(binding.vaultId);
+  } else {
     expect(await store.getBinding()).toEqual(binding);
     expect(await store.cursor()).toBe(options.legacy.cursor);
     expect(await store.filesReconciledAt()).toBeNull();
-    await migrateLegacyBinding(registry, store, installId, async () => undefined);
-    await engine.startAll();
-    return runtime;
   }
-  const plan = planBinding(
-    await inventoryLocalNotes(vault),
-    await auth.api.getTree(binding.vaultId),
-    vault.configDir,
-  );
-  const result = await engine.bind(binding, plan, () => undefined);
-  if (!result.committed) throw new Error('E2E file binding was not committed');
+  await migrateLegacyBinding(registry, store, installId, async () => undefined);
+  await engine.startAll();
+  await waitFor(async () => await store.filesReconciledAt() !== null,
+    'migrated file root did not finish first reconciliation');
   return runtime;
 }
 

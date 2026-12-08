@@ -5,6 +5,26 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 12 (2026-12-08): the new live Akashic-folders suite
+passed 10/10 against the real backend and relay on two headless devices. The
+complete live gate passed 53/53: existing sync, sharing, and file fixtures now
+build a 0.5-style store, migrate it into the root registry, and restart through
+the multi-root engine. The RED run detected a local-create/account-feed race;
+the restored per-root action claim prevents the account echo from starting the
+same root before binding completes. All 82 log-privacy mutations were detected
+(email code, sync pass, internal bearer, and 79 fixed strings), and the clean
+API and relay logs contained none of them. The final full gate passed 1,968
+backend tests, 55 shared-package tests, 87 relay tests, 1,440 plugin tests and
+all 53 live tests; package, compose and production-safety checks also passed.
+No mutation remains. Evidence:
+`.claude/spool/1525-scripts-e2e-sh.log` (RED) and
+`.claude/spool/1532-scripts-e2e-sh.log` (green live gate), and
+`.claude/spool/1540-scripts-check-sh.log` (final full gate).
+
+| Task 12 mutation | Failing regression | Result |
+|---|---|---|
+| Inject an email code, sync pass, internal bearer, or any of 79 fixed-string name/path/content canaries into a scanned service log | `scripts/e2e.sh` log mutation loop | 82/82 injected values rejected; clean API and relay logs passed |
+
 Milestone 3R-1 Task 11 fix round 1 (2026-12-08): restored the complete
 explorer-decoration seam suite, added live-role gates at render, click and
 host/action boundaries, scoped people caching by account generation and root,
