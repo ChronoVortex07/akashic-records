@@ -20,12 +20,15 @@ interface IndexedPlacement {
 export class PlacementIndex {
   private readonly byRootId = new Map<string, IndexedPlacement>();
   private readonly byDepth: IndexedPlacement[];
+  private readonly localPaths: string[][];
 
   constructor(
     records: readonly RootRecord[],
     localItems: LocalItemsByRoot,
     private readonly configDir: string,
+    localPaths: readonly string[] = [],
   ) {
+    this.localPaths = localPaths.map((path) => checkedPath(path, true));
     const occupied = new Set<string>();
     const indexed: IndexedPlacement[] = [];
     for (const record of records) {
@@ -51,6 +54,10 @@ export class PlacementIndex {
 
     for (const placement of this.byDepth) {
       const { record, parts } = placement;
+      // A deliberately held placement can reclaim its own top; reservations
+      // within it still exclude local descendants from a containing root.
+      if (hasPrefix(vaultParts, parts) && this.localPaths.some((item) =>
+        item.length > parts.length && hasPrefix(vaultParts, item))) return null;
       if (record.kind === 'file') {
         if (!sameParts(vaultParts, parts)) continue;
         if (placement.localItems.some((item) => sameParts([record.name], item))) return null;
@@ -88,6 +95,13 @@ export class PlacementIndex {
     return [...this.byRootId.values()]
       .map(({ record }) => record.path)
       .sort((left, right) => left.localeCompare(right));
+  }
+
+  hasBoundariesWithin(path: string): boolean {
+    const prefix = checkedPath(path, true);
+    return this.localPaths.some((item) => hasPrefix(item, prefix)) || this.byDepth.some((placement) =>
+      hasPrefix(placement.parts, prefix) || placement.localItems.some((item) =>
+        hasPrefix(placement.record.kind === 'file' ? placement.parts : [...placement.parts, ...item], prefix)));
   }
 }
 

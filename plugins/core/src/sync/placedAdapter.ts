@@ -5,6 +5,8 @@ import type {
   VaultAdapter,
 } from './adapter';
 import type { PlacementIndex } from './placements';
+import type { PluginDeleteReceipts } from './changeRouter';
+import { pathKey } from './paths';
 import type { RootRecord } from './registry';
 
 /** A root-relative view over the one raw Obsidian vault adapter. */
@@ -13,6 +15,7 @@ export class PlacedRootAdapter implements VaultAdapter {
     private readonly adapter: VaultAdapter,
     private readonly rootSource: RootRecord | (() => RootRecord),
     private readonly placementsSource: PlacementIndex | (() => PlacementIndex),
+    private readonly deleteReceipts?: PluginDeleteReceipts,
   ) {}
 
   get configDir(): string {
@@ -69,7 +72,8 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   deleteFile(path: string): Promise<void> {
-    return this.adapter.deleteFile(this.requiredVaultPath(path));
+    const vaultPath = this.requiredVaultPath(path);
+    return this.pluginDelete(vaultPath, () => this.adapter.deleteFile(vaultPath));
   }
 
   processText(path: string, fn: (current: string) => string): Promise<void> {
@@ -88,8 +92,25 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.adapter.rename(this.requiredVaultPath(from), this.requiredVaultPath(to));
   }
 
-  trash(path: string): Promise<void> {
-    return this.adapter.trash(this.requiredVaultPath(path));
+  async trash(path: string): Promise<void> {
+    const vaultPath = this.requiredVaultPath(path);
+    if (!await this.physicallySafeToTrash(vaultPath)) return;
+    await this.pluginDelete(vaultPath, () => this.adapter.trash(vaultPath));
+  }
+
+  /** PE: only the raw adapter can prove a directory physically empty. */
+  private async physicallySafeToTrash(vaultPath: string): Promise<boolean> {
+    const slash = vaultPath.lastIndexOf('/');
+    const parent = slash < 0 ? '' : vaultPath.slice(0, slash);
+    const listing = await this.adapter.listPath(parent);
+    if (listing.files.some((file) => pathKey(file) === pathKey(vaultPath))) return true;
+    if (!listing.folders.some((folder) => pathKey(folder) === pathKey(vaultPath))) return false;
+    const children = await this.adapter.listPath(vaultPath);
+    return children.files.length === 0 && children.folders.length === 0;
+  }
+
+  private pluginDelete(path: string, action: () => Promise<void>): Promise<void> {
+    return this.deleteReceipts === undefined ? action() : this.deleteReceipts.perform(path, action);
   }
 
   async stat(path: string): Promise<{ mtime: number; size: number } | null> {

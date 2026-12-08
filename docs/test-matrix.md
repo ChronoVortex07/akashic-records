@@ -5,6 +5,62 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 final-review P2a (2026-12-09): fixed F6–F11 with 13
+regression cases. Cleanup checks raw physical emptiness; plugin delete receipts
+are consumed at the engine listener before root-top classification; the registry
+atomically rebases placements and exclusions, and its shared reservation writer
+preserves local namespaces across root/DB deletion. Folder imports inventory
+the visible subtree. Unload discards deferred deletes and durably retains
+unfinished creates/modifies/renames, including a newly created then renamed note.
+The restored focused command passed **329/329** in
+`.claude/spool/1663-scripts-plugin-sh-filter-akashic-records.log`.
+The single final `ch run "scripts/plugin.sh check"` passed in
+`.claude/spool/1664-scripts-plugin-sh-check.log` (**exit 0, 30.2 seconds**):
+lint, production/test typechecks, 55 shared-package, 87 relay and **1,476 plugin
+tests**, builds/package and release tests. All 53 live tests remain reserved for
+the controller's integration gate. No mutation remains. RED evidence, exact
+commands, per-finding results and handoff interfaces are in
+`.superpowers/sdd/2026-12-07-3r1-akashic-folders/final-P2a-report.md`.
+
+| P2a mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Bypass raw physical-emptiness authorization in placed `trash` | `P2a F6 cleanup preserves physically nonempty folders containing %s` | 2 failed; Make-local and child-placement bytes missing (`1652-scripts-plugin-sh-filter-akashic-records.log`) |
+| Disable descendant placement rebasing in the registry transaction | `P2a F7 rebases descendant placements and exclusions durably after %s moves` | 2 failed; account placement/rename retained the old child path (`1653-scripts-plugin-sh-filter-akashic-records.log`) |
+| Disable local-item exclusion rebasing | Same F7 regression | 3 failed; private content resolved into the containing root (`1654-scripts-plugin-sh-filter-akashic-records.log`) |
+| Disable the shared `reserveLocalPathIn` writer | Both F8 nested stop/removal cases and direct registry-deletion/reopen case | 3 failed; reservation absent before DB deletion and after registry reopen (`1662-scripts-plugin-sh-filter-akashic-records.log`) |
+| Remove engine-entry plugin delete consumption | `P2a F9 file-root eviction consumes plugin deletes before root-top classification` | 1 failed; mode-change eviction called `trashRoot` (`1656-scripts-plugin-sh-filter-akashic-records.log`) |
+| Disable visible subtree inventory on folder import | `P2a F10 imports a moved folder subtree while preserving its nested boundaries` | 1 failed; visible descendant create absent (`1657-scripts-plugin-sh-filter-akashic-records.log`) |
+| Disable durable unload retention | Both `P2a F11 unload retains creates modifies and renames queued beside deferred deletes` cases | 2 failed; new-note creates missing after restart (`1658-scripts-plugin-sh-filter-akashic-records.log`) |
+
+Milestone 3R-1 final-review P1 server wave (2026-12-09): file-root renames
+now change the root and its one live node in the same transaction, retain the
+node/version identities, append ordinary `node.upsert`, and wake the root feed.
+Legacy `POST /v2/vaults` uses the shared root-creation transaction while
+retaining its response and retry-name behavior. Pending invitations share one
+live-root predicate for listing and answering. New safety regressions cover
+invitation-feed silence, whole-user mux kicks, subscription-cap release, the
+mixed legacy/mux global cap, and malformed frame types. The initial focused RED
+run had **7 failures / 130 passes**; the restored focused command passed
+**137/137** and the required full backend gate passed **1,983/1,983**. Evidence:
+`.claude/spool/1633-scripts-test-backend-sh-tests-test-sync-.log` (RED),
+`.claude/spool/1636-scripts-test-backend-sh-tests-test-sync-.log` through
+`.claude/spool/1648-scripts-test-backend-sh-tests-test-sync-.log` (mutations),
+`.claude/spool/1649-scripts-test-backend-sh-tests-test-sync-.log` (restored
+focused), and `.claude/spool/1651-scripts-test-backend-sh-q.log` (full gate).
+No mutation remains.
+
+| Final-review P1 mutation | Failing regression | Result |
+|---|---|---|
+| Commit the file-node rename before writing its root-feed event | `test_file_root_rename_rolls_back_root_and_node_if_feed_write_fails` | 1 failed: the root kept `note.md`, but the prematurely committed node became `renamed.md` at revision 2 |
+| Skip the file-node rename and ordinary feed write | `test_file_root_rename_keeps_node_identity_and_history_and_emits_node_upsert` | 1 failed: the node remained `note.md` at revision 1 |
+| Append `root.added` again on a legacy idempotent retry | `test_legacy_create_vault_emits_exactly_one_root_added_event_across_retries` | 1 failed: the account feed contained two `root.added` events |
+| Remove the live-root predicate from the shared invitation query | `test_trashed_root_hides_and_refuses_invitation_until_restore` | 2 failed: both accept and decline cases still listed the trashed root invitation |
+| Publish `root.updated` while creating an invitation | `test_invitation_lifecycle_leaves_both_account_feeds_unchanged` | 4 failed: create, decline, withdraw and expiry advanced the owner's cursor from 1 to 2 |
+| Match whole-user kicks only against legacy sockets | `test_user_kick_closes_the_mux_socket` | 1 failed: the mux socket stayed open |
+| Keep a root in the subscription set after unsubscribe | `test_513th_subscription_is_denied` | 1 failed: the released slot remained denied |
+| Exempt mux sockets from the process-wide cap | `test_legacy_and_mux_sockets_share_the_global_cap` | 1 failed: the mux socket was admitted beside the cap-holding legacy socket |
+| Remove the string-type check before mux command dispatch | `test_malformed_frame_type_field_closes_4400` | 2 failed: list/object types closed 1011 instead of 4400 |
+
 Milestone 3R-1 Task 12 fix round 5 (2026-12-09): `FileManager.start()`
 returns one shared promise while reconciliation is active. Demand marks that
 job dirty at arrival; multiple requests coalesce into one full follow-up pass,

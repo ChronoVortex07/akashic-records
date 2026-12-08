@@ -342,10 +342,21 @@ export class RootRuntime {
     });
   }
 
+  /** Replay must retain its journal when startup did not install an event handler. */
+  canHandleChanges(): boolean {
+    return this.routedChange !== null && this.acceptingWork;
+  }
+
   /** Receives one already-classified root-relative event from the engine's sole vault listener. */
   handleChange(change: LocalChange): Promise<void> {
     this.adapter.emit(change);
     return this.routedChange?.(change) ?? Promise.resolve();
+  }
+
+  /** The engine already consumed the vault-path receipt; retire inner receipts too. */
+  consumePluginDelete(change: LocalChange): void {
+    this.adapter.emit(change);
+    this.files?.consumePlaceholderDelete(change.path);
   }
 
   checkAccess(reason: Parameters<AccessMonitor['check']>[0] = 'kick'): Promise<'unchanged' | 'changed' | 'lost'> {

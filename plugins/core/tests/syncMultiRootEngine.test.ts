@@ -51,6 +51,140 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it.each(['vault top', 'ordinary ancestor', 'account placement', 'account rename'] as const)(
+    'P2a F7 rebases descendant placements and exclusions durably after %s moves', async (source) => {
+      const fixture = await twoRootFixture();
+      const ordinary = source === 'ordinary ancestor';
+      const from = ordinary ? 'A/Group' : 'A';
+      const to = ordinary ? 'A/Archive' : 'Archive';
+      await fixture.vault.rename('B', `${from}/Private`);
+      const records = await fixture.registry.roots();
+      await fixture.registry.putRoot({ ...records.find(({ rootId }) => rootId === ROOT_B)!, path: `${from}/Private` });
+      await fixture.vault.writeText(`${from}/Local/secret.pdf`, 'secret');
+      await fixture.registry.addLocalItem(ROOT_A, ordinary ? 'Group/Local' : 'Local');
+      await fixture.registry.completeLocalItem(ROOT_A, ordinary ? 'Group/Local' : 'Local');
+      await fixture.engine.startAll();
+      if (source === 'account placement') await fixture.engine.moveRootLocally(ROOT_A, to);
+      else if (source === 'account rename') await fixture.engine.updateRootFromAccount({
+        id: ROOT_A, name: to, kind: 'folder', role: 'owner', ownerName: 'Owner',
+      });
+      else await fixture.vault.renameFolderFromVault(from, to);
+      // A subsequent event is the routing barrier: it must see all boundaries together.
+      fixture.vault.emit({ type: 'modify', path: `${to}/Local/secret.pdf`, kind: 'file' });
+      await fixture.engine.stop();
+      expect((await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_B)?.path)
+        .toBe(`${to}/Private`);
+      const restart = engineFixture(fixture);
+      await restart.engine.startAll();
+      expect(restart.engine.rootForPath(`${to}/Private/Note.md`)).toBe(restart.engine.runtime(ROOT_B));
+      expect(restart.engine.rootForPath(`${to}/Local/secret.pdf`)).toBeNull();
+      expect(vi.mocked(fixture.api.applyOps).mock.calls.flatMap(([, ops]) => ops)
+        .some((op) => op.name === 'secret.pdf')).toBe(false);
+    });
+
+  it.each(['stop', 'removed'] as const)('P2a F8 retains local privacy after nested root %s and restart', async (mode) => {
+    const base = await twoRootFixture();
+    const fixture = { ...base, ...engineFixture({ ...base, deleteStore: async (name) => {
+      expect(await base.registry.localPaths()).toContain('A/Private');
+      await deleteDatabase(base.idb, name);
+    } }) };
+    await fixture.vault.rename('B', 'A/Private');
+    const child = (await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_B)!;
+    await fixture.registry.putRoot({ ...child, path: 'A/Private' });
+    await fixture.vault.writeText('A/Private/Unsynced changes/rescued.pdf', 'rescued bytes');
+    await fixture.registry.addLocalItem(ROOT_B, 'Unsynced changes');
+    await fixture.registry.completeLocalItem(ROOT_B, 'Unsynced changes');
+    await fixture.engine.startAll();
+    await fixture.engine.stopRoot(ROOT_B, mode);
+    expect(await fixture.vault.readText('A/Private/Unsynced changes/rescued.pdf')).toBe('rescued bytes');
+    expect(fixture.engine.rootForPath('A/Private/Unsynced changes/rescued.pdf')).toBeNull();
+    await fixture.engine.stop();
+    const restart = engineFixture(fixture);
+    await restart.engine.startAll();
+    await fixture.vault.writeText('A/Private/new.pdf', 'new private bytes');
+    fixture.vault.emit({ type: 'modify', path: 'A/Private/new.pdf', kind: 'file' });
+    expect(restart.engine.rootForPath('A/Private/new.pdf')).toBeNull();
+    await restart.engine.stop();
+    expect(vi.mocked(fixture.api.applyOps).mock.calls.flatMap(([, ops]) => ops)
+      .some((op) => op.name === 'new.pdf')).toBe(false);
+  });
+
+  it('P2a F9 file-root eviction consumes plugin deletes before root-top classification', async () => {
+    const fixture = await twoRootFixture();
+    const record = (await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_A)!;
+    await fixture.registry.putRoot({ ...record, kind: 'file', name: 'Map.canvas', path: 'Map.canvas' });
+    const bytes = new TextEncoder().encode('canvas bytes');
+    const sha256 = await sha256Bytes(bytes);
+    await fixture.vault.writeBinary('Map.canvas', bytes);
+    const seed = await openLocalStore('store-a', fixture.idb);
+    await seed.mutate({ deleteNodeIds: [NOTE_A], putNodes: [{
+      ...localNode(FILE_A, 'Map.canvas', 'file', sha256, bytes.length),
+      contentVersionId: VERSION_A, contentSize: bytes.length, contentSeq: 1,
+    }] });
+    await seed.putFileState({ nodeId: FILE_A, versionId: VERSION_A, sha256,
+      size: bytes.length, mtime: 1, status: 'synced', pinned: false });
+    seed.close();
+    fixture.nodes.set(ROOT_A, [nodeView(FILE_A, 'Map.canvas', 'file', null,
+      { version_id: VERSION_A, sha256, size: bytes.length, seq: 1 })]);
+    await fixture.engine.startAll();
+    await fixture.engine.rootsSettled();
+    const { actions, api } = actionFixture(fixture, async () => null);
+    fixture.engine.setRootActions(actions);
+    await fixture.engine.applyModeChange(ROOT_A, '', 'notes-downloaded');
+    fixture.clock.advance(250);
+    await fixture.engine.stop();
+    expect(fixture.vault.calls).toContainEqual({ method: 'deleteFile', path: 'Map.canvas' });
+    expect(await fixture.vault.stat('Map.canvas')).toMatchObject({ size: 0 });
+    expect(api.trashRoot).not.toHaveBeenCalled();
+  });
+
+  it('P2a F10 imports a moved folder subtree while preserving its nested boundaries', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.vault.rename('B', 'Local/Folder/Private');
+    const child = (await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_B)!;
+    await fixture.registry.putRoot({ ...child, path: 'Local/Folder/Private' });
+    await fixture.registry.addLocalItem(ROOT_A, 'Folder/LocalOnly');
+    await fixture.registry.completeLocalItem(ROOT_A, 'Folder/LocalOnly');
+    await fixture.vault.writeText('Local/Folder/Sub/Visible.md', 'visible');
+    await fixture.vault.writeText('Local/Folder/LocalOnly/secret.pdf', 'secret');
+    await fixture.engine.startAll();
+    await fixture.vault.renameFolderFromVault('Local/Folder', 'A/Folder');
+    await vi.waitFor(() => expect(vi.mocked(fixture.api.applyOps).mock.calls
+      .flatMap(([, ops]) => ops).some((op) => op.type === 'create' && op.name === 'Visible.md')).toBe(true));
+    await fixture.engine.stop();
+    const operations = vi.mocked(fixture.api.applyOps).mock.calls
+      .filter(([rootId]) => rootId === ROOT_A).flatMap(([, ops]) => ops);
+    expect(operations.some((op) => op.type === 'create' && op.name === 'Visible.md')).toBe(true);
+    expect(operations.some((op) => ['Note.md', 'Private', 'secret.pdf', 'LocalOnly'].includes(op.name ?? ''))).toBe(false);
+  });
+
+  it.each([false, true])('P2a F11 unload retains creates modifies and renames queued beside deferred deletes (new note moved: %s)', async (moveNew) => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    fixture.vault.emit({ type: 'delete', path: 'A/Note.md', kind: 'file' });
+    await fixture.vault.writeText('A/New.md', 'new text');
+    fixture.vault.emit({ type: 'create', path: 'A/New.md', kind: 'file' });
+    if (moveNew) {
+      await fixture.vault.rename('A/New.md', 'A/Fresh.md');
+      fixture.vault.emit({ type: 'rename', oldPath: 'A/New.md', path: 'A/Fresh.md', kind: 'file' });
+    }
+    await fixture.vault.writeText('B/Note.md', 'modified text');
+    fixture.vault.emit({ type: 'modify', path: 'B/Note.md', kind: 'file' });
+    await fixture.vault.rename('A/Note.md', 'A/Renamed.md');
+    fixture.vault.emit({ type: 'rename', oldPath: 'A/Note.md', path: 'A/Renamed.md', kind: 'file' });
+    await fixture.engine.stop();
+    const restart = engineFixture(fixture);
+    await restart.engine.startAll();
+    await vi.waitFor(async () => expect(await fixture.registry.deferredVaultChanges()).toEqual([]));
+    const operations = vi.mocked(fixture.api.applyOps).mock.calls.flatMap(([, ops]) => ops);
+    expect(operations.some((op) => op.type === 'create' && op.name === (moveNew ? 'Fresh.md' : 'New.md'))).toBe(true);
+    expect(operations.some((op) => op.type === 'rename' && op.name === 'Renamed.md')).toBe(true);
+    expect(operations.some((op) => op.type === 'delete')).toBe(false);
+    const store = await openLocalStore('store-b', fixture.idb);
+    expect(await store.updates(NOTE_B)).not.toHaveLength(0);
+    store.close();
+  });
+
   it('migrated binding resumes with no transfers', async () => {
     const idb = new IDBFactory();
     const installId = 'migration';
@@ -399,10 +533,10 @@ describe('SyncEngine multi-root core', () => {
     await fixture.engine.startAll();
 
     const allowPlacement = deferred<void>();
-    const putRoot = fixture.registry.putRoot.bind(fixture.registry);
-    vi.spyOn(fixture.registry, 'putRoot').mockImplementation(async (record) => {
-      if (record.rootId === ROOT_A && record.path === 'C') await allowPlacement.promise;
-      await putRoot(record);
+    const rebasePaths = fixture.registry.rebasePaths.bind(fixture.registry);
+    vi.spyOn(fixture.registry, 'rebasePaths').mockImplementation(async (from, to, record) => {
+      if (record?.rootId === ROOT_A && to === 'C') await allowPlacement.promise;
+      await rebasePaths(from, to, record);
     });
     await fixture.vault.rename('A', 'C');
     fixture.vault.emit({ type: 'rename', oldPath: 'A', path: 'C', kind: 'folder' });
@@ -443,7 +577,7 @@ describe('SyncEngine multi-root core', () => {
   it('surfaces a placement persistence failure in host status', async () => {
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
-    vi.spyOn(fixture.registry, 'putRoot').mockRejectedValueOnce(new Error('placement persistence failed'));
+    vi.spyOn(fixture.registry, 'rebasePaths').mockRejectedValueOnce(new Error('placement persistence failed'));
     await fixture.vault.rename('A', 'C');
     fixture.vault.emit({ type: 'rename', oldPath: 'A', path: 'C', kind: 'folder' });
 

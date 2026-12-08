@@ -7,7 +7,7 @@ import type * as Y from 'yjs';
 import { defaultClock, type Clock } from '../client/connection';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
-import { MoveBackReceipts, routeChange } from './changeRouter';
+import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
 import { DownloadModeController } from './downloadModes';
 import { FeedHub } from './feedHub';
 import type { WebSocketLike } from './feed';
@@ -119,6 +119,9 @@ export class SyncEngine {
   private readonly transferLane = new TransferLane();
   private readonly downloadModes: DownloadModeController;
   private readonly receipts = new MoveBackReceipts();
+  private readonly pluginDeletes = new PluginDeleteReceipts();
+  private readonly routedWork = new Map<Promise<void>, Parameters<typeof routeChange>[0]>();
+  private replayGeneration = 0;
   private readonly held = new Map<string, HeldRoot>();
   private readonly records = new Map<string, RootRecord>();
   private readonly listeners = new Set<() => void>();
@@ -134,6 +137,7 @@ export class SyncEngine {
   private offVault: (() => void) | null = null;
   private changeTail: Promise<void> = Promise.resolve();
   private placementTail: Promise<void> = Promise.resolve();
+  private placementPending = 0;
   private readonly pendingChanges: Parameters<typeof routeChange>[0][] = [];
   private routingChanges = false;
   private deleteQuietPromise: Promise<void> | null = null;
@@ -183,6 +187,7 @@ export class SyncEngine {
     this.ensureVaultListener();
     const active = records.filter((record) => record.state === 'active');
     const starts = await Promise.allSettled(active.map((record) => this.startRootRecord(record)));
+    void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
     this.emitStatus();
     if (active.length === 1 && starts[0]?.status === 'rejected') throw starts[0].reason;
   }
@@ -396,6 +401,11 @@ export class SyncEngine {
 
   private async updateRootRecord(updated: RootRecord): Promise<void> {
     const rootId = updated.rootId;
+    const previous = this.records.get(rootId);
+    if (previous !== undefined && previous.path !== updated.path) {
+      await this.rebaseBoundaries(previous.path, updated.path, updated);
+      return;
+    }
     const candidate = new Map(this.records).set(rootId, updated);
     const nextIndex = await this.buildIndex(candidate);
     await this.registry.putRoot(updated);
@@ -408,13 +418,32 @@ export class SyncEngine {
     this.index = nextIndex;
   }
 
+  /** F7: publish a new routing index only after the entire boundary move commits. */
+  private async rebaseBoundaries(from: string, to: string, updated?: RootRecord): Promise<void> {
+    await this.registry.rebasePaths(from, to, updated);
+    for (const record of await this.registry.roots()) {
+      this.records.set(record.rootId, record);
+      const held = this.held.get(record.rootId);
+      if (held !== undefined) {
+        held.record = record;
+        held.runtime.updateMetadata(record.name, record.ownerName);
+      }
+    }
+    await this.refreshIndex();
+  }
+
   private queuePlacement<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.placementTail.then(task);
+    this.placementPending++;
+    const result = this.placementTail.then(task).finally(() => { this.placementPending--; });
     this.placementTail = result.then(() => undefined, () => undefined);
     return result;
   }
 
   async moveRootLocally(rootId: string, to: string): Promise<boolean> {
+    return this.queuePlacement(() => this.moveRootLocallyNow(rootId, to));
+  }
+
+  private async moveRootLocallyNow(rootId: string, to: string): Promise<boolean> {
     const record = this.records.get(rootId);
     if (record === undefined) return false;
     if (pathKey(record.path) === pathKey(to)) {
@@ -432,6 +461,10 @@ export class SyncEngine {
   }
 
   async updateRootFromAccount(root: RootInfo): Promise<void> {
+    return this.queuePlacement(() => this.updateRootFromAccountNow(root));
+  }
+
+  private async updateRootFromAccountNow(root: RootInfo): Promise<void> {
     const record = this.records.get(root.id);
     if (record === undefined) return;
     let path = record.path;
@@ -523,11 +556,17 @@ export class SyncEngine {
   }
 
   async stop(): Promise<void> {
+    this.replayGeneration++;
     this.idleState = 'signed-out';
     this.offVault?.();
     this.offVault = null;
+    const deferred = this.pendingChanges.filter((change) => change.type !== 'delete');
     this.discardDeleteQuietWindow();
+    await this.registry.deferVaultChanges(deferred);
     await this.changeTail;
+    // Persist before Runtime.stop invalidates queued handlers. Do not await
+    // document/transfer network waits: stop must still cancel those promptly.
+    await this.registry.deferVaultChanges([...this.routedWork.values()]);
     const held = [...this.held.values()];
     await Promise.allSettled(held.map(async (entry) => {
       const retain = entry.record.storeName === this.legacyStoreName;
@@ -710,6 +749,7 @@ export class SyncEngine {
         this.adapter,
         () => this.records.get(record.rootId) ?? record,
         () => this.index,
+        this.pluginDeletes,
       ),
       feedHub: hub,
       byteBudget: this.byteBudget,
@@ -770,6 +810,9 @@ export class SyncEngine {
   }
 
   private async deleteRootStorage(record: RootRecord): Promise<void> {
+    // Keep the root record available for retry if DB removal fails. Both writes
+    // use the registry's reservation writer; deleteRoot enforces LR for all callers.
+    await this.registry.reserveLocalPath(record.path);
     this.onStoreReleased(record.storeName);
     await this.deleteStore?.(record.storeName);
     await this.registry.deleteRoot(record.rootId);
@@ -858,6 +901,7 @@ export class SyncEngine {
   private ensureVaultListener(): void {
     if (this.offVault !== null) return;
     this.offVault = this.adapter.onChange((change) => {
+      if (this.consumePluginDelete(change)) return;
       this.pendingChanges.push(change);
       if (change.type === 'delete' && this.index.resolve(change.path) !== null) {
         this.resetDeleteQuietWindow();
@@ -867,6 +911,14 @@ export class SyncEngine {
         this.changeTail = Promise.resolve().then(() => this.drainVaultChanges());
       }
     });
+  }
+
+  /** PD entry point: runs synchronously before quiet-window and top-delete logic. */
+  private consumePluginDelete(change: Parameters<typeof routeChange>[0]): boolean {
+    if (!this.pluginDeletes.consume(change)) return false;
+    const resolved = this.index.resolve(change.path);
+    if (resolved !== null) this.held.get(resolved.rootId)?.runtime.consumePluginDelete({ ...change, path: resolved.rel });
+    return true;
   }
 
   private async drainVaultChanges(): Promise<void> {
@@ -943,7 +995,10 @@ export class SyncEngine {
     const resolve = this.deleteQuietResolve;
     this.deleteQuietPromise = null;
     this.deleteQuietResolve = null;
-    if (hasPendingDeleteBatch) this.pendingChanges.length = 0;
+    if (hasPendingDeleteBatch) {
+      const retained = this.pendingChanges.filter((change) => change.type !== 'delete');
+      this.pendingChanges.splice(0, this.pendingChanges.length, ...retained);
+    }
     resolve?.();
   }
 
@@ -952,10 +1007,33 @@ export class SyncEngine {
     this.emitStatus();
   }
 
-  private async routeVaultChange(change: Parameters<typeof routeChange>[0]): Promise<void> {
-    for (const routed of routeChange(change, this.index, this.receipts)) {
+  private async routeVaultChange(change: Parameters<typeof routeChange>[0], waitForWork = false): Promise<void> {
+    if (this.placementPending > 0) await this.placementTail;
+    const routes = routeChange(change, this.index, this.receipts);
+    if (change.type === 'rename' && this.index.hasBoundariesWithin(change.oldPath) &&
+      !routes.some((route) => route.type === 'moveBack') &&
+      !routes.some((route) => route.type === 'placement' && pathKey(route.from) === pathKey(change.oldPath))) {
+      await this.queuePlacement(() => this.rebaseBoundaries(change.oldPath, change.path));
+    }
+    for (const routed of routes) {
       if (routed.type === 'root' || routed.type === 'into') {
-        void this.held.get(routed.rootId)?.runtime.handleChange(routed.change).catch(() => undefined);
+        const runtime = this.held.get(routed.rootId)?.runtime;
+        if (runtime === undefined) continue;
+        const work = runtime.handleChange(routed.change);
+        this.trackRoutedWork(work, change);
+        if (waitForWork) await work;
+        if (routed.type === 'into' && routed.change.kind === 'folder') {
+          const record = this.records.get(routed.rootId)!;
+          const adapter = new PlacedRootAdapter(this.adapter, record, this.index);
+          const prefix = `${routed.change.path}/`;
+          const entries = (await adapter.list()).filter(({ path }) => path.startsWith(prefix))
+            .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+          for (const entry of entries) {
+            const importing = runtime.handleChange({ type: 'create', path: entry.path, kind: entry.kind });
+            this.trackRoutedWork(importing, change);
+            if (waitForWork) await importing;
+          }
+        }
       } else if (routed.type === 'moveBack') {
         this.receipts.record(routed.from, routed.to);
         await this.adapter.rename(routed.from, routed.to);
@@ -972,6 +1050,39 @@ export class SyncEngine {
     }
   }
 
+  private trackRoutedWork(work: Promise<void>, change: Parameters<typeof routeChange>[0]): void {
+    this.routedWork.set(work, change);
+    void work.catch(() => undefined).finally(() => this.routedWork.delete(work));
+  }
+
+  private async replayDeferredChanges(): Promise<void> {
+    const generation = this.replayGeneration;
+    const pendingChanges = await this.registry.deferredVaultChanges();
+    for (const [offset, pending] of pendingChanges.entries()) {
+      if (generation !== this.replayGeneration) return;
+      let change = pending.change;
+      for (const later of pendingChanges.slice(offset + 1)) {
+        if (later.change.type !== 'rename') continue;
+        const from = later.change.oldPath.split('/');
+        const parts = change.path.split('/');
+        if (from.length <= parts.length && from.every((part, index) => nameKey(part) === nameKey(parts[index]!))) {
+          change = { ...change, path: [later.change.path, ...parts.slice(from.length)].join('/') };
+        }
+      }
+      if (!await this.adapter.pathExists(change.path)) {
+        await this.registry.completeVaultChange(pending.id);
+        continue;
+      }
+      // Failed root startup must not acknowledge its journal entries as local.
+      if (generation !== this.replayGeneration) return;
+      const resolved = this.index.resolve(change.path);
+      if (resolved !== null && !this.held.get(resolved.rootId)?.runtime.canHandleChanges()) continue;
+      await this.routeVaultChange(change, true);
+      if (generation !== this.replayGeneration) return;
+      await this.registry.completeVaultChange(pending.id);
+    }
+  }
+
   private async refreshIndex(): Promise<void> {
     this.index = await this.buildIndex(this.records);
   }
@@ -981,7 +1092,7 @@ export class SyncEngine {
     await Promise.all([...records.keys()].map(async (rootId) => {
       localItems.set(rootId, await this.registry.localItems(rootId));
     }));
-    return new PlacementIndex([...records.values()], localItems, this.adapter.configDir);
+    return new PlacementIndex([...records.values()], localItems, this.adapter.configDir, await this.registry.localPaths());
   }
 
   private translateStatus(rootId: string, status: SyncStatus): SyncStatus {

@@ -455,6 +455,12 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     setAutoAdd: vi.fn(async () => undefined),
     pendingLocalItems: vi.fn(async () => []),
     completeLocalItem: vi.fn(async () => undefined),
+    localPaths: vi.fn(async () => []),
+    reserveLocalPath: vi.fn(async () => undefined),
+    rebasePaths: vi.fn(async () => undefined),
+    deferredVaultChanges: vi.fn(async () => []),
+    deferVaultChanges: vi.fn(async () => undefined),
+    completeVaultChange: vi.fn(async () => undefined),
   };
   const registry = suppliedRegistry ?? memoryRegistry;
   const engine = {

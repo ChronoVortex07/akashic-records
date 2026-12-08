@@ -1,6 +1,7 @@
-import { ID_PATTERN } from '@akashic-records/sync-shared';
+import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-shared';
 
 import { pathKey } from './paths';
+import type { LocalChange } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
 import type { Binding, LocalStore } from './store';
 
@@ -12,6 +13,8 @@ const META = 'meta';
 const ROOT_ID = 'rootId';
 const ACCOUNT_CURSOR = 'accountCursor';
 const AUTO_ADD = 'autoAdd';
+const LOCAL_PATHS = 'localPaths';
+const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
 const REGISTRY_PREFIX = 'akashic-records-vault:';
 const LEGACY_STORE_PREFIX = 'akashic-records-sync:';
 const BACKUP_FOLDER = 'Akashic Records backups';
@@ -45,6 +48,11 @@ export interface PendingLocalItem {
   rel: string;
 }
 
+export interface DeferredVaultChange {
+  id: string;
+  change: LocalChange;
+}
+
 export interface Registry {
   close(): void;
   roots(): Promise<RootRecord[]>;
@@ -54,6 +62,14 @@ export interface Registry {
   addLocalItem(rootId: string, rel: string): Promise<void>;
   pendingLocalItems(): Promise<PendingLocalItem[]>;
   completeLocalItem(rootId: string, rel: string): Promise<void>;
+  /** Vault-relative reservations survive removal of any root's metadata/store. */
+  localPaths(): Promise<string[]>;
+  reserveLocalPath(path: string): Promise<void>;
+  /** Commits every placement and exclusion affected by a physical move together. */
+  rebasePaths(from: string, to: string, updated?: RootRecord): Promise<void>;
+  deferredVaultChanges(): Promise<DeferredVaultChange[]>;
+  deferVaultChanges(changes: readonly LocalChange[]): Promise<void>;
+  completeVaultChange(id: string): Promise<void>;
   downloadMode(rootId: string, folderNodeId: string): Promise<DownloadMode | null>;
   setDownloadMode(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void>;
   accountCursor(): Promise<number>;
@@ -117,7 +133,13 @@ class IndexedDbRegistry implements Registry {
 
   async deleteRoot(rootId: string): Promise<void> {
     assertRootId(rootId);
-    const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES], 'readwrite');
+    const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readwrite');
+    const record = await requestResult(transaction.objectStore(ROOTS).get(rootId));
+    if (record !== undefined) {
+      if (!isRootRecord(record)) throw new Error('Invalid root registry record');
+      // LR: every caller removes the boundary and reserves its leftovers atomically.
+      await reserveLocalPathIn(transaction.objectStore(META), record.path);
+    }
     transaction.objectStore(ROOTS).delete(rootId);
     deleteByRoot(transaction.objectStore(LOCAL_ITEMS), rootId);
     deleteByRoot(transaction.objectStore(DOWNLOAD_MODES), rootId);
@@ -167,6 +189,96 @@ class IndexedDbRegistry implements Registry {
       if (!isLocalItemRecord(current)) throw new Error('Invalid local item record');
       store.put({ ...current, pendingDelete: false });
     }
+    await transactionDone(transaction);
+  }
+
+  async localPaths(): Promise<string[]> {
+    return localPathsValue(await this.readMeta(LOCAL_PATHS));
+  }
+
+  async deferredVaultChanges(): Promise<DeferredVaultChange[]> {
+    return (await this.readMeta(DEFERRED_VAULT_CHANGES) ?? []) as DeferredVaultChange[];
+  }
+
+  async deferVaultChanges(changes: readonly LocalChange[]): Promise<void> {
+    if (changes.length === 0) return;
+    const transaction = this.database.transaction(META, 'readwrite');
+    const store = transaction.objectStore(META);
+    const current = await requestResult(store.get(DEFERRED_VAULT_CHANGES)) as MetaRecord | undefined;
+    const pending = (current?.value ?? []) as DeferredVaultChange[];
+    const existing = new Set(pending.map(({ change }) => JSON.stringify(change)));
+    for (const change of changes) {
+      if (change.type === 'delete' || existing.has(JSON.stringify(change))) continue;
+      pending.push({ id: newId(), change });
+      existing.add(JSON.stringify(change));
+    }
+    store.put({ key: DEFERRED_VAULT_CHANGES, value: pending });
+    await transactionDone(transaction);
+  }
+
+  async completeVaultChange(id: string): Promise<void> {
+    const transaction = this.database.transaction(META, 'readwrite');
+    const store = transaction.objectStore(META);
+    const current = await requestResult(store.get(DEFERRED_VAULT_CHANGES)) as MetaRecord | undefined;
+    const pending = (current?.value ?? []) as DeferredVaultChange[];
+    store.put({ key: DEFERRED_VAULT_CHANGES, value: pending.filter((entry) => entry.id !== id) });
+    await transactionDone(transaction);
+  }
+
+  async reserveLocalPath(path: string): Promise<void> {
+    assertLocalPath(path);
+    const transaction = this.database.transaction(META, 'readwrite');
+    await reserveLocalPathIn(transaction.objectStore(META), path);
+    await transactionDone(transaction);
+  }
+
+  async rebasePaths(from: string, to: string, updated?: RootRecord): Promise<void> {
+    assertLocalPath(from);
+    assertLocalPath(to);
+    if (updated !== undefined && !isRootRecord(updated)) throw new Error('Invalid root registry record');
+    const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, META], 'readwrite');
+    const roots = transaction.objectStore(ROOTS);
+    const items = transaction.objectStore(LOCAL_ITEMS);
+    const meta = transaction.objectStore(META);
+    const [storedRoots, storedItems, storedPaths] = await Promise.all([
+      requestResult(roots.getAll()), requestResult(items.getAll()), requestResult(meta.get(LOCAL_PATHS)),
+    ]);
+    if (!Array.isArray(storedRoots) || !storedRoots.every(isRootRecord) ||
+      !Array.isArray(storedItems) || !storedItems.every(isLocalItemRecord)) {
+      transaction.abort();
+      throw new Error('Invalid root registry records');
+    }
+    const before = new Map(storedRoots.map((record) => [record.rootId, record]));
+    const after = new Map(storedRoots.map((record) => {
+      const path = rebasePath(record.path, from, to);
+      const next = record.rootId === updated?.rootId ? updated : path === record.path ? record
+        : { ...record, path, pendingPlacement: { ...record.pendingPlacement, intentId: newId(), path } };
+      return [record.rootId, next];
+    }));
+    if (new Set([...after.values()].map(({ path }) => pathKey(path))).size !== after.size) {
+      transaction.abort();
+      throw new Error('Two roots cannot have the same placement');
+    }
+    const paths = localPathsValue((storedPaths as MetaRecord | undefined)?.value)
+      .map((path) => rebasePath(path, from, to));
+    for (const item of storedItems) {
+      const oldRoot = before.get(item.rootId);
+      const newRoot = after.get(item.rootId);
+      if (oldRoot === undefined || newRoot === undefined) continue;
+      const absolute = oldRoot.kind === 'file' ? oldRoot.path : joinPath(oldRoot.path, item.rel);
+      const moved = rebasePath(absolute, from, to);
+      const rel = newRoot.kind === 'file' ? item.rel : relativePath(moved, newRoot.path);
+      if (rel === null) {
+        // An excluded item moved outside its old root remains vault-local.
+        paths.push(moved);
+        items.delete(item.key);
+      } else if (rel !== item.rel) {
+        items.delete(item.key);
+        items.put({ ...item, key: `${item.rootId}:${pathKey(rel)}`, rel });
+      }
+    }
+    for (const record of after.values()) roots.put(record);
+    meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
     await transactionDone(transaction);
   }
 
@@ -379,6 +491,45 @@ function deleteByRoot(store: IDBObjectStore, rootId: string): void {
 
 function modeKey(rootId: string, folderNodeId: string): string {
   return `${rootId}:${folderNodeId}`;
+}
+
+function assertLocalPath(path: string): void {
+  if (path !== '' && path.split('/').some((part) => validateName(part) !== null)) {
+    throw new Error('Invalid local path');
+  }
+}
+
+async function reserveLocalPathIn(store: IDBObjectStore, path: string): Promise<void> {
+  assertLocalPath(path);
+  const current = await requestResult(store.get(LOCAL_PATHS)) as MetaRecord | undefined;
+  const paths = localPathsValue(current?.value);
+  if (!paths.some((item) => pathKey(item) === pathKey(path))) paths.push(path);
+  store.put({ key: LOCAL_PATHS, value: paths });
+}
+
+function localPathsValue(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((path): path is string => typeof path === 'string')) {
+    throw new Error('Invalid local paths');
+  }
+  for (const path of value) assertLocalPath(path);
+  return value;
+}
+
+function joinPath(parent: string, rel: string): string {
+  return parent === '' ? rel : rel === '' ? parent : `${parent}/${rel}`;
+}
+
+function relativePath(path: string, parent: string): string | null {
+  const parts = path === '' ? [] : path.split('/');
+  const prefix = parent === '' ? [] : parent.split('/');
+  return prefix.length <= parts.length && prefix.every((part, i) => nameKey(part) === nameKey(parts[i]!))
+    ? parts.slice(prefix.length).join('/') : null;
+}
+
+function rebasePath(path: string, from: string, to: string): string {
+  const rel = relativePath(path, from);
+  return rel === null ? path : joinPath(to, rel);
 }
 
 function isCursor(value: unknown): value is number {

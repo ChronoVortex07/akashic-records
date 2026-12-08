@@ -4,6 +4,7 @@ import { PlacedRootAdapter } from '../src/sync/placedAdapter';
 import { PlacementIndex } from '../src/sync/placements';
 import { classify, isAlwaysLocal } from '../src/sync/paths';
 import type { RootRecord } from '../src/sync/registry';
+import { trashSyncedEntries } from '../src/sync/tree';
 import { MemoryVault } from './memoryVault';
 
 const FIRST = '11111111111111111111111111111111';
@@ -92,6 +93,23 @@ describe('placement index', () => {
 });
 
 describe('placed root adapter', () => {
+  it.each(['Make local', 'child placement'] as const)('P2a F6 cleanup preserves physically nonempty folders containing %s', async (boundary) => {
+    const records = [root(FIRST, 'Work')];
+    if (boundary === 'child placement') records.push(root(SECOND, 'Work/Projects/Private'));
+    const index = new PlacementIndex(records,
+      new Map([[FIRST, boundary === 'Make local' ? ['Projects/Private'] : []]]), '.obsidian');
+    const vault = new MemoryVault({ 'Work/Projects/Private/secret.pdf': 'private bytes' });
+    const adapter = new PlacedRootAdapter(vault, records[0]!, index);
+    await trashSyncedEntries(adapter, [{ id: FILE, parentId: null, name: 'Projects',
+      kind: 'folder', revision: 1, path: 'Projects', syncedSha256: null, mtime: 0, size: 0 }]);
+
+    expect(await vault.readText('Work/Projects/Private/secret.pdf')).toBe('private bytes');
+    expect(vault.calls).not.toContainEqual({ method: 'trash', path: 'Work/Projects' });
+    await vault.createFolder('Work/Empty');
+    await adapter.trash('Empty');
+    expect(await vault.pathExists('Work/Empty')).toBe(false);
+  });
+
   it('placed adapter never lists a nested placement or a local sibling', async () => {
     const records = [
       root(FIRST, 'Akashic'),

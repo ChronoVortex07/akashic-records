@@ -148,6 +148,18 @@ async function putRawRoot(idb: IDBFactory, record: RootRecord): Promise<void> {
 }
 
 describe('sync registry', () => {
+  it('P2a F8 every root deletion reserves its retained path before removing the boundary', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    await registry.putRoot({ ...root, path: 'Team/Private' });
+    await registry.deleteRoot(ROOT_ID);
+    registry.close();
+    const reopened = await openRegistry(INSTALL_ID, idb);
+    expect(await reopened.roots()).toEqual([]);
+    expect(await reopened.localPaths()).toEqual(['Team/Private']);
+    reopened.close();
+  });
+
   it('migration copies nothing', async () => {
     const idb = new IDBFactory();
     const legacy = await seedLegacy(idb);

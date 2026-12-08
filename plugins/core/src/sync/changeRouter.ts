@@ -12,6 +12,23 @@ export type Routed =
   | { type: 'topDeleted'; rootId: string }
   | { type: 'local' };
 
+/** Vault-path receipts are consumed before any root-top deletion classification. */
+export class PluginDeleteReceipts {
+  private readonly pending = new Set<{ path: string }>();
+
+  async perform(path: string, action: () => Promise<void>): Promise<void> {
+    const receipt = { path: pathKey(path) };
+    this.pending.add(receipt);
+    try { await action(); } catch (error) { this.pending.delete(receipt); throw error; }
+  }
+
+  consume(change: LocalChange): boolean {
+    if (change.type !== 'delete') return false;
+    const receipt = [...this.pending].find(({ path }) => path === pathKey(change.path));
+    return receipt !== undefined && this.pending.delete(receipt);
+  }
+}
+
 /** Instance-scoped receipts for rename events caused by executing a move-back route. */
 export class MoveBackReceipts {
   private readonly expected = new Map<string, number>();
@@ -79,9 +96,10 @@ export function routeChange(
       from: exactTop.path,
       to: change.path,
     }];
+    if (change.kind === 'folder') routes.push(...movedDescendantPlacements(change.oldPath, change.path, index));
   } else {
     const base = routeRename(change, index);
-    if (change.kind !== 'folder' || base.type !== 'root' && base.type !== 'local') {
+    if (change.kind !== 'folder' || base.type === 'moveBack') {
       routes = [base];
     } else {
       const placements = movedDescendantPlacements(change.oldPath, change.path, index);
