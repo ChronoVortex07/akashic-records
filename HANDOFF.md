@@ -284,9 +284,23 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0b. 3R-1 "Akashic folders" — IMPLEMENTED** on local branch `akashic-3r1` (not pushed). Final whole-branch
-     review is pending; after that, the remaining steps are the owner-approved schema-8 roll, BRAT beta
-     `0.6.0-beta.1`, and the Android + iPad device check in `docs/test-matrix.md` §10.
+   - **0b. 3R-1 "Akashic folders" — IMPLEMENTED + FINAL REVIEW FIXED (2026-12-09)** on local branch `akashic-3r1`
+     (NOT pushed; nothing deployed, tagged or published). All 13 plan tasks done and reviewed; the four-area final
+     review (Astra) found ~7 Critical / 18 Important cross-task seams; one fix wave in parts (P1/P1b server, P2a–P2c
+     engine, P3–P3c root actions, P4 UI) fixed all of them, each part re-reviewed clean. Binding contracts decided
+     there (file-root rename = node rename; vault-wide local reservations; physical emptiness before any recursive
+     trash; plugin-authored delete receipts before root-top classification; service+account scoped registry) are in
+     ADR-018 and `.superpowers/sdd/2026-12-07-3r1-akashic-folders/final-findings.md` (git-ignored; ledger copy in
+     `/srv/dev/archives/akashic-records-3r1-sdd-ledger-20261209.md`). Gate: `ch run scripts/check.sh`.
+     **Next (owner approval needed for each):** push/merge `akashic-3r1` → schema-8 roll per
+     `docs/deployment-runbook.md` (backup + migration evidence with services stopped) → BRAT beta `0.6.0-beta.1`
+     (notes in `docs/release-notes/0.6.0-beta.1.md`) → Android + iPad device check `docs/test-matrix.md` §10
+     (incl. the 0.5.0-beta.2 old-client row and signed-in UI vs the approved mockups).
+     **Deferred (follow-up/M4):** coalesce account-level `storage()` calls (per-root today; the e2e files suite runs
+     near the 60/min per-session limit — one intermittent 429 seen); registry scans on every UI signal; detached
+     explorer `rowEvents`; fresh-vault server line + account-bar glyphs; test log noise; "pinned" wording; an
+     interrupted reservation move may leave an extra (fail-safe) exclusion; deletes within 250 ms of unload are
+     discarded (restored from the server next start).
 1. **Owner device check for 3A** — done 2026-12-07 (owner: "tests pass"; gaps above). Original row text:
    test-matrix §9 rows S1–S7 on beta `0.5.0-beta.1`, Android + iPad (Windows and
    iPhone skipped by ruling). Needs the owner plus a second active account (e.g. the `Zedong Lin` member) signed in on
