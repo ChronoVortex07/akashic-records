@@ -4,6 +4,7 @@ import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
 import type { FeedHub } from '../src/sync/feedHub';
 import type { Registry, RootRecord } from '../src/sync/registry';
 import type { AccountFeedPage, RootInfo } from '../src/sync/rootsContract';
+import { deferred, FakeClock } from './helpers';
 
 const FIRST = '11111111111111111111111111111111';
 const SECOND = '22222222222222222222222222222222';
@@ -29,28 +30,6 @@ describe('AccountSync', () => {
       storeName: `akashic-records-sync:test:${SECOND}`,
     }));
     expect(await fixture.registry.accountCursor()).toBe(1);
-  });
-
-  it('root removed with unsynced edits rescues first', async () => {
-    const order: string[] = [];
-    const fixture = setup([record(root('Shared', FIRST, 'editor'), 'Shared')], [{
-      seq: 1,
-      kind: 'root.removed',
-      rootId: FIRST,
-      root: null,
-      placement: null,
-    }], order);
-    fixture.engine.stopRoot.mockImplementation(async (rootId, mode) => {
-      expect(rootId).toBe(FIRST);
-      expect(mode).toBe('removed');
-      order.push('rescue');
-      await fixture.registry.deleteRoot(rootId);
-    });
-
-    await fixture.sync.catchUp();
-
-    expect(order).toEqual(['rescue', 'cursor']);
-    expect(await fixture.registry.roots()).toEqual([]);
   });
 
   it('placement change from another device moves the top locally when free and keeps it when taken', async () => {
@@ -111,12 +90,76 @@ describe('AccountSync', () => {
     expect(fixture.engine.moveRootLocally).toHaveBeenCalledWith(FIRST, 'Moved');
     expect(await fixture.registry.accountCursor()).toBe(2);
   });
+
+  it('stop during a pending account feed applies no event and writes no cursor', async () => {
+    const page = deferred<AccountFeedPage>();
+    const fixture = setup([], []);
+    fixture.api.getAccountFeed.mockReturnValueOnce(page.promise);
+
+    const started = fixture.sync.start();
+    await Promise.resolve();
+    let stopped = false;
+    const stopping = fixture.sync.stop().then(() => { stopped = true; });
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+
+    page.resolve({
+      events: [{ seq: 1, kind: 'root.added', rootId: FIRST, root: root('Late', FIRST), placement: 'Late' }],
+      cursor: 1,
+      reset: false,
+    });
+    await Promise.all([started, stopping]);
+
+    expect(fixture.engine.startRoot).not.toHaveBeenCalled();
+    expect(fixture.registry.setAccountCursor).not.toHaveBeenCalled();
+    expect(await fixture.registry.accountCursor()).toBe(0);
+  });
+
+  it('a rejecting account feed retries with bounded backoff and exposes persistent failure', async () => {
+    const clock = new FakeClock();
+    const fixture = setup([], [], [], clock);
+    const first = deferred<AccountFeedPage>();
+    fixture.api.getAccountFeed
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValue(new Error('offline'));
+
+    const starting = fixture.sync.start();
+    await Promise.resolve();
+    fixture.accountListener()?.(1);
+    first.reject(new Error('offline'));
+    await expect(starting).rejects.toThrow('offline');
+    expect(fixture.api.getAccountFeed).toHaveBeenCalledTimes(1);
+    expect(clock.timers.size).toBe(1);
+
+    clock.advance(1_000);
+    await flushPromises();
+    expect(fixture.api.getAccountFeed).toHaveBeenCalledTimes(2);
+    expect(clock.timers.size).toBe(1);
+
+    clock.advance(2_000);
+    await flushPromises();
+    expect(fixture.api.getAccountFeed).toHaveBeenCalledTimes(3);
+    expect(clock.timers.size).toBe(0);
+    expect(fixture.accountError()).toBe('offline');
+    expect(fixture.engine.setAccountSyncError).toHaveBeenCalledWith('offline');
+
+    clock.advance(60_000);
+    await flushPromises();
+    expect(fixture.api.getAccountFeed).toHaveBeenCalledTimes(3);
+    await fixture.sync.stop();
+  });
 });
 
-function setup(initial: RootRecord[], events: AccountFeedPage['events'], order: string[] = []) {
+function setup(
+  initial: RootRecord[],
+  events: AccountFeedPage['events'],
+  order: string[] = [],
+  clock?: FakeClock,
+) {
   const records = [...initial];
   let cursor = 0;
   let accountListener: ((seq: number) => void) | null = null;
+  let accountError: string | null = null;
   const registry: Registry = {
     close: vi.fn(),
     roots: vi.fn(async () => [...records]),
@@ -131,6 +174,8 @@ function setup(initial: RootRecord[], events: AccountFeedPage['events'], order: 
     }),
     localItems: vi.fn(async () => []),
     addLocalItem: vi.fn(async () => undefined),
+    pendingLocalItems: vi.fn(async () => []),
+    completeLocalItem: vi.fn(async () => undefined),
     downloadMode: vi.fn(async () => null),
     setDownloadMode: vi.fn(async () => undefined),
     accountCursor: vi.fn(async () => cursor),
@@ -153,6 +198,7 @@ function setup(initial: RootRecord[], events: AccountFeedPage['events'], order: 
     updateRootFromAccount: vi.fn(async () => undefined),
     stopRoot: vi.fn(async () => undefined),
     moveRootLocally: vi.fn(async () => true),
+    setAccountSyncError: vi.fn((error: string | null) => { accountError = error; }),
   };
   const api = {
     getAccountFeed: vi.fn(async (after: number): Promise<AccountFeedPage> => ({
@@ -169,8 +215,15 @@ function setup(initial: RootRecord[], events: AccountFeedPage['events'], order: 
       return () => { accountListener = null; };
     }),
   } as unknown as FeedHub;
-  const sync = new AccountSync(engine, registry, api, hub);
-  return { sync, registry, records, engine, api, accountListener: () => accountListener };
+  const sync = new AccountSync(engine, registry, api, hub, clock);
+  return { sync, registry, records, engine, api,
+    accountListener: () => accountListener, accountError: () => accountError };
+}
+
+async function flushPromises(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 function root(name: string, id: string, role: RootInfo['role'] = 'owner'): RootInfo {

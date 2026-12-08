@@ -13,7 +13,7 @@ import type { WebSocketLike } from './feed';
 import { PlacedRootAdapter } from './placedAdapter';
 import { PlacementIndex } from './placements';
 import { isAlwaysLocal, pathKey } from './paths';
-import type { Registry, RootRecord, RootState } from './registry';
+import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { RootInfo } from './rootsContract';
 import {
   RootRuntime,
@@ -79,10 +79,11 @@ interface HeldRoot {
   offStatus: () => void;
   offNodes: () => void;
   offAwareness: () => void;
+  removal: Promise<void> | null;
 }
 
 export interface EngineRootActions {
-  onTopDeleted(rootId: string): Promise<void>;
+  onTopDeleted(rootId: string): Promise<'left' | 'kept'>;
   placementMoved(rootId: string, to: string): Promise<void>;
 }
 
@@ -133,6 +134,7 @@ export class SyncEngine {
   private accessSettledOverride: Promise<void> | null = null;
   private idleState: SyncStatus['state'] = 'off';
   private hostError: string | null = null;
+  private accountError: string | null = null;
 
   constructor(deps: SyncEngineDeps) {
     this.api = deps.api;
@@ -197,7 +199,8 @@ export class SyncEngine {
     }
     if (mode === 'stop') await held.runtime.clearBinding();
     else await held.runtime.loseAccess(mode);
-    if (this.held.get(rootId) === held) await this.removeHeldRoot(held, true);
+    if (held.removal !== null) await held.removal;
+    else if (this.held.get(rootId) === held) await this.removeHeldRoot(held, true);
   }
 
   async bindRoot(
@@ -231,7 +234,8 @@ export class SyncEngine {
 
   rootRecord(rootId: string): RootRecord | null {
     const record = this.records.get(rootId);
-    return record === undefined ? null : { ...record };
+    return record === undefined ? null : { ...record,
+      ...(record.pendingPlacement === undefined ? {} : { pendingPlacement: { ...record.pendingPlacement } }) };
   }
 
   createRootRecord(root: RootInfo, path: string, state: RootState = 'active'): RootRecord {
@@ -297,6 +301,29 @@ export class SyncEngine {
     if (record === undefined) throw new Error('Root is not held on this device');
     const updated = { ...record, path: to, ...(name === undefined ? {} : { name }) };
     await this.updateRootRecord(updated);
+  }
+
+  async stagePlacement(rootId: string, to: string, name?: string): Promise<void> {
+    const record = this.records.get(rootId);
+    if (record === undefined) throw new Error('Root is not held on this device');
+    const pendingPlacement: PendingPlacement = { path: to,
+      ...(name === undefined ? {} : { name }) };
+    await this.updateRootRecord({ ...record, path: to,
+      ...(name === undefined ? {} : { name }), pendingPlacement });
+  }
+
+  async completePlacement(rootId: string): Promise<void> {
+    const record = this.records.get(rootId);
+    if (record === undefined) return;
+    const updated = { ...record };
+    delete updated.pendingPlacement;
+    await this.updateRootRecord(updated);
+  }
+
+  setAccountSyncError(error: string | null): void {
+    if (this.accountError === error) return;
+    this.accountError = error;
+    this.emitStatus();
   }
 
   private async updateRootRecord(updated: RootRecord): Promise<void> {
@@ -368,8 +395,9 @@ export class SyncEngine {
     }
     const aggregate = roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
       : aggregateStatus([...roots.values()]);
-    return { aggregate: this.hostError === null ? aggregate
-      : { ...aggregate, state: 'error', lastError: this.hostError }, roots };
+    const hostError = this.hostError ?? this.accountError;
+    return { aggregate: hostError === null ? aggregate
+      : { ...aggregate, state: 'error', lastError: hostError }, roots };
   }
 
   /** One-root setup entry point retained until Task 8 replaces the 3A setup UI. */
@@ -599,6 +627,7 @@ export class SyncEngine {
     const existing = this.held.get(record.rootId);
     if (existing !== undefined) throw new Error(`Root is already running: ${record.rootId}`);
     const hub = this.ensureHub(serviceUrl);
+    let held!: HeldRoot;
     const runtime = new RootRuntime({
       api: this.api,
       store,
@@ -624,14 +653,16 @@ export class SyncEngine {
         const vaultFolder = rescueFolder === undefined ? undefined : this.toVault(record.rootId, rescueFolder);
         this.onAccessLost(vaultFolder);
         const current = this.held.get(record.rootId);
-        if (current !== undefined) void this.removeHeldRoot(current, true).catch((error: unknown) => {
-          this.hostError = error instanceof Error ? error.message : String(error);
-          this.emitStatus();
-        });
+        if (current !== undefined && current.removal === null) {
+          current.removal = this.removeHeldRoot(current, true).catch((error: unknown) => {
+            this.hostError = error instanceof Error ? error.message : String(error);
+            this.emitStatus();
+          });
+        }
       },
       onRescueFolderReady: (path, nonce) => this.onRescueFolderReady(this.toVault(record.rootId, path), nonce),
     });
-    const held: HeldRoot = {
+    held = {
       record,
       runtime,
       store,
@@ -643,6 +674,7 @@ export class SyncEngine {
       offAwareness: runtime.subscribeAwareness((nodeId) => {
         for (const listener of this.awarenessListeners) listener(nodeId);
       }),
+      removal: null,
     };
     this.held.set(record.rootId, held);
     this.editorBindingToken = {};
@@ -750,20 +782,31 @@ export class SyncEngine {
     if (this.offVault !== null) return;
     this.offVault = this.adapter.onChange((change) => {
       this.pendingChanges.push(change);
-      if (!this.routingChanges) this.changeTail = this.drainVaultChanges();
+      if (!this.routingChanges) {
+        this.routingChanges = true;
+        // Obsidian emits one deletion event per descendant synchronously. Defer
+        // classification one microtask so the complete batch is visible first.
+        this.changeTail = Promise.resolve().then(() => this.drainVaultChanges());
+      }
     });
   }
 
   private async drainVaultChanges(): Promise<void> {
-    this.routingChanges = true;
     try {
       while (this.pendingChanges.length > 0) {
-        const change = this.pendingChanges.shift()!;
-        try {
-          await this.routeVaultChange(change);
-        } catch (error: unknown) {
-          this.hostError = error instanceof Error ? error.message : String(error);
-          this.emitStatus();
+        const batch = this.pendingChanges.splice(0);
+        for (const change of batch) {
+          if (change.type !== 'delete') continue;
+          const resolved = this.index.resolve(change.path);
+          if (resolved?.rel === '') this.suppressDeletedRootEvents.add(resolved.rootId);
+        }
+        for (const change of batch) {
+          try {
+            await this.routeVaultChange(change);
+          } catch (error: unknown) {
+            this.hostError = error instanceof Error ? error.message : String(error);
+            this.emitStatus();
+          }
         }
       }
     } finally {
@@ -788,7 +831,8 @@ export class SyncEngine {
         }
       } else if (routed.type === 'topDeleted') {
         this.suppressDeletedRootEvents.add(routed.rootId);
-        await this.rootActions?.onTopDeleted(routed.rootId);
+        const outcome = await this.rootActions?.onTopDeleted(routed.rootId);
+        if (outcome === 'left') await this.stopRootNow(routed.rootId, 'left');
       }
     }
   }

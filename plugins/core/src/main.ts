@@ -340,8 +340,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncStatus = null;
     this.offSyncNodes?.();
     this.offSyncNodes = null;
-    this.accountSync?.stop();
+    const accountStopping = this.accountSync?.stop() ?? Promise.resolve();
     this.accountSync = null;
+    this.rootActions?.stop();
     this.rootActions = null;
     this.pendingPlaceholderOpens.clear();
     for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
@@ -356,7 +357,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const registry = this.syncRegistry;
     void (async () => {
       try {
-        await Promise.allSettled([stopping, transitions]);
+        await Promise.allSettled([accountStopping, stopping, transitions]);
       } finally {
         store?.close();
         registry?.close();
@@ -1231,8 +1232,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncStatus = null;
     this.offSyncNodes?.();
     this.offSyncNodes = null;
-    this.accountSync?.stop();
+    const previousAccount = this.accountSync;
     this.accountSync = null;
+    this.rootActions?.stop();
     this.rootActions = null;
     this.editorSync.setEngine(null);
     this.syncEngine = null;
@@ -1247,6 +1249,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.bindingNotSynced = [];
     this.notDownloadedIndex.update([]);
     this.notifySyncUi();
+    await previousAccount?.stop();
     if (previous !== null) await previous.stop();
     if (this.disposed || generation !== this.syncGeneration || state.kind !== 'signed_in') return;
 
@@ -1351,6 +1354,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.offSyncNodes = null;
       this.editorSync.setEngine(null);
       this.syncEngine = null;
+      actions.stop();
       this.rootActions = null;
       this.explorerDecorations?.setEngine(null);
       await engine.stop();
@@ -1358,9 +1362,11 @@ export default class AkashicRecordsPlugin extends Plugin {
     }
     await engine.startAll();
     if (this.disposed || generation !== this.syncGeneration || this.syncEngine !== engine) {
+      actions.stop();
       await engine.stop();
       return;
     }
+    actions.start();
     if (this.workspaceReady) void this.startAccountServices(generation);
     if (
       binding !== null
@@ -1402,7 +1408,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.disposed || generation !== this.syncGeneration
         || this.syncEngine !== engine || this.rootActions !== actions
       ) {
-        accountSync.stop();
+        await accountSync.stop();
         return;
       }
       this.accountSync = accountSync;

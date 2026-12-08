@@ -1,4 +1,5 @@
 import type { FeedHub } from './feedHub';
+import { defaultClock, type Clock } from '../client/connection';
 import type { Registry, RootRecord, RootState } from './registry';
 import type {
   AccountFeedEvent,
@@ -15,6 +16,7 @@ export interface AccountSyncEngine {
   updateRootFromAccount(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
   moveRootLocally(rootId: string, to: string): Promise<boolean>;
+  setAccountSyncError(error: string | null): void;
 }
 
 export interface AccountSyncApi {
@@ -29,66 +31,99 @@ export class AccountSync {
   private catchUpPromise: Promise<void> | null = null;
   private target = 0;
   private running = false;
+  private generation = 0;
+  private failures = 0;
+  private retryTimer: unknown = null;
+
+  private static readonly MAX_ATTEMPTS = 3;
+  private static readonly INITIAL_RETRY_MS = 1_000;
 
   constructor(
     private readonly engine: AccountSyncEngine,
     private readonly registry: Registry,
     private readonly api: AccountSyncApi,
     private readonly feedHub: Pick<FeedHub, 'onAccount'>,
+    private readonly clock: Clock = defaultClock(),
   ) {}
 
   async start(): Promise<void> {
     if (this.running) return this.catchUp();
     this.running = true;
     this.offAccount = this.feedHub.onAccount((seq) => {
+      if (seq > this.target && this.failures >= AccountSync.MAX_ATTEMPTS) this.failures = 0;
       this.target = Math.max(this.target, seq);
       void this.catchUp().catch(() => undefined);
     });
     await this.catchUp();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     this.running = false;
+    this.generation++;
     this.offAccount?.();
     this.offAccount = null;
+    if (this.retryTimer !== null) this.clock.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    await this.catchUpPromise?.catch(() => undefined);
   }
 
   catchUp(): Promise<void> {
     if (this.catchUpPromise !== null) return this.catchUpPromise;
-    this.catchUpPromise = this.runCatchUp().finally(() => {
+    const generation = this.generation;
+    this.catchUpPromise = this.runCatchUp(generation).then(async () => {
+      if (!this.current(generation)) return;
+      this.failures = 0;
+      this.engine.setAccountSyncError(null);
+      if (!this.running) return;
+      const cursor = await this.registry.accountCursor();
+      if (!this.current(generation)) return;
+      if (cursor < this.target) this.scheduleRetry(generation);
+    }, (error: unknown) => {
+      if (error instanceof AccountSyncStopped) return;
+      if (this.current(generation)) this.recordFailure(error, generation);
+      throw error;
+    }).finally(() => {
       this.catchUpPromise = null;
-      if (this.running) {
-        void this.registry.accountCursor().then((cursor) => {
-          if (cursor < this.target) void this.catchUp().catch(() => undefined);
-        });
-      }
     });
     return this.catchUpPromise;
   }
 
   /** Establishes a first-vault baseline before AddRootsModal chooses existing roots. */
   async prime(): Promise<void> {
+    const generation = this.generation;
     let cursor = await this.registry.accountCursor();
+    this.checkpoint(generation);
     while (true) {
       const page = await this.api.getAccountFeed(cursor);
+      this.checkpoint(generation);
       if (page.cursor < cursor) throw new Error('Account feed cursor moved backwards');
       await this.registry.setAccountCursor(page.cursor);
+      this.checkpoint(generation);
       if (page.cursor === cursor || page.events.length === 0) return;
       cursor = page.cursor;
     }
   }
 
-  private async runCatchUp(): Promise<void> {
+  private async runCatchUp(generation: number): Promise<void> {
     let cursor = await this.registry.accountCursor();
+    this.checkpoint(generation);
     while (true) {
       const page = await this.api.getAccountFeed(cursor);
-      if (page.reset) await this.reconcileSnapshot();
+      this.checkpoint(generation);
+      if (page.reset) {
+        await this.reconcileSnapshot(generation);
+        this.checkpoint(generation);
+      }
       for (const event of page.events) {
         if (event.seq <= cursor) continue;
-        await this.apply(event);
+        await this.apply(event, generation);
+        this.checkpoint(generation);
       }
       if (page.cursor < cursor) throw new Error('Account feed cursor moved backwards');
-      if (page.cursor !== cursor) await this.registry.setAccountCursor(page.cursor);
+      if (page.cursor !== cursor) {
+        await this.registry.setAccountCursor(page.cursor);
+        this.checkpoint(generation);
+      }
       const previous = cursor;
       cursor = page.cursor;
       if (cursor === previous) return;
@@ -98,70 +133,120 @@ export class AccountSync {
     }
   }
 
-  private async apply(event: AccountFeedEvent): Promise<void> {
+  private async apply(event: AccountFeedEvent, generation: number): Promise<void> {
+    this.checkpoint(generation);
     if (event.kind === 'root.added') {
       if (event.root === null) return;
       const held = this.engine.rootRecord(event.rootId);
       if (held !== null) {
         await this.engine.updateRootFromAccount(event.root);
+        this.checkpoint(generation);
         return;
       }
       if (!await this.registry.autoAdd()) return;
-      await this.add(event.root, event.placement);
+      this.checkpoint(generation);
+      await this.add(event.root, event.placement, generation);
+      this.checkpoint(generation);
       return;
     }
     if (event.kind === 'root.updated') {
       if (event.root !== null && this.engine.rootRecord(event.rootId) !== null) {
         await this.engine.updateRootFromAccount(event.root);
+        this.checkpoint(generation);
       }
       return;
     }
     if (event.kind === 'root.removed') {
       if (this.engine.rootRecord(event.rootId) !== null) {
         await this.engine.stopRoot(event.rootId, 'removed');
+        this.checkpoint(generation);
       }
       return;
     }
     if (event.placement !== null && this.engine.rootRecord(event.rootId) !== null) {
       await this.engine.moveRootLocally(event.rootId, event.placement);
+      this.checkpoint(generation);
     }
   }
 
-  private async reconcileSnapshot(): Promise<void> {
+  private async reconcileSnapshot(generation: number): Promise<void> {
     const [roots, placements] = await Promise.all([
       this.api.listRoots(),
       this.api.listPlacements(),
     ]);
+    this.checkpoint(generation);
     const visible = new Map(roots.map((root) => [root.id, root]));
     const paths = new Map(placements.map(({ rootId, path }) => [rootId, path]));
-    for (const held of await this.registry.roots()) {
+    const heldRoots = await this.registry.roots();
+    this.checkpoint(generation);
+    for (const held of heldRoots) {
       const current = visible.get(held.rootId);
       if (current === undefined) {
         await this.engine.stopRoot(held.rootId, 'removed');
+        this.checkpoint(generation);
         continue;
       }
       await this.engine.updateRootFromAccount(current);
+      this.checkpoint(generation);
       const path = paths.get(held.rootId);
-      if (path !== undefined && path !== held.path) await this.engine.moveRootLocally(held.rootId, path);
+      if (path !== undefined && path !== held.path) {
+        await this.engine.moveRootLocally(held.rootId, path);
+        this.checkpoint(generation);
+      }
     }
     if (!await this.registry.autoAdd()) return;
+    this.checkpoint(generation);
     for (const root of roots) {
-      if (this.engine.rootRecord(root.id) === null) await this.add(root, paths.get(root.id) ?? null);
+      if (this.engine.rootRecord(root.id) === null) {
+        await this.add(root, paths.get(root.id) ?? null, generation);
+        this.checkpoint(generation);
+      }
     }
   }
 
-  private async add(root: RootInfo, accountPath: string | null): Promise<RootRecord> {
+  private async add(root: RootInfo, accountPath: string | null, generation: number): Promise<RootRecord> {
     const path = await selectPlacement(
       this.engine,
       accountPath ?? root.name,
       root.name,
       root.id,
     );
+    this.checkpoint(generation);
     const record = this.engine.createRootRecord(root, path);
     await this.engine.startRoot(record);
+    this.checkpoint(generation);
     return record;
   }
+
+  private current(generation: number): boolean {
+    return generation === this.generation;
+  }
+
+  private checkpoint(generation: number): void {
+    if (!this.current(generation)) throw new AccountSyncStopped();
+  }
+
+  private recordFailure(error: unknown, generation: number): void {
+    this.failures++;
+    if (this.failures >= AccountSync.MAX_ATTEMPTS) {
+      this.engine.setAccountSyncError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    this.scheduleRetry(generation);
+  }
+
+  private scheduleRetry(generation: number): void {
+    if (!this.running || !this.current(generation) || this.retryTimer !== null ||
+      this.failures >= AccountSync.MAX_ATTEMPTS) return;
+    const delay = AccountSync.INITIAL_RETRY_MS * 2 ** Math.max(0, this.failures - 1);
+    this.retryTimer = this.clock.setTimeout(() => {
+      this.retryTimer = null;
+      if (this.running && this.current(generation)) void this.catchUp().catch(() => undefined);
+    }, delay);
+  }
 }
+
+class AccountSyncStopped extends Error {}
 
 /** Uses an account path when possible, then a deterministic keep-both local path. */
 export async function selectPlacement(

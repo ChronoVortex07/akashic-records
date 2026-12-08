@@ -31,6 +31,17 @@ export interface RootRecord {
   storeName: string;
   path: string;
   state: RootState;
+  pendingPlacement?: PendingPlacement;
+}
+
+export interface PendingPlacement {
+  path: string;
+  name?: string;
+}
+
+export interface PendingLocalItem {
+  rootId: string;
+  rel: string;
 }
 
 export interface Registry {
@@ -40,6 +51,8 @@ export interface Registry {
   deleteRoot(rootId: string): Promise<void>;
   localItems(rootId: string): Promise<string[]>;
   addLocalItem(rootId: string, rel: string): Promise<void>;
+  pendingLocalItems(): Promise<PendingLocalItem[]>;
+  completeLocalItem(rootId: string, rel: string): Promise<void>;
   downloadMode(rootId: string, folderNodeId: string): Promise<DownloadMode | null>;
   setDownloadMode(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void>;
   accountCursor(): Promise<number>;
@@ -54,6 +67,7 @@ interface LocalItemRecord {
   key: string;
   rootId: string;
   rel: string;
+  pendingDelete?: boolean;
 }
 
 interface DownloadModeRecord {
@@ -120,11 +134,38 @@ class IndexedDbRegistry implements Registry {
 
   async addLocalItem(rootId: string, rel: string): Promise<void> {
     assertRootId(rootId);
-    const record: LocalItemRecord = { key: `${rootId}:${pathKey(rel)}`, rootId, rel };
+    const record: LocalItemRecord = { key: `${rootId}:${pathKey(rel)}`, rootId, rel, pendingDelete: true };
     const transaction = this.database.transaction(LOCAL_ITEMS, 'readwrite');
     const store = transaction.objectStore(LOCAL_ITEMS);
     const current = await requestResult(store.get(record.key));
     if (current === undefined) store.add(record);
+    else {
+      if (!isLocalItemRecord(current)) throw new Error('Invalid local item record');
+      store.put({ ...current, pendingDelete: true });
+    }
+    await transactionDone(transaction);
+  }
+
+  async pendingLocalItems(): Promise<PendingLocalItem[]> {
+    const transaction = this.database.transaction(LOCAL_ITEMS, 'readonly');
+    const stored = await requestResult(transaction.objectStore(LOCAL_ITEMS).getAll());
+    await transactionDone(transaction);
+    if (!Array.isArray(stored) || !stored.every(isLocalItemRecord)) throw new Error('Invalid local item records');
+    return stored.filter(({ pendingDelete }) => pendingDelete === true)
+      .map(({ rootId, rel }) => ({ rootId, rel }))
+      .sort((left, right) => left.rootId.localeCompare(right.rootId) || left.rel.localeCompare(right.rel));
+  }
+
+  async completeLocalItem(rootId: string, rel: string): Promise<void> {
+    assertRootId(rootId);
+    const key = `${rootId}:${pathKey(rel)}`;
+    const transaction = this.database.transaction(LOCAL_ITEMS, 'readwrite');
+    const store = transaction.objectStore(LOCAL_ITEMS);
+    const current = await requestResult(store.get(key));
+    if (current !== undefined) {
+      if (!isLocalItemRecord(current)) throw new Error('Invalid local item record');
+      store.put({ ...current, pendingDelete: false });
+    }
     await transactionDone(transaction);
   }
 
@@ -372,12 +413,19 @@ function isRootRecord(value: unknown): value is RootRecord {
     (value.kind === 'folder' || value.kind === 'file') &&
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer') &&
     typeof value.ownerName === 'string' && typeof value.storeName === 'string' && typeof value.path === 'string' &&
-    (value.state === 'active' || value.state === 'setting-up' || value.state === 'leaving');
+    (value.state === 'active' || value.state === 'setting-up' || value.state === 'leaving') &&
+    (value.pendingPlacement === undefined || isPendingPlacement(value.pendingPlacement));
 }
 
 function isLocalItemRecord(value: unknown): value is LocalItemRecord {
   return isObject(value) && typeof value.key === 'string' && isId(value.rootId) &&
-    typeof value.rel === 'string';
+    typeof value.rel === 'string' &&
+    (value.pendingDelete === undefined || typeof value.pendingDelete === 'boolean');
+}
+
+function isPendingPlacement(value: unknown): value is PendingPlacement {
+  return isObject(value) && typeof value.path === 'string' &&
+    (value.name === undefined || typeof value.name === 'string');
 }
 
 function isDownloadModeRecord(value: unknown): value is DownloadModeRecord {

@@ -5,6 +5,16 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 8 fix round 1 (2026-12-08): the required deletion-batch
+mutation was detected and restored. Removing preclassification of a complete
+vault deletion batch let a child-first delete reach the root API before the
+grantee chose Move back. The restored focused and full gates are recorded in
+the Task 8 report. No mutation remains.
+
+| Task 8 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Forward deletes without first classifying the batch's deleted placement top | `child-first top deletion sends no server delete before move-back is decided` | 1 failed: a server delete reached `applyOps` before the prompt decision |
+
 Milestone 3R-1 Task 8 (2026-12-08): the required Make-local durability
 mutation was detected and restored. Calling the server-facing subtree forget
 before persisting the registry's local-item exclusion made the named regression

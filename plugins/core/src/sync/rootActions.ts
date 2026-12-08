@@ -1,6 +1,7 @@
 import { newId } from '@akashic-records/sync-shared';
 import { Modal, Setting, type App } from 'obsidian';
 
+import { defaultClock, type Clock } from '../client/connection';
 import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse } from './contract';
 import type { InitialBindResult } from './engine';
@@ -25,6 +26,8 @@ export interface RootActionEngine {
   forgetSubtree(rootId: string, rel: string): Promise<void>;
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
+  stagePlacement(rootId: string, to: string, name?: string): Promise<void>;
+  completePlacement(rootId: string): Promise<void>;
 }
 
 export interface RootActionsApi {
@@ -56,6 +59,7 @@ export interface RootActionsDeps {
   registry: Registry;
   api: RootActionsApi;
   prompt: RootActionPrompt;
+  clock?: Clock;
 }
 
 /** Per-root user actions. Confirmation is injected so ordering is deterministic under test. */
@@ -64,12 +68,30 @@ export class RootActions {
   private readonly registry: Registry;
   private readonly api: RootActionsApi;
   private readonly prompt: RootActionPrompt;
+  private readonly clock: Clock;
+  private running = false;
+  private retryTimer: unknown = null;
+  private retryDelay = 1_000;
+  private retryPromise: Promise<void> | null = null;
 
   constructor(deps: RootActionsDeps) {
     this.engine = deps.engine;
     this.registry = deps.registry;
     this.api = deps.api;
     this.prompt = deps.prompt;
+    this.clock = deps.clock ?? defaultClock();
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    void this.retryPending().catch(() => this.scheduleRetry());
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.retryTimer !== null) this.clock.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
   }
 
   async makeAkashic(vaultPath: string, kind: RootKind): Promise<RootRecord> {
@@ -87,7 +109,7 @@ export class RootActions {
     const root = this.requiredRoot(rootId);
     const count = this.engine.placeholderCount(rootId);
     const suffix = count === 0 ? ''
-      : ` ${count} files not downloaded here will be removed.`;
+      : ` ${count} ${count === 1 ? 'file' : 'files'} not downloaded here will be removed.`;
     const choice = await this.prompt({
       message: `Stop syncing ‘${root.name}’ on this device?${suffix}`,
       actions: [
@@ -113,13 +135,14 @@ export class RootActions {
     await this.registry.addLocalItem(rootId, rel);
     await this.engine.refreshPlacements();
     await this.engine.forgetSubtree(rootId, rel);
+    await this.registry.completeLocalItem(rootId, rel);
   }
 
-  async onTopDeleted(rootId: string): Promise<void> {
+  async onTopDeleted(rootId: string): Promise<'left' | 'kept'> {
     const root = this.requiredRoot(rootId);
     if (root.role === 'owner') {
       await this.api.trashRoot(rootId);
-      return;
+      return 'kept';
     }
     const choice = await this.prompt({
       message: `Leave ‘${root.name}’?`,
@@ -130,29 +153,35 @@ export class RootActions {
     });
     if (choice === 'leave') {
       await this.api.leave(rootId);
-      await this.engine.stopRoot(rootId, 'left');
+      return 'left';
     } else {
       await this.engine.restoreRoot(rootId);
+      return 'kept';
     }
   }
 
   async placementMoved(rootId: string, to: string): Promise<void> {
     const root = this.requiredRoot(rootId);
-    await this.api.putPlacement(rootId, to);
     let renamed: string | undefined;
     if (root.role === 'owner' && parentPath(root.path) === parentPath(to) && fileName(root.path) !== fileName(to)) {
       renamed = fileName(to);
-      await this.api.renameRoot(rootId, renamed);
     }
-    await this.engine.updatePlacement(rootId, to, renamed);
+    await this.engine.stagePlacement(rootId, to, renamed);
+    try {
+      await this.syncPlacement(rootId, { path: to, ...(renamed === undefined ? {} : { name: renamed }) });
+    } catch (error) {
+      this.scheduleRetry();
+      throw error;
+    }
   }
 
   async acceptInvitation(id: string): Promise<RootRecord> {
     const { vault } = await this.api.acceptInvitation(id);
-    const info: RootInfo = { ...vault, kind: 'folder' };
-    const preferred = `Shared with me/${vault.ownerName} · ${vault.name}`;
-    const path = await selectPlacement(this.engine, preferred, preferred, vault.id);
-    await this.api.putPlacement(vault.id, path);
+    const info = (await this.api.listRoots()).find((root) => root.id === vault.id);
+    if (info === undefined) throw new Error('Accepted root is not visible to this account');
+    const preferred = `Shared with me/${info.ownerName} · ${info.name}`;
+    const path = await selectPlacement(this.engine, preferred, preferred, info.id);
+    await this.api.putPlacement(info.id, path);
     const record = this.engine.createRootRecord(info, path);
     await this.engine.startRoot(record);
     return record;
@@ -179,6 +208,45 @@ export class RootActions {
       added.push(record);
     }
     return added;
+  }
+
+  retryPending(): Promise<void> {
+    if (this.retryPromise !== null) return this.retryPromise;
+    this.retryPromise = this.runPending().then(() => {
+      this.retryDelay = 1_000;
+    }).finally(() => {
+      this.retryPromise = null;
+    });
+    return this.retryPromise;
+  }
+
+  private async runPending(): Promise<void> {
+    for (const { rootId, rel } of await this.registry.pendingLocalItems()) {
+      if (this.engine.rootRecord(rootId) === null) continue;
+      await this.engine.refreshPlacements();
+      await this.engine.forgetSubtree(rootId, rel);
+      await this.registry.completeLocalItem(rootId, rel);
+    }
+    for (const root of await this.registry.roots()) {
+      if (root.pendingPlacement === undefined || this.engine.rootRecord(root.rootId) === null) continue;
+      await this.syncPlacement(root.rootId, root.pendingPlacement);
+    }
+  }
+
+  private async syncPlacement(rootId: string, pending: { path: string; name?: string }): Promise<void> {
+    await this.api.putPlacement(rootId, pending.path);
+    if (pending.name !== undefined) await this.api.renameRoot(rootId, pending.name);
+    await this.engine.completePlacement(rootId);
+  }
+
+  private scheduleRetry(): void {
+    if (!this.running || this.retryTimer !== null) return;
+    const delay = this.retryDelay;
+    this.retryDelay = Math.min(60_000, delay * 2);
+    this.retryTimer = this.clock.setTimeout(() => {
+      this.retryTimer = null;
+      void this.retryPending().catch(() => this.scheduleRetry());
+    }, delay);
   }
 
   private requiredRoot(rootId: string): RootRecord {
