@@ -5,6 +5,26 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 9 fix round 4 (2026-12-08): removed the mode-generation
+and eviction-retry mechanism. Registry writes and complete eviction decisions
+use the active root's FileManager serial queue; offline changes scan file
+states after the write so they download placeholders created by earlier
+evictions. Inactive-root mode writes also preserve request order. The required
+mutation moved the eviction's effective-mode lookup before enqueueing the job;
+both queue-order variants lost A's bytes. Restored focused suite: 278/278.
+Plugin gate: 1,418 plugin tests passed, 43 skipped; lint, types, builds, and
+release checks passed. Live gate: 43/43 passed, including log and health checks.
+No mutation remains. Evidence:
+`.claude/spool/1408-scripts-plugin-sh-filter-akashic-records.log` (RED),
+`.claude/spool/1411-scripts-plugin-sh-filter-akashic-records.log` (mutation),
+`.claude/spool/1412-scripts-plugin-sh-filter-akashic-records.log` (restored focused),
+`.claude/spool/1413-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1414-scripts-e2e-sh.log` (live gate).
+
+| Task 9 fix round 4 mutation | Failing regression | Result |
+|---|---|---|
+| Resolve the effective mode outside the eviction's queued job, before enqueueing | `A keeps its bytes when offline is requested while eviction waits behind B (offline first: false/true)` | 2 failed, 10 skipped: both variants ended with an empty Uint8Array instead of the 12 server bytes |
+
 Milestone 3R-1 Task 9 fix round 3 (2026-12-08): the required eviction
 revalidation mutation was detected and restored. Treating a root-wide mode
 generation change as abandonment left folder A byte-bearing after an unrelated

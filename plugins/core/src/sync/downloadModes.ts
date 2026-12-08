@@ -28,6 +28,8 @@ export async function resolveDownloadMode(
 
 /** Persists a device-local mode before applying its reversible disk effects. */
 export class DownloadModeController {
+  private readonly writes = new Map<string, Promise<void>>();
+
   constructor(
     private readonly registry: Registry,
     private readonly target: (rootId: string) => DownloadModeTarget | null,
@@ -35,14 +37,22 @@ export class DownloadModeController {
 
   async applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
     const target = this.target(rootId);
-    if (target === null) {
+    const previous = this.writes.get(rootId) ?? Promise.resolve();
+    const write = async (): Promise<void> => {
+      await previous;
       await this.registry.setDownloadMode(rootId, folderNodeId, mode);
-      return;
-    }
-    await target.serializeDownloadModeWrite(
-      () => this.registry.setDownloadMode(rootId, folderNodeId, mode),
-    );
+    };
+    // Enqueue immediately on the active root's eviction queue. Inactive roots
+    // have no disk effects, but their writes must still retain request order.
+    const pending = target === null ? write() : target.serializeDownloadModeWrite(write);
+    const settled = pending.catch(() => undefined);
+    this.writes.set(rootId, settled);
+    try { await pending; }
+    finally { if (this.writes.get(rootId) === settled) this.writes.delete(rootId); }
+    if (target === null) return;
     const nodes = target.nodes();
+    // Read after the write job: an earlier eviction may just have created a
+    // placeholder that this offline change must send to the download lane.
     const states = await target.fileStates();
     for (const state of states) {
       const node = nodes.get(state.nodeId);

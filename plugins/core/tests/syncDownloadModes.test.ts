@@ -120,7 +120,8 @@ async function modeFixture() {
     commitUpload: vi.fn(async () => { throw new Error('unexpected commit'); }),
     cancelUpload: vi.fn(async () => undefined),
     cancelUploadIntent: vi.fn(async () => undefined),
-    downloadRange: vi.fn(async () => { throw new Error('unexpected download'); }),
+    downloadRange: vi.fn(async (_nodeId: string, _version: string, start: number, end: number) =>
+      new TextEncoder().encode(SERVER_BYTES).slice(start, end + 1)),
   } satisfies FilesApi;
   const open = new Set(['Folder/open.pdf']);
   const manager = new FileManager({
@@ -151,6 +152,30 @@ async function modeFixture() {
 }
 
 describe('download modes', () => {
+  it('mode writes stay ordered when a root has no active file manager', async () => {
+    const modes = registry();
+    const firstStarted = deferred<void>();
+    const releaseFirst = deferred<void>();
+    const write = vi.mocked(modes.setDownloadMode).getMockImplementation()!;
+    vi.mocked(modes.setDownloadMode).mockImplementation(async (rootId, folderId, mode) => {
+      if (rootId === ROOT && mode === 'notes-downloaded') {
+        firstStarted.resolve();
+        await releaseFirst.promise;
+      }
+      await write(rootId, folderId, mode);
+    });
+    const controller = new DownloadModeController(modes, () => null);
+    const first = controller.applyModeChange(ROOT, FOLDER, 'notes-downloaded');
+    await firstStarted.promise;
+    const second = controller.applyModeChange(ROOT, FOLDER, 'available-offline');
+    // An independent root still progresses while this root's write is held.
+    await controller.applyModeChange('b'.repeat(32), '', 'available-offline');
+    releaseFirst.resolve();
+    await Promise.all([first, second]);
+
+    expect(await modes.downloadMode(ROOT, FOLDER)).toBe('available-offline');
+  });
+
   it('mode change through FileManager evicts only clean closed files outside offline overrides', async () => {
     const fixture = await modeFixture();
     const controller = new DownloadModeController(fixture.modes,
@@ -208,7 +233,7 @@ describe('download modes', () => {
     expect(await fixture.vault.readText('Folder/clean.bin')).toBe(SERVER_BYTES);
   });
 
-  it('an offline override applied while eviction hashing is suspended keeps the file', async () => {
+  it('an offline override requested while eviction hashing is suspended keeps the file', async () => {
     const fixture = await modeFixture();
     await fixture.modes.setDownloadMode(ROOT, FOLDER, 'notes-downloaded');
     const hashingStarted = deferred<void>();
@@ -222,11 +247,13 @@ describe('download modes', () => {
 
     const eviction = fixture.manager.replaceWithPlaceholder(CLEAN);
     await hashingStarted.promise;
-    await fixture.modes.setDownloadMode(ROOT, FOLDER, 'available-offline');
+    const controller = new DownloadModeController(fixture.modes, () => fixture.manager);
+    const modeChange = controller.applyModeChange(ROOT, FOLDER, 'available-offline');
     releaseHash.resolve();
-    await eviction;
+    await Promise.all([eviction, modeChange]);
+    await fixture.manager.settled();
 
-    expect(await fixture.vault.readText('Folder/clean.bin')).toBe(SERVER_BYTES);
+    expect(await fixture.vault.readBinary('Folder/clean.bin')).toEqual(new TextEncoder().encode(SERVER_BYTES));
   });
 
   it('an offline mode requested during the final eviction stat keeps the file', async () => {
@@ -252,8 +279,9 @@ describe('download modes', () => {
     const modeChange = controller.applyModeChange(ROOT, FOLDER, 'available-offline');
     releaseFinalStat.resolve();
     await Promise.all([eviction, modeChange]);
+    await fixture.manager.settled();
 
-    expect(await fixture.vault.readText('Folder/clean.bin')).toBe(SERVER_BYTES);
+    expect(await fixture.vault.readBinary('Folder/clean.bin')).toEqual(new TextEncoder().encode(SERVER_BYTES));
     expect((await fixture.store.fileStates()).find(({ nodeId }) => nodeId === CLEAN)?.status).toBe('synced');
     expect(await fixture.modes.downloadMode(ROOT, FOLDER)).toBe('available-offline');
   });
@@ -287,7 +315,46 @@ describe('download modes', () => {
       .toBe('placeholder');
     expect((await fixture.vault.stat('Other/other.bin'))?.size).toBe(0);
     expect(await fixture.modes.downloadMode(ROOT, UNRELATED_FOLDER)).toBe('notes-downloaded');
+    // An unrelated mode request must not restart A's budgeted read/hash job.
+    expect(fixture.vault.calls.filter((call) => call.method === 'readBinary' && call.path === 'Folder/clean.bin'))
+      .toHaveLength(1);
   });
+
+  it.each([false, true])('A keeps its bytes when offline is requested while eviction waits behind B (offline first: %s)',
+    async (offlineFirst) => {
+      const fixture = await modeFixture();
+      await fixture.modes.setDownloadMode(ROOT, FOLDER, 'notes-downloaded');
+      const writeStarted = deferred<void>();
+      const releaseWrite = deferred<void>();
+      const write = vi.mocked(fixture.modes.setDownloadMode).getMockImplementation()!;
+      vi.spyOn(fixture.modes, 'setDownloadMode').mockImplementation(async (rootId, folderId, mode) => {
+        if (folderId === UNRELATED_FOLDER) {
+          writeStarted.resolve();
+          await releaseWrite.promise;
+        }
+        await write(rootId, folderId, mode);
+      });
+      const controller = new DownloadModeController(fixture.modes, () => fixture.manager);
+      const otherMode = controller.applyModeChange(ROOT, UNRELATED_FOLDER, 'notes-downloaded');
+      await writeStarted.promise;
+      // Cover both sides of the queue boundary: a waiting retry before the
+      // offline request, and a pending offline write before the eviction.
+      const offline = () => controller.applyModeChange(ROOT, FOLDER, 'available-offline');
+      const evict = () => fixture.manager.replaceWithPlaceholder(CLEAN);
+      const first = offlineFirst ? offline() : evict();
+      const second = offlineFirst ? evict() : offline();
+      expect(await fixture.modes.downloadMode(ROOT, FOLDER)).toBe('notes-downloaded');
+      releaseWrite.resolve();
+      await Promise.all([otherMode, first, second]);
+      await fixture.manager.settled();
+
+      expect(await fixture.vault.readBinary('Folder/clean.bin')).toEqual(new TextEncoder().encode(SERVER_BYTES));
+      expect((await fixture.store.fileStates()).find(({ nodeId }) => nodeId === CLEAN)?.status).toBe('synced');
+      expect(await fixture.modes.downloadMode(ROOT, FOLDER)).toBe('available-offline');
+      expect((await fixture.vault.stat('Other/other.bin'))?.size).toBe(0);
+      expect(await fixture.vault.readText('Folder/modified.bin')).toBe('local change');
+      expect(await fixture.vault.readText('Folder/Child/offline.bin')).toBe(SERVER_BYTES);
+    });
 
   it('eviction reads and hashes once under the shared byte budget', async () => {
     const fixture = await modeFixture();

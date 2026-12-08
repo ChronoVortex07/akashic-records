@@ -144,7 +144,6 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private activeSignal: TransferSignal | null = null;
   private transferActive = false;
   private downloadBufferHeld = false;
-  private downloadModeGeneration = 0;
   // Scoped to hook servicing in the serial section, including recursive reconciliation.
   private interleavedReadLimit = Infinity;
   private tail: Promise<void> = Promise.resolve();
@@ -247,9 +246,6 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   serializeDownloadModeWrite(write: () => Promise<void>): Promise<void> {
-    // The request itself invalidates an eviction already awaiting its final
-    // stat; the durable write then takes its place on the same serial path.
-    this.downloadModeGeneration++;
     return this.serialize(write);
   }
 
@@ -262,57 +258,50 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     });
   }
 
-  async replaceWithPlaceholder(nodeId: string): Promise<void> {
-    let revalidate: boolean;
-    do {
-      revalidate = false;
-      await this.run(async () => {
-        const downloadModeGeneration = this.downloadModeGeneration;
-        const node = this.node(nodeId);
-        const state = node === null ? undefined : this.states.get(nodeId);
-        const content = node === null ? null : contentOf(node);
-        if (node === null || content === null || state?.status !== 'synced' || state.pinned ||
-            state.sha256 === null || state.versionId === null || state.sha256 !== content.sha256 ||
-            state.versionId !== content.version_id || state.size !== content.size ||
-            await this.downloadMode(node) !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false)) return;
-        const before = await this.deps.adapter.stat(node.path);
-        if (before === null || before.size !== state.size) return;
-        const release = await this.deps.byteBudget.read(before.size);
-        let sha256: string;
-        try {
-          if (this.disposed) return;
-          const data = await this.deps.adapter.readBinary(node.path);
-          if (data.length !== before.size) return;
-          sha256 = await sha256Bytes(data);
-        } finally {
-          release();
-        }
-        const current = this.node(nodeId);
-        const mode = current === null ? null : await this.downloadMode(current);
-        const after = await this.deps.adapter.stat(node.path);
-        const finalNode = this.node(nodeId);
-        const finalState = finalNode === null ? undefined : this.states.get(nodeId);
+  replaceWithPlaceholder(nodeId: string): Promise<void> {
+    // Mode writes and the whole eviction decision share this root's queue.
+    // Earlier writes are visible here; later offline writes see the placeholder.
+    return this.run(async () => {
+      const node = this.node(nodeId);
+      const state = node === null ? undefined : this.states.get(nodeId);
+      const content = node === null ? null : contentOf(node);
+      if (node === null || content === null || state?.status !== 'synced' || state.pinned ||
+          state.sha256 === null || state.versionId === null || state.sha256 !== content.sha256 ||
+          state.versionId !== content.version_id || state.size !== content.size ||
+          (this.deps.isOpen?.(node.path) ?? false)) return;
+      const before = await this.deps.adapter.stat(node.path);
+      if (before === null || before.size !== state.size) return;
+      const release = await this.deps.byteBudget.read(before.size);
+      let sha256: string;
+      try {
         if (this.disposed) return;
-        if (downloadModeGeneration !== this.downloadModeGeneration) {
-          revalidate = true;
-          return;
-        }
-        if (current !== node || finalNode !== current || finalNode.path !== node.path ||
-            !sameContent(contentOf(finalNode), content) || finalState?.status !== 'synced' || finalState.pinned ||
-            finalState.sha256 !== state.sha256 || finalState.versionId !== state.versionId ||
-            mode !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false) ||
-            after === null || !sameStat(before, after) || sha256 !== state.sha256) return;
-        this.placeholderDeletes.add(node.path);
-        try {
-          await this.mutate(() => this.deps.adapter.deleteFile(node.path));
-        } catch (error: unknown) {
-          if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
-          throw error;
-        }
-        const replacement = this.node(nodeId);
-        if (replacement !== null) await this.materializePlaceholder(replacement);
-      });
-    } while (revalidate && !this.disposed);
+        const data = await this.deps.adapter.readBinary(node.path);
+        if (data.length !== before.size) return;
+        sha256 = await sha256Bytes(data);
+      } finally {
+        release();
+      }
+      const current = this.node(nodeId);
+      const mode = current === null ? null : await this.downloadMode(current);
+      const after = await this.deps.adapter.stat(node.path);
+      const finalNode = this.node(nodeId);
+      const finalState = finalNode === null ? undefined : this.states.get(nodeId);
+      if (this.disposed) return;
+      if (current !== node || finalNode !== current || finalNode.path !== node.path ||
+          !sameContent(contentOf(finalNode), content) || finalState?.status !== 'synced' || finalState.pinned ||
+          finalState.sha256 !== state.sha256 || finalState.versionId !== state.versionId ||
+          mode !== 'notes-downloaded' || (this.deps.isOpen?.(node.path) ?? false) ||
+          after === null || !sameStat(before, after) || sha256 !== state.sha256) return;
+      this.placeholderDeletes.add(node.path);
+      try {
+        await this.mutate(() => this.deps.adapter.deleteFile(node.path));
+      } catch (error: unknown) {
+        if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
+        throw error;
+      }
+      const replacement = this.node(nodeId);
+      if (replacement !== null) await this.materializePlaceholder(replacement);
+    });
   }
 
   private observePlaceholderChange(change: LocalChange): void {
