@@ -64,6 +64,25 @@ describe('StorageReader', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it('forces a trailing read after the underlying request settles but before cleanup', async () => {
+    const beforeRefresh = deferred<StorageInfo>();
+    const afterRefresh = deferred<StorageInfo>();
+    const fetch = vi.fn()
+      .mockReturnValueOnce(beforeRefresh.promise)
+      .mockReturnValueOnce(afterRefresh.promise);
+    const reader = new StorageReader(fetch, new FakeClock());
+
+    const initial = reader.read();
+    const forced = beforeRefresh.promise.then(() => reader.refresh());
+    beforeRefresh.resolve(storageInfo(56));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    afterRefresh.resolve(storageInfo(78));
+
+    await expect(initial).resolves.toEqual(storageInfo(56));
+    await expect(forced).resolves.toEqual(storageInfo(78));
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('does not cache rejected reads', async () => {
     const fetch = vi.fn()
       .mockRejectedValueOnce(new Error('temporary failure'))
