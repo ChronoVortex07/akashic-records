@@ -108,6 +108,7 @@ describe('SyncEngine multi-root core', () => {
     await (fixture.engine.runtime(ROOT_A) as unknown as { files: FileManager }).files.settled();
 
     expect(applied).toEqual([[{ op_id: OP_A, type: 'restore', node_id: NOTE_A, expected_revision: 1 }]]);
+    expect(api.startUpload).toHaveBeenCalledTimes(1);
     expect(api.startUpload).toHaveBeenCalledWith(ROOT_A, expect.objectContaining({ node_id: FILE_A }));
     expect(api.downloadRange).not.toHaveBeenCalled();
     expect((await store.fileStates()).find(({ nodeId }) => nodeId === PLACEHOLDER_A)?.status).toBe('placeholder');
