@@ -202,25 +202,34 @@ owner-gated step in section C.
    the backup from the removed one-off container.
 
    ```bash
+   set -euo pipefail
+
    S=/srv/prod/stacks/akashic-records
    D=/srv/prod/data/akashic-records
    ROLL_DATE=$(date -u +%Y%m%d)
    ARCHIVE="/srv/dev/archives/akashic-records-pre-3r1-$ROLL_DATE"
    BACKUP_NAME="akashic-pre-3r1-$ROLL_DATE.db"
 
-   test ! -e "$ARCHIVE"
-   test ! -e "$D/$BACKUP_NAME"
-   install -d -m 0700 "$ARCHIVE"
+   [[ ! -e "$ARCHIVE" ]] || { printf 'archive already exists: %s\n' "$ARCHIVE" >&2; exit 1; }
+   [[ ! -e "$D/$BACKUP_NAME" ]] || { printf 'backup already exists: %s\n' "$D/$BACKUP_NAME" >&2; exit 1; }
+   mkdir -m 0700 -- "$ARCHIVE"
    cd "$S"
    docker compose stop knowledge-api sync-server
-   docker compose run --rm -T --entrypoint python \
+   docker compose run --rm -T --no-deps --entrypoint python \
      -e AKASHIC_BACKUP_FILE="/data/$BACKUP_NAME" tokens -c '
    import os, sqlite3
+
+   backup_file = os.environ["AKASHIC_BACKUP_FILE"]
+   descriptor = os.open(backup_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+   os.close(descriptor)
    source = sqlite3.connect("file:/data/akashic.db?mode=ro", uri=True)
-   target = sqlite3.connect(os.environ["AKASHIC_BACKUP_FILE"])
+   target = sqlite3.connect(backup_file)
    with target:
        source.backup(target)
-   print(target.execute("PRAGMA integrity_check").fetchone()[0])
+   integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
+   print(integrity)
+   if integrity != "ok":
+       raise SystemExit("backup integrity check failed")
    '
 
    cp -a "$D/$BACKUP_NAME" "$ARCHIVE/akashic.db"
@@ -237,8 +246,10 @@ owner-gated step in section C.
    counts from the backup. This function prints schema names and counts only—never row values.
 
    ```bash
+   set -euo pipefail
+
    count_3r1_db() {
-     docker compose run --rm -T --entrypoint python tokens - "$1" <<'PY'
+     docker compose run --rm -T --no-deps --entrypoint python tokens - "$1" <<'PY'
    import sqlite3, sys
 
    connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
@@ -269,25 +280,43 @@ owner-gated step in section C.
    count_3r1_db "/data/$BACKUP_NAME" > "$ARCHIVE/pre-counts.txt"
    ```
 
-   Record the pre-roll maximum `kick_outbox.id` and its `sqlite_sequence` high-water mark as counts/ids only. Then
-   perform step 5 with both tags set to the same reviewed commit. Startup applies `0008_roots.sql`: it adds root
-   kind/trash/revision columns to `vaults`, creates `placements`, `account_feed_state` and `account_feed_events`,
-   and rebuilds `kick_outbox`, rewriting every `user_vault` kind to `user_root` without changing its id or target.
-   After both services are healthy, capture the post-roll counts and run the migration proof before any device test
-   or root mutation:
+   Record the pre-roll maximum `kick_outbox.id` and its `sqlite_sequence` high-water mark as counts/ids only. Complete
+   step 5 only through the image-tag updates and `tokens check-config`, with both tags set to the same reviewed
+   commit; do **not** run `docker compose up` yet. Keep `knowledge-api` and `sync-server` stopped. Apply
+   `0008_roots.sql` once from the staged knowledge-api image in the network-disabled `tokens` one-off container, then
+   capture the post-migration counts and proof while API, relay, clients and public traffic remain unable to write.
+   The migration adds root kind/trash/revision columns to `vaults`, creates `placements`, `account_feed_state` and
+   `account_feed_events`, and rebuilds `kick_outbox`, rewriting every `user_vault` kind to `user_root` without
+   changing its id or target.
 
    ```bash
+   set -euo pipefail
+
    cd "$S"
+   docker compose run --rm -T --no-deps --entrypoint python tokens -c '
+   from pathlib import Path
+
+   from knowledge_api.db import Database
+
+   version = Database(Path("/data/akashic.db")).migrate()
+   print(f"database schema version {version}")
+   if version != 8:
+       raise SystemExit(f"expected schema version 8, got {version}")
+   '
+
    count_3r1_db /data/akashic.db > "$ARCHIVE/post-counts.txt"
-   docker compose run --rm -T --entrypoint python tokens - \
+   docker compose run --rm -T --no-deps --entrypoint python tokens - \
      /data/akashic.db "/data/$BACKUP_NAME" <<'PY' > "$ARCHIVE/migration-0008.txt"
    import sqlite3, sys
 
    connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
    connection.execute("ATTACH DATABASE ? AS old", (sys.argv[2],))
-   print("integrity", connection.execute("PRAGMA integrity_check").fetchone()[0])
-   print("foreign_key_violations", len(connection.execute("PRAGMA foreign_key_check").fetchall()))
-   print("schema_version", connection.execute("SELECT max(version) FROM schema_version").fetchone()[0])
+   integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+   foreign_key_violations = len(connection.execute("PRAGMA foreign_key_check").fetchall())
+   schema_version = connection.execute("SELECT max(version) FROM schema_version").fetchone()[0]
+   print("integrity", integrity)
+   print("foreign_key_violations", foreign_key_violations)
+   print("schema_version", schema_version)
 
    old_tables = [
        row[0]
@@ -317,36 +346,76 @@ owner-gated step in section C.
              OR n.kind <> CASE WHEN o.kind = 'user_vault' THEN 'user_root' ELSE o.kind END"""
    ).fetchone()[0]
    print("kick_rewrite_mismatches", kick_mismatches)
-   print("old_kick_rows", connection.execute("SELECT count(*) FROM old.kick_outbox").fetchone()[0])
-   print("kick_rows", connection.execute("SELECT count(*) FROM kick_outbox").fetchone()[0])
-   print("old_kick_max_id", connection.execute("SELECT coalesce(max(id), 0) FROM old.kick_outbox").fetchone()[0])
-   print("kick_max_id", connection.execute("SELECT coalesce(max(id), 0) FROM kick_outbox").fetchone()[0])
-   print("old_kick_sequence", connection.execute(
-       "SELECT seq FROM old.sqlite_sequence WHERE name = 'kick_outbox'"
-   ).fetchone()[0])
-   print("kick_sequence", connection.execute(
-       "SELECT seq FROM sqlite_sequence WHERE name = 'kick_outbox'"
-   ).fetchone()[0])
-   print("non_folder_migrated_roots", connection.execute(
+   old_kick_rows = connection.execute("SELECT count(*) FROM old.kick_outbox").fetchone()[0]
+   kick_rows = connection.execute("SELECT count(*) FROM kick_outbox").fetchone()[0]
+   old_kick_max_id = connection.execute("SELECT coalesce(max(id), 0) FROM old.kick_outbox").fetchone()[0]
+   kick_max_id = connection.execute("SELECT coalesce(max(id), 0) FROM kick_outbox").fetchone()[0]
+   old_kick_sequence = connection.execute(
+       "SELECT coalesce((SELECT seq FROM old.sqlite_sequence WHERE name = 'kick_outbox'), 0)"
+   ).fetchone()[0]
+   kick_sequence = connection.execute(
+       "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'kick_outbox'), 0)"
+   ).fetchone()[0]
+   print("old_kick_rows", old_kick_rows)
+   print("kick_rows", kick_rows)
+   print("old_kick_max_id", old_kick_max_id)
+   print("kick_max_id", kick_max_id)
+   print("old_kick_sequence", old_kick_sequence)
+   print("kick_sequence", kick_sequence)
+   non_folder_migrated_roots = connection.execute(
        "SELECT count(*) FROM vaults WHERE kind <> 'folder'"
-   ).fetchone()[0])
-   print("nonzero_migrated_root_revision", connection.execute(
+   ).fetchone()[0]
+   nonzero_migrated_root_revision = connection.execute(
        "SELECT count(*) FROM vaults WHERE min_client_revision <> 0"
-   ).fetchone()[0])
-   print("migrated_trashed_roots", connection.execute(
+   ).fetchone()[0]
+   migrated_trashed_roots = connection.execute(
        "SELECT count(*) FROM vaults "
        "WHERE deleted_at IS NOT NULL OR deleted_by_session IS NOT NULL OR purge_after IS NOT NULL"
-   ).fetchone()[0])
+   ).fetchone()[0]
+   print("non_folder_migrated_roots", non_folder_migrated_roots)
+   print("nonzero_migrated_root_revision", nonzero_migrated_root_revision)
+   print("migrated_trashed_roots", migrated_trashed_roots)
+   new_table_rows = 0
    for table in ("placements", "account_feed_state", "account_feed_events"):
-       print(table, connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+       rows = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+       new_table_rows += rows
+       print(table, rows)
+
+   proof_failed = any((
+       integrity != "ok",
+       foreign_key_violations != 0,
+       schema_version != 8,
+       count_mismatches != 0,
+       kick_mismatches != 0,
+       old_kick_rows != kick_rows,
+       old_kick_max_id != kick_max_id,
+       old_kick_sequence != kick_sequence,
+       non_folder_migrated_roots != 0,
+       nonzero_migrated_root_revision != 0,
+       migrated_trashed_roots != 0,
+       new_table_rows != 0,
+   ))
+   if proof_failed:
+       raise SystemExit("migration 0008 proof failed")
    PY
    ```
 
    Expect schema 7 → 8, integrity `ok`, zero foreign-key violations, zero pre-existing-table count mismatches, zero
    kick rewrite mismatches, the same kick row count/max id/high-water mark, and every migrated vault row at
    `kind='folder'`, `min_client_revision=0` with no root-trash timestamp. The three new account tables start empty.
-   Retain `pre-counts.txt` and `post-counts.txt` for the table-by-table record; the public matrix records only counts
-   and statuses. Do not roll back to an image pair that is not schema-8-compatible.
+   The proof exits nonzero on any mismatch. Retain `pre-counts.txt`, `post-counts.txt` and `migration-0008.txt` for the
+   table-by-table record; the public matrix records only counts and statuses. Only after that stopped-stack proof
+   exits zero, start both services and confirm health:
+
+   ```bash
+   set -euo pipefail
+
+   cd "$S"
+   docker compose up -d
+   docker compose ps  # knowledge-api and sync-server must both be healthy before public-path checks
+   ```
+
+   Do not roll back to an image pair that is not schema-8-compatible.
 
    Schema 8 requires **no gateway edit**. The checked-in Caddy evidence is the existing
    `@akashic_api path /healthz /v1/* /v2/*` matcher, which already sends every new root, placement and account-feed
@@ -358,7 +427,8 @@ owner-gated step in section C.
 5. Roll both images. Build and verify them from the worktree, update both staged tags to the same commit, validate
    all configuration before starting, then recreate the services. Python startup applies database migrations
    before accepting traffic and logs only the schema version. (If step 2 already built the images and set both
-   tags, skip to `cd "$S"`.)
+   tags, skip to `cd "$S"`.) For the 3R-1 schema-8 roll, stop after `tokens check-config`; use the stopped-stack
+   migration/proof/start sequence above instead of the `docker compose up -d` below.
 
    ```bash
    W=/srv/dev/worktrees/akashic-records/main; cd "$W"
@@ -792,9 +862,12 @@ scripts/release.sh --beta 0.6.0-beta.1
 ```
 
 Beta releases use `AKASHIC_RELEASE_VERSION` while packaging, so `0.6.0-beta.1` does not change the stable
-`manifest.json`, `versions.json` or plugin package version and does not create `manifest-beta.json`. The release
-workflow supplies the 0.6.0-beta.1 notes and packaged manifest from the tag. Do not invoke this command during roll
-preparation: it tags and pushes after running the gate.
+`manifest.json`, `versions.json` or plugin package version and does not create `manifest-beta.json`. Do not invoke
+this command during roll preparation: it tags and pushes after running the gate. When the owner approves the beta,
+let the generic workflow create the prerelease, then edit that GitHub release and paste
+[`docs/release-notes/0.6.0-beta.1.md`](release-notes/0.6.0-beta.1.md) above the workflow-generated BRAT and
+build-provenance paragraphs. Retain those generated paragraphs; release-specific prose does not belong in the
+workflow.
 
 The tag triggers `.github/workflows/release.yml`. It verifies the tag equals `manifest.json`'s version, runs lint
 (Obsidian's rules), typecheck, tests and build, attests build provenance, and publishes the release: `main.js`,

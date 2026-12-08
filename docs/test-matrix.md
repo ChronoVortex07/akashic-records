@@ -1657,12 +1657,13 @@ of the evidence worksheet. Every row remains unrun until device and server evide
 
 Before changing image tags, stop both services, take the SQLite backup-API copy into the persistent `/data` bind,
 and create `/srv/dev/archives/akashic-records-pre-3r1-<date>` as specified in the deployment runbook. Capture the
-pre-roll schema/table/kick counts from that copy. After startup, capture the same post-roll evidence before any root
-mutation or device check.
+pre-roll schema/table/kick counts from that copy. Apply migration 0008 in the network-disabled one-off container and
+capture the post-migration evidence while API and relay remain stopped; start the services only after the exact
+preservation proof passes.
 
 | Deployment check | Expected | Recorded result |
 |---|---|---|
-| Back up and roll both images from the same commit | With both services stopped, the SQLite backup-API copy in `/data` has integrity `ok`; the archive contains `akashic.db`, `blobs/`, `tokens.json`, `.env`, `compose.yaml` and `config/`; both new image tags equal the reviewed commit; startup reports database schema version 8; both services become healthy | not run |
+| Back up and roll both images from the same commit | With both services stopped, the SQLite backup-API copy in `/data` has integrity `ok`; the archive contains `akashic.db`, `blobs/`, `tokens.json`, `.env`, `compose.yaml` and `config/`; both new image tags equal the reviewed commit; the one-off migration reports database schema version 8 and the stopped-stack proof passes before both services start and become healthy | not run |
 | Migration 0008 counts every table | Schema changes 7 → 8; `PRAGMA integrity_check` is `ok` and `PRAGMA foreign_key_check` is empty; every pre-existing table count matches its backup count except the one new `schema_version` row; `placements`, `account_feed_state` and `account_feed_events` start at 0; every migrated `vaults` row is `kind='folder'`, has null root-trash fields and `min_client_revision=0` | not run |
 | Migration 0008 rewrites `kick_outbox` without loss | Pre/post total, maximum id and AUTOINCREMENT high-water mark match; every pre-roll row keeps its id, target, attempts and delivery fields; only `user_vault` becomes `user_root`, and every other kind is unchanged | not run |
 | Revision 6 and old-client behavior | `/v2/capabilities` advertises revision 6; revision 6 succeeds on tree, ops, feed, uploads, passes and subscription; a missing header is revision 5; revision 5 gets 426 `update_required` on a file root and old `GET /v2/vaults` omits it, while an untouched migrated folder root still lists and synchronizes | not run |
