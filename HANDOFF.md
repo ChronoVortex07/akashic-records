@@ -296,8 +296,9 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      `docs/deployment-runbook.md` (backup + migration evidence with services stopped) → BRAT beta `0.6.0-beta.1`
      (notes in `docs/release-notes/0.6.0-beta.1.md`) → Android + iPad device check `docs/test-matrix.md` §10
      (incl. the 0.5.0-beta.2 old-client row and signed-in UI vs the approved mockups).
-     **Deferred (follow-up/M4):** coalesce account-level `storage()` calls (per-root today; the e2e files suite runs
-     near the 60/min per-session limit — one intermittent 429 seen); registry scans on every UI signal; detached
+     The live suite was made reliable before merge (engine-wide single-flight `storage()` reader with a 5 s cache;
+     the replacement-notice test waits for the notice): e2e 5/5 then 3/3 green.
+     **Deferred (follow-up/M4):** registry scans on every UI signal; detached
      explorer `rowEvents`; fresh-vault server line + account-bar glyphs; test log noise; "pinned" wording; an
      interrupted reservation move may leave an extra (fail-safe) exclusion; deletes within 250 ms of unload are
      discarded (restored from the server next start).
