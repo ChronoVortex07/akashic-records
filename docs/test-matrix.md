@@ -5,6 +5,33 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 final-review P2c (2026-12-09): fixed F14r, F17r and F31
+with eight regression cases. File identity network preparation runs outside the
+account startup barrier; physical local reservations live in the unscoped vault
+registry and migrate from unopened account/service scopes; pending-work retries
+start after records load and reschedule unresolved roots. The original RED run
+had **7 failures** (`1724-scripts-plugin-sh-filter-akashic-records.log`). The
+final restored focused run passed **468/468**
+(`1734-scripts-plugin-sh-filter-akashic-records.log`). The single required
+`ch run "scripts/plugin.sh check"` passed with **exit 0, 30.6 seconds**
+(`1735-scripts-plugin-sh-check.log`): lint/typechecks, **55 shared-package,
+87 relay and 1,500 plugin tests**, builds/package and release checks; 53 live
+tests remain for the controller. All six mutations failed as intended and were
+restored. Full commands, per-finding RED/GREEN evidence and changed files:
+`.superpowers/sdd/2026-12-07-3r1-akashic-folders/final-P2c-report.md`.
+Conservative concern: an interruption during cross-database reservation rebasing
+can leave both old and new paths excluded; protection commits before scoped
+boundary changes, so the retained content remains local.
+
+| Final-review P2c mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| M1: put uncached file identity lookup back on the account startup barrier | `P2c F14r applies other account removals and additions while uncached file identity is pending` | 1 failed; account cursor stayed 0 instead of 2 (`1727-scripts-plugin-sh-filter-akashic-records.log`) |
+| M2: read local reservations from the scoped database | `P2c F17r publishes reservations to already-open scopes before deleting or moving boundaries` | 1 failed; other scope omitted `Projects/Private` (`1728-scripts-plugin-sh-filter-akashic-records.log`) |
+| M3: write local reservations to the scoped database | Same publication regression | 1 failed; other scope omitted `Projects/Private` (`1729-scripts-plugin-sh-filter-akashic-records.log`) |
+| M4: omit existing scoped reservation migration | `P2c F17r migrates reservations and Make-local exclusions from unopened scopes once` | 1 failed; imported paths empty (`1730-scripts-plugin-sh-filter-akashic-records.log`) |
+| M5: start RootActions before engine record loading | `P2c F31 loads engine records before starting pending-work retries` | 1 failed; action startup happened before loading completed (`1731-scripts-plugin-sh-filter-akashic-records.log`) |
+| M6: omit unresolved-root rescheduling | `P2c F31 retries an unresolved root after restart and completes the pending server delete` | 1 failed; server delete never called (`1732-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-1 final-review P2b (2026-12-09): fixed F12–F17 and residual
 F11r with 16 added regression cases. Service/account validation precedes runtime
 construction; persistent registries and new root stores use the same scope.

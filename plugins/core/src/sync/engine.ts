@@ -198,10 +198,10 @@ export class SyncEngine {
     this.ensureVaultListener();
     const active = records.filter((record) => record.state === 'active');
     const prepared = await Promise.allSettled(active.map((record) => this.prepareRootRecord(record)));
-    // All local records/runtimes exist before account removal can arrive. Root
-    // network startup runs independently, so a failed tree cannot block its removal.
+    // Only local preparation belongs on the account barrier. In particular, an
+    // uncached file identity can need the network and must run independently.
     const starting = prepared.map((result) => result.status === 'fulfilled'
-      ? result.value.held.runtime.start(result.value.binding) : Promise.reject(result.reason instanceof Error ? result.reason : new Error('Root preparation failed')));
+      ? this.startPreparedRoot(result.value) : Promise.reject(result.reason instanceof Error ? result.reason : new Error('Root preparation failed')));
     const settled = Promise.allSettled(starting);
     onReady?.();
     const starts = await settled;
@@ -745,7 +745,13 @@ export class SyncEngine {
   }
 
   private async startRootRecord(record: RootRecord, bindingOverride?: Binding, storeOverride?: LocalStore): Promise<void> {
-    const { held, binding } = await this.prepareRootRecord(record, bindingOverride, storeOverride);
+    await this.startPreparedRoot(await this.prepareRootRecord(record, bindingOverride, storeOverride));
+  }
+
+  private async startPreparedRoot({ held, binding }: { held: HeldRoot; binding: Binding }): Promise<void> {
+    await this.seedFileNode(held.record, held.store);
+    // Removal/sign-out can retire a root while its identity request is pending.
+    if (this.held.get(held.record.rootId) !== held) return;
     await held.runtime.start(binding);
   }
 
@@ -761,7 +767,6 @@ export class SyncEngine {
     try {
       const binding = bindingOverride ?? await this.bindingFor(record, opened.store);
       this.validateBinding(binding);
-      await this.seedFileNode(record, opened.store);
       const held = this.createHeld(record, opened.store, opened.owned, binding);
       return { held, binding };
     } catch (error) { if (opened.owned) opened.store.close(); throw error; }

@@ -26,6 +26,46 @@ const EMPTY_PLAN: BindingPlan = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RootActions', () => {
+  it('P2c F31 retries an unresolved root after restart and completes the pending server delete', async () => {
+    const idb = new IDBFactory();
+    const first = await openRegistry('p2c-pending', idb);
+    await first.putRoot(record());
+    await first.addLocalItem(ROOT, 'Private');
+    first.close();
+    const registry = await openRegistry('p2c-pending', idb);
+    const store = await openLocalStore('p2c-pending-tree', idb);
+    const folderId = '4'.repeat(32);
+    await store.mutate({ putNodes: [node(folderId, null, 'Private', 'Private', 'folder')] });
+    const vault = new MemoryVault({ 'Private/Note.md': 'keep me' });
+    const api = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_id: string, ops: Array<{ op_id: string }>) => ({
+        results: ops.map(({ op_id }) => ({ op_id, status: 'ok' as const, node: null })),
+      })),
+    };
+    const recoveredTree = tree(store, vault, api);
+    await recoveredTree.start();
+    const fixture = setup(record(), registry);
+    const clock = new FakeClock();
+    const actions = new RootActions({ ...fixture, clock });
+    fixture.engine.rootRecord.mockReturnValue(null);
+    fixture.engine.forgetSubtree.mockImplementation(async () => recoveredTree.forgetSubtree(folderId));
+    try {
+      actions.start();
+      await actions.retryPending();
+      expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Private' }]);
+      expect(api.applyOps).not.toHaveBeenCalled();
+      fixture.engine.rootRecord.mockReturnValue(record());
+      clock.advance(1_000);
+      await vi.waitFor(() => expect(api.applyOps).toHaveBeenCalledWith(ROOT,
+        [expect.objectContaining({ type: 'delete', node_id: folderId })]));
+      await vi.waitFor(async () => expect(await registry.pendingLocalItems()).toEqual([]));
+      expect(await vault.readText('Private/Note.md')).toBe('keep me');
+    } finally {
+      actions.stop(); recoveredTree.dispose(); store.close(); registry.close();
+    }
+  });
+
   it('AddRootsModal shows one selected checkbox per root and the default-on auto-add toggle', async () => {
     const addRoots = vi.fn(async () => undefined);
     const setAutoAdd = vi.fn(async () => undefined);

@@ -1686,8 +1686,9 @@ export default class AkashicRecordsPlugin extends Plugin {
       await engine.stop();
       return;
     }
-    actions.start();
     await engine.startAll(() => {
+      if (this.disposed || generation !== this.syncGeneration || this.syncEngine !== engine) return;
+      actions.start();
       if (this.workspaceReady) void this.startAccountServices(generation);
     }).catch(() => undefined);
     if (this.disposed || generation !== this.syncGeneration || this.syncEngine !== engine) {

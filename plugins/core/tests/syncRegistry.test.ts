@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   migrateLegacyBinding,
+  accountScopeKey,
   openRegistry,
   type MigrationBackupWriter,
   type RootRecord,
@@ -148,6 +149,51 @@ async function putRawRoot(idb: IDBFactory, record: RootRecord): Promise<void> {
 }
 
 describe('sync registry', () => {
+  it('P2c F17r publishes reservations to already-open scopes before deleting or moving boundaries', async () => {
+    const idb = new IDBFactory();
+    const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };
+    const first = await openRegistry(INSTALL_ID, idb, scope);
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: '6'.repeat(32) });
+    await first.putRoot(root);
+    await first.addLocalItem(ROOT_ID, 'Private');
+    expect(await other.localPaths()).toContain('Projects/Private');
+    await first.rebasePaths('Projects', 'Archive');
+    expect(await first.roots()).toEqual([expect.objectContaining({ path: 'Archive' })]);
+    expect(await other.localPaths()).toEqual(['Archive/Private']);
+    await first.deleteRoot(ROOT_ID);
+    expect(await other.localPaths()).toContain('Archive');
+    first.close(); other.close();
+  });
+
+  it('P2c F17r migrates reservations and Make-local exclusions from unopened scopes once', async () => {
+    const idb = new IDBFactory();
+    const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };
+    // Seed the P2b schema directly; do not use the new reservation writer.
+    const old = await openRegistry(INSTALL_ID, idb, scope);
+    await old.putRoot(root);
+    old.close();
+    const raw = await new Promise<IDBDatabase>((resolve) => {
+      const request = idb.open(`akashic-records-vault:${INSTALL_ID}:${accountScopeKey(scope)}`);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const tx = raw.transaction(['meta', 'localItems'], 'readwrite');
+    tx.objectStore('meta').put({ key: 'localPaths', value: ['Projects/Rescue'] });
+    tx.objectStore('localItems').put({ key: `${ROOT_ID}:private`, rootId: ROOT_ID, rel: 'Private', pendingDelete: true });
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    raw.close();
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: '6'.repeat(32) });
+    expect(await other.localPaths()).toEqual(expect.arrayContaining(['Projects/Rescue', 'Projects/Private']));
+    expect(await other.roots()).toEqual([]);
+    expect(await other.pendingLocalItems()).toEqual([]);
+    await other.rebasePaths('Projects', 'Archive');
+    other.close();
+    const again = await openRegistry(INSTALL_ID, idb, scope);
+    expect(await again.localPaths()).toEqual(expect.arrayContaining(['Archive/Rescue', 'Archive/Private']));
+    expect(await again.localPaths()).not.toContain('Projects/Rescue');
+    expect(await again.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private' }]);
+    again.close();
+  });
+
   it('P2a F8 every root deletion reserves its retained path before removing the boundary', async () => {
     const idb = new IDBFactory();
     const registry = await openRegistry(INSTALL_ID, idb);

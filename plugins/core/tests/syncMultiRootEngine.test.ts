@@ -52,6 +52,89 @@ afterEach(async () => {
 
 describe('SyncEngine multi-root core', () => {
 
+  it('P2c F14r applies other account removals and additions while uncached file identity is pending', async () => {
+    const fixture = await fileRootFixture();
+    const store = await openLocalStore('store-a', fixture.idb);
+    await store.mutate({ deleteNodeIds: [NOTE_A] });
+    store.close();
+    const identity = deferred<{ seq: number; nodes: NodeView[] }>();
+    const entered = deferred<void>();
+    const getTree = fixture.api.getTree;
+    fixture.api.getTree = vi.fn((id) => {
+      if (id === ROOT_A) { entered.resolve(); return identity.promise; }
+      return getTree(id);
+    });
+    const addedId = '5'.repeat(32);
+    const account = new AccountSync(fixture.engine, fixture.registry, {
+      getAccountFeed: async (after) => ({ events: after === 0 ? [
+        { seq: 1, kind: 'root.removed', rootId: ROOT_B, root: null, placement: null },
+        { seq: 2, kind: 'root.added', rootId: addedId, placement: 'New',
+          root: { id: addedId, name: 'New', kind: 'folder', role: 'owner', ownerName: '' } },
+      ] : [], cursor: 2, reset: false }),
+      listRoots: async () => [], listPlacements: async () => [],
+    }, { onAccount: () => () => undefined }, new RootActionCoordinator(), fixture.clock);
+    let reconciliation = Promise.resolve();
+    const starting = fixture.engine.startAll(() => { reconciliation = account.start(); });
+    try {
+      await entered.promise;
+      // The held request is deliberately not released until all account assertions finish.
+      await vi.waitFor(async () => expect(await fixture.registry.accountCursor()).toBe(2));
+      expect(fixture.engine.rootRecord(ROOT_B)).toBeNull();
+      expect(fixture.engine.runtime(addedId)).not.toBeNull();
+      expect(fixture.engine.rootRecord(addedId)?.path).toBe('New');
+    } finally {
+      identity.resolve({ seq: 0, nodes: fixture.nodes.get(ROOT_A)! });
+      await starting;
+      await reconciliation;
+      await account.stop();
+    }
+  });
+
+  it.each(['stop', 'rescue', 'make-local'] as const)('P2c F17r %s reservations protect bytes from another account and service', async (kind) => {
+    const idb = new IDBFactory();
+    const scope = { serviceUrl: SERVICE_URL, userId: USER_ID };
+    const first = await openRegistry('p2c-vault', idb, scope);
+    registries.push(first);
+    const vault = new MemoryVault({ 'Team/Private/secret.md': 'private' });
+    const api = apiFixture(new Map());
+    const record: RootRecord = { rootId: ROOT_A, name: 'Private', kind: 'folder', role: 'owner',
+      ownerName: '', path: 'Team/Private', storeName: 'private-store', state: 'active' };
+    const own = engineFixture({ idb, registry: first, vault, api });
+    let privatePath = 'Team/Private/secret.md';
+    let containingPath = 'Team';
+    if (kind === 'stop') {
+      await first.putRoot(record);
+      await own.engine.startAll();
+      await own.engine.stopRoot(ROOT_A, 'stop');
+    } else if (kind === 'rescue') {
+      await first.putRoot({ ...record, kind: 'file', name: 'secret.md', path: privatePath, role: 'viewer' });
+      api.getTree = async () => ({ seq: 0, nodes: [nodeView(NOTE_A, 'secret.md', 'note', await hash('private'))] });
+      await own.engine.startAll();
+      privatePath = await own.engine.runtime(ROOT_A)!.roleGate!.rescue('secret.md', 'private');
+      containingPath = '';
+    } else {
+      await first.putRoot({ ...record, path: 'Team' });
+      await first.addLocalItem(ROOT_A, 'Private');
+      await first.completeLocalItem(ROOT_A, 'Private');
+    }
+    await own.engine.stop();
+    for (const other of [{ ...scope, userId: '6'.repeat(32) }, { ...scope, serviceUrl: 'https://other.test' }]) {
+      const registry = await openRegistry('p2c-vault', idb, other);
+      registries.push(registry);
+      await registry.putRoot({ ...record, rootId: ROOT_B, path: containingPath, storeName: `other-${other.userId}-${other.serviceUrl}` });
+      const next = engineFixture({ idb, registry, vault, api, scope: other });
+      await next.engine.startAll();
+      expect(next.engine.rootForPath(privatePath)).toBeNull();
+      const newPath = `${privatePath.slice(0, privatePath.lastIndexOf('/'))}/new.md`;
+      await vault.writeText(newPath, 'still private');
+      vault.emit({ type: 'create', path: newPath, kind: 'file' });
+      await next.engine.stop();
+      expect(vi.mocked(api.applyOps).mock.calls.flatMap(([, ops]) => ops)
+        .some((op) => op.type === 'create' && ['secret.md', 'new.md'].includes(op.name ?? ''))).toBe(false);
+      expect(await vault.readText(privatePath)).toBe('private');
+    }
+  });
+
   it.each(['service', 'account'] as const)('P2b F12 rejects a different %s before constructing a runtime or obtaining a feed bearer', async (changed) => {
     const fixture = await twoRootFixture();
     const store = await openLocalStore('store-a', fixture.idb);
@@ -1366,6 +1449,7 @@ interface FixtureOptions {
   api: SyncEngineApi;
   deleteStore?: (name: string) => Promise<void>;
   isMobile?: boolean;
+  scope?: { serviceUrl: string; userId: string };
 }
 
 function engineFixture(options: FixtureOptions) {
@@ -1384,8 +1468,8 @@ function engineFixture(options: FixtureOptions) {
     },
     deleteStore: options.deleteStore ?? (async (name) => { deleted.push(name); }),
     adapter: options.vault,
-    serviceUrl: SERVICE_URL,
-    userId: USER_ID,
+    serviceUrl: options.scope?.serviceUrl ?? SERVICE_URL,
+    userId: options.scope?.userId ?? USER_ID,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
     openFeedSocket: () => {

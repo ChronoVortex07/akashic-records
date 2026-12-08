@@ -95,6 +95,33 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it('P2c F31 loads engine records before starting pending-work retries', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const signedIn = { kind: 'signed_in' as const, user: { ...USER, role: 'member' as const },
+      deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop' };
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue(signedIn);
+    const loaded = deferred<void>();
+    const entered = deferred<void>();
+    const start = SyncEngine.prototype.startAll;
+    const starting = vi.spyOn(SyncEngine.prototype, 'startAll').mockImplementation(async function (this: SyncEngine, ready) {
+      entered.resolve();
+      await loaded.promise;
+      await start.call(this, ready);
+    });
+    const actions = vi.spyOn(RootActions.prototype, 'start').mockImplementation(() => undefined);
+    const transition = (plugin as unknown as { setSyncState(s: typeof signedIn): Promise<void> }).setSyncState(signedIn);
+    try {
+      await entered.promise;
+      expect(actions).not.toHaveBeenCalled();
+      loaded.resolve();
+      await transition;
+      expect(actions).toHaveBeenCalledOnce();
+    } finally {
+      loaded.resolve(); await transition; plugin.onunload(); starting.mockRestore(); actions.mockRestore();
+    }
+  });
+
   it('P2b F14 starts account reconciliation while a root startup is still pending', async () => {
     const { plugin } = setup();
     await plugin.onload();

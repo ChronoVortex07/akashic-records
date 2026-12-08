@@ -22,6 +22,7 @@ const BACKUP_FOLDER = 'Akashic Records backups';
 const LEGACY_MIGRATION = 'legacyMigration';
 const READ_MIGRATION_STATE = Symbol('readMigrationState');
 const WRITE_MIGRATION_STATE = Symbol('writeMigrationState');
+const VAULT_RESERVATIONS_MIGRATED = 'vaultReservationsMigrated';
 
 export type RootState = 'active' | 'setting-up' | 'leaving';
 export type DownloadMode = 'available-offline' | 'notes-downloaded';
@@ -83,10 +84,10 @@ export interface Registry {
   addLocalItem(rootId: string, rel: string): Promise<void>;
   pendingLocalItems(): Promise<PendingLocalItem[]>;
   completeLocalItem(rootId: string, rel: string): Promise<void>;
-  /** Vault-relative reservations survive removal of any root's metadata/store. */
+  /** Unscoped vault reservations survive root removal and account/service switches. */
   localPaths(): Promise<string[]>;
   reserveLocalPath(path: string): Promise<void>;
-  /** Commits every placement and exclusion affected by a physical move together. */
+  /** Protects moved local paths durably before publishing the moved placements. */
   rebasePaths(from: string, to: string, updated?: RootRecord): Promise<void>;
   deferredVaultChanges(): Promise<DeferredVaultChange[]>;
   deferVaultChanges(changes: readonly LocalChange[]): Promise<void>;
@@ -131,10 +132,15 @@ interface MigrationRegistry extends Registry {
 }
 
 class IndexedDbRegistry implements Registry {
-  constructor(private readonly database: IDBDatabase, readonly scope?: AccountScope) {}
+  constructor(
+    private readonly database: IDBDatabase,
+    private readonly vaultDatabase: IDBDatabase,
+    readonly scope?: AccountScope,
+  ) {}
 
   close(): void {
     this.database.close();
+    if (this.vaultDatabase !== this.database) this.vaultDatabase.close();
   }
 
   async roots(): Promise<RootRecord[]> {
@@ -154,12 +160,16 @@ class IndexedDbRegistry implements Registry {
 
   async deleteRoot(rootId: string): Promise<void> {
     assertRootId(rootId);
+    if (this.vaultDatabase !== this.database) {
+      const record = (await this.roots()).find((root) => root.rootId === rootId);
+      if (record !== undefined) await this.reserveLocalPath(record.path);
+    }
     const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readwrite');
     const record = await requestResult(transaction.objectStore(ROOTS).get(rootId));
     if (record !== undefined) {
       if (!isRootRecord(record)) throw new Error('Invalid root registry record');
-      // LR: every caller removes the boundary and reserves its leftovers atomically.
-      await reserveLocalPathIn(transaction.objectStore(META), record.path);
+      // A scoped boundary is removed only after the vault reservation commits.
+      if (this.vaultDatabase === this.database) await reserveLocalPathIn(transaction.objectStore(META), record.path);
     }
     transaction.objectStore(ROOTS).delete(rootId);
     deleteByRoot(transaction.objectStore(LOCAL_ITEMS), rootId);
@@ -178,6 +188,9 @@ class IndexedDbRegistry implements Registry {
 
   async addLocalItem(rootId: string, rel: string): Promise<void> {
     assertRootId(rootId);
+    const root = (await this.roots()).find((candidate) => candidate.rootId === rootId);
+    if (root === undefined) throw new Error('Root is not held on this device');
+    await this.reserveLocalPath(root.kind === 'file' ? root.path : joinPath(root.path, rel));
     const record: LocalItemRecord = { key: `${rootId}:${pathKey(rel)}`, rootId, rel, pendingDelete: true };
     const transaction = this.database.transaction(LOCAL_ITEMS, 'readwrite');
     const store = transaction.objectStore(LOCAL_ITEMS);
@@ -214,7 +227,7 @@ class IndexedDbRegistry implements Registry {
   }
 
   async localPaths(): Promise<string[]> {
-    return localPathsValue(await this.readMeta(LOCAL_PATHS));
+    return localPathsValue(await this.readMeta(LOCAL_PATHS, this.vaultDatabase));
   }
 
   async deferredVaultChanges(): Promise<DeferredVaultChange[]> {
@@ -246,7 +259,7 @@ class IndexedDbRegistry implements Registry {
 
   async reserveLocalPath(path: string): Promise<void> {
     assertLocalPath(path);
-    const transaction = this.database.transaction(META, 'readwrite');
+    const transaction = this.vaultDatabase.transaction(META, 'readwrite');
     await reserveLocalPathIn(transaction.objectStore(META), path);
     await transactionDone(transaction);
   }
@@ -255,6 +268,17 @@ class IndexedDbRegistry implements Registry {
     assertLocalPath(from);
     assertLocalPath(to);
     if (updated !== undefined && !isRootRecord(updated)) throw new Error('Invalid root registry record');
+    if (this.vaultDatabase !== this.database) {
+      // Cross-database commits cannot be atomic. Reserve destinations first and
+      // retain sources until the scoped placement transaction has committed.
+      // A crash at either boundary therefore over-protects, never exposes bytes.
+      const staging = this.vaultDatabase.transaction(META, 'readwrite');
+      const meta = staging.objectStore(META);
+      const stored = await requestResult(meta.get(LOCAL_PATHS)) as MetaRecord | undefined;
+      const paths = localPathsValue(stored?.value);
+      meta.put({ key: LOCAL_PATHS, value: [...new Set([...paths, ...paths.map((path) => rebasePath(path, from, to))])] });
+      await transactionDone(staging);
+    }
     const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, META], 'readwrite');
     const roots = transaction.objectStore(ROOTS);
     const items = transaction.objectStore(LOCAL_ITEMS);
@@ -297,8 +321,15 @@ class IndexedDbRegistry implements Registry {
       }
     }
     for (const record of after.values()) roots.put(record);
-    meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
+    if (this.vaultDatabase === this.database) meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
     await transactionDone(transaction);
+    if (this.vaultDatabase !== this.database) {
+      const finish = this.vaultDatabase.transaction(META, 'readwrite');
+      const meta = finish.objectStore(META);
+      const stored = await requestResult(meta.get(LOCAL_PATHS)) as MetaRecord | undefined;
+      meta.put({ key: LOCAL_PATHS, value: [...new Set(localPathsValue(stored?.value).map((path) => rebasePath(path, from, to)))] });
+      await transactionDone(finish);
+    }
   }
 
   async downloadMode(rootId: string, folderNodeId: string): Promise<DownloadMode | null> {
@@ -378,8 +409,8 @@ class IndexedDbRegistry implements Registry {
     await this.writeMeta(LEGACY_MIGRATION, state);
   }
 
-  private async readMeta(key: string): Promise<unknown> {
-    const transaction = this.database.transaction(META, 'readonly');
+  private async readMeta(key: string, database = this.database): Promise<unknown> {
+    const transaction = database.transaction(META, 'readonly');
     const stored = await requestResult(transaction.objectStore(META).get(key));
     await transactionDone(transaction);
     if (stored === undefined) return undefined;
@@ -396,11 +427,51 @@ class IndexedDbRegistry implements Registry {
 
 export async function openRegistry(installId: string, idb: IDBFactory, scope?: AccountScope): Promise<Registry> {
   const name = `${REGISTRY_PREFIX}${installId}`;
-  const database = await openDatabase(scope === undefined ? name : `${name}:${accountScopeKey(scope)}`, idb);
+  const vaultDatabase = await openDatabase(name, idb);
+  let database = vaultDatabase;
   try {
+    // Include unopened scopes: signing into B first must still protect A's bytes.
+    await migrateVaultReservations(vaultDatabase, name, idb);
+    if (scope !== undefined) database = await openDatabase(`${name}:${accountScopeKey(scope)}`, idb);
     if (scope !== undefined) await importUnscoped(database, name, idb, scope);
-    return new IndexedDbRegistry(database, scope);
-  } catch (error) { database.close(); throw error; }
+    return new IndexedDbRegistry(database, vaultDatabase, scope);
+  } catch (error) { database.close(); vaultDatabase.close(); throw error; }
+}
+
+/** Export only physical exclusions; account state remains in its original scope. */
+async function migrateVaultReservations(vault: IDBDatabase, name: string, idb: IDBFactory): Promise<void> {
+  const names = (await idb.databases()).map((entry) => entry.name)
+    .filter((entry): entry is string => entry !== undefined && entry.startsWith(`${name}:`));
+  for (const sourceName of [name, ...names]) {
+    const source = sourceName === name ? vault : await openDatabase(sourceName, idb);
+    try {
+      const check = source.transaction(META, 'readonly');
+      const marker = await requestResult(check.objectStore(META).get(VAULT_RESERVATIONS_MIGRATED));
+      await transactionDone(check);
+      if (marker !== undefined) continue;
+      const read = source.transaction([ROOTS, LOCAL_ITEMS, META], 'readonly');
+      const [roots, items, stored] = await Promise.all([
+        requestResult(read.objectStore(ROOTS).getAll()), requestResult(read.objectStore(LOCAL_ITEMS).getAll()),
+        requestResult(read.objectStore(META).get(LOCAL_PATHS)),
+      ]);
+      await transactionDone(read);
+      if (!Array.isArray(roots) || !roots.every(isRootRecord) || !Array.isArray(items) || !items.every(isLocalItemRecord)) {
+        throw new Error('Invalid local reservation migration records');
+      }
+      const paths = localPathsValue((stored as MetaRecord | undefined)?.value);
+      for (const item of items) {
+        const root = roots.find((record) => record.rootId === item.rootId);
+        if (root !== undefined) paths.push(root.kind === 'file' ? root.path : joinPath(root.path, item.rel));
+      }
+      const write = vault.transaction(META, 'readwrite');
+      for (const path of paths) await reserveLocalPathIn(write.objectStore(META), path);
+      await transactionDone(write);
+      const complete = source.transaction(META, 'readwrite');
+      if (source !== vault) complete.objectStore(META).delete(LOCAL_PATHS);
+      complete.objectStore(META).put({ key: VAULT_RESERVATIONS_MIGRATED, value: true });
+      await transactionDone(complete);
+    } finally { if (source !== vault) source.close(); }
+  }
 }
 
 /** Unowned pre-scope metadata is never used as an account cursor or preference.
@@ -431,9 +502,6 @@ async function importUnscoped(database: IDBDatabase, name: string, idb: IDBFacto
     for (const root of owned) write.objectStore(ROOTS).put(root);
     for (const item of items as LocalItemRecord[]) if (ids.has(item.rootId)) write.objectStore(LOCAL_ITEMS).put(item);
     for (const mode of modes as DownloadModeRecord[]) if (ids.has(mode.rootId)) write.objectStore(DOWNLOAD_MODES).put(mode);
-    // Reservations protect physical bytes even when their former root has gone.
-    const reservations = (meta as MetaRecord[]).find(({ key }) => key === LOCAL_PATHS);
-    if (reservations !== undefined) write.objectStore(META).put(reservations);
     const deferred = (meta as MetaRecord[]).find(({ key }) => key === DEFERRED_VAULT_CHANGES);
     if (deferred !== undefined) write.objectStore(META).put({ ...deferred,
       value: (deferred.value as DeferredVaultChange[]).filter(({ change }) => owned.some(({ path, kind }) =>

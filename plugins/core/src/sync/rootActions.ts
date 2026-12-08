@@ -261,8 +261,9 @@ export class RootActions {
   }
 
   private async runPending(): Promise<void> {
+    let unresolved = false;
     for (const { rootId, rel } of await this.registry.pendingLocalItems()) {
-      if (this.engine.rootRecord(rootId) === null) continue;
+      if (this.engine.rootRecord(rootId) === null) { unresolved = true; continue; }
       await this.engine.refreshPlacements();
       await this.engine.forgetSubtree(rootId, rel);
       await this.registry.completeLocalItem(rootId, rel);
@@ -270,9 +271,10 @@ export class RootActions {
     // Discovery retains only root IDs. Pending values can change while earlier roots await I/O.
     const rootIds = (await this.registry.roots()).map(({ rootId }) => rootId);
     for (const rootId of rootIds) {
-      if (this.engine.rootRecord(rootId) === null) continue;
+      if (this.engine.rootRecord(rootId) === null) { unresolved = true; continue; }
       await this.queuePlacementSync(rootId);
     }
+    if (unresolved) this.scheduleRetry();
   }
 
   private queuePlacementSync(rootId: string): Promise<void> {
