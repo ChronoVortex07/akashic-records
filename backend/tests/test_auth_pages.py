@@ -1025,10 +1025,10 @@ def test_mailer_shutdown_is_off_event_loop_bounded_and_drops_full_backlog(
 
 
 def test_slow_oidc_transport_exhausts_request_budget_without_late_credentials(site):
-    app, client, fake = site(request_timeout_s=0.1)
+    app, client, fake = site(request_timeout_s=0.5)
     start(client)
     query = oidc_start(client)
-    fake.delays["/token"] = 0.2
+    fake.delays["/token"] = 1.0
     fake.claim_overrides["nonce"] = query["nonce"][0]
 
     response = client.get(
@@ -1036,7 +1036,7 @@ def test_slow_oidc_transport_exhausts_request_budget_without_late_credentials(si
         params={"state": query["state"][0], "code": "provider-code"},
         follow_redirects=False,
     )
-    time.sleep(0.25)
+    time.sleep(1.1)
 
     assert_html(response, response.status_code)
     assert response.status_code in {400, 503}
