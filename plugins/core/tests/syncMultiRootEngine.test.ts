@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CapabilitiesV2 } from '../src/client/contract';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
+import type { FileManager } from '../src/sync/files';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
@@ -29,6 +30,8 @@ const USER_ID = '33333333333333333333333333333333';
 const SESSION_ID = '44444444444444444444444444444444';
 const SERVICE_URL = 'https://service.test/';
 const SYNC_URL = 'ws://service.test/v2/sync';
+// A 0.5 device holds a placeholder only for a file above its on-demand threshold (default 20 MiB on mobile).
+const COLD_SIZE = 25 * 1024 * 1024;
 
 const engines: SyncEngine[] = [];
 const registries: Registry[] = [];
@@ -55,14 +58,14 @@ describe('SyncEngine multi-root core', () => {
         localNode(NOTE_A, 'Note.md', 'note', noteHash, 4),
         localNode(FILE_A, 'upload.bin', 'file', null, fileBytes.byteLength),
         { ...localNode(PLACEHOLDER_A, 'cold.pdf', 'file', null, 0),
-          contentVersionId: VERSION_A, contentSize: 12 },
+          contentVersionId: VERSION_A, contentSize: COLD_SIZE },
       ],
       enqueueOps: [{ op_id: OP_A, type: 'restore', node_id: NOTE_A, expected_revision: 1 }],
     });
     await legacy.putTransfer({ nodeId: FILE_A, uploadId: UPLOAD_A, intentId: '88888888888888888888888888888888', sha256: fileHash,
       size: fileBytes.byteLength, baseVersionId: null, queuedAt: 1 });
     await legacy.putFileState({ nodeId: PLACEHOLDER_A, versionId: VERSION_A,
-      sha256: await hash('remote cold'), size: 12, mtime: 0, status: 'placeholder', pinned: false,
+      sha256: await hash('remote cold'), size: COLD_SIZE, mtime: 0, status: 'placeholder', pinned: false,
       placeholderPath: 'cold.pdf' } as FileState & { placeholderPath: string });
     const unacked = new Y.Doc();
     unacked.getText('content').insert(0, 'unacked');
@@ -79,7 +82,7 @@ describe('SyncEngine multi-root core', () => {
       nodeView(NOTE_A, 'Note.md', 'note', noteHash),
       nodeView(FILE_A, 'upload.bin', 'file'),
       nodeView(PLACEHOLDER_A, 'cold.pdf', 'file', null, {
-        version_id: VERSION_A, sha256: await hash('remote cold'), size: 12, seq: 3,
+        version_id: VERSION_A, sha256: await hash('remote cold'), size: COLD_SIZE, seq: 3,
       }),
     ]]]));
     const applied: TreeOp[][] = [];
@@ -95,17 +98,21 @@ describe('SyncEngine multi-root core', () => {
       }), version_id: VERSION_A, replaced: null },
     }));
     const vault = new MemoryVault({ 'Note.md': 'note', 'upload.bin': 'already queued upload', 'cold.pdf': '' });
-    const fixture = engineFixture({ idb, registry, vault, api });
+    const fixture = engineFixture({ idb, registry, vault, api, isMobile: true });
 
     await fixture.engine.startAll();
     expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
     await waitFor(() => vi.mocked(api.startUpload).mock.calls.length === 1, 'queued upload did not resume');
+    const store = fixture.stores.get(legacyName)!;
+    await waitForAsync(async () => (await store.transfers()).length === 0, 'resumed upload did not finish');
+    await (fixture.engine.runtime(ROOT_A) as unknown as { files: FileManager }).files.settled();
 
     expect(applied).toEqual([[{ op_id: OP_A, type: 'restore', node_id: NOTE_A, expected_revision: 1 }]]);
     expect(api.startUpload).toHaveBeenCalledWith(ROOT_A, expect.objectContaining({ node_id: FILE_A }));
     expect(api.downloadRange).not.toHaveBeenCalled();
+    expect((await store.fileStates()).find(({ nodeId }) => nodeId === PLACEHOLDER_A)?.status).toBe('placeholder');
     expect(applied.flat().some(({ type }) => type === 'create' || type === 'delete')).toBe(false);
-    expect(await fixture.stores.get(legacyName)!.updates(NOTE_A)).toHaveLength(1);
+    expect(await store.updates(NOTE_A)).toHaveLength(1);
   });
 
   it('two roots run independently', async () => {
@@ -286,6 +293,7 @@ interface FixtureOptions {
   vault: MemoryVault;
   api: SyncEngineApi;
   deleteStore?: (name: string) => Promise<void>;
+  isMobile?: boolean;
 }
 
 function engineFixture(options: FixtureOptions) {
@@ -320,6 +328,7 @@ function engineFixture(options: FixtureOptions) {
     },
     clock: new FakeClock(),
     createThumbnailRenderer: () => ({ render: async () => null }),
+    ...(options.isMobile === undefined ? {} : { isMobile: options.isMobile }),
   });
   engines.push(engine);
   return { engine, stores, deleted, feedSockets, docSockets };
