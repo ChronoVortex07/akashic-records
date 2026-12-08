@@ -213,6 +213,11 @@ export class RootRuntime {
     return this.binding?.userId ?? '';
   }
 
+  updateMetadata(name: string, ownerName: string): void {
+    if (this.binding === null) return;
+    this.binding = { ...this.binding, vaultName: name, ownerName };
+  }
+
   start(binding: Binding): Promise<void> {
     if (this.binding?.vaultId !== binding.vaultId || this.binding.userId !== binding.userId
       || this.binding.serviceUrl !== binding.serviceUrl) this.pendingDownloads.clear();
@@ -522,6 +527,24 @@ export class RootRuntime {
     const files = this.files;
     if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
     await files.downloadAll();
+  }
+
+  async forgetSubtree(path: string): Promise<void> {
+    const tree = this.tree;
+    if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
+    const node = [...tree.trackedNodes().values()].find((candidate) => candidate.path === path);
+    if (node === undefined) return;
+    await tree.forgetSubtree(node.id);
+    this.notifyNodes();
+    await this.refreshStatus();
+  }
+
+  async restoreRoot(): Promise<void> {
+    const tree = this.tree;
+    if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
+    await tree.relist();
+    this.notifyNodes();
+    await this.refreshStatus();
   }
 
   private retryPendingDownloads(): void {

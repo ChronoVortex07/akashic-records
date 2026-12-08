@@ -11,7 +11,7 @@ import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
 const ROW_NAMES = [
   'Service URL', 'Account', 'Enter sign-in code', 'Signed-in devices', 'Device name', 'Timeout', 'Test connection',
-  'Sync', 'People with access', 'Invitations', 'Storage', 'Attachments', 'Not synced', 'Notes needing attention',
+  'People with access', 'Invitations', 'Storage', 'Attachments', 'Not synced', 'Notes needing attention',
   'Mobile download threshold',
 ];
 
@@ -162,10 +162,7 @@ describe('settings tab', () => {
       ['FakeButton', 'Cancel'],
     ]);
     const byName = (name: string) => imperative.find((row) => row.name === name)!;
-    expect(byName('Sync').controls).toEqual([
-      ['FakeButton', 'Turn on sync…'],
-      ['FakeButton', 'Leave'],
-    ]);
+    expect(imperative.some((row) => row.name === 'Sync')).toBe(false);
     expect(byName('People with access').controls).toEqual([['FakeButton', 'Manage access']]);
     expect(byName('Invitations').controls).toEqual([]);
     expect(byName('Storage').controls).toEqual([]);
@@ -201,7 +198,7 @@ describe('settings tab', () => {
   it('releases the account subscription when Obsidian 1.13+ tears the rows down', () => {
     const { tab, listeners } = setup();
     const { cleanups } = renderDeclaratively(tab.getSettingDefinitions());
-    expect(listeners.size).toBe(10);
+    expect(listeners.size).toBe(9);
     for (const cleanup of cleanups) cleanup();
     expect(listeners.size).toBe(0);
   });
@@ -210,7 +207,7 @@ describe('settings tab', () => {
     const { tab, listeners } = setup();
     tab.display();
     tab.display();
-    expect(listeners.size).toBe(10);
+    expect(listeners.size).toBe(9);
     tab.hide();
     expect(listeners.size).toBe(0);
   });
@@ -310,7 +307,7 @@ describe('settings tab', () => {
     expect(plugin.signOut).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['editor', 'viewer'] as const)('hides share actions for a %s binding', (role) => {
+  it.each(['editor', 'viewer'] as const)('hides share actions and whole-vault binding for a %s root', (role) => {
     const session: SessionState = {
       kind: 'signed_in',
       user: { id: 'user-1', email: null, display_name: 'Alex', role: 'member' },
@@ -333,10 +330,8 @@ describe('settings tab', () => {
 
     const rows = renderDeclaratively(tab.getSettingDefinitions()).settings;
     const people = rows.find((row) => row.nameEl.text === 'People with access')!;
-    const sync = rows.find((row) => row.nameEl.text === 'Sync')!;
     expect(people.settingEl.cls).toContain('akashic-hidden');
-    expect(sync.descEl.textContent).toContain(`Research — shared by Owner · you are ${role}`);
-    expect(sync.controls).toContainEqual(expect.objectContaining({ label: 'Leave' }));
+    expect(rows.some((row) => row.nameEl.text === 'Sync')).toBe(false);
   });
 
   it('accepts and declines invitations, refreshes, and shows empty-vault instructions', async () => {
@@ -360,9 +355,7 @@ describe('settings tab', () => {
     await (invitationSettings[0]?.controls[0] as unknown as { handler: () => Promise<void> }).handler();
     expect(plugin.acceptInvitation).toHaveBeenCalledExactlyOnceWith('1'.repeat(32));
     expect(invitationRow.descEl.settings.find((row) => row.nameEl.text === 'Accepted vault accepted')
-      ?.descEl.textContent).toContain(
-      'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.',
-    );
+      ?.descEl.textContent).toBe('');
 
     invitationSettings = invitationRow.descEl.settings;
     const declined = invitationSettings.find((row) => row.nameEl.text === 'Owner two wants to share Two with you as viewer')!;
@@ -406,9 +399,7 @@ describe('settings tab', () => {
       }));
       if (answer === 'accepted') {
         expect(invitationRow.descEl.settings.find((row) => row.nameEl.text === 'Shared research accepted')
-          ?.descEl.textContent).toContain(
-          'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.',
-        );
+          ?.descEl.textContent).toBe('');
       }
       expect((Notice as unknown as { messages: string[] }).messages).toEqual([
         `The invitation was ${answer}, but the invitations list could not be refreshed. Try again.`,

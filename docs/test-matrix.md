@@ -5,6 +5,17 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 8 (2026-12-08): the required Make-local durability
+mutation was detected and restored. Calling the server-facing subtree forget
+before persisting the registry's local-item exclusion made the named regression
+observe no durable local item at the server-call boundary. The restored focused
+test passed; final full plugin and live gates are recorded in the Task 8 report.
+No mutation remains.
+
+| Task 8 mutation | Failing regression | Result |
+|---|---|---|
+| Call `forgetSubtree` before `addLocalItem` | `make local is durable before the server call` | 1 failed: the server-call mock observed `[]` instead of the durable `['Private']` local-item row |
+
 Milestone 3R-1 Task 7 fix round 2 (2026-12-08): the migrated-store lifecycle
 mutation was detected and restored. Permanently returning the cached legacy
 store and omitting root-stop invalidation made the same-session replacement

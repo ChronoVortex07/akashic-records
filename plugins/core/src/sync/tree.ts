@@ -273,6 +273,27 @@ export class TreeSync {
     await this.flush();
   }
 
+  /** Queues a server subtree delete while deliberately leaving the local disk untouched. */
+  async forgetSubtree(nodeId: string): Promise<void> {
+    await this.ensureReady();
+    const node = this.localNodes.get(nodeId);
+    if (node === undefined) return;
+    const queued = await this.store.queued();
+    if (!queued.some((operation) => operation.type === 'delete' && operation.node_id === nodeId)) {
+      await this.store.mutate({
+        enqueueOps: [{
+          op_id: newId(),
+          type: 'delete',
+          node_id: node.id,
+          expected_revision: node.revision,
+          retryCount: 0,
+          originPath: node.path,
+        }],
+      });
+    }
+    await this.flush();
+  }
+
   private async updatePreservedPaths(from: string, to: string | null): Promise<void> {
     const preserved = [...this.unsyncableByPath.values()].filter((record) => record.reason === 'preserved-local' &&
       (record.path === from || record.path.startsWith(`${from}/`)));

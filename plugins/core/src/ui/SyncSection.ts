@@ -161,8 +161,7 @@ function createInvitationsRow(host: SyncSectionHost): SyncSettingRow {
         setting.setDesc(invitations.length === 0 && accepted.size === 0 ? 'No invitations.' : desc);
         for (const vault of accepted.values()) {
           new Setting(setting.descEl)
-            .setName(`${vault.name} accepted`)
-            .setDesc('A shared vault opens only in an empty Obsidian vault. Create a new vault for it.');
+            .setName(`${vault.name} accepted`);
         }
         for (const invitation of invitations) {
           if (answered.has(invitation.id)) continue;

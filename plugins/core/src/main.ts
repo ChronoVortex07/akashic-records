@@ -17,6 +17,7 @@ import { SignInFlow } from './account/signin';
 import { ConnectionService, defaultClock, type ConnectionSnapshot } from './client/connection';
 import { NetworkError } from './client/transport';
 import { SyncApi, SyncApiError } from './sync/api';
+import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
@@ -31,6 +32,7 @@ import { detectOtherSync } from './sync/otherSync';
 import { classify } from './sync/paths';
 import { InvitationPoller } from './sync/invitations';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
+import { RootActions, createRootActionPrompt } from './sync/rootActions';
 import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
 import { isSharedBinding, openLocalStore, type Binding, type LocalStore } from './sync/store';
 import { createBrowserThumbnailRenderer } from './sync/thumbnailRenderer';
@@ -38,6 +40,7 @@ import { obsidianTransport } from './obsidianTransport';
 import { platformName, sanitizeSettings, type CoreSettings } from './settings';
 import { normalizeBaseUrl } from './client/url';
 import { BrowserContinuationModal } from './ui/BrowserContinuationModal';
+import { AddRootsModal } from './ui/AddRootsModal';
 import {
   BindModal,
   SHARED_SETUP_ROLE_CHANGED,
@@ -75,6 +78,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   connection: ConnectionService = new ConnectionService(obsidianTransport);
   sessions!: SessionManager;
   syncEngine: SyncEngine | null = null;
+  rootActions: RootActions | null = null;
   syncRegistry!: Registry;
   private syncStoreHandle: LocalStore | null = null;
   private syncStoreOpening: Promise<LocalStore> | null = null;
@@ -89,6 +93,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private offSession: (() => void) | null = null;
   private offSyncStatus: (() => void) | null = null;
   private offSyncNodes: (() => void) | null = null;
+  private accountSync: AccountSync | null = null;
   private invitationPoller: InvitationPoller | null = null;
   private invitationAccount: string | null = null;
   private invitationBinding: string | null = null;
@@ -214,6 +219,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.app.workspace.detachLeavesOfType('akashic-records-sync');
       void this.prepareSignIn();
       this.restartInvitationPolling();
+      void this.startAccountServices(this.syncGeneration);
     });
 
     this.registerDomEvent(activeDocument, 'visibilitychange', () => {
@@ -334,6 +340,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncStatus = null;
     this.offSyncNodes?.();
     this.offSyncNodes = null;
+    this.accountSync?.stop();
+    this.accountSync = null;
+    this.rootActions = null;
     this.pendingPlaceholderOpens.clear();
     for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
     this.explorerDecorations?.stop();
@@ -545,7 +554,10 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async acceptInvitation(id: string): Promise<VaultInfo> {
     this.requireSignedIn();
-    return (await this.createSyncApi().acceptInvitation(id)).vault;
+    const actions = this.rootActions;
+    if (actions === null) throw new Error('Sync is not ready');
+    const root = await actions.acceptInvitation(id);
+    return { id: root.rootId, name: root.name, role: root.role, ownerName: root.ownerName };
   }
 
   async declineInvitation(id: string): Promise<void> {
@@ -816,6 +828,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     const engine = this.syncEngine;
     if (engine === null) return;
     await engine.onResume().catch(() => undefined);
+    await this.accountSync?.catchUp().catch(() => undefined);
     if (this.syncEngine !== engine) return;
     const pending = [...this.pendingPlaceholderOpens.entries()];
     for (const [leaf, open] of pending) {
@@ -1218,6 +1231,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.offSyncStatus = null;
     this.offSyncNodes?.();
     this.offSyncNodes = null;
+    this.accountSync?.stop();
+    this.accountSync = null;
+    this.rootActions = null;
     this.editorSync.setEngine(null);
     this.syncEngine = null;
     this.pendingPlaceholderOpens.clear();
@@ -1234,6 +1250,13 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (previous !== null) await previous.stop();
     if (this.disposed || generation !== this.syncGeneration || state.kind !== 'signed_in') return;
 
+    const api = new SyncApi(
+      obsidianTransport,
+      this.sessions,
+      this.settings.serviceUrl,
+      this.settings.timeoutSeconds * 1_000,
+    );
+    const adapter = new ObsidianVaultAdapter(this.app);
     const engine = new SyncEngine({
       onRescueFolderReady: (path, nonce) => {
         if (this.syncEngine === engine) this.recordRescueFolder(path, nonce);
@@ -1250,12 +1273,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.restartInvitationPolling();
         this.notifySyncUi();
       },
-      api: new SyncApi(
-        obsidianTransport,
-        this.sessions,
-        this.settings.serviceUrl,
-        this.settings.timeoutSeconds * 1_000,
-      ),
+      api,
       registry: this.syncRegistry,
       openStore: (storeName) => storeName === `akashic-records-sync:${this.installId}`
         ? this.openSyncStore()
@@ -1263,7 +1281,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       deleteStore: deleteLocalStore,
       onStoreReleased: (storeName) => this.releaseSyncStore(storeName),
       legacyStoreName: `akashic-records-sync:${this.installId}`,
-      adapter: new ObsidianVaultAdapter(this.app),
+      adapter,
       serviceUrl: this.settings.serviceUrl,
       userId: state.user.id,
       deviceName: state.deviceName,
@@ -1272,7 +1290,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       openNotes: workspaceOpenNotes(this.app),
       mobileDownloadMb: () => this.settings.mobileDownloadMb,
     });
+    const actions = new RootActions({
+      engine,
+      registry: this.syncRegistry,
+      api,
+      prompt: createRootActionPrompt(this.app),
+    });
+    engine.setRootActions(actions);
     this.syncEngine = engine;
+    this.rootActions = actions;
     this.explorerDecorations?.setEngine(engine);
     this.offSyncStatus = engine.subscribe(() => {
       const status = engine.getStatus();
@@ -1325,6 +1351,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.offSyncNodes = null;
       this.editorSync.setEngine(null);
       this.syncEngine = null;
+      this.rootActions = null;
       this.explorerDecorations?.setEngine(null);
       await engine.stop();
       return;
@@ -1334,6 +1361,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       await engine.stop();
       return;
     }
+    if (this.workspaceReady) void this.startAccountServices(generation);
     if (
       binding !== null
       && binding.userId === state.user.id
@@ -1356,6 +1384,59 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.settings.serviceUrl,
       this.settings.timeoutSeconds * 1_000,
     );
+  }
+
+  private async startAccountServices(generation: number): Promise<void> {
+    const engine = this.syncEngine;
+    const actions = this.rootActions;
+    if (
+      !this.workspaceReady || this.disposed || generation !== this.syncGeneration
+      || engine === null || actions === null
+      || this.sessions.getState().kind !== 'signed_in'
+    ) return;
+    let accountSync = this.accountSync;
+    if (accountSync === null) {
+      const api = this.createSyncApi();
+      accountSync = new AccountSync(engine, this.syncRegistry, api, engine.accountFeedHub());
+      if (
+        this.disposed || generation !== this.syncGeneration
+        || this.syncEngine !== engine || this.rootActions !== actions
+      ) {
+        accountSync.stop();
+        return;
+      }
+      this.accountSync = accountSync;
+    }
+    const firstRootSelection = (await this.syncRegistry.roots()).length === 0;
+    if (!firstRootSelection) {
+      void accountSync.start().catch(() => undefined);
+      return;
+    }
+    try {
+      await accountSync.prime();
+    } catch {
+      void accountSync.start().catch(() => undefined);
+      return;
+    }
+    const roots = await this.createSyncApi().listRoots().catch(() => []);
+    if (
+      this.disposed || generation !== this.syncGeneration
+      || this.syncEngine !== engine || this.rootActions !== actions
+    ) return;
+    if (roots.length === 0) {
+      void accountSync.start().catch(() => undefined);
+      return;
+    }
+    const modal = new AddRootsModal(this.app, roots, {
+      addRoots: (rootIds) => actions.addRoots(rootIds),
+      setAutoAdd: (enabled) => this.syncRegistry.setAutoAdd(enabled),
+    });
+    this.trackSyncModal(modal, () => {
+      if (
+        !this.disposed && generation === this.syncGeneration
+        && this.syncEngine === engine && this.accountSync === accountSync
+      ) void accountSync.start().catch(() => undefined);
+    });
   }
 
   private canShareCurrentBinding(): boolean {

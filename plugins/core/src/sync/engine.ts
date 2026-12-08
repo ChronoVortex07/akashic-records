@@ -1,17 +1,20 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { nameKey } from '@akashic-records/sync-shared';
 import { Notice, Platform } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
-import type { BindingPlan, BindingProgress } from './binding';
+import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, routeChange } from './changeRouter';
 import { FeedHub } from './feedHub';
 import type { WebSocketLike } from './feed';
 import { PlacedRootAdapter } from './placedAdapter';
 import { PlacementIndex } from './placements';
-import type { Registry, RootRecord } from './registry';
+import { isAlwaysLocal, pathKey } from './paths';
+import type { Registry, RootRecord, RootState } from './registry';
+import type { RootInfo } from './rootsContract';
 import {
   RootRuntime,
   fileNoticeText,
@@ -78,6 +81,11 @@ interface HeldRoot {
   offAwareness: () => void;
 }
 
+export interface EngineRootActions {
+  onTopDeleted(rootId: string): Promise<void>;
+  placementMoved(rootId: string, to: string): Promise<void>;
+}
+
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
   private readonly api: SyncEngineApi;
@@ -109,7 +117,9 @@ export class SyncEngine {
   private readonly listeners = new Set<() => void>();
   private readonly nodeListeners = new Set<() => void>();
   private readonly awarenessListeners = new Set<(nodeId: string) => void>();
+  private readonly suppressDeletedRootEvents = new Set<string>();
   private index: PlacementIndex;
+  private rootActions: EngineRootActions | null = null;
   private hub: FeedHub | null = null;
   private hubServiceUrl: string | null = null;
   private offRevoked: (() => void) | null = null;
@@ -166,6 +176,7 @@ export class SyncEngine {
 
   async startRoot(record: RootRecord): Promise<void> {
     this.idleState = 'off';
+    await this.registry.putRoot(record);
     this.records.set(record.rootId, record);
     await this.refreshIndex();
     this.ensureVaultListener();
@@ -212,6 +223,137 @@ export class SyncEngine {
 
   runtime(rootId: string): RootRuntime | null {
     return this.held.get(rootId)?.runtime ?? null;
+  }
+
+  setRootActions(actions: EngineRootActions | null): void {
+    this.rootActions = actions;
+  }
+
+  rootRecord(rootId: string): RootRecord | null {
+    const record = this.records.get(rootId);
+    return record === undefined ? null : { ...record };
+  }
+
+  createRootRecord(root: RootInfo, path: string, state: RootState = 'active'): RootRecord {
+    const storePrefix = this.legacyStoreName ?? 'akashic-records-sync';
+    return {
+      rootId: root.id,
+      name: root.name,
+      kind: root.kind,
+      role: root.role,
+      ownerName: root.ownerName,
+      storeName: `${storePrefix}:${root.id}`,
+      path,
+      state,
+    };
+  }
+
+  async placementAvailable(path: string, rootId?: string): Promise<boolean> {
+    if ([...this.records.values()].some((record) => record.rootId !== rootId && pathKey(record.path) === pathKey(path))) {
+      return false;
+    }
+    const current = rootId === undefined ? undefined : this.records.get(rootId);
+    if (current !== undefined && pathKey(current.path) === pathKey(path)) return true;
+    if (path !== '') return !await this.adapter.pathExists(path);
+    const entries = await this.adapter.list();
+    return entries.every((entry) => isAlwaysLocal(entry.path, this.adapter.configDir) || this.index.resolve(entry.path) !== null);
+  }
+
+  async planRootBinding(record: RootRecord): Promise<BindingPlan> {
+    const candidate = new Map(this.records).set(record.rootId, record);
+    const index = await this.buildIndex(candidate);
+    const adapter = new PlacedRootAdapter(this.adapter, record, index);
+    const [local, server] = await Promise.all([
+      inventoryLocalNotes(adapter),
+      this.api.getTree(record.rootId),
+    ]);
+    return planBinding(local, server, adapter.configDir);
+  }
+
+  placeholderCount(rootId: string): number {
+    const files = this.held.get(rootId)?.runtime.getStatus().files;
+    if (files === undefined) return 0;
+    return new Set([...files.placeholders, ...files.incoming].map(({ path }) => path)).size;
+  }
+
+  async refreshPlacements(): Promise<void> {
+    await this.refreshIndex();
+  }
+
+  async forgetSubtree(rootId: string, rel: string): Promise<void> {
+    const runtime = this.held.get(rootId)?.runtime;
+    if (runtime === undefined) throw new Error('Root is not running');
+    await runtime.forgetSubtree(rel);
+  }
+
+  async restoreRoot(rootId: string): Promise<void> {
+    const runtime = this.held.get(rootId)?.runtime;
+    if (runtime === undefined) throw new Error('Root is not running');
+    await runtime.restoreRoot();
+  }
+
+  async updatePlacement(rootId: string, to: string, name?: string): Promise<void> {
+    const record = this.records.get(rootId);
+    if (record === undefined) throw new Error('Root is not held on this device');
+    const updated = { ...record, path: to, ...(name === undefined ? {} : { name }) };
+    await this.updateRootRecord(updated);
+  }
+
+  private async updateRootRecord(updated: RootRecord): Promise<void> {
+    const rootId = updated.rootId;
+    const candidate = new Map(this.records).set(rootId, updated);
+    const nextIndex = await this.buildIndex(candidate);
+    await this.registry.putRoot(updated);
+    this.records.set(rootId, updated);
+    const held = this.held.get(rootId);
+    if (held !== undefined) {
+      held.record = updated;
+      held.runtime.updateMetadata(updated.name, updated.ownerName);
+    }
+    this.index = nextIndex;
+  }
+
+  async moveRootLocally(rootId: string, to: string): Promise<boolean> {
+    const record = this.records.get(rootId);
+    if (record === undefined) return false;
+    if (pathKey(record.path) === pathKey(to)) {
+      if (record.path !== to) await this.updatePlacement(rootId, to);
+      return true;
+    }
+    if (!await this.placementAvailable(to, rootId)) return false;
+    // A folder placed at vault top has no disk entry that can be renamed. Keep its
+    // current local placement instead of flattening or collecting unrelated files.
+    if (record.kind === 'folder' && (record.path === '' || to === '')) return false;
+    this.receipts.record(record.path, to);
+    await this.adapter.rename(record.path, to);
+    await this.updatePlacement(rootId, to);
+    return true;
+  }
+
+  async updateRootFromAccount(root: RootInfo): Promise<void> {
+    const record = this.records.get(root.id);
+    if (record === undefined) return;
+    let path = record.path;
+    if (record.path !== '' && nameKey(fileName(record.path)) === nameKey(record.name)
+      && nameKey(record.name) !== nameKey(root.name)) {
+      const parent = parentPath(record.path);
+      const target = parent === '' ? root.name : `${parent}/${root.name}`;
+      if (await this.placementAvailable(target, root.id)) {
+        this.receipts.record(record.path, target);
+        await this.adapter.rename(record.path, target);
+        path = target;
+      }
+    }
+    const roleChanged = record.role !== root.role;
+    await this.updateRootRecord({
+      ...record,
+      path,
+      name: root.name,
+      kind: root.kind,
+      role: root.role,
+      ownerName: root.ownerName,
+    });
+    if (roleChanged) await this.held.get(root.id)?.runtime.checkAccess('feed');
   }
 
   rootForPath(vaultPath: string): RootRuntime | null {
@@ -320,6 +462,11 @@ export class SyncEngine {
     staleDocSocket?.disconnect();
     await Promise.allSettled([...this.held.values()].map(({ runtime }) => runtime.onResume()));
     staleDocSocket?.destroy();
+  }
+
+  accountFeedHub(): FeedHub {
+    if (this.serviceUrl === undefined) throw new Error('Sync service URL is not configured');
+    return this.ensureHub(this.serviceUrl);
   }
 
   getStatus(): SyncStatus { return this.status().aggregate; }
@@ -620,6 +767,7 @@ export class SyncEngine {
         }
       }
     } finally {
+      this.suppressDeletedRootEvents.clear();
       this.routingChanges = false;
     }
   }
@@ -627,26 +775,20 @@ export class SyncEngine {
   private async routeVaultChange(change: Parameters<typeof routeChange>[0]): Promise<void> {
     for (const routed of routeChange(change, this.index, this.receipts)) {
       if (routed.type === 'root' || routed.type === 'into') {
+        if (routed.change.type === 'delete' && this.suppressDeletedRootEvents.has(routed.rootId)) continue;
         void this.held.get(routed.rootId)?.runtime.handleChange(routed.change).catch(() => undefined);
       } else if (routed.type === 'moveBack') {
         this.receipts.record(routed.from, routed.to);
         await this.adapter.rename(routed.from, routed.to);
         new Notice(`Moved ‘${fileName(routed.to)}’ back to ‘${routed.rootName}’.`);
       } else if (routed.type === 'placement') {
-        const record = this.records.get(routed.rootId);
-        if (record !== undefined) {
-          const updated = { ...record, path: routed.to };
-          const candidate = new Map(this.records).set(routed.rootId, updated);
-          const nextIndex = await this.buildIndex(candidate);
-          await this.registry.putRoot(updated);
-          this.records.set(routed.rootId, updated);
-          const held = this.held.get(routed.rootId);
-          if (held !== undefined) held.record = updated;
-          this.index = nextIndex;
+        if (this.records.has(routed.rootId)) {
+          if (this.rootActions === null) await this.updatePlacement(routed.rootId, routed.to);
+          else await this.rootActions.placementMoved(routed.rootId, routed.to);
         }
       } else if (routed.type === 'topDeleted') {
-        const record = this.records.get(routed.rootId);
-        if (record?.role !== 'owner') await this.stopRootNow(routed.rootId, 'left');
+        this.suppressDeletedRootEvents.add(routed.rootId);
+        await this.rootActions?.onTopDeleted(routed.rootId);
       }
     }
   }
@@ -797,4 +939,9 @@ function serviceIdentity(serviceUrl: string): string {
 
 function fileName(path: string): string {
   return path.split('/').at(-1) ?? path;
+}
+
+function parentPath(path: string): string {
+  const slash = path.lastIndexOf('/');
+  return slash < 0 ? '' : path.slice(0, slash);
 }

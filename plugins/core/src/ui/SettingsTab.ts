@@ -76,7 +76,9 @@ export class AkashicSettingTab extends PluginSettingTab {
       this.deviceNameRow(),
       this.timeoutRow(),
       this.testConnectionRow(),
-      ...createSyncSettingRows(this.plugin),
+      // Whole-vault binding is no longer a user entry point. Task 10 moves the
+      // remaining per-root status rows into the Akashic panel.
+      ...createSyncSettingRows(this.plugin).filter(({ name }) => name !== 'Sync'),
       this.mobileDownloadRow(),
     ];
   }
