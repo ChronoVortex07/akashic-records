@@ -109,7 +109,12 @@ def _node(value: Any) -> NodeView:
 
 
 def _vault(value: Any) -> VaultInfo:
-    return VaultInfo(**asdict(value))
+    return VaultInfo(
+        id=value.id,
+        name=value.name,
+        role=value.role,
+        owner_name=value.owner_name,
+    )
 
 
 def _op_result(value: Any) -> OpResult:
@@ -263,15 +268,15 @@ def build_sync_router(
         body = await _json_body(
             request, _CREATE_VAULT, _fields(CreateVaultRequest)
         )
-        service = request.app.state.tree_service
+        service = request.app.state.root_service
         user_id = request.state.user.id
         try:
             vault, created = await run_in_threadpool(
-                service.create_vault,
+                service.create_legacy_root,
                 user_id,
                 request.state.device_session.id,
-                body.id,
-                body.name,
+                root_id=body.id,
+                name=body.name,
             )
         except NotVisible:
             raise _not_found() from None

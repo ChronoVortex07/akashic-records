@@ -5,6 +5,7 @@ from datetime import timedelta
 
 import pytest
 
+import knowledge_api.sync.roots as roots_module
 from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
@@ -26,6 +27,8 @@ ROOT_ID = "20" * 16
 OTHER_ROOT_ID = "21" * 16
 FILE_ROOT_ID = "22" * 16
 NODE_ID = "30" * 16
+VERSION_ID = "31" * 16
+VERSION_SHA256 = "ab" * 32
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,118 @@ def test_create_root_is_exactly_idempotent_and_file_roots_require_revision_6(
             "SELECT min_client_revision FROM vaults WHERE id = ?", (FILE_ROOT_ID,)
         ).fetchone()[0]
     assert minimum == 6
+
+
+def test_file_root_rename_keeps_node_identity_and_history_and_emits_node_upsert(
+    root_case: RootCase,
+) -> None:
+    root_case.roots.create_root(
+        OWNER_ID,
+        SESSION_ID,
+        root_id=FILE_ROOT_ID,
+        name="note.md",
+        kind="file",
+    )
+    root_case.tree.apply_ops(
+        OWNER_ID,
+        SESSION_ID,
+        FILE_ROOT_ID,
+        [TreeOp("32" * 16, "create", NODE_ID, name="note.md", kind="note")],
+    )
+    before_seq = root_case.tree.get_tree(OWNER_ID, FILE_ROOT_ID).seq
+    now = format_utc(root_case.clock.now())
+    with root_case.database.connect() as conn:
+        conn.execute(
+            "INSERT INTO blobs(sha256, size, created_at) VALUES (?, 7, ?)",
+            (VERSION_SHA256, now),
+        )
+        conn.execute(
+            """INSERT INTO versions
+               (id, node_id, created_at, kind, reason, author_user_id,
+                device_session_id, sha256, size)
+               VALUES (?, ?, ?, 'text', 'interval', ?, ?, ?, 7)""",
+            (
+                VERSION_ID,
+                NODE_ID,
+                now,
+                OWNER_ID,
+                SESSION_ID,
+                VERSION_SHA256,
+            ),
+        )
+        history_before = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT id, node_id, kind, reason, sha256, size FROM versions WHERE node_id = ?",
+                (NODE_ID,),
+            )
+        ]
+
+    renamed = root_case.roots.rename_root(
+        OWNER_ID,
+        FILE_ROOT_ID,
+        "renamed.md",
+    )
+
+    snapshot = root_case.tree.get_tree(OWNER_ID, FILE_ROOT_ID)
+    assert (renamed.id, renamed.name, renamed.kind) == (
+        FILE_ROOT_ID,
+        "renamed.md",
+        "file",
+    )
+    assert [
+        (node.id, node.name, node.revision) for node in snapshot.nodes
+    ] == [(NODE_ID, "renamed.md", 2)]
+    event, = root_case.tree.feed(OWNER_ID, FILE_ROOT_ID, before_seq).events
+    assert (event.kind, event.node_id, event.node.id, event.node.name) == (
+        "node.upsert",
+        NODE_ID,
+        NODE_ID,
+        "renamed.md",
+    )
+    with root_case.database.connect() as conn:
+        assert [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT id, node_id, kind, reason, sha256, size FROM versions WHERE node_id = ?",
+                (NODE_ID,),
+            )
+        ] == history_before
+
+
+def test_file_root_rename_rolls_back_root_and_node_if_feed_write_fails(
+    root_case: RootCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root_case.roots.create_root(
+        OWNER_ID,
+        SESSION_ID,
+        root_id=FILE_ROOT_ID,
+        name="note.md",
+        kind="file",
+    )
+    root_case.tree.apply_ops(
+        OWNER_ID,
+        SESSION_ID,
+        FILE_ROOT_ID,
+        [TreeOp("33" * 16, "create", NODE_ID, name="note.md", kind="note")],
+    )
+
+    def fail_feed_write(*_args) -> int:
+        raise RuntimeError("injected feed failure")
+
+    monkeypatch.setattr(roots_module, "write_event", fail_feed_write)
+    with pytest.raises(RuntimeError, match="injected feed failure"):
+        root_case.roots.rename_root(OWNER_ID, FILE_ROOT_ID, "renamed.md")
+
+    with root_case.database.connect() as conn:
+        assert conn.execute(
+            "SELECT name FROM vaults WHERE id = ?", (FILE_ROOT_ID,)
+        ).fetchone()[0] == "note.md"
+        assert tuple(conn.execute(
+            "SELECT id, name, revision FROM nodes WHERE vault_id = ?",
+            (FILE_ROOT_ID,),
+        ).fetchone()) == (NODE_ID, "note.md", 1)
 
 
 def test_list_roots_includes_direct_grants_but_not_trashed_or_suspended_owners(

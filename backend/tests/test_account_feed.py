@@ -168,6 +168,51 @@ def test_accept_adds_root_added_for_the_accepter_only(
     )
 
 
+@pytest.mark.parametrize(
+    "operation",
+    ["create", "decline", "withdraw", "expiry"],
+)
+def test_invitation_lifecycle_leaves_both_account_feeds_unchanged(
+    account_case: AccountCase,
+    operation: str,
+) -> None:
+    cursors = {
+        user_id: account_case.feed.page(user_id, after=0).cursor
+        for user_id in (OWNER_ID, MEMBER_ID)
+    }
+    publications = list(account_case.notifier.account)
+
+    account_case.shares.invite(
+        OWNER_ID,
+        SESSION_ID,
+        ROOT_ID,
+        "member@example.com",
+        "editor",
+    )
+    with account_case.database.connect() as conn:
+        invitation_id = conn.execute(
+            "SELECT id FROM vault_shares WHERE status = 'waiting'"
+        ).fetchone()[0]
+    if operation == "decline":
+        account_case.shares.decline(MEMBER_ID, SESSION_ID, invitation_id)
+    elif operation == "withdraw":
+        account_case.shares.withdraw(
+            OWNER_ID,
+            SESSION_ID,
+            ROOT_ID,
+            invitation_id,
+        )
+    elif operation == "expiry":
+        account_case.clock.advance(30 * 24 * 60 * 60)
+        assert account_case.shares.expire(account_case.clock.now()) == 1
+
+    for user_id in (OWNER_ID, MEMBER_ID):
+        page = account_case.feed.page(user_id, after=cursors[user_id])
+        assert page.cursor == cursors[user_id]
+        assert page.events == []
+    assert account_case.notifier.account == publications
+
+
 def test_role_change_emits_root_updated_with_the_new_role(
     account_case: AccountCase,
 ) -> None:

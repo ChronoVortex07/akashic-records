@@ -8,11 +8,19 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import knowledge_api.feed_mux as feed_mux
 from knowledge_api.clock import format_utc
+from knowledge_api.feed_ws import FeedSockets
 from knowledge_api.sync.models import TreeOp
 from tests.conftest import make_share
 from tests.test_api_v2 import _auth, _exchange, _user
-from tests.test_feed_ws import FeedCase, VAULT_ID, feed_case
+from tests.test_feed_ws import (
+    FeedCase,
+    VAULT_ID,
+    _protocols as _legacy_protocols,
+    _url as _legacy_url,
+    feed_case,
+)
 
 
 MUX_PROTOCOL = "akashic.feed.v2"
@@ -173,6 +181,29 @@ def test_session_kick_closes_the_socket(feed_case: FeedCase) -> None:
     assert caught.value.code == 4401
 
 
+def test_user_kick_closes_the_mux_socket(
+    feed_case: FeedCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(feed_mux, "HEARTBEAT_SECONDS", 0.01)
+    with feed_case.client.websocket_connect(
+        MUX_URL,
+        subprotocols=_protocols(feed_case.owner_token),
+    ) as websocket:
+        websocket.receive_json()
+        _subscribe(websocket, VAULT_ID)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            closed = executor.submit(
+                feed_case.app.feed_sockets.close_matching,
+                "user",
+                feed_case.owner_id,
+            )
+            with pytest.raises(WebSocketDisconnect) as caught:
+                websocket.receive_json()
+            closed.result(timeout=2)
+    assert caught.value.code == 4401
+
+
 def test_malformed_frame_closes_4400(feed_case: FeedCase) -> None:
     with feed_case.client.websocket_connect(
         MUX_URL,
@@ -180,6 +211,22 @@ def test_malformed_frame_closes_4400(feed_case: FeedCase) -> None:
     ) as websocket:
         websocket.receive_json()
         websocket.send_text("{")
+        with pytest.raises(WebSocketDisconnect) as caught:
+            websocket.receive_json()
+    assert caught.value.code == 4400
+
+
+@pytest.mark.parametrize("bad_type", [[], {}], ids=["list", "object"])
+def test_malformed_frame_type_field_closes_4400(
+    feed_case: FeedCase,
+    bad_type: object,
+) -> None:
+    with feed_case.client.websocket_connect(
+        MUX_URL,
+        subprotocols=_protocols(feed_case.owner_token),
+    ) as websocket:
+        websocket.receive_json()
+        websocket.send_json({"type": bad_type, "root_id": VAULT_ID})
         with pytest.raises(WebSocketDisconnect) as caught:
             websocket.receive_json()
     assert caught.value.code == 4400
@@ -209,6 +256,33 @@ def test_513th_subscription_is_denied(feed_case: FeedCase) -> None:
             "type": "denied",
             "root_id": root_ids[512],
         }
+        websocket.send_json({"type": "unsubscribe", "root_id": root_ids[0]})
+        assert _subscribe(websocket, root_ids[512]) == {
+            "type": "seq",
+            "root_id": root_ids[512],
+            "seq": 0,
+        }
+
+
+def test_legacy_and_mux_sockets_share_the_global_cap(
+    feed_case: FeedCase,
+) -> None:
+    sockets = FeedSockets(per_session_limit=4, global_limit=1)
+    feed_case.app.feed_sockets = sockets
+    feed_case.app.fastapi.state.feed_sockets = sockets
+
+    with feed_case.client.websocket_connect(
+        _legacy_url(),
+        subprotocols=_legacy_protocols(feed_case.owner_token),
+    ) as legacy:
+        assert legacy.receive_json()["type"] == "seq"
+        with feed_case.client.websocket_connect(
+            MUX_URL,
+            subprotocols=_protocols(feed_case.owner_token),
+        ) as mux:
+            with pytest.raises(WebSocketDisconnect) as caught:
+                mux.receive_json()
+        assert caught.value.code == 1013
 
 
 def test_subscribe_racing_a_removal_yields_denied_never_seq(

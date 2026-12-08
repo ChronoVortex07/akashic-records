@@ -51,6 +51,7 @@ def _command(message: dict[str, Any]) -> tuple[str, str] | None:
     if (
         not isinstance(value, dict)
         or set(value) != {"type", "root_id"}
+        or not isinstance(value.get("type"), str)
         or value.get("type") not in {"subscribe", "unsubscribe"}
         or not isinstance(value.get("root_id"), str)
         or _ID_RE.fullmatch(value["root_id"]) is None

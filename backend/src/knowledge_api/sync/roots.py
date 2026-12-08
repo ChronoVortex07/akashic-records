@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from datetime import timedelta
-from typing import cast
+from typing import Protocol, cast
 
 from knowledge_api.audit import AuditLog
 from knowledge_api.clock import Clock, format_utc
@@ -13,11 +13,16 @@ from knowledge_api.db import Database
 from knowledge_api.errors import ApiError, ErrorCode
 
 from .account_feed import AccountFeedCoordinator
+from .feed_store import write_event
 from .models import Root, RootKind
-from .names import validate_name
+from .names import name_key, validate_name
 from .policy import NotVisible, VaultRole, vault_role
 
 _ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+class RootFeedPublisher(Protocol):
+    def publish(self, root_id: str, seq: int) -> None: ...
 
 
 def require_root_revision(
@@ -44,10 +49,12 @@ class RootService:
         database: Database,
         clock: Clock,
         account_events: AccountFeedCoordinator | None = None,
+        root_notifier: RootFeedPublisher | None = None,
     ) -> None:
         self._db = database
         self._clock = clock
         self._account_events = account_events or AccountFeedCoordinator()
+        self._root_notifier = root_notifier
         self._audit = AuditLog(database, clock)
 
     def create_root(
@@ -58,6 +65,44 @@ class RootService:
         root_id: str,
         name: str,
         kind: RootKind,
+    ) -> tuple[Root, bool]:
+        return self._create_root(
+            user_id,
+            session_id,
+            root_id=root_id,
+            name=name,
+            kind=kind,
+            legacy_name_retry=False,
+        )
+
+    def create_legacy_root(
+        self,
+        user_id: str,
+        session_id: str,
+        *,
+        root_id: str,
+        name: str,
+    ) -> tuple[Root, bool]:
+        """Create a folder root while preserving legacy retry-name semantics."""
+
+        return self._create_root(
+            user_id,
+            session_id,
+            root_id=root_id,
+            name=name,
+            kind="folder",
+            legacy_name_retry=True,
+        )
+
+    def _create_root(
+        self,
+        user_id: str,
+        session_id: str,
+        *,
+        root_id: str,
+        name: str,
+        kind: RootKind,
+        legacy_name_retry: bool,
     ) -> tuple[Root, bool]:
         self._validate_root(root_id, name, kind)
         now = format_utc(self._clock.now())
@@ -75,8 +120,11 @@ class RootService:
             if existing is not None:
                 if (
                     existing["owner_id"] != user_id
-                    or existing["name"] != name
                     or existing["kind"] != kind
+                    or (
+                        not legacy_name_retry
+                        and existing["name"] != name
+                    )
                     or vault_role(conn, user_id, root_id) is not VaultRole.OWNER
                 ):
                     raise NotVisible()
@@ -133,6 +181,7 @@ class RootService:
             raise ValueError("invalid root name")
         now = format_utc(self._clock.now())
         notifications: list[tuple[str, int]] = []
+        root_feed_notification: tuple[str, int] | None = None
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             role = vault_role(conn, user_id, root_id)
@@ -146,6 +195,36 @@ class RootService:
             ).fetchone()
             if row is None:
                 raise NotVisible()
+            if row["kind"] == "file":
+                nodes = conn.execute(
+                    """SELECT id, kind FROM nodes
+                       WHERE vault_id = ? AND parent_id IS NULL
+                         AND deleted_at IS NULL
+                       ORDER BY id LIMIT 2""",
+                    (root_id,),
+                ).fetchall()
+                if len(nodes) != 1 or nodes[0]["kind"] not in ("note", "file"):
+                    raise RuntimeError(
+                        "file root must contain exactly one live file node"
+                    )
+                node_id = nodes[0]["id"]
+                conn.execute(
+                    """UPDATE nodes
+                       SET name = ?, name_key = ?, revision = revision + 1,
+                           updated_at = ?
+                       WHERE id = ? AND vault_id = ?""",
+                    (name, name_key(name), now, node_id, root_id),
+                )
+                root_feed_notification = (
+                    root_id,
+                    write_event(
+                        conn,
+                        root_id,
+                        node_id,
+                        "node.upsert",
+                        now,
+                    ),
+                )
             conn.execute(
                 "UPDATE vaults SET name = ?, updated_at = ? WHERE id = ?",
                 (name, now, root_id),
@@ -161,6 +240,8 @@ class RootService:
                 conn, "root.updated", root_id
             )
             result = Root(root_id, name, row["kind"], role, row["owner_name"])
+        if root_feed_notification is not None and self._root_notifier is not None:
+            self._root_notifier.publish(*root_feed_notification)
         self._account_events.publish_many(notifications)
         return result
 

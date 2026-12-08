@@ -447,6 +447,34 @@ def test_concurrent_vault_repeats_return_one_created_and_one_existing(
     }
 
 
+def test_legacy_create_vault_emits_exactly_one_root_added_event_across_retries(
+    sync_case: SyncCase,
+) -> None:
+    before = sync_case.app.account_feed.page(sync_case.owner_id, after=0).cursor
+
+    created = sync_case.client.post(
+        "/v2/vaults",
+        headers=sync_case.headers,
+        json={"id": NEW_VAULT_ID, "name": "Legacy root"},
+    )
+    repeated = sync_case.client.post(
+        "/v2/vaults",
+        headers=sync_case.headers,
+        json={"id": NEW_VAULT_ID, "name": "ignored on retry"},
+    )
+
+    assert (created.status_code, repeated.status_code) == (201, 200)
+    assert repeated.json() == created.json()
+    page = sync_case.app.account_feed.page(sync_case.owner_id, after=before)
+    assert [(event.kind, event.root_id) for event in page.events] == [
+        ("root.added", NEW_VAULT_ID)
+    ]
+    assert sync_case.app.account_feed.page(
+        sync_case.owner_id,
+        after=page.cursor,
+    ).events == []
+
+
 def test_create_vault_openapi_declares_created_and_idempotent_responses(
     sync_case: SyncCase,
 ) -> None:

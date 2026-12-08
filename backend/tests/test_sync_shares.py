@@ -13,6 +13,7 @@ from knowledge_api.sync.blobs import LocalBlobStore
 from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.maintenance import run_maintenance
 from knowledge_api.sync.policy import NotVisible, VaultRole
+from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.shares import INVITATION_TTL, ShareService
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import make_share
@@ -93,6 +94,33 @@ def test_invitation_expires_after_30_days(sharing, database, clock, tmp_path):
     with database.connect() as conn:
         assert conn.execute("SELECT status FROM vault_shares").fetchone()[0] == "expired"
         assert conn.execute("SELECT count(*) FROM audit_events WHERE action = 'share.expired'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("answer", ["accept", "decline"])
+def test_trashed_root_hides_and_refuses_invitation_until_restore(
+    sharing,
+    database,
+    clock,
+    answer,
+):
+    invite(sharing)
+    invitation_id = waiting_id(database)
+    roots = RootService(database, clock)
+
+    roots.trash_root(OWNER, SESSION, VAULT)
+    assert sharing.my_invitations(FRIEND) == []
+    with pytest.raises(NotVisible):
+        getattr(sharing, answer)(FRIEND, SESSION, invitation_id)
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM vault_shares WHERE id = ?", (invitation_id,)
+        ).fetchone()[0] == "waiting"
+
+    roots.restore_root(OWNER, SESSION, VAULT)
+    assert [item.id for item in sharing.my_invitations(FRIEND)] == [
+        invitation_id
+    ]
+    getattr(sharing, answer)(FRIEND, SESSION, invitation_id)
 
 
 @pytest.mark.parametrize("seconds_after_expiry", [-1, 0, 1])

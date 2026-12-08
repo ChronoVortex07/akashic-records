@@ -402,7 +402,7 @@ def create_app(
             app_clock,
             notifier,
         )
-        root_service = RootService(database, app_clock, account_events)
+        root_service = RootService(database, app_clock, account_events, notifier)
         placement_service = PlacementService(
             database,
             app_clock,

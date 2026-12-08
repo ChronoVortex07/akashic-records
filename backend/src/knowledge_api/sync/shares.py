@@ -28,6 +28,7 @@ _INVITATIONS = """SELECT s.*, v.name AS vault_name, owner.display_name AS owner_
                   JOIN users AS owner ON owner.id = v.owner_id
                   JOIN users AS inviter ON inviter.id = s.invited_by
                   WHERE recipient.id = ? AND recipient.status = 'active'
+                    AND v.deleted_at IS NULL
                     AND s.status = 'waiting' AND s.expires_at > ?"""
 
 
