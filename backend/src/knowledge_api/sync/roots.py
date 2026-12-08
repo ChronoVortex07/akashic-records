@@ -72,7 +72,7 @@ class RootService:
             root_id=root_id,
             name=name,
             kind=kind,
-            legacy_name_retry=False,
+            legacy_compatibility=False,
         )
 
     def create_legacy_root(
@@ -91,7 +91,7 @@ class RootService:
             root_id=root_id,
             name=name,
             kind="folder",
-            legacy_name_retry=True,
+            legacy_compatibility=True,
         )
 
     def _create_root(
@@ -102,9 +102,14 @@ class RootService:
         root_id: str,
         name: str,
         kind: RootKind,
-        legacy_name_retry: bool,
+        legacy_compatibility: bool,
     ) -> tuple[Root, bool]:
-        self._validate_root(root_id, name, kind)
+        self._validate_root(
+            root_id,
+            name,
+            kind,
+            enforce_name_rules=not legacy_compatibility,
+        )
         now = format_utc(self._clock.now())
         notification: tuple[str, int] | None = None
         with self._db.connect() as conn:
@@ -122,7 +127,7 @@ class RootService:
                     existing["owner_id"] != user_id
                     or existing["kind"] != kind
                     or (
-                        not legacy_name_retry
+                        not legacy_compatibility
                         and existing["name"] != name
                     )
                     or vault_role(conn, user_id, root_id) is not VaultRole.OWNER
@@ -335,10 +340,16 @@ class RootService:
         )
 
     @staticmethod
-    def _validate_root(root_id: str, name: str, kind: str) -> None:
+    def _validate_root(
+        root_id: str,
+        name: str,
+        kind: str,
+        *,
+        enforce_name_rules: bool = True,
+    ) -> None:
         if _ID_RE.fullmatch(root_id) is None:
             raise ValueError("root id must be 32 lowercase hexadecimal characters")
-        if validate_name(name) is not None:
+        if enforce_name_rules and validate_name(name) is not None:
             raise ValueError("invalid root name")
         if kind not in ("folder", "file"):
             raise ValueError("invalid root kind")
