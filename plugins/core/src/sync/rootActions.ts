@@ -73,6 +73,7 @@ export class RootActions {
   private retryTimer: unknown = null;
   private retryDelay = 1_000;
   private retryPromise: Promise<void> | null = null;
+  private readonly placementTails = new Map<string, Promise<void>>();
 
   constructor(deps: RootActionsDeps) {
     this.engine = deps.engine;
@@ -168,7 +169,7 @@ export class RootActions {
     }
     const pending = await this.engine.stagePlacement(rootId, to, renamed);
     try {
-      await this.syncPlacement(rootId, pending);
+      await this.queuePlacementSync(rootId, pending);
     } catch (error) {
       this.scheduleRetry();
       throw error;
@@ -229,8 +230,19 @@ export class RootActions {
     }
     for (const root of await this.registry.roots()) {
       if (root.pendingPlacement === undefined || this.engine.rootRecord(root.rootId) === null) continue;
-      await this.syncPlacement(root.rootId, root.pendingPlacement);
+      await this.queuePlacementSync(root.rootId, root.pendingPlacement);
     }
+  }
+
+  private queuePlacementSync(rootId: string, pending: PendingPlacement): Promise<void> {
+    const previous = this.placementTails.get(rootId) ?? Promise.resolve();
+    const result = previous.then(() => this.syncPlacement(rootId, pending));
+    const tail = result.then(() => undefined, () => undefined);
+    this.placementTails.set(rootId, tail);
+    void tail.then(() => {
+      if (this.placementTails.get(rootId) === tail) this.placementTails.delete(rootId);
+    });
+    return result;
   }
 
   private async syncPlacement(rootId: string, pending: PendingPlacement): Promise<void> {

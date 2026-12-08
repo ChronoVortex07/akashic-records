@@ -5,6 +5,17 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 8 fix round 3 (2026-12-08): both shutdown/placement
+mutations were detected and restored. Retaining the pending quiet-window batch
+made both engine-stop and sign-out regressions route the child delete. Bypassing
+the per-root remote lane sent placement B while A was still in flight in both
+the success and failure cases. No mutation remains.
+
+| Task 8 fix round 3 mutation | Failing regression | Result |
+|---|---|---|
+| Wake the quiet-window drain without clearing its pending batch | `engine stop discards a pending child-delete batch while its top still exists`; `sign-out discards a pending child-delete batch while its top still exists` | 2 failed: `RootRuntime.handleChange` received the child delete once in each shutdown path |
+| Send `placementMoved` directly instead of through the per-root lane | `serializes placement calls so the newest intent commits remotely last and clears pending last`; `sends a newer placement after the in-flight intent fails and never retries the superseded intent` | 2 failed: placement B was sent before placement A settled |
+
 Milestone 3R-1 Task 8 fix round 2 (2026-12-08): the required disk-state
 deletion mutation was detected and restored. Dropping the placement-top stat
 check made descendant callbacks without a top callback become an ordinary

@@ -1,8 +1,10 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { IDBFactory } from 'fake-indexeddb';
+import type { App, PluginManifest } from 'obsidian';
 import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import AkashicRecordsPlugin from '../src/main';
 import type { CapabilitiesV2 } from '../src/client/contract';
 import { AccountSync } from '../src/sync/accountSync';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
@@ -389,6 +391,46 @@ describe('SyncEngine multi-root core', () => {
     'child delete did not reach the root API');
   });
 
+  it('engine stop discards a pending child-delete batch while its top still exists', async () => {
+    const fixture = await twoRootFixture({ roleA: 'editor' });
+    await fixture.engine.startAll();
+    const handleChange = vi.spyOn(fixture.engine.runtime(ROOT_A)!, 'handleChange');
+
+    fixture.vault.emit({ type: 'delete', path: 'A/Note.md', kind: 'file' });
+    await tick();
+    await fixture.engine.stop();
+    fixture.clock.advance(250);
+    await tick();
+
+    expect(await fixture.vault.pathExists('A')).toBe(true);
+    expect(handleChange).not.toHaveBeenCalled();
+    expect(vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_A && operations.some(({ type }) => type === 'delete'))).toBe(false);
+  });
+
+  it('sign-out discards a pending child-delete batch while its top still exists', async () => {
+    const fixture = await twoRootFixture({ roleA: 'editor' });
+    await fixture.engine.startAll();
+    const handleChange = vi.spyOn(fixture.engine.runtime(ROOT_A)!, 'handleChange');
+    const plugin = new AkashicRecordsPlugin({} as App, { id: 'akashic-records' } as PluginManifest);
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      syncEngine: fixture.engine,
+      sessions: { signOut: async () => true },
+      signInFlow: { cancel: () => undefined },
+    });
+
+    fixture.vault.emit({ type: 'delete', path: 'A/Note.md', kind: 'file' });
+    await tick();
+    await plugin.signOut();
+    fixture.clock.advance(250);
+    await tick();
+
+    expect(await fixture.vault.pathExists('A')).toBe(true);
+    expect(handleChange).not.toHaveBeenCalled();
+    expect(vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_A && operations.some(({ type }) => type === 'delete'))).toBe(false);
+  });
+
   it('failed remote placement keeps routing at the moved path and retries across restart', async () => {
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
@@ -420,34 +462,95 @@ describe('SyncEngine multi-root core', () => {
     expect(first.api.renameRoot).toHaveBeenCalledWith(ROOT_A, 'C');
   });
 
-  it('a stale placement retry cannot clear a newer move intent', async () => {
+  it('serializes placement calls so the newest intent commits remotely last and clears pending last', async () => {
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
     const remoteA = deferred<void>();
     const remoteB = deferred<void>();
+    const renameA = deferred<void>();
+    let remotePath = 'A';
+    let remoteName = 'A';
     const action = actionFixture(fixture, async () => null);
     action.api.putPlacement.mockImplementation(async (_rootId, path) => {
-      if (path === 'C') return remoteA.promise;
-      if (path === 'D') return remoteB.promise;
+      if (path === 'C') {
+        await remoteA.promise;
+        remotePath = path;
+      } else if (path === 'D') {
+        await remoteB.promise;
+        remotePath = path;
+      }
+    });
+    action.api.renameRoot.mockImplementation(async (id, name) => {
+      if (name === 'C') await renameA.promise;
+      remoteName = name;
+      return { id, name, kind: 'folder', role: 'owner', ownerName: 'Me' };
     });
     fixture.engine.setRootActions(action.actions);
-    await fixture.engine.stagePlacement(ROOT_A, 'C', 'C');
 
-    const retryingA = action.actions.retryPending();
+    const movingToA = action.actions.placementMoved(ROOT_A, 'C');
     await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'C'));
     const movingToB = action.actions.placementMoved(ROOT_A, 'D');
-    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'D'));
+    await vi.waitFor(() => expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement)
+      .toMatchObject({ path: 'D' }));
+    expect(action.api.putPlacement).not.toHaveBeenCalledWith(ROOT_A, 'D');
 
     remoteA.resolve();
-    await retryingA;
+    await vi.waitFor(() => expect(action.api.renameRoot).toHaveBeenCalledWith(ROOT_A, 'C'));
+    expect(action.api.putPlacement).not.toHaveBeenCalledWith(ROOT_A, 'D');
     expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toMatchObject({ path: 'D', name: 'D' });
+    renameA.resolve();
+    await movingToA;
+    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'D'));
+    expect(remotePath).toBe('C');
+    expect(remoteName).toBe('C');
 
     remoteB.resolve();
     await movingToB;
-    expect(action.api.putPlacement.mock.calls).toEqual(expect.arrayContaining([
+    expect(action.api.putPlacement.mock.calls).toEqual([
       [ROOT_A, 'C'],
       [ROOT_A, 'D'],
-    ]));
+    ]);
+    expect(remotePath).toBe('D');
+    expect(remoteName).toBe('D');
+    expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+  });
+
+  it('sends a newer placement after the in-flight intent fails and never retries the superseded intent', async () => {
+    const fixture = await twoRootFixture({ roleA: 'editor' });
+    await fixture.engine.startAll();
+    const remoteA = deferred<void>();
+    const remoteB = deferred<void>();
+    let remotePath = 'A';
+    const action = actionFixture(fixture, async () => null);
+    action.api.putPlacement.mockImplementation(async (_rootId, path) => {
+      if (path === 'C') await remoteA.promise;
+      else if (path === 'D') {
+        await remoteB.promise;
+        remotePath = path;
+      }
+    });
+    fixture.engine.setRootActions(action.actions);
+
+    const movingToA = action.actions.placementMoved(ROOT_A, 'C');
+    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'C'));
+    const movingToB = action.actions.placementMoved(ROOT_A, 'D');
+    await vi.waitFor(() => expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement)
+      .toMatchObject({ path: 'D' }));
+    expect(action.api.putPlacement).not.toHaveBeenCalledWith(ROOT_A, 'D');
+
+    remoteA.reject(new Error('A failed'));
+    await expect(movingToA).rejects.toThrow('A failed');
+    await vi.waitFor(() => expect(action.api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'D'));
+    expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toMatchObject({ path: 'D' });
+
+    remoteB.resolve();
+    await movingToB;
+    await action.actions.retryPending();
+    expect(action.api.putPlacement.mock.calls).toEqual([
+      [ROOT_A, 'C'],
+      [ROOT_A, 'D'],
+    ]);
+    expect(remotePath).toBe('D');
     expect(fixture.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
   });
 

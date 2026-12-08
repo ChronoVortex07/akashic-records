@@ -468,7 +468,7 @@ export class SyncEngine {
     this.idleState = 'signed-out';
     this.offVault?.();
     this.offVault = null;
-    this.releaseDeleteQuietWindow();
+    this.discardDeleteQuietWindow();
     await this.changeTail;
     const held = [...this.held.values()];
     await Promise.allSettled(held.map(async (entry) => {
@@ -876,12 +876,14 @@ export class SyncEngine {
     }, DELETE_QUIET_WINDOW_MS);
   }
 
-  private releaseDeleteQuietWindow(): void {
+  private discardDeleteQuietWindow(): void {
+    const hasPendingDeleteBatch = this.deleteQuietPromise !== null;
     if (this.deleteQuietTimer !== null) this.clock.clearTimeout(this.deleteQuietTimer);
     this.deleteQuietTimer = null;
     const resolve = this.deleteQuietResolve;
     this.deleteQuietPromise = null;
     this.deleteQuietResolve = null;
+    if (hasPendingDeleteBatch) this.pendingChanges.length = 0;
     resolve?.();
   }
 
