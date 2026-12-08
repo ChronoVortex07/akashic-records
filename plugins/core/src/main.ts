@@ -603,11 +603,10 @@ export default class AkashicRecordsPlugin extends Plugin {
   openShareModalForRoot(rootId: string, generation = this.syncGeneration): void {
     const record = this.syncEngine?.rootRecord(rootId);
     const binding = this.syncBinding?.vaultId === rootId ? this.syncBinding : null;
-    const role = record?.role ?? binding?.role ?? (binding === null ? null : 'owner');
     const name = record?.name ?? binding?.vaultName;
     if (
-      this.disposed || generation !== this.syncGeneration || name === undefined
-      || (role !== 'owner' && role !== 'manager')
+      !this.rootContextCurrent(rootId, generation) || name === undefined
+      || !this.canShareRoot(rootId)
       || this.sessions.getState().kind !== 'signed_in' || this.activeShareModal !== null
     ) return;
     const modal = new ShareModal(
@@ -617,6 +616,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       name,
       generation,
       (context) => this.rootContextCurrent(context.rootId, context.generation),
+      (changedRootId, changedGeneration) => this.explorer?.peopleChanged(changedRootId, changedGeneration),
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;
@@ -754,7 +754,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     kind: 'note' | 'folder',
     generation: number,
   ): Promise<void> {
-    if (generation !== this.syncGeneration || this.rootMenuContext(parentPath) === null) return;
+    const context = generation === this.syncGeneration ? this.rootMenuContext(parentPath) : null;
+    if (context === null || context.role === 'viewer') return;
     const base = kind === 'note' ? 'Untitled' : 'New folder';
     const extension = kind === 'note' ? '.md' : '';
     let suffix = 1;
@@ -1701,7 +1702,10 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private showUpdateRequiredNotices(engine: SyncEngine, status: EngineStatus): void {
-    if (engine !== this.syncEngine || this.disposed) return;
+    if (
+      engine !== this.syncEngine || this.disposed
+      || this.syncEngineGeneration !== this.syncGeneration
+    ) return;
     for (const [rootId, rootStatus] of status.roots) {
       if (rootStatus.lastError !== 'Update Akashic Records' || this.updateRequiredNotices.has(rootId)) continue;
       const root = engine.rootRecord(rootId);
@@ -1780,8 +1784,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private canShareCurrentBinding(): boolean {
-    const role = this.syncBinding?.role ?? (this.syncBinding === null ? null : 'owner');
-    return role === 'owner' || role === 'manager';
+    return this.syncBinding !== null && this.canShareRoot(this.syncBinding.vaultId);
   }
 
   private canShareRoot(rootId: string): boolean {

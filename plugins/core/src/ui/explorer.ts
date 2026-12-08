@@ -1,7 +1,7 @@
 import { setIcon } from 'obsidian';
-import type { Awareness } from 'y-protocols/awareness';
 
 import type { FileSyncBadgeState, SyncEngine } from '../sync/engine';
+import { awarenessNames, roleRank, rootForPath } from './presenceProjection';
 import type { AkashicUiStateReader, OverallState, RootView } from './uiState';
 
 export interface ExplorerSyncSource {
@@ -30,14 +30,6 @@ const ICON_CLASS = 'akashic-explorer-icon';
 const BADGE_CLASS = 'akashic-explorer-badge';
 const ACTIONS_CLASS = 'akashic-explorer-actions';
 
-interface QueryRoot {
-  querySelectorAll<E extends Element = Element>(selector: string): NodeListOf<E>;
-}
-
-function queryAll<E extends Element = Element>(root: ParentNode, selector: string): NodeListOf<E> {
-  return (root as QueryRoot).querySelectorAll<E>(selector);
-}
-
 /** Public-DOM file-explorer integration. All lookups fail soft when Obsidian recycles markup. */
 export class Explorer {
   private engine: ExplorerSyncSource | null = null;
@@ -48,8 +40,7 @@ export class Explorer {
   private offAwareness: (() => void) | null = null;
   private readonly rowEvents = new Map<HTMLElement, { enter: () => void; leave: () => void }>();
   private readonly hovered = new Set<HTMLElement>();
-  private readonly people = new Map<string, number>();
-  private readonly peopleRequests = new Set<string>();
+  private readonly people = new Map<string, number | Promise<void>>();
   private readonly presence = new Map<string, readonly string[]>();
   private readonly presenceRequests = new Set<string>();
   private started = false;
@@ -64,8 +55,7 @@ export class Explorer {
     if (this.started) return;
     this.started = true;
     this.offState = this.state.subscribe(() => {
-      this.people.clear();
-      this.peopleRequests.clear();
+      this.prunePeople();
       this.refresh();
     });
     const Observer = this.document.defaultView?.MutationObserver;
@@ -89,7 +79,7 @@ export class Explorer {
     this.observer = null;
     this.offState?.();
     this.offState = null;
-    this.disconnectEngine();
+    this.detachEngine();
     this.engine = null;
     for (const [row, events] of this.rowEvents) {
       row.removeEventListener('mouseenter', events.enter);
@@ -98,10 +88,11 @@ export class Explorer {
     }
     this.rowEvents.clear();
     this.hovered.clear();
+    this.people.clear();
     const body = this.document.body;
     if (body !== null && body !== undefined) {
-      for (const node of queryAll(body, INJECTED_SELECTOR)) node.remove();
-      for (const row of queryAll<HTMLElement>(body, `.${ITEM_CLASS}`)) row.classList.remove(ITEM_CLASS);
+      for (const node of body.querySelectorAll(INJECTED_SELECTOR)) node.remove();
+      for (const row of body.querySelectorAll<HTMLElement>(`.${ITEM_CLASS}`)) row.classList.remove(ITEM_CLASS);
     }
   }
 
@@ -110,23 +101,30 @@ export class Explorer {
       this.refresh();
       return;
     }
-    this.disconnectEngine();
+    this.detachEngine();
     this.engine = engine;
     this.presence.clear();
     this.presenceRequests.clear();
     if (engine !== null) {
+      const refreshPresence = (): void => {
+        this.presence.clear();
+        this.presenceRequests.clear();
+        this.refresh();
+      };
       this.offStatus = engine.subscribe(() => this.refresh());
-      this.offNodes = engine.subscribeNodes(() => {
-        this.presence.clear();
-        this.presenceRequests.clear();
-        this.refresh();
-      });
-      this.offAwareness = engine.subscribeAwareness(() => {
-        this.presence.clear();
-        this.presenceRequests.clear();
-        this.refresh();
-      });
+      this.offNodes = engine.subscribeNodes(refreshPresence);
+      this.offAwareness = engine.subscribeAwareness(refreshPresence);
     }
+    this.refresh();
+  }
+
+  /** Invalidates only the root whose people or roles actually changed. */
+  peopleChanged(rootId: string, generation: number): void {
+    if (!this.started || generation !== this.state.generation) return;
+    const root = this.state.roots.find((candidate) => candidate.rootId === rootId);
+    if (root === undefined) return;
+    const key = this.peopleKey(root);
+    this.people.delete(key);
     this.refresh();
   }
 
@@ -134,7 +132,7 @@ export class Explorer {
     if (!this.started) return;
     const body = this.document.body;
     if (body === null || body === undefined) return;
-    for (const explorer of queryAll<HTMLElement>(body, EXPLORER_SELECTOR)) {
+    for (const explorer of body.querySelectorAll<HTMLElement>(EXPLORER_SELECTOR)) {
       this.renderSummary(explorer);
       for (const row of explorer.querySelectorAll<HTMLElement>(ROW_SELECTOR)) this.decorate(row);
     }
@@ -175,7 +173,7 @@ export class Explorer {
   }
 
   private decorate(row: HTMLElement): void {
-    this.ensureRowEvents(row);
+    this.bindRow(row);
     const path = row.dataset.path;
     const root = path === undefined ? null : rootForPath(this.state, path);
     if (path === undefined || root === null) {
@@ -187,8 +185,8 @@ export class Explorer {
     this.renderIcon(row, path, folder);
     if (folder && this.hovered.has(row)) this.renderActions(row, path, root);
     else this.renderBadge(row, path, root);
-    if (path === root.path) this.requestPeople(root);
-    this.requestPresence(path);
+    if (path === root.path) this.loadPeople(root);
+    this.loadPresence(path);
   }
 
   private renderIcon(row: HTMLElement, path: string, folder: boolean): void {
@@ -208,7 +206,7 @@ export class Explorer {
   private renderBadge(row: HTMLElement, path: string, root: RootView): void {
     row.querySelector(`:scope > .${ACTIONS_CLASS}`)?.remove();
     const view = this.badgeView(path, root);
-    const signature = JSON.stringify({ path, view });
+    const signature = JSON.stringify([path, view.icon, view.text, view.label, view.download]);
     const existing = row.querySelector<HTMLElement>(`:scope > .${BADGE_CLASS}`);
     if (existing?.dataset.state === signature) return;
     existing?.remove();
@@ -223,7 +221,7 @@ export class Explorer {
     setIcon(icon, view.icon);
     badge.append(icon);
     if (view.text !== '') badge.append(this.document.createTextNode(view.text));
-    if (view.download) this.makeDownloadButton(badge, path);
+    if (view.download) this.enableDownload(badge, path);
     row.append(badge);
   }
 
@@ -234,9 +232,10 @@ export class Explorer {
     if (present.length > 0) {
       return { icon: 'users', text: present.map(initial).join(''), label: `${present.join(', ')} here now`, download: false };
     }
-    if (root.role === 'viewer') return { icon: 'eye', text: 'view only', label: 'View only', download: false };
-    if (path === root.path && (this.people.get(root.rootId) ?? 0) > 1) {
-      const count = this.people.get(root.rootId)!;
+    if (roleRank(root.role) === 0) return { icon: 'eye', text: 'view only', label: 'View only', download: false };
+    const cached = this.people.get(this.peopleKey(root));
+    const count = typeof cached === 'number' ? cached : 0;
+    if (path === root.path && count > 1) {
       return { icon: 'users', text: String(count), label: `Shared with ${count} people`, download: false };
     }
     if (root.state === 'starting') {
@@ -247,7 +246,7 @@ export class Explorer {
 
   private renderActions(row: HTMLElement, path: string, root: RootView): void {
     row.querySelector(`:scope > .${BADGE_CLASS}`)?.remove();
-    const signature = `${path}:${root.rootId}:${this.state.generation}`;
+    const signature = `${path}:${root.rootId}:${root.role}:${this.state.generation}`;
     const existing = row.querySelector<HTMLElement>(`:scope > .${ACTIONS_CLASS}`);
     if (existing?.dataset.state === signature) return;
     existing?.remove();
@@ -256,38 +255,47 @@ export class Explorer {
     actions.dataset.state = signature;
     markInjected(actions);
     const generation = this.state.generation;
-    actions.append(
-      this.actionButton('New note', 'file-plus-2', (event) => {
+    const permission = roleRank(root.role);
+    const add = (
+      label: string,
+      icon: string,
+      minimum: number,
+      run: (event: MouseEvent) => void,
+    ): void => {
+      const button = this.document.createElement('button');
+      button.type = 'button';
+      button.className = 'clickable-icon akashic-explorer-action';
+      button.setAttribute('aria-label', label);
+      button.addEventListener('click', (event) => {
         event.stopPropagation();
-        void this.actions.newNote(path, generation);
-      }),
-      this.actionButton('New folder', 'folder-plus', (event) => {
-        event.stopPropagation();
-        void this.actions.newFolder(path, generation);
-      }),
-      this.actionButton('Share', 'share', (event) => {
-        event.stopPropagation();
-        this.actions.share(root.rootId, generation);
-      }),
-      this.actionButton('More', 'more-horizontal', (event) => {
-        event.stopPropagation();
-        this.actions.more(path, generation, event);
-      }),
-    );
+        if (this.liveRoot(path, root.rootId, generation, minimum)) run(event);
+      });
+      setIcon(button, icon);
+      actions.append(button);
+    };
+    if (permission >= 1) {
+      add('New note', 'file-plus-2', 1, () => { void this.actions.newNote(path, generation); });
+      add('New folder', 'folder-plus', 1, () => { void this.actions.newFolder(path, generation); });
+    }
+    if (permission >= 2) {
+      add('Share', 'share', 2, () => this.actions.share(root.rootId, generation));
+    }
+    add('More', 'more-horizontal', 0, (event) => this.actions.more(path, generation, event));
     row.append(actions);
   }
 
-  private actionButton(label: string, icon: string, click: (event: MouseEvent) => void): HTMLButtonElement {
-    const button = this.document.createElement('button');
-    button.type = 'button';
-    button.className = 'clickable-icon akashic-explorer-action';
-    button.setAttribute('aria-label', label);
-    button.addEventListener('click', click);
-    setIcon(button, icon);
-    return button;
+  private liveRoot(
+    path: string,
+    rootId: string,
+    generation: number,
+    minimum: number,
+  ): boolean {
+    if (generation !== this.state.generation) return false;
+    const root = rootForPath(this.state, path);
+    return root?.rootId === rootId && roleRank(root.role) >= minimum;
   }
 
-  private ensureRowEvents(row: HTMLElement): void {
+  private bindRow(row: HTMLElement): void {
     if (this.rowEvents.has(row)) return;
     const enter = (): void => {
       this.hovered.add(row);
@@ -307,18 +315,32 @@ export class Explorer {
     for (const node of row.querySelectorAll(`:scope > ${INJECTED_SELECTOR}`)) node.remove();
   }
 
-  private requestPeople(root: RootView): void {
-    if (this.people.has(root.rootId) || this.peopleRequests.has(root.rootId)) return;
-    const generation = this.state.generation;
-    this.peopleRequests.add(root.rootId);
-    void this.state.peopleFor(root.rootId).then((people) => {
-      if (!this.started || generation !== this.state.generation || !rootForId(this.state, root.rootId)) return;
-      this.people.set(root.rootId, people.length);
+  private loadPeople(root: RootView): void {
+    const key = this.peopleKey(root);
+    if (this.people.has(key)) return;
+    const request = this.state.peopleFor(root.rootId).then((people) => {
+      if (
+        !this.started || this.people.get(key) !== request
+        || !this.state.roots.some((current) => this.peopleKey(current) === key)
+      ) return;
+      this.people.set(key, people.length);
       this.refresh();
-    }).catch(() => undefined).finally(() => this.peopleRequests.delete(root.rootId));
+    }).catch(() => {
+      if (this.people.get(key) === request) this.people.delete(key);
+    });
+    this.people.set(key, request);
   }
 
-  private requestPresence(path: string): void {
+  private peopleKey(root: RootView): string {
+    return `${this.state.generation}:${root.rootId}:${root.role}`;
+  }
+
+  private prunePeople(): void {
+    const current = new Set(this.state.roots.map((root) => this.peopleKey(root)));
+    for (const key of this.people.keys()) if (!current.has(key)) this.people.delete(key);
+  }
+
+  private loadPresence(path: string): void {
     const engine = this.engine;
     if (engine === null || this.presence.has(path) || this.presenceRequests.has(path)) return;
     const generation = this.state.generation;
@@ -330,7 +352,7 @@ export class Explorer {
     }).catch(() => undefined).finally(() => this.presenceRequests.delete(path));
   }
 
-  private makeDownloadButton(badge: HTMLElement, path: string): void {
+  private enableDownload(badge: HTMLElement, path: string): void {
     badge.classList.add('clickable-icon');
     badge.setAttribute('role', 'button');
     badge.tabIndex = 0;
@@ -354,7 +376,7 @@ export class Explorer {
     await engine.downloadFile(nodeId).catch(() => undefined);
   }
 
-  private disconnectEngine(): void {
+  private detachEngine(): void {
     this.offStatus?.(); this.offStatus = null;
     this.offNodes?.(); this.offNodes = null;
     this.offAwareness?.(); this.offAwareness = null;
@@ -374,37 +396,11 @@ function syncBadgeView(state: FileSyncBadgeState): BadgeView {
     const down = state.detail.startsWith('Downloading');
     return { icon: down ? 'download' : 'upload', text: `${down ? '↓' : '↑'} ${percent}%`, label: state.detail, download: false };
   }
-  const values: Record<Exclude<FileSyncBadgeState['badge'], 'transferring' | 'arriving'>, { icon: string; download: boolean }> = {
-    'not-downloaded': { icon: 'cloud-download', download: true },
-    'waiting-for-storage': { icon: 'clock-3', download: false },
-    'too-large': { icon: 'file-warning', download: false },
-    'not-synced': { icon: 'cloud-off', download: false },
-    'needs-attention': { icon: 'circle-alert', download: false },
-  };
-  const value = values[state.badge];
-  return { ...value, text: '', label: state.detail };
-}
-
-function awarenessNames(awareness: Awareness | null): readonly string[] {
-  if (awareness === null) return [];
-  const names = new Set<string>();
-  for (const [clientId, state] of awareness.getStates()) {
-    if (clientId === awareness.clientID) continue;
-    const user: unknown = state.user;
-    if (typeof user !== 'object' || user === null) continue;
-    const name = (user as { name?: unknown }).name;
-    if (typeof name === 'string' && name !== '') names.add(name);
-  }
-  return [...names].sort((left, right) => left.localeCompare(right));
-}
-
-function rootForPath(state: AkashicUiStateReader, path: string): RootView | null {
-  const rootId = state.rootIdForPath(path);
-  return rootId === null ? null : state.roots.find((root) => root.rootId === rootId) ?? null;
-}
-
-function rootForId(state: AkashicUiStateReader, rootId: string): boolean {
-  return state.roots.some((root) => root.rootId === rootId);
+  const icon = state.badge === 'not-downloaded' ? 'cloud-download'
+    : state.badge === 'waiting-for-storage' ? 'clock-3'
+      : state.badge === 'too-large' ? 'file-warning'
+        : state.badge === 'not-synced' ? 'cloud-off' : 'circle-alert';
+  return { icon, text: '', label: state.detail, download: state.badge === 'not-downloaded' };
 }
 
 function progressPercent(done: number, total: number): number | null {

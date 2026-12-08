@@ -127,7 +127,7 @@ export class RootActions {
   }
 
   async makeLocal(rootId: string, rel: string): Promise<void> {
-    this.requiredRoot(rootId);
+    if (this.requiredRoot(rootId).role === 'viewer') return;
     const choice = await this.prompt({
       message: `Make ‘${fileName(rel)}’ local? It leaves your other devices and everyone it's shared with.`,
       actions: [
@@ -136,6 +136,7 @@ export class RootActions {
       ],
     });
     if (choice !== 'make-local') return;
+    if (this.requiredRoot(rootId).role === 'viewer') return;
 
     // This is the crash boundary: routing must become local before a delete can reach the server.
     await this.registry.addLocalItem(rootId, rel);
@@ -291,6 +292,7 @@ export class RootActions {
     if (root === null) throw new Error('Root is not held on this device');
     return root;
   }
+
 }
 
 export function createRootActionPrompt(app: App): RootActionPrompt {

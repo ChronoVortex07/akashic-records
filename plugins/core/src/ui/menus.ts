@@ -2,6 +2,7 @@ import { TFolder, type Menu, type MenuItem, type TAbstractFile } from 'obsidian'
 
 import type { DownloadMode } from '../sync/registry';
 import type { RootKind, RootRole } from '../sync/rootsContract';
+import { roleRank } from './presenceProjection';
 
 export interface MenuRootContext {
   rootId: string;
@@ -75,15 +76,19 @@ function addRootItems(
 ): void {
   const rootTop = context.rel === '';
   const folderMode = file instanceof TFolder || rootTop;
-  const canShare = context.role === 'owner' || context.role === 'manager';
+  const canShare = roleRank(context.role) >= 2;
   addSeparator(menu);
-  menu.addItem((item) => item
-    .setTitle('Share…')
-    .setIcon('share')
-    .setDisabled(!canShare)
-    .onClick(() => {
-      if (current(host, context) && canShare) host.share(context.rootId, context.generation);
-    }));
+  if (canShare) {
+    menu.addItem((item) => item
+      .setTitle('Share…')
+      .setIcon('share')
+      .onClick(() => {
+        const live = current(host, context);
+        if (live !== null && roleRank(live.role) >= 2) {
+          host.share(context.rootId, context.generation);
+        }
+      }));
+  }
 
   if (folderMode) {
     let notes: MenuItem | null = null;
@@ -144,12 +149,13 @@ function addRootItems(
           void host.stopSyncing(context.rootId, context.generation).catch(() => undefined);
         }
       }));
-  } else if (context.role !== 'viewer') {
+  } else if (roleRank(context.role) >= 1) {
     menu.addItem((item) => item
       .setTitle('Make local')
       .setIcon('unlink')
       .onClick(() => {
-        if (current(host, context)) {
+        const live = current(host, context);
+        if (live !== null && roleRank(live.role) >= 1) {
           void host.makeLocal(context.rootId, context.rel, context.generation).catch(() => undefined);
         }
       }));
@@ -184,7 +190,7 @@ async function markResolvedMode(
   const nodeId = await resolveFolderNode(path, context, host);
   if (nodeId === null) return;
   const mode = await host.resolvedMode(context.rootId, nodeId, context.generation).catch(() => null);
-  if (mode === null || !current(host, context)) return;
+  if (mode === null || current(host, context) === null) return;
   notes?.setChecked(mode === 'notes-downloaded');
   offline?.setChecked(mode === 'available-offline');
 }
@@ -194,7 +200,7 @@ async function resolveFolderNode(
   context: MenuRootContext,
   host: AkashicMenuHost,
 ): Promise<string | null> {
-  if (context.rel === '') return current(host, context) ? '' : null;
+  if (context.rel === '') return current(host, context) === null ? null : '';
   return resolveNode(path, context, host);
 }
 
@@ -204,14 +210,14 @@ async function resolveNode(
   host: AkashicMenuHost,
 ): Promise<string | null> {
   const nodeId = await host.nodeIdForPath(path).catch(() => null);
-  return nodeId !== null && current(host, context) ? nodeId : null;
+  return nodeId !== null && current(host, context) !== null ? nodeId : null;
 }
 
-function current(host: AkashicMenuHost, context: MenuRootContext): boolean {
-  if (host.generation() !== context.generation) return false;
+function current(host: AkashicMenuHost, context: MenuRootContext): MenuRootContext | null {
+  if (host.generation() !== context.generation) return null;
   const currentContext = host.rootForPath(context.path);
   return currentContext !== null && currentContext.rootId === context.rootId
-    && currentContext.generation === context.generation;
+    && currentContext.generation === context.generation ? currentContext : null;
 }
 
 function addSeparator(menu: Menu): void {

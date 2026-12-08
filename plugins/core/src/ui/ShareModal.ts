@@ -29,6 +29,7 @@ export class ShareModal extends Modal {
     private readonly rootName: string,
     generation = 0,
     private readonly isContextCurrent: (context: { rootId: string; generation: number }) => boolean = () => true,
+    private readonly onPeopleChanged: (rootId: string, generation: number) => void = () => undefined,
   ) {
     super(app);
     this.context = { rootId, generation };
@@ -126,6 +127,7 @@ export class ShareModal extends Modal {
             generation,
             () => this.api.setRole(this.context.rootId, person.userId, value),
             `${person.displayName} is now ${withArticle(value)}.`,
+            true,
           );
         });
       });
@@ -134,6 +136,7 @@ export class ShareModal extends Modal {
           generation,
           () => this.api.removePerson(this.context.rootId, person.userId),
           `Removed ${person.displayName}.`,
+          true,
         )));
     }
 
@@ -157,7 +160,12 @@ export class ShareModal extends Modal {
    * Runs one sharing change at a time. Every control is disabled from the moment it starts
    * until the people list has been reloaded, and the outcome is shown in the modal.
    */
-  private async act(generation: number, action: () => Promise<unknown>, done: string): Promise<void> {
+  private async act(
+    generation: number,
+    action: () => Promise<unknown>,
+    done: string,
+    peopleChanged = false,
+  ): Promise<void> {
     if (!this.current(generation) || this.view === null) return;
     if (this.busy) {
       // Controls are disabled while busy; a stale control is told rather than silently ignored.
@@ -179,6 +187,7 @@ export class ShareModal extends Modal {
         return;
       }
       if (!this.current(generation)) return;
+      if (peopleChanged) this.onPeopleChanged(this.context.rootId, this.context.generation);
       const loaded = await this.load(generation);
       if (!this.current(generation)) return;
       this.status = done;

@@ -5,6 +5,29 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 11 fix round 1 (2026-12-08): restored the complete
+explorer-decoration seam suite, added live-role gates at render, click and
+host/action boundaries, scoped people caching by account generation and root,
+guarded old-engine notices, shared the presence/root projection, and covered a
+cross-root move-back with exactly one notice. History and Trash now have direct
+stale-generation response controls. The exact focused command passed 147/147.
+The plugin gate passed 1,440 tests with 43 live tests skipped; lint, types,
+builds, package and release checks passed. The live gate passed 43/43 with
+health, fixed-string canary and token-material checks clean. All three required
+mutations were detected, restored, and followed by the green gates; no mutation
+remains. Evidence: `.claude/spool/1492-scripts-plugin-sh-filter-akashic-records.log`,
+`.claude/spool/1493-scripts-plugin-sh-filter-akashic-records.log`, and
+`.claude/spool/1494-scripts-plugin-sh-filter-akashic-records.log` (mutations),
+`.claude/spool/1519-scripts-plugin-sh-filter-akashic-records.log` (final
+focused), `.claude/spool/1520-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1521-scripts-e2e-sh.log` (live gate).
+
+| Task 11 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Drop the click-time live-role re-check for Make local | `rechecks the live role after the menu opens` | 1 failed, 6 skipped: the downgraded viewer invoked Make local once |
+| Skip History's post-response generation gate | `drops a version list response after its captured root generation changes` | 1 failed, 6 skipped: two stale version settings rendered instead of none |
+| Skip Trash's post-response generation gate | `drops a trash response after its captured root generation changes` | 1 failed, 12 skipped: two stale trash settings rendered instead of none |
+
 Milestone 3R-1 Task 11 (2026-12-08): explorer, Markdown note-header,
 context-menu, modal-generation and notice behavior was added through public
 Obsidian seams. Three security mutations were detected and restored: allowing

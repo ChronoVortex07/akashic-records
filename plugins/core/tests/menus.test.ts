@@ -13,6 +13,7 @@ import {
 import { flush } from './helpers';
 
 const ROOT = 'a'.repeat(32);
+const OTHER_ROOT = 'b'.repeat(32);
 
 class TestMenuItem {
   title = '';
@@ -120,6 +121,39 @@ describe('Akashic context menus', () => {
     const viewerMenu = new TestMenu();
     addAkashicFileMenu(viewerMenu as never, folder('Physics/Read only'), host(context('Physics/Read only', 'viewer')));
     expect(viewerMenu.titles()).not.toContain('Make local');
+    expect(viewerMenu.titles()).not.toContain('Share…');
+
+    const editorMenu = new TestMenu();
+    addAkashicFileMenu(editorMenu as never, folder('Physics/Editable'), host(context('Physics/Editable', 'editor')));
+    expect(editorMenu.titles()).not.toContain('Share…');
+  });
+
+  it('rechecks the live role after the menu opens', () => {
+    let live = context('Physics/Labs', 'editor');
+    const menuHost = host(live);
+    menuHost.rootForPath = () => live;
+    const menu = new TestMenu();
+    addAkashicFileMenu(menu as never, folder('Physics/Labs'), menuHost);
+    expect(menu.titles()).toContain('Make local');
+
+    live = context('Physics/Labs', 'viewer');
+    menu.click('Make local');
+
+    expect(menuHost.makeLocal).not.toHaveBeenCalled();
+  });
+
+  it('rechecks sharing permission after the menu opens', () => {
+    let live = context('Physics/Labs', 'owner');
+    const menuHost = host(live);
+    menuHost.rootForPath = () => live;
+    const menu = new TestMenu();
+    addAkashicFileMenu(menu as never, folder('Physics/Labs'), menuHost);
+    expect(menu.titles()).toContain('Share…');
+
+    live = context('Physics/Labs', 'editor');
+    menu.click('Share…');
+
+    expect(menuHost.share).not.toHaveBeenCalled();
   });
 
   it('local Share makes the item Akashic before opening sharing', async () => {
@@ -173,6 +207,50 @@ describe('Akashic context menus', () => {
     });
 
     expect(rename).toHaveBeenCalledExactlyOnceWith('Local/Lecture.md', 'Physics/Lecture.md');
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Moved ‘Lecture.md’ back to ‘Physics’.',
+    ]);
+  });
+
+  it('one notice when a move between Akashic roots is moved back', async () => {
+    const sourceRecord: RootRecord = {
+      rootId: ROOT,
+      name: 'Physics',
+      kind: 'folder',
+      role: 'owner',
+      ownerName: 'Alex',
+      storeName: `test:${ROOT}`,
+      path: 'Physics',
+      state: 'active',
+    };
+    const destinationRecord: RootRecord = {
+      ...sourceRecord,
+      rootId: OTHER_ROOT,
+      name: 'Research',
+      storeName: `test:${OTHER_ROOT}`,
+      path: 'Research',
+    };
+    const rename = vi.fn(async () => undefined);
+    const engine = Object.create(SyncEngine.prototype) as SyncEngine;
+    Object.assign(engine as unknown as Record<string, unknown>, {
+      index: new PlacementIndex([sourceRecord, destinationRecord], new Map(), '.obsidian'),
+      receipts: new MoveBackReceipts(),
+      adapter: { rename },
+      held: new Map(),
+      records: new Map([
+        [ROOT, sourceRecord],
+        [OTHER_ROOT, destinationRecord],
+      ]),
+      rootActions: null,
+    });
+
+    await (engine as unknown as {
+      routeVaultChange(change: unknown): Promise<void>;
+    }).routeVaultChange({
+      type: 'rename', oldPath: 'Physics/Lecture.md', path: 'Research/Lecture.md', kind: 'file',
+    });
+
+    expect(rename).toHaveBeenCalledExactlyOnceWith('Research/Lecture.md', 'Physics/Lecture.md');
     expect((Notice as unknown as { messages: string[] }).messages).toEqual([
       'Moved ‘Lecture.md’ back to ‘Physics’.',
     ]);

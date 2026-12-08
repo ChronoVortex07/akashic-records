@@ -3,7 +3,7 @@ import type { App } from 'obsidian';
 
 import type { TreeOp } from '../src/sync/contract';
 import { TrashModal, type TrashApi } from '../src/ui/TrashModal';
-import { flush } from './helpers';
+import { deferred, flush } from './helpers';
 import { FakeEl } from './stubs/obsidian';
 
 const ROOT_ID = '1'.repeat(32);
@@ -149,6 +149,39 @@ describe('trash modal', () => {
 
     expect(service.emptyTrash).not.toHaveBeenCalled();
     expect(content.textContent).toContain('Sync changed. Open trash again.');
+  });
+
+  it('drops a trash response after its captured root generation changes', async () => {
+    const service = api('owner');
+    const response = deferred<Awaited<ReturnType<TrashApi['listTrash']>>>();
+    service.listTrash = vi.fn(() => response.promise);
+    let generation = 12;
+    const modal = new TrashModal(
+      {} as App,
+      service,
+      ROOT_ID,
+      undefined,
+      () => true,
+      generation,
+      (context) => context.rootId === ROOT_ID && context.generation === generation,
+    );
+    modal.open();
+
+    generation++;
+    response.resolve({ entries: [{
+      node_id: NODE_ID,
+      name: 'Old account.md',
+      kind: 'note',
+      original_parent_id: null,
+      deleted_at: '2026-12-01T00:00:00Z',
+      purge_after: '2026-12-31T00:00:00Z',
+    }] });
+    await flush();
+
+    const content = modal.contentEl as unknown as FakeEl;
+    expect(service.listTrash).toHaveBeenCalledExactlyOnceWith(ROOT_ID);
+    expect(content.settings).toHaveLength(0);
+    expect(content.textContent).not.toContain('Old account.md');
   });
 });
 

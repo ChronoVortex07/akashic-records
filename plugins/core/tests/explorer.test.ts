@@ -2,7 +2,10 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { SyncEngine } from '../src/sync/engine';
+import { SyncEngine, type SyncStatus } from '../src/sync/engine';
+import { PlacementIndex } from '../src/sync/placements';
+import type { RootRecord } from '../src/sync/registry';
+import { RootRuntime } from '../src/sync/rootRuntime';
 import {
   Explorer,
   type ExplorerActions,
@@ -17,6 +20,7 @@ import type {
 } from '../src/ui/uiState';
 import type { Invitation, Person } from '../src/sync/contract';
 import type { TransferView } from '../src/sync/transferLane';
+import { flush } from './helpers';
 
 const ROOT = 'a'.repeat(32);
 
@@ -72,13 +76,14 @@ function explorer(...rows: HTMLElement[]): HTMLElement {
 
 function source(
   badges: Map<string, ReturnType<SyncEngine['badgeFor']>> = new Map(),
-): ExplorerSyncSource & { emitStatus(): void; emitNodes(): void } {
+  downloadFile = vi.fn(async () => undefined),
+): ExplorerSyncSource & { emitStatus(): void; emitNodes(): void; downloadFile: typeof downloadFile } {
   let status: () => void = () => undefined;
   let nodes: () => void = () => undefined;
   return {
     badgeFor: (path) => badges.get(path) ?? null,
     nodeIdForPath: async (path) => `node:${path}`,
-    downloadFile: vi.fn(async () => undefined),
+    downloadFile,
     awareness: () => null,
     subscribe: (listener) => {
       status = listener;
@@ -105,6 +110,74 @@ function actions(): ExplorerActions {
 }
 
 describe('Akashic explorer', () => {
+  it.each([
+    ['not-downloaded', 'cloud-download', '', 'Not downloaded', undefined],
+    ['transferring', 'download', '↓ 42%', 'Downloading — 42%', 0.42],
+    ['arriving', 'upload', '↑ 40%', 'Uploading from Android phone — 40%', 0.4],
+    ['waiting-for-storage', 'clock-3', '', 'Waiting for storage', undefined],
+    ['too-large', 'file-warning', '', 'Too large to sync', undefined],
+    ['not-synced', 'cloud-off', '', 'Not synced', undefined],
+    ['needs-attention', 'circle-alert', '', 'Needs attention — Document access was revoked', undefined],
+  ] as const)('renders one accessible %s badge', (badge, icon, text, label, progress) => {
+    const fileRow = row(`Physics/${badge}.bin`);
+    explorer(fileRow);
+    const badges = new Map([[fileRow.dataset.path!, {
+      badge,
+      detail: label,
+      ...(progress === undefined ? {} : { progress }),
+    }]]);
+    const integration = new Explorer(document, new TestUiState(), actions());
+    integration.start();
+    integration.setEngine(source(badges));
+
+    const decoration = fileRow.querySelector<HTMLElement>('.akashic-explorer-badge');
+    expect(decoration?.querySelector<HTMLElement>('[data-icon]')?.dataset.icon).toBe(icon);
+    expect(decoration?.textContent).toBe(text);
+    expect(decoration?.getAttribute('aria-label')).toBe(label);
+    expect(fileRow.querySelectorAll('.akashic-explorer-badge')).toHaveLength(1);
+    integration.stop();
+  });
+
+  it.each([
+    ['transferring', -0.5, '↓ 0%'],
+    ['arriving', 1.5, '↑ 100%'],
+  ] as const)('normalizes %s progress before rendering', (badge, progress, text) => {
+    const path = `Physics/${badge}.bin`;
+    const fileRow = row(path);
+    explorer(fileRow);
+    const integration = new Explorer(document, new TestUiState(), actions());
+    integration.start();
+    integration.setEngine(source(new Map([[path, {
+      badge,
+      progress,
+      detail: badge === 'transferring' ? 'Downloading' : 'Uploading from phone',
+    }]])));
+
+    expect(fileRow.querySelector<HTMLElement>('.akashic-explorer-badge')?.textContent).toBe(text);
+    integration.stop();
+  });
+
+  it('downloads when the not-downloaded badge is clicked without opening the row', async () => {
+    const fileRow = row('Physics/manual.pdf');
+    explorer(fileRow);
+    const sync = source(new Map([['Physics/manual.pdf', {
+      badge: 'not-downloaded' as const,
+      detail: 'Not downloaded',
+    }]]));
+    const rowClick = vi.fn();
+    fileRow.addEventListener('click', rowClick);
+    const integration = new Explorer(document, new TestUiState(), actions());
+    integration.start();
+    integration.setEngine(sync);
+
+    fileRow.querySelector<HTMLElement>('.akashic-explorer-badge')?.click();
+    await vi.waitFor(() => expect(sync.downloadFile).toHaveBeenCalledOnce());
+
+    expect(sync.downloadFile).toHaveBeenCalledExactlyOnceWith('node:Physics/manual.pdf');
+    expect(rowClick).not.toHaveBeenCalled();
+    integration.stop();
+  });
+
   it('badge follows a reused explorer row', async () => {
     const fileRow = row('Physics/Before.pdf');
     explorer(fileRow);
@@ -126,6 +199,85 @@ describe('Akashic explorer', () => {
       expect(current?.dataset.path).toBe('Physics/After.pdf');
       expect(current?.textContent).toBe('↓ 42%');
     });
+    fileRow.querySelector<HTMLElement>('.akashic-explorer-badge')?.click();
+    expect(sync.downloadFile).not.toHaveBeenCalled();
+    integration.stop();
+  });
+
+  it('rebinds a reused downloadable row to its current path', async () => {
+    const fileRow = row('Physics/Before.pdf');
+    explorer(fileRow);
+    const notDownloaded = { badge: 'not-downloaded' as const, detail: 'Not downloaded' };
+    const sync = source(new Map([
+      ['Physics/Before.pdf', notDownloaded],
+      ['Physics/After.pdf', notDownloaded],
+    ]));
+    const integration = new Explorer(document, new TestUiState(), actions());
+    integration.start();
+    integration.setEngine(sync);
+    const previous = fileRow.querySelector('.akashic-explorer-badge');
+
+    fileRow.dataset.path = 'Physics/After.pdf';
+
+    await vi.waitFor(() => {
+      const current = fileRow.querySelector<HTMLElement>('.akashic-explorer-badge');
+      expect(current).not.toBe(previous);
+      expect(current?.dataset.path).toBe('Physics/After.pdf');
+    });
+    fileRow.querySelector<HTMLElement>('.akashic-explorer-badge')?.click();
+    await vi.waitFor(() => expect(sync.downloadFile).toHaveBeenCalledOnce());
+    expect(sync.downloadFile).toHaveBeenCalledExactlyOnceWith('node:Physics/After.pdf');
+    integration.stop();
+  });
+
+  it('follows a rename, clears a finished state, and reacts to both engine signals', () => {
+    const fileRow = row('Physics/Before.pdf');
+    explorer(fileRow);
+    const badges = new Map<string, ReturnType<SyncEngine['badgeFor']>>([
+      ['Physics/Before.pdf', { badge: 'not-downloaded', detail: 'Not downloaded' }],
+    ]);
+    const sync = source(badges);
+    const integration = new Explorer(document, new TestUiState(), actions());
+    integration.start();
+    integration.setEngine(sync);
+    expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Not downloaded');
+
+    badges.delete('Physics/Before.pdf');
+    badges.set('Physics/After.pdf', { badge: 'too-large', detail: 'Too large to sync' });
+    fileRow.dataset.path = 'Physics/After.pdf';
+    sync.emitNodes();
+    expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Too large to sync');
+
+    badges.clear();
+    sync.emitStatus();
+    expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Synced');
+    integration.stop();
+  });
+
+  it('decorates a row added by an explorer re-render', async () => {
+    const container = explorer();
+    const integration = new Explorer(document, new TestUiState(), actions());
+    integration.start();
+    integration.setEngine(source(new Map([['Physics/Late.pdf', {
+      badge: 'not-downloaded', detail: 'Not downloaded',
+    }]])));
+
+    const lateRow = row('Physics/Late.pdf');
+    container.append(lateRow);
+
+    await vi.waitFor(() => {
+      expect(lateRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label'))
+        .toBe('Not downloaded');
+    });
+    integration.stop();
+  });
+
+  it('does nothing when explorer markup is absent', () => {
+    document.body.replaceChildren(document.createElement('main'));
+    const integration = new Explorer(document, new TestUiState(), actions());
+    expect(() => integration.start()).not.toThrow();
+    expect(() => integration.setEngine(source())).not.toThrow();
+    expect(() => integration.refresh()).not.toThrow();
     integration.stop();
   });
 
@@ -166,6 +318,60 @@ describe('Akashic explorer', () => {
     integration.stop();
   });
 
+  it('renders hover actions from the live role and rechecks stale buttons', () => {
+    const folder = row('Physics', 'folder');
+    explorer(folder);
+    const state = new TestUiState();
+    const handlers = actions();
+    const integration = new Explorer(document, state, handlers);
+    integration.start();
+    integration.setEngine(source());
+    folder.dispatchEvent(new MouseEvent('mouseenter'));
+    const staleShare = folder.querySelector<HTMLButtonElement>('[aria-label="Share"]')!;
+
+    state.roots = [root('editor')];
+    state.emit();
+    expect([...folder.querySelectorAll<HTMLButtonElement>('.akashic-explorer-action')]
+      .map((button) => button.getAttribute('aria-label'))).toEqual(['New note', 'New folder', 'More']);
+    staleShare.click();
+    expect(handlers.share).not.toHaveBeenCalled();
+    const staleNewNote = folder.querySelector<HTMLButtonElement>('[aria-label="New note"]')!;
+
+    state.roots = [root('viewer')];
+    state.emit();
+    expect([...folder.querySelectorAll<HTMLButtonElement>('.akashic-explorer-action')]
+      .map((button) => button.getAttribute('aria-label'))).toEqual(['More']);
+    staleNewNote.click();
+    expect(handlers.newNote).not.toHaveBeenCalled();
+    integration.stop();
+  });
+
+  it('caches people per generation and root until that root role changes', async () => {
+    const folder = row('Physics', 'folder');
+    explorer(folder);
+    const state = new TestUiState();
+    state.people = [
+      { userId: '1', displayName: 'Alex', role: 'owner', email: null },
+      { userId: '2', displayName: 'Ana', role: 'editor', email: null },
+    ];
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const integration = new Explorer(document, state, actions());
+    integration.start();
+    await flush();
+    expect(peopleFor).toHaveBeenCalledOnce();
+
+    state.emit();
+    state.emit();
+    await flush();
+    expect(peopleFor).toHaveBeenCalledOnce();
+
+    state.roots = [root('manager')];
+    state.emit();
+    await flush();
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    integration.stop();
+  });
+
   it('unload removes every injected node', () => {
     const folder = row('Physics', 'folder');
     const file = row('Physics/Note.md');
@@ -180,5 +386,69 @@ describe('Akashic explorer', () => {
 
     expect(document.querySelectorAll('[data-akashic-explorer]')).toHaveLength(0);
     expect(document.querySelectorAll('.akashic-explorer-item')).toHaveLength(0);
+  });
+});
+
+describe('SyncEngine.badgeFor', () => {
+  it('maps each per-path status and normalizes transfer progress', () => {
+    const status: SyncStatus = {
+      state: 'error',
+      queued: 1,
+      notSynced: ['invalid?.pdf', 'huge.pdf'],
+      pendingDocumentUpdates: 0,
+      documentFailures: [{
+        nodeId: '1'.repeat(32), path: 'Note.md', kind: 'revoked', error: 'Document access was revoked',
+      }],
+      files: {
+        transfer: { path: 'moving.pdf', doneBytes: 142, totalBytes: 100, direction: 'down' },
+        queued: 1,
+        incoming: [],
+        placeholders: [{
+          nodeId: '2'.repeat(32), path: 'manual.pdf', size: 10,
+          versionId: '3'.repeat(32), sha256: 'a'.repeat(64),
+        }],
+        tooLarge: ['huge.pdf'],
+        storage: null,
+        quotaBlocked: { nodeId: '4'.repeat(32), path: 'waiting.pdf', owner: 'you' },
+        maxFileBytes: 100,
+      },
+      filesSummary: null,
+    };
+    const runtime = Object.create(RootRuntime.prototype) as RootRuntime;
+    Object.assign(runtime as unknown as {
+      status: SyncStatus;
+      incomingProgress: Map<string, never>;
+      clock: { now(): number };
+      tree: null;
+    }, {
+      status, incomingProgress: new Map(), clock: { now: () => 0 }, tree: null,
+    });
+    const rootId = 'f'.repeat(32);
+    const engine = Object.create(SyncEngine.prototype) as SyncEngine;
+    const record: RootRecord = {
+      rootId, name: 'Migrated', kind: 'folder', role: 'owner', ownerName: '',
+      storeName: 'legacy', path: '', state: 'active',
+    };
+    Object.assign(engine as unknown as {
+      index: PlacementIndex;
+      held: Map<string, { record: RootRecord; runtime: RootRuntime }>;
+    }, {
+      index: new PlacementIndex([record], new Map(), '.obsidian'),
+      held: new Map([[rootId, { record, runtime }]]),
+    });
+
+    expect(engine.badgeFor('manual.pdf')).toEqual({ badge: 'not-downloaded', detail: 'Not downloaded' });
+    expect(engine.badgeFor('moving.pdf')).toEqual({
+      badge: 'transferring', detail: 'Downloading — 100%', progress: 1,
+    });
+    expect(engine.badgeFor('waiting.pdf')).toEqual({
+      badge: 'waiting-for-storage', detail: 'Waiting for storage',
+    });
+    expect(engine.badgeFor('huge.pdf')).toEqual({ badge: 'too-large', detail: 'Too large to sync' });
+    expect(engine.badgeFor('invalid?.pdf')).toEqual({ badge: 'not-synced', detail: 'Not synced' });
+    expect(engine.badgeFor('Note.md')).toEqual({
+      badge: 'needs-attention', detail: 'Needs attention — Document access was revoked',
+    });
+    expect(engine.badgeFor('plain.pdf')).toBeNull();
   });
 });

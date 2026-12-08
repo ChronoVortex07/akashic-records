@@ -67,6 +67,21 @@ describe('RootActions', () => {
     expect(fixture.api.trashRoot).not.toHaveBeenCalled();
   });
 
+  it('make local rechecks write access after confirmation', async () => {
+    const selected = record();
+    const fixture = setup(selected);
+    fixture.prompt.mockImplementation(async () => {
+      selected.role = 'viewer';
+      return 'make-local';
+    });
+
+    await fixture.actions.makeLocal(ROOT, 'Private');
+
+    expect(fixture.prompt).toHaveBeenCalledOnce();
+    expect(fixture.engine.forgetSubtree).not.toHaveBeenCalled();
+    expect(fixture.order).toEqual([]);
+  });
+
   it('make local is durable before the server call', async () => {
     const fixture = setup();
     fixture.prompt.mockResolvedValue('make-local');

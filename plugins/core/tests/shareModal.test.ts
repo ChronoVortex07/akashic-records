@@ -191,6 +191,44 @@ describe('share modal', () => {
     expect(rows.find((row) => row.nameEl.text === 'Sam')?.controls).toHaveLength(2);
   });
 
+  it('reports a successful people-role change to the root-scoped cache', async () => {
+    const owner = { userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' };
+    let sam: {
+      userId: string;
+      displayName: string;
+      role: 'editor' | 'viewer';
+      email: string;
+    } = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor', email: 'sam@example.com' };
+    const api = {
+      people: vi.fn(async () => ({ people: [owner, sam], invitations: [] })),
+      invite: vi.fn(),
+      withdrawInvitation: vi.fn(),
+      setRole: vi.fn(async () => {
+        sam = { ...sam, role: 'viewer' };
+      }),
+      removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const changed = vi.fn();
+    const modal = new ShareModal(
+      {} as App,
+      api,
+      VAULT_ID,
+      'Research',
+      6,
+      () => true,
+      changed,
+    );
+    modal.open();
+    await flush();
+    const role = rowsOf(modal).find((row) => row.nameEl.text === 'Sam')
+      ?.controls[0] as unknown as { handler: (value: string) => Promise<void> };
+
+    await role.handler('viewer');
+
+    expect(api.setRole).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId, 'viewer');
+    expect(changed).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 6);
+  });
+
   it('offers Withdraw only on waiting invitations, and Withdraw withdraws that invitation', async () => {
     const waiting = {
       id: '3'.repeat(32), email: 'waiting@example.com', role: 'editor' as const, status: 'waiting' as const,

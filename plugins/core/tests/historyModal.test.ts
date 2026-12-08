@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import type { App } from 'obsidian';
 
 import { HistoryModal, type HistoryApi } from '../src/ui/HistoryModal';
-import { flush } from './helpers';
+import { deferred, flush } from './helpers';
 import { FakeEl } from './stubs/obsidian';
 
 const NODE_ID = '2'.repeat(32);
 const VERSION_ID = '3'.repeat(32);
+const ROOT_ID = '1'.repeat(32);
 
 describe('version history modal', () => {
   it('shows file versions with restore actions and no preview', async () => {
@@ -120,6 +121,43 @@ describe('version history modal', () => {
 
     expect(api.restoreVersion).not.toHaveBeenCalled();
     expect(selected?.descEl.textContent).toBe('Sync changed. Open version history again.');
+  });
+
+  it('drops a version list response after its captured root generation changes', async () => {
+    const response = deferred<Awaited<ReturnType<HistoryApi['listVersions']>>>();
+    const api: HistoryApi = {
+      listVersions: vi.fn(() => response.promise),
+      getVersion: vi.fn(async () => ({ text: '' })),
+      restoreVersion: vi.fn(async () => ({ restored: true as const })),
+    };
+    let generation = 8;
+    const modal = new HistoryModal(
+      {} as App,
+      api,
+      NODE_ID,
+      undefined,
+      () => true,
+      'note',
+      () => true,
+      { rootId: ROOT_ID, generation },
+      (context) => context.rootId === ROOT_ID && context.generation === generation,
+    );
+    modal.open();
+
+    generation++;
+    response.resolve({ versions: [{
+      id: VERSION_ID,
+      created_at: '2026-12-03T03:00:00Z',
+      reason: 'idle',
+      size: 5,
+      author_display_name: 'Old account',
+    }] });
+    await flush();
+
+    const content = modal.contentEl as unknown as FakeEl;
+    expect(api.listVersions).toHaveBeenCalledExactlyOnceWith(NODE_ID);
+    expect(content.settings).toHaveLength(0);
+    expect(content.textContent).not.toContain('Old account');
   });
 
   it('lets a viewer read note versions without a restore action', async () => {

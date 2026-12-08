@@ -1,7 +1,7 @@
 import { MarkdownView, setIcon, type EventRef, type Workspace } from 'obsidian';
-import type { Awareness } from 'y-protocols/awareness';
 
 import type { SyncEngine } from '../sync/engine';
+import { awarenessNames, roleRank, rootForPath } from './presenceProjection';
 import type { AkashicUiStateReader, RootView } from './uiState';
 
 export interface NoteHeaderSyncSource {
@@ -57,7 +57,7 @@ export class NoteHeader {
     this.refs = [];
     this.offState?.();
     this.offState = null;
-    this.disconnectEngine();
+    this.detachEngine();
     this.engine = null;
     for (const group of this.groups) group.remove();
     this.groups.clear();
@@ -70,22 +70,19 @@ export class NoteHeader {
       this.refresh();
       return;
     }
-    this.disconnectEngine();
+    this.detachEngine();
     this.engine = engine;
     this.names.clear();
     this.requests.clear();
     if (engine !== null) {
+      const refreshNames = (): void => {
+        this.names.clear();
+        this.requests.clear();
+        this.refresh();
+      };
       this.offStatus = engine.subscribe(() => this.refresh());
-      this.offNodes = engine.subscribeNodes(() => {
-        this.names.clear();
-        this.requests.clear();
-        this.refresh();
-      });
-      this.offAwareness = engine.subscribeAwareness(() => {
-        this.names.clear();
-        this.requests.clear();
-        this.refresh();
-      });
+      this.offNodes = engine.subscribeNodes(refreshNames);
+      this.offAwareness = engine.subscribeAwareness(refreshNames);
     }
     this.refresh();
   }
@@ -107,7 +104,7 @@ export class NoteHeader {
       const group = existing ?? this.createGroup(view.containerEl);
       current.add(group);
       this.render(group, path, root);
-      this.requestNames(path);
+      this.loadNames(path);
     });
     for (const group of this.groups) {
       if (!current.has(group)) group.remove();
@@ -127,8 +124,8 @@ export class NoteHeader {
   private render(group: HTMLElement, path: string, root: RootView): void {
     const badge = this.engine?.badgeFor(path) ?? null;
     const names = this.names.get(path) ?? [];
-    const label = badge?.detail ?? (root.role === 'viewer' ? 'View only' : rootStateLabel(root));
-    const signature = JSON.stringify({ path, rootId: root.rootId, role: root.role, label, names, generation: this.state.generation });
+    const label = badge?.detail ?? (roleRank(root.role) === 0 ? 'View only' : rootStateLabel(root));
+    const signature = JSON.stringify([path, root.rootId, root.role, label, names, this.state.generation]);
     if (group.dataset.state === signature) return;
     group.dataset.state = signature;
     group.replaceChildren();
@@ -161,7 +158,7 @@ export class NoteHeader {
     stateLabel.textContent = label;
     state.append(stateIcon, stateLabel);
     group.append(state);
-    if (root.role === 'owner' || root.role === 'manager') {
+    if (roleRank(root.role) >= 2) {
       const share = group.ownerDocument.createElement('button');
       share.type = 'button';
       share.className = 'mod-cta akashic-note-header-share';
@@ -178,7 +175,7 @@ export class NoteHeader {
     }
   }
 
-  private requestNames(path: string): void {
+  private loadNames(path: string): void {
     const engine = this.engine;
     if (engine === null || this.names.has(path) || this.requests.has(path)) return;
     const generation = this.state.generation;
@@ -190,29 +187,11 @@ export class NoteHeader {
     }).catch(() => undefined).finally(() => this.requests.delete(path));
   }
 
-  private disconnectEngine(): void {
+  private detachEngine(): void {
     this.offStatus?.(); this.offStatus = null;
     this.offNodes?.(); this.offNodes = null;
     this.offAwareness?.(); this.offAwareness = null;
   }
-}
-
-function awarenessNames(awareness: Awareness | null): readonly string[] {
-  if (awareness === null) return [];
-  const names = new Set<string>();
-  for (const [clientId, state] of awareness.getStates()) {
-    if (clientId === awareness.clientID) continue;
-    const user: unknown = state.user;
-    if (typeof user !== 'object' || user === null) continue;
-    const name = (user as { name?: unknown }).name;
-    if (typeof name === 'string' && name !== '') names.add(name);
-  }
-  return [...names].sort((left, right) => left.localeCompare(right));
-}
-
-function rootForPath(state: AkashicUiStateReader, path: string): RootView | null {
-  const rootId = state.rootIdForPath(path);
-  return rootId === null ? null : state.roots.find((root) => root.rootId === rootId) ?? null;
 }
 
 function rootStateLabel(root: RootView): string {

@@ -1654,6 +1654,63 @@ describe('plugin account wiring', () => {
     plugin.syncEngine = null;
   });
 
+  it('does not create an explorer item after the root becomes view only', async () => {
+    const { app, plugin } = setup();
+    await plugin.onload();
+    const generation = (plugin as unknown as { syncGeneration: number }).syncGeneration;
+    vi.spyOn(plugin as unknown as {
+      rootMenuContext(path: string): unknown;
+    }, 'rootMenuContext').mockReturnValue({
+      rootId: 'a'.repeat(32), rootPath: 'Physics', path: 'Physics', rel: '',
+      role: 'viewer', generation,
+    });
+    const createFolder = vi.spyOn(app.vault, 'createFolder');
+
+    await (plugin as unknown as {
+      createExplorerItem(path: string, kind: 'folder', generation: number): Promise<void>;
+    }).createExplorerItem('Physics', 'folder', generation);
+
+    expect(createFolder).not.toHaveBeenCalled();
+    plugin.onunload();
+  });
+
+  it('does not open Share from an engine outside the current account generation', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const generation = (plugin as unknown as { syncGeneration: number }).syncGeneration;
+    const rootId = 'a'.repeat(32);
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
+      kind: 'signed_in',
+      user: { ...USER, role: 'member' },
+      deviceSessionId: '1'.repeat(32),
+      deviceName: 'Linux desktop',
+    });
+    const engine = {
+      rootRecord: () => ({
+        rootId, name: 'Research', kind: 'folder', role: 'owner', ownerName: 'Alex',
+        storeName: `test:${rootId}`, path: 'Research', state: 'active',
+      }),
+      stop: vi.fn(async () => undefined),
+    } as unknown as SyncEngine;
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      syncEngine: engine,
+      syncEngineGeneration: generation - 1,
+    });
+    vi.spyOn(plugin as unknown as { createSyncApi(): unknown }, 'createSyncApi').mockReturnValue({
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(),
+      withdrawInvitation: vi.fn(),
+      setRole: vi.fn(),
+      removePerson: vi.fn(),
+    });
+
+    plugin.openShareModalForRoot(rootId, generation);
+
+    expect((plugin as unknown as { activeShareModal: Modal | null }).activeShareModal).toBeNull();
+    plugin.syncEngine = null;
+    plugin.onunload();
+  });
+
   it('the file menu offers the two local-item actions without consulting legacy tracking', async () => {
     const { plugin, workspaceHandlers } = setup();
     await plugin.onload();
@@ -1957,6 +2014,8 @@ describe('plugin account wiring', () => {
         storeName: `test:${rootId}`, path: 'Research', state: 'active' }),
     } as unknown as SyncEngine;
     plugin.syncEngine = engine;
+    (plugin as unknown as { syncEngineGeneration: number }).syncEngineGeneration =
+      (plugin as unknown as { syncGeneration: number }).syncGeneration;
     const show = (plugin as unknown as {
       showUpdateRequiredNotices(engine: SyncEngine, status: unknown): void;
     }).showUpdateRequiredNotices.bind(plugin);
@@ -1968,6 +2027,61 @@ describe('plugin account wiring', () => {
       'Update Akashic Records to open ‘Research’.',
     ]);
     plugin.syncEngine = null;
+  });
+
+  it('ignores an old engine update-required signal after the account generation changes', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const rootId = 'a'.repeat(32);
+    const syncStatus = {
+      state: 'error' as const,
+      queued: 0,
+      notSynced: [],
+      pendingDocumentUpdates: 0,
+      documentFailures: [],
+      files: {
+        transfer: null,
+        queued: 0,
+        placeholders: [],
+        incoming: [],
+        tooLarge: [],
+        storage: null,
+        quotaBlocked: null,
+        maxFileBytes: 268_435_456,
+      },
+      filesSummary: null,
+      lastError: 'Update Akashic Records',
+    };
+    const engine = {
+      rootRecord: () => ({ rootId, name: 'Old account root', kind: 'folder', role: 'owner', ownerName: 'Alex',
+        storeName: `test:${rootId}`, path: 'Research', state: 'active' }),
+    } as unknown as SyncEngine;
+    const fields = plugin as unknown as {
+      syncGeneration: number;
+      syncEngineGeneration: number;
+      updateRequiredNotices: Set<string>;
+      showUpdateRequiredNotices(engine: SyncEngine, status: unknown): void;
+    };
+    const generation = fields.syncGeneration;
+    plugin.syncEngine = engine;
+    fields.syncEngineGeneration = generation;
+    fields.showUpdateRequiredNotices(engine, {
+      aggregate: syncStatus,
+      roots: new Map([[rootId, syncStatus]]),
+    });
+
+    fields.syncGeneration++;
+    fields.updateRequiredNotices.clear();
+    fields.showUpdateRequiredNotices(engine, {
+      aggregate: syncStatus,
+      roots: new Map([[rootId, syncStatus]]),
+    });
+
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Update Akashic Records to open ‘Old account root’.',
+    ]);
+    plugin.syncEngine = null;
+    plugin.onunload();
   });
 
   it('closes the sync store only after the engine drain settles on unload', async () => {
