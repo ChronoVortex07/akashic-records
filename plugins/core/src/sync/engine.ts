@@ -8,12 +8,13 @@ import { defaultClock, type Clock } from '../client/connection';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, routeChange } from './changeRouter';
+import { DownloadModeController } from './downloadModes';
 import { FeedHub } from './feedHub';
 import type { WebSocketLike } from './feed';
 import { PlacedRootAdapter } from './placedAdapter';
 import { PlacementIndex } from './placements';
 import { isAlwaysLocal, pathKey } from './paths';
-import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
+import type { DownloadMode, PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { RootInfo } from './rootsContract';
 import {
   RootRuntime,
@@ -27,6 +28,7 @@ import {
 import type { Binding, LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import type { VaultAdapter } from './adapter';
+import { TransferLane, type TransferView } from './transferLane';
 
 export { fileNoticeText };
 export type {
@@ -114,6 +116,8 @@ export class SyncEngine {
   private readonly onAccessLost: (rescueFolder?: string) => void;
   private readonly onRescueFolderReady: (path: string, nonce: string) => void;
   private readonly byteBudget = new ByteBudget();
+  private readonly transferLane = new TransferLane();
+  private readonly downloadModes: DownloadModeController;
   private readonly receipts = new MoveBackReceipts();
   private readonly held = new Map<string, HeldRoot>();
   private readonly records = new Map<string, RootRecord>();
@@ -144,6 +148,8 @@ export class SyncEngine {
   constructor(deps: SyncEngineDeps) {
     this.api = deps.api;
     this.registry = deps.registry;
+    this.downloadModes = new DownloadModeController(this.registry,
+      (rootId) => this.held.get(rootId)?.runtime.downloadModeTarget() ?? null);
     this.openStore = deps.openStore;
     this.deleteStore = deps.deleteStore;
     this.onStoreReleased = deps.onStoreReleased ?? (() => undefined);
@@ -180,6 +186,18 @@ export class SyncEngine {
     this.emitStatus();
     if (active.length === 1 && starts[0]?.status === 'rejected') throw starts[0].reason;
   }
+
+  applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
+    return this.downloadModes.applyModeChange(rootId, folderNodeId, mode);
+  }
+
+  pauseTransfers(): void { this.transferLane.pause(); }
+
+  resumeTransfers(): void { this.transferLane.resume(); }
+
+  transfers(): TransferView[] { return this.transferLane.transfers(); }
+
+  subscribeTransfers(listener: () => void): () => void { return this.transferLane.subscribe(listener); }
 
   async startRoot(record: RootRecord): Promise<void> {
     this.idleState = 'off';
@@ -655,6 +673,8 @@ export class SyncEngine {
       ),
       feedHub: hub,
       byteBudget: this.byteBudget,
+      transferLane: this.transferLane,
+      registry: this.registry,
       docSocket: (url) => this.sharedDocSocket(url),
       deviceName: this.deviceName,
       deviceSessionId: this.deviceSessionId,

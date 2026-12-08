@@ -5,6 +5,18 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 9 (2026-12-08): the required download-mode disk-hash
+mutation was detected and restored. Removing the baseline hash comparison made
+the mode change replace a locally modified file with a placeholder. The
+restored focused suite passed 289/289; the final plugin and live gates passed;
+no mutation remains. Evidence: `.claude/spool/1349-scripts-plugin-sh-filter-akashic-records.log`
+(mutation), `.claude/spool/1357-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1358-scripts-e2e-sh.log` (live gate).
+
+| Task 9 mutation | Failing regression | Result |
+|---|---|---|
+| Skip the disk-hash comparison before replacing a synced file with a placeholder | `desktop folder switched to files-on-open turns synced files into placeholders and keeps a modified one` | 1 failed, 2 skipped: both the clean and modified node ids were replaced instead of only the clean node |
+
 Milestone 3R-1 Task 8 fix round 4 (2026-12-08): the N1 retry-snapshot
 mutation was detected and restored. Passing the sweep's saved placement into
 the per-root job instead of reading the registry at send time sent `Old` after

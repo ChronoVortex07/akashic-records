@@ -6,9 +6,12 @@ import type { LocalChange, VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
 import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { CommitResponse, FileContent, StartUploadResponse } from './contract';
+import { folderChain, type DownloadModeTarget, type PlaceholderBaseline } from './downloadModes';
 import { sha256Bytes } from './hash';
+import type { DownloadMode } from './registry';
 import type { RoleGate } from './roleGate';
 import type { FileState, LocalNode, LocalStore, Transfer } from './store';
+import { TransferLane, type TransferPriority, type TransferSignal } from './transferLane';
 
 const INITIAL_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 60_000;
@@ -59,6 +62,7 @@ export interface FileManagerDeps {
   checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   byteBudget: ByteBudget;
+  transferLane?: TransferLane;
   /** Live create admission only; bounded here because remote removal can await us. */
   localCreatesPending?: () => Promise<void> | null;
   api: FilesApi;
@@ -76,6 +80,8 @@ export interface FileManagerDeps {
   thumbnailSignal(node: LocalNode): void;
   vaultId: string;
   isMobile: boolean;
+  downloadMode?: (folderChain: string[]) => Promise<DownloadMode>;
+  isOpen?: (path: string) => boolean;
   downloadThreshold: () => number;
   maxFileBytes: () => number;
   pieceBytes: () => number;
@@ -116,7 +122,7 @@ class InterleavedReadDeferred extends Error {
 const perform: DownloadStep = (operation) => operation();
 
 /** Owns attachment bytes. TreeSync owns paths and forwards vault events to localChanged. */
-export class FileManager implements FileHooks {
+export class FileManager implements FileHooks, DownloadModeTarget {
   private readonly states = new Map<string, OwnedFileState>();
   private readonly placeholderLocations = new Set<string>();
   private readonly revokedOwners = new Set<string>();
@@ -126,10 +132,16 @@ export class FileManager implements FileHooks {
   private readonly uploads = new Map<string, Transfer>();
   private readonly announced = new Set<string>();
   private readonly jobs: Job[] = [];
+  private readonly jobPriorities = new Map<Job, TransferPriority>();
+  private readonly transferLane: TransferLane;
+  private readonly laneJobs = new Map<string, Promise<void>>();
+  private readonly jobErrors = new Map<string, unknown>();
   private readonly uploadFailures = new Map<string, number>();
   private readonly hooks: HookJob[] = [];
   private readonly placeholderDeletes = new Set<string>();
   private activeJob: Job | null = null;
+  private activeSignal: TransferSignal | null = null;
+  private transferActive = false;
   private downloadBufferHeld = false;
   // Scoped to hook servicing in the serial section, including recursive reconciliation.
   private interleavedReadLimit = Infinity;
@@ -153,6 +165,7 @@ export class FileManager implements FileHooks {
   private settleCreates: (() => void) | null = null;
 
   constructor(private readonly deps: FileManagerDeps) {
+    this.transferLane = deps.transferLane ?? new TransferLane();
     // TreeSync can advance a path without moving a file. Observe actual adapter
     // renames instead; this also works before start() and without a vault echo.
     const adapter = deps.adapter;
@@ -222,6 +235,52 @@ export class FileManager implements FileHooks {
     };
   }
 
+  nodes(): ReadonlyMap<string, LocalNode> { return this.deps.nodes(); }
+
+  fileStates(): Promise<FileState[]> { return this.deps.store.fileStates(); }
+
+  stat(path: string): Promise<{ size: number; mtime: number } | null> { return this.deps.adapter.stat(path); }
+
+  readBinary(path: string): Promise<Uint8Array> { return this.deps.adapter.readBinary(path); }
+
+  isOpen(path: string): boolean { return this.deps.isOpen?.(path) ?? false; }
+
+  queueDownload(nodeId: string): Promise<void> {
+    return this.run(async () => {
+      const node = this.node(nodeId);
+      if (node === null) return;
+      await this.queueDownloadInternal(node, true);
+      await this.drain();
+    });
+  }
+
+  replaceWithPlaceholder(nodeId: string, baseline: PlaceholderBaseline): Promise<void> {
+    return this.run(async () => {
+      const node = this.node(nodeId);
+      const state = node === null ? undefined : this.states.get(nodeId);
+      if (node === null || node.path !== baseline.path || state?.status !== 'synced' || state.pinned ||
+          state.sha256 !== baseline.sha256 || state.versionId !== baseline.versionId) return;
+      await this.saveState(remoteState(node, false));
+      const before = await this.deps.adapter.stat(node.path);
+      const data = before === null ? null : await this.deps.adapter.readBinary(node.path);
+      const after = await this.deps.adapter.stat(node.path);
+      if (before === null || data === null || after === null || !sameStat(before, baseline) ||
+          !sameStat(before, after) || data.length !== after.size || await sha256Bytes(data) !== baseline.sha256) {
+        await this.saveState(state);
+        return;
+      }
+      this.placeholderDeletes.add(node.path);
+      try {
+        await this.mutate(() => this.deps.adapter.deleteFile(node.path));
+      } catch (error: unknown) {
+        if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
+        await this.saveState(state);
+        throw error;
+      }
+      await this.materializePlaceholder(node);
+    });
+  }
+
   private observePlaceholderChange(change: LocalChange): void {
     if (change.type !== 'rename' && change.type !== 'delete') {
       this.deps.onStatus();
@@ -280,6 +339,7 @@ export class FileManager implements FileHooks {
 
   private persistOwnership(): void {
     // Do not await our serial queue from a rename: splitOccupied already runs in it.
+    if (this.transferActive) return;
     void this.run(() => this.saveOwnership()).catch(() => this.scheduleRetry());
   }
 
@@ -302,10 +362,10 @@ export class FileManager implements FileHooks {
       ? { ...state, status: 'placeholder-pending' } : state;
   }
 
-  start(): Promise<void> {
+  async start(waitForTransfers = true): Promise<void> {
     this.started = true;
     this.needsReconciliation = true;
-    return this.run(async () => {
+    await this.run(async () => {
       // A removed node is durable removal intent even if its hook was interrupted.
       for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
         if (!this.node(nodeId)) await this.forget(nodeId);
@@ -323,6 +383,7 @@ export class FileManager implements FileHooks {
       this.scheduleRetry();
       throw error;
     });
+    if (waitForTransfers) await this.waitForLaneJobs(undefined, false);
   }
 
   /** Read-only startup snapshot. Ownership still comes from the durable receipt;
@@ -362,6 +423,7 @@ export class FileManager implements FileHooks {
   /** Unbinding waits for already-started work before resolving receipts and clearing them. */
   async settled(): Promise<void> {
     await this.tail;
+    await this.waitForLaneJobs(undefined, false);
     await this.ownershipTail;
     await this.tail;
   }
@@ -416,6 +478,7 @@ export class FileManager implements FileHooks {
   }
 
   private async flushHooks(): Promise<void> {
+    if (this.transferActive) return;
     await this.serviceHooks();
     await this.drain();
   }
@@ -447,6 +510,7 @@ export class FileManager implements FileHooks {
   }
 
   private async serviceBetweenSteps(active: Job): Promise<void> {
+    this.activeSignal?.throwIfAborted();
     this.interleavedReadLimit = INTERLEAVED_READ_LIMIT;
     try {
       for (let index = 0; index < this.hooks.length && !this.disposed;) {
@@ -472,6 +536,7 @@ export class FileManager implements FileHooks {
     } finally {
       this.interleavedReadLimit = Infinity;
     }
+    this.activeSignal?.throwIfAborted();
   }
 
   private async forget(nodeId: string): Promise<void> {
@@ -502,33 +567,40 @@ export class FileManager implements FileHooks {
   async beforeRemoteRemoval(nodeId: string): Promise<void> {
     // Preservation is allowed before start(), but only for this node. Bound the attempts
     // so a refused or unreachable upload cannot retain the feed's shared queue forever.
+    let finished = false;
     await this.run(async () => {
       const node = this.node(nodeId);
-      if (!node) return;
-      if (await this.deleteEmptyPlaceholder(node)) return;
-      for (let attempt = this.uploadFailures.get(nodeId) ?? 0; attempt < 3 && !this.disposed; attempt++) {
-        try {
-          await this.reconcile(nodeId, false);
-          if (this.states.get(nodeId)?.status === 'too-large') break;
-          if (!this.uploads.has(nodeId)) {
-            if (await this.localBytesCommitted(nodeId)) return;
-            break;
-          }
-          if (this.quotaBlocked !== null) break;
-          await this.upload(nodeId);
-          if (!this.uploads.has(nodeId)) {
-            if (await this.localBytesCommitted(nodeId)) return;
-            break;
-          }
-        } catch (error: unknown) {
-          this.uploadFailures.set(nodeId, (this.uploadFailures.get(nodeId) ?? 0) + 1);
-          if (error instanceof SyncApiError && error.kind === 'quota_exceeded') {
-            this.parkQuota(node, error);
-            break;
-          }
-          if (error instanceof SyncApiError && error.kind === 'file_too_large') break;
+      if (!node || await this.deleteEmptyPlaceholder(node)) { finished = true; return; }
+      await this.reconcile(nodeId, false);
+    });
+    for (let attempt = this.uploadFailures.get(nodeId) ?? 0; !finished && attempt < 3 && !this.disposed; attempt++) {
+      let wait = false;
+      await this.run(async () => {
+        const node = this.node(nodeId);
+        if (node === null || this.states.get(nodeId)?.status === 'too-large' || this.quotaBlocked !== null) return;
+        if (!this.uploads.has(nodeId)) {
+          finished = await this.localBytesCommitted(nodeId);
+          return;
         }
+        this.clearRetry();
+        this.addJob(nodeId, 'up', 'demand');
+        await this.drain(new Set([nodeId]));
+        wait = true;
+      });
+      if (!wait) break;
+      try {
+        await this.waitForLaneJobs(new Set([`up:${nodeId}`]));
+        await this.run(async () => {
+          if (!this.uploads.has(nodeId)) finished = await this.localBytesCommitted(nodeId);
+        });
+      } catch (error: unknown) {
+        if (error instanceof SyncApiError && (error.kind === 'quota_exceeded' || error.kind === 'file_too_large')) break;
       }
+    }
+    await this.run(async () => {
+      if (finished) return;
+      const node = this.node(nodeId);
+      if (!node) return;
       if (this.disposed) return;
       if (await this.deps.adapter.stat(node.path) !== null) await this.split(node, true);
       // Retain Transfer until cancellation succeeds in the removal hook. Cleanup is
@@ -576,7 +648,7 @@ export class FileManager implements FileHooks {
   }
 
   private async downloadOrWait(nodeId: string, allowIncoming: boolean): Promise<'downloaded' | 'incoming'> {
-    let result: 'downloaded' | 'incoming' = 'downloaded';
+    if (this.disposed) return 'downloaded';
     await this.run(async () => {
       this.clearRetry();
       await this.pin(nodeId);
@@ -584,13 +656,17 @@ export class FileManager implements FileHooks {
       const node = this.node(nodeId);
       if (allowIncoming && node && contentOf(node) === null && node.incoming &&
           this.ownsPlaceholder(node) && !this.uploads.has(nodeId)) {
-        result = 'incoming';
         return;
       }
       await this.drain(new Set([nodeId]));
-      this.requireDownloaded(nodeId);
     });
-    return result;
+    if (this.disposed) return 'downloaded';
+    const current = this.node(nodeId);
+    if (allowIncoming && current && contentOf(current) === null && current.incoming &&
+        this.ownsPlaceholder(current) && !this.uploads.has(nodeId)) return 'incoming';
+    await this.waitForLaneJobs(new Set([`down:${nodeId}`, `up:${nodeId}`]));
+    await this.run(async () => { this.requireDownloaded(nodeId); });
+    return 'downloaded';
   }
 
   async openPlaceholder(nodeId: string): Promise<'downloaded' | 'incoming' | 'offline' | 'failed'> {
@@ -622,10 +698,11 @@ export class FileManager implements FileHooks {
     return this.placeholderDeletes.delete(path);
   }
 
-  downloadAll(): Promise<void> {
-    return this.run(async () => {
+  async downloadAll(): Promise<void> {
+    if (this.disposed) return;
+    const requested = new Set<string>();
+    await this.run(async () => {
       this.clearRetry();
-      const requested = new Set<string>();
       for (const node of this.deps.nodes().values()) {
         if (this.disposed) return;
         if (node.kind !== 'file' || contentOf(node) === null) continue;
@@ -634,6 +711,10 @@ export class FileManager implements FileHooks {
         await this.reconcile(node.id, true);
       }
       await this.drain(requested);
+    });
+    if (this.disposed) return;
+    await this.waitForLaneJobs(new Set([...requested].map((nodeId) => `down:${nodeId}`)));
+    await this.run(async () => {
       for (const nodeId of requested) this.requireDownloaded(nodeId);
     });
   }
@@ -675,8 +756,8 @@ export class FileManager implements FileHooks {
     };
   }
 
-  refreshStorage(): Promise<void> {
-    return this.run(async () => {
+  async refreshStorage(): Promise<void> {
+    await this.run(async () => {
       const info = await this.deps.api.storage();
       if (this.disposed) return;
       this.storageInfo = { usedBytes: info.used_bytes, quotaBytes: info.quota_bytes };
@@ -685,6 +766,7 @@ export class FileManager implements FileHooks {
       this.deps.onStatus();
       if (this.started) await this.drain();
     });
+    await this.waitForLaneJobs(undefined, false);
   }
 
   /** Serializes state changes with disk writes, including synchronous and delayed write echoes. */
@@ -810,7 +892,7 @@ export class FileManager implements FileHooks {
     if (this.deps.roleGate?.role() === 'viewer' && this.uploads.has(nodeId)) {
       if (await this.deps.adapter.pathExists(node.path)) await this.deps.roleGate.preserve(node.path);
       await this.deleteUpload(nodeId);
-      await this.queueDownload(node, true);
+      await this.queueDownloadInternal(node, true);
       return;
     }
     // The durable queue proves ownership of an unsent local file even before its first FileState.
@@ -828,7 +910,7 @@ export class FileManager implements FileHooks {
       await this.preserveDetachedPlaceholder(nodeId);
       this.placeholderOwners.delete(nodeId);
       if (state?.incoming && content === null && !node.incoming) { await this.forget(nodeId); return; }
-      if (remote) await this.queueDownload(node, true);
+      if (remote) await this.queueDownloadInternal(node, true);
       return;
     }
     if (!state || state.status === 'placeholder-pending') {
@@ -843,7 +925,7 @@ export class FileManager implements FileHooks {
           }
         }
         await this.split(node);
-        await this.queueDownload(node);
+        await this.queueDownloadInternal(node);
         return;
       }
     } else if (state.status === 'placeholder') {
@@ -854,21 +936,21 @@ export class FileManager implements FileHooks {
           else await this.reconcile(nodeId, remote);
           return;
         }
-        if (remote) await this.queueDownload(node);
+        if (remote) await this.queueDownloadInternal(node);
         return;
       }
     } else if ((state.versionId !== null || state.status === 'too-large') && sameStat(stat, state)) {
-      if (remote) await this.queueDownload(node);
+      if (remote) await this.queueDownloadInternal(node);
       return;
     }
     if (stat.size > this.maxBytes()) {
       if (this.deps.roleGate?.role() === 'viewer') {
         await this.deps.roleGate.preserve(node.path);
-        await this.queueDownload(node, true);
+        await this.queueDownloadInternal(node, true);
         return;
       }
       await this.markTooLarge(node, stat);
-      if (remote) await this.queueDownload(node);
+      if (remote) await this.queueDownloadInternal(node);
       return;
     }
     const disk = await this.readDisk(nodeId);
@@ -878,7 +960,7 @@ export class FileManager implements FileHooks {
       await this.recordSynced(nodeId, content, disk);
     } else if (state?.versionId != null && state.status !== 'placeholder' && state.sha256 === disk.sha256) {
       await this.saveState({ ...state, mtime: disk.mtime, size: disk.size, status: 'synced' });
-      if (remote) await this.queueDownload(node);
+      if (remote) await this.queueDownloadInternal(node);
     } else {
       await this.queueUpload(nodeId, disk);
     }
@@ -1009,7 +1091,7 @@ export class FileManager implements FileHooks {
       if (node) {
         await this.deps.roleGate.preserve(node.path);
         await this.deleteUpload(nodeId);
-        await this.queueDownload(node, true);
+        await this.queueDownloadInternal(node, true);
       }
       return;
     }
@@ -1109,7 +1191,7 @@ export class FileManager implements FileHooks {
     else if (uploadId !== null) await this.mutate(() => this.deps.api.cancelUpload(uploadId));
   }
 
-  private async queueDownload(node: LocalNode, missing = false): Promise<void> {
+  private async queueDownloadInternal(node: LocalNode, missing = false): Promise<void> {
     const content = contentOf(node);
     if (this.uploads.has(node.id) || this.disposed) return;
     if (content === null) {
@@ -1119,16 +1201,25 @@ export class FileManager implements FileHooks {
     const state = this.stateFor(node);
     if (!missing && state?.versionId === content.version_id && state.sha256 === content.sha256 &&
         (state.status === 'synced' || state.status === 'too-large')) return;
-    if (!this.shouldDownload(content, state)) {
+    if (!await this.shouldDownload(node, content, state)) {
       await this.materializePlaceholder(node);
       return;
     }
     this.addJob(node.id, 'down');
   }
 
-  private shouldDownload(content: FileContent, state: FileState | undefined): boolean {
-    return !this.deps.isMobile || state?.pinned === true || state?.status === 'synced' ||
-      state?.status === 'too-large' || content.size === 0 || content.size <= this.deps.downloadThreshold();
+  private async shouldDownload(
+    node: LocalNode,
+    content: FileContent,
+    state: FileState | undefined,
+  ): Promise<boolean> {
+    if (state?.pinned === true || state?.status === 'synced' || state?.status === 'too-large' || content.size === 0) {
+      return true;
+    }
+    const mode = this.deps.downloadMode === undefined
+      ? this.deps.isMobile ? 'notes-downloaded' : 'available-offline'
+      : await this.deps.downloadMode(folderChain(node, this.deps.nodes()));
+    return mode === 'available-offline';
   }
 
   private async materializePlaceholder(node: LocalNode): Promise<void> {
@@ -1179,100 +1270,194 @@ export class FileManager implements FileHooks {
     }
   }
 
-  private addJob(nodeId: string, direction: Job['direction']): void {
-    if (!this.jobs.some((job) => job.nodeId === nodeId && job.direction === direction)) {
-      this.jobs.push({ nodeId, direction });
-      this.deps.onStatus();
+  private addJob(
+    nodeId: string,
+    direction: Job['direction'],
+    priority: TransferPriority = direction === 'up' ? 'upload' : 'download',
+  ): void {
+    const existing = this.jobs.find((job) => job.nodeId === nodeId && job.direction === direction);
+    if (existing !== undefined) {
+      if (priority === 'demand' && !this.laneJobs.has(this.jobKey(existing))) {
+        this.jobPriorities.set(existing, priority);
+      }
+      return;
     }
+    const job = { nodeId, direction };
+    this.jobs.push(job);
+    this.jobPriorities.set(job, priority);
+    this.deps.onStatus();
   }
 
   private removeJobs(nodeId: string, direction?: Job['direction']): void {
     for (let i = this.jobs.length - 1; i >= 0; i--) {
       const job = this.jobs[i]!;
-      if (job.nodeId === nodeId && (direction === undefined || job.direction === direction)) this.jobs.splice(i, 1);
+      if (job.nodeId === nodeId && (direction === undefined || job.direction === direction)) {
+        this.jobs.splice(i, 1);
+        this.jobPriorities.delete(job);
+      }
     }
   }
 
   private async drain(requested?: ReadonlySet<string>): Promise<void> {
-    if (this.retryTimer !== null) return;
-    const creates = this.deps.localCreatesPending?.();
-    if (creates) {
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          this.deps.clock.clearTimeout(timer);
-          this.settleCreates = null;
-          resolve();
-        };
-        const timer = this.deps.clock.setTimeout(finish, 1_000);
-        this.settleCreates = finish;
-        void creates.then(finish, finish);
-      });
-      await this.serviceHooks();
-    }
-    while (!this.disposed) {
-      const job = this.jobs.find((candidate) => candidate.direction === 'down' || this.quotaBlocked === null);
-      if (!job) break;
-      const node = this.node(job.nodeId);
-      if (!node) { this.removeJobs(job.nodeId); await this.deleteUpload(job.nodeId); continue; }
-      const release = await this.deps.byteBudget.beginTransfer();
-      this.activeJob = job;
-      try {
-        if (job.direction === 'up') await this.upload(job.nodeId);
-        else await this.fetchFile(job.nodeId);
-        if (this.disposed) break;
-        this.removeJobs(job.nodeId, job.direction);
-        this.retryMs = INITIAL_RETRY_MS;
-        this.uploadFailures.delete(job.nodeId);
-      } catch (error: unknown) {
-        if (this.disposed) break;
-        if (error instanceof SyncApiError && error.kind === 'not_found') {
-          const access = await this.deps.checkAccess?.('refusal');
-          if (access === 'changed' || access === 'lost') break;
+    if (requested !== undefined) {
+      for (const job of this.jobs) {
+        if (requested.has(job.nodeId) && !this.laneJobs.has(this.jobKey(job))) {
+          this.jobPriorities.set(job, 'demand');
         }
-        if (this.disposed) break;
-        if (job.direction === 'up') this.uploadFailures.set(job.nodeId, (this.uploadFailures.get(job.nodeId) ?? 0) + 1);
+      }
+    }
+    this.scheduleJobs();
+  }
+
+  private scheduleJobs(): void {
+    if (this.disposed || this.retryTimer !== null) return;
+    for (const job of [...this.jobs]) {
+      if (job.direction === 'up' && this.quotaBlocked !== null) continue;
+      const key = this.jobKey(job);
+      if (this.laneJobs.has(key)) continue;
+      const node = this.node(job.nodeId);
+      const path = node?.path ?? '';
+      const size = job.direction === 'up'
+        ? this.uploads.get(job.nodeId)?.size ?? 0
+        : node === null ? 0 : contentOf(node)?.size ?? 0;
+      const pending = this.transferLane.submit({
+        rootId: this.deps.vaultId,
+        nodeId: job.nodeId,
+        path,
+        direction: job.direction,
+        size,
+        priority: this.jobPriorities.get(job) ?? (job.direction === 'up' ? 'upload' : 'download'),
+        run: (signal) => this.executeJob(job, signal),
+      });
+      this.laneJobs.set(key, pending);
+      void pending.then(() => this.finishLaneJob(key, pending), (error: unknown) => {
+        this.jobErrors.set(key, error);
+        this.finishLaneJob(key, pending);
+      });
+    }
+  }
+
+  private finishLaneJob(key: string, pending: Promise<void>): void {
+    if (this.laneJobs.get(key) !== pending) return;
+    this.laneJobs.delete(key);
+    if (!this.disposed) this.scheduleJobs();
+  }
+
+  private async executeJob(job: Job, signal: TransferSignal): Promise<void> {
+    if (this.disposed || this.retryTimer !== null) return;
+    await this.waitForLocalCreates();
+    signal.throwIfAborted();
+    const node = this.node(job.nodeId);
+    if (node === null) {
+      this.removeJobs(job.nodeId);
+      await this.deleteUpload(job.nodeId);
+      return;
+    }
+    const release = await this.deps.byteBudget.beginTransfer(signal);
+    this.activeJob = job;
+    this.activeSignal = signal;
+    this.transferActive = true;
+    const key = this.jobKey(job);
+    this.jobErrors.delete(key);
+    try {
+      signal.throwIfAborted();
+      if (job.direction === 'up') await this.upload(job.nodeId);
+      else await this.fetchFile(job.nodeId);
+      signal.throwIfAborted();
+      if (this.disposed) return;
+      this.removeJobs(job.nodeId, job.direction);
+      this.retryMs = INITIAL_RETRY_MS;
+      this.uploadFailures.delete(job.nodeId);
+    } catch (error: unknown) {
+      if (signal.aborted) throw error;
+      if (this.disposed) return;
+      if (error instanceof SyncApiError && error.kind === 'not_found') {
+        const access = await this.deps.checkAccess?.('refusal');
+        if (access === 'changed' || access === 'lost') return;
+      }
+      if (this.disposed) return;
+      this.jobErrors.set(key, error);
+      if (job.direction === 'up') this.uploadFailures.set(job.nodeId, (this.uploadFailures.get(job.nodeId) ?? 0) + 1);
+      try {
         if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'quota_exceeded') {
           this.parkQuota(node, error);
         } else if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'file_too_large') {
           if (error.details && 'maxFileBytes' in error.details) this.serverMaxBytes = error.details.maxFileBytes;
           const stat = await this.deps.adapter.stat(node.path);
+          if (this.disposed) return;
           const refused = this.uploads.get(node.id);
           if (stat === null) await this.deleteUpload(node.id, true);
           else if (stat.size <= this.maxBytes()) {
             const disk = await this.readDisk(node.id);
+            if (this.disposed) return;
             if (disk && disk.sha256 !== refused?.sha256) await this.queueUpload(node.id, disk);
             else if (disk) await this.markTooLarge(node, disk);
           } else await this.markTooLarge(node, stat);
           this.uploadFailures.delete(job.nodeId);
         } else {
-          if (job.direction === 'up' && error instanceof SyncApiError &&
-              error.kind === 'not_found') {
+          if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'not_found') {
             const transfer = this.uploads.get(job.nodeId);
             if (transfer) {
               const fresh = { ...transfer, uploadId: null };
+              if (this.disposed) return;
               await this.mutate(() => this.deps.store.putTransfer(fresh));
               this.uploads.set(job.nodeId, fresh);
             }
           }
           this.scheduleRetry();
-          if (job.direction === 'down' && requested?.has(job.nodeId)) throw error;
-          break;
         }
-      } finally {
-        release();
-        this.activeJob = null;
-        this.progress = null;
-        this.deps.onStatus();
-        if (!this.disposed) {
-          // Payloads have left scope. Give deferred hooks and reservations the
-          // newly freed capacity before the next FIFO transfer takes it.
+      } catch (handlingError: unknown) {
+        if (!this.disposed) throw handlingError;
+      }
+    } finally {
+      release();
+      this.activeJob = null;
+      this.activeSignal = null;
+      this.transferActive = false;
+      this.progress = null;
+      this.deps.onStatus();
+      if (!this.disposed) {
+        await this.run(async () => {
           await this.serviceHooks();
           await this.announcePending(job.nodeId);
-        }
+        });
       }
+    }
+  }
+
+  private async waitForLocalCreates(): Promise<void> {
+    const creates = this.deps.localCreatesPending?.();
+    if (!creates) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.deps.clock.clearTimeout(timer);
+        this.settleCreates = null;
+        resolve();
+      };
+      const timer = this.deps.clock.setTimeout(finish, 1_000);
+      this.settleCreates = finish;
+      void creates.then(finish, finish);
+    });
+  }
+
+  private jobKey(job: Job): string { return `${job.direction}:${job.nodeId}`; }
+
+  private async waitForLaneJobs(keys?: ReadonlySet<string>, throwErrors = true): Promise<void> {
+    while (true) {
+      const pending = [...this.laneJobs]
+        .filter(([key]) => keys === undefined || keys.has(key))
+        .map(([, job]) => job);
+      if (pending.length === 0) break;
+      if (throwErrors) await Promise.all(pending);
+      else await Promise.allSettled(pending);
+    }
+    const failed = [...this.jobErrors].find(([key]) => keys === undefined || keys.has(key));
+    if (throwErrors && failed !== undefined) {
+      this.jobErrors.delete(failed[0]);
+      throw failed[1];
     }
   }
 
@@ -1461,7 +1646,7 @@ export class FileManager implements FileHooks {
       const content = node && contentOf(node);
       if (!node || !content || this.uploads.has(nodeId)) return;
       // The descriptor may have changed while an earlier version's ranges were in flight.
-      if (!this.shouldDownload(content, this.stateFor(node))) {
+      if (!await this.shouldDownload(node, content, this.stateFor(node))) {
         await this.materializePlaceholder(node);
         return;
       }
@@ -1612,6 +1797,7 @@ export class FileManager implements FileHooks {
 
   private setProgress(path: string, direction: 'up' | 'down', doneBytes: number, totalBytes: number): void {
     this.progress = { path, direction, doneBytes, totalBytes };
+    this.activeSignal?.progress(doneBytes);
     this.deps.onStatus();
   }
 

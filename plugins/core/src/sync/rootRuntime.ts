@@ -14,6 +14,7 @@ import { sha256Bytes } from './hash';
 import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
+import { resolveDownloadMode, type DownloadModeTarget } from './downloadModes';
 import { DocManager } from './docs';
 import { RootFeed, type FeedApi, type FeedClientStatus } from './feed';
 import type { FeedHub } from './feedHub';
@@ -21,9 +22,11 @@ import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, 
 import type { PassApi } from './passes';
 import { Presence } from './presence';
 import { classify, PathIndex } from './paths';
+import type { Registry } from './registry';
 import { isSharedBinding, type Binding, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
+import { TransferLane } from './transferLane';
 import { RoleGate } from './roleGate';
 import { TreeSync, trashSyncedEntries, type TreeApi } from './tree';
 
@@ -91,6 +94,8 @@ export interface RootRuntimeDeps {
   adapter: VaultAdapter;
   feedHub: FeedHub;
   byteBudget: ByteBudget;
+  transferLane: TransferLane;
+  registry: Registry;
   docSocket: (url: string) => HocuspocusProviderWebsocket;
   deviceName: string;
   deviceSessionId: string;
@@ -124,6 +129,8 @@ export class RootRuntime {
   private readonly adapter: RoutedRootAdapter;
   private readonly feedHub: FeedHub;
   private readonly byteBudget: ByteBudget;
+  private readonly transferLane: TransferLane;
+  private readonly registry: Registry;
   private readonly docSocket: (url: string) => HocuspocusProviderWebsocket;
   private readonly openNotes?: OpenNotesSource;
   private readonly createDocSocket: NonNullable<RootRuntimeDeps['createDocSocket']>;
@@ -187,6 +194,8 @@ export class RootRuntime {
     this.adapter = new RoutedRootAdapter(deps.adapter);
     this.feedHub = deps.feedHub;
     this.byteBudget = deps.byteBudget;
+    this.transferLane = deps.transferLane;
+    this.registry = deps.registry;
     this.docSocket = deps.docSocket;
     this.deviceName = deps.deviceName;
     this.deviceSessionId = deps.deviceSessionId;
@@ -212,6 +221,8 @@ export class RootRuntime {
   get userId(): string {
     return this.binding?.userId ?? '';
   }
+
+  downloadModeTarget(): DownloadModeTarget | null { return this.files; }
 
   updateMetadata(name: string, ownerName: string): void {
     if (this.binding === null) return;
@@ -877,6 +888,8 @@ export class RootRuntime {
       const byteBudget = this.byteBudget;
       const thumbnails = new ThumbnailService({
         byteBudget,
+        transferLane: this.transferLane,
+        rootId: binding.vaultId,
         api: {
           getContentThumbnail: (...args) => this.api.getContentThumbnail(...args),
           getVersionThumbnail: (...args) => this.api.getVersionThumbnail(...args),
@@ -998,6 +1011,7 @@ export class RootRuntime {
         ...checkAccess,
         roleGate,
         byteBudget,
+        transferLane: this.transferLane,
         localCreatesPending: () => roleGate.role() === 'viewer' ? null : createsSettled,
         api: filesApi,
         store: this.store,
@@ -1013,6 +1027,8 @@ export class RootRuntime {
         thumbnailSignal: (node) => thumbnails.notifyNode(node),
         vaultId: binding.vaultId,
         isMobile: this.isMobile,
+        downloadMode: (chain) => resolveDownloadMode(this.registry, binding.vaultId, chain, this.isMobile),
+        isOpen: (path) => this.openNotes?.current().includes(path) ?? false,
         downloadThreshold: () => effectiveMobileDownloadBytes(
           this.mobileDownloadMb(),
           limits.mobileDownloadBytes,

@@ -8,6 +8,7 @@ import type { CommitResponse, FileContent, StartUploadRequest, StartUploadRespon
 import { FileManager, resolvePlaceholdersBeforeUnbind, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
 import * as hashing from '../src/sync/hash';
+import type { DownloadMode } from '../src/sync/registry';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync } from '../src/sync/tree';
 import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
@@ -123,7 +124,8 @@ class FakeFilesApi implements FilesApi {
   });
 }
 
-async function fixture(options: { local?: string; remote?: string; mobile?: boolean; threshold?: number; max?: number; legacy?: boolean } = {}) {
+async function fixture(options: { local?: string; remote?: string; mobile?: boolean; threshold?: number; max?: number;
+  legacy?: boolean; mode?: DownloadMode } = {}) {
   const idb = new IDBFactory();
   if (options.legacy) {
     const legacy = {
@@ -166,6 +168,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   const prefetchThumbnail = vi.fn((_nodeId: string, _sha256: string) => undefined);
   const thumbnailSignal = vi.fn((_node: LocalNode) => undefined);
   const onStatus = vi.fn();
+  let mode: DownloadMode = options.mode ?? (options.mobile ? 'notes-downloaded' : 'available-offline');
   const deps = {
     roleGate: undefined as RoleGate | undefined,
     byteBudget: new ByteBudget(),
@@ -173,6 +176,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     api, store, adapter: vault, nodes: (): ReadonlyMap<string, LocalNode> => nodes, splitOccupied, recordCommitted, vaultId: VAULT,
     afterCommit, afterAnnounce, prefetchThumbnail, thumbnailSignal,
     isMobile: options.mobile ?? false, downloadThreshold: () => options.threshold ?? 20_971_520,
+    downloadMode: async () => mode,
     maxFileBytes: () => options.max ?? 268_435_456, pieceBytes: () => api.info.piece_bytes,
     onNotice: (notice: FileNotice) => notices.push(notice), onStatus, clock,
   };
@@ -209,6 +213,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, afterCommit, afterAnnounce,
     prefetchThumbnail, thumbnailSignal,
     onStatus, deps, makeManager, remote, incoming, baseline, manager: makeManager(),
+    setMode: (next: DownloadMode) => { mode = next; },
   };
 }
 
@@ -217,9 +222,7 @@ const waitFor = async (predicate: () => boolean | Promise<boolean>) => {
 };
 // Hooks acknowledge durable intent, not transfer completion. Flush scheduled work in tests.
 const idle = async (manager: FileManager) => {
-  const queue = manager as unknown as { tail: Promise<void> };
-  let tail: Promise<void>;
-  do { tail = queue.tail; await tail; } while (queue.tail !== tail);
+  await manager.settled();
 };
 const changed = async (manager: FileManager, nodeId: string) => {
   await manager.localChanged(nodeId);
@@ -630,7 +633,7 @@ describe('FileManager', () => {
   it.each([
     { title: 'desktop downloads over its incoming placeholder at commit', mobile: false, text: 'arriving', kept: false },
     { title: 'mobile keeps a large incoming file as a placeholder at commit', mobile: true, text: 'arriving', kept: true },
-    { title: 'mobile downloads a threshold-sized incoming file at commit', mobile: true, text: 'four', kept: false },
+    { title: 'mobile keeps a small incoming file as a placeholder at commit', mobile: true, text: 'four', kept: true },
     { title: 'mobile downloads an empty incoming file at commit', mobile: true, text: '', kept: false },
   ])('$title', async ({ mobile, text, kept }) => {
     const f = await fixture({ mobile, threshold: 4 });
@@ -1573,9 +1576,11 @@ describe('FileManager', () => {
   it('a stale automatic download keeps a placeholder when the latest version is above the threshold', async () => {
     const f = await fixture({ remote: 'large', mobile: true, threshold: 4 });
     await f.manager.start();
+    f.setMode('available-offline');
     await f.remote('tiny', OTHER);
     const download = f.api.downloadRange.getMockImplementation()!;
     f.api.downloadRange.mockImplementationOnce(async (...args) => {
+      f.setMode('notes-downloaded');
       await f.remote('new large', '5'.repeat(32));
       return download(...args);
     });
@@ -1681,14 +1686,17 @@ describe('FileManager', () => {
     expect(await f.store.fileStates()).toMatchObject([{ pinned: true, status: 'synced', versionId: OTHER }]);
   });
 
-  it.each(['tiny', ''])('a server version at or below the threshold replaces a placeholder (%s)', async (text) => {
+  it.each([
+    { text: 'tiny', downloaded: false },
+    { text: '', downloaded: true },
+  ])('notes-downloaded keeps non-empty files on open and downloads empty files ($text)', async ({ text, downloaded }) => {
     const f = await fixture({ remote: 'large', mobile: true, threshold: 4 });
     await f.manager.start();
     await f.remote(text, OTHER);
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
-    expect(f.vault.binary('asset.bin')).toEqual(bytes(text));
-    expect(await f.store.fileStates()).toMatchObject([{ status: 'synced', versionId: OTHER }]);
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(downloaded ? text : ''));
+    expect(await f.store.fileStates()).toMatchObject([{ status: downloaded ? 'synced' : 'placeholder', versionId: OTHER }]);
     expect(f.splitOccupied).not.toHaveBeenCalled();
   });
 
@@ -2435,7 +2443,7 @@ describe('FileManager', () => {
     expect(await f.store.fileStates()).toMatchObject([{ pinned: true }]);
   });
 
-  it('the per-device threshold override wins over the server default', async () => {
+  it('the old per-device threshold override does not bypass notes-downloaded mode', async () => {
     const f = await fixture({ remote: '12345', mobile: true, threshold: 4 });
     f.api.info.mobile_download_bytes = 20_971_520;
     await f.manager.refreshStorage();
@@ -2445,7 +2453,8 @@ describe('FileManager', () => {
     f.deps.downloadThreshold = () => 5;
     await f.manager.fileContentChanged(FILE);
     await idle(f.manager);
-    expect(f.vault.binary('asset.bin')).toEqual(bytes('12345'));
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
+    expect(f.api.downloadRange).not.toHaveBeenCalled();
   });
 
   it('desktop downloads every size, including versions above a lowered upload limit', async () => {
@@ -3128,7 +3137,7 @@ describe('FileManager', () => {
   });
 
   it('a download yields between ranges', async () => {
-    const f = await fixture({ remote: 'abcdefgh', mobile: true, threshold: 8 });
+    const f = await fixture({ remote: 'abcdefgh', mobile: true, threshold: 8, mode: 'available-offline' });
     const first = deferred<void>();
     const second = deferred<void>();
     const range = f.api.downloadRange.getMockImplementation()!;
@@ -3138,6 +3147,7 @@ describe('FileManager', () => {
     await f.manager.fileContentChanged(FILE);
     try {
       await waitFor(() => f.api.downloadRange.mock.calls.length === 1);
+      f.setMode('notes-downloaded');
       f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'other.bin' });
       await f.remote('large remote', '5'.repeat(32), OTHER);
       await f.manager.fileContentChanged(OTHER);

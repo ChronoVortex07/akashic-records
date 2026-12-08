@@ -21,12 +21,12 @@ export class ByteBudget {
     return this.waitFor(() => this.tryRead(size));
   }
 
-  async beginTransfer(): Promise<() => void> {
+  async beginTransfer(signal?: AbortSignal): Promise<() => void> {
     return this.waitFor(() => {
       if (this.transfer || this.sources > INTERLEAVED_READ_LIMIT) return null;
       this.transfer = true;
       return this.lease(() => { this.transfer = false; });
-    });
+    }, signal);
   }
 
   subscribe(listener: () => void): () => void {
@@ -44,14 +44,24 @@ export class ByteBudget {
     };
   }
 
-  private async waitFor(acquire: () => (() => void) | null): Promise<() => void> {
+  private async waitFor(acquire: () => (() => void) | null, signal?: AbortSignal): Promise<() => void> {
+    signal?.throwIfAborted();
     const immediate = acquire();
     if (immediate) return immediate;
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const off = this.subscribe(() => {
         const release = acquire();
-        if (release) { off(); resolve(release); }
+        if (release) { cleanup(); resolve(release); }
       });
+      const abort = () => {
+        cleanup();
+        reject(signal?.reason instanceof Error ? signal.reason : new DOMException('Transfer aborted', 'AbortError'));
+      };
+      const cleanup = () => {
+        off();
+        signal?.removeEventListener('abort', abort);
+      };
+      signal?.addEventListener('abort', abort, { once: true });
     });
   }
 }

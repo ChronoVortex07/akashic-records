@@ -5,6 +5,7 @@ import { sha256Bytes } from './hash';
 import { thumbnailType, type ThumbnailType } from './imageType';
 import { supportsThumbnail, type ThumbnailRenderer, type ThumbnailResult } from './thumbnailRenderer';
 import type { ContentThumbnailRecord, FileState, LocalNode, LocalStore } from './store';
+import { TransferLane } from './transferLane';
 
 const MAX_THUMBNAIL_BYTES = 49_152;
 const MISSING_THUMBNAIL_TTL_MS = 10 * 60_000;
@@ -12,6 +13,8 @@ const VIDEO_EXTENSIONS = new Set(['m4v', 'mkv', 'mov', 'mp4', 'ogv', 'webm']);
 
 export interface ThumbnailServiceDeps {
   byteBudget: ByteBudget;
+  transferLane?: TransferLane;
+  rootId?: string;
   api: Pick<SyncApi, 'putContentThumbnail' | 'getContentThumbnail' | 'putVersionThumbnail' | 'getVersionThumbnail'>;
   store: LocalStore;
   renderer: ThumbnailRenderer;
@@ -45,6 +48,7 @@ class SourceReadDeferred extends Error {
 
 /** Makes, fetches and caches the one small preview associated with file content. */
 export class ThumbnailService {
+  private readonly transferLane: TransferLane;
   private readonly announcedContent = new Set<string>();
   private readonly attemptedFallbacks = new Set<string>();
   private readonly loading = new Map<string, LoadingThumbnail>();
@@ -62,6 +66,7 @@ export class ThumbnailService {
   private readonly offBudget: () => void;
 
   constructor(private readonly deps: ThumbnailServiceDeps) {
+    this.transferLane = deps.transferLane ?? new TransferLane();
     this.offBudget = deps.byteBudget.subscribe(() => this.scheduleIdleJob());
   }
 
@@ -464,14 +469,29 @@ export class ThumbnailService {
     if (job === undefined) return;
     this.idleJobRunning = true;
     try {
-      await job.run();
-    } catch (error) {
-      if (error instanceof SourceReadDeferred) {
-        job.bytes = error.bytes;
+      let deferredBytes: number | null = null;
+      await this.transferLane.submit({
+        rootId: this.deps.rootId ?? 'thumbnail',
+        nodeId: job.key?.split(':', 1)[0] ?? 'thumbnail',
+        path: job.key ?? '',
+        direction: 'down',
+        size: job.bytes ?? 0,
+        priority: 'thumbnail',
+        run: async (signal) => {
+          signal.throwIfAborted();
+          try { await job.run(); }
+          catch (error: unknown) {
+            if (error instanceof SourceReadDeferred) deferredBytes = error.bytes;
+            // Prefetch and backfill are opportunistic and resume with the next queued content.
+          }
+          signal.throwIfAborted();
+        },
+      });
+      if (deferredBytes !== null) {
+        job.bytes = deferredBytes;
         this.idleJobs.push(job);
         return;
       }
-      // Prefetch and backfill are opportunistic and resume with the next queued content.
     } finally {
       if (!this.idleJobs.includes(job)) job.done();
       this.idleJobRunning = false;
