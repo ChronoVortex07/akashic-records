@@ -58,6 +58,11 @@ export interface FilesStatus {
   quotaBlocked: { nodeId?: string; path: string; owner: string } | null;
 }
 
+export type FileManagerStartState =
+  | { state: 'starting' }
+  | { state: 'failed'; error: unknown; retryPending: boolean }
+  | { state: 'started' };
+
 export interface FileManagerDeps {
   checkAccess?: CheckAccess;
   roleGate?: RoleGate;
@@ -87,6 +92,7 @@ export interface FileManagerDeps {
   pieceBytes: () => number;
   onNotice: (notice: FileNotice) => void;
   onStatus: () => void;
+  onStartState?: (state: FileManagerStartState) => void;
   clock: Clock;
 }
 
@@ -386,27 +392,32 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   async start(waitForTransfers = true): Promise<void> {
+    this.deps.onStartState?.({ state: 'starting' });
     this.started = true;
     this.needsReconciliation = true;
-    await this.run(async () => {
-      // A removed node is durable removal intent even if its hook was interrupted.
-      for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
-        if (!this.node(nodeId)) await this.forget(nodeId);
-      }
-      for (const node of this.deps.nodes().values()) {
-        if (this.disposed) return;
-        if (node.kind === 'file') await this.reconcile(node.id, true);
-      }
+    try {
+      await this.run(async () => {
+        // A removed node is durable removal intent even if its hook was interrupted.
+        for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
+          if (!this.node(nodeId)) await this.forget(nodeId);
+        }
+        for (const node of this.deps.nodes().values()) {
+          if (this.disposed) return;
+          if (node.kind === 'file') await this.reconcile(node.id, true);
+        }
+        await this.flushHooks();
+        // Durable transfers are already admitted work. Resume them on startup even
+        // before the shared feed transport reaches its first connected callback.
+        await this.drain();
+      });
+      if (waitForTransfers) await this.waitForLaneJobs(undefined, false);
       this.needsReconciliation = false;
-      await this.flushHooks();
-      // Durable transfers are already admitted work. Resume them on startup even
-      // before the shared feed transport reaches its first connected callback.
-      await this.drain();
-    }).catch((error: unknown) => {
+      this.deps.onStartState?.({ state: 'started' });
+    } catch (error: unknown) {
       this.scheduleRetry();
+      this.deps.onStartState?.({ state: 'failed', error, retryPending: this.retryTimer !== null });
       throw error;
-    });
-    if (waitForTransfers) await this.waitForLaneJobs(undefined, false);
+    }
   }
 
   /** Read-only startup snapshot. Ownership still comes from the durable receipt;

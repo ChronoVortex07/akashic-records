@@ -114,7 +114,7 @@ interface AttachmentsReadyState {
   promise: Promise<void>;
   resolve(): void;
   reject(error: unknown): void;
-  settled: boolean;
+  phase: 'pending' | 'started' | 'failed';
 }
 
 /** Composes one root's tree, feed, document, role and transfer lifecycles. */
@@ -1060,6 +1060,36 @@ export class RootRuntime {
             void this.refreshStatus().catch(() => undefined);
           }
         },
+        onStartState: (state) => {
+          if (generation !== this.generation || this.files !== files) return;
+          if (state.state === 'starting') {
+            this.beginAttachmentsAttempt(generation);
+            return;
+          }
+          if (state.state === 'failed') {
+            const detail = state.error instanceof Error ? state.error.message : 'unknown error';
+            this.filesStartError = `Could not initialize attachments: ${detail}`;
+            this.failAttachmentsReady(generation, state.error, state.retryPending);
+            void this.refreshStatus().catch(() => undefined);
+            return;
+          }
+          void (async () => {
+            if (generation !== this.generation || this.files !== files) return;
+            if (this.thumbnails === thumbnails) {
+              if (roleGate.role() !== 'viewer') thumbnails.startBackfill();
+              this.retryPendingDownloads();
+            }
+            this.filesStartError = null;
+            await this.refreshStatus(this.transportState());
+            this.resolveAttachmentsReady(generation);
+          })().catch((error: unknown) => {
+            if (generation !== this.generation || this.files !== files) return;
+            const detail = error instanceof Error ? error.message : 'unknown error';
+            this.filesStartError = `Could not initialize attachments: ${detail}`;
+            this.failAttachmentsReady(generation, error, false);
+            void this.refreshStatus().catch(() => undefined);
+          });
+        },
         clock: this.clock,
       });
       this.files = files;
@@ -1242,32 +1272,7 @@ export class RootRuntime {
             // reconcile/drain independently awaitable without blocking note/feed startup.
             filesStarted = true;
             this.localFilesStatus = null;
-            const startingAttachments = files.start().then(async () => {
-              if (!filesStartActive()) return;
-              if (filesStartActive() && this.thumbnails === thumbnails) {
-                if (roleGate.role() !== 'viewer') thumbnails.startBackfill();
-                this.retryPendingDownloads();
-              }
-              this.filesStartError = null;
-              await this.refreshStatus(this.transportState());
-              this.resolveAttachmentsReady(generation);
-            }, async (error: unknown) => {
-              if (!filesStartActive()) return;
-              const detail = error instanceof Error ? error.message : 'unknown error';
-              this.filesStartError = `Could not initialize attachments: ${detail}`;
-              try {
-                await this.refreshStatus();
-              } finally {
-                this.rejectAttachmentsReady(generation, error);
-              }
-            });
-            void startingAttachments.catch((error: unknown) => {
-              if (!filesStartActive()) return;
-              const detail = error instanceof Error ? error.message : 'unknown error';
-              this.filesStartError = `Could not initialize attachments: ${detail}`;
-              this.rejectAttachmentsReady(generation, error);
-              void this.refreshStatus().catch(() => undefined);
-            });
+            void files.start().catch(() => undefined);
             filesStartRetryMs = INITIAL_STORAGE_RETRY_MS;
             await this.refreshStatus(this.transportState());
           } catch (error: unknown) {
@@ -1489,6 +1494,16 @@ export class RootRuntime {
 
   private beginAttachmentsReady(generation: number): void {
     this.interruptAttachmentsReady();
+    this.attachmentsReadyState = this.createAttachmentsReady(generation);
+  }
+
+  private beginAttachmentsAttempt(generation: number): void {
+    const state = this.attachmentsReadyState;
+    if (state === null || state.generation !== generation || state.phase === 'pending') return;
+    this.attachmentsReadyState = this.createAttachmentsReady(generation);
+  }
+
+  private createAttachmentsReady(generation: number): AttachmentsReadyState {
     let resolve!: () => void;
     let reject!: (error: unknown) => void;
     const promise = new Promise<void>((onResolve, onReject) => {
@@ -1498,27 +1513,32 @@ export class RootRuntime {
     // Most callers need live note sync, not attachment quiescence. Keep the tracked
     // rejection observable through attachmentsReady() without creating an unhandled one.
     void promise.catch(() => undefined);
-    this.attachmentsReadyState = { generation, promise, resolve, reject, settled: false };
+    return { generation, promise, resolve, reject, phase: 'pending' };
   }
 
   private resolveAttachmentsReady(generation: number): void {
     const state = this.attachmentsReadyState;
-    if (state === null || state.generation !== generation || state.settled) return;
-    state.settled = true;
+    if (state === null || state.generation !== generation || state.phase !== 'pending') return;
+    state.phase = 'started';
     state.resolve();
   }
 
-  private rejectAttachmentsReady(generation: number, error: unknown): void {
+  private failAttachmentsReady(generation: number, error: unknown, retryPending: boolean): void {
+    if (retryPending) return;
     const state = this.attachmentsReadyState;
-    if (state === null || state.generation !== generation || state.settled) return;
-    state.settled = true;
+    if (state === null || state.generation !== generation || state.phase !== 'pending') return;
+    state.phase = 'failed';
     state.reject(error);
+  }
+
+  private rejectAttachmentsReady(generation: number, error: unknown): void {
+    this.failAttachmentsReady(generation, error, false);
   }
 
   private interruptAttachmentsReady(): void {
     const state = this.attachmentsReadyState;
-    if (state === null || state.settled) return;
-    state.settled = true;
+    if (state === null || state.phase !== 'pending') return;
+    state.phase = 'failed';
     state.reject(new Error('Attachment initialization was interrupted'));
   }
 

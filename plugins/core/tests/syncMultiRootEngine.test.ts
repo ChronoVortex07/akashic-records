@@ -124,8 +124,10 @@ describe('SyncEngine multi-root core', () => {
 
   it('rootsSettled waits for every initial attachment reconcile to drain', async () => {
     const gate = deferred<void>();
-    const starts = vi.spyOn(FileManager.prototype, 'start').mockImplementation(async () => {
+    const start = FileManager.prototype.start;
+    const starts = vi.spyOn(FileManager.prototype, 'start').mockImplementation(async function (this: FileManager) {
       await gate.promise;
+      await start.call(this);
     });
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
@@ -142,7 +144,17 @@ describe('SyncEngine multi-root core', () => {
   });
 
   it('surfaces an initial attachment reconcile failure in root status', async () => {
-    vi.spyOn(FileManager.prototype, 'start').mockRejectedValue(new Error('attachment reconcile failed'));
+    vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager) {
+      const error = new Error('attachment reconcile failed');
+      const onStartState = (this as unknown as { deps: {
+        onStartState?: (state: { state: 'starting' } | {
+          state: 'failed'; error: unknown; retryPending: boolean;
+        }) => void;
+      } }).deps.onStartState;
+      onStartState?.({ state: 'starting' });
+      onStartState?.({ state: 'failed', error, retryPending: false });
+      return Promise.reject(error);
+    });
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
 
@@ -153,6 +165,44 @@ describe('SyncEngine multi-root core', () => {
         lastError: 'Could not initialize attachments: attachment reconcile failed',
       });
     }
+  });
+
+  it('clears attachment startup failure after FileManager retry succeeds', async () => {
+    const fixture = await twoRootFixture();
+    const content = new TextEncoder().encode('unsent attachment');
+    fixture.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'asset.bin', 'file'));
+    await fixture.vault.writeBinary('A/asset.bin', content);
+    const store = await openLocalStore('store-a', fixture.idb);
+    await store.mutate({ putNodes: [localNode(FILE_A, 'asset.bin', 'file', null, content.byteLength)] });
+    store.close();
+    const start = FileManager.prototype.start;
+    let rootAStarts = 0;
+    vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager, waitForTransfers) {
+      const deps = (this as unknown as { deps: { vaultId: string; adapter: {
+        stat(path: string): Promise<{ mtime: number; size: number } | null>;
+      } } }).deps;
+      if (deps.vaultId === ROOT_A && rootAStarts++ === 0) {
+        const stat = deps.adapter.stat.bind(deps.adapter);
+        deps.adapter.stat = async (path) => {
+          deps.adapter.stat = stat;
+          throw new Error('disk temporarily unavailable');
+        };
+      }
+      return start.call(this, waitForTransfers);
+    });
+
+    await fixture.engine.startAll();
+    await vi.waitFor(() => expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({
+      state: 'error',
+      lastError: 'Could not initialize attachments: disk temporarily unavailable',
+    }));
+    const settling = fixture.engine.rootsSettled();
+
+    fixture.clock.advance(1_000);
+    await settling;
+    expect(rootAStarts).toBe(2);
+    expect(fixture.engine.status().roots.get(ROOT_A)).toMatchObject({ state: 'live' });
+    expect(fixture.engine.status().roots.get(ROOT_A)?.lastError).toBeUndefined();
   });
 
   it('two roots run independently', async () => {

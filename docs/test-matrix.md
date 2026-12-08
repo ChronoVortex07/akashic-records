@@ -5,6 +5,25 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 12 fix round 3 (2026-12-08): `FileManager` now reports
+every startup attempt as starting, failed (including whether its internal retry
+is pending), or started-and-drained. Root readiness remains pending across a
+retryable failure, surfaces that failure in root status, and clears the error
+and resolves after the injected-clock retry succeeds. The exact unit command
+passed 285/285. The full gate passed 1,970 backend, 55 shared-package, 87 relay
+and 1,451 plugin tests, then all 53 live tests plus package, release, compose
+and production-safety checks. Evidence:
+`.claude/spool/1578-scripts-plugin-sh-filter-akashic-records.log` (RED),
+`.claude/spool/1582-scripts-plugin-sh-filter-akashic-records.log` (exact unit
+green), `.claude/spool/1583-scripts-plugin-sh-filter-akashic-records.log`
+(mutation), `.claude/spool/1584-scripts-plugin-sh-filter-akashic-records.log`
+(restored control), and `.claude/spool/1587-scripts-check-sh.log` (full gate).
+No mutation remains.
+
+| Task 12 fix round 3 mutation | Failing regression | Result |
+|---|---|---|
+| Permanently reject readiness on the first retryable `FileManager.start()` failure | `clears attachment startup failure after FileManager retry succeeds` | 1 failed, 26 skipped: `rootsSettled()` retained the first `disk temporarily unavailable` rejection instead of observing the successful retry |
+
 Milestone 3R-1 Task 12 fix round 2 (2026-12-08): an in-flight Make
 Akashic action now checks its lifecycle after every setup await and uses the
 existing local rollback/server-trash path when disposal wins. Initial

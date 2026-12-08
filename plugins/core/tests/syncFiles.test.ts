@@ -6,7 +6,7 @@ import { ByteBudget } from '../src/sync/byteBudget';
 import { ThumbnailService } from '../src/sync/thumbnails';
 import { TransferLane } from '../src/sync/transferLane';
 import type { CommitResponse, FileContent, StartUploadRequest, StartUploadResponse, StorageInfo } from '../src/sync/contract';
-import { FileManager, resolvePlaceholdersBeforeUnbind, type FileNotice, type FilesApi } from '../src/sync/files';
+import { FileManager, resolvePlaceholdersBeforeUnbind, type FileManagerStartState, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
 import * as hashing from '../src/sync/hash';
 import type { DownloadMode } from '../src/sync/registry';
@@ -169,6 +169,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   const prefetchThumbnail = vi.fn((_nodeId: string, _sha256: string) => undefined);
   const thumbnailSignal = vi.fn((_node: LocalNode) => undefined);
   const onStatus = vi.fn();
+  const startStates: FileManagerStartState[] = [];
   let mode: DownloadMode = options.mode ?? (options.mobile ? 'notes-downloaded' : 'available-offline');
   const deps = {
     roleGate: undefined as RoleGate | undefined,
@@ -180,7 +181,8 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
     isMobile: options.mobile ?? false, downloadThreshold: () => options.threshold ?? 20_971_520,
     downloadMode: async () => mode,
     maxFileBytes: () => options.max ?? 268_435_456, pieceBytes: () => api.info.piece_bytes,
-    onNotice: (notice: FileNotice) => notices.push(notice), onStatus, clock,
+    onNotice: (notice: FileNotice) => notices.push(notice), onStatus,
+    onStartState: (state: FileManagerStartState) => startStates.push(state), clock,
   };
   const makeManager = () => {
     const manager = new FileManager(deps);
@@ -214,7 +216,7 @@ async function fixture(options: { local?: string; remote?: string; mobile?: bool
   return {
     api, vault, store, clock, nodes, notices, splitOccupied, recordCommitted, afterCommit, afterAnnounce,
     prefetchThumbnail, thumbnailSignal,
-    onStatus, deps, makeManager, remote, incoming, baseline, manager: makeManager(),
+    onStatus, startStates, deps, makeManager, remote, incoming, baseline, manager: makeManager(),
     setMode: (next: DownloadMode) => { mode = next; },
   };
 }
@@ -2106,8 +2108,13 @@ describe('FileManager', () => {
     const f = await fixture({ local: 'unsent' });
     vi.spyOn(f.vault, 'stat').mockRejectedValueOnce(new Error('disk temporarily unavailable'));
     await expect(f.manager.start()).rejects.toThrow('disk temporarily unavailable');
+    expect(f.startStates).toEqual([
+      { state: 'starting' },
+      { state: 'failed', error: expect.objectContaining({ message: 'disk temporarily unavailable' }), retryPending: true },
+    ]);
     f.clock.advance(1_000);
     await idle(f.manager);
+    expect(f.startStates.map(({ state }) => state)).toEqual(['starting', 'failed', 'starting', 'started']);
     expect(f.api.committed).toHaveLength(1);
   });
 
