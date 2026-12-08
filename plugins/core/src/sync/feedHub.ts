@@ -161,12 +161,11 @@ export class FeedHub {
         for (const listener of this.accountListeners) listener(frame.seq);
       } else {
         for (const listener of this.revokedListeners) listener(frame.rootId);
-        // A mux kick revokes only the server-side subscription. When this hub holds
-        // one root, retire that root's physical connection just as the former
-        // per-root feed did; this also gives its access transition a clean socket
-        // generation. With several roots, keep their shared transport alive. The
-        // revoked runtime will unsubscribe/resubscribe after its access check.
-        if (this.roots.size === 1 && this.roots.has(frame.rootId)) this.replaceSocket('revoked');
+        // A mux kick revokes only the server-side subscription. Retire the physical
+        // connection when this hub holds no root other than the revoked one,
+        // regardless of whether the runtime's unsubscribe or the server's revoked
+        // frame arrives first. With another root, keep the shared transport alive.
+        if ([...this.roots.keys()].every((rootId) => rootId === frame.rootId)) this.replaceSocket('revoked');
       }
     };
     socket.onclose = (event) => {

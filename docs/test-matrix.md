@@ -5,6 +5,15 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 7 K1 (2026-12-08): the required order-independent socket
+retirement mutation was detected and restored. Reverting the revoked-frame root
+predicate left the socket open when unsubscribe preceded `revoked`; the focused
+regression failed. No mutation remains.
+
+| Task 7 K1 mutation | Failing regression | Result |
+|---|---|---|
+| Restore the `this.roots.size === 1 && this.roots.has(frame.rootId)` revocation guard | `retires a lone-root socket when its unsubscribe crosses the revoked frame` | 1 failed: expected socket state `3`, received `1` |
+
 Milestone 3R-1 Task 8 fix round 1 (2026-12-08): the required deletion-batch
 mutation was detected and restored. Removing preclassification of a complete
 vault deletion batch let a child-first delete reach the root API before the

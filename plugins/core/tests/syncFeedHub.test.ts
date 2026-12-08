@@ -149,6 +149,41 @@ describe('FeedHub', () => {
     hub.stop();
   });
 
+  it('retires a lone-root socket when its unsubscribe crosses the revoked frame', async () => {
+    const sockets: Socket[] = [];
+    const hub = new FeedHub({
+      api: {
+        getAccessToken: async () => 'token',
+        onUnauthorized: async () => null,
+      },
+      wsUrl: 'wss://service.test/v2/feed/ws',
+      openSocket: () => {
+        const socket = new Socket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const offA = hub.subscribe(ROOT_A, () => undefined);
+    await tick();
+    sockets[0]!.open();
+
+    offA();
+    sockets[0]!.message({ type: 'revoked', root_id: ROOT_A });
+    await tick();
+    expect(sockets[0]!.readyState).toBe(3);
+    expect(sockets).toHaveLength(2);
+
+    sockets[1]!.open();
+    const offB = hub.subscribe(ROOT_B, () => undefined);
+    sockets[1]!.message({ type: 'revoked', root_id: ROOT_A });
+    await tick();
+    expect(sockets[1]!.readyState).toBe(1);
+    expect(sockets).toHaveLength(2);
+
+    offB();
+    hub.stop();
+  });
+
   it('does not strand a sequence hint delivered while catch-up completion is notifying listeners', async () => {
     let socket!: Socket;
     let cursor = 0;
