@@ -283,6 +283,10 @@ describe('RootActions', () => {
 
   it('accepted share lands under Shared with me', async () => {
     const fixture = setup();
+    fixture.engine.startRoot.mockImplementation(async (root: RootRecord): Promise<undefined> => {
+      await fixture.registry.putRoot(root);
+      return undefined;
+    });
     fixture.api.acceptInvitation.mockResolvedValue({
       vault: { id: OTHER, name: 'Research', role: 'editor', ownerName: 'Alex' },
     });
@@ -295,6 +299,10 @@ describe('RootActions', () => {
     expect(accepted.path).toBe('Shared with me/Alex · Research');
     expect(fixture.api.putPlacement).toHaveBeenCalledWith(OTHER, 'Shared with me/Alex · Research');
     expect(fixture.engine.startRoot).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }));
+    expect(await fixture.registry.roots()).toContainEqual(expect.objectContaining({
+      rootId: OTHER,
+      path: 'Shared with me/Alex · Research',
+    }));
   });
 
   it('accepted file share starts with its authoritative kind', async () => {
@@ -363,7 +371,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     placementAvailable: vi.fn(async () => true),
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn(async () => ({ committed: true, connected: true })),
-    startRoot: vi.fn(async () => undefined),
+    startRoot: vi.fn(async (_record: RootRecord) => undefined),
     stopRoot: vi.fn(async () => undefined),
     placeholderCount: vi.fn(() => 0),
     refreshPlacements: vi.fn(async () => { order.push('refresh'); }),

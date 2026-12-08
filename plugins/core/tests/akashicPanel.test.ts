@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Modal } from 'obsidian';
+import { Modal, Notice } from 'obsidian';
 
 import type { Invitation, Person } from '../src/sync/contract';
 import type { EngineStatus, SyncEngine, SyncStatus } from '../src/sync/engine';
@@ -21,13 +21,14 @@ import {
   type StorageView,
 } from '../src/ui/uiState';
 import { FakeEl } from './stubs/obsidian';
-import { flush } from './helpers';
+import { deferred, flush } from './helpers';
 
 const ROOT_A = 'a'.repeat(32);
 const ROOT_B = 'b'.repeat(32);
 const INVITATION = 'c'.repeat(32);
 
 class TestUiState implements AkashicUiStateReader {
+  generation = 1;
   account: AkashicAccountView = { kind: 'signed-out' };
   connection = { kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' } as const;
   roots: RootView[] = [];
@@ -115,6 +116,7 @@ function button(rootEl: FakeEl, label: string): FakeEl {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  (Notice as unknown as { messages: string[] }).messages.length = 0;
 });
 
 describe('Akashic panel', () => {
@@ -166,7 +168,7 @@ describe('Akashic panel', () => {
     expect(host.pauseTransfers).toHaveBeenCalledOnce();
   });
 
-  it('accept from the panel places the share under Shared with me', async () => {
+  it('forwards invitation acceptance to the host and removes the settled card', async () => {
     const state = new TestUiState();
     signedIn(state);
     state.invitations = [{
@@ -177,11 +179,9 @@ describe('Akashic panel', () => {
       role: 'editor',
       createdAt: '2026-12-08T00:00:00Z',
     }];
-    let placed = '';
     const { host, panel, root: rootEl } = setup(state);
     vi.mocked(host.acceptInvitation).mockImplementation(async (id) => {
       expect(id).toBe(INVITATION);
-      placed = 'Shared with me/Cara · Biology';
       state.invitations = [];
       state.emit();
     });
@@ -192,7 +192,7 @@ describe('Akashic panel', () => {
     await flush();
 
     expect(host.acceptInvitation).toHaveBeenCalledExactlyOnceWith(INVITATION);
-    expect(placed).toBe('Shared with me/Cara · Biology');
+    expect(rootEl.textContent).not.toContain('Cara shared “Biology”');
   });
 
   it('Add from Akashic lists only roots this vault does not hold', async () => {
@@ -223,7 +223,7 @@ describe('Akashic panel', () => {
     expect(names).not.toContain('Physics 2026');
   });
 
-  it('restore from Deleted Akashic folders brings the root back', async () => {
+  it('forwards a deleted-root restore to the host and removes the settled row', async () => {
     const state = new TestUiState();
     signedIn(state);
     const deleted: RootInfo = {
@@ -235,10 +235,6 @@ describe('Akashic panel', () => {
     };
     const { host, panel, root: rootEl } = setup(state);
     vi.mocked(host.listDeletedRoots).mockResolvedValue([deleted]);
-    vi.mocked(host.restoreDeletedRoot).mockImplementation(async () => {
-      state.roots.push(root(ROOT_B, 'Biology'));
-      state.emit();
-    });
     await panel.onOpen();
 
     button(rootEl, 'More').click();
@@ -249,7 +245,155 @@ describe('Akashic panel', () => {
     await flush();
 
     expect(host.restoreDeletedRoot).toHaveBeenCalledExactlyOnceWith(ROOT_B);
-    expect(state.roots.map(({ rootId }) => rootId)).toContain(ROOT_B);
+    expect(rootEl.textContent).not.toContain('Biology');
+  });
+
+  it.each(['accepted', 'declined'] as const)(
+    'keeps a successfully %s invitation settled when refresh fails',
+    async (answer) => {
+      const state = new TestUiState();
+      signedIn(state);
+      state.invitations = [{
+        id: INVITATION,
+        vaultId: ROOT_B,
+        vaultName: 'Biology',
+        fromName: 'Cara',
+        role: 'editor',
+        createdAt: '2026-12-08T00:00:00Z',
+      }];
+      const { host, panel, root: rootEl } = setup(state);
+      vi.mocked(host.checkInvitations).mockRejectedValueOnce(new Error('offline'));
+      await panel.onOpen();
+
+      button(rootEl, answer === 'accepted' ? 'Accept' : 'Decline').click();
+      await flush();
+      state.emit();
+
+      expect(rootEl.textContent).not.toContain('Cara shared “Biology”');
+      expect((Notice as unknown as { messages: string[] }).messages).toContain(
+        `The invitation was ${answer}, but the invitations list could not be refreshed. Try again.`,
+      );
+    },
+  );
+
+  it('drops an old trash response after an account switch and a new trash request', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const oldTrash = deferred<RootInfo[]>();
+    const newTrash = deferred<RootInfo[]>();
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.listDeletedRoots)
+      .mockImplementationOnce(() => oldTrash.promise)
+      .mockImplementationOnce(() => newTrash.promise);
+    await panel.onOpen();
+
+    button(rootEl, 'More').click();
+    button(rootEl, 'Deleted Akashic folders').click();
+    state.generation++;
+    state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
+    state.roots = [root(ROOT_A, 'Bea root')];
+    state.emit();
+    button(rootEl, 'More').click();
+    button(rootEl, 'Deleted Akashic folders').click();
+
+    oldTrash.resolve([{
+      id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    }]);
+    await flush();
+    expect(rootEl.textContent).not.toContain('Account A secret');
+
+    newTrash.resolve([{
+      id: ROOT_A, name: 'Account B trash', kind: 'folder', role: 'owner', ownerName: 'Bea',
+    }]);
+    await flush();
+    expect(rootEl.textContent).toContain('Account B trash');
+  });
+
+  it('closes the add-roots modal when the account generation changes', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.listRoots).mockResolvedValue([{
+      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    }]);
+    let opened: AddRootsModal | null = null;
+    const originalOpen = Modal.prototype.open;
+    vi.spyOn(AddRootsModal.prototype, 'open').mockImplementation(function (this: AddRootsModal) {
+      opened = this;
+      originalOpen.call(this);
+    });
+    await panel.onOpen();
+    button(rootEl, 'More').click();
+    button(rootEl, 'Add from Akashic…').click();
+    await flush();
+    expect(opened).not.toBeNull();
+    expect((opened as unknown as { opened: boolean }).opened).toBe(true);
+
+    state.generation++;
+    state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
+    state.emit();
+
+    expect((opened as unknown as { opened: boolean }).opened).toBe(false);
+  });
+
+  it('drops an add-roots list that resolves after the account generation changes', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const roots = deferred<RootInfo[]>();
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.listRoots).mockImplementationOnce(() => roots.promise);
+    const open = vi.spyOn(AddRootsModal.prototype, 'open');
+    await panel.onOpen();
+
+    button(rootEl, 'More').click();
+    button(rootEl, 'Add from Akashic…').click();
+    state.generation++;
+    state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
+    state.emit();
+    roots.resolve([{
+      id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    }]);
+    await flush();
+
+    expect(open).not.toHaveBeenCalled();
+    expect(rootEl.textContent).not.toContain('Account A secret');
+  });
+
+  it('reports people, add-list, trash-list, and restore failures', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    vi.spyOn(state, 'peopleFor').mockRejectedValue(new Error('offline'));
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.listRoots).mockRejectedValue(new Error('offline'));
+    vi.mocked(host.listDeletedRoots).mockRejectedValue(new Error('offline'));
+    vi.mocked(host.restoreDeletedRoot).mockRejectedValue(new Error('offline'));
+    await panel.onOpen();
+    await flush();
+
+    button(rootEl, 'More').click();
+    button(rootEl, 'Add from Akashic…').click();
+    await flush();
+    button(rootEl, 'More').click();
+    button(rootEl, 'Deleted Akashic folders').click();
+    await flush();
+
+    vi.mocked(host.listDeletedRoots).mockResolvedValueOnce([{
+      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    }]);
+    button(rootEl, 'Back').click();
+    button(rootEl, 'More').click();
+    button(rootEl, 'Deleted Akashic folders').click();
+    await flush();
+    button(rootEl, 'Restore').click();
+    await flush();
+
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual(expect.arrayContaining([
+      'Could not load people. Try again.',
+      'Could not load Akashic folders. Try again.',
+      'Could not load deleted Akashic folders. Try again.',
+      'Could not restore Biology. Try again.',
+    ]));
+    expect(button(rootEl, 'Restore').disabled).toBe(false);
   });
 
   it('has no explanatory paragraph elements', async () => {
@@ -293,6 +437,7 @@ describe('Akashic UI state', () => {
       email: null,
     }]);
     const host: AkashicUiStateHost = {
+      generation: () => 1,
       sessionState: () => ({
         kind: 'signed_in',
         user: { id: '2'.repeat(32), email: null, display_name: 'Alex', role: 'member' },
@@ -322,7 +467,128 @@ describe('Akashic UI state', () => {
     expect(people).toHaveBeenCalledExactlyOnceWith(ROOT_A);
     ui.dispose();
   });
+
+  it('clears roots before the first account-transition emit and drops old people results', async () => {
+    let generation = 1;
+    let session = signedInSession('Alex', '2'.repeat(32));
+    let engine = projectionEngine(new Map([[ROOT_A, liveStatus()]]));
+    const rootRecords = vi.fn(async () => [record(ROOT_A, 'Visible A')]);
+    const pendingPeople = deferred<readonly Person[]>();
+    const people = vi.fn(() => pendingPeople.promise);
+    const host: AkashicUiStateHost = {
+      generation: () => generation,
+      sessionState: () => session,
+      connectionSnapshot: () => ({ kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' }),
+      engine: () => engine,
+      rootRecords,
+      invitations: () => [],
+      people,
+      rootIdForPath: () => ROOT_A,
+      subscribeSession: () => () => undefined,
+      subscribeConnection: () => () => undefined,
+      subscribeUi: () => () => undefined,
+      subscribeInvitations: () => () => undefined,
+    };
+    const ui = new AkashicUiState(host);
+    await flush();
+    expect(ui.roots.map(({ rootId }) => rootId)).toEqual([ROOT_A]);
+    const oldPeople = ui.peopleFor(ROOT_A);
+
+    const nextRecords = deferred<RootRecord[]>();
+    rootRecords.mockImplementationOnce(() => nextRecords.promise);
+    generation = 2;
+    session = signedInSession('Bea', '4'.repeat(32));
+    engine = projectionEngine(new Map([[ROOT_B, liveStatus()]]));
+    const refreshing = ui.refresh();
+
+    expect(ui.generation).toBe(2);
+    expect(ui.roots).toEqual([]);
+    expect(await ui.peopleFor(ROOT_A)).toEqual([]);
+    expect(people).toHaveBeenCalledOnce();
+    pendingPeople.resolve([{
+      userId: '5'.repeat(32), displayName: 'Cara', role: 'editor', email: null,
+    }]);
+    expect(await oldPeople).toEqual([]);
+    nextRecords.resolve([record(ROOT_B, 'Visible B')]);
+    await refreshing;
+    expect(ui.roots.map(({ rootId }) => rootId)).toEqual([ROOT_B]);
+    ui.dispose();
+  });
+
+  it('removes a revoked root before waiting for the registry read', async () => {
+    let status = new Map([[ROOT_A, liveStatus()]]);
+    const engine = {
+      status: () => ({ aggregate: liveStatus(), roots: status }),
+      transfers: () => [],
+    } as unknown as SyncEngine;
+    const rootRecords = vi.fn(async () => [record(ROOT_A, 'Visible')]);
+    const host = projectionHost(engine, rootRecords);
+    const ui = new AkashicUiState(host);
+    await flush();
+    expect(ui.roots.map(({ rootId }) => rootId)).toEqual([ROOT_A]);
+
+    const pending = deferred<RootRecord[]>();
+    rootRecords.mockImplementationOnce(() => pending.promise);
+    status = new Map();
+    const refreshing = ui.refresh();
+
+    expect(ui.roots).toEqual([]);
+    pending.resolve([record(ROOT_A, 'Stale')]);
+    await refreshing;
+    expect(ui.roots).toEqual([]);
+    ui.dispose();
+  });
+
+  it('fails closed when the registry root read is rejected', async () => {
+    const engine = projectionEngine(new Map([[ROOT_A, liveStatus()]]));
+    const rootRecords = vi.fn(async () => [record(ROOT_A, 'Visible')]);
+    const ui = new AkashicUiState(projectionHost(engine, rootRecords));
+    await flush();
+    expect(ui.roots.map(({ rootId }) => rootId)).toEqual([ROOT_A]);
+
+    rootRecords.mockRejectedValueOnce(new Error('indexeddb failed'));
+    await ui.refresh();
+
+    expect(ui.roots).toEqual([]);
+    ui.dispose();
+  });
 });
+
+function signedInSession(displayName: string, userId: string) {
+  return {
+    kind: 'signed_in' as const,
+    user: { id: userId, email: null, display_name: displayName, role: 'member' as const },
+    deviceSessionId: '3'.repeat(32),
+    deviceName: 'iPad',
+  };
+}
+
+function projectionEngine(roots: EngineStatus['roots']): SyncEngine {
+  return {
+    status: () => ({ aggregate: liveStatus(), roots }),
+    transfers: () => [],
+  } as unknown as SyncEngine;
+}
+
+function projectionHost(
+  engine: SyncEngine,
+  rootRecords: () => Promise<RootRecord[]>,
+): AkashicUiStateHost {
+  return {
+    generation: () => 1,
+    sessionState: () => signedInSession('Alex', '2'.repeat(32)),
+    connectionSnapshot: () => ({ kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' }),
+    engine: () => engine,
+    rootRecords,
+    invitations: () => [],
+    people: async () => [],
+    rootIdForPath: () => ROOT_A,
+    subscribeSession: () => () => undefined,
+    subscribeConnection: () => () => undefined,
+    subscribeUi: () => () => undefined,
+    subscribeInvitations: () => () => undefined,
+  };
+}
 
 function record(rootId: string, name: string): RootRecord {
   return {

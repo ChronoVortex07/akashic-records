@@ -116,6 +116,9 @@ export default class AkashicRecordsPlugin extends Plugin {
   private workspaceReady = false;
   private signOutGeneration = 0;
   private syncGeneration = 0;
+  private syncEngineGeneration = -1;
+  private rootActionsGeneration = -1;
+  private syncAccountIdentity: string | null = null;
   private syncTransition: Promise<void> = Promise.resolve();
   private offSession: (() => void) | null = null;
   private offSyncStatus: (() => void) | null = null;
@@ -130,6 +133,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private readonly accountModals = new Set<Modal>();
   private readonly syncModals = new Set<Modal>();
   private readonly syncUiListeners = new Set<() => void>();
+  private readonly restoredRootsAwaitingAdd = new Map<string, number>();
   private activeShareModal: ShareModal | null = null;
   private activeShareRootId: string | null = null;
   private bindingInFlight = false;
@@ -204,12 +208,24 @@ export default class AkashicRecordsPlugin extends Plugin {
       clock,
     );
     this.applyConnectionConfig();
+    // Invalidate the account generation before the projection handles the same session signal.
+    this.offSession = this.sessions.subscribe((state) => {
+      if (this.syncIdentity(state) === this.syncAccountIdentity) return;
+      if (state.kind === 'signed_in') this.invitationPoller?.stop();
+      else {
+        this.invitationAccount = null;
+        this.invitationPoller?.reset();
+      }
+      void this.setSyncState(state);
+    });
     this.uiState = new AkashicUiState({
+      generation: () => this.syncGeneration,
       sessionState: () => this.sessions.getState(),
       connectionSnapshot: () => this.connection.getSnapshot(),
       engine: () => {
         const engine = this.syncEngine;
-        return engine !== null && typeof engine.status === 'function' && typeof engine.transfers === 'function'
+        return this.syncEngineGeneration === this.syncGeneration
+          && engine !== null && typeof engine.status === 'function' && typeof engine.transfers === 'function'
           ? engine
           : null;
       },
@@ -251,14 +267,6 @@ export default class AkashicRecordsPlugin extends Plugin {
       }
     }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync));
-    this.offSession = this.sessions.subscribe((state) => {
-      if (state.kind === 'signed_in') this.invitationPoller?.stop();
-      else {
-        this.invitationAccount = null;
-        this.invitationPoller?.reset();
-      }
-      void this.setSyncState(state);
-    });
     await this.setSyncState(this.sessions.getState());
     if (this.disposed) return;
     this.app.workspace.onLayoutReady(() => {
@@ -395,6 +403,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.accountSync = null;
     this.rootActions?.stop();
     this.rootActions = null;
+    this.rootActionsGeneration = -1;
     this.pendingPlaceholderOpens.clear();
     for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
     this.explorerDecorations?.stop();
@@ -402,6 +411,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.editorSync.setEngine(null);
     const engine = this.syncEngine;
     this.syncEngine = null;
+    this.syncEngineGeneration = -1;
     const stopping = engine?.stop() ?? Promise.resolve();
     const transitions = this.syncTransition;
     const store = this.syncStoreHandle;
@@ -631,8 +641,9 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async addRoots(rootIds: readonly string[]): Promise<unknown> {
     this.requireSignedIn();
-    if (this.rootActions === null) throw new Error('Sync is not ready');
-    return this.rootActions.addRoots(rootIds);
+    const actions = this.currentRootActions();
+    if (actions === null) throw new Error('Sync is not ready');
+    return actions.addRoots(rootIds);
   }
 
   setAutoAdd(enabled: boolean): Promise<void> {
@@ -647,8 +658,21 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async restoreDeletedRoot(rootId: string): Promise<void> {
     this.requireSignedIn();
-    await this.createSyncApi().restoreRoot(rootId);
-    await this.rootActions?.addRoots([rootId]);
+    const generation = this.syncGeneration;
+    const actions = this.currentRootActions();
+    if (actions === null) throw new Error('Sync is not ready');
+    if (this.restoredRootsAwaitingAdd.get(rootId) !== generation) {
+      await this.createSyncApi().restoreRoot(rootId);
+      if (generation !== this.syncGeneration || actions !== this.rootActions) {
+        throw new Error('Akashic account changed during restore');
+      }
+      this.restoredRootsAwaitingAdd.set(rootId, generation);
+    }
+    await actions.addRoots([rootId]);
+    if (generation !== this.syncGeneration || actions !== this.rootActions) {
+      throw new Error('Akashic account changed during restore');
+    }
+    this.restoredRootsAwaitingAdd.delete(rootId);
     this.notifySyncUi();
   }
 
@@ -667,7 +691,7 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async acceptInvitation(id: string): Promise<VaultInfo> {
     this.requireSignedIn();
-    const actions = this.rootActions;
+    const actions = this.currentRootActions();
     if (actions === null) throw new Error('Sync is not ready');
     const root = await actions.acceptInvitation(id);
     return { id: root.rootId, name: root.name, role: root.role, ownerName: root.ownerName };
@@ -1290,8 +1314,18 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.browserContinuationModal = null;
   }
 
+  private closeAccountModals(): void {
+    for (const modal of [...this.accountModals]) modal.close();
+    this.accountModals.clear();
+    this.browserContinuationModal = null;
+  }
+
   private setSyncState(state: SessionState): Promise<void> {
+    this.syncAccountIdentity = this.syncIdentity(state);
     const generation = ++this.syncGeneration;
+    this.restoredRootsAwaitingAdd.clear();
+    this.closeAccountModals();
+    this.notifySyncUi();
     const transition = this.syncTransition.then(() => this.applySyncState(state, generation));
     this.syncTransition = transition.catch(() => undefined);
     return transition;
@@ -1325,8 +1359,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.accountSync = null;
     this.rootActions?.stop();
     this.rootActions = null;
+    this.rootActionsGeneration = -1;
     this.editorSync.setEngine(null);
     this.syncEngine = null;
+    this.syncEngineGeneration = -1;
     this.pendingPlaceholderOpens.clear();
     for (const leaf of this.placeholderOpenViews.keys()) this.clearPlaceholderOpenView(leaf);
     this.explorerDecorations?.setEngine(null);
@@ -1390,7 +1426,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     });
     engine.setRootActions(actions);
     this.syncEngine = engine;
+    this.syncEngineGeneration = generation;
     this.rootActions = actions;
+    this.rootActionsGeneration = generation;
     this.explorerDecorations?.setEngine(engine);
     this.offSyncStatus = engine.subscribe(() => {
       const status = engine.getStatus();
@@ -1448,8 +1486,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.offSyncNodes = null;
       this.editorSync.setEngine(null);
       this.syncEngine = null;
+      this.syncEngineGeneration = -1;
       actions.stop();
       this.rootActions = null;
+      this.rootActionsGeneration = -1;
       this.explorerDecorations?.setEngine(null);
       await engine.stop();
       return;
@@ -1587,6 +1627,16 @@ export default class AkashicRecordsPlugin extends Plugin {
     const state = this.sessions.getState();
     if (state.kind !== 'signed_in') throw new Error('Sign in to use sync');
     return state;
+  }
+
+  private currentRootActions(): RootActions | null {
+    return this.rootActionsGeneration === this.syncGeneration ? this.rootActions : null;
+  }
+
+  private syncIdentity(state: SessionState): string | null {
+    return state.kind === 'signed_in'
+      ? `${serviceUrlIdentity(this.settings.serviceUrl)}\n${state.user.id}\n${state.deviceSessionId}`
+      : null;
   }
 
   private trackSyncModal(modal: Modal, afterClose?: () => void): void {

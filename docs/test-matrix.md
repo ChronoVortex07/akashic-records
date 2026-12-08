@@ -5,6 +5,25 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-1 Task 10 fix round 1 (2026-12-08): account and engine
+transitions now use one plugin-owned generation token across the UI projection
+and panel requests. The required mutation removed the generation check from a
+trash-list response; the account-switch regression exposed account A's trash
+inside account B. The guard was restored immediately and the named control
+passed. The final focused command passed 126/126. The plugin gate passed 1,415
+tests with 43 live tests skipped; lint, types, builds, package and release
+checks passed. The live gate passed 43/43 with health, fixed-string canary and
+token-material checks clean. No mutation remains. Evidence:
+`.claude/spool/1438-scripts-plugin-sh-filter-akashic-records.log` (mutation)
+and `.claude/spool/1439-scripts-plugin-sh-filter-akashic-records.log`
+(restored control), `.claude/spool/1447-scripts-plugin-sh-filter-akashic-records.log`
+(focused), `.claude/spool/1448-scripts-plugin-sh-check.log` (plugin gate), and
+`.claude/spool/1449-scripts-e2e-sh.log` (live gate).
+
+| Task 10 fix round 1 mutation | Failing regression | Result |
+|---|---|---|
+| Skip the account-generation check when a trash-list response resolves | `drops an old trash response after an account switch and a new trash request` | 1 failed, 14 skipped: account A's deleted root appeared in account B's open trash view |
+
 Milestone 3R-1 Task 10 (2026-12-08): the Akashic UI projection filters
 registry records through the current engine's account-visible root map before
 exposing roots or allowing a people lookup. The required mutation removed that

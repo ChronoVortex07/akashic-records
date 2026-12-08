@@ -1,4 +1,4 @@
-import { ItemView, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
+import { ItemView, Notice, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
 
 import type { CoreSettings } from '../settings';
 import type { RootInfo } from '../sync/rootsContract';
@@ -41,6 +41,12 @@ export class AkashicPanel extends ItemView {
   private people: Awaited<ReturnType<AkashicUiStateReader['peopleFor']>> = [];
   private peopleGeneration = 0;
   private addRootsModal: AddRootsModal | null = null;
+  private accountGeneration: number | null = null;
+  private addRootsRequest = 0;
+  private trashRequest = 0;
+  private readonly invitationsInFlight = new Set<string>();
+  private readonly settledInvitations = new Set<string>();
+  private readonly restoringRoots = new Set<string>();
 
   constructor(leaf: WorkspaceLeaf, private readonly host: AkashicPanelHost) {
     super(leaf);
@@ -66,13 +72,13 @@ export class AkashicPanel extends ItemView {
   override async onClose(): Promise<void> {
     this.unsubscribe?.();
     this.unsubscribe = null;
-    this.peopleGeneration++;
-    this.addRootsModal?.close();
-    this.addRootsModal = null;
+    this.resetAccountState();
+    this.accountGeneration = null;
     this.contentEl.empty();
   }
 
   private render(): void {
+    this.syncAccountGeneration();
     const root = this.contentEl;
     root.empty();
     root.addClass('akashic-panel');
@@ -146,7 +152,12 @@ export class AkashicPanel extends ItemView {
 
   private renderInvitations(parent: HTMLElement): void {
     const section = this.section(parent, 'Invitations');
+    const visibleIds = new Set(this.host.uiState.invitations.map(({ id }) => id));
+    for (const id of this.settledInvitations) {
+      if (!visibleIds.has(id)) this.settledInvitations.delete(id);
+    }
     for (const invitation of this.host.uiState.invitations) {
+      if (this.settledInvitations.has(invitation.id)) continue;
       const card = section.createDiv({ cls: 'akashic-panel-card' });
       card.createDiv({
         cls: 'akashic-panel-line',
@@ -154,12 +165,14 @@ export class AkashicPanel extends ItemView {
       });
       const actions = card.createDiv({ cls: 'akashic-panel-actions' });
       const accept = actions.createEl('button', { cls: 'mod-cta', text: 'Accept' });
+      accept.disabled = this.invitationsInFlight.has(invitation.id);
       accept.addEventListener('click', () => {
-        void this.answerInvitation(invitation.id, true, accept);
+        void this.answerInvitation(invitation.id, true);
       });
       const decline = actions.createEl('button', { text: 'Decline' });
+      decline.disabled = this.invitationsInFlight.has(invitation.id);
       decline.addEventListener('click', () => {
-        void this.answerInvitation(invitation.id, false, decline);
+        void this.answerInvitation(invitation.id, false);
       });
     }
   }
@@ -213,7 +226,8 @@ export class AkashicPanel extends ItemView {
       const row = section.createDiv({ cls: 'akashic-panel-line' });
       row.createSpan({ text: root.name });
       const restore = row.createEl('button', { text: 'Restore' });
-      restore.addEventListener('click', () => { void this.restoreRoot(root, restore); });
+      restore.disabled = this.restoringRoots.has(root.id);
+      restore.addEventListener('click', () => { void this.restoreRoot(root); });
     }
   }
 
@@ -241,7 +255,7 @@ export class AkashicPanel extends ItemView {
     const deleted = menu.createEl('button', { text: 'Deleted Akashic folders' });
     deleted.addEventListener('click', () => { void this.openDeletedRoots(); });
     const signOut = menu.createEl('button', { text: 'Sign out' });
-    signOut.addEventListener('click', () => { void this.host.signOut(); });
+    signOut.addEventListener('click', () => { void this.signOut(); });
   }
 
   private section(parent: HTMLElement, title: string): HTMLElement {
@@ -250,64 +264,182 @@ export class AkashicPanel extends ItemView {
     return section;
   }
 
-  private async answerInvitation(id: string, accept: boolean, button: HTMLButtonElement): Promise<void> {
-    button.disabled = true;
+  private async answerInvitation(id: string, accept: boolean): Promise<void> {
+    if (this.invitationsInFlight.has(id) || this.settledInvitations.has(id)) return;
+    const generation = this.currentGeneration();
+    this.invitationsInFlight.add(id);
+    this.render();
     try {
       if (accept) await this.host.acceptInvitation(id);
       else await this.host.declineInvitation(id);
+    } catch {
+      if (!this.isCurrent(generation)) return;
+      this.invitationsInFlight.delete(id);
+      this.render();
+      new Notice(`Could not ${accept ? 'accept' : 'decline'} the invitation. Try again.`);
+      return;
+    }
+    if (!this.isCurrent(generation)) return;
+    this.invitationsInFlight.delete(id);
+    this.settledInvitations.add(id);
+    this.render();
+    try {
       await this.host.checkInvitations();
     } catch {
-      button.disabled = false;
+      if (this.isCurrent(generation)) {
+        new Notice(
+          `The invitation was ${accept ? 'accepted' : 'declined'}, ` +
+          'but the invitations list could not be refreshed. Try again.',
+        );
+      }
     }
   }
 
   private async loadPeople(rootId: string, generation: number): Promise<void> {
-    const people = await this.host.uiState.peopleFor(rootId);
-    if (generation !== this.peopleGeneration || rootId !== this.peopleRootId) return;
+    const accountGeneration = this.currentGeneration();
+    let people: Awaited<ReturnType<AkashicUiStateReader['peopleFor']>>;
+    try {
+      people = await this.host.uiState.peopleFor(rootId);
+    } catch {
+      if (
+        this.isCurrent(accountGeneration)
+        && generation === this.peopleGeneration && rootId === this.peopleRootId
+      ) new Notice('Could not load people. Try again.');
+      return;
+    }
+    if (
+      !this.isCurrent(accountGeneration)
+      || generation !== this.peopleGeneration || rootId !== this.peopleRootId
+    ) return;
     this.people = people;
     this.render();
   }
 
   private async openAddRoots(): Promise<void> {
+    const generation = this.currentGeneration();
+    const request = ++this.addRootsRequest;
     const held = new Set(this.host.uiState.roots.map(({ rootId }) => rootId));
+    this.menuOpen = false;
+    this.render();
     let roots: RootInfo[];
     try {
       roots = (await this.host.listRoots()).filter(({ id }) => !held.has(id));
     } catch {
+      if (this.isCurrent(generation) && request === this.addRootsRequest) {
+        new Notice('Could not load Akashic folders. Try again.');
+      }
       return;
     }
+    if (!this.isCurrent(generation) || request !== this.addRootsRequest) return;
     const modal = new AddRootsModal(this.host.app, roots, {
-      addRoots: (rootIds) => this.host.addRoots(rootIds),
-      setAutoAdd: (enabled) => this.host.setAutoAdd(enabled),
+      addRoots: async (rootIds) => {
+        this.requireCurrent(generation);
+        try {
+          const result = await this.host.addRoots(rootIds);
+          this.requireCurrent(generation);
+          return result;
+        } catch (error) {
+          if (this.isCurrent(generation)) new Notice('Could not add the selected folders. Try again.');
+          throw error;
+        }
+      },
+      setAutoAdd: async (enabled) => {
+        this.requireCurrent(generation);
+        try {
+          await this.host.setAutoAdd(enabled);
+          this.requireCurrent(generation);
+        } catch (error) {
+          if (this.isCurrent(generation)) new Notice('Could not save the automatic add setting. Try again.');
+          throw error;
+        }
+      },
     });
     this.addRootsModal = modal;
     modal.open();
   }
 
   private async openDeletedRoots(): Promise<void> {
+    const generation = this.currentGeneration();
+    const request = ++this.trashRequest;
     this.menuOpen = false;
     this.deletedOpen = true;
     this.deletedRoots = null;
     this.render();
     try {
       const roots = await this.host.listDeletedRoots();
-      if (!this.deletedOpen) return;
+      if (!this.isCurrent(generation) || request !== this.trashRequest || !this.deletedOpen) return;
       this.deletedRoots = [...roots];
       this.render();
     } catch {
-      if (this.deletedOpen) this.deletedRoots = [];
+      if (this.isCurrent(generation) && request === this.trashRequest && this.deletedOpen) {
+        this.deletedRoots = [];
+        this.render();
+        new Notice('Could not load deleted Akashic folders. Try again.');
+      }
     }
   }
 
-  private async restoreRoot(root: RootInfo, button: HTMLButtonElement): Promise<void> {
-    button.disabled = true;
+  private async restoreRoot(root: RootInfo): Promise<void> {
+    if (this.restoringRoots.has(root.id)) return;
+    const generation = this.currentGeneration();
+    this.restoringRoots.add(root.id);
+    this.render();
     try {
       await this.host.restoreDeletedRoot(root.id);
+      if (!this.isCurrent(generation)) return;
+      this.restoringRoots.delete(root.id);
       this.deletedRoots = this.deletedRoots?.filter(({ id }) => id !== root.id) ?? [];
       this.render();
     } catch {
-      button.disabled = false;
+      if (!this.isCurrent(generation)) return;
+      this.restoringRoots.delete(root.id);
+      this.render();
+      new Notice(`Could not restore ${root.name}. Try again.`);
     }
+  }
+
+  private async signOut(): Promise<void> {
+    const generation = this.currentGeneration();
+    try {
+      await this.host.signOut();
+    } catch {
+      if (this.isCurrent(generation)) new Notice('Could not sign out. Try again.');
+    }
+  }
+
+  private syncAccountGeneration(): void {
+    const generation = this.host.uiState.generation;
+    if (generation === this.accountGeneration) return;
+    this.resetAccountState();
+    this.accountGeneration = generation;
+  }
+
+  private resetAccountState(): void {
+    this.menuOpen = false;
+    this.deletedOpen = false;
+    this.deletedRoots = null;
+    this.peopleRootId = null;
+    this.people = [];
+    this.peopleGeneration++;
+    this.addRootsRequest = 0;
+    this.trashRequest = 0;
+    this.invitationsInFlight.clear();
+    this.settledInvitations.clear();
+    this.restoringRoots.clear();
+    this.addRootsModal?.close();
+    this.addRootsModal = null;
+  }
+
+  private currentGeneration(): number {
+    return this.accountGeneration ?? this.host.uiState.generation;
+  }
+
+  private isCurrent(generation: number): boolean {
+    return this.accountGeneration === generation && this.host.uiState.generation === generation;
+  }
+
+  private requireCurrent(generation: number): void {
+    if (!this.isCurrent(generation)) throw new Error('Akashic account changed');
   }
 }
 

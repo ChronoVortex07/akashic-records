@@ -18,6 +18,8 @@ import { ByteBudget } from '../src/sync/byteBudget';
 import { sha256Bytes } from '../src/sync/hash';
 import { MemoryVault } from './memoryVault';
 import { migrateLegacyBinding, type RootRecord } from '../src/sync/registry';
+import { RootActions, type RootActionEngine } from '../src/sync/rootActions';
+import type { RootInfo } from '../src/sync/rootsContract';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
@@ -92,6 +94,110 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it('requires root actions before restore and retries only the local add after the server commit', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
+      kind: 'signed_in',
+      user: { ...USER, role: 'member' },
+      deviceSessionId: '1'.repeat(32),
+      deviceName: 'Linux desktop',
+    });
+    const restored: RootInfo = {
+      id: 'a'.repeat(32), name: 'Restored', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    };
+    const restoreRoot = vi.fn(async () => undefined);
+    const api = {
+      restoreRoot,
+      createRoot: vi.fn(),
+      putPlacement: vi.fn(async () => undefined),
+      renameRoot: vi.fn(),
+      trashRoot: vi.fn(),
+      leave: vi.fn(),
+      acceptInvitation: vi.fn(),
+      listRoots: vi.fn(async () => [restored]),
+      listPlacements: vi.fn(async () => []),
+    };
+    const createApi = vi.spyOn(
+      plugin as unknown as { createSyncApi(): typeof api },
+      'createSyncApi',
+    ).mockReturnValue(api);
+
+    await expect(plugin.restoreDeletedRoot(restored.id)).rejects.toThrow('Sync is not ready');
+    expect(createApi).not.toHaveBeenCalled();
+    expect(restoreRoot).not.toHaveBeenCalled();
+
+    const records = new Map<string, RootRecord>();
+    const startRoot = vi.fn(async (record: RootRecord) => {
+      if (startRoot.mock.calls.length === 1) throw new Error('local start failed');
+      records.set(record.rootId, record);
+      await plugin.syncRegistry.putRoot(record);
+    });
+    const engine: RootActionEngine = {
+      rootRecord: (rootId) => records.get(rootId) ?? null,
+      createRootRecord: (root, path, state = 'active') => ({
+        rootId: root.id,
+        name: root.name,
+        kind: root.kind,
+        role: root.role,
+        ownerName: root.ownerName,
+        storeName: `test:${root.id}`,
+        path,
+        state,
+      }),
+      placementAvailable: async () => true,
+      planRootBinding: vi.fn(),
+      bindRoot: vi.fn(),
+      startRoot,
+      stopRoot: vi.fn(),
+      placeholderCount: () => 0,
+      refreshPlacements: vi.fn(),
+      forgetSubtree: vi.fn(),
+      restoreRoot: vi.fn(),
+      updatePlacement: vi.fn(),
+      stagePlacement: vi.fn(),
+      completePlacement: vi.fn(),
+    };
+    const actions = new RootActions({
+      engine,
+      registry: plugin.syncRegistry,
+      api,
+      prompt: async () => null,
+    });
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      rootActions: actions,
+      rootActionsGeneration: (plugin as unknown as { syncGeneration: number }).syncGeneration,
+    });
+
+    await expect(plugin.restoreDeletedRoot(restored.id)).rejects.toThrow('local start failed');
+    expect(restoreRoot).toHaveBeenCalledExactlyOnceWith(restored.id);
+    expect(await plugin.syncRegistry.roots()).toEqual([]);
+
+    await plugin.restoreDeletedRoot(restored.id);
+
+    expect(restoreRoot).toHaveBeenCalledExactlyOnceWith(restored.id);
+    expect(startRoot).toHaveBeenCalledTimes(2);
+    expect(await plugin.syncRegistry.roots()).toEqual([
+      expect.objectContaining({ rootId: restored.id, path: 'Restored' }),
+    ]);
+    plugin.onunload();
+  });
+
+  it('closes account-owned modals as soon as the account generation changes', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const close = vi.spyOn(SignInCodeModal.prototype, 'close');
+    plugin.openSignInCodeModal();
+
+    const transition = (plugin as unknown as {
+      setSyncState(state: { kind: 'signed_out' }): Promise<void>;
+    }).setSyncState({ kind: 'signed_out' });
+
+    expect(close).toHaveBeenCalledOnce();
+    await transition;
+    plugin.onunload();
+  });
+
   it('tracks open attachments from every workspace leaf', () => {
     const { app } = setup();
     const note = new MarkdownView({} as WorkspaceLeaf);

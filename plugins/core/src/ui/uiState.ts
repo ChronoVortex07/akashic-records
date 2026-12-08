@@ -42,6 +42,7 @@ export interface RootView {
 }
 
 export interface AkashicUiStateReader {
+  readonly generation: number;
   readonly account: AkashicAccountView;
   readonly connection: ConnectionSnapshot;
   readonly roots: readonly RootView[];
@@ -55,6 +56,7 @@ export interface AkashicUiStateReader {
 }
 
 export interface AkashicUiStateHost {
+  generation(): number;
   sessionState(): SessionState;
   connectionSnapshot(): ConnectionSnapshot;
   engine(): SyncEngine | null;
@@ -70,6 +72,7 @@ export interface AkashicUiStateHost {
 
 /** Immutable account-scoped projection shared by every Task 10 UI surface. */
 export class AkashicUiState implements AkashicUiStateReader {
+  generation: number;
   account: AkashicAccountView = { kind: 'signed-out' };
   connection: ConnectionSnapshot;
   roots: readonly RootView[] = [];
@@ -81,9 +84,11 @@ export class AkashicUiState implements AkashicUiStateReader {
   private readonly listeners = new Set<() => void>();
   private readonly cleanups: Array<() => void>;
   private refreshGeneration = 0;
+  private projectedEngine: SyncEngine | null = null;
   private disposed = false;
 
   constructor(private readonly host: AkashicUiStateHost) {
+    this.generation = host.generation();
     this.connection = host.connectionSnapshot();
     const refresh = (): void => { void this.refresh(); };
     this.cleanups = [
@@ -97,10 +102,14 @@ export class AkashicUiState implements AkashicUiStateReader {
 
   async refresh(): Promise<void> {
     if (this.disposed) return;
-    const generation = ++this.refreshGeneration;
+    const refreshGeneration = ++this.refreshGeneration;
+    const accountGeneration = this.host.generation();
     const session = this.host.sessionState();
     const engine = this.host.engine();
     const status = engine?.status() ?? null;
+    const projectionChanged = accountGeneration !== this.generation || engine !== this.projectedEngine;
+    this.generation = accountGeneration;
+    this.projectedEngine = engine;
 
     this.account = session.kind === 'signed_in'
       ? { kind: 'signed-in', displayName: session.user.display_name, deviceName: session.deviceName }
@@ -117,18 +126,26 @@ export class AkashicUiState implements AkashicUiStateReader {
     this.storage = session.kind === 'signed_in' && aggregateStorage !== null
       ? { used: aggregateStorage.usedBytes, total: aggregateStorage.quotaBytes }
       : null;
-    if (session.kind !== 'signed_in' || engine === null || status === null) this.roots = [];
+    const visible = session.kind === 'signed_in' && engine !== null && status !== null
+      ? new Set(status.roots.keys())
+      : null;
+    this.roots = visible === null || projectionChanged
+      ? []
+      : this.roots.filter(({ rootId }) => visible.has(rootId));
     this.emit();
 
-    if (session.kind !== 'signed_in' || engine === null || status === null) return;
-    const visible = new Set(status.roots.keys());
+    if (visible === null || engine === null || status === null) return;
     let records: RootRecord[];
     try {
       records = await this.host.rootRecords();
     } catch {
+      if (this.isCurrent(refreshGeneration, accountGeneration, engine)) {
+        this.roots = [];
+        this.emit();
+      }
       return;
     }
-    if (this.disposed || generation !== this.refreshGeneration || this.host.engine() !== engine) return;
+    if (!this.isCurrent(refreshGeneration, accountGeneration, engine)) return;
     this.roots = records
       .filter(({ rootId }) => visible.has(rootId))
       .map((record) => rootView(record, status))
@@ -137,14 +154,27 @@ export class AkashicUiState implements AkashicUiStateReader {
   }
 
   async peopleFor(rootId: string): Promise<readonly Person[]> {
-    if (this.account.kind !== 'signed-in' || !this.roots.some((root) => root.rootId === rootId)) return [];
+    const generation = this.generation;
+    const engine = this.projectedEngine;
+    if (
+      this.account.kind !== 'signed-in' || engine === null
+      || this.host.generation() !== generation || this.host.engine() !== engine
+      || !this.roots.some((root) => root.rootId === rootId)
+    ) return [];
     const people = await this.host.people(rootId);
-    if (this.disposed || !this.roots.some((root) => root.rootId === rootId)) return [];
+    if (
+      this.disposed || this.generation !== generation || this.host.generation() !== generation
+      || this.projectedEngine !== engine || this.host.engine() !== engine
+      || !this.roots.some((root) => root.rootId === rootId)
+    ) return [];
     return people.map((person) => ({ ...person }));
   }
 
   rootIdForPath(path: string): string | null {
-    if (this.account.kind !== 'signed-in') return null;
+    if (
+      this.account.kind !== 'signed-in' || this.projectedEngine === null
+      || this.host.generation() !== this.generation || this.host.engine() !== this.projectedEngine
+    ) return null;
     const rootId = this.host.rootIdForPath(path);
     return rootId !== null && this.roots.some((root) => root.rootId === rootId) ? rootId : null;
   }
@@ -164,6 +194,12 @@ export class AkashicUiState implements AkashicUiStateReader {
 
   private emit(): void {
     for (const listener of this.listeners) listener();
+  }
+
+  private isCurrent(refreshGeneration: number, accountGeneration: number, engine: SyncEngine): boolean {
+    return !this.disposed && refreshGeneration === this.refreshGeneration
+      && accountGeneration === this.generation && accountGeneration === this.host.generation()
+      && engine === this.projectedEngine && engine === this.host.engine();
   }
 }
 
