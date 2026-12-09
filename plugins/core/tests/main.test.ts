@@ -13,6 +13,7 @@ import * as connection from '../src/client/connection';
 import { SyncEngine } from '../src/sync/engine';
 import { SyncApi } from '../src/sync/api';
 import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
+import type { WebSocketLike } from '../src/sync/feed';
 import type { BindingPlan } from '../src/sync/binding';
 import { FileManager, type FilesApi } from '../src/sync/files';
 import { ByteBudget } from '../src/sync/byteBudget';
@@ -21,7 +22,7 @@ import { MemoryVault } from './memoryVault';
 import { migrateLegacyBinding, type RootRecord } from '../src/sync/registry';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions, type RootActionEngine } from '../src/sync/rootActions';
-import type { RootInfo } from '../src/sync/rootsContract';
+import { MUX_FEED_SUBPROTOCOL, type RootInfo } from '../src/sync/rootsContract';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
 import { DevicesModal } from '../src/ui/DevicesModal';
@@ -41,6 +42,29 @@ const USER = {
   display_name: 'Alex',
   role: 'member',
 };
+
+class TestWebSocket implements WebSocketLike {
+  static readonly instances: TestWebSocket[] = [];
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+
+  readyState = TestWebSocket.CONNECTING;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  readonly sent: string[] = [];
+
+  constructor(readonly url: string | URL, readonly protocols?: string | string[]) {
+    TestWebSocket.instances.push(this);
+  }
+
+  send(data: string): void { this.sent.push(data); }
+  close(): void { this.readyState = TestWebSocket.CLOSED; }
+  fail(): void { this.onerror?.(); }
+}
 
 function pending() {
   return JSON.stringify({
@@ -264,6 +288,13 @@ describe('plugin account wiring', () => {
       if (choice === 'Resume') {
         expect(await reopened.getBinding()).toMatchObject({ vaultId: rootId });
         expect(app.vault.getAbstractFileByPath('Recovered')).not.toBeNull();
+        const feedSocket = TestWebSocket.instances.find(({ protocols }) =>
+          Array.isArray(protocols) && protocols.includes(MUX_FEED_SUBPROTOCOL));
+        expect(feedSocket).toBeDefined();
+        const setPollingInterval = vi.spyOn(window, 'setInterval');
+        feedSocket!.fail();
+        expect(setPollingInterval).toHaveBeenCalledWith(expect.any(Function), 30_000);
+        await vi.waitFor(() => expect(plugin.syncEngine!.getStatus().state).toBe('offline'));
       }
       reopened.close();
       expect(creates).not.toHaveBeenCalled();
@@ -873,8 +904,10 @@ describe('plugin account wiring', () => {
   });
 
   beforeEach(() => {
+    TestWebSocket.instances.length = 0;
+    vi.stubGlobal('WebSocket', TestWebSocket);
     vi.stubGlobal('indexedDB', new IDBFactory());
-    vi.stubGlobal('window', { open: vi.fn(), setTimeout, clearTimeout });
+    vi.stubGlobal('window', { open: vi.fn(), setTimeout, clearTimeout, setInterval, clearInterval });
     (Notice as unknown as { messages: string[] }).messages.length = 0;
     (requestUrl as unknown as import('vitest').Mock).mockReset();
   });
@@ -2608,7 +2641,12 @@ describe('plugin account wiring', () => {
   it('settles a refresh retry wait on unload without further requests, secret writes, timers, or notices', async () => {
     const { app, plugin, secrets } = setup();
     const clock = new FakeClock();
-    vi.stubGlobal('window', { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+    vi.stubGlobal('window', {
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval,
+      clearInterval,
+    });
     vi.spyOn(connection, 'defaultClock').mockReturnValue(clock);
     secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
       v: 1, base_url: BASE, refresh_token: 'refresh-token',
