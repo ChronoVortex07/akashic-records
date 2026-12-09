@@ -263,7 +263,7 @@ export class ShareModal extends Modal {
         .setChecked(person.role === role)
         .setDisabled(this.busy)
         .onClick(() => {
-          if (!this.current(generation) || this.busy || role === person.role) return;
+          if (!this.current(generation) || this.busy) return;
           void this.act(
             generation,
             () => this.api.setRole(this.context.rootId, person.userId, role),

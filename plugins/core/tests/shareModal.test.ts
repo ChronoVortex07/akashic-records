@@ -282,6 +282,40 @@ describe('share modal', () => {
     expect(noticeMessages()).toEqual(['Sam is now a viewer.']);
   });
 
+  it('sends an explicit role choice after a successful change refresh fails', async () => {
+    const sam = {
+      userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com',
+    };
+    const initial = { people: [sam], invitations: [] };
+    const api = {
+      people: vi.fn()
+        .mockResolvedValueOnce(initial)
+        .mockRejectedValueOnce(new Error('refresh failed'))
+        .mockResolvedValueOnce(initial),
+      invite: vi.fn(), withdrawInvitation: vi.fn(),
+      setRole: vi.fn(async () => undefined), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Sam'))
+      .find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    menuItem('Manager').callback?.();
+    await flush();
+
+    expect(api.setRole).toHaveBeenNthCalledWith(1, VAULT_ID, sam.userId, 'manager');
+    expect(api.people).toHaveBeenCalledTimes(2);
+    expect(rowWithText(modal, 'Sam').textContent).toContain('Editor');
+
+    descendants(rowWithText(modal, 'Sam'))
+      .find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    menuItem('Editor').callback?.();
+    await flush();
+
+    expect(api.setRole).toHaveBeenNthCalledWith(2, VAULT_ID, sam.userId, 'editor');
+  });
+
   it('Remove access removes and notifies', async () => {
     const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
     let people = [sam];

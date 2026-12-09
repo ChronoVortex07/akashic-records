@@ -420,6 +420,43 @@ describe('Akashic panel', () => {
     ]);
   });
 
+  it('sends an explicit role choice after a successful change refresh fails', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const sam: Person = {
+      userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null,
+    };
+    vi.spyOn(state, 'peopleFor')
+      .mockResolvedValueOnce([sam])
+      .mockRejectedValueOnce(new Error('refresh failed'));
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.changePersonRole)
+      .mockImplementationOnce(async () => {
+        state.emit({ type: 'people', rootId: ROOT_A, generation: state.generation });
+      })
+      .mockResolvedValueOnce(undefined);
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    menuItem('Manager').click();
+    await flush();
+
+    expect(host.changePersonRole).toHaveBeenNthCalledWith(
+      1, ROOT_A, USER_SAM, 'manager', state.generation,
+    );
+    expect(state.peopleFor).toHaveBeenCalledTimes(2);
+    expect(personRow(rootEl, 'Sam').textContent).toContain('editor');
+
+    personRow(rootEl, 'Sam').click();
+    menuItem('Editor').click();
+    await flush();
+
+    expect(host.changePersonRole).toHaveBeenNthCalledWith(
+      2, ROOT_A, USER_SAM, 'editor', state.generation,
+    );
+  });
+
   it('serializes access changes and keeps person controls disabled through refresh', async () => {
     const state = new TestUiState();
     signedIn(state);

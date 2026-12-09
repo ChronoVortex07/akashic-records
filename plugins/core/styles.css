@@ -474,6 +474,9 @@ body.is-phone .akashic-share-footer button {
   gap: var(--size-4-2);
   font-size: var(--font-ui-small);
 }
+.akashic-panel-person {
+  font-weight: var(--font-normal);
+}
 .akashic-panel button.akashic-panel-person {
   width: 100%;
   height: auto;
@@ -486,6 +489,8 @@ body.is-phone .akashic-share-footer button {
   background: transparent;
   box-shadow: none;
   font: inherit;
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-normal);
   text-align: start;
 }
 .akashic-panel button.akashic-panel-person:hover {

@@ -293,7 +293,7 @@ export class AkashicPanel extends ItemView {
         .setChecked(person.role === role)
         .setDisabled(this.personAccessBusy)
         .onClick(() => {
-          if (role !== person.role) void this.changePersonRole(rootId, person, role, generation);
+          void this.changePersonRole(rootId, person, role, generation);
         }));
     }
     menu
