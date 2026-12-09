@@ -75,6 +75,17 @@ def start(browser, *, headers=None, **overrides):
     )
 
 
+def obtain_flow_cookie(client, precondition):
+    for _ in range(5):
+        response = precondition()
+        if FLOW in client.cookies:
+            return response
+    pytest.fail(
+        f"{FLOW} cookie was not set after 5 precondition requests; "
+        f"last response status was {response.status_code}"
+    )
+
+
 def csrf(client):
     return keyed_hash(b"s" * 32, "csrf:" + client.cookies[FLOW])
 
@@ -939,7 +950,7 @@ def test_slow_mail_delivery_runs_after_the_request_deadline(
         base_url="https://testserver",
         raise_server_exceptions=False,
     ) as browser:
-        browser.get("/auth/start?client=web")
+        obtain_flow_cookie(browser, lambda: browser.get("/auth/start?client=web"))
         started = time.monotonic()
         response = browser.post(
             "/auth/email",
@@ -1026,7 +1037,7 @@ def test_mailer_shutdown_is_off_event_loop_bounded_and_drops_full_backlog(
 
 def test_slow_oidc_transport_exhausts_request_budget_without_late_credentials(site):
     app, client, fake = site(request_timeout_s=0.5)
-    start(client)
+    obtain_flow_cookie(client, lambda: start(client))
     query = oidc_start(client)
     fake.delays["/token"] = 1.0
     fake.claim_overrides["nonce"] = query["nonce"][0]
