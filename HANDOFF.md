@@ -284,8 +284,13 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0d. Panel panes + Share frame → plugin beta `0.6.0-beta.3` — MERGED into local `main` 2026-12-09 (owner approved
-     the merge; fast-forward, branch deleted; NOT pushed — push, beta and device check each need the owner's approval).** Owner device check of beta.2
+   - **0d. Panel panes + Share frame → plugin beta `0.6.0-beta.3` — MERGED + PUSHED + BRAT BETA `0.6.0-beta.3` PUBLISHED
+     2026-12-09 (owner approved merge, push and beta; tag on `6ef9d8e`; main.js/styles.css/manifest.json identical to the
+     local build).** CI on `6ef9d8e` is RED from live-e2e timing flakes on GitHub runners, a different test per attempt:
+     attempt 1 `files.test.ts` "quota refusal keeps notes live…" (10 s `waitForFile` timeout), attempt 2 `roots.test.ts`
+     "note edits converge while a 50 MB file transfers" (`Sync engine is not running` at `RootRuntime.attach`). Not this
+     round: the e2e suite imports no `src/ui/*` module and only `src/ui/*` changed; local `scripts/check.sh` all green.
+     Hardening those two tests is an open item (needs the owner's OK, test-only like `660996d`). Owner device check of beta.2
      (2026-12-09): F1, F2, F4–F7 passed; F3/F8 gave two findings. G1: the Share dialog's empty right strip was Obsidian's
      560 px `--dialog-width` frame around our 30rem content → the frame (`modalEl.akashic-share-modal`) now fits the
      content, phones untouched. G2: panel sections keep their order (VS Code-style panes); open panes share the height by
@@ -299,7 +304,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      executed natively (ledger `/srv/dev/archives/akashic-records-0.6.0b3-sdd-ledger-20261209.md`); codex-astra whole-branch review → 4 Important (inert, focus, partial weights, multi-pointer), all
      fixed RED→GREEN in `cb7fce7`. Lab proof vs beta.2 control in test-matrix §12 (driver
      `/srv/dev/archives/akashic-obsidian-lab/drive-panes.mjs`, `DRIVER=` env on `lab-signed-in.sh`). **Next:** owner
-     approval to push + `scripts/release.sh --beta 0.6.0-beta.3`, then Android + iPad rows G1, G2a–G2e (§12).
+     Android + iPad rows G1, G2a–G2e (§12) on `0.6.0-beta.3`.
    - **0c. 3R-1 fixes → plugin beta `0.6.0-beta.2` — MERGED into `main` + PUSHED 2026-12-09 (owner approved merge,
      push and beta); BRAT `0.6.0-beta.2` tagged from this commit; owner Android+iPad rows F1–F8 (§11) owed.** The owner's 3R-1 device check (2026-12-09): "tests pass" (server evidence: R1, R5 and part of R10 evidenced;
      R2–R4 and R6–R9 left no server trace; test-matrix §10) plus 9 UX findings. Owner chose a plugin-only fix beta now; the
