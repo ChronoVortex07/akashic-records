@@ -284,20 +284,16 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0b. 3R-1 "Akashic folders" — IMPLEMENTED + FINAL REVIEW FIXED (2026-12-09)** on local branch `akashic-3r1`
-     (NOT pushed; nothing deployed, tagged or published). All 13 plan tasks done and reviewed; the four-area final
-     review (Astra) found ~7 Critical / 18 Important cross-task seams; one fix wave in parts (P1/P1b server, P2a–P2c
-     engine, P3–P3c root actions, P4 UI) fixed all of them, each part re-reviewed clean. Binding contracts decided
-     there (file-root rename = node rename; vault-wide local reservations; physical emptiness before any recursive
-     trash; plugin-authored delete receipts before root-top classification; service+account scoped registry) are in
-     ADR-018 and `.superpowers/sdd/2026-12-07-3r1-akashic-folders/final-findings.md` (git-ignored; ledger copy in
-     `/srv/dev/archives/akashic-records-3r1-sdd-ledger-20261209.md`). Gate: `ch run scripts/check.sh`.
-     **Next (owner approval needed for each):** push/merge `akashic-3r1` → schema-8 roll per
-     `docs/deployment-runbook.md` (backup + migration evidence with services stopped) → BRAT beta `0.6.0-beta.1`
-     (notes in `docs/release-notes/0.6.0-beta.1.md`) → Android + iPad device check `docs/test-matrix.md` §10
-     (incl. the 0.5.0-beta.2 old-client row and signed-in UI vs the approved mockups).
-     The live suite was made reliable before merge (engine-wide single-flight `storage()` reader with a 5 s cache;
-     the replacement-notice test waits for the notice): e2e 5/5 then 3/3 green.
+   - **0b. 3R-1 "Akashic folders" — DEPLOYED 2026-12-09; BRAT beta `0.6.0-beta.1` PUBLISHED; owner device check owed.**
+     main `96b6923` pushed (CI green on `cb5fced`); prod `knowledge-api` + `akashic-sync` `cb5fceda7dc6`, schema 8
+     (stopped-stack migration proof exit 0; backup `/srv/dev/archives/akashic-records-pre-3r1-20261209`); gateway
+     unchanged; §10 deployment checks recorded. Beta `0.6.0-beta.1` (tag on `96b6923`; main.js/styles.css/manifest.json
+     identical to the local build; notes from `docs/release-notes/0.6.0-beta.1.md`). The final four-area review's
+     cross-task defects were all fixed before merge (contracts in ADR-018). **Next:** the owner's Android + iPad device
+     check, `docs/test-matrix.md` §10 rows R1–R10 (incl. a device still on 0.5.0-beta.2 for the old-client row and the
+     signed-in UI against the approved mockups); the controller records server evidence per row. SDD workspace
+     `.superpowers/sdd/2026-12-07-3r1-akashic-folders/` (git-ignored) is kept until that passes; ledger copy
+     `/srv/dev/archives/akashic-records-3r1-sdd-ledger-20261209.md`.
      **Deferred (follow-up/M4):** registry scans on every UI signal; detached
      explorer `rowEvents`; fresh-vault server line + account-bar glyphs; test log noise; "pinned" wording; an
      interrupted reservation move may leave an extra (fail-safe) exclusion; deletes within 250 ms of unload are
