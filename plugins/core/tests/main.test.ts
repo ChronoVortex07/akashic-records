@@ -2034,13 +2034,13 @@ describe('plugin account wiring', () => {
     };
 
     callback?.(menu, { path: 'untracked.pdf' }, 'file-explorer');
-    expect(items.map(({ title }) => title)).toEqual(['Make it an Akashic folder', 'Share…']);
+    expect(items.map(({ title }) => title)).toEqual(['Make it an Akashic file', 'Share…']);
     items.length = 0;
     (plugin as unknown as { syncNoteIdsByPath: Map<string, string> }).syncNoteIdsByPath
       .set('tracked.pdf', '33333333333333333333333333333333');
     (plugin as unknown as { syncFilePaths: Set<string> }).syncFilePaths.add('tracked.pdf');
     callback?.(menu, { path: 'tracked.pdf' }, 'file-explorer');
-    expect(items.map(({ title }) => title)).toEqual(['Make it an Akashic folder', 'Share…']);
+    expect(items.map(({ title }) => title)).toEqual(['Make it an Akashic file', 'Share…']);
   });
 
   it('the file menu does not expose an internal transfer state as helper text', async () => {
@@ -2078,7 +2078,7 @@ describe('plugin account wiring', () => {
 
     workspaceHandlers.get('file-menu')?.(menu, { path }, 'file-explorer');
     expect(records.map(({ title, disabled }) => ({ title, disabled }))).toEqual([
-      { title: 'Make it an Akashic folder', disabled: false },
+      { title: 'Make it an Akashic file', disabled: false },
       { title: 'Share…', disabled: false },
     ]);
 
@@ -2095,13 +2095,48 @@ describe('plugin account wiring', () => {
       } as unknown as SyncEngine;
       workspaceHandlers.get('file-menu')?.(menu, { path: 'other.pdf' }, 'file-explorer');
       expect(records.map(({ title, disabled }) => ({ title, disabled }))).toEqual([
-        { title: 'Make it an Akashic folder', disabled: false },
+        { title: 'Make it an Akashic file', disabled: false },
         { title: 'Share…', disabled: false },
       ]);
       expect(records.some(({ title }) => title === detail)).toBe(false);
     }
     expect(downloadFile).not.toHaveBeenCalled();
     plugin.syncEngine = null;
+  });
+
+  it('reports one notice when making a local item Akashic fails', async () => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const rootId = 'a'.repeat(32);
+    const generation = (plugin as unknown as { syncGeneration: number }).syncGeneration;
+    vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
+      kind: 'signed_in', user: { ...USER, role: 'member' },
+      deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop',
+    });
+    plugin.syncEngine = {
+      rootRecord: (id: string) => id === rootId ? {
+        rootId, name: 'Physics', kind: 'folder', role: 'editor', ownerName: 'Alex',
+        storeName: `test:${rootId}`, path: 'Physics', state: 'active',
+      } : null,
+      stop: vi.fn(async () => undefined),
+    } as unknown as SyncEngine;
+    const includeLocalItem = vi.fn(async () => { throw new Error('refused'); });
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      syncEngineGeneration: generation,
+      rootActionsGeneration: generation,
+      rootActions: { includeLocalItem, stop: vi.fn() },
+    });
+
+    await (plugin as unknown as {
+      includeLocalFromMenu(rootId: string, rel: string, generation: number): Promise<void>;
+    }).includeLocalFromMenu(rootId, 'Private.md', generation);
+
+    expect(includeLocalItem).toHaveBeenCalledExactlyOnceWith(rootId, 'Private.md');
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Could not make ‘Private.md’ Akashic. Try again.',
+    ]);
+    plugin.syncEngine = null;
+    plugin.onunload();
   });
 
   it('refreshes tracked file paths after remote rename and delete notifications', async () => {

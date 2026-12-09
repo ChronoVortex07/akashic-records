@@ -56,6 +56,7 @@ export interface AkashicUiStateReader {
   readonly storage: StorageView | null;
   peopleFor(rootId: string): Promise<readonly Person[]>;
   rootIdForPath(path: string): string | null;
+  isLocalItem(path: string): boolean;
   subscribe(listener: (change: AkashicUiChange) => void): () => void;
 }
 
@@ -189,6 +190,14 @@ export class AkashicUiState implements AkashicUiStateReader {
     ) return null;
     const rootId = this.host.rootIdForPath(path);
     return rootId !== null && this.roots.some((root) => root.rootId === rootId) ? rootId : null;
+  }
+
+  isLocalItem(path: string): boolean {
+    if (
+      this.account.kind !== 'signed-in' || this.projectedEngine === null
+      || this.host.generation() !== this.generation || this.host.engine() !== this.projectedEngine
+    ) return false;
+    return this.projectedEngine.localItemForPath(path) !== null;
   }
 
   subscribe(listener: (change: AkashicUiChange) => void): () => void {

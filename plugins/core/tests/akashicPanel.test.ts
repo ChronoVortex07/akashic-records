@@ -52,6 +52,10 @@ class TestUiState implements AkashicUiStateReader {
     return this.activeRoot;
   }
 
+  isLocalItem(_path: string): boolean {
+    return false;
+  }
+
   subscribe(listener: (change: AkashicUiChange) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -522,9 +526,13 @@ describe('Akashic UI state', () => {
       aggregate: status,
       roots: new Map([[ROOT_A, status]]),
     };
+    const localItemForPath = vi.fn((path: string) => path === 'Visible/Private'
+      ? { rootId: ROOT_A, rel: 'Private' }
+      : null);
     const engine = {
       status: () => engineStatus,
       transfers: () => [],
+      localItemForPath,
     } as unknown as SyncEngine;
     const rootRecords: RootRecord[] = [
       record(ROOT_A, 'Visible'),
@@ -565,6 +573,10 @@ describe('Akashic UI state', () => {
     expect(people).not.toHaveBeenCalled();
     expect(await ui.peopleFor(ROOT_A)).toHaveLength(1);
     expect(people).toHaveBeenCalledExactlyOnceWith(ROOT_A);
+    expect(ui.isLocalItem('Visible/Private')).toBe(true);
+    expect(ui.isLocalItem('Visible/Private/Note.md')).toBe(false);
+    expect(localItemForPath).toHaveBeenCalledWith('Visible/Private');
+    expect(localItemForPath).toHaveBeenCalledWith('Visible/Private/Note.md');
     ui.dispose();
   });
 

@@ -35,12 +35,15 @@ class TestUiState implements AkashicUiStateReader {
   invitations: Invitation[] = [];
   storage: StorageView | null = null;
   people: Person[] = [];
+  localItems = new Set<string>();
   private readonly listeners = new Set<(change: AkashicUiChange) => void>();
 
   peopleFor(): Promise<readonly Person[]> { return Promise.resolve(this.people); }
   rootIdForPath(path: string): string | null {
+    if ([...this.localItems].some((item) => path === item || path.startsWith(`${item}/`))) return null;
     return path === 'Physics' || path.startsWith('Physics/') ? ROOT : null;
   }
+  isLocalItem(path: string): boolean { return this.localItems.has(path); }
   subscribe(listener: (change: AkashicUiChange) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -113,6 +116,28 @@ function actions(): ExplorerActions {
 }
 
 describe('Akashic explorer', () => {
+  it('recorded local items show a muted local badge', () => {
+    const local = row('Physics/Private', 'folder');
+    const descendant = row('Physics/Private/Note.md');
+    const other = row('Daily.md');
+    explorer(local, descendant, other);
+    const state = new TestUiState();
+    state.localItems.add('Physics/Private');
+    const integration = new Explorer(document, state, actions());
+
+    integration.start();
+
+    const badge = local.querySelector<HTMLElement>('.akashic-explorer-badge-local');
+    expect(badge?.classList.contains('akashic-explorer-badge')).toBe(true);
+    expect(badge?.textContent).toBe('local');
+    expect(badge?.getAttribute('aria-label')).toBe('Local');
+    expect(badge?.querySelector('[data-icon]')).toBeNull();
+    expect(local.querySelector('.akashic-explorer-icon')).toBeNull();
+    expect(descendant.querySelector('.akashic-explorer-badge')).toBeNull();
+    expect(other.querySelector('.akashic-explorer-badge')).toBeNull();
+    integration.stop();
+  });
+
   it.each([
     ['not-downloaded', 'cloud-download', '', 'Not downloaded', undefined],
     ['transferring', 'download', '↓ 42%', 'Downloading — 42%', 0.42],

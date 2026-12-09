@@ -28,6 +28,7 @@ const INJECTED_SELECTOR = '[data-akashic-explorer]';
 const ITEM_CLASS = 'akashic-explorer-item';
 const ICON_CLASS = 'akashic-explorer-icon';
 const BADGE_CLASS = 'akashic-explorer-badge';
+const LOCAL_BADGE_CLASS = 'akashic-explorer-badge-local';
 const ACTIONS_CLASS = 'akashic-explorer-actions';
 
 /** Public-DOM file-explorer integration. All lookups fail soft when Obsidian recycles markup. */
@@ -167,8 +168,13 @@ export class Explorer {
     this.bindRow(row);
     const path = row.dataset.path;
     const root = path === undefined ? null : rootForPath(this.state, path);
-    if (path === undefined || root === null) {
+    if (path === undefined) {
       this.clearRow(row);
+      return;
+    }
+    if (root === null) {
+      if (this.state.isLocalItem(path)) this.renderLocalBadge(row, path);
+      else this.clearRow(row);
       return;
     }
     row.classList.add(ITEM_CLASS);
@@ -213,6 +219,26 @@ export class Explorer {
     badge.append(icon);
     if (view.text !== '') badge.append(this.document.createTextNode(view.text));
     if (view.download) this.enableDownload(badge, path);
+    row.append(badge);
+  }
+
+  private renderLocalBadge(row: HTMLElement, path: string): void {
+    row.classList.remove(ITEM_CLASS);
+    for (const node of row.querySelectorAll(`:scope > ${INJECTED_SELECTOR}`)) {
+      if (!node.classList.contains(LOCAL_BADGE_CLASS)) node.remove();
+    }
+    const signature = `${path}:local`;
+    let badge = row.querySelector<HTMLElement>(`:scope > .${LOCAL_BADGE_CLASS}`);
+    if (badge?.dataset.state === signature) return;
+    badge?.remove();
+    badge = this.document.createElement('span');
+    badge.classList.add(BADGE_CLASS, LOCAL_BADGE_CLASS);
+    badge.dataset.path = path;
+    badge.dataset.state = signature;
+    badge.setAttribute('aria-label', 'Local');
+    badge.setAttribute('role', 'img');
+    badge.textContent = 'local';
+    markInjected(badge);
     row.append(badge);
   }
 

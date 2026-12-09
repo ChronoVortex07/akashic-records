@@ -17,6 +17,7 @@ function state(): AkashicUiStateReader {
     storage: null,
     peopleFor: async () => [],
     rootIdForPath: () => null,
+    isLocalItem: () => false,
     subscribe: () => () => undefined,
   };
 }

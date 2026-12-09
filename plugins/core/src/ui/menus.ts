@@ -21,6 +21,7 @@ export interface CreatedRootContext {
 export interface AkashicMenuHost {
   generation(): number;
   canMakeAkashic(path: string, kind: RootKind): boolean;
+  localItemFor(path: string): { rootId: string; rel: string; role: RootRole; generation: number } | null;
   rootForPath(path: string): MenuRootContext | null;
   nodeIdForPath(path: string): Promise<string | null>;
   resolvedMode(rootId: string, folderNodeId: string, generation: number): Promise<DownloadMode>;
@@ -28,6 +29,7 @@ export interface AkashicMenuHost {
   applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode, generation: number): Promise<void>;
   stopSyncing(rootId: string, generation: number): Promise<void>;
   makeLocal(rootId: string, rel: string, generation: number): Promise<void>;
+  includeLocal(rootId: string, rel: string, generation: number): Promise<void>;
   share(rootId: string, generation: number): void;
   history(rootId: string, nodeId: string, mode: 'note' | 'file', generation: number): void;
   showTransfers(): void;
@@ -50,10 +52,28 @@ export function addAkashicFileMenu(
 function addLocalItems(menu: Menu, file: TAbstractFile, host: AkashicMenuHost): void {
   const generation = host.generation();
   const kind: RootKind = file instanceof TFolder ? 'folder' : 'file';
+  const local = host.localItemFor(file.path);
+  if (local !== null) {
+    if (local.generation !== generation || roleRank(local.role) < 1) return;
+    addSeparator(menu);
+    menu.addItem((item) => item
+      .setTitle(`Make it an Akashic ${kind}`)
+      .setIcon('cloud')
+      .onClick(() => {
+        const live = host.generation() === generation ? host.localItemFor(file.path) : null;
+        if (
+          live !== null && live.generation === generation
+          && live.rootId === local.rootId && live.rel === local.rel && roleRank(live.role) >= 1
+        ) {
+          void host.includeLocal(local.rootId, local.rel, generation).catch(() => undefined);
+        }
+      }));
+    return;
+  }
   if (!host.canMakeAkashic(file.path, kind)) return;
   addSeparator(menu);
   menu.addItem((item) => item
-    .setTitle('Make it an Akashic folder')
+    .setTitle(`Make it an Akashic ${kind}`)
     .setIcon('cloud')
     .onClick(() => { void host.makeAkashic(file.path, kind, generation).catch(() => undefined); }));
   menu.addItem((item) => item

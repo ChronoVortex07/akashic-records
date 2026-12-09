@@ -29,6 +29,7 @@ function state(): AkashicUiStateReader {
     storage: null,
     peopleFor: async () => [],
     rootIdForPath: (path) => path.startsWith('Physics/') ? ROOT : null,
+    isLocalItem: () => false,
     subscribe: () => () => undefined,
   };
 }

@@ -368,6 +368,9 @@
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
 }
+.akashic-explorer-badge-local {
+  color: var(--text-muted);
+}
 .akashic-explorer-actions {
   gap: 0;
   color: var(--text-normal);

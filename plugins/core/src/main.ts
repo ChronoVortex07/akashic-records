@@ -638,6 +638,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     return {
       generation: () => this.syncGeneration,
       canMakeAkashic: (path, kind) => this.canMakeAkashic(path, kind),
+      localItemFor: (path) => this.localMenuContext(path),
       rootForPath: (path) => this.rootMenuContext(path),
       nodeIdForPath: (path) => this.syncEngine?.nodeIdForPath(path) ?? Promise.resolve(null),
       resolvedMode: (rootId, folderNodeId, generation) =>
@@ -647,6 +648,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.applyMenuMode(rootId, folderNodeId, mode, generation),
       stopSyncing: (rootId, generation) => this.stopSyncingFromMenu(rootId, generation),
       makeLocal: (rootId, rel, generation) => this.makeLocalFromMenu(rootId, rel, generation),
+      includeLocal: (rootId, rel, generation) => this.includeLocalFromMenu(rootId, rel, generation),
       share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
       history: (rootId, nodeId, mode, generation) =>
         this.openHistoryModal(rootId, nodeId, mode, generation),
@@ -676,6 +678,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       role: record.role,
       generation,
     };
+  }
+
+  private localMenuContext(path: string): ReturnType<AkashicMenuHost['localItemFor']> {
+    const generation = this.syncGeneration;
+    const engine = this.syncEngineGeneration === generation ? this.syncEngine : null;
+    const local = engine?.localItemForPath(path) ?? null;
+    const record = local === null ? null : engine?.rootRecord(local.rootId) ?? null;
+    if (local === null || record === null) return null;
+    return { ...local, role: record.role, generation };
   }
 
   private async resolvedDownloadMode(
@@ -728,6 +739,21 @@ export default class AkashicRecordsPlugin extends Plugin {
   private async makeLocalFromMenu(rootId: string, rel: string, generation: number): Promise<void> {
     const actions = this.requireMenuActions(rootId, generation);
     await actions.makeLocal(rootId, rel);
+  }
+
+  private async includeLocalFromMenu(rootId: string, rel: string, generation: number): Promise<void> {
+    try {
+      const actions = this.requireMenuActions(rootId, generation);
+      await actions.includeLocalItem(rootId, rel);
+      if (actions === this.currentRootActions() && this.rootContextCurrent(rootId, generation)) {
+        this.notifySyncUi();
+      }
+    } catch {
+      if (!this.disposed && this.rootContextCurrent(rootId, generation)) {
+        const name = rel.split('/').at(-1) ?? rel;
+        new Notice(`Could not make ‘${name}’ Akashic. Try again.`);
+      }
+    }
   }
 
   private requireMenuEngine(rootId: string, generation: number): SyncEngine {

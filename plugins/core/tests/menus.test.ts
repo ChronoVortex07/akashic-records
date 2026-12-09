@@ -49,6 +49,7 @@ function host(context: MenuRootContext | null): AkashicMenuHost {
   return {
     generation: () => 3,
     canMakeAkashic: () => true,
+    localItemFor: () => null,
     rootForPath: () => context,
     nodeIdForPath: vi.fn(async () => 'b'.repeat(32)),
     resolvedMode: vi.fn(async () => 'notes-downloaded' as const),
@@ -56,6 +57,7 @@ function host(context: MenuRootContext | null): AkashicMenuHost {
     applyModeChange: vi.fn(async () => undefined),
     stopSyncing: vi.fn(async () => undefined),
     makeLocal: vi.fn(async () => undefined),
+    includeLocal: vi.fn(async () => undefined),
     share: vi.fn(),
     history: vi.fn(),
     showTransfers: vi.fn(),
@@ -69,6 +71,11 @@ function context(path: string, role: MenuRootContext['role'] = 'owner'): MenuRoo
 function folder(path: string): TFolder {
   const Folder = TFolder as unknown as new (vault: Vault, path: string) => TFolder;
   return new Folder(new Vault(), path);
+}
+
+function file(path: string): TFile {
+  const File = TFile as unknown as new (vault: Vault, path: string, mtime: number, size: number) => TFile;
+  return new File(new Vault(), path, 1, 0);
 }
 
 afterEach(() => {
@@ -126,6 +133,61 @@ describe('Akashic context menus', () => {
     const editorMenu = new TestMenu();
     addAkashicFileMenu(editorMenu as never, folder('Physics/Editable'), host(context('Physics/Editable', 'editor')));
     expect(editorMenu.titles()).not.toContain('Share…');
+  });
+
+  it('a made-local item offers Make it Akashic again', () => {
+    const menu = new TestMenu();
+    const menuHost = host(null);
+    menuHost.localItemFor = () => ({ rootId: ROOT, rel: 'Private', role: 'editor', generation: 3 });
+
+    addAkashicFileMenu(menu as never, folder('Physics/Private'), menuHost);
+
+    expect(menu.titles()).toEqual(['Make it an Akashic folder']);
+    expect(menu.items[0]?.icon).toBe('cloud');
+    menu.click('Make it an Akashic folder');
+    expect(menuHost.includeLocal).toHaveBeenCalledExactlyOnceWith(ROOT, 'Private', 3);
+  });
+
+  it('a made-local file is labelled as a file', () => {
+    const menu = new TestMenu();
+    const menuHost = host(null);
+    menuHost.localItemFor = () => ({ rootId: ROOT, rel: 'Private.md', role: 'owner', generation: 3 });
+
+    addAkashicFileMenu(menu as never, file('Physics/Private.md'), menuHost);
+
+    expect(menu.titles()).toEqual(['Make it an Akashic file']);
+  });
+
+  it('local files outside roots say file', () => {
+    const menu = new TestMenu();
+
+    addAkashicFileMenu(menu as never, file('Daily.md'), host(null));
+
+    expect(menu.titles()).toEqual(['Make it an Akashic file', 'Share…']);
+  });
+
+  it('a viewer gets no include entry', () => {
+    const menu = new TestMenu();
+    const menuHost = host(null);
+    menuHost.localItemFor = () => ({ rootId: ROOT, rel: 'Private', role: 'viewer', generation: 3 });
+
+    addAkashicFileMenu(menu as never, folder('Physics/Private'), menuHost);
+
+    expect(menu.titles()).toEqual([]);
+  });
+
+  it('stale include click does nothing', () => {
+    let generation = 3;
+    const menu = new TestMenu();
+    const menuHost = host(null);
+    menuHost.generation = () => generation;
+    menuHost.localItemFor = () => ({ rootId: ROOT, rel: 'Private', role: 'editor', generation });
+    addAkashicFileMenu(menu as never, folder('Physics/Private'), menuHost);
+
+    generation = 4;
+    menu.click('Make it an Akashic folder');
+
+    expect(menuHost.includeLocal).not.toHaveBeenCalled();
   });
 
   it('rechecks the live role after the menu opens', () => {
