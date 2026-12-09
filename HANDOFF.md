@@ -284,8 +284,8 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0c. 3R-1 fixes → plugin beta `0.6.0-beta.2` — BUILT + REVIEWED on local branch `3r1-fixes` (2026-12-09), not
-     pushed/tagged.** The owner's 3R-1 device check (2026-12-09): "tests pass" (server evidence: R1, R5 and part of R10 evidenced;
+   - **0c. 3R-1 fixes → plugin beta `0.6.0-beta.2` — MERGED into `main` + PUSHED 2026-12-09 (owner approved merge,
+     push and beta); BRAT `0.6.0-beta.2` tagged from this commit; owner Android+iPad rows F1–F8 (§11) owed.** The owner's 3R-1 device check (2026-12-09): "tests pass" (server evidence: R1, R5 and part of R10 evidenced;
      R2–R4 and R6–R9 left no server trace; test-matrix §10) plus 9 UX findings. Owner chose a plugin-only fix beta now; the
      panel's per-FILE People/Share moves to 3R-2 (needs the split). Design `docs/superpowers/specs/2026-12-09-3r1-fixes-design.md`
      (+ mockups, canvas https://claude.ai/artifact/1d2XgwHQAK8HQjpKbLGj83), plan `docs/superpowers/plans/2026-12-09-3r1-fixes.md`.
@@ -296,10 +296,10 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      F1, Sol on UI), every task reviewed, Astra two-area final review + one fix wave + Astra re-review. Real-Obsidian proof:
      signed-in lab `/srv/dev/archives/akashic-obsidian-lab/lab-signed-in.sh` (control vs branch, desktop + 390 px phone;
      test-matrix §11). **Parked:** A4 differing-kind `name_taken` keep-both (generic TreeSync path, pre-existing);
-     N1 a failed People refresh right after a successful role change leaves a stale row whose same-role choice is ignored
-     (recommended tiny fix before the beta); panel person-row font size; gate log noise. **Next (owner approval each):**
-     push/merge → `scripts/release.sh --beta 0.6.0-beta.2` (notes `docs/release-notes/0.6.0-beta.2.md`) → owner Android+iPad
-     rows F1–F8 (§11).
+     gate log noise. N1 (stale role after a failed People refresh) and the person-row font nit were FIXED before merge
+     (owner: fix first). Full `scripts/check.sh` green on merged main (backend 1,984, plugin 1,633, sync-server 87, live
+     e2e). SDD workspace `.superpowers/sdd/2026-12-09-3r1-fixes/` (git-ignored) kept until the device check passes.
+     **Next:** owner Android+iPad rows F1–F8 (§11); then 3R-2 (incl. per-file People/Share in the panel).
    - **0b. 3R-1 "Akashic folders" — DEPLOYED 2026-12-09; BRAT beta `0.6.0-beta.1` PUBLISHED; owner device check owed.**
      main `96b6923` pushed (CI green on `cb5fced`); prod `knowledge-api` + `akashic-sync` `cb5fceda7dc6`, schema 8
      (stopped-stack migration proof exit 0; backup `/srv/dev/archives/akashic-records-pre-3r1-20261209`); gateway
