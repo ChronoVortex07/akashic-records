@@ -267,7 +267,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.noteHeader = new NoteHeader(this.app.workspace, workspaceDocument, this.uiState, {
       openPanel: () => { void this.activateView(); },
       share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
-    });
+    }, Platform.isPhone);
     this.noteHeader.start();
     this.register(() => {
       this.explorer?.stop();

@@ -10,19 +10,19 @@ import { flush } from './helpers';
 
 const ROOT = 'a'.repeat(32);
 
-function root(): RootView {
+function root(role: RootView['role'] = 'owner'): RootView {
   return {
-    rootId: ROOT, name: 'Physics', kind: 'folder', role: 'owner', ownerName: 'Alex',
+    rootId: ROOT, name: 'Physics', kind: 'folder', role, ownerName: 'Alex',
     path: 'Physics', state: 'live',
   };
 }
 
-function state(): AkashicUiStateReader {
+function state(role: RootView['role'] = 'owner'): AkashicUiStateReader {
   return {
     generation: 7,
     account: { kind: 'signed-in', displayName: 'Alex', deviceName: 'Desktop' },
     connection: { kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' },
-    roots: [root()],
+    roots: [root(role)],
     transfers: [],
     overall: { state: 'synced', done: 0, total: 0 },
     invitations: [],
@@ -53,6 +53,120 @@ function syncSource(): NoteHeaderSyncSource {
 }
 
 describe('Akashic note header', () => {
+  it('phone note header uses view actions, not a floating group', async () => {
+    const view = new MarkdownView(undefined as never);
+    view.containerEl.doc = document;
+    view.file = { path: 'Physics/Lecture 2.md' } as never;
+    const workspace = {
+      iterateAllLeaves: (visit: (leaf: { view: MarkdownView }) => void) => visit({ view }),
+      on: vi.fn(() => ({ id: 1 })),
+      offref: vi.fn(),
+    };
+    const header = new NoteHeader(workspace as never, document, state(), {
+      openPanel: vi.fn(), share: vi.fn(),
+    }, true);
+
+    header.start();
+    const stateAction = view.containerEl.querySelector<HTMLElement>(
+      '.akashic-note-action[aria-label="Synced. Open the Akashic panel"]',
+    );
+    const shareAction = view.containerEl.querySelector<HTMLElement>(
+      '.akashic-note-action[aria-label="Share"]',
+    );
+    header.setEngine(syncSource());
+    await flush();
+
+    expect(view.containerEl.querySelector('.akashic-note-header')).toBeNull();
+    expect(stateAction?.dataset.icon).toBe('cloud-check');
+    expect(shareAction?.dataset.icon).toBe('share');
+    const phoneActions = [...view.containerEl.querySelectorAll<HTMLElement>('.akashic-note-action')];
+    expect(phoneActions.map((action) => action.getAttribute('aria-label'))).toEqual([
+      'Ana here now',
+      'Synced. Open the Akashic panel',
+      'Share',
+    ]);
+    expect(phoneActions[0]?.querySelector('.akashic-note-action-avatar')?.textContent).toBe('A');
+    expect(phoneActions[1]).toBe(stateAction);
+    expect(phoneActions[2]).toBe(shareAction);
+
+    header.stop();
+  });
+
+  it('phone actions are removed when the note leaves the root and on stop', () => {
+    const view = new MarkdownView(undefined as never);
+    view.containerEl.doc = document;
+    view.file = { path: 'Physics/Lecture 2.md' } as never;
+    const workspace = {
+      iterateAllLeaves: (visit: (leaf: { view: MarkdownView }) => void) => visit({ view }),
+      on: vi.fn(() => ({ id: 1 })),
+      offref: vi.fn(),
+    };
+    const header = new NoteHeader(workspace as never, document, state(), {
+      openPanel: vi.fn(), share: vi.fn(),
+    }, true);
+
+    header.start();
+    expect(view.containerEl.querySelectorAll('.akashic-note-action')).toHaveLength(2);
+
+    view.file = { path: 'Local.md' } as never;
+    header.refresh();
+    expect(view.containerEl.querySelectorAll('.akashic-note-action')).toHaveLength(0);
+
+    view.file = { path: 'Physics/Lecture 2.md' } as never;
+    header.refresh();
+    expect(view.containerEl.querySelectorAll('.akashic-note-action')).toHaveLength(2);
+    header.stop();
+    expect(view.containerEl.querySelectorAll('.akashic-note-action')).toHaveLength(0);
+  });
+
+  it('phone Share action is absent for an editor', () => {
+    const view = new MarkdownView(undefined as never);
+    view.containerEl.doc = document;
+    view.file = { path: 'Physics/Lecture 2.md' } as never;
+    const workspace = {
+      iterateAllLeaves: (visit: (leaf: { view: MarkdownView }) => void) => visit({ view }),
+      on: vi.fn(() => ({ id: 1 })),
+      offref: vi.fn(),
+    };
+    const header = new NoteHeader(workspace as never, document, state('editor'), {
+      openPanel: vi.fn(), share: vi.fn(),
+    }, true);
+
+    header.start();
+
+    const phoneActions = [...view.containerEl.querySelectorAll<HTMLElement>('.akashic-note-action')];
+    expect(phoneActions).toHaveLength(1);
+    expect(phoneActions[0]?.getAttribute('aria-label')).toBe('Synced. Open the Akashic panel');
+    expect(view.containerEl.querySelector('[aria-label="Share"]')).toBeNull();
+    header.stop();
+  });
+
+  it('stale phone Share action does nothing', () => {
+    const view = new MarkdownView(undefined as never);
+    view.containerEl.doc = document;
+    view.file = { path: 'Physics/Lecture 2.md' } as never;
+    const workspace = {
+      iterateAllLeaves: (visit: (leaf: { view: MarkdownView }) => void) => visit({ view }),
+      on: vi.fn(() => ({ id: 1 })),
+      offref: vi.fn(),
+    };
+    const uiState = state();
+    const actions: NoteHeaderActions = { openPanel: vi.fn(), share: vi.fn() };
+    const header = new NoteHeader(workspace as never, document, uiState, actions, true);
+
+    header.start();
+    const share = view.containerEl.querySelector<HTMLElement>('[aria-label="Share"]');
+    view.file = { path: 'Local.md' } as never;
+    share?.click();
+    expect(actions.share).not.toHaveBeenCalled();
+
+    view.file = { path: 'Physics/Lecture 2.md' } as never;
+    (uiState as { generation: number }).generation += 1;
+    share?.click();
+    expect(actions.share).not.toHaveBeenCalled();
+    header.stop();
+  });
+
   it('note header shows people and Share', async () => {
     const containerEl = document.createElement('div');
     containerEl.doc = document;
@@ -66,7 +180,7 @@ describe('Akashic note header', () => {
       offref: vi.fn(),
     };
     const actions: NoteHeaderActions = { openPanel: vi.fn(), share: vi.fn() };
-    const header = new NoteHeader(workspace as never, document, state(), actions);
+    const header = new NoteHeader(workspace as never, document, state(), actions, false);
     header.start();
     header.setEngine(syncSource());
     await flush();
@@ -101,7 +215,7 @@ describe('Akashic note header', () => {
     };
     const header = new NoteHeader(workspace as never, document, state(), {
       openPanel: vi.fn(), share: vi.fn(),
-    });
+    }, false);
 
     header.start();
 

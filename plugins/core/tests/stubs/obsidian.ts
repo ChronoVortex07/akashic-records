@@ -639,8 +639,27 @@ export class ItemView {
 export class MarkdownView {
   file: TFile | null = null;
   containerEl: HTMLElement;
+  actionsEl: HTMLElement;
   constructor(public leaf?: unknown) {
-    this.containerEl = typeof document === 'undefined' ? {} as HTMLElement : document.createElement('div');
+    if (typeof document === 'undefined') {
+      this.containerEl = {} as HTMLElement;
+      this.actionsEl = {} as HTMLElement;
+      return;
+    }
+    this.containerEl = document.createElement('div');
+    this.actionsEl = document.createElement('div');
+    this.actionsEl.className = 'view-actions';
+    this.containerEl.append(this.actionsEl);
+  }
+  addAction(icon: string, title: string, callback: (event: MouseEvent) => unknown): HTMLElement {
+    const action = this.containerEl.ownerDocument.createElement('button');
+    action.type = 'button';
+    action.className = 'clickable-icon view-action';
+    action.setAttribute('aria-label', title);
+    setIcon(action, icon);
+    action.addEventListener('click', callback);
+    this.actionsEl.append(action);
+    return action;
   }
 }
 

@@ -18,7 +18,16 @@ export interface NoteHeaderActions {
   share(rootId: string, generation: number): void;
 }
 
-/** Adds one plugin-owned action group to every public MarkdownView.containerEl. */
+interface PhoneViewActions {
+  people: HTMLElement | null;
+  readonly state: HTMLElement;
+  share: HTMLElement | null;
+  rootId: string;
+  generation: number;
+  signature: string;
+}
+
+/** Adds plugin-owned note actions to public Markdown views. */
 export class NoteHeader {
   private engine: NoteHeaderSyncSource | null = null;
   private refs: EventRef[] = [];
@@ -27,6 +36,7 @@ export class NoteHeader {
   private offNodes: (() => void) | null = null;
   private offAwareness: (() => void) | null = null;
   private readonly groups = new Set<HTMLElement>();
+  private readonly phoneActions = new Map<MarkdownView, PhoneViewActions>();
   private readonly names = new Map<string, readonly string[]>();
   private readonly requests = new Set<string>();
   private started = false;
@@ -36,6 +46,7 @@ export class NoteHeader {
     private readonly document: Document,
     private readonly state: AkashicUiStateReader,
     private readonly actions: NoteHeaderActions,
+    private readonly phone: boolean,
   ) {}
 
   start(): void {
@@ -62,6 +73,8 @@ export class NoteHeader {
     this.engine = null;
     for (const group of this.groups) group.remove();
     this.groups.clear();
+    for (const actions of this.phoneActions.values()) this.removePhoneActions(actions);
+    this.phoneActions.clear();
     this.names.clear();
     this.requests.clear();
   }
@@ -90,6 +103,10 @@ export class NoteHeader {
 
   refresh(): void {
     if (!this.started) return;
+    if (this.phone) {
+      this.refreshPhoneActions();
+      return;
+    }
     const current = new Set<HTMLElement>();
     this.workspace.iterateAllLeaves((leaf) => {
       if (!(leaf.view instanceof MarkdownView)) return;
@@ -116,6 +133,99 @@ export class NoteHeader {
     }
     this.groups.clear();
     for (const group of current) this.groups.add(group);
+  }
+
+  private refreshPhoneActions(): void {
+    const current = new Set<MarkdownView>();
+    this.workspace.iterateAllLeaves((leaf) => {
+      if (!(leaf.view instanceof MarkdownView)) return;
+      const view = leaf.view;
+      if (view.containerEl.doc !== this.document) return;
+      const path = view.file?.path;
+      const root = path === undefined ? null : rootForPath(this.state, path);
+      if (path === undefined || root === null) return;
+      current.add(view);
+      this.renderPhoneActions(view, path, root);
+      this.loadNames(path);
+    });
+    for (const [view, actions] of this.phoneActions) {
+      if (current.has(view)) continue;
+      this.removePhoneActions(actions);
+      this.phoneActions.delete(view);
+    }
+  }
+
+  private renderPhoneActions(view: MarkdownView, path: string, root: RootView): void {
+    const badge = this.engine?.badgeFor(path) ?? null;
+    const names = this.names.get(path) ?? [];
+    const label = badge?.detail ?? (roleRank(root.role) === 0 ? 'View only' : rootStateLabel(root));
+    let owned = this.phoneActions.get(view);
+    if (owned === undefined) {
+      const state = view.addAction(stateIconName(label), `${label}. Open the Akashic panel`, () => {
+        this.actions.openPanel();
+      });
+      state.classList.add('akashic-note-action', 'akashic-note-action-state');
+      owned = {
+        people: null,
+        state,
+        share: null,
+        rootId: root.rootId,
+        generation: this.state.generation,
+        signature: '',
+      };
+      this.phoneActions.set(view, owned);
+    }
+    const signature = JSON.stringify([path, root.rootId, root.role, label, names, this.state.generation]);
+    if (owned.signature === signature) return;
+    owned.signature = signature;
+    owned.rootId = root.rootId;
+    owned.generation = this.state.generation;
+
+    setIcon(owned.state, stateIconName(label));
+    owned.state.setAttribute('aria-label', `${label}. Open the Akashic panel`);
+
+    if (names.length === 0) {
+      owned.people?.remove();
+      owned.people = null;
+    } else {
+      const peopleLabel = `${names.join(', ')} here now`;
+      if (owned.people === null) {
+        owned.people = view.addAction('users', peopleLabel, () => undefined);
+        owned.people.classList.add('akashic-note-action', 'akashic-note-action-people');
+      }
+      owned.people.setAttribute('aria-label', peopleLabel);
+      const avatars = names.map((name) => {
+        const avatar = owned.state.ownerDocument.createElement('span');
+        avatar.className = 'akashic-note-action-avatar';
+        avatar.textContent = name.trim().slice(0, 1).toLocaleUpperCase();
+        avatar.title = name;
+        return avatar;
+      });
+      owned.people.replaceChildren(...avatars);
+    }
+
+    if (roleRank(root.role) < 2) {
+      owned.share?.remove();
+      owned.share = null;
+    } else if (owned.share === null) {
+      owned.share = view.addAction('share', 'Share', () => {
+        const currentPath = view.file?.path;
+        if (!this.shareContextCurrent(currentPath, owned.rootId, owned.generation)) return;
+        this.actions.share(owned.rootId, owned.generation);
+      });
+      owned.share.classList.add('akashic-note-action', 'akashic-note-action-share');
+      setIcon(owned.share, 'share');
+      owned.share.setAttribute('aria-label', 'Share');
+    }
+
+    if (owned.people !== null) owned.state.before(owned.people);
+    if (owned.share !== null) owned.state.after(owned.share);
+  }
+
+  private removePhoneActions(actions: PhoneViewActions): void {
+    actions.people?.remove();
+    actions.state.remove();
+    actions.share?.remove();
   }
 
   private createGroup(container: HTMLElement): HTMLElement {
@@ -178,6 +288,12 @@ export class NoteHeader {
       share.addEventListener('click', () => this.actions.share(root.rootId, generation));
       group.append(share);
     }
+  }
+
+  private shareContextCurrent(path: string | undefined, rootId: string, generation: number): boolean {
+    if (!this.started || path === undefined || generation !== this.state.generation) return false;
+    const root = rootForPath(this.state, path);
+    return root?.rootId === rootId && roleRank(root.role) >= 2;
   }
 
   private loadNames(path: string): void {

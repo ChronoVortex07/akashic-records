@@ -436,15 +436,32 @@
 .akashic-note-header-share {
   padding: var(--size-2-2) var(--size-4-2);
 }
+.akashic-note-action-state {
+  color: var(--text-success);
+}
+.akashic-note-action-share {
+  color: var(--interactive-accent);
+}
+.akashic-note-action-people {
+  display: inline-flex;
+  align-items: center;
+}
+.akashic-note-action-avatar {
+  display: inline-grid;
+  width: 1.625rem;
+  height: 1.625rem;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-semibold);
+}
 .akashic-note-header svg {
   width: var(--icon-xs);
   height: var(--icon-xs);
 }
 @media (max-width: 600px) {
-  .akashic-note-header {
-    position: static;
-    justify-content: flex-end;
-  }
   .akashic-note-header-state-label,
   .akashic-note-header-share-label,
   .akashic-note-header-people-label {
