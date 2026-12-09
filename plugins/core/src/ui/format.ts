@@ -41,6 +41,15 @@ export function withArticle(role: ShareRole): string {
   return `${role === 'editor' ? 'an' : 'a'} ${role}`;
 }
 
+export function ownersFirst<T extends { readonly role: VaultRole }>(people: readonly T[]): T[] {
+  const owners: T[] = [];
+  const others: T[] = [];
+  for (const person of people) {
+    (person.role === 'owner' ? owners : others).push(person);
+  }
+  return [...owners, ...others];
+}
+
 export interface Row {
   label: string;
   value: string;

@@ -297,6 +297,26 @@ describe('Akashic panel', () => {
     expect(withClass(people, 'akashic-panel-count')).toEqual([]);
   });
 
+  it('renders the owner first while preserving the order of other people', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
+      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null },
+    ]);
+    const { panel, root: rootEl } = setup(state);
+
+    await panel.onOpen();
+    await flush();
+
+    expect(withClass(rootEl, 'akashic-panel-person').map((row) => row.textContent)).toEqual([
+      'O Owner owner',
+      'S Sam editor',
+      'A Alex manager',
+    ]);
+  });
+
   it('section counts reflect visible invitations and loaded people', async () => {
     const state = new TestUiState();
     signedIn(state);

@@ -2,7 +2,7 @@ import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
 import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
-import { roleLabel, withArticle } from './format';
+import { ownersFirst, roleLabel, withArticle } from './format';
 
 type ShareApi = Pick<
   SyncApi,
@@ -91,7 +91,7 @@ export class ShareModal extends Modal {
     const access = this.contentEl.createDiv({ cls: 'akashic-share-access' });
     access.createEl('h2', { cls: 'akashic-share-heading', text: 'People with access' });
     const rows = access.createDiv({ cls: 'akashic-share-list' });
-    for (const person of view.people) this.renderPerson(rows, person, generation);
+    for (const person of ownersFirst(view.people)) this.renderPerson(rows, person, generation);
 
     const invitations = view.invitations ?? [];
     for (const invitation of invitations) {

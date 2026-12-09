@@ -160,8 +160,8 @@ describe('share modal', () => {
     const api = {
       people: vi.fn(async () => ({
         people: [
-          { userId: USER_ID, displayName: 'alex', role: 'owner' as const, email: 'alex@example.com' },
           { userId: samId, displayName: 'Sam', role: 'manager' as const, email: 'sam@example.com' },
+          { userId: USER_ID, displayName: 'alex', role: 'owner' as const, email: 'alex@example.com' },
         ],
         invitations: [declined, waiting],
       })),

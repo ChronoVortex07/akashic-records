@@ -4,7 +4,7 @@ import type { CoreSettings } from '../settings';
 import type { Person, ShareRole } from '../sync/contract';
 import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
-import { formatBytes, roleLabel, withArticle } from './format';
+import { formatBytes, ownersFirst, roleLabel, withArticle } from './format';
 import {
   PANEL_SECTIONS_KEY,
   parseCollapsed,
@@ -252,7 +252,7 @@ export class AkashicPanel extends ItemView {
   private renderPeople(parent: HTMLElement, activeRoot: RootView | undefined): void {
     const section = this.collapsibleSection(parent, 'people', activeRoot);
     const account = this.host.uiState.account;
-    for (const person of this.people) {
+    for (const person of ownersFirst(this.people)) {
       const canManage = activeRoot !== undefined && canShare(activeRoot)
         && person.role !== 'owner' && account.kind === 'signed-in'
         && person.userId !== account.userId;
