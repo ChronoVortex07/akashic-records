@@ -20,7 +20,9 @@ function root(role: RootView['role'] = 'owner'): RootView {
 function state(role: RootView['role'] = 'owner'): AkashicUiStateReader {
   return {
     generation: 7,
-    account: { kind: 'signed-in', displayName: 'Alex', deviceName: 'Desktop' },
+    account: {
+      kind: 'signed-in', userId: '1'.repeat(32), displayName: 'Alex', deviceName: 'Desktop',
+    },
     connection: { kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' },
     roots: [root(role)],
     transfers: [],

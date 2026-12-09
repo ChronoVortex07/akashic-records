@@ -8,7 +8,7 @@ import type { TransferView } from '../sync/transferLane';
 
 export type AkashicAccountView =
   | { kind: 'signed-out' }
-  | { kind: 'signed-in'; displayName: string; deviceName: string };
+  | { kind: 'signed-in'; userId: string; displayName: string; deviceName: string };
 
 export type OverallState =
   | 'signed-out'
@@ -117,7 +117,12 @@ export class AkashicUiState implements AkashicUiStateReader {
     this.projectedEngine = engine;
 
     this.account = session.kind === 'signed_in'
-      ? { kind: 'signed-in', displayName: session.user.display_name, deviceName: session.deviceName }
+      ? {
+        kind: 'signed-in',
+        userId: session.user.id,
+        displayName: session.user.display_name,
+        deviceName: session.deviceName,
+      }
       : { kind: 'signed-out' };
     this.connection = this.host.connectionSnapshot();
     this.invitations = session.kind === 'signed_in'

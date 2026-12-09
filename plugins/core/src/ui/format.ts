@@ -1,4 +1,5 @@
 import type { ConnectionSnapshot, ConnectionStateKind } from '../client/connection';
+import type { ShareRole, VaultRole } from '../sync/contract';
 
 export const STATE_LABELS: Record<ConnectionStateKind, string> = {
   not_configured: 'Not configured',
@@ -30,6 +31,14 @@ export function formatBytes(bytes: number): string {
   }
   const rounded = value >= 10 || unit === 0 ? Math.round(value) : Math.round(value * 10) / 10;
   return `${rounded} ${units[unit]}`;
+}
+
+export function roleLabel(role: VaultRole): string {
+  return role.charAt(0).toUpperCase() + role.slice(1);
+}
+
+export function withArticle(role: ShareRole): string {
+  return `${role === 'editor' ? 'an' : 'a'} ${role}`;
 }
 
 export interface Row {

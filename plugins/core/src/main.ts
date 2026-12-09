@@ -22,7 +22,7 @@ import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
-import type { Invitation, VaultInfo } from './sync/contract';
+import type { Invitation, ShareRole, VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
 import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
@@ -632,6 +632,23 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.activeShareRootId = null;
       }
     });
+  }
+
+  async changePersonRole(
+    rootId: string,
+    userId: string,
+    role: ShareRole,
+    generation: number,
+  ): Promise<void> {
+    if (!this.rootContextCurrent(rootId, generation)) return;
+    await this.createSyncApi().setRole(rootId, userId, role);
+    this.uiState.peopleChanged(rootId, generation);
+  }
+
+  async removePerson(rootId: string, userId: string, generation: number): Promise<void> {
+    if (!this.rootContextCurrent(rootId, generation)) return;
+    await this.createSyncApi().removePerson(rootId, userId);
+    this.uiState.peopleChanged(rootId, generation);
   }
 
   private createMenuHost(): AkashicMenuHost {

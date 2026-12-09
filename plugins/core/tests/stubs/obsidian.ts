@@ -609,11 +609,13 @@ export class MenuItem {
   title = '';
   icon = '';
   checked = false;
+  warning = false;
   disabled = false;
   callback: (() => unknown) | null = null;
   setTitle(title: string): this { this.title = title; return this; }
   setIcon(icon: string): this { this.icon = icon; return this; }
   setChecked(checked: boolean): this { this.checked = checked; return this; }
+  setWarning(isWarning: boolean): this { this.warning = isWarning; return this; }
   setDisabled(disabled: boolean): this { this.disabled = disabled; return this; }
   onClick(callback: () => unknown): this { this.callback = callback; return this; }
 }

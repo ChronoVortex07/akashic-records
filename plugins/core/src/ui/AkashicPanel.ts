@@ -1,9 +1,10 @@
 import { ItemView, Menu, Notice, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
 
 import type { CoreSettings } from '../settings';
+import type { Person, ShareRole } from '../sync/contract';
 import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
-import { formatBytes } from './format';
+import { formatBytes, roleLabel, withArticle } from './format';
 import {
   PANEL_SECTIONS_KEY,
   parseCollapsed,
@@ -28,6 +29,13 @@ export interface AkashicPanelHost {
   checkInvitations(): Promise<void>;
   activeFilePath(): string | null;
   openShareModalForRoot(rootId: string): void;
+  changePersonRole(
+    rootId: string,
+    userId: string,
+    role: ShareRole,
+    generation: number,
+  ): Promise<void>;
+  removePerson(rootId: string, userId: string, generation: number): Promise<void>;
   openDevicesModal(): void;
   signOut(): Promise<void>;
   listRoots(): Promise<RootInfo[]>;
@@ -243,11 +251,22 @@ export class AkashicPanel extends ItemView {
 
   private renderPeople(parent: HTMLElement, activeRoot: RootView | undefined): void {
     const section = this.collapsibleSection(parent, 'people', activeRoot);
+    const account = this.host.uiState.account;
     for (const person of this.people) {
-      const line = section.createDiv({ cls: 'akashic-panel-person' });
+      const canManage = activeRoot !== undefined && canShare(activeRoot)
+        && person.role !== 'owner' && account.kind === 'signed-in'
+        && person.userId !== account.userId;
+      const line = canManage
+        ? section.createEl('button', { cls: 'akashic-panel-person' })
+        : section.createDiv({ cls: 'akashic-panel-person' });
       line.createSpan({ cls: 'akashic-panel-avatar', text: initial(person.displayName) });
       line.createSpan({ text: person.displayName });
       line.createSpan({ cls: 'akashic-panel-value', text: person.role });
+      if (canManage) {
+        line.addEventListener('click', (event) => {
+          this.openPersonMenu(event as MouseEvent, activeRoot.rootId, person);
+        });
+      }
     }
     if (activeRoot !== undefined && canShare(activeRoot)) {
       const share = section.createEl('button', { cls: 'mod-cta akashic-panel-share' });
@@ -256,6 +275,83 @@ export class AkashicPanel extends ItemView {
       share.createSpan({ text: 'Share' });
       share.addEventListener('click', () => this.host.openShareModalForRoot(activeRoot.rootId));
     }
+  }
+
+  private openPersonMenu(event: MouseEvent, rootId: string, person: Person): void {
+    const generation = this.currentGeneration();
+    const menu = new Menu();
+    for (const role of SHARE_ROLES) {
+      menu.addItem((item) => item
+        .setTitle(roleLabel(role))
+        .setChecked(person.role === role)
+        .onClick(() => {
+          if (role !== person.role) void this.changePersonRole(rootId, person, role, generation);
+        }));
+    }
+    menu
+      .addSeparator()
+      .addItem((item) => item
+        .setTitle('Remove access')
+        .setIcon('user-minus')
+        .setWarning(true)
+        .onClick(() => { void this.removePerson(rootId, person, generation); }))
+      .showAtMouseEvent(event);
+  }
+
+  private async changePersonRole(
+    rootId: string,
+    person: Person,
+    role: ShareRole,
+    generation: number,
+  ): Promise<void> {
+    if (!this.personContextCurrent(rootId, generation)) return;
+    try {
+      await this.host.changePersonRole(rootId, person.userId, role, generation);
+    } catch {
+      if (!this.personContextCurrent(rootId, generation)) return;
+      new Notice('Could not change access. Try again.');
+      await this.reloadPeopleAfterRefusal(rootId, generation);
+      return;
+    }
+    if (this.personContextCurrent(rootId, generation)) {
+      new Notice(`${person.displayName} is now ${withArticle(role)}.`);
+    }
+  }
+
+  private async removePerson(
+    rootId: string,
+    person: Person,
+    generation: number,
+  ): Promise<void> {
+    if (!this.personContextCurrent(rootId, generation)) return;
+    try {
+      await this.host.removePerson(rootId, person.userId, generation);
+    } catch {
+      if (!this.personContextCurrent(rootId, generation)) return;
+      new Notice('Could not change access. Try again.');
+      await this.reloadPeopleAfterRefusal(rootId, generation);
+      return;
+    }
+    if (this.personContextCurrent(rootId, generation)) {
+      new Notice(`Removed ${person.displayName}.`);
+    }
+  }
+
+  private async reloadPeopleAfterRefusal(rootId: string, accountGeneration: number): Promise<void> {
+    if (!this.personContextCurrent(rootId, accountGeneration)) return;
+    const generation = ++this.peopleGeneration;
+    let people: Awaited<ReturnType<AkashicUiStateReader['peopleFor']>>;
+    try {
+      people = await this.host.uiState.peopleFor(rootId);
+    } catch {
+      return;
+    }
+    if (
+      !this.personContextCurrent(rootId, accountGeneration)
+      || generation !== this.peopleGeneration
+    ) return;
+    this.people = people;
+    this.render();
   }
 
   private renderStorage(parent: HTMLElement): void {
@@ -582,6 +678,13 @@ export class AkashicPanel extends ItemView {
     return this.accountGeneration === generation && this.host.uiState.generation === generation;
   }
 
+  private personContextCurrent(rootId: string, generation: number): boolean {
+    const account = this.host.uiState.account;
+    const root = this.activePeopleRoot();
+    return this.isCurrent(generation) && this.peopleRootId === rootId
+      && root?.rootId === rootId && canShare(root) && account.kind === 'signed-in';
+  }
+
   private requireCurrent(generation: number): void {
     if (!this.isCurrent(generation)) throw new Error('Akashic account changed');
   }
@@ -590,6 +693,8 @@ export class AkashicPanel extends ItemView {
 function canShare(root: RootView): boolean {
   return root.role === 'owner' || root.role === 'manager';
 }
+
+const SHARE_ROLES: readonly ShareRole[] = ['viewer', 'editor', 'manager'];
 
 function sectionTitle(id: PanelSectionId): string {
   if (id === 'transfers') return 'Transfers';

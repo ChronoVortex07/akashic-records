@@ -2,6 +2,7 @@ import { Modal, Setting, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
 import type { PeopleView, ShareRole } from '../sync/contract';
+import { roleLabel, withArticle } from './format';
 
 type ShareApi = Pick<
   SyncApi,
@@ -206,14 +207,6 @@ export class ShareModal extends Modal {
 
 function isShareRole(value: string): value is ShareRole {
   return value === 'viewer' || value === 'editor' || value === 'manager';
-}
-
-function roleLabel(role: 'owner' | ShareRole): string {
-  return role.charAt(0).toUpperCase() + role.slice(1);
-}
-
-function withArticle(role: ShareRole): string {
-  return `${role === 'editor' ? 'an' : 'a'} ${role}`;
 }
 
 function statusLabel(status: 'waiting' | 'declined'): string {

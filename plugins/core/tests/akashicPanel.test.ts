@@ -27,9 +27,20 @@ import { deferred, flush } from './helpers';
 const ROOT_A = 'a'.repeat(32);
 const ROOT_B = 'b'.repeat(32);
 const INVITATION = 'c'.repeat(32);
+const USER_ME = '1'.repeat(32);
+const USER_OWNER = '2'.repeat(32);
+const USER_SAM = '3'.repeat(32);
 const PANEL_SECTIONS_KEY = 'akashic-records-panel-collapsed';
 type StubMenuStatic = {
-  shown: { items: Array<{ title: string; callback?: () => void }> } | null;
+  shown: {
+    items: Array<{
+      title: string;
+      icon: string;
+      checked: boolean;
+      warning: boolean;
+      callback?: () => void;
+    }>;
+  } | null;
 };
 
 class TestUiState implements AkashicUiStateReader {
@@ -80,7 +91,9 @@ function root(rootId = ROOT_A, name = 'Physics 2026'): RootView {
 }
 
 function signedIn(state: TestUiState): void {
-  state.account = { kind: 'signed-in', displayName: 'Alex', deviceName: 'iPad' };
+  state.account = {
+    kind: 'signed-in', userId: USER_ME, displayName: 'Alex', deviceName: 'iPad',
+  };
   state.overall = { state: 'synced', done: 0, total: 0 };
   state.roots = [root()];
   state.activeRoot = ROOT_A;
@@ -109,6 +122,8 @@ function setup(state = new TestUiState(), storage = new Map<string, unknown>()) 
     checkInvitations: vi.fn(async () => undefined),
     activeFilePath: vi.fn(() => 'Physics 2026/Lecture 2.md'),
     openShareModalForRoot: vi.fn(),
+    changePersonRole: vi.fn(async () => undefined),
+    removePerson: vi.fn(async () => undefined),
     openDevicesModal: vi.fn(),
     signOut: vi.fn(async () => undefined),
     listRoots: vi.fn(async () => []),
@@ -141,6 +156,13 @@ function hasClass(el: FakeEl, className: string): boolean {
 
 function withClass(rootEl: FakeEl, className: string): FakeEl[] {
   return descendants(rootEl).filter((el) => hasClass(el, className));
+}
+
+function personRow(rootEl: FakeEl, name: string): FakeEl {
+  const match = withClass(rootEl, 'akashic-panel-person')
+    .find((row) => descendants(row).some((el) => el.text === name));
+  if (match === undefined) throw new Error(`Missing person row: ${name}`);
+  return match;
 }
 
 function sectionToggle(rootEl: FakeEl, title: string): FakeEl {
@@ -273,6 +295,225 @@ describe('Akashic panel', () => {
     const people = sectionToggle(rootEl, 'People');
     expect(people.textContent).toBe('People · Physics 2026');
     expect(withClass(people, 'akashic-panel-count')).toEqual([]);
+  });
+
+  it('section counts reflect visible invitations and loaded people', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.invitations = [
+      {
+        id: INVITATION,
+        vaultId: ROOT_B,
+        vaultName: 'Biology',
+        fromName: 'Cara',
+        role: 'editor',
+        createdAt: '2026-12-08T00:00:00Z',
+      },
+      {
+        id: 'd'.repeat(32),
+        vaultId: ROOT_B,
+        vaultName: 'Chemistry',
+        fromName: 'Dee',
+        role: 'viewer',
+        createdAt: '2026-12-08T00:00:00Z',
+      },
+    ];
+    const people = deferred<readonly Person[]>();
+    vi.spyOn(state, 'peopleFor').mockImplementationOnce(() => people.promise);
+    const { panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+
+    expect(withClass(sectionToggle(rootEl, 'Invitations'), 'akashic-panel-count')[0]?.text).toBe('2');
+    button(rootEl, 'Accept').click();
+    await flush();
+    expect(withClass(sectionToggle(rootEl, 'Invitations'), 'akashic-panel-count')[0]?.text).toBe('1');
+
+    people.resolve([
+      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
+      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    await flush();
+    expect(withClass(sectionToggle(rootEl, 'People'), 'akashic-panel-count')[0]?.text).toBe('3');
+  });
+
+  it.each(['owner', 'manager'] as const)(
+    'owners and managers can open a person\'s access menu: %s',
+    async (role) => {
+      const state = new TestUiState();
+      signedIn(state);
+      state.roots = [{ ...root(), role }];
+      state.people.set(ROOT_A, [
+        { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
+        { userId: USER_ME, displayName: 'Alex', role, email: null },
+        { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      ]);
+      const { panel, root: rootEl } = setup(state);
+      await panel.onOpen();
+      await flush();
+
+      personRow(rootEl, 'Sam').click();
+
+      const menu = (Menu as unknown as StubMenuStatic).shown;
+      expect(menu?.items.map((item) => `${item.title}${item.checked ? ' ✓' : ''}`)).toEqual([
+        'Viewer', 'Editor ✓', 'Manager', 'Remove access',
+      ]);
+      expect(menu?.items[3]).toMatchObject({ icon: 'user-minus', warning: true });
+    },
+  );
+
+  it('choosing a role calls the host and reloads people', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.changePersonRole).mockImplementation(async () => {
+      state.people.set(ROOT_A, [
+        { userId: USER_SAM, displayName: 'Sam', role: 'viewer', email: null },
+      ]);
+      state.emit({ type: 'people', rootId: ROOT_A, generation: state.generation });
+    });
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    menuItem('Viewer').click();
+    await flush();
+
+    expect(host.changePersonRole).toHaveBeenCalledExactlyOnceWith(
+      ROOT_A, USER_SAM, 'viewer', state.generation,
+    );
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    expect(personRow(rootEl, 'Sam').textContent).toContain('viewer');
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Sam is now a viewer.',
+    ]);
+  });
+
+  it('Remove access calls the host', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const { host, panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    menuItem('Remove access').click();
+    await flush();
+
+    expect(host.removePerson).toHaveBeenCalledExactlyOnceWith(
+      ROOT_A, USER_SAM, state.generation,
+    );
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual(['Removed Sam.']);
+  });
+
+  it.each(['editor', 'viewer'] as const)('editors and viewers get plain person rows: %s', async (role) => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.roots = [{ ...root(), role }];
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const { panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    expect(personRow(rootEl, 'Sam').tagName).toBe('div');
+    personRow(rootEl, 'Sam').click();
+    expect((Menu as unknown as StubMenuStatic).shown).toBeNull();
+  });
+
+  it('no menu on the owner row or your own row', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
+      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const { panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    expect(personRow(rootEl, 'Owner').tagName).toBe('div');
+    expect(personRow(rootEl, 'Alex').tagName).toBe('div');
+    expect(personRow(rootEl, 'Sam').tagName).toBe('button');
+    personRow(rootEl, 'Owner').click();
+    personRow(rootEl, 'Alex').click();
+    expect((Menu as unknown as StubMenuStatic).shown).toBeNull();
+  });
+
+  it('stale person-menu click does nothing', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const { host, panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    state.generation++;
+    menuItem('Manager').click();
+    menuItem('Remove access').click();
+    await flush();
+
+    expect(host.changePersonRole).not.toHaveBeenCalled();
+    expect(host.removePerson).not.toHaveBeenCalled();
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([]);
+  });
+
+  it('a refused change shows one notice and keeps the list', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.changePersonRole).mockRejectedValue(new Error('forbidden'));
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    menuItem('Manager').click();
+    await flush();
+
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Could not change access. Try again.',
+    ]);
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    expect(personRow(rootEl, 'Sam').textContent).toContain('editor');
+  });
+
+  it('a refused removal shows one notice and keeps the list', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.removePerson).mockRejectedValue(new Error('forbidden'));
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    menuItem('Remove access').click();
+    await flush();
+
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Could not change access. Try again.',
+    ]);
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    expect(personRow(rootEl, 'Sam').textContent).toContain('editor');
   });
 
   it('Share is an accent button', async () => {
@@ -530,7 +771,9 @@ describe('Akashic panel', () => {
     button(rootEl, 'More').click();
     menuItem('Deleted Akashic folders').click();
     state.generation++;
-    state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
+    state.account = {
+      kind: 'signed-in', userId: '4'.repeat(32), displayName: 'Bea', deviceName: 'Phone',
+    };
     state.roots = [root(ROOT_A, 'Bea root')];
     state.emit();
     button(rootEl, 'More').click();
@@ -570,7 +813,9 @@ describe('Akashic panel', () => {
     expect((opened as unknown as { opened: boolean }).opened).toBe(true);
 
     state.generation++;
-    state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
+    state.account = {
+      kind: 'signed-in', userId: '4'.repeat(32), displayName: 'Bea', deviceName: 'Phone',
+    };
     state.emit();
 
     expect((opened as unknown as { opened: boolean }).opened).toBe(false);
@@ -588,7 +833,9 @@ describe('Akashic panel', () => {
     button(rootEl, 'More').click();
     menuItem('Add from Akashic…').click();
     state.generation++;
-    state.account = { kind: 'signed-in', displayName: 'Bea', deviceName: 'Phone' };
+    state.account = {
+      kind: 'signed-in', userId: '4'.repeat(32), displayName: 'Bea', deviceName: 'Phone',
+    };
     state.emit();
     roots.resolve([{
       id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex',
@@ -728,6 +975,7 @@ describe('Akashic UI state', () => {
 
     await ui.refresh();
 
+    expect(ui.account).toMatchObject({ kind: 'signed-in', userId: '2'.repeat(32) });
     expect(ui.roots.map(({ rootId }) => rootId)).toEqual([ROOT_A]);
     expect(ui.storage).toEqual({ used: 12, total: 50 });
     expect(await ui.peopleFor(ROOT_B)).toEqual([]);

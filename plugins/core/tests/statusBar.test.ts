@@ -8,7 +8,9 @@ import { FakeEl } from './stubs/obsidian';
 function state(): AkashicUiStateReader {
   return {
     generation: 1,
-    account: { kind: 'signed-in', displayName: 'Alex', deviceName: 'Desktop' },
+    account: {
+      kind: 'signed-in', userId: '1'.repeat(32), displayName: 'Alex', deviceName: 'Desktop',
+    },
     connection: { kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' },
     roots: [],
     transfers: [],

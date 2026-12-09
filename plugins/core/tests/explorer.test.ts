@@ -27,7 +27,9 @@ const ROOT = 'a'.repeat(32);
 
 class TestUiState implements AkashicUiStateReader {
   generation = 1;
-  account: AkashicAccountView = { kind: 'signed-in', displayName: 'Alex', deviceName: 'Desktop' };
+  account: AkashicAccountView = {
+    kind: 'signed-in', userId: '1'.repeat(32), displayName: 'Alex', deviceName: 'Desktop',
+  };
   connection = { kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' } as const;
   roots: RootView[] = [root()];
   transfers: TransferView[] = [];
