@@ -288,8 +288,9 @@ export class FakeEl {
   readonly attributes: Record<string, string>;
   dataset: Record<string, string> = {};
   href = '';
+  placeholder = '';
   disabled = false;
-  value = 0;
+  value = '';
   max = 0;
   removed = false;
   private readonly listeners = new Map<string, Array<() => unknown>>();
@@ -341,6 +342,12 @@ export class FakeEl {
   }
   click(): void {
     for (const handler of this.listeners.get('click') ?? []) handler();
+  }
+  input(): void {
+    for (const handler of this.listeners.get('input') ?? []) handler();
+  }
+  setAttribute(name: string, value: string): void {
+    this.attributes[name] = value;
   }
   remove(): void {
     this.removed = true;

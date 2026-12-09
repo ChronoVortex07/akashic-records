@@ -1,7 +1,7 @@
-import { Modal, Setting, type App } from 'obsidian';
+import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
-import type { PeopleView, ShareRole } from '../sync/contract';
+import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
 import { roleLabel, withArticle } from './format';
 
 type ShareApi = Pick<
@@ -19,8 +19,7 @@ export class ShareModal extends Modal {
   private busy = false;
   private view: PeopleView | null = null;
   private error = '';
-  /** The outcome of the last sharing change, or its progress while it runs. */
-  private status = '';
+  private declinedExpanded = false;
   private readonly context: { rootId: string; generation: number };
 
   constructor(
@@ -31,6 +30,7 @@ export class ShareModal extends Modal {
     generation = 0,
     private readonly isContextCurrent: (context: { rootId: string; generation: number }) => boolean = () => true,
     private readonly onPeopleChanged: (rootId: string, generation: number) => void = () => undefined,
+    private readonly currentUserId: string | null = null,
   ) {
     super(app);
     this.context = { rootId, generation };
@@ -38,12 +38,15 @@ export class ShareModal extends Modal {
 
   override onOpen(): void {
     this.active = true;
+    this.email = '';
+    this.role = 'editor';
     this.busy = false;
     this.view = null;
     this.error = '';
-    this.status = '';
+    this.declinedExpanded = false;
     const generation = ++this.generation;
-    this.setTitle(`Share ${this.rootName}`);
+    this.setTitle(`Share “${this.rootName}”`);
+    this.contentEl.addClass('akashic-share');
     this.contentEl.setText('Loading people with access…');
     void this.refresh(generation);
   }
@@ -82,85 +85,226 @@ export class ShareModal extends Modal {
 
   private renderView(view: PeopleView, generation: number): void {
     this.contentEl.empty();
-    const errorEl = this.contentEl.createDiv({ cls: 'akashic-error', text: this.error });
-    if (this.status !== '') this.contentEl.createDiv({ cls: 'akashic-sync-progress', text: this.status });
-    const invite = new Setting(this.contentEl)
-      .setName('Invite someone')
-      .addText((text) => {
-        // The address gets a full-width row of its own (styles.css), so it stays readable on narrow modals.
-        text.inputEl.addClass('akashic-share-email');
-        return text
-          .setPlaceholder('friend@example.com')
-          .setValue(this.email)
-          .setDisabled(this.busy)
-          .onChange((value) => { this.email = value; });
-      })
-      .addDropdown((dropdown) => {
-        for (const role of SHARE_ROLES) dropdown.addOption(role, roleLabel(role));
-        return dropdown.setValue(this.role).setDisabled(this.busy).onChange((value) => {
-          if (isShareRole(value)) this.role = value;
-        });
-      })
-      .addButton((button) => button.setButtonText('Invite').setCta().setDisabled(this.busy).onClick(async () => {
-        const email = this.email.trim();
-        if (email === '') {
-          errorEl.setText('Enter an email address.');
-          return;
-        }
-        await this.act(generation, async () => {
-          await this.api.invite(this.context.rootId, email, this.role);
-          this.email = '';
-        }, 'Invitation sent.');
-      }));
-    invite.settingEl.addClass('akashic-share-invite');
+    this.renderInvite(generation);
+    this.contentEl.createDiv({ cls: 'akashic-error', text: this.error });
 
-    for (const person of view.people) {
-      const email = person.email === null ? '' : ` · ${person.email}`;
-      const row = new Setting(this.contentEl)
-        .setName(person.displayName)
-        .setDesc(`${roleLabel(person.role)}${email}`);
-      if (person.role === 'owner') continue;
-      row.addDropdown((dropdown) => {
-        for (const role of SHARE_ROLES) dropdown.addOption(role, roleLabel(role));
-        return dropdown.setValue(person.role).setDisabled(this.busy).onChange(async (value) => {
-          if (!isShareRole(value) || value === person.role) return;
-          await this.act(
-            generation,
-            () => this.api.setRole(this.context.rootId, person.userId, value),
-            `${person.displayName} is now ${withArticle(value)}.`,
-            true,
-          );
-        });
-      });
-      row.addButton((button) => button.setButtonText('Remove').setWarning().setDisabled(this.busy)
-        .onClick(() => this.act(
-          generation,
-          () => this.api.removePerson(this.context.rootId, person.userId),
-          `Removed ${person.displayName}.`,
-          true,
-        )));
+    const access = this.contentEl.createDiv({ cls: 'akashic-share-access' });
+    access.createEl('h2', { cls: 'akashic-share-heading', text: 'People with access' });
+    const rows = access.createDiv({ cls: 'akashic-share-list' });
+    for (const person of view.people) this.renderPerson(rows, person, generation);
+
+    const invitations = view.invitations ?? [];
+    for (const invitation of invitations) {
+      if (invitation.status === 'waiting') this.renderWaiting(rows, invitation, generation);
     }
+    const declined = invitations.filter((invitation) => invitation.status === 'declined');
+    if (declined.length > 0) this.renderDeclined(access, declined, generation);
 
-    for (const invitation of view.invitations ?? []) {
-      const row = new Setting(this.contentEl)
-        .setName(invitation.email)
-        .setDesc(`${statusLabel(invitation.status)} · ${invitation.role}`);
-      // Ruling R21 (spec §4.2): only a waiting invitation can be withdrawn; a declined row is
-      // informational (the sharer can send another invitation).
-      if (invitation.status !== 'waiting') continue;
-      row.addButton((button) => button.setButtonText('Withdraw').setWarning().setDisabled(this.busy)
-        .onClick(() => this.act(
-          generation,
-          () => this.api.withdrawInvitation(this.context.rootId, invitation.id),
-          'Invitation withdrawn.',
-        )));
+    const footer = this.contentEl.createDiv({ cls: 'akashic-share-footer' });
+    const done = footer.createEl('button', { cls: 'mod-cta', text: 'Done' });
+    done.type = 'button';
+    done.disabled = this.busy;
+    done.addEventListener('click', () => {
+      if (this.current(generation) && !this.busy) this.close();
+    });
+  }
+
+  private renderInvite(generation: number): void {
+    const invite = this.contentEl.createDiv({ cls: 'akashic-share-invite' });
+    const email = invite.createEl('input', { cls: 'akashic-share-email' });
+    email.type = 'email';
+    email.placeholder = 'Add people by email';
+    email.value = this.email;
+    email.disabled = this.busy;
+    email.addEventListener('input', () => {
+      if (this.current(generation)) this.email = email.value;
+    });
+
+    this.createRoleButton(invite, roleLabel(this.role), 'akashic-share-invite-role', (event) => {
+      if (!this.current(generation) || this.busy) return;
+      this.openInviteRoleMenu(event, generation);
+    });
+
+    const inviteButton = invite.createEl('button', {
+      cls: 'mod-cta akashic-share-invite-button',
+      text: 'Invite',
+    });
+    inviteButton.type = 'button';
+    inviteButton.disabled = this.busy;
+    inviteButton.addEventListener('click', () => {
+      if (!this.current(generation) || this.busy) return;
+      const address = this.email.trim();
+      if (address === '') {
+        this.error = 'Enter an email address.';
+        if (this.view !== null) this.renderView(this.view, generation);
+        return;
+      }
+      void this.act(generation, async () => {
+        await this.api.invite(this.context.rootId, address, this.role);
+        this.email = '';
+      }, 'Invitation sent.');
+    });
+  }
+
+  private renderPerson(parent: HTMLElement, person: Person, generation: number): void {
+    const row = parent.createDiv({ cls: 'akashic-share-row' });
+    row.createSpan({ cls: 'akashic-share-avatar', text: initial(person.displayName) });
+    const identity = row.createDiv({ cls: 'akashic-share-identity' });
+    identity.createSpan({
+      cls: 'akashic-share-name',
+      text: `${person.displayName}${person.userId === this.currentUserId ? ' (you)' : ''}`,
+    });
+    identity.createSpan({ cls: 'akashic-share-detail', text: person.email ?? '' });
+    if (person.role === 'owner') {
+      row.createSpan({ cls: 'akashic-share-owner', text: 'Owner' });
+      return;
+    }
+    this.createRoleButton(row, roleLabel(person.role), '', (event) => {
+      if (!this.current(generation) || this.busy) return;
+      this.openPersonMenu(event, person, generation);
+    });
+  }
+
+  private renderWaiting(parent: HTMLElement, invitation: PendingInvitation, generation: number): void {
+    const row = parent.createDiv({ cls: 'akashic-share-row' });
+    const avatar = row.createSpan({ cls: 'akashic-share-avatar akashic-share-invitation-avatar' });
+    setIcon(avatar, 'mail');
+    const identity = row.createDiv({ cls: 'akashic-share-identity' });
+    identity.createSpan({ cls: 'akashic-share-name', text: invitation.email });
+    identity.createSpan({ cls: 'akashic-share-detail', text: 'Pending' });
+    this.createRoleButton(row, roleLabel(invitation.role), '', (event) => {
+      if (!this.current(generation) || this.busy) return;
+      this.openWaitingMenu(event, invitation, generation);
+    });
+  }
+
+  private renderDeclined(
+    parent: HTMLElement,
+    declined: PendingInvitation[],
+    generation: number,
+  ): void {
+    const toggle = parent.createEl('button', {
+      cls: 'akashic-share-declined-toggle',
+    });
+    toggle.type = 'button';
+    toggle.disabled = this.busy;
+    toggle.setAttribute('aria-expanded', String(this.declinedExpanded));
+    const icon = toggle.createSpan({ cls: 'akashic-share-chevron' });
+    setIcon(icon, this.declinedExpanded ? 'chevron-down' : 'chevron-right');
+    toggle.createSpan({ text: `Declined · ${declined.length}` });
+    toggle.addEventListener('click', () => {
+      if (!this.current(generation) || this.busy || this.view === null) return;
+      this.declinedExpanded = !this.declinedExpanded;
+      this.renderView(this.view, generation);
+    });
+    if (!this.declinedExpanded) return;
+
+    const list = parent.createDiv({ cls: 'akashic-share-declined-list' });
+    for (const invitation of declined) {
+      const row = list.createDiv({ cls: 'akashic-share-declined-row' });
+      const avatar = row.createSpan({ cls: 'akashic-share-avatar akashic-share-declined-avatar' });
+      setIcon(avatar, 'mail');
+      const identity = row.createDiv({ cls: 'akashic-share-identity' });
+      identity.createSpan({ cls: 'akashic-share-name', text: invitation.email });
+      row.createSpan({
+        cls: 'akashic-share-declined-role',
+        text: `Declined · ${roleLabel(invitation.role)}`,
+      });
     }
   }
 
-  /**
-   * Runs one sharing change at a time. Every control is disabled from the moment it starts
-   * until the people list has been reloaded, and the outcome is shown in the modal.
-   */
+  private createRoleButton(
+    parent: HTMLElement,
+    label: string,
+    extraClass: string,
+    onClick: (event: MouseEvent) => void,
+  ): HTMLButtonElement {
+    const button = parent.createEl('button', {
+      cls: ['akashic-share-role', extraClass].filter(Boolean).join(' '),
+    });
+    button.type = 'button';
+    button.disabled = this.busy;
+    button.createSpan({ text: label });
+    const icon = button.createSpan({ cls: 'akashic-share-chevron' });
+    setIcon(icon, 'chevron-down');
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
+  private openInviteRoleMenu(event: MouseEvent, generation: number): void {
+    const menu = new Menu();
+    for (const role of SHARE_ROLES) {
+      menu.addItem((item) => item
+        .setTitle(roleLabel(role))
+        .setChecked(this.role === role)
+        .setDisabled(this.busy)
+        .onClick(() => {
+          if (!this.current(generation) || this.busy) return;
+          this.role = role;
+          if (this.view !== null) this.renderView(this.view, generation);
+        }));
+    }
+    menu.showAtMouseEvent(event);
+  }
+
+  private openPersonMenu(event: MouseEvent, person: Person, generation: number): void {
+    const menu = new Menu();
+    for (const role of SHARE_ROLES) {
+      menu.addItem((item) => item
+        .setTitle(roleLabel(role))
+        .setChecked(person.role === role)
+        .setDisabled(this.busy)
+        .onClick(() => {
+          if (!this.current(generation) || this.busy || role === person.role) return;
+          void this.act(
+            generation,
+            () => this.api.setRole(this.context.rootId, person.userId, role),
+            `${person.displayName} is now ${withArticle(role)}.`,
+            true,
+          );
+        }));
+    }
+    menu
+      .addSeparator()
+      .addItem((item) => item
+        .setTitle('Remove access')
+        .setIcon('user-minus')
+        .setWarning(true)
+        .setDisabled(this.busy)
+        .onClick(() => {
+          if (!this.current(generation) || this.busy) return;
+          void this.act(
+            generation,
+            () => this.api.removePerson(this.context.rootId, person.userId),
+            `Removed ${person.displayName}.`,
+            true,
+          );
+        }))
+      .showAtMouseEvent(event);
+  }
+
+  private openWaitingMenu(
+    event: MouseEvent,
+    invitation: PendingInvitation,
+    generation: number,
+  ): void {
+    new Menu()
+      .addItem((item) => item
+        .setTitle('Withdraw invitation')
+        .setWarning(true)
+        .setDisabled(this.busy)
+        .onClick(() => {
+          if (!this.current(generation) || this.busy) return;
+          void this.act(
+            generation,
+            () => this.api.withdrawInvitation(this.context.rootId, invitation.id),
+            'Invitation withdrawn.',
+          );
+        }))
+      .showAtMouseEvent(event);
+  }
+
+  /** Runs one sharing change at a time and keeps every control disabled through its refresh. */
   private async act(
     generation: number,
     action: () => Promise<unknown>,
@@ -169,30 +313,28 @@ export class ShareModal extends Modal {
   ): Promise<void> {
     if (!this.current(generation) || this.view === null) return;
     if (this.busy) {
-      // Controls are disabled while busy; a stale control is told rather than silently ignored.
       this.error = 'Wait for the current change to finish.';
       this.renderView(this.view, generation);
       return;
     }
     this.busy = true;
     this.error = '';
-    this.status = 'Saving…';
     this.renderView(this.view, generation);
     try {
       try {
         await action();
       } catch {
         if (!this.current(generation)) return;
-        this.status = '';
         this.error = 'The sharing change could not be saved. Try again.';
+        await this.load(generation);
         return;
       }
       if (!this.current(generation)) return;
       if (peopleChanged) this.onPeopleChanged(this.context.rootId, this.context.generation);
       const loaded = await this.load(generation);
       if (!this.current(generation)) return;
-      this.status = done;
       this.error = loaded ? '' : 'The change was saved, but the list could not be reloaded. Reopen to see it.';
+      new Notice(done);
     } finally {
       this.busy = false;
       if (this.current(generation) && this.view !== null) this.renderView(this.view, generation);
@@ -205,10 +347,6 @@ export class ShareModal extends Modal {
   }
 }
 
-function isShareRole(value: string): value is ShareRole {
-  return value === 'viewer' || value === 'editor' || value === 'manager';
-}
-
-function statusLabel(status: 'waiting' | 'declined'): string {
-  return status.charAt(0).toUpperCase() + status.slice(1);
+function initial(name: string): string {
+  return [...name.trim()][0]?.toLocaleUpperCase() ?? '—';
 }

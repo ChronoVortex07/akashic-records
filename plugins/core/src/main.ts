@@ -623,6 +623,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       generation,
       (context) => this.rootContextCurrent(context.rootId, context.generation),
       (changedRootId, changedGeneration) => this.uiState.peopleChanged(changedRootId, changedGeneration),
+      this.uiState.account.kind === 'signed-in' ? this.uiState.account.userId : null,
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;

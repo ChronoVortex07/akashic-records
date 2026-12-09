@@ -1,15 +1,13 @@
-import { readFileSync } from 'node:fs';
-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
-import { Modal, Notice, Vault, type App, type PluginManifest } from 'obsidian';
+import { Menu, Modal, Notice, Vault, type App, type PluginManifest } from 'obsidian';
 import AkashicRecordsPlugin from '../src/main';
 import type { SyncApi } from '../src/sync/api';
 import type { Invitation } from '../src/sync/contract';
 import type { SyncEngine } from '../src/sync/engine';
 import type { Binding } from '../src/sync/store';
 import { ShareModal } from '../src/ui/ShareModal';
-import { FakeEl, Setting } from './stubs/obsidian';
+import { FakeEl } from './stubs/obsidian';
 import { BASE, deferred, flush } from './helpers';
 
 const VAULT_ID = '1'.repeat(32);
@@ -17,16 +15,54 @@ const USER_ID = '2'.repeat(32);
 
 type ShareApiStub = Pick<SyncApi, 'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'>;
 type PeopleViewStub = Awaited<ReturnType<SyncApi['people']>>;
-type ControlStub = { disabled: boolean; label?: string; handler: ((value?: string) => unknown) | null };
+type InputEl = FakeEl & { value: string; input(): void };
+type StubMenuItem = {
+  title: string;
+  checked: boolean;
+  warning: boolean;
+  callback: (() => unknown) | null;
+};
+type StubMenu = { items: StubMenuItem[] };
+const menuState = Menu as unknown as { shown: StubMenu | null };
+const noticeMessages = () => (Notice as unknown as { messages: string[] }).messages;
 
-const rowsOf = (modal: ShareModal) => (modal.contentEl as unknown as FakeEl).settings as Setting[];
-const textOf = (modal: ShareModal) => (modal.contentEl as unknown as FakeEl).textContent;
-const allControls = (modal: ShareModal) =>
-  rowsOf(modal).flatMap((row) => row.controls as unknown as ControlStub[]);
-const buttonOf = (row: Setting, label: string) => {
-  const button = (row.controls as unknown as ControlStub[]).find((control) => control.label === label);
-  if (button === undefined) throw new Error(`no ${label} button`);
-  return button as ControlStub & { handler: () => Promise<void> };
+const rootOf = (modal: ShareModal) => modal.contentEl as unknown as FakeEl;
+const textOf = (modal: ShareModal) => rootOf(modal).textContent;
+const hasClass = (element: FakeEl, className: string) => element.cls.split(' ').includes(className);
+const descendants = (element: FakeEl): FakeEl[] => [
+  ...element.children,
+  ...element.children.flatMap((child) => descendants(child)),
+];
+const elementsWithClass = (modal: ShareModal, className: string) =>
+  descendants(rootOf(modal)).filter((element) => hasClass(element, className));
+const elementWithClass = (modal: ShareModal, className: string) => {
+  const element = elementsWithClass(modal, className)[0];
+  if (element === undefined) throw new Error(`no .${className} element`);
+  return element;
+};
+const buttonWithText = (modal: ShareModal, text: string) => {
+  const button = descendants(rootOf(modal)).find((element) =>
+    element.tagName === 'button' && element.textContent === text);
+  if (button === undefined) throw new Error(`no ${text} button`);
+  return button;
+};
+const rowWithText = (modal: ShareModal, text: string) => {
+  const row = elementsWithClass(modal, 'akashic-share-row').find((element) =>
+    element.textContent.includes(text));
+  if (row === undefined) throw new Error(`no row containing ${text}`);
+  return row;
+};
+const controlsOf = (modal: ShareModal) => descendants(rootOf(modal)).filter((element) =>
+  element.tagName === 'button' || element.tagName === 'input');
+const shownMenu = () => {
+  const menu = menuState.shown;
+  if (menu === null) throw new Error('no shown menu');
+  return menu;
+};
+const menuItem = (title: string) => {
+  const item = shownMenu().items.find((candidate) => candidate.title === title);
+  if (item === undefined) throw new Error(`no ${title} menu item`);
+  return item;
 };
 
 function setupPlugin() {
@@ -75,6 +111,11 @@ afterEach(() => {
 });
 
 describe('share modal', () => {
+  beforeEach(() => {
+    menuState.shown = null;
+    noticeMessages().length = 0;
+  });
+
   it('drops a people response for a captured root generation after the account changes', async () => {
     const response = deferred<PeopleViewStub>();
     const api: ShareApiStub = {
@@ -103,267 +144,282 @@ describe('share modal', () => {
     await flush();
 
     expect(api.people).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
-    expect(rowsOf(modal)).toHaveLength(0);
     expect(textOf(modal)).not.toContain('Alex');
   });
 
-  it('invites and shows the waiting row', async () => {
-    let invitations: Array<{
-      id: string;
-      email: string;
-      role: 'editor';
-      status: 'waiting';
-      createdAt: string;
-    }> = [];
-    const api = {
-      people: vi.fn(async () => ({
-        people: [{ userId: '2'.repeat(32), displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' }],
-        invitations,
-      })),
-      invite: vi.fn(async () => {
-        invitations = [{
-          id: '3'.repeat(32), email: 'friend@example.com', role: 'editor', status: 'waiting',
-          createdAt: '2026-12-05T00:00:00Z',
-        }];
-        return {};
-      }),
-      withdrawInvitation: vi.fn(async () => undefined),
-      setRole: vi.fn(),
-      removePerson: vi.fn(),
-    } as unknown as Pick<SyncApi, 'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'>;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
-
-    modal.open();
-    await flush();
-    let rows = (modal.contentEl as unknown as FakeEl).settings as Setting[];
-    const invite = rows[0]!;
-    await (invite.controls[0] as unknown as { handler: (value: string) => Promise<void> })
-      .handler('friend@example.com');
-    await (invite.controls[2] as unknown as { handler: () => Promise<void> }).handler();
-
-    expect(api.invite).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 'friend@example.com', 'editor');
-    rows = (modal.contentEl as unknown as FakeEl).settings as Setting[];
-    expect(rows.map((row) => row.nameEl.text)).toContain('friend@example.com');
-    expect(rows.find((row) => row.nameEl.text === 'friend@example.com')?.descEl.textContent)
-      .toContain('Waiting · editor');
-    expect((modal.contentEl as unknown as FakeEl).textContent)
-      .not.toContain("Copies already on someone's device can't be recalled.");
-  });
-
-  it('gives the email field its own full-width row above the role picker and Invite button', async () => {
-    const api = {
-      people: vi.fn(async () => ({
-        people: [{ userId: '2'.repeat(32), displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' }],
-        invitations: [],
-      })),
-      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
-    } as unknown as Pick<SyncApi, 'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'>;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
-
-    modal.open();
-    await flush();
-    const invite = rowsOf(modal)[0]!;
-    const email = invite.controls[0] as unknown as { inputEl: FakeEl };
-    expect(invite.settingEl.cls.split(' ')).toContain('akashic-share-invite');
-    expect(email.inputEl.cls.split(' ')).toContain('akashic-share-email');
-    const stylesheet = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
-    expect(stylesheet).toMatch(/\.akashic-share-invite \.setting-item-control\s*\{[^}]*flex-wrap:\s*wrap;/s);
-    expect(stylesheet).toMatch(/\.akashic-share-invite \.akashic-share-email\s*\{[^}]*flex:\s*1 1 100%;/s);
-    expect(stylesheet).toMatch(/\.akashic-share-invite \.akashic-share-email\s*\{[^}]*width:\s*100%;/s);
-  });
-
-  it('gives the owner row no role or remove controls', async () => {
-    const api = {
-      people: vi.fn(async () => ({
-        people: [
-          { userId: '2'.repeat(32), displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' },
-          { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' },
-        ],
-        invitations: [],
-      })),
-      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
-    } as unknown as Pick<SyncApi, 'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'>;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
-
-    modal.open();
-    await flush();
-    const rows = (modal.contentEl as unknown as FakeEl).settings as Setting[];
-    expect(rows.find((row) => row.nameEl.text === 'Alex')?.controls).toHaveLength(0);
-    expect(rows.find((row) => row.nameEl.text === 'Sam')?.controls).toHaveLength(2);
-  });
-
-  it('reports a successful people-role change to the root-scoped cache', async () => {
-    const owner = { userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' };
-    let sam: {
-      userId: string;
-      displayName: string;
-      role: 'editor' | 'viewer';
-      email: string;
-    } = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor', email: 'sam@example.com' };
-    const api = {
-      people: vi.fn(async () => ({ people: [owner, sam], invitations: [] })),
-      invite: vi.fn(),
-      withdrawInvitation: vi.fn(),
-      setRole: vi.fn(async () => {
-        sam = { ...sam, role: 'viewer' };
-      }),
-      removePerson: vi.fn(),
-    } as unknown as ShareApiStub;
-    const changed = vi.fn();
-    const modal = new ShareModal(
-      {} as App,
-      api,
-      VAULT_ID,
-      'Research',
-      6,
-      () => true,
-      changed,
-    );
-    modal.open();
-    await flush();
-    const role = rowsOf(modal).find((row) => row.nameEl.text === 'Sam')
-      ?.controls[0] as unknown as { handler: (value: string) => Promise<void> };
-
-    await role.handler('viewer');
-
-    expect(api.setRole).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId, 'viewer');
-    expect(changed).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 6);
-  });
-
-  it('offers Withdraw only on waiting invitations, and Withdraw withdraws that invitation', async () => {
-    const waiting = {
-      id: '3'.repeat(32), email: 'waiting@example.com', role: 'editor' as const, status: 'waiting' as const,
-      createdAt: '2026-12-05T00:00:00Z',
-    };
+  it('renders people with access in the compact layout', async () => {
     const declined = {
       id: '4'.repeat(32), email: 'declined@example.com', role: 'viewer' as const, status: 'declined' as const,
       createdAt: '2026-12-05T00:00:00Z',
     };
-    let invitations = [waiting, declined];
+    const waiting = {
+      id: '5'.repeat(32), email: 'waiting@example.com', role: 'editor' as const, status: 'waiting' as const,
+      createdAt: '2026-12-05T00:00:00Z',
+    };
+    const samId = '3'.repeat(32);
     const api = {
       people: vi.fn(async () => ({
-        people: [{ userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' }],
-        invitations,
+        people: [
+          { userId: USER_ID, displayName: 'alex', role: 'owner' as const, email: 'alex@example.com' },
+          { userId: samId, displayName: 'Sam', role: 'manager' as const, email: 'sam@example.com' },
+        ],
+        invitations: [declined, waiting],
       })),
-      invite: vi.fn(),
-      // The service accepts only waiting invitations (shares.py withdraw).
-      withdrawInvitation: vi.fn(async (_vaultId: string, id: string) => {
-        if (!invitations.some((invitation) => invitation.id === id && invitation.status === 'waiting')) {
-          throw new Error('not found');
-        }
-        invitations = invitations.filter((invitation) => invitation.id !== id);
-      }),
-      setRole: vi.fn(),
-      removePerson: vi.fn(),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal(
+      {} as App, api, VAULT_ID, 'Research', 0, () => true, () => undefined, USER_ID,
+    );
+
+    modal.open();
+    await flush();
+
+    expect((modal.titleEl as unknown as FakeEl).textContent).toBe('Share “Research”');
+    expect(elementWithClass(modal, 'akashic-share-email').placeholder).toBe('Add people by email');
+    expect(elementWithClass(modal, 'akashic-share-invite-role').textContent).toBe('Editor');
+    expect(textOf(modal)).toContain('People with access');
+    expect(elementsWithClass(modal, 'akashic-share-row').map((row) => row.textContent)).toEqual([
+      'A alex (you) alex@example.com Owner',
+      'S Sam sam@example.com Manager',
+      'waiting@example.com Pending Editor',
+    ]);
+    const ownerRow = rowWithText(modal, 'alex@example.com');
+    expect(descendants(ownerRow).filter((element) => hasClass(element, 'akashic-share-role'))).toHaveLength(0);
+    expect(rowWithText(modal, 'Sam').textContent).not.toContain('(you)');
+    expect(textOf(modal)).not.toContain('declined@example.com');
+    const done = buttonWithText(modal, 'Done');
+    expect(done.cls.split(' ')).toContain('mod-cta');
+    done.click();
+    expect((modal as unknown as { opened: boolean }).opened).toBe(false);
+  });
+
+  it('declined invitations are collapsed under a count', async () => {
+    const invitations = [
+      {
+        id: '3'.repeat(32), email: 'first@example.com', role: 'viewer' as const, status: 'declined' as const,
+        createdAt: '2026-12-05T00:00:00Z',
+      },
+      {
+        id: '4'.repeat(32), email: 'second@example.com', role: 'editor' as const, status: 'declined' as const,
+        createdAt: '2026-12-05T00:00:00Z',
+      },
+    ];
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
     } as unknown as ShareApiStub;
     const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
 
     modal.open();
     await flush();
-    const declinedRow = rowsOf(modal).find((row) => row.nameEl.text === 'declined@example.com')!;
-    expect(declinedRow.descEl.textContent).toContain('Declined · viewer');
-    expect(declinedRow.controls).toHaveLength(0);
-    const waitingRow = rowsOf(modal).find((row) => row.nameEl.text === 'waiting@example.com')!;
-    const withdraw = buttonOf(waitingRow, 'Withdraw');
+    const collapsed = buttonWithText(modal, 'Declined · 2');
+    expect(collapsed.attributes['aria-expanded']).toBe('false');
+    expect(textOf(modal)).not.toContain('first@example.com');
+    expect(textOf(modal)).not.toContain('second@example.com');
 
-    await withdraw.handler!();
+    collapsed.click();
 
-    expect(api.withdrawInvitation).toHaveBeenCalledExactlyOnceWith(VAULT_ID, waiting.id);
-    expect(rowsOf(modal).map((row) => row.nameEl.text)).not.toContain('waiting@example.com');
-    expect(rowsOf(modal).map((row) => row.nameEl.text)).toContain('declined@example.com');
-    expect(textOf(modal)).toContain('Invitation withdrawn.');
-    expect(textOf(modal)).not.toContain('could not be saved');
+    expect(buttonWithText(modal, 'Declined · 2').attributes['aria-expanded']).toBe('true');
+    expect(elementsWithClass(modal, 'akashic-share-declined-row').map((row) => row.textContent)).toEqual([
+      'first@example.com Declined · Viewer',
+      'second@example.com Declined · Editor',
+    ]);
+
+    modal.close();
+    modal.open();
+    await flush();
+    expect(buttonWithText(modal, 'Declined · 2').attributes['aria-expanded']).toBe('false');
+    expect(textOf(modal)).not.toContain('first@example.com');
   });
 
-  it('disables every sharing control while a change and its refresh run, then shows the outcome', async () => {
+  it('invite uses the chosen role and notifies', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(async () => ({})),
+      withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+    elementWithClass(modal, 'akashic-share-invite-role').click();
+    expect(shownMenu().items.map((item) => item.title)).toEqual(['Viewer', 'Editor', 'Manager']);
+    expect(menuItem('Editor').checked).toBe(true);
+    menuItem('Manager').callback?.();
+    const email = elementWithClass(modal, 'akashic-share-email') as InputEl;
+    email.value = ' friend@example.com ';
+    email.input();
+    buttonWithText(modal, 'Invite').click();
+    await flush();
+
+    expect(api.invite).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 'friend@example.com', 'manager');
+    expect(noticeMessages()).toEqual(['Invitation sent.']);
+    expect((elementWithClass(modal, 'akashic-share-email') as InputEl).value).toBe('');
+  });
+
+  it("a person's role menu changes the role and notifies", async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
+    const api = {
+      people: vi.fn(async () => ({ people: [sam], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(),
+      setRole: vi.fn(async () => undefined), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const changed = vi.fn();
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research', 6, () => true, changed);
+
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    expect(shownMenu().items.map(({ title, checked }) => [title, checked])).toEqual([
+      ['Viewer', false], ['Editor', true], ['Manager', false], ['Remove access', false],
+    ]);
+    expect(menuItem('Remove access').warning).toBe(true);
+    menuItem('Viewer').callback?.();
+    await flush();
+
+    expect(api.setRole).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId, 'viewer');
+    expect(changed).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 6);
+    expect(noticeMessages()).toEqual(['Sam is now a viewer.']);
+  });
+
+  it('Remove access removes and notifies', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
+    let people = [sam];
+    const api = {
+      people: vi.fn(async () => ({ people, invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(),
+      removePerson: vi.fn(async () => { people = []; }),
+    } as unknown as ShareApiStub;
+    const changed = vi.fn();
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research', 7, () => true, changed);
+
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    menuItem('Remove access').callback?.();
+    await flush();
+
+    expect(api.removePerson).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId);
+    expect(changed).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 7);
+    expect(noticeMessages()).toEqual(['Removed Sam.']);
+    expect(textOf(modal)).not.toContain('sam@example.com');
+  });
+
+  it('a pending row only offers Withdraw invitation', async () => {
+    const waiting = {
+      id: '3'.repeat(32), email: 'waiting@example.com', role: 'editor' as const, status: 'waiting' as const,
+      createdAt: '2026-12-05T00:00:00Z',
+    };
+    let invitations = [waiting];
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations })),
+      invite: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+      withdrawInvitation: vi.fn(async () => { invitations = []; }),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, waiting.email)).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    expect(shownMenu().items.map((item) => item.title)).toEqual(['Withdraw invitation']);
+    expect(menuItem('Withdraw invitation').warning).toBe(true);
+    menuItem('Withdraw invitation').callback?.();
+    await flush();
+
+    expect(api.withdrawInvitation).toHaveBeenCalledExactlyOnceWith(VAULT_ID, waiting.id);
+    expect(noticeMessages()).toEqual(['Invitation withdrawn.']);
+    expect(textOf(modal)).not.toContain(waiting.email);
+  });
+
+  it('disables every control while a change and its refresh run', async () => {
     const remove = deferred<void>();
     const reload = deferred<PeopleViewStub>();
     const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
-    const kim = { userId: '5'.repeat(32), displayName: 'Kim', role: 'viewer' as const, email: 'kim@example.com' };
-    const owner = { userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' };
-    const waiting = {
-      id: '6'.repeat(32), email: 'waiting@example.com', role: 'editor' as const, status: 'waiting' as const,
-      createdAt: '2026-12-05T00:00:00Z',
+    const initial = {
+      people: [sam],
+      invitations: [{
+        id: '4'.repeat(32), email: 'declined@example.com', role: 'viewer' as const, status: 'declined' as const,
+        createdAt: '2026-12-05T00:00:00Z',
+      }],
     };
-    const people = vi.fn()
-      .mockResolvedValueOnce({ people: [owner, sam, kim], invitations: [waiting] })
-      .mockImplementationOnce(() => reload.promise);
+    const people = vi.fn().mockResolvedValueOnce(initial).mockImplementationOnce(() => reload.promise);
     const api = {
-      people,
-      invite: vi.fn(async () => ({})),
-      withdrawInvitation: vi.fn(async () => undefined),
-      setRole: vi.fn(async () => undefined),
+      people, invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(),
       removePerson: vi.fn(() => remove.promise),
     } as unknown as ShareApiStub;
     const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
 
     modal.open();
     await flush();
-    const removing = buttonOf(rowsOf(modal).find((row) => row.nameEl.text === 'Sam')!, 'Remove').handler!();
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    menuItem('Remove access').callback?.();
     await flush();
 
-    // Every control is disabled while the request is pending, and the modal says so.
-    expect(allControls(modal).length).toBeGreaterThan(0);
-    expect(allControls(modal).every((control) => control.disabled)).toBe(true);
-    expect(textOf(modal)).toContain('Saving…');
-    // A second attempt (a stale control's handler) is not sent and is not silently dropped.
-    const kimRole = rowsOf(modal).find((row) => row.nameEl.text === 'Kim')!.controls[0] as unknown as {
-      handler: (value: string) => Promise<void>;
-    };
-    await kimRole.handler('editor');
-    expect(api.setRole).not.toHaveBeenCalled();
-    expect(textOf(modal)).toContain('Wait for the current change to finish.');
+    expect(controlsOf(modal).length).toBeGreaterThan(0);
+    expect(controlsOf(modal).every((control) => control.disabled)).toBe(true);
+    expect(textOf(modal)).not.toContain('Saving…');
 
     remove.resolve();
     await flush();
-    // The lock holds through the refresh that follows the change.
     expect(people).toHaveBeenCalledTimes(2);
-    expect(allControls(modal).every((control) => control.disabled)).toBe(true);
-    await kimRole.handler('editor');
-    expect(api.setRole).not.toHaveBeenCalled();
-    expect(people).toHaveBeenCalledTimes(2);
+    expect(controlsOf(modal).every((control) => control.disabled)).toBe(true);
 
-    reload.resolve({ people: [owner, kim], invitations: [waiting] });
-    await removing;
+    reload.resolve({ people: [], invitations: [] });
     await flush();
-    expect(api.removePerson).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId);
-    expect(rowsOf(modal).map((row) => row.nameEl.text)).not.toContain('Sam');
-    expect(allControls(modal).some((control) => control.disabled)).toBe(false);
-    expect(textOf(modal)).toContain('Removed Sam.');
-    expect(textOf(modal)).not.toContain('Saving…');
-    expect(textOf(modal)).not.toContain('Wait for the current change to finish.');
+    expect(controlsOf(modal).every((control) => !control.disabled)).toBe(true);
+    expect(noticeMessages()).toEqual(['Removed Sam.']);
   });
 
-  it('a role change uses the chosen role, and a failed change restores the row and says so', async () => {
+  it('a refused change shows the inline error and keeps the list', async () => {
     const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
-    const owner = { userId: USER_ID, displayName: 'Alex', role: 'owner' as const, email: 'alex@example.com' };
     const api = {
-      people: vi.fn(async () => ({ people: [owner, sam], invitations: [] })),
-      invite: vi.fn(),
-      withdrawInvitation: vi.fn(),
-      setRole: vi.fn()
-        .mockRejectedValueOnce(new Error('offline'))
-        .mockResolvedValueOnce(undefined),
-      removePerson: vi.fn(),
+      people: vi.fn(async () => ({ people: [sam], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), removePerson: vi.fn(),
+      setRole: vi.fn(async () => { throw new Error('refused'); }),
     } as unknown as ShareApiStub;
     const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
 
     modal.open();
     await flush();
-    const roleOf = () => rowsOf(modal).find((row) => row.nameEl.text === 'Sam')!.controls[0] as unknown as {
-      value: string; disabled: boolean; handler: (value: string) => Promise<void>;
-    };
-    await roleOf().handler('manager');
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    menuItem('Manager').callback?.();
+    await flush();
 
-    expect(api.setRole).toHaveBeenLastCalledWith(VAULT_ID, sam.userId, 'manager');
-    expect(textOf(modal)).toContain('The sharing change could not be saved. Try again.');
-    expect(roleOf().value).toBe('editor');
-    expect(roleOf().disabled).toBe(false);
+    expect(api.setRole).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId, 'manager');
+    expect(api.people).toHaveBeenCalledTimes(2);
+    expect(elementWithClass(modal, 'akashic-error').textContent)
+      .toBe('The sharing change could not be saved. Try again.');
+    expect(rowWithText(modal, 'Sam').textContent).toContain('Editor');
+    expect(noticeMessages()).toEqual([]);
+  });
 
-    await roleOf().handler('viewer');
-    expect(api.setRole).toHaveBeenLastCalledWith(VAULT_ID, sam.userId, 'viewer');
-    expect(textOf(modal)).toContain('Sam is now a viewer.');
-    expect(textOf(modal)).not.toContain('could not be saved');
+  it('stale role-menu click does nothing', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com' };
+    const api = {
+      people: vi.fn(async () => ({ people: [sam], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    let contextCurrent = true;
+    const modal = new ShareModal(
+      {} as App, api, VAULT_ID, 'Research', 2, () => contextCurrent,
+    );
+
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    const manager = menuItem('Manager');
+    contextCurrent = false;
+    manager.callback?.();
+    await flush();
+
+    expect(api.setRole).not.toHaveBeenCalled();
+    expect(api.people).toHaveBeenCalledTimes(1);
+
+    contextCurrent = true;
+    modal.close();
+    manager.callback?.();
+    await flush();
+    expect(api.setRole).not.toHaveBeenCalled();
   });
 
   it('registers Share this vault only for owner and manager bindings', async () => {

@@ -143,15 +143,157 @@
     grid-column: 1 / -1;
   }
 }
-/* The invite row wraps: the email address takes a full row, the role picker and button sit below it. */
-.akashic-share-invite .setting-item-control {
-  flex-wrap: wrap;
-  justify-content: flex-end;
+.akashic-share {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-4-4);
+  width: min(30rem, 100%);
 }
-.akashic-share-invite .akashic-share-email {
-  flex: 1 1 100%;
+.akashic-share-invite {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  align-items: center;
+  gap: var(--size-4-2);
+}
+.akashic-share-email {
   width: 100%;
   min-width: 0;
+}
+.akashic-share-role,
+.akashic-share-declined-toggle {
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-normal);
+}
+.akashic-share-role {
+  flex: none;
+  gap: var(--size-2-1);
+  padding: var(--size-4-2);
+}
+.akashic-share-invite-role {
+  min-height: var(--input-height);
+  border: var(--border-width) solid var(--background-modifier-border);
+}
+.akashic-share-chevron,
+.akashic-share-chevron svg {
+  width: var(--icon-xs);
+  height: var(--icon-xs);
+}
+.akashic-share-access,
+.akashic-share-list,
+.akashic-share-declined-list {
+  display: flex;
+  flex-direction: column;
+}
+.akashic-share-access {
+  gap: var(--size-4-2);
+}
+.akashic-share-heading {
+  margin: 0;
+  font-size: var(--font-ui-small);
+}
+.akashic-share-row,
+.akashic-share-declined-row {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-3);
+}
+.akashic-share-row {
+  min-height: 3.25rem;
+}
+.akashic-share-declined-row {
+  min-height: 2.75rem;
+}
+.akashic-share-avatar {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 50%;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-semibold);
+}
+.akashic-share-invitation-avatar,
+.akashic-share-declined-avatar {
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+.akashic-share-declined-avatar {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+.akashic-share-avatar svg {
+  width: var(--icon-s);
+  height: var(--icon-s);
+}
+.akashic-share-identity {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+}
+.akashic-share-name,
+.akashic-share-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.akashic-share-detail,
+.akashic-share-owner,
+.akashic-share-declined-role,
+.akashic-share-declined-toggle {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.akashic-share-owner {
+  flex: none;
+  padding: var(--size-4-2);
+}
+.akashic-share-declined-toggle {
+  align-self: flex-start;
+  gap: var(--size-2-2);
+  min-height: 2.25rem;
+  padding: var(--size-4-2) 0;
+}
+.akashic-share-declined-role {
+  flex: none;
+  padding-inline: var(--size-4-2);
+}
+.akashic-share-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+.akashic-share .akashic-error:empty {
+  display: none;
+}
+body.is-phone .akashic-share {
+  gap: var(--size-4-4);
+  width: 100%;
+}
+body.is-phone .akashic-share-invite {
+  grid-template-columns: minmax(0, 1fr) max-content;
+}
+body.is-phone .akashic-share-email {
+  grid-column: 1 / -1;
+}
+body.is-phone .akashic-share-invite-role {
+  justify-content: space-between;
+}
+body.is-phone .akashic-share-email,
+body.is-phone .akashic-share-invite-role,
+body.is-phone .akashic-share-invite-button,
+body.is-phone .akashic-share-footer button {
+  min-height: 2.75rem;
+}
+body.is-phone .akashic-share-footer button {
+  width: 100%;
 }
 
 /* Akashic panel and desktop aggregate status. */
