@@ -52,6 +52,122 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it('rolls back a runtime-viewer include while another root recovers, preserving local bytes', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await twoRootFixture();
+    for (const [id, path] of [[ROOT_A, 'A'], [ROOT_B, 'B']] as const) {
+      await f.registry.addLocalItem(id, 'Private');
+      await f.registry.completeLocalItem(id, 'Private');
+      await f.vault.writeText(`${path}/Private/Note.md`, `${path} private bytes`);
+    }
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    for (const id of [ROOT_A, ROOT_B]) await f.registry.beginInclude(id, 'Private');
+    await f.engine.refreshPlacements();
+    f.engine.runtime(ROOT_A)!.roleGate!.setRole('viewer');
+    vi.mocked(f.api.applyOps).mockRejectedValue(new Error('offline'));
+    const { actions } = actionFixture(f, async () => null);
+    const before = await f.vault.readBinary('A/Private/Note.md');
+    try {
+      await actions.retryPending();
+      expect(await f.registry.pendingLocalItems()).toEqual([]);
+      expect(await f.registry.localItems(ROOT_A)).toEqual(['Private']);
+      expect(await f.registry.localPaths()).toContain('A/Private');
+      expect(f.engine.rootForPath('A/Private/Note.md')).toBeNull();
+      expect(await f.vault.readBinary('A/Private/Note.md')).toEqual(before);
+      expect(await f.engine.runtime(ROOT_A)!.store.queued()).toEqual([]);
+      expect(await f.engine.runtime(ROOT_B)!.store.queued()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'create', name: 'Private' }),
+        expect.objectContaining({ type: 'create', name: 'Note.md' }),
+      ]));
+    } finally { actions.stop(); }
+  });
+
+  it.each([['account', 'A'], ['service', 'A'], ['account', 'A/Private'], ['service', 'A/Private']] as const)(
+    'an interrupted include stays reserved after a %s switch to a root at %s', async (switching, placement) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const idb = new IDBFactory();
+    const scope = { serviceUrl: SERVICE_URL, userId: USER_ID };
+    const nextScope = switching === 'account' ? { ...scope, userId: '6'.repeat(32) }
+      : { ...scope, serviceUrl: 'https://other-service.test/' };
+    const registry = await openRegistry('include-switch', idb, scope);
+    const otherRegistry = await openRegistry('include-switch', idb, nextScope);
+    registries.push(registry, otherRegistry);
+    const vault = new MemoryVault({ 'A/Private/secret.bin': 'private bytes', 'A/Private/Note.md': 'private note' });
+    const api = apiFixture(new Map([[ROOT_A, []], [ROOT_B, []]]));
+    vi.mocked(api.applyOps).mockRejectedValue(new Error('offline'));
+    const first = engineFixture({ idb, registry, vault, api, scope });
+    await registry.putRoot(first.engine.createRootRecord({ id: ROOT_A, name: 'A', kind: 'folder', role: 'owner', ownerName: '' }, 'A'));
+    await registry.addLocalItem(ROOT_A, 'Private');
+    await registry.completeLocalItem(ROOT_A, 'Private');
+    await first.engine.startAll();
+    await first.engine.rootsSettled();
+    const runtime = first.engine.runtime(ROOT_A)!;
+    const handle = runtime.handleChange.bind(runtime);
+    vi.spyOn(runtime, 'handleChange').mockImplementationOnce(async (change) => {
+      await handle(change);
+      throw new Error('interrupted');
+    });
+    const { actions } = actionFixture(first, async () => null);
+    await expect(actions.includeLocalItem(ROOT_A, 'Private')).rejects.toThrow('interrupted');
+    actions.stop();
+    await first.engine.stop();
+
+    const otherApi = apiFixture(new Map([[ROOT_B, []]]));
+    const second = engineFixture({ idb, registry: otherRegistry, vault, api: otherApi, scope: nextScope });
+    await otherRegistry.putRoot(second.engine.createRootRecord({ id: ROOT_B, name: 'A', kind: 'folder', role: 'owner', ownerName: '' }, placement));
+    await second.engine.startAll();
+    await second.engine.rootsSettled();
+    expect(second.engine.rootForPath('A/Private/secret.bin') === null).toBe(true);
+    expect(second.engine.rootForPath('A/Private/Note.md') === null).toBe(true);
+    expect(await otherRegistry.localPaths()).toContain('A/Private');
+    expect(await otherRegistry.pendingLocalItems()).toEqual([]);
+    expect(await second.engine.runtime(ROOT_B)!.store.nodes()).toEqual([]);
+    expect(otherApi.applyOps).not.toHaveBeenCalled();
+    expect(otherApi.startUpload).not.toHaveBeenCalled();
+    expect(await vault.readText('A/Private/secret.bin')).toBe('private bytes');
+  });
+
+  it.each(['item', 'ancestor'] as const)('an in-flight include follows its %s rename', async (rename) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await twoRootFixture();
+    await f.registry.addLocalItem(ROOT_A, 'Private');
+    await f.registry.completeLocalItem(ROOT_A, 'Private');
+    await f.vault.createFolder('A/Private');
+    await f.vault.writeText('A/Private/Note.md', 'private bytes');
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    vi.mocked(f.api.applyOps).mockRejectedValue(new Error('offline'));
+    const runtime = f.engine.runtime(ROOT_A)!;
+    const handle = runtime.handleChange.bind(runtime);
+    const entered = deferred<void>();
+    const gate = deferred<void>();
+    vi.spyOn(runtime, 'handleChange').mockImplementationOnce(async (change) => {
+      await handle(change);
+      entered.resolve();
+      await gate.promise;
+    });
+    const { actions } = actionFixture(f, async () => null);
+    const including = actions.includeLocalItem(ROOT_A, 'Private');
+    void including.catch(() => undefined);
+    await entered.promise;
+    const from = rename === 'item' ? 'A/Private' : 'A';
+    const to = rename === 'item' ? 'A/Renamed' : 'Moved';
+    const rel = rename === 'item' ? 'Renamed' : 'Private';
+    const path = rename === 'item' ? to : `${to}/Private`;
+    await f.vault.rename(from, to);
+    f.vault.emit({ type: 'rename', oldPath: from, path: to, kind: 'folder' });
+    await (f.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    gate.resolve();
+    try {
+      await including;
+      expect(await f.registry.pendingLocalItems()).toEqual([]);
+      expect(await f.registry.localPaths()).not.toContain(path);
+      expect((await runtime.store.nodes()).map(({ path }) => path)).toContain(`${rel}/Note.md`);
+      expect(await f.vault.readText(`${path}/Note.md`)).toBe('private bytes');
+    } finally { actions.stop(); }
+  });
+
   it('includeLocalSubtree queues creates parent-first and skips tracked paths', async () => {
     const f = await twoRootFixture();
     await f.registry.addLocalItem(ROOT_A, 'Private');
@@ -96,7 +212,7 @@ describe('SyncEngine multi-root core', () => {
     await f.registry.addLocalItem(ROOT_A, 'Private');
     await f.registry.beginInclude(ROOT_A, 'Private');
     await expect(f.engine.includeLocalSubtree(ROOT_A, 'Private')).rejects.toThrow();
-    expect(await f.registry.pendingLocalItems()).toContainEqual({ rootId: ROOT_A, rel: 'Private', including: true });
+    expect(await f.registry.pendingLocalItems()).toContainEqual({ rootId: ROOT_A, rel: 'Private', including: true, includeId: expect.any(String) });
   });
 
   it('includeLocalSubtree is a no-op for a missing item', async () => {

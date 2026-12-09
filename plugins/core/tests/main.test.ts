@@ -444,6 +444,7 @@ describe('plugin account wiring', () => {
       placeholderCount: () => 0,
       refreshPlacements: vi.fn(),
       includeLocalSubtree: vi.fn(),
+      hasPendingLocalDelete: vi.fn(async () => false),
       forgetSubtree: vi.fn(),
       restoreRoot: vi.fn(),
       updatePlacement: vi.fn(),

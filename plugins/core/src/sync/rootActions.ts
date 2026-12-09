@@ -28,7 +28,8 @@ export interface RootActionEngine {
   refreshPlacements(): Promise<void>;
   prepareLocalSubtree(rootId: string, rel: string): Promise<void>;
   commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean>;
-  includeLocalSubtree(rootId: string, rel: string): Promise<void>;
+  hasPendingLocalDelete(rootId: string, rel: string): Promise<boolean>;
+  includeLocalSubtree(rootId: string, rel: string, includeId?: string): Promise<void>;
   forgetSubtree(rootId: string, rel: string): Promise<void>;
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
@@ -73,6 +74,13 @@ export interface RootActionsDeps {
 interface PlacementSyncJob {
   dirty: boolean;
   promise: Promise<void>;
+}
+
+export class PendingLocalDeleteError extends Error {
+  constructor() {
+    super('Make-local deletion has not been acknowledged');
+    this.name = 'PendingLocalDeleteError';
+  }
 }
 
 /** Per-root user actions. Confirmation is injected so ordering is deterministic under test. */
@@ -220,6 +228,8 @@ export class RootActions {
     if (root.role === 'viewer') return;
     try {
       await this.queueLocalJob(rootId, rel, async () => {
+        this.checkLocalWrite(rootId);
+        if (await this.engine.hasPendingLocalDelete(rootId, rel)) throw new PendingLocalDeleteError();
         this.checkLocalWrite(rootId);
         const pending = (await this.registry.pendingLocalItems()).find((item) =>
           item.rootId === rootId && pathKey(item.rel) === pathKey(rel));
@@ -380,14 +390,15 @@ export class RootActions {
     let unresolved = false;
     for (const { rootId, rel } of await this.registry.pendingLocalItems()) {
       this.checkActive();
-      if (this.engine.rootRecord(rootId) === null) { unresolved = true; continue; }
-      await this.finishLocalItem(rootId, rel);
+      try { await this.finishLocalItem(rootId, rel); }
+      catch { this.checkActive(); unresolved = true; }
     }
     // Discovery retains only root IDs. Pending values can change while earlier roots await I/O.
-    const rootIds = (await this.registry.roots()).map(({ rootId }) => rootId);
+    const rootIds = (await this.registry.roots()).filter((root) => root.pendingPlacement !== undefined).map(({ rootId }) => rootId);
     for (const rootId of rootIds) {
       if (this.engine.rootRecord(rootId) === null) { unresolved = true; continue; }
-      await this.queuePlacementSync(rootId);
+      try { await this.queuePlacementSync(rootId); }
+      catch { this.checkActive(); unresolved = true; }
     }
     if (unresolved) this.scheduleRetry();
   }
@@ -403,10 +414,17 @@ export class RootActions {
 
   private finishLocalItem(rootId: string, rel: string): Promise<void> {
     return this.queueLocalJob(rootId, rel, async () => {
-      this.checkLocalWrite(rootId);
+      this.checkActive();
       // A queued opposite action may have completed since retry discovery.
       const pending = (await this.registry.pendingLocalItems()).find((item) =>
         item.rootId === rootId && pathKey(item.rel) === pathKey(rel));
+      const root = this.engine.rootRecord(rootId);
+      if (pending?.including && (root === null || root.role === 'viewer')) {
+        await this.registry.cancelInclude(rootId, pending.rel);
+        this.checkActive();
+        await this.engine.refreshPlacements();
+        return;
+      }
       this.checkLocalWrite(rootId);
       if (pending?.including) await this.commitInclude(rootId, pending.rel);
       else if (pending !== undefined) await this.commitLocalItem(rootId, pending.rel, pending.preparing === true);
@@ -421,11 +439,13 @@ export class RootActions {
   private async commitInclude(rootId: string, rel: string): Promise<void> {
     this.checkLocalWrite(rootId);
     if (this.requiredRoot(rootId).kind !== 'folder' || rel === '') throw new Error('Include requires an item below a folder root');
-    await this.registry.beginInclude(rootId, rel);
+    if (await this.engine.hasPendingLocalDelete(rootId, rel)) throw new PendingLocalDeleteError();
     this.checkLocalWrite(rootId);
-    await this.engine.includeLocalSubtree(rootId, rel);
+    const includeId = await this.registry.beginInclude(rootId, rel);
     this.checkLocalWrite(rootId);
-    await this.registry.completeInclude(rootId, rel);
+    await this.engine.includeLocalSubtree(rootId, rel, includeId);
+    this.checkLocalWrite(rootId);
+    await this.registry.completeInclude(rootId, rel, includeId);
     this.checkLocalWrite(rootId);
   }
 

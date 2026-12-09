@@ -30,6 +30,27 @@ function root(
 }
 
 describe('placement index', () => {
+  it('an include exempts only its own root and exact reservation, retaining nested exclusions', () => {
+    const records = [root(FIRST, 'Physics'), root(SECOND, 'Physics/Private/OtherRoot')];
+    const pending = [{ rootId: FIRST, rel: 'Private', including: true as const }];
+    const index = new PlacementIndex(records, new Map(), '.obsidian',
+      ['Physics/Private', 'Physics/Private/Nested', 'Physics/PrivateOther'], undefined, pending);
+    expect(index.resolve('Physics/private/Note.md')).toEqual({ rootId: FIRST, rel: 'private/Note.md' });
+    expect(index.resolve('Physics/Private/Nested/secret.bin')).toBeNull();
+    expect(index.resolve('Physics/Private/OtherRoot/secret.bin')).toBeNull();
+    expect(index.resolve('Physics/PrivateOther/secret.bin')).toBeNull();
+    const otherAccount = new PlacementIndex(records, new Map(), '.obsidian', ['Physics/Private']);
+    expect(otherAccount.resolve('Physics/Private/Note.md')).toBeNull();
+  });
+
+  it('pending includes remain rename boundaries independently of reservations and exclusions', () => {
+    const index = new PlacementIndex([root(FIRST, 'Physics')], new Map(), '.obsidian', [], undefined,
+      [{ rootId: FIRST, rel: 'Private/Folder', including: true }]);
+    expect(index.hasBoundariesWithin('Physics/Private')).toBe(true);
+    expect(index.hasBoundariesWithin('Physics/Private/Folder')).toBe(true);
+    expect(index.hasBoundariesWithin('Physics/Other')).toBe(false);
+  });
+
   it('localItemAt matches only the recorded item', () => {
     const index = new PlacementIndex([root(FIRST, 'Physics')], new Map([[FIRST, ['Private']]]), '.obsidian');
     expect(index.localItemAt('Physics/Private')).toEqual({ rootId: FIRST, rel: 'Private' });

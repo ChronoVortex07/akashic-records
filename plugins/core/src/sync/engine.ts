@@ -374,6 +374,8 @@ export class SyncEngine {
   rootRecord(rootId: string): RootRecord | null {
     const record = this.records.get(rootId);
     return record === undefined ? null : { ...record,
+      // Runtime access checks may observe a downgrade before the account feed.
+      role: this.held.get(rootId)?.runtime.roleGate?.role() === 'viewer' ? 'viewer' : record.role,
       ...(record.pendingPlacement === undefined ? {} : { pendingPlacement: { ...record.pendingPlacement } }) };
   }
 
@@ -451,39 +453,67 @@ export class SyncEngine {
     });
   }
 
-  async includeLocalSubtree(rootId: string, rel: string): Promise<void> {
+  /** Read-only: a Make-local delete may remain durable after its offline flush returns. */
+  async hasPendingLocalDelete(rootId: string, rel: string): Promise<boolean> {
+    const runtime = this.held.get(rootId)?.runtime;
+    if (runtime === undefined) throw new Error('Root is not running');
+    const [queued, nodes] = await Promise.all([runtime.store.queued(), runtime.store.nodes()]);
+    const depth = rel.split('/').length;
+    const under = (path: string): boolean => pathKey(path.split('/').slice(0, depth).join('/')) === pathKey(rel);
+    return queued.some((op) => op.type === 'delete' &&
+      (op.originPath !== undefined && under(op.originPath) || nodes.some((node) => node.id === op.node_id && under(node.path))));
+  }
+
+  async includeLocalSubtree(rootId: string, rel: string, includeId?: string): Promise<void> {
     this.checkActive();
     const held = this.held.get(rootId);
     if (held === undefined || !held.runtime.canHandleChanges()) throw new Error('Root is not running');
     const { record, runtime } = held;
     if (record.kind !== 'folder' || rel === '') throw new Error('Include requires an item below a folder root');
+    includeId ??= (await this.registry.pendingLocalItems()).find((item) =>
+      item.rootId === rootId && item.including && pathKey(item.rel) === pathKey(rel))?.includeId;
     const checkCurrent = (): void => {
       this.checkActive();
       const current = this.held.get(rootId);
-      if (current !== held || current.record.path !== record.path || !runtime.canHandleChanges()) {
+      if (current !== held || includeId === undefined && current.record.path !== record.path || !runtime.canHandleChanges()) {
         throw new Error('Root context changed');
       }
       if (current.record.role === 'viewer' || runtime.roleGate?.role() === 'viewer') throw new Error('Write access is required');
     };
-    checkCurrent();
-    await this.refreshPlacements();
-    checkCurrent();
-    const path = this.index.toVault(rootId, rel);
-    if (this.index.resolve(path)?.rootId !== rootId) throw new Error('Item is still local');
-    const adapter = new PlacedRootAdapter(this.adapter, record, this.index);
-    const key = pathKey(rel);
-    const depth = rel.split('/').length;
-    const entries = (await adapter.list()).filter((entry) =>
-      pathKey(entry.path.split('/').slice(0, depth).join('/')) === key)
-      .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
-    checkCurrent();
-    if (!entries.some((entry) => pathKey(entry.path) === key)) return;
-    for (const entry of entries) {
-      const tracked = await runtime.nodeIdForPath(entry.path);
+    const location = async (): Promise<{ rel: string; path: string }> => {
+      if (this.placementPending > 0) await this.placementTail;
+      const pending = includeId === undefined ? undefined : (await this.registry.pendingLocalItems())
+        .find((item) => item.rootId === rootId && item.including && item.includeId === includeId);
       checkCurrent();
-      if (tracked !== null) continue;
-      await runtime.handleChange({ type: 'create', path: entry.path, kind: entry.kind });
+      if (includeId !== undefined && pending === undefined) throw new Error('Include intent changed');
+      return { rel: pending?.rel ?? rel, path: held.record.path };
+    };
+    for (;;) {
+      const current = await location();
+      await this.refreshPlacements();
       checkCurrent();
+      const path = this.index.toVault(rootId, current.rel);
+      if (this.index.resolve(path)?.rootId !== rootId) throw new Error('Item is still local');
+      const adapter = new PlacedRootAdapter(this.adapter, held.record, this.index);
+      const key = pathKey(current.rel);
+      const depth = current.rel.split('/').length;
+      const moved = async (): Promise<boolean> => {
+        const next = await location();
+        return next.rel !== current.rel || next.path !== current.path;
+      };
+      const entries = (await adapter.list()).filter((entry) =>
+        pathKey(entry.path.split('/').slice(0, depth).join('/')) === key)
+        .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+      if (await moved()) continue;
+      if (!entries.some((entry) => pathKey(entry.path) === key)) return;
+      for (const entry of entries) {
+        const tracked = await runtime.nodeIdForPath(entry.path);
+        if (await moved()) break;
+        if (tracked !== null) continue;
+        await runtime.handleChange({ type: 'create', path: entry.path, kind: entry.kind });
+        checkCurrent();
+      }
+      if (!await moved()) return;
     }
   }
 
@@ -1354,7 +1384,7 @@ export class SyncEngine {
         const node = this.fileNodes.get(rootId);
         if (node === undefined) return null;
         return { id: node.id, path: this.runtime(rootId)?.trackedPath(node.id) ?? node.path };
-      });
+      }, await this.registry.pendingLocalItems(), await this.registry.includePaths());
   }
 
   private translateStatus(rootId: string, status: SyncStatus): SyncStatus {

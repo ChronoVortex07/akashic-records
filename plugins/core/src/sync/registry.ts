@@ -15,6 +15,7 @@ const ACCOUNT_CURSOR = 'accountCursor';
 const AUTO_ADD = 'autoAdd';
 const STOPPED_ROOTS = 'stoppedRoots';
 const LOCAL_PATHS = 'localPaths';
+const INCLUDE_PATHS = 'includePaths';
 const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
 const REGISTRY_PREFIX = 'akashic-records-vault:';
 const LEGACY_STORE_PREFIX = 'akashic-records-sync:';
@@ -50,6 +51,7 @@ export interface PendingLocalItem {
   rel: string;
   preparing?: boolean;
   including?: true;
+  includeId?: string;
 }
 
 export interface DeferredVaultChange {
@@ -87,10 +89,13 @@ export interface Registry {
   addLocalItem(rootId: string, rel: string): Promise<void>;
   pendingLocalItems(): Promise<PendingLocalItem[]>;
   completeLocalItem(rootId: string, rel: string): Promise<void>;
-  beginInclude(rootId: string, rel: string): Promise<void>;
-  completeInclude(rootId: string, rel: string): Promise<void>;
+  beginInclude(rootId: string, rel: string): Promise<string | undefined>;
+  completeInclude(rootId: string, rel: string, includeId?: string): Promise<void>;
+  cancelInclude(rootId: string, rel: string): Promise<void>;
   /** Unscoped vault reservations survive root removal and account/service switches. */
   localPaths(): Promise<string[]>;
+  /** Inclusion protection also excludes a different placement at or below the item itself. */
+  includePaths(): Promise<string[]>;
   reserveLocalPath(path: string): Promise<void>;
   releaseLocalPath(path: string): Promise<void>;
   /** Protects moved local paths durably before publishing the moved placements. */
@@ -115,6 +120,7 @@ interface LocalItemRecord {
   pendingDelete?: boolean;
   preparing?: boolean;
   including?: true;
+  includeId?: string;
 }
 
 interface DownloadModeRecord {
@@ -140,11 +146,19 @@ interface MigrationRegistry extends Registry {
 }
 
 class IndexedDbRegistry implements Registry {
+  private boundaryTail: Promise<unknown> = Promise.resolve();
+
   constructor(
     private readonly database: IDBDatabase,
     private readonly vaultDatabase: IDBDatabase,
     readonly scope?: AccountScope,
   ) {}
+
+  private queueBoundary<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.boundaryTail.then(task);
+    this.boundaryTail = result.catch(() => undefined);
+    return result;
+  }
 
   close(): void {
     this.database.close();
@@ -166,7 +180,11 @@ class IndexedDbRegistry implements Registry {
     await transactionDone(transaction);
   }
 
-  async deleteRoot(rootId: string): Promise<void> {
+  deleteRoot(rootId: string): Promise<void> {
+    return this.queueBoundary(() => this.deleteRootNow(rootId));
+  }
+
+  private async deleteRootNow(rootId: string): Promise<void> {
     assertRootId(rootId);
     if (this.vaultDatabase !== this.database) {
       const record = (await this.roots()).find((root) => root.rootId === rootId);
@@ -238,8 +256,9 @@ class IndexedDbRegistry implements Registry {
     await transactionDone(transaction);
     if (!Array.isArray(stored) || !stored.every(isLocalItemRecord)) throw new Error('Invalid local item records');
     return stored.filter(({ pendingDelete, preparing, including }) => pendingDelete === true || preparing === true || including === true)
-      .map(({ rootId, rel, preparing, including }) => ({ rootId, rel,
-        ...(including ? { including: true as const } : preparing ? { preparing: true } : {}) }))
+      .map(({ rootId, rel, preparing, including, includeId }) => ({ rootId, rel,
+        ...(including ? { including: true as const, ...(includeId === undefined ? {} : { includeId }) }
+          : preparing ? { preparing: true } : {}) }))
       .sort((left, right) => left.rootId.localeCompare(right.rootId) || left.rel.localeCompare(right.rel));
   }
 
@@ -260,10 +279,18 @@ class IndexedDbRegistry implements Registry {
     return localPathsValue(await this.readMeta(LOCAL_PATHS, this.vaultDatabase));
   }
 
-  async beginInclude(rootId: string, rel: string): Promise<void> {
+  async includePaths(): Promise<string[]> {
+    return localPathsValue(await this.readMeta(INCLUDE_PATHS, this.vaultDatabase));
+  }
+
+  beginInclude(rootId: string, rel: string): Promise<string | undefined> {
+    return this.queueBoundary(() => this.beginIncludeNow(rootId, rel));
+  }
+
+  private async beginIncludeNow(rootId: string, rel: string): Promise<string | undefined> {
     assertRootId(rootId);
     assertLocalPath(rel);
-    const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, META], 'readwrite');
+    const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS], 'readonly');
     const done = transactionDone(transaction);
     const root = await requestResult(transaction.objectStore(ROOTS).get(rootId));
     if (!isRootRecord(root) || root.kind !== 'folder' || rel === '') {
@@ -274,24 +301,66 @@ class IndexedDbRegistry implements Registry {
     const current = await requestResult(store.get(`${rootId}:${pathKey(rel)}`));
     if (current === undefined) { await done; return; }
     if (!isLocalItemRecord(current)) { await done; throw new Error('Invalid local item record'); }
-    const path = joinPath(root.path, current.rel);
-    store.put({ key: current.key, rootId, rel: current.rel, including: true } satisfies LocalItemRecord);
-    if (this.vaultDatabase === this.database) await releaseLocalPathIn(transaction.objectStore(META), path);
+    const includeId = current.includeId ?? newId();
     await done;
-    // With separate databases, commit the recovery intent first. A crash before
-    // release leaves the reservation intact; retrying beginInclude releases it.
-    if (this.vaultDatabase !== this.database) await this.releaseLocalPath(path);
+    // Protect the vault before granting the scoped routing exception, including
+    // when upgrading an interrupted intent written by an older client.
+    const reservation = this.vaultDatabase.transaction(META, 'readwrite');
+    const meta = reservation.objectStore(META);
+    await reserveLocalPathIn(meta, joinPath(root.path, current.rel));
+    await reserveLocalPathIn(meta, joinPath(root.path, current.rel), INCLUDE_PATHS);
+    await transactionDone(reservation);
+    const writing = this.database.transaction(LOCAL_ITEMS, 'readwrite');
+    writing.objectStore(LOCAL_ITEMS).put({ key: current.key, rootId, rel: current.rel, including: true, includeId } satisfies LocalItemRecord);
+    await transactionDone(writing);
+    return includeId;
   }
 
-  async completeInclude(rootId: string, rel: string): Promise<void> {
+  completeInclude(rootId: string, rel: string, includeId?: string): Promise<void> {
+    return this.queueBoundary(() => this.completeIncludeNow(rootId, rel, includeId));
+  }
+
+  private async completeIncludeNow(rootId: string, rel: string, includeId?: string): Promise<void> {
     assertRootId(rootId);
-    const transaction = this.database.transaction(LOCAL_ITEMS, 'readwrite');
+    if (this.vaultDatabase !== this.database) {
+      const current = (await this.pendingLocalItems()).find((item) => item.rootId === rootId && item.including &&
+        (includeId === undefined ? pathKey(item.rel) === pathKey(rel) : item.includeId === includeId));
+      const root = (await this.roots()).find((root) => root.rootId === rootId);
+      // Creates are already durable. Retain the recovery record if release fails.
+      if (current !== undefined && root !== undefined) await this.releaseLocalPath(joinPath(root.path, current.rel));
+    }
+    const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, META], 'readwrite');
     const store = transaction.objectStore(LOCAL_ITEMS);
-    const key = `${rootId}:${pathKey(rel)}`;
-    const current = await requestResult(store.get(key));
+    const current = includeId === undefined ? await requestResult(store.get(`${rootId}:${pathKey(rel)}`))
+      : (await requestResult(store.index(ROOT_ID).getAll(rootId)) as LocalItemRecord[]).find((item) => item.includeId === includeId);
     if (current !== undefined) {
       if (!isLocalItemRecord(current)) throw new Error('Invalid local item record');
-      if (current.including) store.delete(key);
+      if (current.including) {
+        const root = await requestResult(transaction.objectStore(ROOTS).get(rootId));
+        if (this.vaultDatabase === this.database && isRootRecord(root)) {
+          await releaseLocalPathIn(transaction.objectStore(META), joinPath(root.path, current.rel));
+          await releaseLocalPathIn(transaction.objectStore(META), joinPath(root.path, current.rel), INCLUDE_PATHS);
+        }
+        store.delete(current.key);
+      }
+    }
+    await transactionDone(transaction);
+  }
+
+  cancelInclude(rootId: string, rel: string): Promise<void> {
+    return this.queueBoundary(() => this.cancelIncludeNow(rootId, rel));
+  }
+
+  private async cancelIncludeNow(rootId: string, rel: string): Promise<void> {
+    assertRootId(rootId);
+    const root = (await this.roots()).find((root) => root.rootId === rootId);
+    if (root !== undefined) await this.reserveLocalPath(joinPath(root.path, rel));
+    const transaction = this.database.transaction(LOCAL_ITEMS, 'readwrite');
+    const store = transaction.objectStore(LOCAL_ITEMS);
+    const current = await requestResult(store.get(`${rootId}:${pathKey(rel)}`));
+    if (current !== undefined) {
+      if (!isLocalItemRecord(current)) throw new Error('Invalid local item record');
+      if (current.including) store.put({ key: current.key, rootId, rel: current.rel } satisfies LocalItemRecord);
     }
     await transactionDone(transaction);
   }
@@ -334,10 +403,15 @@ class IndexedDbRegistry implements Registry {
     assertLocalPath(path);
     const transaction = this.vaultDatabase.transaction(META, 'readwrite');
     await releaseLocalPathIn(transaction.objectStore(META), path);
+    await releaseLocalPathIn(transaction.objectStore(META), path, INCLUDE_PATHS);
     await transactionDone(transaction);
   }
 
-  async rebasePaths(from: string, to: string, updated?: RootRecord): Promise<void> {
+  rebasePaths(from: string, to: string, updated?: RootRecord): Promise<void> {
+    return this.queueBoundary(() => this.rebasePathsNow(from, to, updated));
+  }
+
+  private async rebasePathsNow(from: string, to: string, updated?: RootRecord): Promise<void> {
     assertLocalPath(from);
     assertLocalPath(to);
     if (updated !== undefined && !isRootRecord(updated)) throw new Error('Invalid root registry record');
@@ -350,6 +424,8 @@ class IndexedDbRegistry implements Registry {
       const stored = await requestResult(meta.get(LOCAL_PATHS)) as MetaRecord | undefined;
       const paths = localPathsValue(stored?.value);
       meta.put({ key: LOCAL_PATHS, value: [...new Set([...paths, ...paths.map((path) => rebasePath(path, from, to))])] });
+      const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
+      meta.put({ key: INCLUDE_PATHS, value: [...new Set([...includes, ...includes.map((path) => rebasePath(path, from, to))])] });
       await transactionDone(staging);
     }
     const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, META], 'readwrite');
@@ -394,13 +470,19 @@ class IndexedDbRegistry implements Registry {
       }
     }
     for (const record of after.values()) roots.put(record);
-    if (this.vaultDatabase === this.database) meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
+    if (this.vaultDatabase === this.database) {
+      meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
+      const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
+      meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map((path) => rebasePath(path, from, to)))] });
+    }
     await transactionDone(transaction);
     if (this.vaultDatabase !== this.database) {
       const finish = this.vaultDatabase.transaction(META, 'readwrite');
       const meta = finish.objectStore(META);
       const stored = await requestResult(meta.get(LOCAL_PATHS)) as MetaRecord | undefined;
       meta.put({ key: LOCAL_PATHS, value: [...new Set(localPathsValue(stored?.value).map((path) => rebasePath(path, from, to)))] });
+      const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
+      meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map((path) => rebasePath(path, from, to)))] });
       await transactionDone(finish);
     }
   }
@@ -722,18 +804,18 @@ function assertLocalPath(path: string): void {
   }
 }
 
-async function reserveLocalPathIn(store: IDBObjectStore, path: string): Promise<void> {
+async function reserveLocalPathIn(store: IDBObjectStore, path: string, key = LOCAL_PATHS): Promise<void> {
   assertLocalPath(path);
-  const current = await requestResult(store.get(LOCAL_PATHS)) as MetaRecord | undefined;
+  const current = await requestResult(store.get(key)) as MetaRecord | undefined;
   const paths = localPathsValue(current?.value);
   if (!paths.some((item) => pathKey(item) === pathKey(path))) paths.push(path);
-  store.put({ key: LOCAL_PATHS, value: paths });
+  store.put({ key, value: paths });
 }
 
-async function releaseLocalPathIn(store: IDBObjectStore, path: string): Promise<void> {
-  const current = await requestResult(store.get(LOCAL_PATHS)) as MetaRecord | undefined;
+async function releaseLocalPathIn(store: IDBObjectStore, path: string, key = LOCAL_PATHS): Promise<void> {
+  const current = await requestResult(store.get(key)) as MetaRecord | undefined;
   const paths = localPathsValue(current?.value).filter((item) => pathKey(item) !== pathKey(path));
-  store.put({ key: LOCAL_PATHS, value: paths });
+  store.put({ key, value: paths });
 }
 
 function localPathsValue(value: unknown): string[] {
@@ -803,7 +885,8 @@ function isLocalItemRecord(value: unknown): value is LocalItemRecord {
     typeof value.rel === 'string' &&
     (value.pendingDelete === undefined || typeof value.pendingDelete === 'boolean') &&
     (value.preparing === undefined || typeof value.preparing === 'boolean') &&
-    (value.including === undefined || value.including === true);
+    (value.including === undefined || value.including === true) &&
+    (value.includeId === undefined || isId(value.includeId));
 }
 
 function isPendingPlacement(value: unknown): value is PendingPlacement {

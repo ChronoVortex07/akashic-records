@@ -1,7 +1,7 @@
 import { nameKey, validateName } from '@akashic-records/sync-shared';
 
 import { isAlwaysLocal, pathKey } from './paths';
-import type { RootRecord } from './registry';
+import type { PendingLocalItem, RootRecord } from './registry';
 
 export interface ResolvedPlacement {
   rootId: string;
@@ -21,6 +21,8 @@ export class PlacementIndex {
   private readonly byRootId = new Map<string, IndexedPlacement>();
   private readonly byDepth: IndexedPlacement[];
   private readonly localPaths: string[][];
+  private readonly includes: Array<{ rootId: string; parts: string[] }>;
+  private readonly includePaths: string[][];
 
   constructor(
     records: readonly RootRecord[],
@@ -28,8 +30,16 @@ export class PlacementIndex {
     private readonly configDir: string,
     localPaths: readonly string[] = [],
     private readonly fileNode: (rootId: string) => { id: string; path: string } | null = () => null,
+    pendingItems: readonly PendingLocalItem[] = [],
+    includePaths: readonly string[] = [],
   ) {
     this.localPaths = localPaths.map((path) => checkedPath(path, true));
+    this.includePaths = includePaths.map((path) => checkedPath(path, false));
+    this.includes = pendingItems.filter((item) => item.including).flatMap((item) => {
+      const root = records.find((root) => root.rootId === item.rootId);
+      return root === undefined ? [] : [{ rootId: item.rootId,
+        parts: [...checkedPath(root.path, true), ...checkedPath(item.rel, false)] }];
+    });
     const occupied = new Set<string>();
     const indexed: IndexedPlacement[] = [];
     for (const record of records) {
@@ -55,10 +65,14 @@ export class PlacementIndex {
 
     for (const placement of this.byDepth) {
       const { record, parts } = placement;
+      if (!hasPrefix(vaultParts, parts)) continue;
+      if (this.includePaths.some((path) => hasPrefix(vaultParts, path) &&
+        !this.includes.some((item) => item.rootId === record.rootId && sameParts(item.parts, path)))) return null;
+      if (this.includes.some((item) => hasPrefix(vaultParts, item.parts) && item.rootId !== record.rootId)) return null;
       // A deliberately held placement can reclaim its own top; reservations
       // within it still exclude local descendants from a containing root.
-      if (hasPrefix(vaultParts, parts) && this.localPaths.some((item) =>
-        item.length > parts.length && hasPrefix(vaultParts, item))) return null;
+      if (this.localPaths.some((item) => item.length > parts.length && hasPrefix(vaultParts, item) &&
+        !this.includes.some((including) => including.rootId === record.rootId && sameParts(including.parts, item)))) return null;
       if (record.kind === 'file') {
         if (!sameParts(vaultParts, parts)) continue;
         const rel = this.fileNode(record.rootId)?.path ?? parts.at(-1)!;
@@ -116,7 +130,8 @@ export class PlacementIndex {
 
   hasBoundariesWithin(path: string): boolean {
     const prefix = checkedPath(path, true);
-    return this.localPaths.some((item) => hasPrefix(item, prefix)) || this.byDepth.some((placement) =>
+    return this.includes.some((item) => hasPrefix(item.parts, prefix)) ||
+      this.localPaths.some((item) => hasPrefix(item, prefix)) || this.byDepth.some((placement) =>
       hasPrefix(placement.parts, prefix) || placement.localItems.some((item) =>
         hasPrefix(placement.record.kind === 'file' ? placement.parts : [...placement.parts, ...item], prefix)));
   }

@@ -149,7 +149,7 @@ async function putRawRoot(idb: IDBFactory, record: RootRecord): Promise<void> {
 }
 
 describe('sync registry', () => {
-  it.each([false, true])('begin include un-excludes and releases the reservation (scoped=%s)', async (scoped) => {
+  it.each([false, true])('include retains its vault reservation until completion (scoped=%s)', async (scoped) => {
     const idb = new IDBFactory();
     const scope = scoped ? { serviceUrl: binding.serviceUrl, userId: binding.userId } : undefined;
     const registry = await openRegistry(INSTALL_ID, idb, scope);
@@ -159,30 +159,33 @@ describe('sync registry', () => {
     await registry.reserveLocalPath('Projects/Private/Nested');
     await registry.reserveLocalPath('Projects/PrivateOther');
 
-    await registry.beginInclude(ROOT_ID, 'private');
+    const includeId = await registry.beginInclude(ROOT_ID, 'private');
 
     expect(await registry.localItems(ROOT_ID)).toEqual([]);
-    expect(await registry.localPaths()).toEqual(['Projects/Private/Nested', 'Projects/PrivateOther']);
-    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
+    expect(await registry.localPaths()).toEqual(['Projects/Private', 'Projects/Private/Nested', 'Projects/PrivateOther']);
+    expect(await registry.includePaths()).toEqual(['Projects/Private']);
+    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true, includeId: expect.any(String) }]);
     // A stale Make-local retry cannot turn an include back into a delete or re-reserve it.
     await registry.prepareLocalItem(ROOT_ID, 'Private');
     await registry.addLocalItem(ROOT_ID, 'Private');
     await registry.completeLocalItem(ROOT_ID, 'Private');
     expect(await registry.localItems(ROOT_ID)).toEqual([]);
-    expect(await registry.localPaths()).not.toContain('Projects/Private');
-    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
+    expect(await registry.localPaths()).toContain('Projects/Private');
+    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true, includeId: expect.any(String) }]);
     registry.close();
 
     const reopened = await openRegistry(INSTALL_ID, idb, scope);
-    expect(await reopened.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
-    await reopened.beginInclude(ROOT_ID, 'Private');
+    expect(await reopened.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true, includeId: expect.any(String) }]);
+    expect(await reopened.beginInclude(ROOT_ID, 'Private')).toBe(includeId);
     await reopened.completeInclude(ROOT_ID, 'Private');
+    expect(await reopened.localPaths()).toEqual(['Projects/Private/Nested', 'Projects/PrivateOther']);
+    expect(await reopened.includePaths()).toEqual([]);
     expect(await reopened.pendingLocalItems()).toEqual([]);
     expect(await reopened.localItems(ROOT_ID)).toEqual([]);
     reopened.close();
   });
 
-  it('a cross-database include records its intent before releasing the reservation', async () => {
+  it('a cross-database include keeps its intent if completion cannot release the reservation', async () => {
     const idb = new IDBFactory();
     const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };
     const registry = await openRegistry(INSTALL_ID, idb, scope);
@@ -190,15 +193,17 @@ describe('sync registry', () => {
     await registry.addLocalItem(ROOT_ID, 'Private');
     await registry.completeLocalItem(ROOT_ID, 'Private');
     vi.spyOn(registry, 'releaseLocalPath').mockRejectedValueOnce(new Error('interrupted'));
-    await expect(registry.beginInclude(ROOT_ID, 'Private')).rejects.toThrow('interrupted');
-    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
+    await registry.beginInclude(ROOT_ID, 'Private');
+    await expect(registry.completeInclude(ROOT_ID, 'Private')).rejects.toThrow('interrupted');
+    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true, includeId: expect.any(String) }]);
     expect(await registry.localPaths()).toContain('Projects/Private');
     registry.close();
 
     const reopened = await openRegistry(INSTALL_ID, idb, scope);
     await reopened.beginInclude(ROOT_ID, 'Private');
-    expect(await reopened.localPaths()).toEqual([]);
+    expect(await reopened.localPaths()).toContain('Projects/Private');
     await reopened.completeInclude(ROOT_ID, 'Private');
+    expect(await reopened.localPaths()).toEqual([]);
     expect(await reopened.pendingLocalItems()).toEqual([]);
     reopened.close();
   });

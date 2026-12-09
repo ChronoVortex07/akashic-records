@@ -61,7 +61,7 @@ describe('RootActions', () => {
     expect(f.registry.completeInclude).not.toHaveBeenCalled();
   });
 
-  it('resumes an interrupted include after restart', async () => {
+  it.each(['item', 'ancestor'] as const)('resumes an interrupted include after %s rename and restart', async (rename) => {
     const f = await realStopFixture();
     await f.engine.rootsSettled();
     await f.registry.addLocalItem(ROOT, 'Private');
@@ -70,7 +70,8 @@ describe('RootActions', () => {
     await f.vault.createFolder('Projects/Private');
     await f.vault.writeText('Projects/Private/Note.md', 'local edited bytes');
     await f.vault.writeBinary('Projects/Private/a.bin', new Uint8Array([0, 255, 1, 128]));
-    const bytes = () => Promise.all(['Note.md', 'a.bin'].map((name) => f.vault.readBinary(`Projects/Private/${name}`)));
+    let path = 'Projects/Private';
+    const bytes = () => Promise.all(['Note.md', 'a.bin'].map((name) => f.vault.readBinary(`${path}/${name}`)));
     const before = await bytes();
     const callsBefore = f.vault.calls.length;
     vi.mocked(f.runtimeApi.applyOps).mockRejectedValue(new Error('offline'));
@@ -82,8 +83,18 @@ describe('RootActions', () => {
     });
     await expect(f.actions.includeLocalItem(ROOT, 'Private')).rejects.toThrow('interrupted after parent');
     expect(await runtime.store.queued()).toMatchObject([{ type: 'create', name: 'Private' }]);
-    expect(await f.registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Private', including: true }]);
+    expect(await f.registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Private', including: true, includeId: expect.any(String) }]);
     expect(await bytes()).toEqual(before);
+    const from = rename === 'item' ? 'Projects/Private' : 'Projects';
+    const to = rename === 'item' ? 'Projects/Renamed' : 'Moved';
+    path = rename === 'item' ? to : `${to}/Private`;
+    await f.vault.rename(from, to);
+    f.vault.emit({ type: 'rename', oldPath: from, path: to, kind: 'folder' });
+    await (f.engine as unknown as { changeTail: Promise<void> }).changeTail;
+    const rel = rename === 'item' ? 'Renamed' : 'Private';
+    expect(await f.registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel, including: true, includeId: expect.any(String) }]);
+    expect(await f.registry.localPaths()).toContain(path);
+    expect(await f.registry.includePaths()).toContain(path);
     f.actions.stop();
     await f.engine.stop();
     f.registry.close();
@@ -96,13 +107,18 @@ describe('RootActions', () => {
       await engine.startAll();
       const include = vi.spyOn(engine, 'includeLocalSubtree');
       await recovered.retryPending();
-      expect(include).toHaveBeenCalledWith(ROOT, 'Private');
+      expect(include).toHaveBeenCalledWith(ROOT, rel, expect.any(String));
       expect(await reopened.pendingLocalItems()).toEqual([]);
       expect(await reopened.localItems(ROOT)).toEqual([]);
+      expect(await reopened.includePaths()).toEqual([]);
       expect((await engine.runtime(ROOT)!.store.queued()).filter(({ type }) => type === 'create').map(({ name }) => name).sort())
         .toEqual(['Note.md', 'Private', 'a.bin']);
+      if (rename === 'item') expect(await engine.runtime(ROOT)!.store.queued()).toContainEqual(
+        expect.objectContaining({ type: 'rename', name: 'Renamed' }));
+      expect((await engine.runtime(ROOT)!.store.nodes()).map(({ path }) => path))
+        .toEqual(expect.arrayContaining([rel, `${rel}/Note.md`, `${rel}/a.bin`]));
       expect(await bytes()).toEqual(before);
-      expect(f.vault.calls.slice(callsBefore).filter((call) => 'path' in call && call.path.startsWith('Projects/Private')
+      expect(f.vault.calls.slice(callsBefore).filter((call) => 'path' in call && [path, 'Projects/Private'].some((prefix) => call.path.startsWith(prefix))
         && ['trash', 'writeText', 'writeBinary', 'deleteFile', 'processText'].includes(call.method))).toEqual([]);
     } finally {
       recovered.stop();
@@ -110,6 +126,79 @@ describe('RootActions', () => {
       f.otherStore.close();
       reopened.close();
     }
+  });
+
+  it.each(['note', 'folder'] as const)('refuses %s include after offline Make local until its real tree delete is acknowledged', async (kind) => {
+    const f = await realStopFixture(kind === 'folder');
+    const rel = kind === 'folder' ? 'Assets' : 'Note.md';
+    const path = kind === 'folder' ? 'Projects/Assets/Note.md' : 'Projects/Note.md';
+    try {
+      await f.engine.rootsSettled();
+      const runtime = f.engine.runtime(ROOT)!;
+      const before = await f.vault.readBinary(path);
+      const apply = vi.mocked(f.runtimeApi.applyOps).getMockImplementation()!;
+      vi.mocked(f.runtimeApi.applyOps).mockRejectedValue(new Error('offline'));
+      f.prompt.mockResolvedValue('make-local');
+      await f.actions.makeLocal(ROOT, rel);
+      const queued = await runtime.store.queued();
+      expect(queued).toMatchObject([{ type: 'delete', originPath: rel }]);
+      const begin = vi.spyOn(f.registry, 'beginInclude');
+      await expect(f.actions.includeLocalItem(ROOT, rel)).rejects.toMatchObject({ name: 'PendingLocalDeleteError' });
+      expect(begin).not.toHaveBeenCalled();
+      expect(await runtime.store.queued()).toEqual(queued);
+      expect(await f.registry.localItems(ROOT)).toEqual([rel]);
+      expect(await f.registry.pendingLocalItems()).toEqual([]);
+      expect(await f.registry.localPaths()).toContain(`Projects/${rel}`);
+      expect(await f.vault.readBinary(path)).toEqual(before);
+
+      vi.mocked(f.runtimeApi.applyOps).mockImplementation(apply);
+      await (runtime as unknown as { tree: TreeSync }).tree.flush();
+      expect(await runtime.store.queued()).toEqual([]);
+      expect(await runtime.nodeIdForPath(rel)).toBeNull();
+      vi.mocked(f.runtimeApi.applyOps).mockRejectedValue(new Error('offline again'));
+      await f.actions.includeLocalItem(ROOT, rel);
+      expect(await runtime.store.queued()).toContainEqual(expect.objectContaining({ type: 'create', name: 'Note.md', kind: 'note' }));
+      if (kind === 'folder') expect(await runtime.store.queued()).toContainEqual(
+        expect.objectContaining({ type: 'create', name: 'Assets', kind: 'folder' }));
+      expect(await f.registry.pendingLocalItems()).toEqual([]);
+      expect(await f.registry.localItems(ROOT)).toEqual([]);
+      expect(await f.registry.localPaths()).not.toContain(`Projects/${rel}`);
+      expect(await f.vault.readBinary(path)).toEqual(before);
+    } finally { f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close(); }
+  });
+
+  it.each(['viewer', 'gone', 'temporary failure'] as const)('pending recovery isolates an include with %s from another root', async (blocked) => {
+    const registry = await openRegistry('include-isolation', new IDBFactory());
+    const selected = record();
+    await registry.putRoot(selected);
+    await registry.putRoot({ ...record(OTHER, 'Other'), pendingPlacement: { intentId: 'f'.repeat(32), path: 'Other' } });
+    for (const rootId of [ROOT, OTHER]) {
+      await registry.addLocalItem(rootId, 'Private');
+      await registry.beginInclude(rootId, 'Private');
+    }
+    const f = setup(selected, registry);
+    const clock = new FakeClock();
+    const actions = new RootActions({ ...f, clock });
+    if (blocked === 'viewer') selected.role = 'viewer';
+    if (blocked === 'gone') f.engine.rootRecord.mockImplementation((id) => id === ROOT ? null : record(OTHER, 'Other'));
+    f.engine.includeLocalSubtree.mockImplementation(async (id) => {
+      if (id === ROOT) throw new Error('temporary failure');
+    });
+    try {
+      actions.start();
+      await actions.retryPending();
+      expect(f.engine.includeLocalSubtree).toHaveBeenCalledWith(OTHER, 'Private', expect.any(String));
+      expect(f.api.putPlacement).toHaveBeenCalledWith(OTHER, 'Other');
+      expect((await registry.roots()).find((r) => r.rootId === OTHER)?.pendingPlacement).toBeUndefined();
+      expect(await registry.localPaths()).toContain('Projects/Private');
+      expect(await registry.pendingLocalItems()).toEqual(blocked === 'temporary failure'
+        ? [{ rootId: ROOT, rel: 'Private', including: true, includeId: expect.any(String) }] : []);
+      expect(await registry.localItems(ROOT)).toEqual(blocked === 'temporary failure' ? [] : ['Private']);
+      f.engine.includeLocalSubtree.mockResolvedValue(undefined);
+      clock.advance(1_000);
+      await vi.waitFor(async () => expect(await registry.pendingLocalItems()).toEqual([]));
+      expect(f.engine.includeLocalSubtree.mock.calls.filter(([id]) => id === ROOT)).toHaveLength(blocked === 'temporary failure' ? 2 : 0);
+    } finally { actions.stop(); registry.close(); }
   });
 
   it.each(['include', 'make-local'] as const)('serializes make local and include when %s starts first', async (first) => {
@@ -160,7 +249,7 @@ describe('RootActions', () => {
     f.engine.includeLocalSubtree.mockRejectedValueOnce(new Error('Root is not running'));
     try {
       await expect(actions.includeLocalItem(ROOT, 'Private')).rejects.toThrow('Root is not running');
-      expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Private', including: true }]);
+      expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Private', including: true, includeId: expect.any(String) }]);
       clock.advance(1_000);
       await vi.waitFor(async () => expect(await registry.pendingLocalItems()).toEqual([]));
       expect(f.engine.includeLocalSubtree).toHaveBeenCalledTimes(2);
@@ -1025,9 +1114,12 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     beginInclude: vi.fn(async (rootId, rel) => {
       localItems.set(rootId, (localItems.get(rootId) ?? []).filter((item) => item !== rel));
       order.push(`begin:${rel}`);
+      return undefined;
     }),
     completeInclude: vi.fn(async (_rootId, rel) => { order.push(`complete:${rel}`); }),
+    cancelInclude: vi.fn(async () => undefined),
     localPaths: vi.fn(async () => []),
+    includePaths: vi.fn(async () => []),
     reserveLocalPath: vi.fn(async () => undefined),
     releaseLocalPath: vi.fn(async () => undefined),
     rebasePaths: vi.fn(async () => undefined),
@@ -1053,6 +1145,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     }),
     placeholderCount: vi.fn(() => 0),
     prepareLocalSubtree: vi.fn(async () => undefined),
+    hasPendingLocalDelete: vi.fn(async () => false),
     includeLocalSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`include:${rel}`); }),
     commitLocalSubtree: vi.fn(async (rootId: string, rel: string, preparing: boolean) => {
       if (preparing) await registry.addLocalItem(rootId, rel);
