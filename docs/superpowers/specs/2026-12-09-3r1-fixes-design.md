@@ -1,6 +1,6 @@
 # Design: 3R-1 fixes for plugin beta 0.6.0-beta.2
 
-Status: **mockups APPROVED by the owner on 2026-12-09** ("Looks right"); this document is awaiting approval. It follows
+Status: **APPROVED by the owner on 2026-12-09** (mockups: "Looks right"; this document approved the same day). It follows
 `docs/superpowers/specs/2026-12-07-akashic-folders-design.md` (3R) and changes only the plugin.
 The mockups are on the canvas https://claude.ai/artifact/1d2XgwHQAK8HQjpKbLGj83 (private to the owner); their sources are in
 `docs/superpowers/specs/2026-12-09-3r1-fixes-mockups/`.
