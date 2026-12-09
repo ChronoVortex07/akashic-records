@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Akashic panel with two sections collapsed</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#5cc8d7}a:hover{color:#8adbe6}
+.ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.sh{font:inherit;width:100%;display:flex;align-items:center;gap:6px;background:none;border:0;padding:6px 0;color:#a3a3a3;cursor:pointer;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;text-align:left}
+.cnt{margin-left:auto;font-size:11px;font-weight:600;letter-spacing:0;color:#a3a3a3}
+.bar{height:6px;border-radius:3px;background:#3a3a3a;overflow:hidden}
+.btn{font:inherit;font-size:12px;border-radius:5px;padding:5px 10px;border:1px solid #444;background:#2f2f2f;color:#dadada;cursor:pointer}
+.btnp{background:#5cc8d7;border-color:#5cc8d7;color:#11292d;font-weight:600}
+.av{width:28px;height:28px;border-radius:14px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#1e1e1e;flex:none}
+.pr{font:inherit;width:100%;display:flex;align-items:center;gap:10px;background:none;border:0;border-radius:6px;padding:5px 6px;margin:0 -6px;box-sizing:content-box;color:#dadada;font-size:13px;cursor:pointer;text-align:left}
+.ib{background:none;border:0;color:#a3a3a3;padding:6px;display:flex;border-radius:5px;cursor:pointer}
+.menu{position:absolute;background:#2b2b2b;border:1px solid #444;border-radius:8px;padding:5px;display:flex;flex-direction:column;box-shadow:0 8px 24px rgba(0,0,0,.45);width:176px}
+.mi{display:flex;align-items:center;gap:9px;height:30px;padding:0 10px;border-radius:5px;font-size:13px;color:#dadada}
+.sep{height:1px;background:#3d3d3d;margin:4px 6px}
+</style>
+</helmet>
+<aside aria-label="Akashic panel" style="position:relative;width:340px;height:820px;box-sizing:border-box;display:flex;flex-direction:column;background:#262626;color:#dadada;font-family:Inter, -apple-system, 'Segoe UI', sans-serif;border-left:1px solid #363636">
+<div style="display:flex;align-items:center;gap:8px;padding:14px 16px">
+<svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="color:#5cc8d7"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+<h2 style="margin:0;font-size:15px;font-weight:600">Akashic</h2>
+</div>
+<div style="flex:1;min-height:0;display:flex;flex-direction:column;gap:16px;padding:0 16px">
+<section style="display:flex;flex-direction:column;gap:6px">
+<button class="sh" aria-expanded="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><path d="m6 9 6 6 6-6"/></svg>People<span style="text-transform:none;letter-spacing:0;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">· Physics 2026</span><span class="cnt">3</span></button>
+<div style="display:flex;align-items:center;gap:10px;font-size:13px;padding:5px 0"><span class="av" style="background:#c8b6ff">Z</span>Zedong (you)<span style="margin-left:auto;color:#a3a3a3;font-size:12px">Owner</span></div>
+<button class="pr" aria-expanded="true" style="background:#353535"><span class="av" style="background:#f0a6ca">A</span>Ana<span style="margin-left:auto;color:#a3a3a3;font-size:12px">Editor</span></button>
+<button class="pr"><span class="av" style="background:#9ec5fe">B</span>Ben<span style="margin-left:auto;color:#a3a3a3;font-size:12px">Viewer</span></button>
+<button class="btn btnp" style="margin-top:6px;display:flex;align-items:center;justify-content:center;gap:6px;font-size:13px;padding:8px 10px"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:15px;height:15px"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="m16 6-4-4-4 4"/><path d="M12 2v13"/></svg>Share</button>
+</section>
+</div>
+<div style="display:flex;flex-direction:column;padding:4px 16px;border-top:1px solid #363636">
+<button class="sh" aria-expanded="false" style="padding:8px 0"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><path d="m9 18 6-6-6-6"/></svg>Transfers<span class="cnt">2 · 52%</span></button>
+<button class="sh" aria-expanded="false" style="padding:8px 0"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px"><path d="m9 18 6-6-6-6"/></svg>Invitations<span class="cnt" style="color:#e8b04b">1</span></button>
+</div>
+<div style="display:flex;flex-direction:column;gap:6px;padding:12px 16px;border-top:1px solid #363636">
+<div style="display:flex;align-items:center;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:#a3a3a3">Storage<span style="margin-left:auto;font-size:12px;font-weight:400;letter-spacing:0;text-transform:none">1.2 GB of 5 GB</span></div>
+<div class="bar"><div style="width:24%;height:100%;background:#8b7cf6"></div></div>
+</div>
+<div style="padding:10px 12px 10px 16px;border-top:1px solid #363636;display:flex;align-items:center;gap:10px">
+<span class="av" style="background:#c8b6ff">Z</span>
+<div style="display:flex;flex-direction:column;align-items:flex-start;min-width:0;flex:1"><span style="font-size:13px;font-weight:600">Zedong</span><span style="font-size:11px;color:#a3a3a3">iPad</span></div>
+<button aria-label="Devices" class="ib"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg></button>
+<button aria-label="Akashic settings" class="ib"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+<button aria-label="Account menu" class="ib"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button>
+</div>
+<div class="menu" role="menu" aria-label="Ana's access" style="top:168px;right:16px">
+<div class="mi" role="menuitemradio" aria-checked="false" style="padding-left:34px">Viewer</div>
+<div class="mi" role="menuitemradio" aria-checked="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="width:15px;height:15px"><path d="M20 6 9 17l-5-5"/></svg>Editor</div>
+<div class="mi" role="menuitemradio" aria-checked="false" style="padding-left:34px">Manager</div>
+<div class="sep"></div>
+<div class="mi" role="menuitem" style="color:#f08a7e;padding-left:34px">Remove access</div>
+</div>
+</aside>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":340,"height":820}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

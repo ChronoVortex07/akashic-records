@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Phone note with Akashic icons in the title bar</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#5cc8d7}a:hover{color:#8adbe6}
+.ic{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.av{width:26px;height:26px;border-radius:13px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#1e1e1e;border:2px solid #262626}
+.tb{background:none;border:0;color:#dadada;width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:8px;cursor:pointer}
+</style>
+</helmet>
+<div style="width:390px;height:844px;display:flex;flex-direction:column;background:#1e1e1e;color:#dadada;font-family:Inter, -apple-system, 'Segoe UI', sans-serif;overflow:hidden">
+<header style="display:flex;align-items:center;gap:0;padding:48px 4px 4px;background:#262626;border-bottom:1px solid #363636">
+<button class="tb" aria-label="Open files"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg></button>
+<span style="font-size:16px;font-weight:600;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 4px">Lecture 2</span>
+<div style="display:flex;margin-right:2px"><span class="av" style="background:#f0a6ca">A</span></div>
+<button class="tb" aria-label="Synced. Open the Akashic panel" style="color:#7fd49a"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="m9 13 2 2 4-4"/></svg></button>
+<button class="tb" aria-label="Share" style="color:#5cc8d7"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="m16 6-4-4-4 4"/><path d="M12 2v13"/></svg></button>
+<button class="tb" aria-label="More options" style="color:#a3a3a3"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg></button>
+</header>
+<article style="padding:22px 20px;line-height:1.65;font-size:16px;flex:1">
+<h1 style="margin:0 0 14px;font-size:24px;font-weight:700">Rotational motion</h1>
+<p style="margin:0 0 12px">Angular momentum is conserved when no external torque acts. For a rigid body, L = Iω.</p>
+<p style="margin:0 0 16px">A skater pulls her arms in: I drops by a third, so ω rises by half.<span style="display:inline-block;width:2px;height:20px;background:#f0a6ca;vertical-align:middle;margin-left:2px"></span><span style="font-size:11px;background:#f0a6ca;color:#1e1e1e;padding:1px 5px;border-radius:3px;vertical-align:top;font-weight:600">Ana</span></p>
+<div style="border:1px solid #3d3d3d;border-radius:10px;overflow:hidden">
+<div style="height:150px;background:#2b2f30;display:flex;align-items:center;justify-content:center;color:#a3a3a3;font-size:13px">Lab video.mp4</div>
+<div style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
+<span style="font-size:13px">Downloading · 32 of 70 MB</span>
+<div style="height:6px;border-radius:3px;background:#3a3a3a;overflow:hidden"><div style="width:45%;height:100%;background:#5cc8d7"></div></div>
+</div>
+</div>
+</article>
+<nav aria-label="Navigation" style="height:56px;display:flex;justify-content:space-around;align-items:center;background:#262626;border-top:1px solid #363636;padding-bottom:20px">
+<button class="tb" aria-label="Back"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
+<button class="tb" aria-label="Forward"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
+<button class="tb" aria-label="New tab"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg></button>
+<button class="tb" aria-label="Tabs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg></button>
+<button class="tb" aria-label="Menu"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg></button>
+</nav>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
