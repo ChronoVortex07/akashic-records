@@ -293,6 +293,7 @@ export class FakeEl {
   value = '';
   max = 0;
   removed = false;
+  focused = false;
   private readonly listeners = new Map<string, Array<() => unknown>>();
   /** Settings created with this element as their container, in order. */
   settings: Setting[] = [];
@@ -345,6 +346,9 @@ export class FakeEl {
   }
   input(): void {
     for (const handler of this.listeners.get('input') ?? []) handler();
+  }
+  focus(): void {
+    this.focused = true;
   }
   setAttribute(name: string, value: string): void {
     this.attributes[name] = value;
@@ -592,12 +596,22 @@ export class PluginSettingTab {
 }
 
 export class Modal {
-  contentEl = new FakeEl();
-  titleEl = new FakeEl();
+  contentEl: FakeEl;
+  titleEl: FakeEl;
   opened = false;
-  constructor(public app: unknown) {}
+  private readonly realDom: boolean;
+  constructor(public app: unknown) {
+    this.realDom = wantsRealDom(app);
+    this.contentEl = this.realDom
+      ? document.createElement('div') as unknown as FakeEl
+      : new FakeEl();
+    this.titleEl = this.realDom
+      ? document.createElement('div') as unknown as FakeEl
+      : new FakeEl();
+  }
   setTitle(title: string) {
-    this.titleEl.setText(title);
+    if (this.realDom) (this.titleEl as unknown as HTMLElement).textContent = title;
+    else this.titleEl.setText(title);
     return this;
   }
   open(): void {
@@ -641,8 +655,18 @@ export class Menu {
 }
 
 export class ItemView {
-  contentEl = new FakeEl();
-  constructor(public leaf: unknown) {}
+  contentEl: FakeEl;
+  constructor(public leaf: unknown) {
+    this.contentEl = wantsRealDom(leaf)
+      ? document.createElement('div') as unknown as FakeEl
+      : new FakeEl();
+  }
+}
+
+function wantsRealDom(owner: unknown): boolean {
+  return typeof document !== 'undefined'
+    && typeof owner === 'object' && owner !== null
+    && (owner as { __obsidianTestRealDom?: unknown }).__obsidianTestRealDom === true;
 }
 
 export class MarkdownView {

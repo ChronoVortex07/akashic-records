@@ -159,21 +159,31 @@
   width: 100%;
   min-width: 0;
 }
-.akashic-share-role,
-.akashic-share-declined-toggle {
+.akashic-share button.akashic-share-role,
+.akashic-share button.akashic-share-declined-toggle {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
+  height: auto;
+  margin: 0;
   border: 0;
+  border-radius: var(--radius-s);
   background: transparent;
   box-shadow: none;
-  color: var(--text-normal);
+  font: inherit;
+  text-align: start;
 }
-.akashic-share-role {
+.akashic-share button.akashic-share-role {
   flex: none;
   gap: var(--size-2-1);
   padding: var(--size-4-2);
+  color: var(--text-normal);
 }
-.akashic-share-invite-role {
+.akashic-share button.akashic-share-role:not(.akashic-share-invite-role):hover,
+.akashic-share button.akashic-share-declined-toggle:hover {
+  background: var(--background-modifier-hover);
+}
+.akashic-share button.akashic-share-role.akashic-share-invite-role {
   min-height: var(--input-height);
   border: var(--border-width) solid var(--background-modifier-border);
 }
@@ -256,7 +266,8 @@
   flex: none;
   padding: var(--size-4-2);
 }
-.akashic-share-declined-toggle {
+.akashic-share button.akashic-share-declined-toggle {
+  color: var(--text-muted);
   align-self: flex-start;
   gap: var(--size-2-2);
   min-height: 2.25rem;
@@ -397,11 +408,15 @@ body.is-phone .akashic-share-footer button {
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-.akashic-panel-section-toggle {
+.akashic-panel button.akashic-panel-section-toggle {
   width: 100%;
+  height: auto;
+  justify-content: flex-start;
   gap: var(--size-2-3);
+  margin: 0;
   padding: var(--size-4-2) 0;
   border: 0;
+  border-radius: var(--radius-s);
   color: var(--text-muted);
   background: transparent;
   box-shadow: none;
@@ -412,9 +427,9 @@ body.is-phone .akashic-share-footer button {
   text-align: start;
   text-transform: uppercase;
 }
-.akashic-panel-section-toggle:hover {
+.akashic-panel button.akashic-panel-section-toggle:hover {
   color: var(--text-normal);
-  background: transparent;
+  background: var(--background-modifier-hover);
 }
 .akashic-panel-section-chevron,
 .akashic-panel-share-icon {
@@ -459,8 +474,26 @@ body.is-phone .akashic-share-footer button {
   gap: var(--size-4-2);
   font-size: var(--font-ui-small);
 }
+.akashic-panel button.akashic-panel-person {
+  width: 100%;
+  height: auto;
+  justify-content: flex-start;
+  margin: 0;
+  padding: var(--size-2-2) 0;
+  border: 0;
+  border-radius: var(--radius-s);
+  color: inherit;
+  background: transparent;
+  box-shadow: none;
+  font: inherit;
+  text-align: start;
+}
+.akashic-panel button.akashic-panel-person:hover {
+  background: var(--background-modifier-hover);
+}
 .akashic-panel-file-name,
 .akashic-panel-account-name {
+  max-width: 100%;
   min-width: 0;
   overflow: hidden;
   font-weight: var(--font-semibold);
@@ -540,8 +573,15 @@ body.is-phone .akashic-share-footer button {
   flex: 1;
 }
 .akashic-panel-device {
+  max-width: 100%;
+  overflow: hidden;
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.akashic-panel-account > button.clickable-icon {
+  flex: none;
 }
 .akashic-status-bar {
   color: var(--interactive-accent);
@@ -600,6 +640,9 @@ body.is-phone .akashic-share-footer button {
   min-width: var(--akashic-badge-width);
   justify-content: flex-end;
   margin-inline-start: 0;
+}
+.akashic-explorer-active :is(.nav-file-title, .nav-folder-title):not(:has(> :is(.tree-item-flair-outer, .nav-file-tag))) > .akashic-explorer-badge {
+  margin-inline-start: auto;
 }
 .akashic-explorer-active .nav-file-title:not(:has(> .akashic-explorer-badge))::after {
   width: var(--akashic-badge-width);

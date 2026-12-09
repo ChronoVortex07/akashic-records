@@ -66,6 +66,10 @@ export class AkashicPanel extends ItemView {
   private readonly restoringRoots = new Set<string>();
   private collapsedSections = new Set<PanelSectionId>();
   private setupBusy = false;
+  private personAccessBusy = false;
+  private personAccessRefresh: Promise<void> | null = null;
+  private personAccessRequest = 0;
+  private sectionFocusTarget: PanelSectionId | null = null;
 
   constructor(leaf: WorkspaceLeaf, private readonly host: AkashicPanelHost) {
     super(leaf);
@@ -259,11 +263,13 @@ export class AkashicPanel extends ItemView {
       const line = canManage
         ? section.createEl('button', { cls: 'akashic-panel-person' })
         : section.createDiv({ cls: 'akashic-panel-person' });
+      if (canManage) (line as HTMLButtonElement).disabled = this.personAccessBusy;
       line.createSpan({ cls: 'akashic-panel-avatar', text: initial(person.displayName) });
       line.createSpan({ text: person.displayName });
       line.createSpan({ cls: 'akashic-panel-value', text: person.role });
       if (canManage) {
         line.addEventListener('click', (event) => {
+          if (this.personAccessBusy) return;
           this.openPersonMenu(event as MouseEvent, activeRoot.rootId, person);
         });
       }
@@ -278,12 +284,14 @@ export class AkashicPanel extends ItemView {
   }
 
   private openPersonMenu(event: MouseEvent, rootId: string, person: Person): void {
+    if (this.personAccessBusy) return;
     const generation = this.currentGeneration();
     const menu = new Menu();
     for (const role of SHARE_ROLES) {
       menu.addItem((item) => item
         .setTitle(roleLabel(role))
         .setChecked(person.role === role)
+        .setDisabled(this.personAccessBusy)
         .onClick(() => {
           if (role !== person.role) void this.changePersonRole(rootId, person, role, generation);
         }));
@@ -294,6 +302,7 @@ export class AkashicPanel extends ItemView {
         .setTitle('Remove access')
         .setIcon('user-minus')
         .setWarning(true)
+        .setDisabled(this.personAccessBusy)
         .onClick(() => { void this.removePerson(rootId, person, generation); }))
       .showAtMouseEvent(event);
   }
@@ -304,18 +313,12 @@ export class AkashicPanel extends ItemView {
     role: ShareRole,
     generation: number,
   ): Promise<void> {
-    if (!this.personContextCurrent(rootId, generation)) return;
-    try {
-      await this.host.changePersonRole(rootId, person.userId, role, generation);
-    } catch {
-      if (!this.personContextCurrent(rootId, generation)) return;
-      new Notice('Could not change access. Try again.');
-      await this.reloadPeopleAfterRefusal(rootId, generation);
-      return;
-    }
-    if (this.personContextCurrent(rootId, generation)) {
-      new Notice(`${person.displayName} is now ${withArticle(role)}.`);
-    }
+    await this.runPersonAccessChange(
+      rootId,
+      generation,
+      () => this.host.changePersonRole(rootId, person.userId, role, generation),
+      `${person.displayName} is now ${withArticle(role)}.`,
+    );
   }
 
   private async removePerson(
@@ -323,18 +326,54 @@ export class AkashicPanel extends ItemView {
     person: Person,
     generation: number,
   ): Promise<void> {
-    if (!this.personContextCurrent(rootId, generation)) return;
+    await this.runPersonAccessChange(
+      rootId,
+      generation,
+      () => this.host.removePerson(rootId, person.userId, generation),
+      `Removed ${person.displayName}.`,
+    );
+  }
+
+  private async runPersonAccessChange(
+    rootId: string,
+    generation: number,
+    change: () => Promise<void>,
+    successNotice: string,
+  ): Promise<void> {
+    if (this.personAccessBusy || !this.personContextCurrent(rootId, generation)) return;
+    const request = ++this.personAccessRequest;
+    this.personAccessBusy = true;
+    this.personAccessRefresh = null;
+    this.render();
+    let failed = false;
     try {
-      await this.host.removePerson(rootId, person.userId, generation);
+      await change();
     } catch {
-      if (!this.personContextCurrent(rootId, generation)) return;
-      new Notice('Could not change access. Try again.');
-      await this.reloadPeopleAfterRefusal(rootId, generation);
-      return;
+      failed = true;
+      if (this.personAccessCurrent(request, rootId, generation)) {
+        new Notice('Could not change access. Try again.');
+        await this.reloadPeopleAfterRefusal(rootId, generation);
+      }
     }
-    if (this.personContextCurrent(rootId, generation)) {
-      new Notice(`Removed ${person.displayName}.`);
+    if (request !== this.personAccessRequest) return;
+    const refresh = this.currentPersonAccessRefresh();
+    if (refresh !== null) await refresh;
+    if (request !== this.personAccessRequest) return;
+    this.personAccessBusy = false;
+    this.personAccessRefresh = null;
+    if (this.isCurrent(generation)) this.render();
+    if (!failed && this.personContextCurrent(rootId, generation)) {
+      new Notice(successNotice);
     }
+  }
+
+  private personAccessCurrent(request: number, rootId: string, generation: number): boolean {
+    return request === this.personAccessRequest
+      && this.personAccessBusy && this.personContextCurrent(rootId, generation);
+  }
+
+  private currentPersonAccessRefresh(): Promise<void> | null {
+    return this.personAccessRefresh;
   }
 
   private async reloadPeopleAfterRefusal(rootId: string, accountGeneration: number): Promise<void> {
@@ -394,11 +433,20 @@ export class AkashicPanel extends ItemView {
     const identity = bar.createDiv({ cls: 'akashic-panel-identity' });
     identity.createSpan({ cls: 'akashic-panel-account-name', text: account.displayName });
     identity.createSpan({ cls: 'akashic-panel-device', text: account.deviceName });
-    const devices = bar.createEl('button', { cls: 'clickable-icon', text: 'Devices' });
+    const devices = bar.createEl('button', { cls: 'clickable-icon' });
+    devices.type = 'button';
+    devices.setAttribute('aria-label', 'Devices');
+    setIcon(devices, 'smartphone');
     devices.addEventListener('click', () => this.host.openDevicesModal());
-    const settings = bar.createEl('button', { cls: 'clickable-icon', text: 'Settings' });
+    const settings = bar.createEl('button', { cls: 'clickable-icon' });
+    settings.type = 'button';
+    settings.setAttribute('aria-label', 'Akashic settings');
+    setIcon(settings, 'settings');
     settings.addEventListener('click', () => this.host.openSettings());
-    const more = bar.createEl('button', { cls: 'clickable-icon', text: 'More' });
+    const more = bar.createEl('button', { cls: 'clickable-icon' });
+    more.type = 'button';
+    more.setAttribute('aria-label', 'Account menu');
+    setIcon(more, 'more-horizontal');
     more.addEventListener('click', (event) => this.openMoreMenu(event));
   }
 
@@ -455,7 +503,14 @@ export class AkashicPanel extends ItemView {
     }
     const count = this.sectionCount(id, expanded);
     if (count !== '') toggle.createSpan({ cls: 'akashic-panel-count', text: count });
-    toggle.addEventListener('click', () => this.toggleSection(id));
+    toggle.addEventListener('click', () => {
+      this.sectionFocusTarget = id;
+      this.toggleSection(id);
+    });
+    if (this.sectionFocusTarget === id) {
+      this.sectionFocusTarget = null;
+      toggle.focus();
+    }
   }
 
   private sectionCount(id: PanelSectionId, expanded: boolean): string {
@@ -651,6 +706,9 @@ export class AkashicPanel extends ItemView {
     this.peopleRootId = null;
     this.people = [];
     this.peopleGeneration++;
+    this.personAccessBusy = false;
+    this.personAccessRefresh = null;
+    this.personAccessRequest++;
     this.addRootsRequest = 0;
     this.trashRequest = 0;
     this.invitationsInFlight.clear();
@@ -665,9 +723,10 @@ export class AkashicPanel extends ItemView {
       change.type !== 'people' || change.generation !== this.host.uiState.generation
       || change.rootId !== this.peopleRootId
     ) return;
-    this.people = [];
     const generation = ++this.peopleGeneration;
-    void this.loadPeople(change.rootId, generation);
+    const refresh = this.loadPeople(change.rootId, generation);
+    if (this.personAccessBusy) this.personAccessRefresh = refresh;
+    void refresh;
   }
 
   private currentGeneration(): number {
@@ -681,8 +740,11 @@ export class AkashicPanel extends ItemView {
   private personContextCurrent(rootId: string, generation: number): boolean {
     const account = this.host.uiState.account;
     const root = this.activePeopleRoot();
+    const activePath = this.host.activeFilePath();
+    const activeRootId = activePath === null ? null : this.host.uiState.rootIdForPath(activePath);
     return this.isCurrent(generation) && this.peopleRootId === rootId
-      && root?.rootId === rootId && canShare(root) && account.kind === 'signed-in';
+      && activeRootId === rootId && root?.rootId === rootId
+      && canShare(root) && account.kind === 'signed-in';
   }
 
   private requireCurrent(generation: number): void {

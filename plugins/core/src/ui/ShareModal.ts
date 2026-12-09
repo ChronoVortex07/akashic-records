@@ -20,6 +20,7 @@ export class ShareModal extends Modal {
   private view: PeopleView | null = null;
   private error = '';
   private declinedExpanded = false;
+  private declinedFocusPending = false;
   private readonly context: { rootId: string; generation: number };
 
   constructor(
@@ -44,6 +45,7 @@ export class ShareModal extends Modal {
     this.view = null;
     this.error = '';
     this.declinedExpanded = false;
+    this.declinedFocusPending = false;
     const generation = ++this.generation;
     this.setTitle(`Share “${this.rootName}”`);
     this.contentEl.addClass('akashic-share');
@@ -54,6 +56,7 @@ export class ShareModal extends Modal {
   override onClose(): void {
     this.active = false;
     this.generation++;
+    this.declinedFocusPending = false;
     this.contentEl.empty();
   }
 
@@ -195,8 +198,13 @@ export class ShareModal extends Modal {
     toggle.addEventListener('click', () => {
       if (!this.current(generation) || this.busy || this.view === null) return;
       this.declinedExpanded = !this.declinedExpanded;
+      this.declinedFocusPending = true;
       this.renderView(this.view, generation);
     });
+    if (this.declinedFocusPending) {
+      this.declinedFocusPending = false;
+      toggle.focus();
+    }
     if (!this.declinedExpanded) return;
 
     const list = parent.createDiv({ cls: 'akashic-share-declined-list' });

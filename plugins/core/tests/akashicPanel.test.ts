@@ -150,6 +150,13 @@ function button(rootEl: FakeEl, label: string): FakeEl {
   return match;
 }
 
+function labelledButton(rootEl: FakeEl, label: string): FakeEl {
+  const match = descendants(rootEl).find((el) =>
+    el.tagName === 'button' && el.attributes['aria-label'] === label);
+  if (match === undefined) throw new Error(`Missing labelled button: ${label}`);
+  return match;
+}
+
 function hasClass(el: FakeEl, className: string): boolean {
   return el.cls.split(' ').includes(className);
 }
@@ -413,6 +420,54 @@ describe('Akashic panel', () => {
     ]);
   });
 
+  it('serializes access changes and keeps person controls disabled through refresh', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const sam: Person = {
+      userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null,
+    };
+    state.people.set(ROOT_A, [sam]);
+    const mutation = deferred<void>();
+    const refresh = deferred<readonly Person[]>();
+    vi.spyOn(state, 'peopleFor')
+      .mockResolvedValueOnce([sam])
+      .mockImplementationOnce(() => refresh.promise);
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.changePersonRole).mockImplementation(async () => {
+      await mutation.promise;
+      state.emit({ type: 'people', rootId: ROOT_A, generation: state.generation });
+    });
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    const manager = menuItem('Manager');
+    const viewer = menuItem('Viewer');
+    manager.click();
+    await flush();
+
+    expect(personRow(rootEl, 'Sam').disabled).toBe(true);
+    viewer.click();
+    expect(host.changePersonRole).toHaveBeenCalledExactlyOnceWith(
+      ROOT_A, USER_SAM, 'manager', state.generation,
+    );
+
+    mutation.resolve();
+    await flush();
+    expect(state.peopleFor).toHaveBeenCalledTimes(2);
+    expect(personRow(rootEl, 'Sam').disabled).toBe(true);
+    viewer.click();
+    expect(host.changePersonRole).toHaveBeenCalledTimes(1);
+
+    refresh.resolve([{ ...sam, role: 'manager' }]);
+    await flush();
+    expect(personRow(rootEl, 'Sam')).toMatchObject({ disabled: false });
+    expect(personRow(rootEl, 'Sam').textContent).toContain('manager');
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([
+      'Sam is now a manager.',
+    ]);
+  });
+
   it('Remove access calls the host', async () => {
     const state = new TestUiState();
     signedIn(state);
@@ -490,6 +545,29 @@ describe('Akashic panel', () => {
     expect((Notice as unknown as { messages: string[] }).messages).toEqual([]);
   });
 
+  it('stale person-menu click after a same-generation active-root switch does nothing', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.roots = [root(), root(ROOT_B, 'Biology')];
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+    ]);
+    const { host, panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    state.activeRoot = ROOT_B;
+    menuItem('Manager').click();
+    menuItem('Remove access').click();
+    await flush();
+
+    expect(state.generation).toBe(1);
+    expect(host.changePersonRole).not.toHaveBeenCalled();
+    expect(host.removePerson).not.toHaveBeenCalled();
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([]);
+  });
+
   it('a refused change shows one notice and keeps the list', async () => {
     const state = new TestUiState();
     signedIn(state);
@@ -559,6 +637,26 @@ describe('Akashic panel', () => {
     expect(device).toBeDefined();
     expect(device?.cls.split(' ')).toContain('akashic-panel-device');
     expect(device?.cls.split(' ')).not.toContain('akashic-panel-value');
+  });
+
+  it('account actions are accessible icon buttons', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { panel, root: rootEl } = setup(state);
+
+    await panel.onOpen();
+
+    const account = withClass(rootEl, 'akashic-panel-account')[0]!;
+    const actions = descendants(account).filter((element) => element.tagName === 'button');
+    expect(actions.map((action) => ({
+      label: action.attributes['aria-label'],
+      icon: action.dataset.icon,
+      text: action.textContent,
+    }))).toEqual([
+      { label: 'Devices', icon: 'smartphone', text: '' },
+      { label: 'Akashic settings', icon: 'settings', text: '' },
+      { label: 'Account menu', icon: 'more-horizontal', text: '' },
+    ]);
   });
 
   it('P4 F25 opens the account More actions in an Obsidian Menu', async () => {
@@ -713,7 +811,7 @@ describe('Akashic panel', () => {
     });
     await panel.onOpen();
 
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Add from Akashic…').click();
     await flush();
 
@@ -738,7 +836,7 @@ describe('Akashic panel', () => {
     vi.mocked(host.listDeletedRoots).mockResolvedValue([deleted]);
     await panel.onOpen();
 
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Deleted Akashic folders').click();
     await flush();
     expect(rootEl.textContent).toContain('Biology');
@@ -788,7 +886,7 @@ describe('Akashic panel', () => {
       .mockImplementationOnce(() => newTrash.promise);
     await panel.onOpen();
 
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Deleted Akashic folders').click();
     state.generation++;
     state.account = {
@@ -796,7 +894,7 @@ describe('Akashic panel', () => {
     };
     state.roots = [root(ROOT_A, 'Bea root')];
     state.emit();
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Deleted Akashic folders').click();
 
     oldTrash.resolve([{
@@ -826,7 +924,7 @@ describe('Akashic panel', () => {
       originalOpen.call(this);
     });
     await panel.onOpen();
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Add from Akashic…').click();
     await flush();
     expect(opened).not.toBeNull();
@@ -850,7 +948,7 @@ describe('Akashic panel', () => {
     const open = vi.spyOn(AddRootsModal.prototype, 'open');
     await panel.onOpen();
 
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Add from Akashic…').click();
     state.generation++;
     state.account = {
@@ -877,10 +975,10 @@ describe('Akashic panel', () => {
     await panel.onOpen();
     await flush();
 
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Add from Akashic…').click();
     await flush();
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Deleted Akashic folders').click();
     await flush();
 
@@ -888,7 +986,7 @@ describe('Akashic panel', () => {
       id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex',
     }]);
     button(rootEl, 'Back').click();
-    button(rootEl, 'More').click();
+    labelledButton(rootEl, 'Account menu').click();
     menuItem('Deleted Akashic folders').click();
     await flush();
     button(rootEl, 'Restore').click();
