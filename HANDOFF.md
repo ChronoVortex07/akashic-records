@@ -296,7 +296,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      and focus (by `data-focus-key`) survive transfer ticks, collapsed bodies are `inert`. **Owner ruling:** the Share title
      names the clicked note/folder only in 3R-2 (in 3R-1 Share grants the whole Akashic folder). Design
      `docs/superpowers/specs/2026-12-09-panel-sections-design.md`, plan `docs/superpowers/plans/2026-12-09-panel-sections.md`;
-     executed natively; codex-astra whole-branch review → 4 Important (inert, focus, partial weights, multi-pointer), all
+     executed natively (ledger `/srv/dev/archives/akashic-records-0.6.0b3-sdd-ledger-20261209.md`); codex-astra whole-branch review → 4 Important (inert, focus, partial weights, multi-pointer), all
      fixed RED→GREEN in `cb7fce7`. Lab proof vs beta.2 control in test-matrix §12 (driver
      `/srv/dev/archives/akashic-obsidian-lab/drive-panes.mjs`, `DRIVER=` env on `lab-signed-in.sh`). **Next:** owner
      approval to merge + push + `scripts/release.sh --beta 0.6.0-beta.3`, then Android + iPad rows G1, G2a–G2e (§12).
