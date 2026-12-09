@@ -57,6 +57,13 @@ export interface AkashicPanelHost {
   cancelSyncSetup(): Promise<void>;
 }
 
+const FOCUS_KEY = 'data-focus-key';
+
+function keyed<T extends HTMLElement>(element: T, key: string): T {
+  element.setAttribute(FOCUS_KEY, key);
+  return element;
+}
+
 /** How far one arrow-key press moves a handle. */
 const KEY_RESIZE_PX = 16;
 
@@ -130,10 +137,10 @@ export class AkashicPanel extends ItemView {
   override async onOpen(): Promise<void> {
     const collapsed = parseCollapsed(this.host.app.loadLocalStorage(PANEL_SECTIONS_KEY));
     this.openSections = new Set(PANEL_SECTION_ORDER.filter((id) => !collapsed.has(id)));
-    this.weights = normalizeWeights(
-      parseWeights(this.host.app.loadLocalStorage(PANEL_WEIGHTS_KEY)),
-      this.openSections,
-    );
+    // Stored weights count only when they cover every open pane; anything less means equal heights.
+    const stored = parseWeights(this.host.app.loadLocalStorage(PANEL_WEIGHTS_KEY));
+    const complete = [...this.openSections].every((id) => stored.has(id));
+    this.weights = normalizeWeights(complete ? stored : new Map(), this.openSections);
     this.unsubscribe = this.host.uiState.subscribe((change) => {
       this.consumeChange(change);
       this.render();
@@ -168,7 +175,23 @@ export class AkashicPanel extends ItemView {
       return;
     }
     this.skeleton ??= this.buildSkeleton(root);
+    const focusKey = this.focusedKey();
     this.refreshSignedIn(this.skeleton);
+    this.restoreFocus(focusKey);
+  }
+
+  /** Rebuilt controls carry a stable key so an update can hand focus to the new element. */
+  private focusedKey(): string | null {
+    const active = this.contentEl.doc.activeElement;
+    if (active === null || !this.contentEl.contains(active)) return null;
+    return active.getAttribute(FOCUS_KEY);
+  }
+
+  private restoreFocus(key: string | null): void {
+    if (key === null) return;
+    const target = Array.from(this.contentEl.querySelectorAll<HTMLElement>(`[${FOCUS_KEY}]`))
+      .find((el) => el.getAttribute(FOCUS_KEY) === key);
+    if (target !== undefined && this.contentEl.doc.activeElement !== target) target.focus({ preventScroll: true });
   }
 
   private renderHeader(root: HTMLElement): void {
@@ -249,22 +272,27 @@ export class AkashicPanel extends ItemView {
     event.preventDefault();
     const doc = handle.doc;
     const startY = event.clientY;
+    const pointerId = event.pointerId;
     const panes = this.skeleton?.panes;
+    // Only the pointer that started the drag moves or ends it; a second touch is ignored.
     const move = (moveEvent: PointerEvent): void => {
-      this.resizePanes(pair, moveEvent.clientY - startY);
+      if (moveEvent.pointerId === pointerId) this.resizePanes(pair, moveEvent.clientY - startY);
+    };
+    const release = (endEvent: PointerEvent): void => {
+      if (endEvent.pointerId === pointerId) end();
     };
     const end = (): void => {
       doc.removeEventListener('pointermove', move);
-      doc.removeEventListener('pointerup', end);
-      doc.removeEventListener('pointercancel', end);
+      doc.removeEventListener('pointerup', release);
+      doc.removeEventListener('pointercancel', release);
       panes?.removeClass('is-resizing');
       handle.removeClass('is-dragging');
       this.endDrag = null;
       this.saveLayout();
     };
     doc.addEventListener('pointermove', move);
-    doc.addEventListener('pointerup', end);
-    doc.addEventListener('pointercancel', end);
+    doc.addEventListener('pointerup', release);
+    doc.addEventListener('pointercancel', release);
     panes?.addClass('is-resizing');
     handle.addClass('is-dragging');
     this.endDrag = end;
@@ -312,7 +340,7 @@ export class AkashicPanel extends ItemView {
     if (pending !== null) {
       const setup = this.section(skeleton.setup, pending.name);
       for (const label of ['Resume', 'Cancel'] as const) {
-        const button = setup.createEl('button', { text: label });
+        const button = keyed(setup.createEl('button', { text: label }), `setup:${label}`);
         button.disabled = this.setupBusy;
         button.addEventListener('click', () => { void this.finishSetup(label); });
       }
@@ -353,6 +381,9 @@ export class AkashicPanel extends ItemView {
       pane.toggle.setAttribute('aria-expanded', expanded);
       pane.toggle.ariaExpanded = expanded;
       setIcon(pane.chevron, open ? 'chevron-down' : 'chevron-right');
+      // A collapsed body stays in the DOM for the animation but must not take focus or reach assistive tech.
+      if (open) pane.body.removeAttribute('inert');
+      else pane.body.setAttribute('inert', '');
     }
     this.applyWeights();
   }
@@ -405,7 +436,7 @@ export class AkashicPanel extends ItemView {
     }
     if (this.host.uiState.transfers.length === 0) return;
     const paused = this.host.uiState.overall.state === 'paused';
-    const pause = section.createEl('button', { text: paused ? 'Resume all' : 'Pause all' });
+    const pause = keyed(section.createEl('button', { text: paused ? 'Resume all' : 'Pause all' }), 'transfers:pause');
     pause.addEventListener('click', () => {
       if (paused) this.host.resumeTransfers();
       else this.host.pauseTransfers();
@@ -421,12 +452,12 @@ export class AkashicPanel extends ItemView {
         text: `${invitation.fromName} shared “${invitation.vaultName}” with you as ${invitation.role}`,
       });
       const actions = card.createDiv({ cls: 'akashic-panel-actions' });
-      const accept = actions.createEl('button', { cls: 'mod-cta', text: 'Accept' });
+      const accept = keyed(actions.createEl('button', { cls: 'mod-cta', text: 'Accept' }), `invitation:${invitation.id}:accept`);
       accept.disabled = this.invitationsInFlight.has(invitation.id);
       accept.addEventListener('click', () => {
         void this.answerInvitation(invitation.id, true);
       });
-      const decline = actions.createEl('button', { text: 'Decline' });
+      const decline = keyed(actions.createEl('button', { text: 'Decline' }), `invitation:${invitation.id}:decline`);
       decline.disabled = this.invitationsInFlight.has(invitation.id);
       decline.addEventListener('click', () => {
         void this.answerInvitation(invitation.id, false);
@@ -466,7 +497,7 @@ export class AkashicPanel extends ItemView {
         && person.role !== 'owner' && account.kind === 'signed-in'
         && person.userId !== account.userId;
       const line = canManage
-        ? section.createEl('button', { cls: 'akashic-panel-person' })
+        ? keyed(section.createEl('button', { cls: 'akashic-panel-person' }), `person:${person.userId}`)
         : section.createDiv({ cls: 'akashic-panel-person' });
       if (canManage) (line as HTMLButtonElement).disabled = this.personAccessBusy;
       line.createSpan({ cls: 'akashic-panel-avatar', text: initial(person.displayName) });
@@ -480,7 +511,7 @@ export class AkashicPanel extends ItemView {
       }
     }
     if (activeRoot !== undefined && canShare(activeRoot)) {
-      const share = section.createEl('button', { cls: 'mod-cta akashic-panel-share' });
+      const share = keyed(section.createEl('button', { cls: 'mod-cta akashic-panel-share' }), 'people:share');
       const icon = share.createSpan({ cls: 'akashic-panel-share-icon' });
       setIcon(icon, 'share');
       share.createSpan({ text: 'Share' });
@@ -614,7 +645,7 @@ export class AkashicPanel extends ItemView {
 
   private renderDeleted(parent: HTMLElement): void {
     const section = this.section(parent, 'Deleted Akashic folders');
-    const back = section.createEl('button', { text: 'Back' });
+    const back = keyed(section.createEl('button', { text: 'Back' }), 'deleted:back');
     back.addEventListener('click', () => {
       this.deletedOpen = false;
       this.render();
@@ -623,7 +654,7 @@ export class AkashicPanel extends ItemView {
     for (const root of this.deletedRoots) {
       const row = section.createDiv({ cls: 'akashic-panel-line' });
       row.createSpan({ text: root.name });
-      const restore = row.createEl('button', { text: 'Restore' });
+      const restore = keyed(row.createEl('button', { text: 'Restore' }), `deleted:restore:${root.id}`);
       restore.disabled = this.restoringRoots.has(root.id);
       restore.addEventListener('click', () => { void this.restoreRoot(root); });
     }
@@ -636,17 +667,17 @@ export class AkashicPanel extends ItemView {
     const identity = bar.createDiv({ cls: 'akashic-panel-identity' });
     identity.createSpan({ cls: 'akashic-panel-account-name', text: account.displayName });
     identity.createSpan({ cls: 'akashic-panel-device', text: account.deviceName });
-    const devices = bar.createEl('button', { cls: 'clickable-icon' });
+    const devices = keyed(bar.createEl('button', { cls: 'clickable-icon' }), 'account:devices');
     devices.type = 'button';
     devices.setAttribute('aria-label', 'Devices');
     setIcon(devices, 'smartphone');
     devices.addEventListener('click', () => this.host.openDevicesModal());
-    const settings = bar.createEl('button', { cls: 'clickable-icon' });
+    const settings = keyed(bar.createEl('button', { cls: 'clickable-icon' }), 'account:settings');
     settings.type = 'button';
     settings.setAttribute('aria-label', 'Akashic settings');
     setIcon(settings, 'settings');
     settings.addEventListener('click', () => this.host.openSettings());
-    const more = bar.createEl('button', { cls: 'clickable-icon' });
+    const more = keyed(bar.createEl('button', { cls: 'clickable-icon' }), 'account:menu');
     more.type = 'button';
     more.setAttribute('aria-label', 'Account menu');
     setIcon(more, 'more-horizontal');

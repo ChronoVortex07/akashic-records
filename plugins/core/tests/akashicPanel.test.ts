@@ -286,6 +286,18 @@ describe('Akashic panel', () => {
       .toEqual(['1', '1', '1']);
   });
 
+  it('partial weight storage falls back to equal', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const storage = new Map<string, unknown>([[PANEL_WEIGHTS_KEY, { transfers: 2 }]]);
+    const { panel, root: rootEl } = setup(state, storage);
+
+    await panel.onOpen();
+
+    expect(['transfers', 'invitations', 'people'].map((id) => weightOf(pane(rootEl, id))))
+      .toEqual(['1', '1', '1']);
+  });
+
   it.each([
     ['unparseable text', '{'],
     ['non-array value', 42],

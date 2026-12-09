@@ -222,6 +222,57 @@ describe('panel panes in a real DOM', () => {
       transfers: 1,
     }));
   });
+
+  it('a collapsed pane body is inert', async () => {
+    const { root } = await openPanel();
+
+    sectionToggle(root, 'People').click();
+
+    expect(paneBody(root, 'people').hasAttribute('inert')).toBe(true);
+    expect(paneBody(root, 'transfers').hasAttribute('inert')).toBe(false);
+    sectionToggle(root, 'People').click();
+    expect(paneBody(root, 'people').hasAttribute('inert')).toBe(false);
+  });
+
+  it('keeps focus on a pane control across an update', async () => {
+    const { root, state } = await openPanel();
+    const ben = [...root.querySelectorAll<HTMLButtonElement>('button.akashic-panel-person')]
+      .find((row) => row.textContent?.includes('Ben'));
+    if (ben === undefined) throw new Error('Missing Ben row');
+    ben.focus();
+
+    state.emit();
+
+    const focused = document.activeElement as HTMLElement | null;
+    expect(focused?.classList.contains('akashic-panel-person')).toBe(true);
+    expect(focused?.textContent).toContain('Ben');
+  });
+
+  it('keeps focus on an account button across an update', async () => {
+    const { root, state } = await openPanel();
+    root.querySelector<HTMLButtonElement>('[aria-label="Account menu"]')!.focus();
+
+    state.emit();
+
+    expect((document.activeElement as HTMLElement | null)?.getAttribute('aria-label')).toBe('Account menu');
+  });
+
+  it('a second pointer cannot move or end the drag', async () => {
+    const { root } = await openPanel();
+    sizePanes(root);
+    const panes = root.querySelector('.akashic-panel-panes')!;
+
+    pointer(sash(root, 'people'), 'pointerdown', 300, 1);
+    pointer(document, 'pointermove', 250, 2);
+    expect(weights(root)).toEqual({ transfers: 1, invitations: 1, people: 1 });
+    pointer(document, 'pointerup', 250, 2);
+    expect(panes.classList.contains('is-resizing')).toBe(true);
+
+    pointer(document, 'pointermove', 250, 1);
+    expect(weights(root)).toEqual({ transfers: 1, invitations: 0.75, people: 1.25 });
+    pointer(document, 'pointerup', 250, 1);
+    expect(panes.classList.contains('is-resizing')).toBe(false);
+  });
 });
 
 function sash(root: HTMLElement, id: string): HTMLElement {
@@ -240,8 +291,8 @@ function sizePanes(root: HTMLElement): void {
   }
 }
 
-function pointer(target: EventTarget, type: string, clientY: number): void {
-  target.dispatchEvent(new PointerEvent(type, { clientY, pointerId: 1, bubbles: true }));
+function pointer(target: EventTarget, type: string, clientY: number, pointerId = 1): void {
+  target.dispatchEvent(new PointerEvent(type, { clientY, pointerId, bubbles: true }));
 }
 
 function weights(root: HTMLElement): Record<string, number> {

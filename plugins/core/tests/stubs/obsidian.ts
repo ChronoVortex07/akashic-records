@@ -354,6 +354,10 @@ export class FakeEl {
   setAttribute(name: string, value: string): void {
     this.attributes[name] = value;
   }
+  /** Node-env panels have no document; nothing is ever focused. */
+  get doc(): { activeElement: null } {
+    return { activeElement: null };
+  }
   removeAttribute(name: string): void {
     delete this.attributes[name];
   }
