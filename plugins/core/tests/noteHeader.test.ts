@@ -141,7 +141,7 @@ describe('Akashic note header', () => {
     header.stop();
   });
 
-  it('stale phone Share action does nothing', () => {
+  it('phone actions invoke callbacks only for the current Share context', () => {
     const view = new MarkdownView(undefined as never);
     view.containerEl.doc = document;
     view.file = { path: 'Physics/Lecture 2.md' } as never;
@@ -156,13 +156,26 @@ describe('Akashic note header', () => {
 
     header.start();
     const share = view.containerEl.querySelector<HTMLElement>('[aria-label="Share"]');
+    const stateAction = view.containerEl.querySelector<HTMLElement>(
+      '[aria-label="Synced. Open the Akashic panel"]',
+    );
+    expect(share).not.toBeNull();
+    expect(stateAction).not.toBeNull();
+
+    share!.click();
+    stateAction!.click();
+    expect(actions.share).toHaveBeenCalledExactlyOnceWith(ROOT, 7);
+    expect(actions.openPanel).toHaveBeenCalledOnce();
+
     view.file = { path: 'Local.md' } as never;
-    share?.click();
+    vi.clearAllMocks();
+    share!.click();
     expect(actions.share).not.toHaveBeenCalled();
 
     view.file = { path: 'Physics/Lecture 2.md' } as never;
     (uiState as { generation: number }).generation += 1;
-    share?.click();
+    vi.clearAllMocks();
+    share!.click();
     expect(actions.share).not.toHaveBeenCalled();
     header.stop();
   });
