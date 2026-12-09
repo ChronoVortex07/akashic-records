@@ -284,27 +284,35 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0d. Panel panes + Share frame → plugin beta `0.6.0-beta.3` — MERGED + PUSHED + BRAT BETA `0.6.0-beta.3` PUBLISHED
-     2026-12-09 (owner approved merge, push and beta; tag on `6ef9d8e`; main.js/styles.css/manifest.json identical to the
-     local build).** CI on `6ef9d8e` is RED from live-e2e timing flakes on GitHub runners, a different test per attempt:
-     attempt 1 `files.test.ts` "quota refusal keeps notes live…" (10 s `waitForFile` timeout), attempt 2 `roots.test.ts`
-     "note edits converge while a 50 MB file transfers" (`Sync engine is not running` at `RootRuntime.attach`). Not this
-     round: the e2e suite imports no `src/ui/*` module and only `src/ui/*` changed; local `scripts/check.sh` all green.
-     Hardening those two tests is an open item (needs the owner's OK, test-only like `660996d`). Owner device check of beta.2
-     (2026-12-09): F1, F2, F4–F7 passed; F3/F8 gave two findings. G1: the Share dialog's empty right strip was Obsidian's
-     560 px `--dialog-width` frame around our 30rem content → the frame (`modalEl.akashic-share-modal`) now fits the
-     content, phones untouched. G2: panel sections keep their order (VS Code-style panes); open panes share the height by
-     weight (`flex-grow` from `--akashic-section-weight`, 200 ms transition, off under reduced motion); drag handles
-     (pointer + arrow keys, bound to the pointer that started the drag) move weight between two open panes; open set and
-     weights persist per device (`akashic-records-panel-collapsed` unchanged + new `akashic-records-panel-weights`). The
-     panel no longer rebuilds its DOM on every UI change: a signed-in skeleton persists, panes refresh in place, scroll
-     and focus (by `data-focus-key`) survive transfer ticks, collapsed bodies are `inert`. **Owner ruling:** the Share title
-     names the clicked note/folder only in 3R-2 (in 3R-1 Share grants the whole Akashic folder). Design
-     `docs/superpowers/specs/2026-12-09-panel-sections-design.md`, plan `docs/superpowers/plans/2026-12-09-panel-sections.md`;
-     executed natively (ledger `/srv/dev/archives/akashic-records-0.6.0b3-sdd-ledger-20261209.md`); codex-astra whole-branch review → 4 Important (inert, focus, partial weights, multi-pointer), all
-     fixed RED→GREEN in `cb7fce7`. Lab proof vs beta.2 control in test-matrix §12 (driver
-     `/srv/dev/archives/akashic-obsidian-lab/drive-panes.mjs`, `DRIVER=` env on `lab-signed-in.sh`). **Next:** owner
-     Android + iPad rows G1, G2a–G2e (§12) on `0.6.0-beta.3`.
+   - **0d. Panel panes + Share frame → plugin beta `0.6.0-beta.3` — PUBLISHED 2026-12-09; owner Android + iPad device
+     check PASSED 2026-12-10 (G1, G2a–G2e, test-matrix §12).** Tag on `6ef9d8e`; release assets identical to the local
+     build. G1: the Share dialog's empty right strip was Obsidian's 560 px `--dialog-width` frame around our 30rem
+     content → the frame (`modalEl.akashic-share-modal`) fits the content, phones untouched. G2: panel sections keep their
+     order (VS Code-style panes); open panes share the height by weight (`flex-grow` from `--akashic-section-weight`,
+     200 ms transition, off under reduced motion); drag handles (pointer + arrow keys, bound to the pointer that started
+     the drag) move weight between two open panes; open set and weights persist per device
+     (`akashic-records-panel-collapsed` unchanged + new `akashic-records-panel-weights`). The panel no longer rebuilds
+     its DOM on every UI change: a signed-in skeleton persists, panes refresh in place, scroll and focus (by
+     `data-focus-key`) survive transfer ticks, collapsed bodies are `inert`. **Owner ruling:** the Share title names the
+     clicked note/folder only in 3R-2 (in 3R-1 Share grants the whole Akashic folder). Design
+     `docs/superpowers/specs/2026-12-09-panel-sections-design.md`, plan `docs/superpowers/plans/2026-12-09-panel-sections.md`,
+     ledger `/srv/dev/archives/akashic-records-0.6.0b3-sdd-ledger-20261209.md`; codex-astra final review → 4 Important,
+     all fixed in `cb7fce7`. Lab driver `/srv/dev/archives/akashic-obsidian-lab/drive-panes.mjs` (`DRIVER=` env on
+     `lab-signed-in.sh`).
+     **CI live-e2e flakes on `6ef9d8e` — FIXED (owner approved, test-only):**
+     (1) `files.test.ts` "quota refusal…": the server allows 60 `GET /v2/storage` per minute per device session; the
+     suite's shared device A session makes ~67 in ~13 s and crosses the limit right where that test (18th of 20) ran.
+     A 429 on the forced storage refresh after `onResume()` leaves the upload quota-parked (the plugin retries storage
+     with backoff, but the window lasts ~60 s) → the 10 s `waitForFile` failed. Reproduced deterministically by
+     exhausting A's budget before quota restoration. Fix: the test runs first in the file. A fresh session for it is
+     not possible: the owner email's 3-codes-per-15-min budget is already spent by A, B and the admin browser.
+     (2) `roots.test.ts` "note edits converge while a 50 MB file transfers": a single `engine.attach` landed while a
+     root runtime was briefly not accepting work (restart/catch-up); the plugin's editor binding retries such attaches,
+     the test did not. Not reproduced locally (4 full-file runs, ready at file arrival every time); fixed by an
+     `attachLive` helper that retries only on `Sync engine is not running` and logs `attach retried: root … is <state>`
+     so a future CI hit shows the state. Proven with an injected transient failure (old: fails; new: passes).
+     Every e2e run still logs ~6–7 storage 429s near the end of `files.test.ts` (budget, not a bug); a storage-sensitive
+     assertion added late in that file will hit it.
    - **0c. 3R-1 fixes → plugin beta `0.6.0-beta.2` — MERGED into `main` + PUSHED 2026-12-09 (owner approved merge,
      push and beta); BRAT `0.6.0-beta.2` tagged from this commit; owner Android+iPad rows F1–F8 (§11) owed.** The owner's 3R-1 device check (2026-12-09): "tests pass" (server evidence: R1, R5 and part of R10 evidenced;
      R2–R4 and R6–R9 left no server trace; test-matrix §10) plus 9 UX findings. Owner chose a plugin-only fix beta now; the

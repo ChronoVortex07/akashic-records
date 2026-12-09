@@ -122,6 +122,77 @@ afterAll(() => {
 });
 
 describe.skipIf(!URL_)('live two-device file sync', () => {
+  // Runs first on purpose. The server allows 60 storage reads a minute per device session, and the
+  // suite's shared device A session passes that by the end of the file. The recovery below needs
+  // the storage read right after quota restoration to succeed (a 429 there leaves the upload parked).
+  it('quota refusal keeps notes live and resume uploads after quota restoration', async () => {
+    const fixture = await createFixture({ note: 'notes remain live' });
+    const note = (await fixture.a.auth.api.getTree(fixture.a.binding.vaultId)).nodes
+      .find((node) => node.kind === 'note' && node.name === 'Shared.md');
+    if (note === undefined) throw new Error('quota fixture note was not created');
+    const [aDoc, bDoc] = await Promise.all([
+      fixture.a.engine.attach(note.id, 'live'),
+      fixture.b.engine.attach(note.id, 'live'),
+    ]);
+    await setOwnerQuota('0');
+    quotaReduced = true;
+    const storage = await fixture.a.auth.api.storage();
+    expect(storage.quota_bytes).toBe(0);
+    fixture.a.auth.uploadStartResponses.length = 0;
+    noticeMessages().length = 0;
+    const path = 'over-quota.bin';
+    const data = patternedBytes(1024, 53);
+    try {
+      await fixture.a.vault.writeBinary(path, data);
+      await waitFor(
+        () => fixture.a.auth.uploadStartResponses.some(({ status }) => status === 409),
+        'upload start did not return the quota refusal contract',
+      );
+      const refusal = fixture.a.auth.uploadStartResponses.find(({ status }) => status === 409);
+      expect(refusal?.status).toBe(409);
+      expect(safeJson(refusal?.text ?? '')).toMatchObject({
+        error: {
+          code: 'quota_exceeded',
+          used_bytes: storage.used_bytes,
+          quota_bytes: storage.quota_bytes,
+          owner: 'you',
+        },
+      });
+
+      await waitFor(
+        () => fixture.a.engine.getStatus().files.quotaBlocked?.path === path,
+        'over-quota upload was not refused',
+      );
+
+      expect(fixture.a.engine.getStatus().files.quotaBlocked).toMatchObject({ path, owner: 'you' });
+      expect(await fixture.b.vault.stat(path)).toBeNull();
+      expect(noticeMessages().some((message) =>
+        message.includes(`${path} was not uploaded: your storage is full`))).toBe(true);
+
+      aDoc.getText(TEXT_KEY).insert(aDoc.getText(TEXT_KEY).length, ' after refusal');
+      await waitFor(
+        () => docText(bDoc) === 'notes remain live after refusal',
+        'note edits stopped while the attachment upload was over quota',
+      );
+      expect(docText(bDoc)).toBe('notes remain live after refusal');
+      // RED state: the eventual recovery assertion fails while storage is refused.
+      await expect(assertFileDelivered(fixture.b, path, data)).rejects.toThrow();
+      await setOwnerQuota(OWNER_QUOTA_GIB);
+      quotaReduced = false;
+      await fixture.a.engine.onResume();
+      await waitForFile(fixture.b, path, data);
+      await waitFor(() => fixture.a.engine.getStatus().files.quotaBlocked === null &&
+        fixture.a.engine.getStatus().files.queued === 0 && fixture.a.engine.getStatus().files.transfer === null,
+      'quota recovery did not clear blocked work');
+      await assertFileDelivered(fixture.b, path, data);
+      expect(await fixture.a.store.transfers()).toEqual([]);
+      expect((await waitForCommittedFile(fixture.a, path)).content?.sha256).toBe(await sha256Bytes(data));
+    } finally {
+      await setOwnerQuota(OWNER_QUOTA_GIB);
+      quotaReduced = false;
+    }
+  }, TEST_TIMEOUT);
+
   it('an image added on A appears on B with identical bytes', async () => {
     const fixture = await createFixture();
     await fixture.a.vault.createFolder(LOG_CANARY_FOLDER);
@@ -802,74 +873,6 @@ describe.skipIf(!URL_)('live two-device file sync', () => {
       waitForFile(fixture.b, path, original),
     ]);
     expect((await fileNode(fixture.b, path))?.content?.sha256).toBe(originalHash);
-  }, TEST_TIMEOUT);
-
-  it('quota refusal keeps notes live and resume uploads after quota restoration', async () => {
-    const fixture = await createFixture({ note: 'notes remain live' });
-    const note = (await fixture.a.auth.api.getTree(fixture.a.binding.vaultId)).nodes
-      .find((node) => node.kind === 'note' && node.name === 'Shared.md');
-    if (note === undefined) throw new Error('quota fixture note was not created');
-    const [aDoc, bDoc] = await Promise.all([
-      fixture.a.engine.attach(note.id, 'live'),
-      fixture.b.engine.attach(note.id, 'live'),
-    ]);
-    await setOwnerQuota('0');
-    quotaReduced = true;
-    const storage = await fixture.a.auth.api.storage();
-    expect(storage.quota_bytes).toBe(0);
-    fixture.a.auth.uploadStartResponses.length = 0;
-    noticeMessages().length = 0;
-    const path = 'over-quota.bin';
-    const data = patternedBytes(1024, 53);
-    try {
-      await fixture.a.vault.writeBinary(path, data);
-      await waitFor(
-        () => fixture.a.auth.uploadStartResponses.some(({ status }) => status === 409),
-        'upload start did not return the quota refusal contract',
-      );
-      const refusal = fixture.a.auth.uploadStartResponses.find(({ status }) => status === 409);
-      expect(refusal?.status).toBe(409);
-      expect(safeJson(refusal?.text ?? '')).toMatchObject({
-        error: {
-          code: 'quota_exceeded',
-          used_bytes: storage.used_bytes,
-          quota_bytes: storage.quota_bytes,
-          owner: 'you',
-        },
-      });
-
-      await waitFor(
-        () => fixture.a.engine.getStatus().files.quotaBlocked?.path === path,
-        'over-quota upload was not refused',
-      );
-
-      expect(fixture.a.engine.getStatus().files.quotaBlocked).toMatchObject({ path, owner: 'you' });
-      expect(await fixture.b.vault.stat(path)).toBeNull();
-      expect(noticeMessages().some((message) =>
-        message.includes(`${path} was not uploaded: your storage is full`))).toBe(true);
-
-      aDoc.getText(TEXT_KEY).insert(aDoc.getText(TEXT_KEY).length, ' after refusal');
-      await waitFor(
-        () => docText(bDoc) === 'notes remain live after refusal',
-        'note edits stopped while the attachment upload was over quota',
-      );
-      expect(docText(bDoc)).toBe('notes remain live after refusal');
-      // RED state: the eventual recovery assertion fails while storage is refused.
-      await expect(assertFileDelivered(fixture.b, path, data)).rejects.toThrow();
-      await setOwnerQuota(OWNER_QUOTA_GIB);
-      quotaReduced = false;
-      await fixture.a.engine.onResume();
-      await waitForFile(fixture.b, path, data);
-      await waitFor(() => fixture.a.engine.getStatus().files.quotaBlocked === null &&
-        fixture.a.engine.getStatus().files.queued === 0 && fixture.a.engine.getStatus().files.transfer === null,
-      'quota recovery did not clear blocked work');
-      await assertFileDelivered(fixture.b, path, data);
-      expect(await fixture.a.store.transfers()).toEqual([]);
-      expect((await waitForCommittedFile(fixture.a, path)).content?.sha256).toBe(await sha256Bytes(data));
-    } finally {
-      await setOwnerQuota(OWNER_QUOTA_GIB);
-      quotaReduced = false;
-    }
   }, TEST_TIMEOUT);
 
   it('two seeded v5 devices converge while B meets A before its first content commit', async () => {

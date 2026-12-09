@@ -2023,10 +2023,11 @@ control is the released `0.6.0-beta.2`; the branch build is `cb7fce7` (after the
 
 | Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
 |---|---|---|---|---|---|---|
-| G1 | The Share dialog has even margins left and right (no empty strip on the right) | skipped (owner) | not run | not run | skipped (owner) | — |
-| G2a | Transfers, Invitations and People stay in that order. Opening one grows it smoothly into the free space; headers after it slide to the bottom, headers before it stay at the top | skipped (owner) | not run | not run | skipped (owner) | — |
-| G2b | With two or three open, they share the height equally; dragging the line between two open sections resizes them (touch on Android/iPad), and a second finger does not disturb the drag | skipped (owner) | not run | not run | skipped (owner) | — |
-| G2c | Open sections and their sizes survive closing and reopening Obsidian on that device | skipped (owner) | not run | not run | skipped (owner) | — |
-| G2d | While files transfer, the panel doesn't jump: a scrolled list stays put and a drag in progress continues | skipped (owner) | not run | not run | skipped (owner) | Upload/download activity in the sync and API logs during the check |
-| G2e | Each open section scrolls on its own; Storage and the account bar stay at the bottom | skipped (owner) | not run | not run | skipped (owner) | — |
+| G1 | The Share dialog has even margins left and right (no empty strip on the right) | skipped (owner) | pass (owner, 2026-12-10) | pass (owner, 2026-12-10) | skipped (owner) | — |
+| G2a | Transfers, Invitations and People stay in that order. Opening one grows it smoothly into the free space; headers after it slide to the bottom, headers before it stay at the top | skipped (owner) | pass (owner, 2026-12-10) | pass (owner, 2026-12-10) | skipped (owner) | — |
+| G2b | With two or three open, they share the height equally; dragging the line between two open sections resizes them (touch on Android/iPad), and a second finger does not disturb the drag | skipped (owner) | pass (owner, 2026-12-10) | pass (owner, 2026-12-10) | skipped (owner) | — |
+| G2c | Open sections and their sizes survive closing and reopening Obsidian on that device | skipped (owner) | pass (owner, 2026-12-10) | pass (owner, 2026-12-10) | skipped (owner) | — |
+| G2d | While files transfer, the panel doesn't jump: a scrolled list stays put and a drag in progress continues | skipped (owner) | pass (owner, 2026-12-10) | pass (owner, 2026-12-10) | skipped (owner) | Upload/download activity in the sync and API logs during the check |
+| G2e | Each open section scrolls on its own; Storage and the account bar stay at the bottom | skipped (owner) | pass (owner, 2026-12-10) | pass (owner, 2026-12-10) | skipped (owner) | — |
 
+**Owner device check (2026-12-10, Android + iPad):** G1 and G2a–G2e all passed.

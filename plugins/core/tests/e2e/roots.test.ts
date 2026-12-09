@@ -331,8 +331,8 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     await waitForRootFile(fixture.b, root.rootId, notePath, 'AR_LIVE_MIDDLE_34c8');
     const noteId = await nodeIdAt(root.rootId, NOTE_NAME);
     const [left, right] = await Promise.all([
-      fixture.a.engine.attach(noteId, 'live'),
-      fixture.b.engine.attach(noteId, 'live'),
+      attachLive(fixture.a, root.rootId, noteId),
+      attachLive(fixture.b, root.rootId, noteId),
     ]);
     await waitFor(() => docText(left) === 'AR_LIVE_MIDDLE_34c8' && docText(right) === 'AR_LIVE_MIDDLE_34c8',
       'live note baseline did not converge');
@@ -602,6 +602,30 @@ async function waitForRootFile(runtime: Runtime, rootId: string, path: string, t
     && await runtime.vault.stat(path) !== null
     && await runtime.vault.readText(path) === text,
   `root file did not reach ${path}`);
+}
+
+/**
+ * A root runtime refuses work while it (re)starts, for example after an access check or an
+ * account-feed restart. The plugin's editor binding retries such an attach; the test does the same,
+ * and logs the retry so a slow CI run shows which state the root was in.
+ */
+async function attachLive(runtime: Runtime, rootId: string, nodeId: string): Promise<Y.Doc> {
+  const attached: { doc?: Y.Doc } = {};
+  let retries = 0;
+  await waitFor(async () => {
+    try {
+      attached.doc = await runtime.engine.attach(nodeId, 'live');
+      return true;
+    } catch (error: unknown) {
+      if (!(error instanceof Error) || error.message !== 'Sync engine is not running') throw error;
+      if (retries++ === 0) {
+        console.warn(`attach retried: root ${rootId.slice(0, 6)} is ${runtime.engine.status().roots.get(rootId)?.state}`);
+      }
+      return false;
+    }
+  }, 'root runtime never accepted the live attach');
+  if (attached.doc === undefined) throw new Error('live attach returned no document');
+  return attached.doc;
 }
 
 async function nodeIdAt(rootId: string, relativePath: string): Promise<string> {
