@@ -9,6 +9,9 @@ import type { AkashicUiChange, AkashicUiStateReader } from '../src/ui/uiState';
 import { flush } from './helpers';
 import { installObsidianDomShim, realDomOwner, sectionToggle } from './realDom';
 
+const PANEL_SECTIONS_KEY = 'akashic-records-panel-collapsed';
+const PANEL_WEIGHTS_KEY = 'akashic-records-panel-weights';
+
 const ROOT = 'a'.repeat(32);
 const PEOPLE: Person[] = ['Alex', 'Ben', 'Cara', 'Dee'].map((name, index) => ({
   userId: String(index + 1).repeat(32),
@@ -126,4 +129,124 @@ describe('panel panes in a real DOM', () => {
     expect(paneBody(root, 'people')).toBe(body);
     expect(body.scrollTop).toBe(40);
   });
+
+  it('dragging a handle moves height between its two panes', async () => {
+    const { app, root } = await openPanel();
+    sizePanes(root);
+    const handle = sash(root, 'people');
+    const panes = root.querySelector('.akashic-panel-panes')!;
+
+    pointer(handle, 'pointerdown', 300);
+    expect(panes.classList.contains('is-resizing')).toBe(true);
+    pointer(document, 'pointermove', 250);
+
+    expect(weights(root)).toEqual({ transfers: 1, invitations: 0.75, people: 1.25 });
+    expect(app.saveLocalStorage).not.toHaveBeenCalledWith(PANEL_WEIGHTS_KEY, expect.anything());
+
+    pointer(document, 'pointerup', 250);
+
+    expect(panes.classList.contains('is-resizing')).toBe(false);
+    expect(app.saveLocalStorage).toHaveBeenLastCalledWith(
+      PANEL_WEIGHTS_KEY,
+      { transfers: 1, invitations: 0.75, people: 1.25 },
+    );
+    pointer(document, 'pointermove', 100);
+    expect(weights(root)).toEqual({ transfers: 1, invitations: 0.75, people: 1.25 });
+  });
+
+  it('a handle pairs with the nearest open pane above', async () => {
+    const { root } = await openPanel(new Map([[PANEL_SECTIONS_KEY, ['invitations']]]));
+    sizePanes(root);
+    const people = sash(root, 'people');
+    const invitations = sash(root, 'invitations');
+
+    expect(people.classList.contains('is-active')).toBe(true);
+    expect(people.getAttribute('role')).toBe('separator');
+    expect(people.getAttribute('aria-orientation')).toBe('horizontal');
+    expect(people.getAttribute('aria-label')).toBe('Resize');
+    expect(people.getAttribute('tabindex')).toBe('0');
+    expect(people.getAttribute('aria-valuenow')).toBe('50');
+    expect(invitations.classList.contains('is-active')).toBe(false);
+    expect(invitations.getAttribute('aria-hidden')).toBe('true');
+    expect(invitations.hasAttribute('tabindex')).toBe(false);
+    expect(invitations.hasAttribute('role')).toBe(false);
+
+    pointer(people, 'pointerdown', 300);
+    pointer(document, 'pointermove', 250);
+    pointer(document, 'pointerup', 250);
+
+    expect(weights(root).transfers).toBeCloseTo(0.75);
+    expect(weights(root).people).toBeCloseTo(1.25);
+  });
+
+  it('the drag stops at the minimum', async () => {
+    const { root } = await openPanel();
+    sizePanes(root);
+
+    pointer(sash(root, 'people'), 'pointerdown', 300);
+    pointer(document, 'pointermove', -700);
+    pointer(document, 'pointerup', -700);
+
+    // The partner keeps its 32 px header plus MIN_PANE_BODY_PX (56).
+    expect(weights(root).invitations).toBeCloseTo(2 * 88 / 400);
+    expect(weights(root).people).toBeCloseTo(2 - 2 * 88 / 400);
+    expect(weights(root).transfers).toBeCloseTo(1);
+  });
+
+  it('a UI update during a drag keeps dragging', async () => {
+    const { root, state } = await openPanel();
+    sizePanes(root);
+    const handle = sash(root, 'people');
+
+    pointer(handle, 'pointerdown', 300);
+    state.emit();
+    pointer(document, 'pointermove', 250);
+
+    expect(sash(root, 'people')).toBe(handle);
+    expect(root.querySelector('.akashic-panel-panes')!.classList.contains('is-resizing')).toBe(true);
+    expect(weights(root)).toEqual({ transfers: 1, invitations: 0.75, people: 1.25 });
+    pointer(document, 'pointerup', 250);
+  });
+
+  it('arrow keys resize', async () => {
+    const { app, root } = await openPanel();
+    sizePanes(root);
+    const handle = sash(root, 'people');
+
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+
+    expect(weights(root).invitations).toBeCloseTo(2 * 216 / 400);
+    expect(weights(root).people).toBeCloseTo(2 - 2 * 216 / 400);
+    expect(handle.getAttribute('aria-valuenow')).toBe('54');
+    expect(app.saveLocalStorage).toHaveBeenLastCalledWith(PANEL_WEIGHTS_KEY, expect.objectContaining({
+      transfers: 1,
+    }));
+  });
 });
+
+function sash(root: HTMLElement, id: string): HTMLElement {
+  const match = root.querySelector<HTMLElement>(`.akashic-panel-sash[data-section="${id}"]`);
+  if (match === null) throw new Error(`Missing handle: ${id}`);
+  return match;
+}
+
+/** happy-dom does not lay out: every pane is 200 px high with a 32 px header. */
+function sizePanes(root: HTMLElement): void {
+  for (const id of ['transfers', 'invitations', 'people']) {
+    const section = pane(root, id);
+    vi.spyOn(section, 'getBoundingClientRect').mockReturnValue({ height: 200 } as DOMRect);
+    const toggle = section.querySelector<HTMLElement>('.akashic-panel-section-toggle')!;
+    vi.spyOn(toggle, 'getBoundingClientRect').mockReturnValue({ height: 32 } as DOMRect);
+  }
+}
+
+function pointer(target: EventTarget, type: string, clientY: number): void {
+  target.dispatchEvent(new PointerEvent(type, { clientY, pointerId: 1, bubbles: true }));
+}
+
+function weights(root: HTMLElement): Record<string, number> {
+  return Object.fromEntries(['transfers', 'invitations', 'people'].map((id) => [
+    id,
+    Number(pane(root, id).style.getPropertyValue('--akashic-section-weight')),
+  ]));
+}

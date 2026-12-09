@@ -492,6 +492,39 @@ body.is-phone .akashic-share-footer button {
   padding-bottom: var(--size-4-2);
   overflow-y: auto;
 }
+/* A handle sits above each pane after the first; only one between two open panes is active. */
+.akashic-panel-sash {
+  position: relative;
+  flex: none;
+  height: var(--border-width);
+  background: var(--background-modifier-border);
+}
+.akashic-panel-sash.is-active {
+  cursor: row-resize;
+  touch-action: none;
+}
+.akashic-panel-sash.is-active::before {
+  position: absolute;
+  z-index: 1;
+  inset: -4px 0;
+  content: '';
+}
+body.is-mobile .akashic-panel-sash.is-active::before {
+  inset: -10px 0;
+}
+.akashic-panel-sash.is-active:hover,
+.akashic-panel-sash.is-active:focus-visible,
+.akashic-panel-sash.is-dragging {
+  outline: none;
+  background: var(--interactive-accent);
+}
+.akashic-panel-panes.is-resizing {
+  cursor: row-resize;
+  user-select: none;
+}
+.akashic-panel-panes.is-resizing .akashic-panel-pane {
+  transition: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .akashic-panel-pane {
     transition: none;

@@ -354,6 +354,9 @@ export class FakeEl {
   setAttribute(name: string, value: string): void {
     this.attributes[name] = value;
   }
+  removeAttribute(name: string): void {
+    delete this.attributes[name];
+  }
   setCssProps(props: Record<string, string>): void {
     Object.assign(this.cssProps, props);
   }

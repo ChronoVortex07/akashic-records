@@ -6,13 +6,17 @@ import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
 import { formatBytes, ownersFirst, roleLabel, withArticle } from './format';
 import {
+  MIN_PANE_BODY_PX,
   PANEL_SECTION_ORDER,
   PANEL_SECTIONS_KEY,
   PANEL_WEIGHTS_KEY,
+  handlePartner,
   normalizeWeights,
   parseCollapsed,
   parseWeights,
+  resizePair,
   weightsToStorage,
+  type PaneMeasure,
   type PanelSectionId,
 } from './panelSections';
 import type { AkashicUiChange, AkashicUiStateReader, RootView } from './uiState';
@@ -53,6 +57,16 @@ export interface AkashicPanelHost {
   cancelSyncSetup(): Promise<void>;
 }
 
+/** How far one arrow-key press moves a handle. */
+const KEY_RESIZE_PX = 16;
+
+interface PanePair {
+  aboveId: PanelSectionId;
+  belowId: PanelSectionId;
+  above: PaneMeasure;
+  below: PaneMeasure;
+}
+
 interface PaneEls {
   section: HTMLElement;
   toggle: HTMLButtonElement;
@@ -90,6 +104,8 @@ export class AkashicPanel extends ItemView {
   private weights = new Map<PanelSectionId, number>();
   private skeleton: SignedInSkeleton | null = null;
   private readonly panes = new Map<PanelSectionId, PaneEls>();
+  private readonly handles = new Map<PanelSectionId, HTMLElement>();
+  private endDrag: (() => void) | null = null;
   private setupBusy = false;
   private personAccessBusy = false;
   private personAccessRefresh: Promise<void> | null = null;
@@ -130,8 +146,10 @@ export class AkashicPanel extends ItemView {
     this.unsubscribe = null;
     this.resetAccountState();
     this.accountGeneration = null;
+    this.endDrag?.();
     this.skeleton = null;
     this.panes.clear();
+    this.handles.clear();
     this.contentEl.empty();
   }
 
@@ -140,8 +158,10 @@ export class AkashicPanel extends ItemView {
     const root = this.contentEl;
     root.addClass('akashic-panel');
     if (this.host.uiState.account.kind === 'signed-out') {
+      this.endDrag?.();
       this.skeleton = null;
       this.panes.clear();
+      this.handles.clear();
       root.empty();
       this.renderHeader(root);
       this.renderSignedOut(root);
@@ -184,11 +204,15 @@ export class AkashicPanel extends ItemView {
   private buildSkeleton(root: HTMLElement): SignedInSkeleton {
     root.empty();
     this.panes.clear();
+    this.handles.clear();
     this.renderHeader(root);
     const body = root.createDiv({ cls: 'akashic-panel-body' });
     const setup = body.createDiv({ cls: 'akashic-panel-setup' });
     const panes = body.createDiv({ cls: 'akashic-panel-panes' });
-    for (const id of PANEL_SECTION_ORDER) this.panes.set(id, this.buildPane(panes, id));
+    for (const id of PANEL_SECTION_ORDER) {
+      if (id !== PANEL_SECTION_ORDER[0]) this.handles.set(id, this.buildHandle(panes, id));
+      this.panes.set(id, this.buildPane(panes, id));
+    }
     const deleted = body.createDiv({ cls: 'akashic-panel-deleted' });
     const storage = root.createDiv({ cls: 'akashic-panel-storage' });
     const account = root.createDiv({ cls: 'akashic-panel-account' });
@@ -207,6 +231,79 @@ export class AkashicPanel extends ItemView {
     toggle.addEventListener('click', () => this.toggleSection(id));
     const body = section.createDiv({ cls: 'akashic-panel-pane-body' });
     return { section, toggle, chevron, context, count, body };
+  }
+
+  /** The handle above pane `id`; it trades height between `id` and the nearest open pane above. */
+  private buildHandle(parent: HTMLElement, id: PanelSectionId): HTMLElement {
+    const handle = parent.createDiv({ cls: 'akashic-panel-sash' });
+    handle.dataset.section = id;
+    handle.addEventListener('pointerdown', (event) => this.startDrag(id, event));
+    handle.addEventListener('keydown', (event) => this.resizeWithKey(id, event));
+    return handle;
+  }
+
+  private startDrag(id: PanelSectionId, event: PointerEvent): void {
+    const handle = this.handles.get(id);
+    const pair = this.measurePair(id);
+    if (handle === undefined || pair === null || event.button !== 0 || this.endDrag !== null) return;
+    event.preventDefault();
+    const doc = handle.doc;
+    const startY = event.clientY;
+    const panes = this.skeleton?.panes;
+    const move = (moveEvent: PointerEvent): void => {
+      this.resizePanes(pair, moveEvent.clientY - startY);
+    };
+    const end = (): void => {
+      doc.removeEventListener('pointermove', move);
+      doc.removeEventListener('pointerup', end);
+      doc.removeEventListener('pointercancel', end);
+      panes?.removeClass('is-resizing');
+      handle.removeClass('is-dragging');
+      this.endDrag = null;
+      this.saveLayout();
+    };
+    doc.addEventListener('pointermove', move);
+    doc.addEventListener('pointerup', end);
+    doc.addEventListener('pointercancel', end);
+    panes?.addClass('is-resizing');
+    handle.addClass('is-dragging');
+    this.endDrag = end;
+  }
+
+  private resizeWithKey(id: PanelSectionId, event: KeyboardEvent): void {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    const pair = this.measurePair(id);
+    if (pair === null) return;
+    event.preventDefault();
+    this.resizePanes(pair, event.key === 'ArrowDown' ? KEY_RESIZE_PX : -KEY_RESIZE_PX);
+    this.saveLayout();
+  }
+
+  private measurePair(id: PanelSectionId): PanePair | null {
+    const partner = handlePartner(this.openSections, id);
+    if (partner === null) return null;
+    const above = this.measurePane(partner);
+    const below = this.measurePane(id);
+    if (above === null || below === null) return null;
+    return { aboveId: partner, belowId: id, above, below };
+  }
+
+  private measurePane(id: PanelSectionId): PaneMeasure | null {
+    const pane = this.panes.get(id);
+    if (pane === undefined) return null;
+    return {
+      weight: this.weights.get(id) ?? 1,
+      height: pane.section.getBoundingClientRect().height,
+      min: pane.toggle.getBoundingClientRect().height + MIN_PANE_BODY_PX,
+    };
+  }
+
+  /** Applies a resize against the measurements taken when it began, so a drag tracks the pointer exactly. */
+  private resizePanes(pair: PanePair, delta: number): void {
+    const next = resizePair(pair.above, pair.below, delta);
+    this.weights.set(pair.aboveId, next.above);
+    this.weights.set(pair.belowId, next.below);
+    this.applyWeights();
   }
 
   private refreshSignedIn(skeleton: SignedInSkeleton): void {
@@ -256,8 +353,33 @@ export class AkashicPanel extends ItemView {
       pane.toggle.setAttribute('aria-expanded', expanded);
       pane.toggle.ariaExpanded = expanded;
       setIcon(pane.chevron, open ? 'chevron-down' : 'chevron-right');
+    }
+    this.applyWeights();
+  }
+
+  private applyWeights(): void {
+    for (const [id, pane] of this.panes) {
       const weight = this.weights.get(id);
       if (weight !== undefined) pane.section.setCssProps({ '--akashic-section-weight': String(weight) });
+    }
+    for (const [id, handle] of this.handles) {
+      const partner = handlePartner(this.openSections, id);
+      handle.toggleClass('is-active', partner !== null);
+      if (partner === null) {
+        for (const name of ['role', 'aria-orientation', 'aria-label', 'aria-valuenow', 'tabindex']) {
+          handle.removeAttribute(name);
+        }
+        handle.setAttribute('aria-hidden', 'true');
+        continue;
+      }
+      const above = this.weights.get(partner) ?? 1;
+      const below = this.weights.get(id) ?? 1;
+      handle.removeAttribute('aria-hidden');
+      handle.setAttribute('role', 'separator');
+      handle.setAttribute('aria-orientation', 'horizontal');
+      handle.setAttribute('aria-label', 'Resize');
+      handle.setAttribute('aria-valuenow', String(Math.round(100 * above / (above + below))));
+      handle.setAttribute('tabindex', '0');
     }
   }
 
