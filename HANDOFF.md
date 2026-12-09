@@ -284,6 +284,22 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
+   - **0d. Panel panes + Share frame → plugin beta `0.6.0-beta.3` — BUILT on local branch `panel-sections` (not merged,
+     not pushed; merge, push, beta and device check each need the owner's approval).** Owner device check of beta.2
+     (2026-12-09): F1, F2, F4–F7 passed; F3/F8 gave two findings. G1: the Share dialog's empty right strip was Obsidian's
+     560 px `--dialog-width` frame around our 30rem content → the frame (`modalEl.akashic-share-modal`) now fits the
+     content, phones untouched. G2: panel sections keep their order (VS Code-style panes); open panes share the height by
+     weight (`flex-grow` from `--akashic-section-weight`, 200 ms transition, off under reduced motion); drag handles
+     (pointer + arrow keys, bound to the pointer that started the drag) move weight between two open panes; open set and
+     weights persist per device (`akashic-records-panel-collapsed` unchanged + new `akashic-records-panel-weights`). The
+     panel no longer rebuilds its DOM on every UI change: a signed-in skeleton persists, panes refresh in place, scroll
+     and focus (by `data-focus-key`) survive transfer ticks, collapsed bodies are `inert`. **Owner ruling:** the Share title
+     names the clicked note/folder only in 3R-2 (in 3R-1 Share grants the whole Akashic folder). Design
+     `docs/superpowers/specs/2026-12-09-panel-sections-design.md`, plan `docs/superpowers/plans/2026-12-09-panel-sections.md`;
+     executed natively; codex-astra whole-branch review → 4 Important (inert, focus, partial weights, multi-pointer), all
+     fixed RED→GREEN in `cb7fce7`. Lab proof vs beta.2 control in test-matrix §12 (driver
+     `/srv/dev/archives/akashic-obsidian-lab/drive-panes.mjs`, `DRIVER=` env on `lab-signed-in.sh`). **Next:** owner
+     approval to merge + push + `scripts/release.sh --beta 0.6.0-beta.3`, then Android + iPad rows G1, G2a–G2e (§12).
    - **0c. 3R-1 fixes → plugin beta `0.6.0-beta.2` — MERGED into `main` + PUSHED 2026-12-09 (owner approved merge,
      push and beta); BRAT `0.6.0-beta.2` tagged from this commit; owner Android+iPad rows F1–F8 (§11) owed.** The owner's 3R-1 device check (2026-12-09): "tests pass" (server evidence: R1, R5 and part of R10 evidenced;
      R2–R4 and R6–R9 left no server trace; test-matrix §10) plus 9 UX findings. Owner chose a plugin-only fix beta now; the

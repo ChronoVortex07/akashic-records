@@ -1987,11 +1987,46 @@ looked like a Make-local regression until the control build failed the same way.
 
 | Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
 |---|---|---|---|---|---|---|
-| F1 | Make a folder inside an Akashic folder local, then right-click it → `Make it an Akashic folder` (a file says `…file`) → it syncs again into the **same** folder and reaches the other device; a made-local item shows a muted `local` badge. While a Make-local delete is still unsent (offline), the entry refuses with one notice and nothing changes | skipped (owner) | not run | not run | skipped (owner) | No `POST /v2/roots`; tree ops creating the item's nodes in the existing root id; no deletes or overwrites of other nodes |
-| F2 | On the phone, the note's sync state and Share sit at the top of the note (title bar), never at the bottom | skipped (owner) | not run | not run | skipped (owner) | — (device observation) |
-| F3 | Transfers, Invitations and People collapse; collapsed ones stack at the bottom (above Storage and the account bar), open ones at the top; the choice survives a restart on that device | skipped (owner) | not run | not run | skipped (owner) | — |
-| F4 | Tap a person in the panel's People (as owner/manager) → role menu + Remove access; a change applies once and the list reloads | skipped (owner) | not run | not run | skipped (owner) | One `share.role_changed` or `share.removed` audit per change; `user_root` kick delivered |
-| F5 | The panel's Share button is an accent button | skipped (owner) | not run | not run | skipped (owner) | — |
-| F6 | On iPad the device name sits left-aligned under the account name, and the account bar is at the bottom of the panel | skipped (owner) | not run | not run | skipped (owner) | — |
-| F7 | PNG/JPEG/MP4 tags in the file list line up in one column | skipped (owner) | not run | not run | skipped (owner) | — |
-| F8 | Share dialog in the compact layout; declined invitations collapsed under `Declined · N` | skipped (owner) | not run | not run | skipped (owner) | Invite / withdraw audits as before |
+| F1 | Make a folder inside an Akashic folder local, then right-click it → `Make it an Akashic folder` (a file says `…file`) → it syncs again into the **same** folder and reaches the other device; a made-local item shows a muted `local` badge. While a Make-local delete is still unsent (offline), the entry refuses with one notice and nothing changes | skipped (owner) | pass (owner, 2026-12-09) | pass (owner, 2026-12-09) | skipped (owner) | No `POST /v2/roots`; tree ops creating the item's nodes in the existing root id; no deletes or overwrites of other nodes |
+| F2 | On the phone, the note's sync state and Share sit at the top of the note (title bar), never at the bottom | skipped (owner) | pass (owner, 2026-12-09) | pass (owner, 2026-12-09) | skipped (owner) | — (device observation) |
+| F3 | Transfers, Invitations and People collapse; collapsed ones stack at the bottom (above Storage and the account bar), open ones at the top; the choice survives a restart on that device | skipped (owner) | works; finding → G2 (0.6.0-beta.3) | works; finding → G2 (0.6.0-beta.3) | skipped (owner) | — |
+| F4 | Tap a person in the panel's People (as owner/manager) → role menu + Remove access; a change applies once and the list reloads | skipped (owner) | pass (owner, 2026-12-09) | pass (owner, 2026-12-09) | skipped (owner) | One `share.role_changed` or `share.removed` audit per change; `user_root` kick delivered |
+| F5 | The panel's Share button is an accent button | skipped (owner) | pass (owner, 2026-12-09) | pass (owner, 2026-12-09) | skipped (owner) | — |
+| F6 | On iPad the device name sits left-aligned under the account name, and the account bar is at the bottom of the panel | skipped (owner) | pass (owner, 2026-12-09) | pass (owner, 2026-12-09) | skipped (owner) | — |
+| F7 | PNG/JPEG/MP4 tags in the file list line up in one column | skipped (owner) | pass (owner, 2026-12-09) | pass (owner, 2026-12-09) | skipped (owner) | — |
+| F8 | Share dialog in the compact layout; declined invitations collapsed under `Declined · N` | skipped (owner) | works; finding → G1 (0.6.0-beta.3) | works; finding → G1 (0.6.0-beta.3) | skipped (owner) | Invite / withdraw audits as before |
+
+**Owner device check (2026-12-09, Android + iPad):** F1, F2 and F4–F7 signed off as passed. F3 and F8 worked as
+designed but gave two findings, fixed in plugin beta `0.6.0-beta.3` (§12): the Share dialog left an empty strip on its
+right (G1), and the owner wants sections to keep their place and grow into the free space instead of docking (G2). The
+owner also asked for the Share title to name the clicked file or folder; ruled for 3R-2, because in 3R-1 Share grants
+the whole Akashic folder.
+
+## 12. Panel panes and Share frame (plugin beta 0.6.0-beta.3)
+
+Plugin-only: no server, schema or gateway change (prod stays `cb5fceda7dc6`, schema 8). Design
+`docs/superpowers/specs/2026-12-09-panel-sections-design.md`, plan `docs/superpowers/plans/2026-12-09-panel-sections.md`.
+
+**Controller lab (2026-12-09):** real Obsidian 1.15.1, headless, signed in (`lab-signed-in.sh` with
+`DRIVER=drive-panes.mjs`; same setup as §11), at desktop width and with `app.emulateMobile(true)` at 390 px. The
+control is the released `0.6.0-beta.2`; the branch build is `cb7fce7` (after the final-review fixes).
+
+| Check | Control 0.6.0-beta.2 | Branch `cb7fce7` |
+|---|---|---|
+| G1 Share frame: gap left of the email box vs right of Invite | desktop 17 px vs **63 px** (frame 560 px); phone 16 / 16 | desktop **17 / 17** (frame 514 px); phone 16 / 16 (unchanged) |
+| G2 order | open sections on top, collapsed ones docked at the bottom | always Transfers, Invitations, People; with one open, headers above it stay on top and later ones sit at the bottom; nothing open → all at the top |
+| G2 animation | none | Transfers expanding from People-only: 32 → **229** px at ~100 ms → 257 px settled (desktop); 44 → 172 → 193 (phone); `transition-duration` 0.2 s, **0 s** under reduced motion |
+| G2 drag (real mouse input on a handle, 80 px) | — | weights stored per device (`{transfers: 0.69, people: 1.31}` desktop) |
+| G2 during uploads (20 × 4 MB) | — | a held drag survived **340** Transfers refreshes with 8 uploads running and still resized; a scrolled Transfers list stayed at 40 px through 222 refreshes |
+| G2 keyboard | — | Tab from a collapsed header never enters its body (`inert`) |
+| G2 short panel, all open | — | desktop 1280 × 480: all three headers visible, Storage and account pinned. Phone 390 × 480 leaves ~80 px for sections: each keeps its 44 px header, the list scrolls to the third, Storage and account pinned |
+
+| Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
+|---|---|---|---|---|---|---|
+| G1 | The Share dialog has even margins left and right (no empty strip on the right) | skipped (owner) | not run | not run | skipped (owner) | — |
+| G2a | Transfers, Invitations and People stay in that order. Opening one grows it smoothly into the free space; headers after it slide to the bottom, headers before it stay at the top | skipped (owner) | not run | not run | skipped (owner) | — |
+| G2b | With two or three open, they share the height equally; dragging the line between two open sections resizes them (touch on Android/iPad), and a second finger does not disturb the drag | skipped (owner) | not run | not run | skipped (owner) | — |
+| G2c | Open sections and their sizes survive closing and reopening Obsidian on that device | skipped (owner) | not run | not run | skipped (owner) | — |
+| G2d | While files transfer, the panel doesn't jump: a scrolled list stays put and a drag in progress continues | skipped (owner) | not run | not run | skipped (owner) | Upload/download activity in the sync and API logs during the check |
+| G2e | Each open section scrolls on its own; Storage and the account bar stay at the bottom | skipped (owner) | not run | not run | skipped (owner) | — |
+
