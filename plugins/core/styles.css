@@ -358,6 +358,19 @@
   align-items: center;
   margin-inline-end: var(--size-2-2);
 }
+.akashic-explorer-active {
+  --akashic-badge-width: 3.25rem;
+}
+.akashic-explorer-active .akashic-explorer-badge {
+  min-width: var(--akashic-badge-width);
+  justify-content: flex-end;
+  margin-inline-start: 0;
+}
+.akashic-explorer-active .nav-file-title:not(:has(> .akashic-explorer-badge))::after {
+  width: var(--akashic-badge-width);
+  flex: none;
+  content: '';
+}
 .akashic-explorer-badge,
 .akashic-explorer-actions {
   display: inline-flex;

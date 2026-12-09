@@ -116,6 +116,28 @@ function actions(): ExplorerActions {
 }
 
 describe('Akashic explorer', () => {
+  it('marks explorers active only while roots are held', () => {
+    const container = explorer(row('Physics', 'folder'));
+    const state = new TestUiState();
+    const integration = new Explorer(document, state, actions());
+
+    integration.start();
+    try {
+      expect(container.classList.contains('akashic-explorer-active')).toBe(true);
+
+      state.roots = [];
+      state.emit();
+      expect(container.classList.contains('akashic-explorer-active')).toBe(false);
+
+      state.roots = [root()];
+      state.emit();
+      expect(container.classList.contains('akashic-explorer-active')).toBe(true);
+    } finally {
+      integration.stop();
+    }
+    expect(container.classList.contains('akashic-explorer-active')).toBe(false);
+  });
+
   it('recorded local items show a muted local badge', () => {
     const local = row('Physics/Private', 'folder');
     const descendant = row('Physics/Private/Note.md');

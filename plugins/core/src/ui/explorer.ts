@@ -25,6 +25,7 @@ export interface ExplorerActions {
 const EXPLORER_SELECTOR = '.nav-files-container';
 const ROW_SELECTOR = '.nav-file-title, .nav-folder-title';
 const INJECTED_SELECTOR = '[data-akashic-explorer]';
+const ACTIVE_CLASS = 'akashic-explorer-active';
 const ITEM_CLASS = 'akashic-explorer-item';
 const ICON_CLASS = 'akashic-explorer-icon';
 const BADGE_CLASS = 'akashic-explorer-badge';
@@ -95,6 +96,9 @@ export class Explorer {
     if (body !== null && body !== undefined) {
       for (const node of body.querySelectorAll(INJECTED_SELECTOR)) node.remove();
       for (const row of body.querySelectorAll<HTMLElement>(`.${ITEM_CLASS}`)) row.classList.remove(ITEM_CLASS);
+      for (const explorer of body.querySelectorAll<HTMLElement>(EXPLORER_SELECTOR)) {
+        explorer.classList.remove(ACTIVE_CLASS);
+      }
     }
   }
 
@@ -125,6 +129,7 @@ export class Explorer {
     const body = this.document.body;
     if (body === null || body === undefined) return;
     for (const explorer of body.querySelectorAll<HTMLElement>(EXPLORER_SELECTOR)) {
+      explorer.classList.toggle(ACTIVE_CLASS, this.state.roots.length > 0);
       this.renderSummary(explorer);
       for (const row of explorer.querySelectorAll<HTMLElement>(ROW_SELECTOR)) this.decorate(row);
     }
