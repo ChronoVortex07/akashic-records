@@ -29,6 +29,144 @@ const EMPTY_PLAN: BindingPlan = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('RootActions', () => {
+  it('make Akashic again imports into the same root', async () => {
+    const f = setup();
+    await f.registry.addLocalItem(ROOT, 'Private');
+    f.order.length = 0;
+    await f.actions.includeLocalItem(ROOT, 'Private');
+    expect(f.order).toEqual(['begin:Private', 'include:Private', 'complete:Private']);
+    expect(f.api.createRoot).not.toHaveBeenCalled();
+    expect(f.prompt).not.toHaveBeenCalled();
+  });
+
+  it('make Akashic again rechecks write access', async () => {
+    const selected = record();
+    const f = setup(selected);
+    await f.registry.addLocalItem(ROOT, 'Private');
+    f.order.length = 0;
+    selected.role = 'viewer';
+    await f.actions.includeLocalItem(ROOT, 'Private');
+    expect(f.order).toEqual([]);
+    expect(await f.registry.localItems(ROOT)).toEqual(['Private']);
+  });
+
+  it.each(['begin', 'include'] as const)('include rechecks write access after %s', async (phase) => {
+    const selected = record();
+    const f = setup(selected);
+    await f.registry.addLocalItem(ROOT, 'Private');
+    if (phase === 'begin') vi.mocked(f.registry.beginInclude).mockImplementation(async () => { selected.role = 'viewer'; });
+    else f.engine.includeLocalSubtree.mockImplementation(async () => { selected.role = 'viewer'; });
+    await expect(f.actions.includeLocalItem(ROOT, 'Private')).rejects.toThrow('Write access');
+    if (phase === 'begin') expect(f.engine.includeLocalSubtree).not.toHaveBeenCalled();
+    expect(f.registry.completeInclude).not.toHaveBeenCalled();
+  });
+
+  it('resumes an interrupted include after restart', async () => {
+    const f = await realStopFixture();
+    await f.engine.rootsSettled();
+    await f.registry.addLocalItem(ROOT, 'Private');
+    await f.registry.completeLocalItem(ROOT, 'Private');
+    await f.engine.refreshPlacements();
+    await f.vault.createFolder('Projects/Private');
+    await f.vault.writeText('Projects/Private/Note.md', 'local edited bytes');
+    await f.vault.writeBinary('Projects/Private/a.bin', new Uint8Array([0, 255, 1, 128]));
+    const bytes = () => Promise.all(['Note.md', 'a.bin'].map((name) => f.vault.readBinary(`Projects/Private/${name}`)));
+    const before = await bytes();
+    const callsBefore = f.vault.calls.length;
+    vi.mocked(f.runtimeApi.applyOps).mockRejectedValue(new Error('offline'));
+    const runtime = f.engine.runtime(ROOT)!;
+    const handle = runtime.handleChange.bind(runtime);
+    vi.spyOn(runtime, 'handleChange').mockImplementationOnce(async (change) => {
+      await handle(change);
+      throw new Error('interrupted after parent');
+    });
+    await expect(f.actions.includeLocalItem(ROOT, 'Private')).rejects.toThrow('interrupted after parent');
+    expect(await runtime.store.queued()).toMatchObject([{ type: 'create', name: 'Private' }]);
+    expect(await f.registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Private', including: true }]);
+    expect(await bytes()).toEqual(before);
+    f.actions.stop();
+    await f.engine.stop();
+    f.registry.close();
+
+    const reopened = await openRegistry('stop-real-engine', f.idb);
+    const engine = new SyncEngine({ ...f.engineDeps, registry: reopened });
+    const recovered = new RootActions({ engine, registry: reopened, api: f.api, prompt: f.prompt,
+      coordinator: new RootActionCoordinator(), clock: new FakeClock() });
+    try {
+      await engine.startAll();
+      const include = vi.spyOn(engine, 'includeLocalSubtree');
+      await recovered.retryPending();
+      expect(include).toHaveBeenCalledWith(ROOT, 'Private');
+      expect(await reopened.pendingLocalItems()).toEqual([]);
+      expect(await reopened.localItems(ROOT)).toEqual([]);
+      expect((await engine.runtime(ROOT)!.store.queued()).filter(({ type }) => type === 'create').map(({ name }) => name).sort())
+        .toEqual(['Note.md', 'Private', 'a.bin']);
+      expect(await bytes()).toEqual(before);
+      expect(f.vault.calls.slice(callsBefore).filter((call) => 'path' in call && call.path.startsWith('Projects/Private')
+        && ['trash', 'writeText', 'writeBinary', 'deleteFile', 'processText'].includes(call.method))).toEqual([]);
+    } finally {
+      recovered.stop();
+      await engine.stop();
+      f.otherStore.close();
+      reopened.close();
+    }
+  });
+
+  it.each(['include', 'make-local'] as const)('serializes make local and include when %s starts first', async (first) => {
+    const registry = await openRegistry('include-race', new IDBFactory());
+    await registry.putRoot(record());
+    if (first === 'include') {
+      await registry.addLocalItem(ROOT, 'Private');
+      await registry.completeLocalItem(ROOT, 'Private');
+    }
+    const f = setup(record(), registry);
+    f.prompt.mockResolvedValue('make-local');
+    const entered = deferred<void>();
+    const gate = deferred<void>();
+    if (first === 'include') f.engine.includeLocalSubtree.mockImplementationOnce(async () => { entered.resolve(); await gate.promise; });
+    else f.engine.prepareLocalSubtree.mockImplementationOnce(async () => { entered.resolve(); await gate.promise; });
+    const earlier = first === 'include' ? f.actions.includeLocalItem(ROOT, 'Private') : f.actions.makeLocal(ROOT, 'Private');
+    await entered.promise;
+    const later = first === 'include' ? f.actions.makeLocal(ROOT, 'Private') : f.actions.includeLocalItem(ROOT, 'Private');
+    await Promise.resolve();
+    await Promise.resolve();
+    if (first === 'include') expect(f.engine.prepareLocalSubtree).not.toHaveBeenCalled();
+    else expect(f.engine.includeLocalSubtree).not.toHaveBeenCalled();
+    gate.resolve();
+    await Promise.all([earlier, later]);
+    expect(await registry.pendingLocalItems()).toEqual([]);
+    expect(await registry.localItems(ROOT)).toEqual(first === 'include' ? ['Private'] : []);
+    expect(f.engine.includeLocalSubtree).toHaveBeenCalledTimes(1);
+    registry.close();
+  });
+
+  it.each(['file', 'top'] as const)('include refuses a %s root target', async (target) => {
+    const f = setup({ ...record(), kind: target === 'file' ? 'file' : 'folder' });
+    await expect(f.actions.includeLocalItem(ROOT, target === 'file' ? 'Private' : '')).rejects.toThrow();
+    expect(f.registry.beginInclude).not.toHaveBeenCalled();
+    expect(f.engine.includeLocalSubtree).not.toHaveBeenCalled();
+  });
+
+  it('retries an include automatically after the root becomes available', async () => {
+    const registry = await openRegistry('include-retry', new IDBFactory());
+    await registry.putRoot(record());
+    await registry.addLocalItem(ROOT, 'Private');
+    await registry.completeLocalItem(ROOT, 'Private');
+    const f = setup(record(), registry);
+    const clock = new FakeClock();
+    const actions = new RootActions({ ...f, clock });
+    actions.start();
+    await actions.retryPending();
+    f.engine.includeLocalSubtree.mockRejectedValueOnce(new Error('Root is not running'));
+    try {
+      await expect(actions.includeLocalItem(ROOT, 'Private')).rejects.toThrow('Root is not running');
+      expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT, rel: 'Private', including: true }]);
+      clock.advance(1_000);
+      await vi.waitFor(async () => expect(await registry.pendingLocalItems()).toEqual([]));
+      expect(f.engine.includeLocalSubtree).toHaveBeenCalledTimes(2);
+    } finally { actions.stop(); registry.close(); }
+  });
+
   it('P3c F18rr keeps preparation pending when deferred work cannot drain', async () => {
     const f = await realStopFixture(true);
     try {
@@ -884,8 +1022,14 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     setAutoAdd: vi.fn(async () => undefined),
     pendingLocalItems: vi.fn(async () => []),
     completeLocalItem: vi.fn(async () => undefined),
+    beginInclude: vi.fn(async (rootId, rel) => {
+      localItems.set(rootId, (localItems.get(rootId) ?? []).filter((item) => item !== rel));
+      order.push(`begin:${rel}`);
+    }),
+    completeInclude: vi.fn(async (_rootId, rel) => { order.push(`complete:${rel}`); }),
     localPaths: vi.fn(async () => []),
     reserveLocalPath: vi.fn(async () => undefined),
+    releaseLocalPath: vi.fn(async () => undefined),
     rebasePaths: vi.fn(async () => undefined),
     deferredVaultChanges: vi.fn(async () => []),
     deferVaultChanges: vi.fn(async () => undefined),
@@ -909,6 +1053,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     }),
     placeholderCount: vi.fn(() => 0),
     prepareLocalSubtree: vi.fn(async () => undefined),
+    includeLocalSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`include:${rel}`); }),
     commitLocalSubtree: vi.fn(async (rootId: string, rel: string, preparing: boolean) => {
       if (preparing) await registry.addLocalItem(rootId, rel);
       await engine.refreshPlacements();

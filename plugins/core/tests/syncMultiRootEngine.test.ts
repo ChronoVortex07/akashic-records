@@ -52,6 +52,85 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it('includeLocalSubtree queues creates parent-first and skips tracked paths', async () => {
+    const f = await twoRootFixture();
+    await f.registry.addLocalItem(ROOT_A, 'Private');
+    await f.registry.completeLocalItem(ROOT_A, 'Private');
+    await f.vault.createFolder('A/Private');
+    await f.vault.createFolder('A/Private/Deep');
+    await f.vault.createFolder('A/Private/Z');
+    await f.vault.writeText('A/Private/Deep/Note.md', 'private bytes');
+    await f.vault.writeText('A/Private/Tracked.md', 'tracked');
+    await f.engine.startAll();
+    await f.vault.writeText('A/PrivateElsewhere.md', 'outside');
+    expect(f.engine.localItemForPath('A/private')).toEqual({ rootId: ROOT_A, rel: 'Private' });
+    expect(f.engine.localItemForPath('A/Private/Deep')).toBeNull();
+    const runtime = f.engine.runtime(ROOT_A)!;
+    vi.spyOn(runtime, 'nodeIdForPath').mockImplementation(async (path) => path === 'Private/Tracked.md' ? NOTE_KEEP : null);
+    const entered = deferred<void>();
+    const gate = deferred<void>();
+    const changes = vi.spyOn(runtime, 'handleChange').mockImplementation(async (change) => {
+      expect(f.engine.rootForPath(`A/${change.path}`)).toBe(runtime);
+      if (change.path === 'Private/Deep/Note.md') { entered.resolve(); await gate.promise; }
+    });
+    await f.registry.beginInclude(ROOT_A, 'Private');
+    let finished = false;
+    const including = f.engine.includeLocalSubtree(ROOT_A, 'Private').then(() => { finished = true; });
+    await entered.promise;
+    await delay(10);
+    expect(finished).toBe(false);
+    expect(changes.mock.calls.map(([change]) => change)).toEqual([
+      { type: 'create', path: 'Private', kind: 'folder' },
+      { type: 'create', path: 'Private/Deep', kind: 'folder' },
+      { type: 'create', path: 'Private/Z', kind: 'folder' },
+      { type: 'create', path: 'Private/Deep/Note.md', kind: 'file' },
+    ]);
+    gate.resolve();
+    await including;
+    expect(f.engine.localItemForPath('A/Private')).toBeNull();
+    expect(await f.vault.readText('A/Private/Deep/Note.md')).toBe('private bytes');
+  });
+
+  it('includeLocalSubtree keeps its record when the root is not running', async () => {
+    const f = await twoRootFixture();
+    await f.registry.addLocalItem(ROOT_A, 'Private');
+    await f.registry.beginInclude(ROOT_A, 'Private');
+    await expect(f.engine.includeLocalSubtree(ROOT_A, 'Private')).rejects.toThrow();
+    expect(await f.registry.pendingLocalItems()).toContainEqual({ rootId: ROOT_A, rel: 'Private', including: true });
+  });
+
+  it('includeLocalSubtree is a no-op for a missing item', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.registry.addLocalItem(ROOT_A, 'Missing');
+    await f.registry.completeLocalItem(ROOT_A, 'Missing');
+    const changes = vi.spyOn(f.engine.runtime(ROOT_A)!, 'handleChange');
+    const { actions } = actionFixture(f, async () => null);
+    await actions.includeLocalItem(ROOT_A, 'Missing');
+    expect(changes).not.toHaveBeenCalled();
+    expect(await f.registry.localItems(ROOT_A)).toEqual([]);
+    expect(await f.registry.pendingLocalItems()).toEqual([]);
+    actions.stop();
+  });
+
+  it.each(['role', 'placement', 'retired'] as const)('include stops before creates when %s changes during the walk', async (change) => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.vault.createFolder('A/Private');
+    const runtime = f.engine.runtime(ROOT_A)!;
+    const changes = vi.spyOn(runtime, 'handleChange');
+    const list = f.vault.list.bind(f.vault);
+    vi.spyOn(f.vault, 'list').mockImplementationOnce(async () => {
+      const entries = await list();
+      if (change === 'role') runtime.roleGate!.setRole('viewer');
+      else if (change === 'placement') await f.engine.updatePlacement(ROOT_A, 'Moved');
+      else await f.engine.retire();
+      return entries;
+    });
+    await expect(f.engine.includeLocalSubtree(ROOT_A, 'Private')).rejects.toThrow();
+    expect(changes).not.toHaveBeenCalled();
+  });
+
   it.each(['people', 'capabilities'] as const)('P3b F21r retiring Add during runtime %s opens no sockets', async (step) => {
     const f = await twoRootFixture();
     const gate = deferred<void>();

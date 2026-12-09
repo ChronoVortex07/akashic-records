@@ -49,6 +49,7 @@ export interface PendingLocalItem {
   rootId: string;
   rel: string;
   preparing?: boolean;
+  including?: true;
 }
 
 export interface DeferredVaultChange {
@@ -86,9 +87,12 @@ export interface Registry {
   addLocalItem(rootId: string, rel: string): Promise<void>;
   pendingLocalItems(): Promise<PendingLocalItem[]>;
   completeLocalItem(rootId: string, rel: string): Promise<void>;
+  beginInclude(rootId: string, rel: string): Promise<void>;
+  completeInclude(rootId: string, rel: string): Promise<void>;
   /** Unscoped vault reservations survive root removal and account/service switches. */
   localPaths(): Promise<string[]>;
   reserveLocalPath(path: string): Promise<void>;
+  releaseLocalPath(path: string): Promise<void>;
   /** Protects moved local paths durably before publishing the moved placements. */
   rebasePaths(from: string, to: string, updated?: RootRecord): Promise<void>;
   deferredVaultChanges(): Promise<DeferredVaultChange[]>;
@@ -110,6 +114,7 @@ interface LocalItemRecord {
   rel: string;
   pendingDelete?: boolean;
   preparing?: boolean;
+  including?: true;
 }
 
 interface DownloadModeRecord {
@@ -186,7 +191,8 @@ class IndexedDbRegistry implements Registry {
     const stored = await requestResult(transaction.objectStore(LOCAL_ITEMS).index(ROOT_ID).getAll(rootId));
     await transactionDone(transaction);
     if (!Array.isArray(stored) || !stored.every(isLocalItemRecord)) throw new Error('Invalid local item records');
-    return stored.filter(({ preparing }) => !preparing).map(({ rel }) => rel).sort((left, right) => left.localeCompare(right));
+    return stored.filter(({ preparing, including }) => !preparing && !including)
+      .map(({ rel }) => rel).sort((left, right) => left.localeCompare(right));
   }
 
   async prepareLocalItem(rootId: string, rel: string): Promise<void> {
@@ -203,6 +209,14 @@ class IndexedDbRegistry implements Registry {
 
   async addLocalItem(rootId: string, rel: string): Promise<void> {
     assertRootId(rootId);
+    const key = `${rootId}:${pathKey(rel)}`;
+    const reading = this.database.transaction(LOCAL_ITEMS, 'readonly');
+    const existing = await requestResult(reading.objectStore(LOCAL_ITEMS).get(key));
+    await transactionDone(reading);
+    if (existing !== undefined) {
+      if (!isLocalItemRecord(existing)) throw new Error('Invalid local item record');
+      if (existing.including) return;
+    }
     const root = (await this.roots()).find((candidate) => candidate.rootId === rootId);
     if (root === undefined) throw new Error('Root is not held on this device');
     await this.reserveLocalPath(root.kind === 'file' ? root.path : joinPath(root.path, rel));
@@ -213,7 +227,7 @@ class IndexedDbRegistry implements Registry {
     if (current === undefined) store.add(record);
     else {
       if (!isLocalItemRecord(current)) throw new Error('Invalid local item record');
-      store.put({ ...current, preparing: false, pendingDelete: true });
+      if (!current.including) store.put({ ...current, preparing: false, pendingDelete: true });
     }
     await transactionDone(transaction);
   }
@@ -223,8 +237,9 @@ class IndexedDbRegistry implements Registry {
     const stored = await requestResult(transaction.objectStore(LOCAL_ITEMS).getAll());
     await transactionDone(transaction);
     if (!Array.isArray(stored) || !stored.every(isLocalItemRecord)) throw new Error('Invalid local item records');
-    return stored.filter(({ pendingDelete, preparing }) => pendingDelete === true || preparing === true)
-      .map(({ rootId, rel, preparing }) => ({ rootId, rel, ...(preparing ? { preparing: true } : {}) }))
+    return stored.filter(({ pendingDelete, preparing, including }) => pendingDelete === true || preparing === true || including === true)
+      .map(({ rootId, rel, preparing, including }) => ({ rootId, rel,
+        ...(including ? { including: true as const } : preparing ? { preparing: true } : {}) }))
       .sort((left, right) => left.rootId.localeCompare(right.rootId) || left.rel.localeCompare(right.rel));
   }
 
@@ -243,6 +258,42 @@ class IndexedDbRegistry implements Registry {
 
   async localPaths(): Promise<string[]> {
     return localPathsValue(await this.readMeta(LOCAL_PATHS, this.vaultDatabase));
+  }
+
+  async beginInclude(rootId: string, rel: string): Promise<void> {
+    assertRootId(rootId);
+    assertLocalPath(rel);
+    const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, META], 'readwrite');
+    const done = transactionDone(transaction);
+    const root = await requestResult(transaction.objectStore(ROOTS).get(rootId));
+    if (!isRootRecord(root) || root.kind !== 'folder' || rel === '') {
+      await done;
+      throw new Error('Include requires an item below a folder root');
+    }
+    const store = transaction.objectStore(LOCAL_ITEMS);
+    const current = await requestResult(store.get(`${rootId}:${pathKey(rel)}`));
+    if (current === undefined) { await done; return; }
+    if (!isLocalItemRecord(current)) { await done; throw new Error('Invalid local item record'); }
+    const path = joinPath(root.path, current.rel);
+    store.put({ key: current.key, rootId, rel: current.rel, including: true } satisfies LocalItemRecord);
+    if (this.vaultDatabase === this.database) await releaseLocalPathIn(transaction.objectStore(META), path);
+    await done;
+    // With separate databases, commit the recovery intent first. A crash before
+    // release leaves the reservation intact; retrying beginInclude releases it.
+    if (this.vaultDatabase !== this.database) await this.releaseLocalPath(path);
+  }
+
+  async completeInclude(rootId: string, rel: string): Promise<void> {
+    assertRootId(rootId);
+    const transaction = this.database.transaction(LOCAL_ITEMS, 'readwrite');
+    const store = transaction.objectStore(LOCAL_ITEMS);
+    const key = `${rootId}:${pathKey(rel)}`;
+    const current = await requestResult(store.get(key));
+    if (current !== undefined) {
+      if (!isLocalItemRecord(current)) throw new Error('Invalid local item record');
+      if (current.including) store.delete(key);
+    }
+    await transactionDone(transaction);
   }
 
   async deferredVaultChanges(): Promise<DeferredVaultChange[]> {
@@ -276,6 +327,13 @@ class IndexedDbRegistry implements Registry {
     assertLocalPath(path);
     const transaction = this.vaultDatabase.transaction(META, 'readwrite');
     await reserveLocalPathIn(transaction.objectStore(META), path);
+    await transactionDone(transaction);
+  }
+
+  async releaseLocalPath(path: string): Promise<void> {
+    assertLocalPath(path);
+    const transaction = this.vaultDatabase.transaction(META, 'readwrite');
+    await releaseLocalPathIn(transaction.objectStore(META), path);
     await transactionDone(transaction);
   }
 
@@ -672,6 +730,12 @@ async function reserveLocalPathIn(store: IDBObjectStore, path: string): Promise<
   store.put({ key: LOCAL_PATHS, value: paths });
 }
 
+async function releaseLocalPathIn(store: IDBObjectStore, path: string): Promise<void> {
+  const current = await requestResult(store.get(LOCAL_PATHS)) as MetaRecord | undefined;
+  const paths = localPathsValue(current?.value).filter((item) => pathKey(item) !== pathKey(path));
+  store.put({ key: LOCAL_PATHS, value: paths });
+}
+
 function localPathsValue(value: unknown): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || !value.every((path): path is string => typeof path === 'string')) {
@@ -738,7 +802,8 @@ function isLocalItemRecord(value: unknown): value is LocalItemRecord {
   return isObject(value) && typeof value.key === 'string' && isId(value.rootId) &&
     typeof value.rel === 'string' &&
     (value.pendingDelete === undefined || typeof value.pendingDelete === 'boolean') &&
-    (value.preparing === undefined || typeof value.preparing === 'boolean');
+    (value.preparing === undefined || typeof value.preparing === 'boolean') &&
+    (value.including === undefined || value.including === true);
 }
 
 function isPendingPlacement(value: unknown): value is PendingPlacement {

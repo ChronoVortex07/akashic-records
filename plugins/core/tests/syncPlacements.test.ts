@@ -30,6 +30,15 @@ function root(
 }
 
 describe('placement index', () => {
+  it('localItemAt matches only the recorded item', () => {
+    const index = new PlacementIndex([root(FIRST, 'Physics')], new Map([[FIRST, ['Private']]]), '.obsidian');
+    expect(index.localItemAt('Physics/Private')).toEqual({ rootId: FIRST, rel: 'Private' });
+    expect(index.localItemAt('Physics/private')).toEqual({ rootId: FIRST, rel: 'Private' });
+    expect(index.localItemAt('Physics/Private/a.md')).toBeNull();
+    expect(index.localItemAt('Physics/Other')).toBeNull();
+    expect(index.localItemAt('Physics')).toBeNull();
+  });
+
   it('resolve picks the innermost placement', () => {
     const index = new PlacementIndex([
       root(FIRST, ''),

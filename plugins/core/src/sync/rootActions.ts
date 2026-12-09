@@ -6,6 +6,7 @@ import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse, InvitationsResponse } from './contract';
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
+import { pathKey } from './paths';
 import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
@@ -27,6 +28,7 @@ export interface RootActionEngine {
   refreshPlacements(): Promise<void>;
   prepareLocalSubtree(rootId: string, rel: string): Promise<void>;
   commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean>;
+  includeLocalSubtree(rootId: string, rel: string): Promise<void>;
   forgetSubtree(rootId: string, rel: string): Promise<void>;
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
@@ -195,9 +197,43 @@ export class RootActions {
     this.checkActive();
     if (this.requiredRoot(rootId).role === 'viewer') return;
 
-    await this.registry.prepareLocalItem(rootId, rel);
-    try { await this.finishLocalItem(rootId, rel, true); }
+    try {
+      await this.queueLocalJob(rootId, rel, async () => {
+        this.checkLocalWrite(rootId);
+        const pending = (await this.registry.pendingLocalItems()).find((item) =>
+          item.rootId === rootId && pathKey(item.rel) === pathKey(rel));
+        this.checkLocalWrite(rootId);
+        if (pending?.including) await this.commitInclude(rootId, pending.rel);
+        this.checkLocalWrite(rootId);
+        await this.registry.prepareLocalItem(rootId, rel);
+        this.checkLocalWrite(rootId);
+        await this.commitLocalItem(rootId, rel, true);
+      });
+    }
     catch (error) { this.scheduleRetry(); throw error; }
+  }
+
+  async includeLocalItem(rootId: string, rel: string): Promise<void> {
+    this.checkActive();
+    const root = this.requiredRoot(rootId);
+    if (root.kind !== 'folder' || rel === '') throw new Error('Include requires an item below a folder root');
+    if (root.role === 'viewer') return;
+    try {
+      await this.queueLocalJob(rootId, rel, async () => {
+        this.checkLocalWrite(rootId);
+        const pending = (await this.registry.pendingLocalItems()).find((item) =>
+          item.rootId === rootId && pathKey(item.rel) === pathKey(rel));
+        this.checkLocalWrite(rootId);
+        if (pending !== undefined && !pending.including) {
+          await this.commitLocalItem(rootId, pending.rel, pending.preparing === true);
+          this.checkLocalWrite(rootId);
+        }
+        const items = await this.registry.localItems(rootId);
+        this.checkLocalWrite(rootId);
+        const item = pending?.including ? pending.rel : items.find((item) => pathKey(item) === pathKey(rel));
+        if (item !== undefined) await this.commitInclude(rootId, item);
+      });
+    } catch (error) { this.scheduleRetry(); throw error; }
   }
 
   async onTopDeleted(rootId: string): Promise<'left' | 'kept'> {
@@ -342,9 +378,10 @@ export class RootActions {
   private async runPending(): Promise<void> {
     this.checkActive();
     let unresolved = false;
-    for (const { rootId, rel, preparing } of await this.registry.pendingLocalItems()) {
+    for (const { rootId, rel } of await this.registry.pendingLocalItems()) {
+      this.checkActive();
       if (this.engine.rootRecord(rootId) === null) { unresolved = true; continue; }
-      await this.finishLocalItem(rootId, rel, preparing === true);
+      await this.finishLocalItem(rootId, rel);
     }
     // Discovery retains only root IDs. Pending values can change while earlier roots await I/O.
     const rootIds = (await this.registry.roots()).map(({ rootId }) => rootId);
@@ -355,14 +392,41 @@ export class RootActions {
     if (unresolved) this.scheduleRetry();
   }
 
-  private async finishLocalItem(rootId: string, rel: string, preparing: boolean): Promise<void> {
-    const key = `${rootId}:${rel}`;
-    const existing = this.localJobs.get(key);
-    if (existing !== undefined) return existing;
-    const pending = this.commitLocalItem(rootId, rel, preparing);
+  private async queueLocalJob(rootId: string, rel: string, action: () => Promise<void>): Promise<void> {
+    const key = `${rootId}:${pathKey(rel)}`;
+    const previous = this.localJobs.get(key) ?? Promise.resolve();
+    const pending = previous.catch(() => undefined).then(action);
     this.localJobs.set(key, pending);
     try { await pending; }
-    finally { this.localJobs.delete(key); }
+    finally { if (this.localJobs.get(key) === pending) this.localJobs.delete(key); }
+  }
+
+  private finishLocalItem(rootId: string, rel: string): Promise<void> {
+    return this.queueLocalJob(rootId, rel, async () => {
+      this.checkLocalWrite(rootId);
+      // A queued opposite action may have completed since retry discovery.
+      const pending = (await this.registry.pendingLocalItems()).find((item) =>
+        item.rootId === rootId && pathKey(item.rel) === pathKey(rel));
+      this.checkLocalWrite(rootId);
+      if (pending?.including) await this.commitInclude(rootId, pending.rel);
+      else if (pending !== undefined) await this.commitLocalItem(rootId, pending.rel, pending.preparing === true);
+    });
+  }
+
+  private checkLocalWrite(rootId: string): void {
+    this.checkActive();
+    if (this.requiredRoot(rootId).role === 'viewer') throw new Error('Write access is required');
+  }
+
+  private async commitInclude(rootId: string, rel: string): Promise<void> {
+    this.checkLocalWrite(rootId);
+    if (this.requiredRoot(rootId).kind !== 'folder' || rel === '') throw new Error('Include requires an item below a folder root');
+    await this.registry.beginInclude(rootId, rel);
+    this.checkLocalWrite(rootId);
+    await this.engine.includeLocalSubtree(rootId, rel);
+    this.checkLocalWrite(rootId);
+    await this.registry.completeInclude(rootId, rel);
+    this.checkLocalWrite(rootId);
   }
 
   private async commitLocalItem(rootId: string, rel: string, preparing: boolean): Promise<void> {

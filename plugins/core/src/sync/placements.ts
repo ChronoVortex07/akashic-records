@@ -73,6 +73,20 @@ export class PlacementIndex {
     return null;
   }
 
+  localItemAt(vaultPath: string): ResolvedPlacement | null {
+    if (isAlwaysLocal(vaultPath, this.configDir)) return null;
+    const parts = pathParts(vaultPath, false);
+    if (parts === null) return null;
+    for (const placement of this.byDepth) {
+      if (!hasPrefix(parts, placement.parts)) continue;
+      if (placement.record.kind !== 'folder') return null;
+      const item = placement.localItems.find((rel) => rel.length > 0 &&
+        pathKey([...placement.parts, ...rel].join('/')) === pathKey(vaultPath));
+      return item === undefined ? null : { rootId: placement.record.rootId, rel: item.join('/') };
+    }
+    return null;
+  }
+
   toVault(rootId: string, rel: string): string {
     const placement = this.byRootId.get(rootId);
     if (placement === undefined) throw new Error(`Unknown root id: ${rootId}`);

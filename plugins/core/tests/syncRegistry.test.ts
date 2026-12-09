@@ -149,6 +149,70 @@ async function putRawRoot(idb: IDBFactory, record: RootRecord): Promise<void> {
 }
 
 describe('sync registry', () => {
+  it.each([false, true])('begin include un-excludes and releases the reservation (scoped=%s)', async (scoped) => {
+    const idb = new IDBFactory();
+    const scope = scoped ? { serviceUrl: binding.serviceUrl, userId: binding.userId } : undefined;
+    const registry = await openRegistry(INSTALL_ID, idb, scope);
+    await registry.putRoot(root);
+    await registry.addLocalItem(ROOT_ID, 'Private');
+    await registry.completeLocalItem(ROOT_ID, 'Private');
+    await registry.reserveLocalPath('Projects/Private/Nested');
+    await registry.reserveLocalPath('Projects/PrivateOther');
+
+    await registry.beginInclude(ROOT_ID, 'private');
+
+    expect(await registry.localItems(ROOT_ID)).toEqual([]);
+    expect(await registry.localPaths()).toEqual(['Projects/Private/Nested', 'Projects/PrivateOther']);
+    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
+    // A stale Make-local retry cannot turn an include back into a delete or re-reserve it.
+    await registry.prepareLocalItem(ROOT_ID, 'Private');
+    await registry.addLocalItem(ROOT_ID, 'Private');
+    await registry.completeLocalItem(ROOT_ID, 'Private');
+    expect(await registry.localItems(ROOT_ID)).toEqual([]);
+    expect(await registry.localPaths()).not.toContain('Projects/Private');
+    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
+    registry.close();
+
+    const reopened = await openRegistry(INSTALL_ID, idb, scope);
+    expect(await reopened.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
+    await reopened.beginInclude(ROOT_ID, 'Private');
+    await reopened.completeInclude(ROOT_ID, 'Private');
+    expect(await reopened.pendingLocalItems()).toEqual([]);
+    expect(await reopened.localItems(ROOT_ID)).toEqual([]);
+    reopened.close();
+  });
+
+  it('a cross-database include records its intent before releasing the reservation', async () => {
+    const idb = new IDBFactory();
+    const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };
+    const registry = await openRegistry(INSTALL_ID, idb, scope);
+    await registry.putRoot(root);
+    await registry.addLocalItem(ROOT_ID, 'Private');
+    await registry.completeLocalItem(ROOT_ID, 'Private');
+    vi.spyOn(registry, 'releaseLocalPath').mockRejectedValueOnce(new Error('interrupted'));
+    await expect(registry.beginInclude(ROOT_ID, 'Private')).rejects.toThrow('interrupted');
+    expect(await registry.pendingLocalItems()).toEqual([{ rootId: ROOT_ID, rel: 'Private', including: true }]);
+    expect(await registry.localPaths()).toContain('Projects/Private');
+    registry.close();
+
+    const reopened = await openRegistry(INSTALL_ID, idb, scope);
+    await reopened.beginInclude(ROOT_ID, 'Private');
+    expect(await reopened.localPaths()).toEqual([]);
+    await reopened.completeInclude(ROOT_ID, 'Private');
+    expect(await reopened.pendingLocalItems()).toEqual([]);
+    reopened.close();
+  });
+
+  it('releaseLocalPath releases only the exact case-folded reservation', async () => {
+    const registry = await openRegistry(INSTALL_ID, new IDBFactory());
+    for (const path of ['Projects', 'Projects/Private', 'Projects/Private/Nested', 'Projects/PrivateOther']) {
+      await registry.reserveLocalPath(path);
+    }
+    await registry.releaseLocalPath('projects/PRIVATE');
+    expect(await registry.localPaths()).toEqual(['Projects', 'Projects/Private/Nested', 'Projects/PrivateOther']);
+    registry.close();
+  });
+
   it('P2c F17r publishes reservations to already-open scopes before deleting or moving boundaries', async () => {
     const idb = new IDBFactory();
     const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };

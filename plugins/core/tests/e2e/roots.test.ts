@@ -186,6 +186,56 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     expect(await fixture.b.vault.stat(path)).toBeNull();
   }, TEST_TIMEOUT);
 
+  it('make Akashic again on A brings the item back to B', async () => {
+    const fixture = await createFixture();
+    const root = await makeAkashic(fixture, ROOT_NAME, PRIVATE_NOTE, 'AR_PRIVATE_NOTE_TEXT_f082');
+    const path = `${ROOT_NAME}/${PRIVATE_NOTE}`;
+    await waitForRootFile(fixture.b, root.rootId, path, 'AR_PRIVATE_NOTE_TEXT_f082');
+    await fixture.a.actions!.makeLocal(root.rootId, PRIVATE_FOLDER);
+    await waitFor(async () => await fixture.b.vault.stat(path) === null, 'make-local item remained on device B');
+    await fixture.a.vault.writeText(path, 'AR_PRIVATE_NOTE_EDIT_0193');
+    fixture.a.vault.emit({ type: 'modify', path, kind: 'file' });
+    await engineChanges(fixture.a);
+
+    await fixture.a.actions!.includeLocalItem(root.rootId, PRIVATE_FOLDER);
+
+    await waitForRootFile(fixture.b, root.rootId, path, 'AR_PRIVATE_NOTE_EDIT_0193');
+    expect(await fixture.a.vault.readText(path)).toBe('AR_PRIVATE_NOTE_EDIT_0193');
+    expect(await fixture.a.registry.localItems(root.rootId)).toEqual([]);
+    expect(await fixture.a.registry.pendingLocalItems()).toEqual([]);
+  }, TEST_TIMEOUT);
+
+  it('make Akashic again keeps both when the name was taken', async () => {
+    const fixture = await createFixture();
+    const root = await makeAkashic(fixture, ROOT_NAME, PRIVATE_NOTE, 'AR_PRIVATE_NOTE_TEXT_f082');
+    const path = `${ROOT_NAME}/${PRIVATE_NOTE}`;
+    await waitForRootFile(fixture.b, root.rootId, path, 'AR_PRIVATE_NOTE_TEXT_f082');
+    await fixture.a.actions!.makeLocal(root.rootId, PRIVATE_FOLDER);
+    await waitFor(async () => await fixture.b.vault.stat(path) === null, 'make-local item remained on device B');
+    await fixture.a.vault.writeText(path, 'AR_PRIVATE_NOTE_EDIT_0193');
+    fixture.a.vault.emit({ type: 'modify', path, kind: 'file' });
+    await engineChanges(fixture.a);
+    await fixture.b.vault.createFolder(`${ROOT_NAME}/${PRIVATE_FOLDER}`);
+    fixture.b.vault.emit({ type: 'create', path: `${ROOT_NAME}/${PRIVATE_FOLDER}`, kind: 'folder' });
+    await fixture.b.vault.writeText(path, 'AR_PRIVATE_NOTE_TEXT_f082');
+    fixture.b.vault.emit({ type: 'create', path, kind: 'file' });
+    await waitFor(async () => (await deviceB.api.getTree(root.rootId)).nodes
+      .some(({ name }) => name === 'ARPrivateNote-780a.md'), 'replacement note was not created');
+
+    await fixture.a.actions!.includeLocalItem(root.rootId, PRIVATE_FOLDER);
+
+    for (const runtime of [fixture.a, fixture.b]) {
+      const texts = async () => Promise.all((await runtime.vault.list())
+        .filter((entry) => entry.kind === 'file' && entry.path.startsWith(`${ROOT_NAME}/`))
+        .map((entry) => runtime.vault.readText(entry.path)));
+      await waitFor(async () => {
+        const contents = await texts();
+        return contents.includes('AR_PRIVATE_NOTE_EDIT_0193') && contents.includes('AR_PRIVATE_NOTE_TEXT_f082');
+      }, 'include did not preserve both notes');
+      expect((await texts()).sort()).toEqual(['AR_PRIVATE_NOTE_EDIT_0193', 'AR_PRIVATE_NOTE_TEXT_f082']);
+    }
+  }, TEST_TIMEOUT);
+
   it('stop syncing on A leaves B syncing', async () => {
     const fixture = await createFixture();
     const root = await makeAkashic(fixture, ROOT_NAME, NOTE_NAME, NOTE_TEXT);

@@ -451,6 +451,42 @@ export class SyncEngine {
     });
   }
 
+  async includeLocalSubtree(rootId: string, rel: string): Promise<void> {
+    this.checkActive();
+    const held = this.held.get(rootId);
+    if (held === undefined || !held.runtime.canHandleChanges()) throw new Error('Root is not running');
+    const { record, runtime } = held;
+    if (record.kind !== 'folder' || rel === '') throw new Error('Include requires an item below a folder root');
+    const checkCurrent = (): void => {
+      this.checkActive();
+      const current = this.held.get(rootId);
+      if (current !== held || current.record.path !== record.path || !runtime.canHandleChanges()) {
+        throw new Error('Root context changed');
+      }
+      if (current.record.role === 'viewer' || runtime.roleGate?.role() === 'viewer') throw new Error('Write access is required');
+    };
+    checkCurrent();
+    await this.refreshPlacements();
+    checkCurrent();
+    const path = this.index.toVault(rootId, rel);
+    if (this.index.resolve(path)?.rootId !== rootId) throw new Error('Item is still local');
+    const adapter = new PlacedRootAdapter(this.adapter, record, this.index);
+    const key = pathKey(rel);
+    const depth = rel.split('/').length;
+    const entries = (await adapter.list()).filter((entry) =>
+      pathKey(entry.path.split('/').slice(0, depth).join('/')) === key)
+      .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+    checkCurrent();
+    if (!entries.some((entry) => pathKey(entry.path) === key)) return;
+    for (const entry of entries) {
+      const tracked = await runtime.nodeIdForPath(entry.path);
+      checkCurrent();
+      if (tracked !== null) continue;
+      await runtime.handleChange({ type: 'create', path: entry.path, kind: entry.kind });
+      checkCurrent();
+    }
+  }
+
   async restoreRoot(rootId: string): Promise<void> {
     const runtime = this.held.get(rootId)?.runtime;
     if (runtime === undefined) throw new Error('Root is not running');
@@ -586,6 +622,10 @@ export class SyncEngine {
   rootForPath(vaultPath: string): RootRuntime | null {
     const resolved = this.index.resolve(vaultPath);
     return resolved === null ? null : this.runtime(resolved.rootId);
+  }
+
+  localItemForPath(vaultPath: string): { rootId: string; rel: string } | null {
+    return this.index.localItemAt(vaultPath);
   }
 
   status(): EngineStatus {

@@ -443,6 +443,7 @@ describe('plugin account wiring', () => {
       rollbackRootSetup: vi.fn(),
       placeholderCount: () => 0,
       refreshPlacements: vi.fn(),
+      includeLocalSubtree: vi.fn(),
       forgetSubtree: vi.fn(),
       restoreRoot: vi.fn(),
       updatePlacement: vi.fn(),
