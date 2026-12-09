@@ -1,6 +1,6 @@
 # Design: panel sections and Share dialog width for plugin beta 0.6.0-beta.3
 
-Status: **DRAFT, awaiting owner approval** (2026-12-09). It follows `docs/superpowers/specs/2026-12-09-3r1-fixes-design.md`
+Status: **APPROVED by the owner on 2026-12-09.** It follows `docs/superpowers/specs/2026-12-09-3r1-fixes-design.md`
 (F3 and F8) and changes only the plugin.
 
 ## 1. Intent
