@@ -287,6 +287,9 @@ body:not(.is-phone) .modal.akashic-share-modal {
 .akashic-share .akashic-error:empty {
   display: none;
 }
+body.is-mobile .akashic-panel {
+  --akashic-section-header: 2.75rem;
+}
 body.is-phone .akashic-share {
   gap: var(--size-4-4);
   width: 100%;
@@ -312,6 +315,7 @@ body.is-phone .akashic-share-footer button {
 
 /* Akashic panel and desktop aggregate status. */
 .akashic-panel {
+  --akashic-section-header: 2rem;
   display: flex;
   height: 100%;
   min-height: 0;
@@ -371,7 +375,9 @@ body.is-phone .akashic-share-footer button {
 }
 .akashic-panel-stack,
 .akashic-panel-body,
-.akashic-panel-dock,
+.akashic-panel-panes,
+.akashic-panel-pane,
+.akashic-panel-pane-body,
 .akashic-panel-section,
 .akashic-panel-storage,
 .akashic-panel-transfer,
@@ -412,12 +418,13 @@ body.is-phone .akashic-share-footer button {
   text-transform: uppercase;
 }
 .akashic-panel button.akashic-panel-section-toggle {
+  flex: none;
   width: 100%;
-  height: auto;
+  height: var(--akashic-section-header);
   justify-content: flex-start;
   gap: var(--size-2-3);
   margin: 0;
-  padding: var(--size-4-2) 0;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-s);
   color: var(--text-muted);
@@ -457,16 +464,38 @@ body.is-phone .akashic-share-footer button {
   margin-inline-start: auto;
   letter-spacing: 0;
 }
-.akashic-panel-dock {
-  flex: none;
-  padding: var(--size-2-2) var(--size-4-4);
-  border-top: var(--border-width) solid var(--background-modifier-border);
-}
-.akashic-panel-dock:empty {
+.akashic-panel-section-context:empty,
+.akashic-panel-count:empty,
+.akashic-panel-setup:empty,
+.akashic-panel-deleted:empty,
+.akashic-panel-panes.is-hidden {
   display: none;
 }
-.akashic-panel-dock .akashic-panel-section-toggle {
-  padding: var(--size-4-2) 0;
+.akashic-panel-panes {
+  flex: 1;
+  min-height: 0;
+}
+/* Open panes share the free height by weight; a collapsed pane is its header. Order never changes. */
+.akashic-panel-pane {
+  flex: 0 1 0px;
+  min-height: var(--akashic-section-header);
+  overflow: hidden;
+  transition: flex-grow 200ms ease;
+}
+.akashic-panel-pane.is-open {
+  flex-grow: var(--akashic-section-weight, 1);
+}
+.akashic-panel-pane-body {
+  flex: 1;
+  min-height: 0;
+  gap: var(--size-4-2);
+  padding-bottom: var(--size-4-2);
+  overflow-y: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .akashic-panel-pane {
+    transition: none;
+  }
 }
 .akashic-panel-transfer {
   gap: var(--size-2-2);

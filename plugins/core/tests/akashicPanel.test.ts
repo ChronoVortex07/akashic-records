@@ -31,6 +31,7 @@ const USER_ME = '1'.repeat(32);
 const USER_OWNER = '2'.repeat(32);
 const USER_SAM = '3'.repeat(32);
 const PANEL_SECTIONS_KEY = 'akashic-records-panel-collapsed';
+const PANEL_WEIGHTS_KEY = 'akashic-records-panel-weights';
 type StubMenuStatic = {
   shown: {
     items: Array<{
@@ -188,6 +189,22 @@ function sectionTitles(rootEl: FakeEl): string[] {
   });
 }
 
+function pane(rootEl: FakeEl, id: string): FakeEl {
+  const match = withClass(rootEl, 'akashic-panel-pane').find((el) => el.dataset.section === id);
+  if (match === undefined) throw new Error(`Missing pane: ${id}`);
+  return match;
+}
+
+function paneTitles(rootEl: FakeEl): string[] {
+  const panes = withClass(rootEl, 'akashic-panel-panes')[0];
+  if (panes === undefined) throw new Error('Missing panes');
+  return sectionTitles(panes);
+}
+
+function weightOf(el: FakeEl): string | undefined {
+  return el.cssProps['--akashic-section-weight'];
+}
+
 function menuItem(label: string): { click(): void } {
   const item = (Menu as unknown as StubMenuStatic).shown?.items.find(({ title }) => title === label);
   if (item === undefined) throw new Error(`Missing menu item: ${label}`);
@@ -201,35 +218,35 @@ afterEach(() => {
 });
 
 describe('Akashic panel', () => {
-  it('sections toggle and collapsed ones dock at the bottom in order', async () => {
+  it('panes keep their order and toggle in place', async () => {
     const state = new TestUiState();
     signedIn(state);
     state.storage = { used: 1_048_576, total: 5 * 1_048_576 };
     const { app, panel, root: rootEl } = setup(state);
     await panel.onOpen();
 
+    expect(paneTitles(rootEl)).toEqual(['Transfers', 'Invitations', 'People']);
+    expect(['transfers', 'invitations', 'people'].map((id) => hasClass(pane(rootEl, id), 'is-open')))
+      .toEqual([true, true, true]);
     const people = sectionToggle(rootEl, 'People');
     expect((people as unknown as { ariaExpanded: string }).ariaExpanded).toBe('true');
     expect(withClass(people, 'akashic-panel-section-chevron')[0]?.dataset.icon).toBe('chevron-down');
-    people.click();
-    sectionToggle(rootEl, 'Transfers').click();
 
-    const body = withClass(rootEl, 'akashic-panel-body')[0]!;
-    const dock = withClass(rootEl, 'akashic-panel-dock')[0]!;
-    expect(sectionTitles(body)).toEqual(['Invitations']);
-    expect(sectionTitles(dock)).toEqual(['Transfers', 'People']);
-    const collapsedPeople = sectionToggle(dock, 'People');
-    expect((collapsedPeople as unknown as { ariaExpanded: string }).ariaExpanded).toBe('false');
-    expect(withClass(collapsedPeople, 'akashic-panel-section-chevron')[0]?.dataset.icon)
-      .toBe('chevron-right');
-    expect(app.saveLocalStorage).toHaveBeenLastCalledWith(
-      PANEL_SECTIONS_KEY,
-      ['transfers', 'people'],
+    people.click();
+
+    expect(paneTitles(rootEl)).toEqual(['Transfers', 'Invitations', 'People']);
+    expect(hasClass(pane(rootEl, 'people'), 'is-open')).toBe(false);
+    expect(sectionToggle(rootEl, 'People')).toBe(people);
+    expect((people as unknown as { ariaExpanded: string }).ariaExpanded).toBe('false');
+    expect(withClass(people, 'akashic-panel-section-chevron')[0]?.dataset.icon).toBe('chevron-right');
+    expect(app.saveLocalStorage).toHaveBeenCalledWith(PANEL_SECTIONS_KEY, ['people']);
+    expect(app.saveLocalStorage).toHaveBeenCalledWith(
+      PANEL_WEIGHTS_KEY,
+      { transfers: 1, invitations: 1 },
     );
     expect(rootEl.children.map(({ cls }) => cls)).toEqual([
       'akashic-panel-header',
       'akashic-panel-body',
-      'akashic-panel-dock',
       'akashic-panel-storage',
       'akashic-panel-account',
     ]);
@@ -238,18 +255,35 @@ describe('Akashic panel', () => {
     expect(storage.children.map(({ tagName }) => tagName)).toEqual(['div', 'progress']);
   });
 
-  it('collapsed sections persist per device', async () => {
+  it('restores open panes and weights per device', async () => {
     const state = new TestUiState();
     signedIn(state);
-    const storage = new Map<string, unknown>([[PANEL_SECTIONS_KEY, ['transfers']]]);
+    const storage = new Map<string, unknown>([
+      [PANEL_SECTIONS_KEY, ['invitations']],
+      [PANEL_WEIGHTS_KEY, { transfers: 0.5, people: 1.5 }],
+    ]);
     const { app, panel, root: rootEl } = setup(state, storage);
 
     await panel.onOpen();
 
-    expect(app.loadLocalStorage).toHaveBeenCalledExactlyOnceWith(PANEL_SECTIONS_KEY);
-    expect(sectionTitles(withClass(rootEl, 'akashic-panel-body')[0]!))
-      .toEqual(['Invitations', 'People']);
-    expect(sectionTitles(withClass(rootEl, 'akashic-panel-dock')[0]!)).toEqual(['Transfers']);
+    expect(app.loadLocalStorage).toHaveBeenCalledWith(PANEL_SECTIONS_KEY);
+    expect(app.loadLocalStorage).toHaveBeenCalledWith(PANEL_WEIGHTS_KEY);
+    expect(paneTitles(rootEl)).toEqual(['Transfers', 'Invitations', 'People']);
+    expect(hasClass(pane(rootEl, 'invitations'), 'is-open')).toBe(false);
+    expect(weightOf(pane(rootEl, 'transfers'))).toBe('0.5');
+    expect(weightOf(pane(rootEl, 'people'))).toBe('1.5');
+  });
+
+  it('ignores invalid weight storage', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const storage = new Map<string, unknown>([[PANEL_WEIGHTS_KEY, { bogus: 1 }]]);
+    const { panel, root: rootEl } = setup(state, storage);
+
+    await panel.onOpen();
+
+    expect(['transfers', 'invitations', 'people'].map((id) => weightOf(pane(rootEl, id))))
+      .toEqual(['1', '1', '1']);
   });
 
   it.each([
@@ -265,9 +299,28 @@ describe('Akashic panel', () => {
 
     await panel.onOpen();
 
-    expect(sectionTitles(withClass(rootEl, 'akashic-panel-body')[0]!))
-      .toEqual(['Transfers', 'Invitations', 'People']);
-    expect(sectionTitles(withClass(rootEl, 'akashic-panel-dock')[0]!)).toEqual([]);
+    expect(['transfers', 'invitations', 'people'].map((id) => hasClass(pane(rootEl, id), 'is-open')))
+      .toEqual([true, true, true]);
+  });
+
+  it('opening a pane joins at an equal share', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const storage = new Map<string, unknown>([
+      [PANEL_SECTIONS_KEY, ['invitations']],
+      [PANEL_WEIGHTS_KEY, { transfers: 0.5, people: 1.5 }],
+    ]);
+    const { app, panel, root: rootEl } = setup(state, storage);
+    await panel.onOpen();
+
+    sectionToggle(rootEl, 'Invitations').click();
+
+    expect(['transfers', 'invitations', 'people'].map((id) => weightOf(pane(rootEl, id))))
+      .toEqual(['0.5', '1', '1.5']);
+    expect(app.saveLocalStorage).toHaveBeenLastCalledWith(
+      PANEL_WEIGHTS_KEY,
+      { transfers: 0.5, invitations: 1, people: 1.5 },
+    );
   });
 
   it('collapsed Transfers shows count and progress', async () => {
@@ -288,8 +341,54 @@ describe('Akashic panel', () => {
 
     await panel.onOpen();
 
-    const transfers = sectionToggle(withClass(rootEl, 'akashic-panel-dock')[0]!, 'Transfers');
+    const transfers = sectionToggle(pane(rootEl, 'transfers'), 'Transfers');
     expect(withClass(transfers, 'akashic-panel-count')[0]?.text).toBe('2 · 52%');
+  });
+
+  it('Deleted view hides the panes and Back restores them', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const storage = new Map<string, unknown>([[PANEL_SECTIONS_KEY, ['invitations']]]);
+    const { panel, root: rootEl } = setup(state, storage);
+    await panel.onOpen();
+    const panes = withClass(rootEl, 'akashic-panel-panes')[0]!;
+
+    labelledButton(rootEl, 'Account menu').click();
+    menuItem('Deleted Akashic folders').click();
+    await flush();
+
+    expect(hasClass(panes, 'is-hidden')).toBe(true);
+    expect(rootEl.textContent).toContain('Deleted Akashic folders');
+
+    button(rootEl, 'Back').click();
+
+    expect(withClass(rootEl, 'akashic-panel-panes')[0]).toBe(panes);
+    expect(hasClass(panes, 'is-hidden')).toBe(false);
+    expect(rootEl.textContent).not.toContain('Deleted Akashic folders');
+    expect(hasClass(pane(rootEl, 'invitations'), 'is-open')).toBe(false);
+  });
+
+  it('sign-out then sign-in rebuilds the skeleton', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    const panes = withClass(rootEl, 'akashic-panel-panes')[0]!;
+
+    state.account = { kind: 'signed-out' };
+    state.emit();
+
+    expect(withClass(rootEl, 'akashic-panel-panes')).toEqual([]);
+    expect(button(rootEl, 'Continue in browser')).toBeDefined();
+
+    signedIn(state);
+    state.emit();
+
+    const rebuilt = withClass(rootEl, 'akashic-panel-panes')[0];
+    expect(rebuilt).toBeDefined();
+    expect(rebuilt).not.toBe(panes);
+    expect(paneTitles(rootEl)).toEqual(['Transfers', 'Invitations', 'People']);
+    expect(withClass(rootEl, 'akashic-panel-sign-in')).toEqual([]);
   });
 
   it('People heading names the active root', async () => {
@@ -301,7 +400,7 @@ describe('Akashic panel', () => {
 
     const people = sectionToggle(rootEl, 'People');
     expect(people.textContent).toBe('People · Physics 2026');
-    expect(withClass(people, 'akashic-panel-count')).toEqual([]);
+    expect(withClass(people, 'akashic-panel-count').map(({ text }) => text)).toEqual(['']);
   });
 
   it('renders the owner first while preserving the order of other people', async () => {

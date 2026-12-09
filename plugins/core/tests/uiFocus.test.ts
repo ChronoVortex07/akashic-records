@@ -7,36 +7,10 @@ import { AkashicPanel, type AkashicPanelHost } from '../src/ui/AkashicPanel';
 import { ShareModal } from '../src/ui/ShareModal';
 import type { AkashicUiStateReader } from '../src/ui/uiState';
 import { flush } from './helpers';
-
-type CreateOptions = { cls?: string; text?: string; href?: string };
+import { installObsidianDomShim, realDomOwner, sectionToggle } from './realDom';
 
 beforeAll(() => {
-  Object.assign(HTMLElement.prototype as unknown as Record<string, unknown>, {
-    createDiv(this: HTMLElement, options: CreateOptions = {}) {
-      return createChild(this, 'div', options);
-    },
-    createSpan(this: HTMLElement, options: CreateOptions = {}) {
-      return createChild(this, 'span', options);
-    },
-    createEl(this: HTMLElement, tag: string, options: CreateOptions = {}) {
-      return createChild(this, tag, options);
-    },
-    addClass(this: HTMLElement, className: string) {
-      this.classList.add(className);
-    },
-    removeClass(this: HTMLElement, className: string) {
-      this.classList.remove(className);
-    },
-    toggleClass(this: HTMLElement, className: string, enabled: boolean) {
-      this.classList.toggle(className, enabled);
-    },
-    empty(this: HTMLElement) {
-      this.replaceChildren();
-    },
-    setText(this: HTMLElement, value: string) {
-      this.textContent = value;
-    },
-  });
+  installObsidianDomShim();
 });
 
 afterEach(() => {
@@ -92,12 +66,14 @@ describe('rebuilt UI toggle focus', () => {
     openToggle.click();
 
     const collapsedToggle = sectionToggle(root, 'Transfers');
-    expect(collapsedToggle).not.toBe(openToggle);
+    expect(collapsedToggle).toBe(openToggle);
+    expect(collapsedToggle.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(collapsedToggle);
 
     collapsedToggle.click();
     const reopenedToggle = sectionToggle(root, 'Transfers');
-    expect(reopenedToggle).not.toBe(collapsedToggle);
+    expect(reopenedToggle).toBe(openToggle);
+    expect(reopenedToggle.getAttribute('aria-expanded')).toBe('true');
     expect(document.activeElement).toBe(reopenedToggle);
   });
 
@@ -137,26 +113,6 @@ describe('rebuilt UI toggle focus', () => {
     expect(document.activeElement).toBe(recollapsedToggle);
   });
 });
-
-function createChild(parent: HTMLElement, tag: string, options: CreateOptions): HTMLElement {
-  const child = document.createElement(tag);
-  if (options.cls !== undefined) child.className = options.cls;
-  if (options.text !== undefined) child.textContent = options.text;
-  if (options.href !== undefined) child.setAttribute('href', options.href);
-  parent.append(child);
-  return child;
-}
-
-function realDomOwner<T extends object>(owner: T): T & { __obsidianTestRealDom: true } {
-  return Object.assign(owner, { __obsidianTestRealDom: true as const });
-}
-
-function sectionToggle(root: HTMLElement, title: string): HTMLButtonElement {
-  const toggle = [...root.querySelectorAll<HTMLButtonElement>('.akashic-panel-section-toggle')]
-    .find((candidate) => candidate.textContent?.includes(title));
-  if (toggle === undefined) throw new Error(`Missing ${title} section toggle`);
-  return toggle;
-}
 
 function declinedToggle(root: HTMLElement): HTMLButtonElement {
   const toggle = root.querySelector<HTMLButtonElement>('.akashic-share-declined-toggle');

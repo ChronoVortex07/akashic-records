@@ -294,6 +294,7 @@ export class FakeEl {
   max = 0;
   removed = false;
   focused = false;
+  cssProps: Record<string, string> = {};
   private readonly listeners = new Map<string, Array<() => unknown>>();
   /** Settings created with this element as their container, in order. */
   settings: Setting[] = [];
@@ -352,6 +353,9 @@ export class FakeEl {
   }
   setAttribute(name: string, value: string): void {
     this.attributes[name] = value;
+  }
+  setCssProps(props: Record<string, string>): void {
+    Object.assign(this.cssProps, props);
   }
   remove(): void {
     this.removed = true;
