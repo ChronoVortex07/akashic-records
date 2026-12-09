@@ -1948,3 +1948,50 @@ event. “One notice” is a device observation; server evidence records only th
 | R8 | A grantee deletes a shared root top → the confirmation offers **Leave** / **Move back**. First choose Move back and verify re-download without leaving; repeat and choose Leave, which removes only that grantee. For a downgrade, removal and leave, the affected device shows exactly one access-change notice, not one per file | skipped (owner) | not run | not run | skipped (owner) | Move back has content-range counts only and no share audit; leave has one `share.left` audit plus one `user_root` kick/delivery bound and one account `root.removed`; role change/removal each has one causal audit/kick, with unchanged root feed sequence for rejected local work |
 | R9 | Hold three roots on each device → each device uses exactly one `/v2/feed/ws` socket and three subscriptions; edits in every root arrive both ways. After access loss, subscribing returns the same `denied` bytes as unknown and trashed ids, `revoked` retires a lone-root socket regardless of unsubscribe ordering but keeps a multi-root socket, and a user's account sequence has no gaps from another user's changes | skipped (owner) | not run | not run | skipped (owner) | One mux upgrade per device with revision-6 subprotocol, three subscribe root ids per socket, expected per-root and account sequence numbers, byte sizes/status for the three denied cases, one `user_root` kick and close timing; no account-sequence gap or event from another user's private change |
 | R10 | Keep one device on beta `0.5.0-beta.2` and update the other to `0.6.0-beta.1` → both devices continue syncing an untouched folder root in both directions. Opening a file root on the old device shows `Update Akashic Records to open ‘{name}’.` and refuses it with `update_required`. Move only the folder root's placement on the new device: the old device keeps syncing that compatible root at its local placement because a placement-only move does not raise the root revision | skipped (owner) | not run | not run | skipped (owner) | Sanitized access-log statuses: revision-5 folder-root tree/ops/feed requests still succeed before and after the placement-only move, the file-root requests return 426 `update_required`, and revision-6 requests succeed; record the placement account event without a root revision change, `X-Akashic-Client-Revision` absent/5 versus 6 and the old `akashic.feed.v1` versus new mux subprotocol, plus unchanged version counts outside expected edits |
+
+**Owner result (2026-12-09):** the owner reported "the tests pass" on Android and iPad and sent UX feedback (now §11).
+Server evidence collected by the controller at 09:37Z (prod `cb5fceda7dc6`; ids only): the first 0.6 client appeared at
+08:12:46Z (`GET /v2/account/feed` ×30, `/v2/feed/ws` upgrades), with **no** `POST /v2/roots`, no placement writes, no
+uploads, and no root trash/restore or share routes after the roll; tree ops ×15 and content range reads ×12
+(08:13–08:36Z); audit `node.trashed` ×3 (08:25–08:36Z) followed by `node.restored` ×2 from the trash modal
+(08:36:48–57Z); an old 0.5 client kept its per-vault feed sockets until 08:15:45Z. The database held one folder root,
+no placements and no account-feed events. Reading: **R1** (migration: catch-up only, no re-upload) and **R5** (Make
+local) are evidenced. **R10** is partly evidenced (0.5 and 0.6 overlapped). **R2, R3, R4, R6, R7, R8 and R9 left no
+server trace** and are recorded as not exercised. In a migrated vault the whole vault is one root at the top, so the
+menu cannot offer "Make it an Akashic folder" anywhere inside it; new separate roots inside that vault need 3R-2's
+splitting. The two restores right after Make local are consistent with the owner's finding F1 (no menu way back).
+
+## 11. 3R-1 fixes (plugin beta 0.6.0-beta.2)
+
+Plugin-only: no server, schema or gateway change (prod stays `cb5fceda7dc6`, schema 8). Design
+`docs/superpowers/specs/2026-12-09-3r1-fixes-design.md`; approved mockups in
+`docs/superpowers/specs/2026-12-09-3r1-fixes-mockups/`.
+
+**Controller lab (2026-12-09):** this was real Obsidian 1.15.1, headless (`/srv/dev/archives/akashic-obsidian-lab/`,
+`lab-signed-in.sh`). The plugin was signed in with an email code to a throwaway API and sync-server pair built like
+`scripts/e2e.sh`. The setup was an Akashic folder holding PNG, JPEG, MP4 and PDF files, a sub-folder made local, an
+accepted editor, a declined invitation and a pending one. Each run took screenshots at desktop width and with
+`app.emulateMobile(true)` at 390 px, first on the released `0.6.0-beta.1` (control) and then on the branch:
+
+| Fix | Control 0.6.0-beta.1 | Branch (fix-wave build `387f55c`) |
+|---|---|---|
+| F1 menu on a made-local folder | no Akashic entry | `Make it an Akashic folder` |
+| F2 phone note actions | floating group at 792–844 px of an 844 px screen (behind the navigation bar) | `Synced…` and `Share` view actions in the top bar (y≈59 px) beside reading view and More options |
+| F3/F5/F6 panel | flat list; plain `Share…`; account name truncated; device under the name pushed right | collapsible sections, collapsed ones docked at the bottom; accent full-width `Share`; icon account bar; name and device left-aligned (same x) |
+| F4 person menu | none | `Viewer`, `Editor ✓`, `Manager`, `Remove access` |
+| F7 extension tags | tag right edges 255–291 px | every tag and badge in one column (272 px desktop, 256 px phone), local rows included |
+| F8 Share dialog | Obsidian `Setting` rows | Google Docs-style rows, owner first with `(you)`, `Pending`, `Declined · 1` collapsed, `Done` |
+
+Lab driver note: on desktop, clicking Obsidian's "Trust author" dialog stops later modals from opening in the lab, which
+looked like a Make-local regression until the control build failed the same way. The driver now removes that dialog.
+
+| Row | Check → expected | Windows | Android | iPad | iPhone | Server-side evidence to collect |
+|---|---|---|---|---|---|---|
+| F1 | Make a folder inside an Akashic folder local, then right-click it → `Make it an Akashic folder` (a file says `…file`) → it syncs again into the **same** folder and reaches the other device; a made-local item shows a muted `local` badge. While a Make-local delete is still unsent (offline), the entry refuses with one notice and nothing changes | skipped (owner) | not run | not run | skipped (owner) | No `POST /v2/roots`; tree ops creating the item's nodes in the existing root id; no deletes or overwrites of other nodes |
+| F2 | On the phone, the note's sync state and Share sit at the top of the note (title bar), never at the bottom | skipped (owner) | not run | not run | skipped (owner) | — (device observation) |
+| F3 | Transfers, Invitations and People collapse; collapsed ones stack at the bottom (above Storage and the account bar), open ones at the top; the choice survives a restart on that device | skipped (owner) | not run | not run | skipped (owner) | — |
+| F4 | Tap a person in the panel's People (as owner/manager) → role menu + Remove access; a change applies once and the list reloads | skipped (owner) | not run | not run | skipped (owner) | One `share.role_changed` or `share.removed` audit per change; `user_root` kick delivered |
+| F5 | The panel's Share button is an accent button | skipped (owner) | not run | not run | skipped (owner) | — |
+| F6 | On iPad the device name sits left-aligned under the account name, and the account bar is at the bottom of the panel | skipped (owner) | not run | not run | skipped (owner) | — |
+| F7 | PNG/JPEG/MP4 tags in the file list line up in one column | skipped (owner) | not run | not run | skipped (owner) | — |
+| F8 | Share dialog in the compact layout; declined invitations collapsed under `Declined · N` | skipped (owner) | not run | not run | skipped (owner) | Invite / withdraw audits as before |
