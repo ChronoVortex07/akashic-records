@@ -143,11 +143,14 @@
     grid-column: 1 / -1;
   }
 }
+body:not(.is-phone) .modal.akashic-share-modal {
+  --dialog-width: calc(30rem + 2 * var(--size-4-4) + 2 * var(--modal-border-width));
+}
 .akashic-share {
   display: flex;
   flex-direction: column;
   gap: var(--size-4-4);
-  width: min(30rem, 100%);
+  width: 100%;
 }
 .akashic-share-invite {
   display: grid;

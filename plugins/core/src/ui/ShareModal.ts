@@ -48,6 +48,7 @@ export class ShareModal extends Modal {
     this.declinedFocusPending = false;
     const generation = ++this.generation;
     this.setTitle(`Share “${this.rootName}”`);
+    this.modalEl.addClass('akashic-share-modal');
     this.contentEl.addClass('akashic-share');
     this.contentEl.setText('Loading people with access…');
     void this.refresh(generation);

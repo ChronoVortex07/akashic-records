@@ -193,6 +193,20 @@ describe('share modal', () => {
     expect((modal as unknown as { opened: boolean }).opened).toBe(false);
   });
 
+  it('marks the modal frame so it can fit the content', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+
+    modal.open();
+    await flush();
+
+    const frame = modal.modalEl as unknown as FakeEl;
+    expect(frame.cls.split(' ')).toContain('akashic-share-modal');
+  });
+
   it('declined invitations are collapsed under a count', async () => {
     const invitations = [
       {

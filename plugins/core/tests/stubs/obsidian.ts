@@ -596,12 +596,16 @@ export class PluginSettingTab {
 }
 
 export class Modal {
+  modalEl: FakeEl;
   contentEl: FakeEl;
   titleEl: FakeEl;
   opened = false;
   private readonly realDom: boolean;
   constructor(public app: unknown) {
     this.realDom = wantsRealDom(app);
+    this.modalEl = this.realDom
+      ? document.createElement('div') as unknown as FakeEl
+      : new FakeEl();
     this.contentEl = this.realDom
       ? document.createElement('div') as unknown as FakeEl
       : new FakeEl();
