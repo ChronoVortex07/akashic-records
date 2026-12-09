@@ -27,6 +27,7 @@ import { deferred, flush } from './helpers';
 const ROOT_A = 'a'.repeat(32);
 const ROOT_B = 'b'.repeat(32);
 const INVITATION = 'c'.repeat(32);
+const PANEL_SECTIONS_KEY = 'akashic-records-panel-collapsed';
 type StubMenuStatic = {
   shown: { items: Array<{ title: string; callback?: () => void }> } | null;
 };
@@ -85,9 +86,17 @@ function signedIn(state: TestUiState): void {
   state.activeRoot = ROOT_A;
 }
 
-function setup(state = new TestUiState()) {
+function setup(state = new TestUiState(), storage = new Map<string, unknown>()) {
+  const app = {
+    loadLocalStorage: vi.fn((key: string): unknown | null =>
+      storage.has(key) ? storage.get(key) ?? null : null),
+    saveLocalStorage: vi.fn((key: string, value: unknown | null) => {
+      if (value === null) storage.delete(key);
+      else storage.set(key, value);
+    }),
+  };
   const host: AkashicPanelHost = {
-    app: {} as never,
+    app: app as never,
     settings: { serviceUrl: 'https://api.example.test', deviceName: 'iPad' },
     uiState: state,
     signIn: vi.fn(async () => undefined),
@@ -113,7 +122,7 @@ function setup(state = new TestUiState()) {
     cancelSyncSetup: vi.fn(async () => undefined),
   };
   const panel = new AkashicPanel({} as never, host);
-  return { host, panel, root: panel.contentEl as unknown as FakeEl, state };
+  return { app, host, panel, root: panel.contentEl as unknown as FakeEl, state, storage };
 }
 
 function descendants(rootEl: FakeEl): FakeEl[] {
@@ -124,6 +133,30 @@ function button(rootEl: FakeEl, label: string): FakeEl {
   const match = descendants(rootEl).find((el) => el.tagName === 'button' && el.textContent === label);
   if (match === undefined) throw new Error(`Missing button: ${label}`);
   return match;
+}
+
+function hasClass(el: FakeEl, className: string): boolean {
+  return el.cls.split(' ').includes(className);
+}
+
+function withClass(rootEl: FakeEl, className: string): FakeEl[] {
+  return descendants(rootEl).filter((el) => hasClass(el, className));
+}
+
+function sectionToggle(rootEl: FakeEl, title: string): FakeEl {
+  const match = withClass(rootEl, 'akashic-panel-section-toggle').find((toggle) =>
+    descendants(toggle).some((el) =>
+      hasClass(el, 'akashic-panel-section-title') && el.text === title));
+  if (match === undefined) throw new Error(`Missing section toggle: ${title}`);
+  return match;
+}
+
+function sectionTitles(rootEl: FakeEl): string[] {
+  return withClass(rootEl, 'akashic-panel-section-toggle').map((toggle) => {
+    const title = descendants(toggle).find((el) => hasClass(el, 'akashic-panel-section-title'));
+    if (title === undefined) throw new Error('Section toggle has no title');
+    return title.text;
+  });
 }
 
 function menuItem(label: string): { click(): void } {
@@ -139,6 +172,134 @@ afterEach(() => {
 });
 
 describe('Akashic panel', () => {
+  it('sections toggle and collapsed ones dock at the bottom in order', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.storage = { used: 1_048_576, total: 5 * 1_048_576 };
+    const { app, panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+
+    const people = sectionToggle(rootEl, 'People');
+    expect((people as unknown as { ariaExpanded: string }).ariaExpanded).toBe('true');
+    expect(withClass(people, 'akashic-panel-section-chevron')[0]?.dataset.icon).toBe('chevron-down');
+    people.click();
+    sectionToggle(rootEl, 'Transfers').click();
+
+    const body = withClass(rootEl, 'akashic-panel-body')[0]!;
+    const dock = withClass(rootEl, 'akashic-panel-dock')[0]!;
+    expect(sectionTitles(body)).toEqual(['Invitations']);
+    expect(sectionTitles(dock)).toEqual(['Transfers', 'People']);
+    const collapsedPeople = sectionToggle(dock, 'People');
+    expect((collapsedPeople as unknown as { ariaExpanded: string }).ariaExpanded).toBe('false');
+    expect(withClass(collapsedPeople, 'akashic-panel-section-chevron')[0]?.dataset.icon)
+      .toBe('chevron-right');
+    expect(app.saveLocalStorage).toHaveBeenLastCalledWith(
+      PANEL_SECTIONS_KEY,
+      ['transfers', 'people'],
+    );
+    expect(rootEl.children.map(({ cls }) => cls)).toEqual([
+      'akashic-panel-header',
+      'akashic-panel-body',
+      'akashic-panel-dock',
+      'akashic-panel-storage',
+      'akashic-panel-account',
+    ]);
+    const storage = withClass(rootEl, 'akashic-panel-storage')[0]!;
+    expect(storage.textContent).toBe('Storage 1 MB of 5 MB');
+    expect(storage.children.map(({ tagName }) => tagName)).toEqual(['div', 'progress']);
+  });
+
+  it('collapsed sections persist per device', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const storage = new Map<string, unknown>([[PANEL_SECTIONS_KEY, ['transfers']]]);
+    const { app, panel, root: rootEl } = setup(state, storage);
+
+    await panel.onOpen();
+
+    expect(app.loadLocalStorage).toHaveBeenCalledExactlyOnceWith(PANEL_SECTIONS_KEY);
+    expect(sectionTitles(withClass(rootEl, 'akashic-panel-body')[0]!))
+      .toEqual(['Invitations', 'People']);
+    expect(sectionTitles(withClass(rootEl, 'akashic-panel-dock')[0]!)).toEqual(['Transfers']);
+  });
+
+  it.each([
+    ['unparseable text', '{'],
+    ['non-array value', 42],
+    ['unknown section id', ['bogus']],
+    ['known and unknown section ids', ['transfers', 'bogus']],
+  ])('ignores invalid collapsed-section storage: %s', async (_case, stored) => {
+    const state = new TestUiState();
+    signedIn(state);
+    const storage = new Map<string, unknown>([[PANEL_SECTIONS_KEY, stored]]);
+    const { panel, root: rootEl } = setup(state, storage);
+
+    await panel.onOpen();
+
+    expect(sectionTitles(withClass(rootEl, 'akashic-panel-body')[0]!))
+      .toEqual(['Transfers', 'Invitations', 'People']);
+    expect(sectionTitles(withClass(rootEl, 'akashic-panel-dock')[0]!)).toEqual([]);
+  });
+
+  it('collapsed Transfers shows count and progress', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.transfers = ['1', '2'].map((id) => ({
+      rootId: ROOT_A,
+      nodeId: id.repeat(32),
+      path: `Physics 2026/${id}.mp4`,
+      direction: 'down' as const,
+      done: 26,
+      total: 50,
+      state: 'active' as const,
+    }));
+    state.overall = { state: 'syncing', done: 52, total: 100 };
+    const storage = new Map<string, unknown>([[PANEL_SECTIONS_KEY, ['transfers']]]);
+    const { panel, root: rootEl } = setup(state, storage);
+
+    await panel.onOpen();
+
+    const transfers = sectionToggle(withClass(rootEl, 'akashic-panel-dock')[0]!, 'Transfers');
+    expect(withClass(transfers, 'akashic-panel-count')[0]?.text).toBe('2 · 52%');
+  });
+
+  it('People heading names the active root', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { panel, root: rootEl } = setup(state);
+
+    await panel.onOpen();
+
+    const people = sectionToggle(rootEl, 'People');
+    expect(people.textContent).toBe('People · Physics 2026');
+    expect(withClass(people, 'akashic-panel-count')).toEqual([]);
+  });
+
+  it('Share is an accent button', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { panel, root: rootEl } = setup(state);
+
+    await panel.onOpen();
+
+    const share = button(rootEl, 'Share');
+    expect(share.cls.split(' ')).toEqual(expect.arrayContaining(['mod-cta', 'akashic-panel-share']));
+    expect(descendants(share).some(({ dataset }) => dataset.icon === 'share')).toBe(true);
+  });
+
+  it('device name is not a right-aligned value', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const { panel, root: rootEl } = setup(state);
+
+    await panel.onOpen();
+
+    const device = descendants(rootEl).find((el) => el.tagName === 'span' && el.text === 'iPad');
+    expect(device).toBeDefined();
+    expect(device?.cls.split(' ')).toContain('akashic-panel-device');
+    expect(device?.cls.split(' ')).not.toContain('akashic-panel-value');
+  });
+
   it('P4 F25 opens the account More actions in an Obsidian Menu', async () => {
     const state = new TestUiState();
     signedIn(state);

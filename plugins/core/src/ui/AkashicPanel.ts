@@ -4,6 +4,12 @@ import type { CoreSettings } from '../settings';
 import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
 import { formatBytes } from './format';
+import {
+  PANEL_SECTIONS_KEY,
+  parseCollapsed,
+  splitSections,
+  type PanelSectionId,
+} from './panelSections';
 import type { AkashicUiChange, AkashicUiStateReader, RootView } from './uiState';
 
 export const VIEW_TYPE_AKASHIC = 'akashic-panel';
@@ -50,6 +56,7 @@ export class AkashicPanel extends ItemView {
   private readonly invitationsInFlight = new Set<string>();
   private readonly settledInvitations = new Set<string>();
   private readonly restoringRoots = new Set<string>();
+  private collapsedSections = new Set<PanelSectionId>();
   private setupBusy = false;
 
   constructor(leaf: WorkspaceLeaf, private readonly host: AkashicPanelHost) {
@@ -69,6 +76,9 @@ export class AkashicPanel extends ItemView {
   }
 
   override async onOpen(): Promise<void> {
+    this.collapsedSections = parseCollapsed(
+      this.host.app.loadLocalStorage(PANEL_SECTIONS_KEY),
+    );
     this.unsubscribe = this.host.uiState.subscribe((change) => {
       this.consumeChange(change);
       this.render();
@@ -134,16 +144,33 @@ export class AkashicPanel extends ItemView {
     }
     if (this.deletedOpen) this.renderDeleted(body);
     else {
-      this.renderTransfers(body);
-      this.renderInvitations(body);
-      this.renderPeople(body);
-      this.renderStorage(body);
+      const activeRoot = this.syncPeopleRoot();
+      const { open } = splitSections(this.collapsedSections);
+      for (const section of open) this.renderOpenSection(body, section, activeRoot);
     }
+
+    const dock = root.createDiv({ cls: 'akashic-panel-dock' });
+    if (!this.deletedOpen) {
+      const activeRoot = this.activePeopleRoot();
+      const { collapsed } = splitSections(this.collapsedSections);
+      for (const section of collapsed) this.renderSectionToggle(dock, section, false, activeRoot);
+    }
+    this.renderStorage(root);
     this.renderAccountBar(root);
   }
 
-  private renderTransfers(parent: HTMLElement): void {
-    const section = this.section(parent, 'Transfers');
+  private renderOpenSection(
+    parent: HTMLElement,
+    id: PanelSectionId,
+    activeRoot: RootView | undefined,
+  ): void {
+    if (id === 'transfers') this.renderTransfers(parent, activeRoot);
+    else if (id === 'invitations') this.renderInvitations(parent, activeRoot);
+    else this.renderPeople(parent, activeRoot);
+  }
+
+  private renderTransfers(parent: HTMLElement, activeRoot: RootView | undefined): void {
+    const section = this.collapsibleSection(parent, 'transfers', activeRoot);
     for (const transfer of this.host.uiState.transfers) {
       const row = section.createDiv({ cls: 'akashic-panel-transfer' });
       const line = row.createDiv({ cls: 'akashic-panel-line' });
@@ -166,14 +193,10 @@ export class AkashicPanel extends ItemView {
     });
   }
 
-  private renderInvitations(parent: HTMLElement): void {
-    const section = this.section(parent, 'Invitations');
-    const visibleIds = new Set(this.host.uiState.invitations.map(({ id }) => id));
-    for (const id of this.settledInvitations) {
-      if (!visibleIds.has(id)) this.settledInvitations.delete(id);
-    }
-    for (const invitation of this.host.uiState.invitations) {
-      if (this.settledInvitations.has(invitation.id)) continue;
+  private renderInvitations(parent: HTMLElement, activeRoot: RootView | undefined): void {
+    const section = this.collapsibleSection(parent, 'invitations', activeRoot);
+    const visibleInvitations = this.visibleInvitations();
+    for (const invitation of visibleInvitations) {
       const card = section.createDiv({ cls: 'akashic-panel-card' });
       card.createDiv({
         cls: 'akashic-panel-line',
@@ -193,8 +216,15 @@ export class AkashicPanel extends ItemView {
     }
   }
 
-  private renderPeople(parent: HTMLElement): void {
-    const section = this.section(parent, 'People');
+  private visibleInvitations(): typeof this.host.uiState.invitations {
+    const visibleIds = new Set(this.host.uiState.invitations.map(({ id }) => id));
+    for (const id of this.settledInvitations) {
+      if (!visibleIds.has(id)) this.settledInvitations.delete(id);
+    }
+    return this.host.uiState.invitations.filter(({ id }) => !this.settledInvitations.has(id));
+  }
+
+  private syncPeopleRoot(): RootView | undefined {
     const path = this.host.activeFilePath();
     const rootId = path === null ? null : this.host.uiState.rootIdForPath(path);
     if (rootId !== this.peopleRootId) {
@@ -203,31 +233,44 @@ export class AkashicPanel extends ItemView {
       const generation = ++this.peopleGeneration;
       if (rootId !== null) void this.loadPeople(rootId, generation);
     }
+    return this.activePeopleRoot();
+  }
+
+  private activePeopleRoot(): RootView | undefined {
+    return this.peopleRootId === null ? undefined
+      : this.host.uiState.roots.find(({ rootId }) => rootId === this.peopleRootId);
+  }
+
+  private renderPeople(parent: HTMLElement, activeRoot: RootView | undefined): void {
+    const section = this.collapsibleSection(parent, 'people', activeRoot);
     for (const person of this.people) {
       const line = section.createDiv({ cls: 'akashic-panel-person' });
       line.createSpan({ cls: 'akashic-panel-avatar', text: initial(person.displayName) });
       line.createSpan({ text: person.displayName });
       line.createSpan({ cls: 'akashic-panel-value', text: person.role });
     }
-    const activeRoot = rootId === null ? undefined
-      : this.host.uiState.roots.find((candidate) => candidate.rootId === rootId);
     if (activeRoot !== undefined && canShare(activeRoot)) {
-      const share = section.createEl('button', { text: 'Share…' });
+      const share = section.createEl('button', { cls: 'mod-cta akashic-panel-share' });
+      const icon = share.createSpan({ cls: 'akashic-panel-share-icon' });
+      setIcon(icon, 'share');
+      share.createSpan({ text: 'Share' });
       share.addEventListener('click', () => this.host.openShareModalForRoot(activeRoot.rootId));
     }
   }
 
   private renderStorage(parent: HTMLElement): void {
-    const section = this.section(parent, 'Storage');
+    const section = parent.createDiv({ cls: 'akashic-panel-storage' });
+    const line = section.createDiv({ cls: 'akashic-panel-storage-line' });
+    line.createSpan({ cls: 'akashic-panel-storage-title', text: 'Storage' });
     const storage = this.host.uiState.storage;
     if (storage === null) return;
+    line.createSpan({
+      cls: 'akashic-panel-storage-value',
+      text: `${formatBytes(storage.used)} of ${formatBytes(storage.total)}`,
+    });
     const progress = section.createEl('progress');
     progress.max = Math.max(storage.total, 1);
     progress.value = storage.used;
-    section.createSpan({
-      cls: 'akashic-panel-value',
-      text: `${formatBytes(storage.used)} of ${formatBytes(storage.total)} used`,
-    });
   }
 
   private renderDeleted(parent: HTMLElement): void {
@@ -254,7 +297,7 @@ export class AkashicPanel extends ItemView {
     bar.createSpan({ cls: 'akashic-panel-avatar', text: initial(account.displayName) });
     const identity = bar.createDiv({ cls: 'akashic-panel-identity' });
     identity.createSpan({ cls: 'akashic-panel-account-name', text: account.displayName });
-    identity.createSpan({ cls: 'akashic-panel-value', text: account.deviceName });
+    identity.createSpan({ cls: 'akashic-panel-device', text: account.deviceName });
     const devices = bar.createEl('button', { cls: 'clickable-icon', text: 'Devices' });
     devices.addEventListener('click', () => this.host.openDevicesModal());
     const settings = bar.createEl('button', { cls: 'clickable-icon', text: 'Settings' });
@@ -286,6 +329,57 @@ export class AkashicPanel extends ItemView {
     const section = parent.createEl('section', { cls: 'akashic-panel-section' });
     section.createEl('h3', { text: title });
     return section;
+  }
+
+  private collapsibleSection(
+    parent: HTMLElement,
+    id: PanelSectionId,
+    activeRoot: RootView | undefined,
+  ): HTMLElement {
+    const section = parent.createEl('section', { cls: 'akashic-panel-section' });
+    this.renderSectionToggle(section, id, true, activeRoot);
+    return section;
+  }
+
+  private renderSectionToggle(
+    parent: HTMLElement,
+    id: PanelSectionId,
+    expanded: boolean,
+    activeRoot: RootView | undefined,
+  ): void {
+    const toggle = parent.createEl('button', { cls: 'akashic-panel-section-toggle' });
+    const expandedValue = String(expanded);
+    toggle.setAttribute?.('aria-expanded', expandedValue);
+    toggle.ariaExpanded = expandedValue;
+    const chevron = toggle.createSpan({ cls: 'akashic-panel-section-chevron' });
+    setIcon(chevron, expanded ? 'chevron-down' : 'chevron-right');
+    toggle.createSpan({ cls: 'akashic-panel-section-title', text: sectionTitle(id) });
+    if (id === 'people' && activeRoot !== undefined) {
+      toggle.createSpan({ cls: 'akashic-panel-section-context', text: `· ${activeRoot.name}` });
+    }
+    const count = this.sectionCount(id, expanded);
+    if (count !== '') toggle.createSpan({ cls: 'akashic-panel-count', text: count });
+    toggle.addEventListener('click', () => this.toggleSection(id));
+  }
+
+  private sectionCount(id: PanelSectionId, expanded: boolean): string {
+    if (id === 'invitations') return countText(this.visibleInvitations().length);
+    if (id === 'people') return countText(this.people.length);
+    const count = this.host.uiState.transfers.length;
+    if (count === 0) return '';
+    if (expanded || this.host.uiState.overall.total <= 0) return String(count);
+    const { done, total } = this.host.uiState.overall;
+    const percent = Math.min(100, Math.max(0, Math.round(100 * done / total)));
+    return `${count} · ${percent}%`;
+  }
+
+  private toggleSection(id: PanelSectionId): void {
+    if (this.collapsedSections.has(id)) this.collapsedSections.delete(id);
+    else this.collapsedSections.add(id);
+    const { collapsed } = splitSections(this.collapsedSections);
+    this.collapsedSections = new Set(collapsed);
+    this.render();
+    this.host.app.saveLocalStorage(PANEL_SECTIONS_KEY, collapsed);
   }
 
   private async answerInvitation(id: string, accept: boolean): Promise<void> {
@@ -495,6 +589,16 @@ export class AkashicPanel extends ItemView {
 
 function canShare(root: RootView): boolean {
   return root.role === 'owner' || root.role === 'manager';
+}
+
+function sectionTitle(id: PanelSectionId): string {
+  if (id === 'transfers') return 'Transfers';
+  if (id === 'invitations') return 'Invitations';
+  return 'People';
+}
+
+function countText(count: number): string {
+  return count === 0 ? '' : String(count);
 }
 
 function fileName(path: string): string {
