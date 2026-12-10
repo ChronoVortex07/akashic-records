@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 4 fix round 2 (2026-12-10): accepting an
+invitation now merges with a newer active direct grant on every group member.
+Equal or higher active roles and their grant rows remain unchanged; lower
+active roles are raised in place; and the answered invitation no longer
+competes as a second active row. The RED covering gate failed both new
+regressions (`2500-scripts-test-backend-sh-tests-test-sync-.log`); the final
+focused gate passed **724/724**
+(`2502-scripts-test-backend-sh-tests-test-sync-.log`), and the full backend
+gate passed **2,440/2,440** (`2505-scripts-test-backend-sh-q.log`). The isolated
+mutation below failed and was restored before the final full gate. Full
+evidence is appended under `## Fix round 2` in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-4-report.md`.
+
+| 3R-2a Task 4 fix round 2 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Restore unconditional replacement of an active grant during acceptance | `test_accept_preserves_a_higher_active_direct_grant` | 1 failed; accepting the viewer invitation replaced the manager grant and returned viewer access (`2503-scripts-test-backend-sh-tests-test-sync-.log`) |
+
 Milestone 3R-2a Task 4 fix round 1 (2026-12-10): invitation collisions now
 resolve atomically from the recipient's lead-root state. Owner recipients are a
 no-op; companions join an existing waiting lead invitation or are granted at an

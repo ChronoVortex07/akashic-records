@@ -738,18 +738,34 @@ class ShareService:
             before = capture_access(conn, root_ids)
             for member in rows:
                 if status == "active":
-                    conn.execute(
-                        """UPDATE vault_shares
-                           SET status = 'removed', updated_at = ?
+                    active = conn.execute(
+                        """SELECT id, role FROM vault_shares
                            WHERE vault_id = ? AND user_id = ?
                              AND status = 'active' AND id <> ?""",
-                        (now, member["vault_id"], user_id, member["id"]),
-                    )
+                        (member["vault_id"], user_id, member["id"]),
+                    ).fetchone()
+                    if active is None:
+                        member_status = "active"
+                    else:
+                        active_role = VaultRole(active["role"])
+                        invited_role = VaultRole(member["role"])
+                        if (
+                            policy._ROLE_RANK[active_role]
+                            < policy._ROLE_RANK[invited_role]
+                        ):
+                            conn.execute(
+                                """UPDATE vault_shares
+                                   SET role = ?, updated_at = ? WHERE id = ?""",
+                                (invited_role, now, active["id"]),
+                            )
+                        member_status = "removed"
+                else:
+                    member_status = status
                 conn.execute(
                     """UPDATE vault_shares
                        SET user_id = ?, status = ?, updated_at = ?
                        WHERE id = ?""",
-                    (user_id, status, now, member["id"]),
+                    (user_id, member_status, now, member["id"]),
                 )
                 self._audit_change(
                     conn,

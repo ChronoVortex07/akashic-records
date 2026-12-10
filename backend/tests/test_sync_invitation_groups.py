@@ -353,6 +353,93 @@ def test_accept_answers_the_group_atomically(invitation_group_case, monkeypatch)
     assert roots[IMAGE].parent is None
 
 
+def test_accept_preserves_a_higher_active_direct_grant(invitation_group_case):
+    case = invitation_group_case
+    case.shares.invite(
+        OWNER,
+        SESSION,
+        LEAD,
+        "ana@example.com",
+        "viewer",
+        [IMAGE],
+    )
+    invitation, = case.shares.my_invitations(ANA)
+    active_id = make_share(case.database, LEAD, ANA, "manager")
+    active_before = case.rows(
+        """SELECT id, user_id, role, status, updated_at FROM vault_shares
+           WHERE id = ?""",
+        (active_id,),
+    )
+
+    accepted = case.shares.accept(ANA, SESSION, invitation.id)
+
+    assert (accepted.id, accepted.role) == (LEAD, VaultRole.MANAGER)
+    assert case.rows(
+        """SELECT id, user_id, role, status, updated_at FROM vault_shares
+           WHERE id = ?""",
+        (active_id,),
+    ) == active_before
+    assert case.rows(
+        """SELECT id, role FROM vault_shares
+           WHERE vault_id = ? AND status = 'active'""",
+        (LEAD,),
+    ) == [(active_id, "manager")]
+    assert case.rows(
+        "SELECT status FROM vault_shares WHERE id = ?",
+        (invitation.id,),
+    )[0][0] not in {"waiting", "active"}
+    assert case.rows(
+        """SELECT root_id, kind FROM account_feed_events
+           WHERE user_id = ? AND root_id = ?""",
+        (ANA, LEAD),
+    ) == []
+    assert case.rows(
+        "SELECT target_id FROM kick_outbox WHERE target_id = ?",
+        (f"{ANA}:{LEAD}",),
+    ) == []
+
+
+def test_accept_raises_a_lower_active_direct_grant(invitation_group_case):
+    case = invitation_group_case
+    case.shares.invite(
+        OWNER,
+        SESSION,
+        LEAD,
+        "ana@example.com",
+        "editor",
+        [IMAGE],
+    )
+    invitation, = case.shares.my_invitations(ANA)
+    active_id = make_share(case.database, IMAGE, ANA, "viewer")
+    with case.database.connect() as conn:
+        companion_invitation_id = conn.execute(
+            """SELECT id FROM vault_shares
+               WHERE group_id = ? AND vault_id = ? AND status = 'waiting'""",
+            (invitation.id, IMAGE),
+        ).fetchone()[0]
+
+    case.shares.accept(ANA, SESSION, invitation.id)
+
+    assert case.rows(
+        """SELECT id, role FROM vault_shares
+           WHERE vault_id = ? AND status = 'active'""",
+        (IMAGE,),
+    ) == [(active_id, "editor")]
+    assert case.rows(
+        "SELECT status FROM vault_shares WHERE id = ?",
+        (companion_invitation_id,),
+    )[0][0] not in {"waiting", "active"}
+    assert case.rows(
+        """SELECT root_id, kind FROM account_feed_events
+           WHERE user_id = ? AND root_id = ?""",
+        (ANA, IMAGE),
+    ) == [(IMAGE, "root.updated")]
+    assert case.rows(
+        "SELECT target_id FROM kick_outbox WHERE target_id = ?",
+        (f"{ANA}:{IMAGE}",),
+    ) == [(f"{ANA}:{IMAGE}",)]
+
+
 def test_decline_answers_the_group(invitation_group_case):
     case = invitation_group_case
     case.invite(recipient="ben@example.com")
