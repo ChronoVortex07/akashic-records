@@ -284,7 +284,12 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0e. 3R-2a "sharing part of an Akashic folder" — PLAN WRITTEN 2026-12-10, not started** (local branch
+   - **0e. 3R-2a "sharing part of an Akashic folder" — EXECUTING (subagent-driven, owner "Looks right. Proceed"
+     2026-12-10).** Progress lives in the git-ignored SDD ledger
+     `.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/progress.md` (pre-flight rulings R-pre1–10, R-T3a–c, the
+     C1 amendment: a nested-root rename colliding in the parent gives the MOUNT a keep-both name). Server tasks T1–T3
+     complete + reviewed (head `8c4777d`); resume from the ledger, never re-dispatch a task it marks complete.
+     Plan (local branch
      `akashic-3r2a`, plan `docs/superpowers/plans/2026-12-10-3r2a-share-part-of-a-folder.md`, 13 tasks, beta
      `0.7.0-beta.1`, schema 9, API revision 7). **Owner ruling S1 (2026-12-10):** 3R-2 ships as two betas — 3R-2a sharing
      sub-folders/single files/notes with embeds, per-file panel People/Share, Share titled with the clicked item,
