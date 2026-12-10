@@ -1,5 +1,7 @@
 import { setIcon } from 'obsidian';
 
+import type { Invitation } from '../sync/contract';
+import type { InvitationActions } from '../sync/invitationActions';
 import type { FileSyncBadgeState, SyncEngine } from '../sync/engine';
 import { awarenessNames, roleRank, rootForPath } from './presenceProjection';
 import type { AkashicUiChange, AkashicUiStateReader, OverallState, RootView } from './uiState';
@@ -20,6 +22,8 @@ export interface ExplorerActions {
   newFolder(path: string, generation: number): Promise<void>;
   share(rootId: string, generation: number): void;
   more(path: string, generation: number, event: MouseEvent): void;
+  /** Creates the `Shared with me` folder when it does not exist; never removes anything. */
+  ensureSharedFolder(): void | Promise<void>;
 }
 
 const EXPLORER_SELECTOR = '.nav-files-container';
@@ -31,6 +35,11 @@ const ICON_CLASS = 'akashic-explorer-icon';
 const BADGE_CLASS = 'akashic-explorer-badge';
 const LOCAL_BADGE_CLASS = 'akashic-explorer-badge-local';
 const ACTIONS_CLASS = 'akashic-explorer-actions';
+const INVITE_BADGE_CLASS = 'akashic-explorer-badge-invitations';
+const SHARED_FOLDER = 'Shared with me';
+const INVITATIONS_CLASS = 'akashic-explorer-invitations';
+const CARDS_CLASS = 'akashic-explorer-cards';
+const PHONE_WIDTH = 600;
 
 /** Public-DOM file-explorer integration. All lookups fail soft when Obsidian recycles markup. */
 export class Explorer {
@@ -45,12 +54,16 @@ export class Explorer {
   private readonly people = new Map<string, number | Promise<void>>();
   private readonly presence = new Map<string, readonly string[]>();
   private readonly presenceRequests = new Set<string>();
+  private offInvitations: (() => void) | null = null;
+  private resize: (() => void) | null = null;
+  private folderRequested = false;
   private started = false;
 
   constructor(
     private readonly document: Document,
     private readonly state: AkashicUiStateReader,
     private readonly actions: ExplorerActions,
+    private readonly invitations: InvitationActions | null = null,
   ) {}
 
   start(): void {
@@ -61,6 +74,12 @@ export class Explorer {
       this.prunePeople();
       this.refresh();
     });
+    this.offInvitations = this.invitations?.subscribe(() => this.refresh()) ?? null;
+    const view = this.document.defaultView;
+    if (view !== null && view !== undefined) {
+      this.resize = () => this.refresh();
+      view.addEventListener('resize', this.resize);
+    }
     const Observer = this.document.defaultView?.MutationObserver;
     const target = this.document.body ?? this.document.documentElement;
     if (Observer !== undefined && target !== null) {
@@ -82,6 +101,11 @@ export class Explorer {
     this.observer = null;
     this.offState?.();
     this.offState = null;
+    this.offInvitations?.();
+    this.offInvitations = null;
+    if (this.resize !== null) this.document.defaultView?.removeEventListener('resize', this.resize);
+    this.resize = null;
+    this.folderRequested = false;
     this.detachEngine();
     this.engine = null;
     for (const [row, events] of this.rowEvents) {
@@ -132,7 +156,103 @@ export class Explorer {
       explorer.classList.toggle(ACTIVE_CLASS, this.state.roots.length > 0);
       this.renderSummary(explorer);
       for (const row of explorer.querySelectorAll<HTMLElement>(ROW_SELECTOR)) this.decorate(row);
+      this.renderInvitations(explorer);
     }
+    this.requestSharedFolder();
+  }
+
+  private waiting(): Invitation[] {
+    return this.invitations?.visible(this.state.invitations) ?? [];
+  }
+
+  /** Asks once per waiting episode for the folder the invitations sit under. */
+  private requestSharedFolder(): void {
+    if (this.waiting().length === 0) {
+      this.folderRequested = false;
+      return;
+    }
+    if (this.folderRequested) return;
+    this.folderRequested = true;
+    void Promise.resolve(this.actions.ensureSharedFolder()).catch(() => {
+      this.folderRequested = false;
+    });
+  }
+
+  private renderInvitations(explorer: HTMLElement): void {
+    const invitations = this.invitations;
+    const waiting = this.waiting();
+    const phone = (this.document.defaultView?.innerWidth ?? PHONE_WIDTH + 1) < PHONE_WIDTH;
+    const signature = JSON.stringify([
+      phone,
+      waiting.map((invitation) => [
+        invitation.id, invitation.fromName, invitation.vaultName, invitations?.inFlight(invitation.id) ?? false,
+      ]),
+    ]);
+    // Rows go under the folder's own children; phone cards close the drawer.
+    const folder = explorer.querySelector<HTMLElement>(`.nav-folder-title[data-path="${SHARED_FOLDER}"]`);
+    const children = folder?.parentElement?.querySelector<HTMLElement>(':scope > .nav-folder-children') ?? null;
+    const holder = phone || waiting.length === 0 ? explorer : children;
+    const className = phone ? CARDS_CLASS : INVITATIONS_CLASS;
+    for (const stale of explorer.querySelectorAll<HTMLElement>(`.${INVITATIONS_CLASS}, .${CARDS_CLASS}`)) {
+      if (waiting.length > 0 && stale.dataset.state === signature && stale.parentElement === holder
+        && stale.classList.contains(className)) continue;
+      stale.remove();
+    }
+    if (invitations === null || waiting.length === 0 || holder === null) return;
+    if (holder.querySelector(`:scope > .${className}`) !== null) return;
+    const list = this.document.createElement('div');
+    list.className = className;
+    list.dataset.state = signature;
+    markInjected(list);
+    for (const invitation of waiting) list.append(this.invitationRow(invitation, phone, invitations));
+    if (phone) holder.append(list);
+    else holder.prepend(list);
+  }
+
+  private invitationRow(invitation: Invitation, phone: boolean, invitations: InvitationActions): HTMLElement {
+    const row = this.document.createElement('div');
+    row.className = phone ? 'akashic-explorer-card' : 'akashic-explorer-invitation';
+    markInjected(row);
+    const name = this.document.createElement('span');
+    name.className = phone ? 'akashic-explorer-card-text' : 'akashic-explorer-invitation-name';
+    name.textContent = phone
+      ? `${invitation.fromName} shared “${invitation.vaultName}” with you`
+      : `${invitation.fromName} · ${invitation.vaultName}`;
+    const buttons = this.document.createElement('span');
+    buttons.className = 'akashic-explorer-invitation-actions';
+    const busy = invitations.inFlight(invitation.id);
+    for (const accept of [true, false]) {
+      const button = this.document.createElement('button');
+      button.type = 'button';
+      button.textContent = accept ? 'Accept' : 'Decline';
+      if (accept) button.classList.add('mod-cta');
+      button.disabled = busy;
+      button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        void invitations.answer(invitation.id, accept);
+      });
+      buttons.append(button);
+    }
+    row.append(name, buttons);
+    return row;
+  }
+
+  private renderInvitationBadge(row: HTMLElement, count: number): void {
+    for (const node of row.querySelectorAll(`:scope > ${INJECTED_SELECTOR}`)) {
+      if (!node.classList.contains(INVITE_BADGE_CLASS)) node.remove();
+    }
+    row.classList.remove(ITEM_CLASS);
+    const signature = `${SHARED_FOLDER}:${count}`;
+    let badge = row.querySelector<HTMLElement>(`:scope > .${INVITE_BADGE_CLASS}`);
+    if (badge?.dataset.state === signature) return;
+    badge?.remove();
+    badge = this.document.createElement('span');
+    badge.classList.add(BADGE_CLASS, INVITE_BADGE_CLASS);
+    badge.dataset.state = signature;
+    badge.setAttribute('aria-label', `${count} new`);
+    badge.textContent = `${count} new`;
+    markInjected(badge);
+    row.append(badge);
   }
 
   private renderSummary(explorer: HTMLElement): void {
@@ -175,6 +295,11 @@ export class Explorer {
     const root = path === undefined ? null : rootForPath(this.state, path);
     if (path === undefined) {
       this.clearRow(row);
+      return;
+    }
+    const waiting = path === SHARED_FOLDER && root === null ? this.waiting().length : 0;
+    if (waiting > 0) {
+      this.renderInvitationBadge(row, waiting);
       return;
     }
     if (root === null) {

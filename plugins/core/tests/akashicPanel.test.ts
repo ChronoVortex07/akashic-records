@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Menu, Modal, Notice } from 'obsidian';
 
 import type { Invitation, Person } from '../src/sync/contract';
+import { InvitationActions } from '../src/sync/invitationActions';
 import type { EngineStatus, SyncEngine, SyncStatus } from '../src/sync/engine';
 import type { RootRecord } from '../src/sync/registry';
 import type { RootInfo } from '../src/sync/rootsContract';
@@ -111,7 +112,12 @@ function setup(state = new TestUiState(), storage = new Map<string, unknown>()) 
       else storage.set(key, value);
     }),
   };
-  const host: AkashicPanelHost = {
+  const invitationMocks = {
+    acceptInvitation: vi.fn(async (_id: string): Promise<unknown> => undefined),
+    declineInvitation: vi.fn(async (_id: string): Promise<void> => undefined),
+    checkInvitations: vi.fn(async (): Promise<void> => undefined),
+  };
+  const baseHost: AkashicPanelHost = {
     app: app as never,
     settings: { serviceUrl: 'https://api.example.test', deviceName: 'iPad' },
     uiState: state,
@@ -120,9 +126,13 @@ function setup(state = new TestUiState(), storage = new Map<string, unknown>()) 
     openSettings: vi.fn(),
     pauseTransfers: vi.fn(),
     resumeTransfers: vi.fn(),
-    acceptInvitation: vi.fn(async () => undefined),
-    declineInvitation: vi.fn(async () => undefined),
-    checkInvitations: vi.fn(async () => undefined),
+    invitationActions: new InvitationActions({
+      accept: (id) => invitationMocks.acceptInvitation(id),
+      decline: (id) => invitationMocks.declineInvitation(id),
+      refresh: () => invitationMocks.checkInvitations(),
+      generation: () => state.generation,
+      notice: (message) => { new Notice(message); },
+    }),
     activeFilePath: vi.fn(() => 'Physics 2026/Lecture 2.md'),
     openShareTarget: vi.fn(),
     changePersonRole: vi.fn(async () => undefined),
@@ -139,6 +149,7 @@ function setup(state = new TestUiState(), storage = new Map<string, unknown>()) 
     resumeSyncSetup: vi.fn(async () => undefined),
     cancelSyncSetup: vi.fn(async () => undefined),
   };
+  const host = Object.assign(baseHost, invitationMocks);
   const panel = new AkashicPanel({} as never, host);
   return { app, host, panel, root: panel.contentEl as unknown as FakeEl, state, storage };
 }
@@ -994,6 +1005,28 @@ describe('Akashic panel', () => {
     await flush();
 
     expect(host.acceptInvitation).toHaveBeenCalledExactlyOnceWith(INVITATION);
+    expect(rootEl.textContent).not.toContain('Cara shared “Biology”');
+  });
+
+  it('an answer started on another surface disables the panel buttons', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.invitations = [{
+      id: INVITATION, vaultId: ROOT_B, vaultName: 'Biology', fromName: 'Cara', role: 'editor',
+      createdAt: '2026-12-08T00:00:00Z', companions: [],
+    }];
+    const { host, panel, root: rootEl } = setup(state);
+    const pending = deferred<undefined>();
+    vi.mocked(host.acceptInvitation).mockImplementation(() => pending.promise);
+    await panel.onOpen();
+    expect(button(rootEl, 'Accept').disabled).toBe(false);
+
+    const answer = host.invitationActions.answer(INVITATION, true);
+    expect(button(rootEl, 'Accept').disabled).toBe(true);
+    expect(button(rootEl, 'Decline').disabled).toBe(true);
+    pending.resolve(undefined);
+    await answer;
+    await flush();
     expect(rootEl.textContent).not.toContain('Cara shared “Biology”');
   });
 

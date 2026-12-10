@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { App } from 'obsidian';
 
 import type { Person } from '../src/sync/contract';
+import { InvitationActions } from '../src/sync/invitationActions';
 import { AkashicPanel, type AkashicPanelHost } from '../src/ui/AkashicPanel';
 import type { AkashicUiChange, AkashicUiStateReader } from '../src/ui/uiState';
 import { flush } from './helpers';
@@ -63,6 +64,9 @@ async function openPanel(stored = new Map<string, unknown>()) {
     app: app as unknown as App,
     settings: { serviceUrl: 'https://api.example.test', deviceName: 'iPad' },
     uiState: state,
+    invitationActions: new InvitationActions({
+      accept: vi.fn(), decline: vi.fn(), refresh: vi.fn(), generation: () => 1, notice: vi.fn(),
+    }),
     activeFilePath: () => 'Physics/Lecture.md',
     pendingSetup: () => null,
     openShareTarget: vi.fn(),

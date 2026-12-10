@@ -777,6 +777,64 @@ body.is-mobile .akashic-panel-sash.is-active::before {
   color: var(--interactive-accent);
 }
 
+/* Invitations waiting under Shared with me, and the phone cards. */
+.akashic-explorer-invitations {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-2-1);
+  padding: var(--size-2-2) var(--size-4-2);
+}
+.akashic-explorer-invitation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-4-2);
+  padding: var(--size-2-2) var(--size-4-2);
+  border-radius: var(--radius-s);
+  background: var(--background-secondary-alt);
+  font-size: var(--font-ui-small);
+}
+.akashic-explorer-invitation-name,
+.akashic-explorer-card-text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-normal);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.akashic-explorer-invitation-actions {
+  display: inline-flex;
+  flex: none;
+  gap: var(--size-2-2);
+}
+.akashic-explorer-invitation-actions button {
+  height: auto;
+  padding: var(--size-2-1) var(--size-4-2);
+  font-size: var(--font-ui-smaller);
+}
+.akashic-explorer-badge-invitations {
+  color: var(--interactive-accent);
+  font-weight: var(--font-semibold);
+}
+.akashic-explorer-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-4-2);
+  margin: var(--size-4-2);
+}
+.akashic-explorer-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-4-2);
+  padding: var(--size-4-3);
+  border: var(--border-width) solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary-alt);
+}
+.akashic-explorer-card .akashic-explorer-card-text {
+  white-space: normal;
+}
+
 /* Public MarkdownView.containerEl action group. */
 .akashic-note-header {
   position: absolute;

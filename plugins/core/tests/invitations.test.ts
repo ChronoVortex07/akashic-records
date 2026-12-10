@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SyncApi } from '../src/sync/api';
 import type { Invitation } from '../src/sync/contract';
+import { InvitationActions } from '../src/sync/invitationActions';
 import {
   INVITATION_POLL_MS,
   InvitationPoller,
@@ -63,5 +64,62 @@ describe('invitation poller', () => {
     await Promise.all([first, second]);
     expect(notice).not.toHaveBeenCalled();
     expect(poller.getInvitations()).toEqual([]);
+  });
+});
+
+describe('invitation actions', () => {
+  function make(generation = { value: 1 }) {
+    const accept = vi.fn(async (_id: string): Promise<unknown> => undefined);
+    const decline = vi.fn(async (_id: string): Promise<void> => undefined);
+    const refresh = vi.fn(async (): Promise<void> => undefined);
+    const notice = vi.fn();
+    const actions = new InvitationActions({
+      accept, decline, refresh, notice, generation: () => generation.value,
+    });
+    return { actions, accept, decline, refresh, notice, generation };
+  }
+  const waiting = (id: string) => ({
+    id, vaultId: 'b'.repeat(32), vaultName: 'Biology', fromName: 'Cara', role: 'editor' as const,
+    createdAt: '2026-12-08T00:00:00Z', companions: [],
+  });
+
+  it('answers one invitation once while it is in flight and hides it afterwards', async () => {
+    const { actions, accept, refresh } = make();
+    let finish: () => void = () => undefined;
+    accept.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const seen = vi.fn();
+    actions.subscribe(seen);
+
+    const first = actions.answer('1'.repeat(32), true);
+    void actions.answer('1'.repeat(32), true);
+    expect(actions.inFlight('1'.repeat(32))).toBe(true);
+    finish();
+    await first;
+
+    expect(accept).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(actions.inFlight('1'.repeat(32))).toBe(false);
+    expect(actions.visible([waiting('1'.repeat(32)), waiting('2'.repeat(32))]).map((i) => i.id))
+      .toEqual(['2'.repeat(32)]);
+    expect(seen).toHaveBeenCalled();
+    // Once the list drops the answered invitation it is forgotten.
+    actions.visible([]);
+    expect(actions.visible([waiting('1'.repeat(32))])).toHaveLength(1);
+  });
+
+  it('a failed answer frees the invitation and tells the person', async () => {
+    const { actions, decline, notice } = make();
+    decline.mockRejectedValueOnce(new Error('offline'));
+    await actions.answer('1'.repeat(32), false);
+    expect(actions.inFlight('1'.repeat(32))).toBe(false);
+    expect(notice).toHaveBeenCalledExactlyOnceWith('Could not decline the invitation. Try again.');
+    expect(actions.visible([waiting('1'.repeat(32))])).toHaveLength(1);
+  });
+
+  it('forgets every answer when the account generation changes', async () => {
+    const { actions, generation } = make();
+    await actions.answer('1'.repeat(32), true);
+    generation.value = 2;
+    expect(actions.visible([waiting('1'.repeat(32))])).toHaveLength(1);
   });
 });

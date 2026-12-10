@@ -31,6 +31,7 @@ import { resolvePlaceholdersBeforeUnbind } from './sync/files';
 import { SyncEngine, type EngineStatus, type OpenNotesSource, type SyncStatus } from './sync/engine';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
+import { InvitationActions } from './sync/invitationActions';
 import { InvitationPoller } from './sync/invitations';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
 import { RootActions, createRootActionPrompt, type ShareTarget } from './sync/rootActions';
@@ -133,6 +134,13 @@ export default class AkashicRecordsPlugin extends Plugin {
   private accountSync: AccountSync | null = null;
   private rootActionCoordinator: RootActionCoordinator | null = null;
   private invitationPoller: InvitationPoller | null = null;
+  readonly invitationActions: InvitationActions = new InvitationActions({
+    accept: (id) => this.acceptInvitation(id),
+    decline: (id) => this.declineInvitation(id),
+    refresh: () => this.checkInvitations(),
+    generation: () => this.syncGeneration,
+    notice: (message) => { if (!this.disposed) new Notice(message); },
+  });
   private invitationAccount: string | null = null;
   private invitationBinding: string | null = null;
   private readonly editorSync = new EditorEngineHost();
@@ -263,7 +271,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       newFolder: (path, generation) => this.createExplorerItem(path, 'folder', generation),
       share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
       more: (path, generation, event) => this.openExplorerMenu(path, generation, event),
-    });
+      ensureSharedFolder: () => this.ensureSharedFolder(),
+    }, this.invitationActions);
     this.explorer.start();
     this.noteHeader = new NoteHeader(this.app.workspace, workspaceDocument, this.uiState, {
       openPanel: () => { void this.activateView(); },
@@ -969,6 +978,12 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   subscribeInvitations(listener: () => void): () => void {
     return this.invitationPoller?.subscribe(listener) ?? (() => undefined);
+  }
+
+  /** Creates `Shared with me` for waiting invitations; an existing folder (or file) is left alone. */
+  private async ensureSharedFolder(): Promise<void> {
+    if (this.disposed || this.app.vault.getAbstractFileByPath('Shared with me') !== null) return;
+    await this.app.vault.createFolder('Shared with me').catch(() => undefined);
   }
 
   async checkInvitations(): Promise<void> {

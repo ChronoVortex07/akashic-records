@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 
+import { InvitationActions } from '../src/sync/invitationActions';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { App } from 'obsidian';
 
@@ -48,8 +49,10 @@ describe('rebuilt UI toggle focus', () => {
       settings: { serviceUrl: 'https://api.example.test', deviceName: 'iPad' },
       uiState: state,
       signIn: vi.fn(), openSignInCodeModal: vi.fn(), openSettings: vi.fn(),
-      pauseTransfers: vi.fn(), resumeTransfers: vi.fn(), acceptInvitation: vi.fn(),
-      declineInvitation: vi.fn(), checkInvitations: vi.fn(), activeFilePath: () => null,
+      pauseTransfers: vi.fn(), resumeTransfers: vi.fn(), invitationActions: new InvitationActions({
+        accept: vi.fn(), decline: vi.fn(), refresh: vi.fn(), generation: () => 1, notice: vi.fn(),
+      }),
+      activeFilePath: () => null,
       openShareTarget: vi.fn(), changePersonRole: vi.fn(), removePerson: vi.fn(),
       openDevicesModal: vi.fn(), signOut: vi.fn(), listRoots: vi.fn(), addRoots: vi.fn(),
       autoAdd: vi.fn(), setAutoAdd: vi.fn(), listDeletedRoots: vi.fn(),

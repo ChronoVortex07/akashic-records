@@ -20,6 +20,7 @@ import type {
   StorageView,
 } from '../src/ui/uiState';
 import type { Invitation, Person } from '../src/sync/contract';
+import { InvitationActions } from '../src/sync/invitationActions';
 import type { TransferView } from '../src/sync/transferLane';
 import { flush } from './helpers';
 
@@ -114,7 +115,40 @@ function actions(): ExplorerActions {
     newFolder: vi.fn(async () => undefined),
     share: vi.fn(),
     more: vi.fn(),
+    ensureSharedFolder: vi.fn(async () => undefined),
   };
+}
+
+function invitation(id: string, fromName = 'Cara', vaultName = 'Biology'): Invitation {
+  return {
+    id, vaultId: 'b'.repeat(32), vaultName, fromName, role: 'editor',
+    createdAt: '2026-12-08T00:00:00Z', companions: [],
+  };
+}
+
+function invitationSurface(state: TestUiState) {
+  const accept = vi.fn(async (_id: string): Promise<unknown> => undefined);
+  const decline = vi.fn(async (_id: string): Promise<void> => undefined);
+  const refresh = vi.fn(async (): Promise<void> => undefined);
+  const notice = vi.fn();
+  const invitations = new InvitationActions({
+    accept, decline, refresh, notice, generation: () => state.generation,
+  });
+  return { invitations, accept, decline, refresh, notice };
+}
+
+function sharedFolder(): { folder: HTMLElement; title: HTMLElement; children: HTMLElement } {
+  const folder = document.createElement('div');
+  folder.className = 'tree-item nav-folder';
+  const title = row('Shared with me', 'folder');
+  const children = document.createElement('div');
+  children.className = 'tree-item-children nav-folder-children';
+  folder.append(title, children);
+  return { folder, title, children };
+}
+
+function setWidth(width: number): void {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
 }
 
 describe('Akashic explorer', () => {
@@ -526,5 +560,153 @@ describe('SyncEngine.badgeFor', () => {
       badge: 'needs-attention', detail: 'Needs attention — Document access was revoked',
     });
     expect(engine.badgeFor('plain.pdf')).toBeNull();
+  });
+});
+
+describe('invitations in the explorer', () => {
+  it('invitation rows render under Shared with me with Accept and Decline', () => {
+    setWidth(1200);
+    const { folder, children } = sharedFolder();
+    explorer(folder);
+    const state = new TestUiState();
+    state.invitations = [invitation('1'.repeat(32)), invitation('2'.repeat(32), 'Dan', 'Notes.md')];
+    const { invitations, accept, decline } = invitationSurface(state);
+    const integration = new Explorer(document, state, actions(), invitations);
+    integration.start();
+    try {
+      const rows = [...children.querySelectorAll<HTMLElement>('.akashic-explorer-invitation')];
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.querySelector('.akashic-explorer-invitation-name')?.textContent).toBe('Cara · Biology');
+      expect(rows[1]?.querySelector('.akashic-explorer-invitation-name')?.textContent).toBe('Dan · Notes.md');
+      expect([...rows[0]!.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Accept', 'Decline']);
+      rows[0]!.querySelectorAll('button')[0]!.click();
+      expect(accept).toHaveBeenCalledExactlyOnceWith('1'.repeat(32));
+      rows[1]!.querySelectorAll('button')[1]!.click();
+      expect(decline).toHaveBeenCalledExactlyOnceWith('2'.repeat(32));
+    } finally {
+      integration.stop();
+    }
+  });
+
+  it('answering from the explorer disables both surfaces', async () => {
+    setWidth(1200);
+    const { folder, children } = sharedFolder();
+    explorer(folder);
+    const state = new TestUiState();
+    const id = '1'.repeat(32);
+    state.invitations = [invitation(id)];
+    const surface = invitationSurface(state);
+    let finish: () => void = () => undefined;
+    surface.accept.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const integration = new Explorer(document, state, actions(), surface.invitations);
+    integration.start();
+    try {
+      [...children.querySelectorAll('button')][0]!.click();
+      expect(surface.invitations.inFlight(id)).toBe(true);
+      const [nextAccept, nextDecline] = [...children.querySelectorAll('button')];
+      expect(nextAccept!.disabled).toBe(true);
+      expect(nextDecline!.disabled).toBe(true);
+      nextAccept!.click();
+      expect(surface.accept).toHaveBeenCalledOnce();
+      finish();
+      await flush();
+      expect(children.querySelector('.akashic-explorer-invitation')).toBeNull();
+    } finally {
+      integration.stop();
+    }
+  });
+
+  it('Shared with me is created only while an invitation waits', () => {
+    setWidth(1200);
+    explorer(row('Daily.md'));
+    const state = new TestUiState();
+    const surface = invitationSurface(state);
+    const handlers = actions();
+    const integration = new Explorer(document, state, handlers, surface.invitations);
+    integration.start();
+    try {
+      state.emit();
+      expect(handlers.ensureSharedFolder).not.toHaveBeenCalled();
+
+      state.invitations = [invitation('1'.repeat(32))];
+      state.emit();
+      state.emit();
+      expect(handlers.ensureSharedFolder).toHaveBeenCalledOnce();
+
+      state.invitations = [];
+      state.emit();
+      state.emit();
+      expect(handlers.ensureSharedFolder).toHaveBeenCalledOnce();
+    } finally {
+      integration.stop();
+    }
+  });
+
+  it('the folder badge counts waiting invitations', () => {
+    setWidth(1200);
+    const { folder, title } = sharedFolder();
+    explorer(folder);
+    const state = new TestUiState();
+    const surface = invitationSurface(state);
+    const integration = new Explorer(document, state, actions(), surface.invitations);
+    integration.start();
+    try {
+      expect(title.querySelector('.akashic-explorer-badge')).toBeNull();
+      state.invitations = [invitation('1'.repeat(32))];
+      state.emit();
+      expect(title.querySelector('.akashic-explorer-badge')?.textContent).toBe('1 new');
+      state.invitations = [invitation('1'.repeat(32)), invitation('2'.repeat(32))];
+      state.emit();
+      expect(title.querySelectorAll('.akashic-explorer-badge')).toHaveLength(1);
+      expect(title.querySelector('.akashic-explorer-badge')?.textContent).toBe('2 new');
+      state.invitations = [];
+      state.emit();
+      expect(title.querySelector('.akashic-explorer-badge')).toBeNull();
+    } finally {
+      integration.stop();
+    }
+  });
+
+  it('phone width renders cards', () => {
+    setWidth(500);
+    const { folder, children } = sharedFolder();
+    const container = explorer(folder);
+    const state = new TestUiState();
+    state.invitations = [invitation('1'.repeat(32))];
+    const { invitations, accept } = invitationSurface(state);
+    const integration = new Explorer(document, state, actions(), invitations);
+    integration.start();
+    try {
+      const cards = container.querySelectorAll<HTMLElement>('.akashic-explorer-card');
+      expect(cards).toHaveLength(1);
+      expect(cards[0]?.querySelector('.akashic-explorer-card-text')?.textContent)
+        .toBe('Cara shared “Biology” with you');
+      expect(children.querySelector('.akashic-explorer-invitation')).toBeNull();
+      expect(container.lastElementChild?.classList.contains('akashic-explorer-cards')).toBe(true);
+      cards[0]!.querySelectorAll('button')[0]!.click();
+      expect(accept).toHaveBeenCalledOnce();
+    } finally {
+      integration.stop();
+    }
+  });
+
+  it('injected rows never reach the vault', () => {
+    setWidth(1200);
+    const { folder, children } = sharedFolder();
+    const container = explorer(folder);
+    const state = new TestUiState();
+    state.invitations = [invitation('1'.repeat(32))];
+    const { invitations } = invitationSurface(state);
+    const integration = new Explorer(document, state, actions(), invitations);
+    integration.start();
+    const injected = [...children.querySelectorAll<HTMLElement>('[data-akashic-explorer]')];
+    expect(injected.length).toBeGreaterThan(0);
+    for (const node of [...injected, ...injected.flatMap((n) => [...n.querySelectorAll<HTMLElement>('*')])]) {
+      expect(node.dataset.path).toBeUndefined();
+      expect(node.matches('.nav-file-title, .nav-folder-title')).toBe(false);
+    }
+    expect(container.querySelectorAll('[data-path]')).toHaveLength(1);
+    integration.stop();
+    expect(document.querySelector('[data-akashic-explorer]')).toBeNull();
   });
 });

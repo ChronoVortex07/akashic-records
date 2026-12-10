@@ -1,7 +1,8 @@
 import { ItemView, Menu, Notice, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
 
 import type { CoreSettings } from '../settings';
-import type { Person, ShareRole } from '../sync/contract';
+import type { Invitation, Person, ShareRole } from '../sync/contract';
+import type { InvitationActions } from '../sync/invitationActions';
 import type { ShareTarget } from '../sync/rootActions';
 import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
@@ -33,9 +34,7 @@ export interface AkashicPanelHost {
   openSettings(): void;
   pauseTransfers(): void;
   resumeTransfers(): void;
-  acceptInvitation(id: string): Promise<unknown>;
-  declineInvitation(id: string): Promise<void>;
-  checkInvitations(): Promise<void>;
+  readonly invitationActions: InvitationActions;
   activeFilePath(): string | null;
   openShareTarget(target: ShareTarget): void;
   changePersonRole(
@@ -105,8 +104,7 @@ export class AkashicPanel extends ItemView {
   private accountGeneration: number | null = null;
   private addRootsRequest = 0;
   private trashRequest = 0;
-  private readonly invitationsInFlight = new Set<string>();
-  private readonly settledInvitations = new Set<string>();
+  private offInvitations: (() => void) | null = null;
   private readonly restoringRoots = new Set<string>();
   private openSections = new Set<PanelSectionId>(PANEL_SECTION_ORDER);
   private weights = new Map<PanelSectionId, number>();
@@ -146,12 +144,15 @@ export class AkashicPanel extends ItemView {
       this.consumeChange(change);
       this.render();
     });
+    this.offInvitations = this.host.invitationActions.subscribe(() => this.render());
     this.render();
   }
 
   override async onClose(): Promise<void> {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    this.offInvitations?.();
+    this.offInvitations = null;
     this.resetAccountState();
     this.accountGeneration = null;
     this.endDrag?.();
@@ -454,24 +455,20 @@ export class AkashicPanel extends ItemView {
       });
       const actions = card.createDiv({ cls: 'akashic-panel-actions' });
       const accept = keyed(actions.createEl('button', { cls: 'mod-cta', text: 'Accept' }), `invitation:${invitation.id}:accept`);
-      accept.disabled = this.invitationsInFlight.has(invitation.id);
+      accept.disabled = this.host.invitationActions.inFlight(invitation.id);
       accept.addEventListener('click', () => {
-        void this.answerInvitation(invitation.id, true);
+        void this.host.invitationActions.answer(invitation.id, true);
       });
       const decline = keyed(actions.createEl('button', { text: 'Decline' }), `invitation:${invitation.id}:decline`);
-      decline.disabled = this.invitationsInFlight.has(invitation.id);
+      decline.disabled = this.host.invitationActions.inFlight(invitation.id);
       decline.addEventListener('click', () => {
-        void this.answerInvitation(invitation.id, false);
+        void this.host.invitationActions.answer(invitation.id, false);
       });
     }
   }
 
-  private visibleInvitations(): typeof this.host.uiState.invitations {
-    const visibleIds = new Set(this.host.uiState.invitations.map(({ id }) => id));
-    for (const id of this.settledInvitations) {
-      if (!visibleIds.has(id)) this.settledInvitations.delete(id);
-    }
-    return this.host.uiState.invitations.filter(({ id }) => !this.settledInvitations.has(id));
+  private visibleInvitations(): readonly Invitation[] {
+    return this.host.invitationActions.visible(this.host.uiState.invitations);
   }
 
   private syncPeopleRoot(): RootView | undefined {
@@ -759,37 +756,6 @@ export class AkashicPanel extends ItemView {
     this.render();
   }
 
-  private async answerInvitation(id: string, accept: boolean): Promise<void> {
-    if (this.invitationsInFlight.has(id) || this.settledInvitations.has(id)) return;
-    const generation = this.currentGeneration();
-    this.invitationsInFlight.add(id);
-    this.render();
-    try {
-      if (accept) await this.host.acceptInvitation(id);
-      else await this.host.declineInvitation(id);
-    } catch {
-      if (!this.isCurrent(generation)) return;
-      this.invitationsInFlight.delete(id);
-      this.render();
-      new Notice(`Could not ${accept ? 'accept' : 'decline'} the invitation. Try again.`);
-      return;
-    }
-    if (!this.isCurrent(generation)) return;
-    this.invitationsInFlight.delete(id);
-    this.settledInvitations.add(id);
-    this.render();
-    try {
-      await this.host.checkInvitations();
-    } catch {
-      if (this.isCurrent(generation)) {
-        new Notice(
-          `The invitation was ${accept ? 'accepted' : 'declined'}, ` +
-          'but the invitations list could not be refreshed. Try again.',
-        );
-      }
-    }
-  }
-
   private async loadPeople(rootId: string, generation: number): Promise<void> {
     const accountGeneration = this.currentGeneration();
     let people: Awaited<ReturnType<AkashicUiStateReader['peopleFor']>>;
@@ -937,8 +903,6 @@ export class AkashicPanel extends ItemView {
     this.personAccessRequest++;
     this.addRootsRequest = 0;
     this.trashRequest = 0;
-    this.invitationsInFlight.clear();
-    this.settledInvitations.clear();
     this.restoringRoots.clear();
     this.addRootsModal?.close();
     this.addRootsModal = null;
