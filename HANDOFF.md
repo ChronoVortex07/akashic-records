@@ -284,6 +284,13 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
+   - **0e. 3R-2a "sharing part of an Akashic folder" — PLAN WRITTEN 2026-12-10, not started** (local branch
+     `akashic-3r2a`, plan `docs/superpowers/plans/2026-12-10-3r2a-share-part-of-a-folder.md`, 13 tasks, beta
+     `0.7.0-beta.1`, schema 9, API revision 7). **Owner ruling S1 (2026-12-10):** 3R-2 ships as two betas — 3R-2a sharing
+     sub-folders/single files/notes with embeds, per-file panel People/Share, Share titled with the clicked item,
+     invitations under `Shared with me` in the explorer, old-client refusal; **3R-2b** (move prompts, out-to-local as its
+     own root, cross-root moves with history, *Make my own copy here*) is planned after 2a merges. Builder's calls C1–C11
+     are in the plan header. Next: owner review of the plan + execution method.
    - **0d. Panel panes + Share frame → plugin beta `0.6.0-beta.3` — PUBLISHED 2026-12-09; owner Android + iPad device
      check PASSED 2026-12-10 (G1, G2a–G2e, test-matrix §12).** Tag on `6ef9d8e`; release assets identical to the local
      build. G1: the Share dialog's empty right strip was Obsidian's 560 px `--dialog-width` frame around our 30rem
