@@ -707,15 +707,15 @@ export class RootRuntime {
     });
   }
 
-  /** Restores what a refused parent delete removed from the tracked durable copy, as the parent does; no listing. */
-  async restoreDeletedRoot(): Promise<void> {
+  /** Restores what a refused or moved-back parent delete removed, from the tracked durable copy; no listing. */
+  async restoreDeletedRoot(failed: (error: unknown) => void): Promise<void> {
     await this.queueChange(async () => {
       const tree = this.tree;
       if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
       const tracked = tree.trackedNodes();
       for (const node of tracked.values()) {
         if (node.parentId !== null && tracked.has(node.parentId)) continue;
-        await this.roleGate?.restoreDeletedSubtree(node);
+        await this.roleGate?.restoreDeletedSubtree(node, [], failed);
       }
       this.notifyNodes();
       await this.refreshStatus();

@@ -5,6 +5,27 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 8 fix round 2 (2026-12-10): top-delete handling again sees
+the whole batch, and the covered-delete drop now removes only deletes in the
+covering delete's own root or in a mounted root. A placed root under a deleted
+folder therefore keeps its 3R-1 top delete. Move back of a parent top also
+restores its mounted roots from their local copies, even when the parent's
+listing fails. A nested restore continues past a failing entry and records each
+failure. An empty mounted root gets its folder back. The five mutations below
+were killed and restored; the two halves of the first are redundant guards, and
+each survives alone. The focused gate passed **337/337**
+(`2787-scripts-plugin-sh-filter-akashic-records.log`); the full plugin gate
+passed **1,852** with **55 skipped** (`2795-scripts-plugin-sh-check.log`); the
+one-shot E2E run passed **55/55** (`2796-scripts-e2e-sh.log`).
+
+| 3R-2a Task 8 fix round 2 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Top-delete handling on the filtered batch **and** a drop that ignores the resolved root (the round-1 code) | `deleting a folder holding a placed root with a mount runs that root's top delete` (owner, editor); `deleting a whole-vault folder holding a standalone root with a mount…` | 3 failed (`2794-scripts-plugin-sh-filter-akashic-records.log`). Each half alone is masked by the other (`2788`, `2789`: 131 passed) |
+| Move back restores only the parent | `moving back a deleted parent top brings back its mounted root's files`; placed-root editor case | 2 failed (`2790-scripts-plugin-sh-filter-akashic-records.log`) |
+| Mounted restore only after a successful parent relist | Same | 2 failed (`2791-scripts-plugin-sh-filter-akashic-records.log`) |
+| Nested restore stops at its first failing entry | `a nested restore continues past an entry that fails` | 1 failed (`2792-scripts-plugin-sh-filter-akashic-records.log`) |
+| No folder for an empty mounted root | `a refused delete brings back an empty mount nested inside the mounted root` | 1 failed (`2793-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 8 fix round 1 (2026-12-10): the highest delete in a batch
 that covers a mount (or is one) is now the only delete for its subtree in every
 root, in any event order; a late delete beneath it is suppressed by the router.

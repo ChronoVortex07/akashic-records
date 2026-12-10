@@ -254,9 +254,13 @@ export class RoleGate {
     return 'handled';
   }
 
-  /** A refused delete brings back only what is missing on disk; mounts keep their folder, not content. */
-  restoreDeletedSubtree(node: LocalNode, mounts: readonly LocalNode[] = []): Promise<void> {
-    return this.restore(node, mounts, true);
+  /**
+   * A refused delete brings back only what is missing on disk; mounts keep their folder, not content.
+   * With `failed`, a failing entry is reported there and the rest are still restored.
+   */
+  restoreDeletedSubtree(node: LocalNode, mounts: readonly LocalNode[] = [],
+    failed?: (error: unknown) => void): Promise<void> {
+    return this.restore(node, mounts, true, failed);
   }
 
   refusedDelete(name: string): void {
@@ -387,16 +391,22 @@ export class RoleGate {
   private at(path: string): LocalNode | undefined {
     return [...this.deps.tree.trackedNodes().values()].find((node) => nameKey(node.path) === nameKey(path));
   }
-  private async restore(node: LocalNode, mounts: readonly LocalNode[] = [], missingOnly = false): Promise<void> {
+  private async restore(node: LocalNode, mounts: readonly LocalNode[] = [], missingOnly = false,
+    failed?: (error: unknown) => void): Promise<void> {
     const mountIds = new Set(mounts.map((entry) => entry.id));
     const nodes = [...new Map([node, ...this.deps.tree.trackedNodes().values(), ...mounts]
       .map((entry) => [entry.id, entry])).values()]
       .filter((entry) => entry.id === node.id || entry.path.startsWith(`${node.path}/`))
       .sort((a, b) => a.path.length - b.path.length);
     for (const entry of nodes) {
-      if (entry.kind === 'folder') await this.adapter.createFolder(entry.path);
-      else if (!mountIds.has(entry.id) && !(missingOnly && await this.adapter.stat(entry.path) !== null)) {
-        await this.deps.tree.restore(entry);
+      try {
+        if (entry.kind === 'folder') await this.adapter.createFolder(entry.path);
+        else if (!mountIds.has(entry.id) && !(missingOnly && await this.adapter.stat(entry.path) !== null)) {
+          await this.deps.tree.restore(entry);
+        }
+      } catch (error) {
+        if (failed === undefined) throw error;
+        failed(error);
       }
     }
   }

@@ -736,7 +736,13 @@ export class SyncEngine {
   async restoreRoot(rootId: string): Promise<void> {
     const runtime = this.held.get(rootId)?.runtime;
     if (runtime === undefined) throw new Error('Root is not running');
-    await runtime.restoreRoot();
+    // Move back of a parent top: its mounted roots received no deletes and restore their own local copies,
+    // also when the parent's listing fails.
+    try { await runtime.restoreRoot(); }
+    finally {
+      await this.restoreMountedDelete([...this.records.values()].flatMap((record) =>
+        record.mount?.parentRootId === rootId ? [record.rootId] : []));
+    }
   }
 
   private async prepareNestedDeleteUndo(rootId: string, rel: string): Promise<void> {
@@ -765,8 +771,12 @@ export class SyncEngine {
       }
     }
     for (const rootId of restore) {
-      try { await this.held.get(rootId)?.runtime.restoreDeletedRoot(); }
-      catch (error: unknown) { this.recordHostError(error); }
+      const record = this.records.get(rootId);
+      try {
+        // An empty mounted root has no entry whose restore would bring its folder back.
+        if (record?.kind === 'folder') await this.adapter.createFolder(record.path);
+        await this.held.get(rootId)?.runtime.restoreDeletedRoot((error) => this.recordHostError(error));
+      } catch (error: unknown) { this.recordHostError(error); }
     }
   }
 
@@ -1467,9 +1477,10 @@ export class SyncEngine {
           await this.deleteQuietPromise;
           continue;
         }
-        const batch = this.withoutCoveredDeletes(this.pendingChanges.splice(0));
+        const batch = this.pendingChanges.splice(0);
+        const routed = this.withoutCoveredDeletes(batch);
         const deletedRoots = await this.deletedRoots(batch);
-        for (const change of batch) {
+        for (const change of routed) {
           try {
             if (change.type === 'delete' && deletedRoots.has(this.index.resolve(change.path)?.rootId ?? '')) {
               this.arrivals.delete(change);
@@ -1490,14 +1501,18 @@ export class SyncEngine {
     }
   }
 
-  /** A delete covering a mount is the only delete for its subtree, in every root and in any event order. */
+  /**
+   * A delete covering a mount is the only delete for its own root's part of the subtree and for every mounted
+   * root below it, in any event order. Another placed root's deletes stay for its own top-delete handling.
+   */
   private withoutCoveredDeletes(batch: Parameters<typeof routeChange>[0][]): Parameters<typeof routeChange>[0][] {
     const mounts = [...this.records.values()].flatMap((record) => record.mount === undefined ? [] : [record.path]);
-    const covering = batch.flatMap((change) =>
-      change.type === 'delete' && mounts.some((mount) => pathContains(change.path, mount)) ? [change.path] : []);
+    const covering = batch.flatMap(({ type, path }) => type === 'delete' && mounts.some((mount) => pathContains(path, mount))
+      ? [{ path, rootId: this.index.resolve(path)?.rootId }] : []);
     return batch.filter((change) => {
-      const covered = change.type === 'delete' &&
-        covering.some((top) => pathKey(top) !== pathKey(change.path) && pathContains(top, change.path));
+      const rootId = change.type === 'delete' ? this.index.resolve(change.path)?.rootId : undefined;
+      const covered = rootId !== undefined && covering.some((top) => pathKey(top.path) !== pathKey(change.path) &&
+        pathContains(top.path, change.path) && (rootId === top.rootId || this.records.get(rootId)?.mount !== undefined));
       if (covered) this.arrivals.delete(change);
       return !covered;
     });

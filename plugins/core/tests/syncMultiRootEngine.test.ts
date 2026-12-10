@@ -40,6 +40,8 @@ const CONTAINER_A = '56565656565656565656565656565656';
 const NOTE_OWN = '78787878787878787878787878787878';
 const MOUNT_OTHER = '89898989898989898989898989898989';
 const ROOT_OTHER = '9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a';
+const ROOT_W = 'abababababababababababababababab';
+const FOLDER_W = 'bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc';
 /** One physical delete of `A/Container` (its own `Own.md` and the mount `Shared`), in each event order. */
 const CONTAINER_DELETES: Record<string, string[]> = {
   'parent first': ['A/Container', 'A/Container/Own.md', 'A/Container/Shared', 'A/Container/Shared/Note.md'],
@@ -657,6 +659,136 @@ describe('SyncEngine multi-root core', () => {
     ]);
     expect(await f.vault.readText('A/Container/Own.md')).toBe('own text');
     expect(f.engine.status().aggregate).toMatchObject({ state: 'error', lastError: 'Sync engine is not running' });
+  });
+
+  it('a nested restore continues past an entry that fails', async () => {
+    const f = await containerFixture('editor');
+    const clean = 'clean nested note';
+    f.nodes.get(ROOT_B)!.push(nodeView(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean)));
+    const seeded = await openLocalStore('store-b', f.idb);
+    await seeded.mutate({ putNodes: [localNode(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean), clean.length)] });
+    const synced = new Y.Doc(); synced.getText('content').insert(0, clean);
+    await seeded.appendUpdate(NOTE_CLEAN, Y.encodeStateAsUpdate(synced)); synced.destroy();
+    seeded.close();
+    await f.vault.writeText('B/Clean.md', clean);
+    refuseParentDeletes(f);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.engine.setRootActions(actionFixture(f, async () => null).actions);
+    const restoreSynced = DocManager.prototype.restoreSynced;
+    let failed: string | null = null;
+    vi.spyOn(DocManager.prototype, 'restoreSynced').mockImplementation(async function (this: DocManager, nodeId: string) {
+      if (failed === null && (nodeId === NOTE_B || nodeId === NOTE_CLEAN)) {
+        failed = nodeId;
+        throw new Error('disk busy');
+      }
+      return restoreSynced.call(this, nodeId);
+    });
+    const noticeCount = Notice.messages.length;
+
+    await f.vault.trash('A/Container');
+    emitDeletes(f.vault, ['A/Container']);
+    f.clock.advance(250);
+    await vi.waitFor(() => expect(Notice.messages.length).toBe(noticeCount + 1));
+    await parentSettled(f);
+
+    expect(failed).not.toBeNull();
+    if (failed === NOTE_B) expect(await f.vault.readText('A/Container/Shared/Clean.md')).toBe(clean);
+    else expect(await f.vault.readText('A/Container/Shared/Note.md')).toBe('bravo');
+    expect(await f.vault.readText('A/Container/Own.md')).toBe('own text');
+    expect(deleteOps(f)).toHaveLength(1);
+    expect(f.engine.status().aggregate).toMatchObject({ state: 'error', lastError: 'disk busy' });
+  });
+
+  it('a refused delete brings back an empty mount nested inside the mounted root', async () => {
+    const f = await containerFixture('editor');
+    f.nodes.get(ROOT_B)!.push({ ...nodeView(MOUNT_OTHER, 'Inner', 'folder'), mount: { rootId: ROOT_OTHER, kind: 'folder' } });
+    f.nodes.set(ROOT_OTHER, []);
+    const inner: RootInfo = { id: ROOT_OTHER, name: 'Inner', kind: 'folder', role: 'editor', ownerName: 'Owner',
+      parent: { rootId: ROOT_B, mountNodeId: MOUNT_OTHER }, leadRootId: null };
+    f.api.listRoots = async () => [f.outer, f.nested, inner];
+    refuseParentDeletes(f);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    await vi.waitFor(() => expect(f.engine.runtime(ROOT_OTHER)).not.toBeNull());
+    expect(f.engine.rootRecord(ROOT_OTHER)).toMatchObject({ path: 'A/Container/Shared/Inner' });
+    expect(await f.vault.pathExists('A/Container/Shared/Inner')).toBe(true);
+    f.engine.setRootActions(actionFixture(f, async () => null).actions);
+    const noticeCount = Notice.messages.length;
+
+    await f.vault.trash('A/Container');
+    emitDeletes(f.vault, ['A/Container', 'A/Container/Shared/Inner']);
+    f.clock.advance(250);
+    await vi.waitFor(() => expect(Notice.messages.length).toBe(noticeCount + 1));
+    await parentSettled(f);
+
+    expect(await f.vault.pathExists('A/Container/Shared/Inner')).toBe(true);
+    expect(await f.vault.readText('A/Container/Shared/Note.md')).toBe('bravo');
+    expect(vi.mocked(f.api.applyOps).mock.calls.filter(([rootId]) => rootId !== ROOT_A)).toEqual([]);
+  });
+
+  it.each(['owner', 'editor'] as const)(
+    'deleting a folder holding a placed root with a mount runs that root\'s top delete (%s)', async (role) => {
+    const f = await placedNestedFixture('X', role);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'X/A/Shared' });
+    const prompt = vi.fn(async () => null);
+    const action = actionFixture(f, prompt);
+    f.engine.setRootActions(action.actions);
+
+    await f.vault.trash('X');
+    emitDeletes(f.vault, ['X', 'X/A', 'X/A/Note.md', 'X/A/Shared', 'X/A/Shared/Note.md']);
+    f.clock.advance(250);
+    if (role === 'owner') {
+      await vi.waitFor(() => expect(action.api.trashRoot).toHaveBeenCalledExactlyOnceWith(ROOT_A));
+      expect(prompt).not.toHaveBeenCalled();
+    } else {
+      await vi.waitFor(() => expect(prompt).toHaveBeenCalledOnce());
+      await vi.waitFor(async () => expect(await f.vault.pathExists('X/A/Shared/Note.md')).toBe(true));
+      expect(await f.vault.readText('X/A/Shared/Note.md')).toBe('bravo');
+      expect(action.api.trashRoot).not.toHaveBeenCalled();
+    }
+    await delay(40);
+
+    expect(deleteOps(f)).toEqual([]);
+    expect(vi.mocked(f.api.applyOps).mock.calls.filter(([rootId]) => rootId === ROOT_B)).toEqual([]);
+    expect(action.api.leave).not.toHaveBeenCalled();
+  });
+
+  it('deleting a whole-vault folder holding a standalone root with a mount runs that root\'s top delete', async () => {
+    const f = await placedNestedFixture('Projects', 'owner', true);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.engine.runtime(ROOT_W)).not.toBeNull();
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'Projects/A/Shared' });
+    const action = actionFixture(f, async () => null);
+    f.engine.setRootActions(action.actions);
+
+    await f.vault.trash('Projects');
+    emitDeletes(f.vault, ['Projects', 'Projects/A', 'Projects/A/Note.md', 'Projects/A/Shared', 'Projects/A/Shared/Note.md']);
+    f.clock.advance(250);
+    await vi.waitFor(() => expect(action.api.trashRoot).toHaveBeenCalledExactlyOnceWith(ROOT_A));
+    await delay(40);
+
+    expect(deleteOps(f).filter(({ rootId }) => rootId !== ROOT_W)).toEqual([]);
+    expect(vi.mocked(f.api.applyOps).mock.calls.filter(([rootId]) => rootId === ROOT_B)).toEqual([]);
+  });
+
+  it('moving back a deleted parent top brings back its mounted root\'s files', async () => {
+    const f = await placedNestedFixture('', 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const prompt = vi.fn(async () => 'move-back');
+    const action = actionFixture(f, prompt);
+    f.engine.setRootActions(action.actions);
+
+    await f.vault.trash('A');
+    emitDeletes(f.vault, ['A', 'A/Note.md', 'A/Shared', 'A/Shared/Note.md']);
+    f.clock.advance(250);
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalledOnce());
+    await vi.waitFor(async () => expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(true));
+    await delay(40);
+
+    expect(await f.vault.pathExists('A/Note.md')).toBe(true);
+    expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+    expect(deleteOps(f)).toEqual([]);
+    expect(action.api.leave).not.toHaveBeenCalled();
   });
 
   it('owner deleting a mounted top sends one parent delete', async () => {
@@ -2624,6 +2756,36 @@ async function nestedFixture(standalone: boolean, role: RootRecord['role'] = 'ow
   }
   f.vault.calls.length = 0;
   return { ...f, parent, nested, outer, mount, standalone: standalone ? records.find(({ rootId }) => rootId === ROOT_B)! : null };
+}
+
+/** R (holding the mount `Shared` of N) placed at `{folder}/A`, optionally inside a whole-vault root W. */
+async function placedNestedFixture(folder: string, role: RootRecord['role'], wholeVault = false) {
+  vi.stubGlobal('window', { setTimeout, clearTimeout });
+  const f = await nestedFixture(true, role);
+  const top = folder === '' ? 'A' : `${folder}/A`;
+  if (top !== 'A') {
+    await f.registry.putRoot({ ...f.parent, path: top });
+    await f.vault.rename('A', top);
+  }
+  const cached = await openLocalStore('store-b', f.idb);
+  const synced = new Y.Doc();
+  synced.getText('content').insert(0, 'bravo');
+  await cached.appendUpdate(NOTE_B, Y.encodeStateAsUpdate(synced));
+  synced.destroy(); cached.close();
+  if (wholeVault) {
+    await f.registry.putRoot({ rootId: ROOT_W, name: 'Vault', kind: 'folder', role: 'owner', ownerName: 'Owner',
+      storeName: 'store-w', path: '', state: 'active' });
+    const store = await openLocalStore('store-w', f.idb);
+    await store.setBinding(rootBinding(ROOT_W, 'Vault', 'owner', 'Owner'));
+    await store.mutate({ putNodes: [localNode(FOLDER_W, folder, 'folder', null, 0)] });
+    store.close();
+    f.nodes.set(ROOT_W, [nodeView(FOLDER_W, folder, 'folder')]);
+    const whole: RootInfo = { id: ROOT_W, name: 'Vault', kind: 'folder', role: 'owner', ownerName: 'Owner',
+      parent: null, leadRootId: null };
+    f.api.listRoots = async () => [f.outer, f.nested, whole];
+  }
+  f.vault.calls.length = 0;
+  return f;
 }
 
 /** R holds `Container/Own.md` and the mount `Container/Shared` of N (`Note.md`). */
