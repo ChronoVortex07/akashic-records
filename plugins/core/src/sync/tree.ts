@@ -472,12 +472,20 @@ export class TreeSync {
   }
 
   private async loadState(): Promise<void> {
-    for (const node of await this.store.nodes()) this.applyNode(node);
+    const nodes = await this.store.nodes();
+    for (const node of nodes) this.localNodes.set(node.id, node);
     // Upgrade the old source-path marker once to fixed identities. Retire both
     // markers when adoption has removed the handed-over rows.
-    const mounts = [...this.mounts.values()].map((node) => retainMountNodes(node, node, this.localNodes));
+    const mounts = nodes.filter((node) => node.mount != null)
+      .map((node) => retainMountNodes(node, node, this.localNodes));
     if (mounts.length > 0) await this.store.mutate({ putTreeNodes: mounts });
-    for (const node of mounts) this.applyNode(node);
+    // Load every ownership boundary before indexing: a retained source row must
+    // never displace the parent-owned replacement at the same path on restart.
+    for (const node of mounts) {
+      this.localNodes.set(node.id, node);
+      this.mounts.set(node.id, node);
+    }
+    for (const node of this.localNodes.values()) this.applyNode(node);
     for (const node of this.localNodes.values()) await this.announceMount(node);
     for (const status of await this.store.unsyncable()) this.unsyncableByPath.set(status.path, status);
     await this.resumeRemoteConflicts();

@@ -205,6 +205,68 @@ describe('TreeSync local operation queue', () => {
     });
   });
 
+  describe.each([
+    ['replacement < retained < mount', NOTE_ID, FOLDER_ID, SERVER_FOLDER_ID],
+    ['replacement < mount < retained', NOTE_ID, SERVER_FOLDER_ID, FOLDER_ID],
+    ['retained < replacement < mount', FOLDER_ID, NOTE_ID, SERVER_FOLDER_ID],
+    ['retained < mount < replacement', SERVER_FOLDER_ID, NOTE_ID, FOLDER_ID],
+    ['mount < replacement < retained', FOLDER_ID, SERVER_FOLDER_ID, NOTE_ID],
+    ['mount < retained < replacement', SERVER_FOLDER_ID, FOLDER_ID, NOTE_ID],
+  ])('restart after mount path reuse (%s)', (_order, replacementId, retainedId, mountId) => {
+    it.each(['delete', 'rename'] as const)('sends a local %s of the replacement to the parent', async (action) => {
+      const store = await makeStore();
+      const retained = localNode({ id: retainedId, parentId: mountId, name: 'x.md', path: 'Shared/x.md' });
+      await store.mutate({ putNodes: [localNode({ id: mountId, name: 'Shared', path: 'Shared', kind: 'folder' }), retained] });
+      const adapter = new MemoryVault({ 'Shared/x.md': 'retained draft' });
+      const api = { getTree: vi.fn(async (): Promise<TreeSnapshot> => ({ seq: 3, nodes: [] })),
+        applyOps: vi.fn(async (_root: string, ops: TreeOp[]) => ({
+          results: ops.map((op) => okFor({ ...op, parent_id: COLLISION_ID }, 2)),
+        })) };
+      const first = makeTree(api, store, adapter);
+      const restarted = makeTree(api, store, adapter);
+      try {
+        const mount = view({ id: mountId, name: 'Renamed', kind: 'folder', revision: 2,
+          mount: { rootId: CHILD_ID, kind: 'folder' } });
+        await first.tree.applyRemote([{ seq: 1, kind: 'root.mounted', node_id: mountId, node: mount }]);
+        const folder = view({ id: COLLISION_ID, name: 'Shared', kind: 'folder' });
+        const replacement = view({ id: replacementId, parent_id: COLLISION_ID, name: 'x.md' });
+        await first.tree.applyRemote([
+          { seq: 2, kind: 'node.upsert', node_id: folder.id, node: folder },
+          { seq: 3, kind: 'node.upsert', node_id: replacement.id, node: replacement },
+        ]);
+        await adapter.writeText('Shared/x.md', 'new parent note');
+        expect((await store.nodes()).find(({ id }) => id === replacementId)).toMatchObject({ path: 'Shared/x.md' });
+        expect((await store.nodes()).find(({ id }) => id === mountId)).toMatchObject({ mountRetainedNodeIds: [retainedId] });
+        first.tree.dispose();
+
+        // Restart only after both identities occupy the same durable source path.
+        await restarted.tree.start();
+        expect(api.applyOps).not.toHaveBeenCalled();
+        if (action === 'delete') {
+          await adapter.deleteFile('Shared/x.md');
+          await restarted.tree.onLocalChange({ type: 'delete', path: 'Shared/x.md', kind: 'file' });
+        } else {
+          await adapter.rename('Shared/x.md', 'Shared/y.md');
+          await restarted.tree.onLocalChange({ type: 'rename', oldPath: 'Shared/x.md', path: 'Shared/y.md', kind: 'file' });
+        }
+        expect(api.applyOps).toHaveBeenCalledExactlyOnceWith(VAULT_ID, [expect.objectContaining({
+          type: action, node_id: replacementId, expected_revision: 1,
+          ...(action === 'rename' ? { name: 'y.md' } : {}),
+        })]);
+        const nodes = await store.nodes();
+        expect(nodes.find(({ id }) => id === retainedId)).toEqual(retained);
+        expect(await adapter.readText('Renamed/x.md')).toBe('retained draft');
+        expect(restarted.docs.removed).toEqual(action === 'delete' ? [replacementId] : []);
+        if (action === 'delete') expect(nodes.find(({ id }) => id === replacementId)).toBeUndefined();
+        else {
+          expect(nodes.find(({ id }) => id === replacementId)).toMatchObject({ parentId: COLLISION_ID, path: 'Shared/y.md' });
+          expect(await adapter.readText('Shared/y.md')).toBe('new parent note');
+        }
+        expect(await store.queued()).toEqual([]);
+      } finally { first.tree.dispose(); restarted.tree.dispose(); store.close(); }
+    });
+  });
+
   it('parent relist after a split never removes the subtree', async () => {
     const store = await makeStore();
     const subtree = [localNode({ id: CHILD_ID, parentId: FOLDER_ID, path: 'Shared/Note.md' }),

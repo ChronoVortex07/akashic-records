@@ -5,6 +5,18 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 6 fix round 3 (2026-12-10): restarting after exact-filename
+reuse preserves the replacement node in the parent path index. Delete and rename
+coverage spans all six id orderings of replacement, retained row and mount. Both
+isolated mutations below were killed and restored. Full evidence is appended
+under `## Fix round 3` in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-6-report.md`.
+
+| 3R-2a Task 6 fix round 3 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Index durable rows before loading every mount's ownership | Restart after mount path reuse, replacement < retained < mount, local delete and rename | 2 failed / 10 passed; neither operation reached the parent (`2612-scripts-plugin-sh-filter-akashic-records.log`) |
+| Classify mounted descendants as absent during parent relists | `parent relist after a split never removes the subtree` | 1 failed; both subtree files trashed (`2613-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 6 fix round 2 (2026-12-10): vacated mount paths can be
 reused by local creates and remote upserts, while adoption ownership stays tied
 to the originally retained node ids. Coverage includes exact-filename reuse,
