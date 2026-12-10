@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 6 fix round 1 (2026-12-10): regression coverage now includes
+first discovery after a mount rename with unsynced descendants, local placement
+refresh before a pending flush, overlapping discovery and a role downgrade, and
+conflict-copy operations produced while draining deferred events. All six
+isolated mutations below were killed and restored. Full TDD and gate evidence is
+appended under `## Fix round 1` in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-6-report.md`.
+
+| 3R-2a Task 6 fix round 1 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Detect adoption only by the mount's current path | `first discovery of a renamed split preserves unsynced descendants` (ancestry and source path) | 2 failed; adoption flag missing (`2578-scripts-plugin-sh-filter-akashic-records.log`) |
+| Omit the local tree commit's mounted-placement notification | `local rename of a mounted ... refreshes placement before a pending flush` (top and containing folder) | 2 failed; placements still used the old paths at `applyOps` entry (`2579-scripts-plugin-sh-filter-akashic-records.log`) |
+| Return the in-flight discovery without applying newer account metadata | `overlapping tree discovery and account downgrade applies the latest role and checks access` | 1 failed; editor role and old name retained (`2580-scripts-plugin-sh-filter-akashic-records.log`) |
+| Return unconditionally after draining deferred events | `sends a conflict copy queued by a deferred upsert in the same reconciliation` | 1 failed; zero `applyOps` calls (`2581-scripts-plugin-sh-filter-akashic-records.log`) |
+| Let the parent relist classify nodes below a mount as absent | `parent relist after a split never removes the subtree` | 1 failed; both subtree files trashed (`2582-scripts-plugin-sh-filter-akashic-records.log`) |
+| Drop the original mount source path from the durable boundary | `first discovery of a renamed split preserves unsynced descendants by source path for adoption` | 1 failed / 1 passed; path-only ownership lost while ancestry remained protected (`2583-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 6 (2026-12-10): mounted-root boundaries preserve handed-over
 records through parent relists and restarts, keep surviving direct grants outside
 parent cleanup, and retain the existing role gate and one-pass access-loss rescue.

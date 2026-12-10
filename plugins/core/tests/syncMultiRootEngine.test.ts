@@ -183,6 +183,50 @@ describe('SyncEngine multi-root core', () => {
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });
 
+  it.each(['top', 'containing folder'] as const)(
+    'local rename of a mounted %s refreshes placement before a pending flush', async (target) => {
+      vi.stubGlobal('window', { setTimeout, clearTimeout });
+      const f = await nestedFixture(true);
+      if (target === 'containing folder') {
+        f.mount.parent_id = FILE_A;
+        f.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'Above', 'folder'));
+      }
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      const { actions, api } = actionFixture(f, async () => null);
+      f.engine.setRootActions(actions);
+      const oldPath = target === 'top' ? 'A/Shared' : 'A/Above';
+      const newPath = 'A/Renamed';
+      const mountedPath = target === 'top' ? newPath : `${newPath}/Shared`;
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      let pathAtFlush: string | undefined;
+      f.api.applyOps = vi.fn(async () => {
+        pathAtFlush = f.engine.rootRecord(ROOT_B)!.path;
+        entered.resolve();
+        await release.promise;
+        throw new Error('offline');
+      });
+      await f.vault.rename(oldPath, newPath);
+      // Exercise the tree commit without the outer router's opportunistic path rebase.
+      const changing = f.engine.runtime(ROOT_A)!.handleChange({
+        type: 'rename', oldPath: oldPath.slice(2), path: newPath.slice(2), kind: 'folder',
+      });
+      try {
+        await entered.promise;
+        expect(pathAtFlush).toBe(mountedPath);
+        expect(f.engine.rootRecord(ROOT_B)!.path).toBe(mountedPath);
+        expect(f.engine.rootForPath(`${mountedPath}/Note.md`)).toBe(f.engine.runtime(ROOT_B));
+        expect(await f.vault.readText(`${mountedPath}/Note.md`)).toBe('bravo');
+        expect(api.putPlacement).not.toHaveBeenCalled();
+        expect(api.renameRoot).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+        await changing;
+        actions.stop();
+      }
+    },
+  );
+
   it('a mounted account role downgrade immediately closes the write gate', async () => {
     const f = await nestedFixture(true, 'editor');
     await f.engine.startAll(); await f.engine.rootsSettled();
@@ -190,6 +234,38 @@ describe('SyncEngine multi-root core', () => {
     f.api.listRoots = async () => [f.outer, viewer];
     await f.engine.updateRootFromAccount(viewer);
     expect(f.engine.runtime(ROOT_B)!.roleGate!.role()).toBe('viewer');
+    expect(f.engine.isReadOnly('A/Shared/Note.md')).toBe(true);
+  });
+
+  it('overlapping tree discovery and account downgrade applies the latest role and checks access', async () => {
+    const f = await nestedFixture(true, 'editor');
+    // Start with the nested root standalone so the next tree event discovers the mount.
+    f.nodes.set(ROOT_A, f.nodes.get(ROOT_A)!.filter(({ id }) => id !== REMOTE_FOLDER));
+    f.api.listRoots = async () => [f.outer, { ...f.nested, parent: null }];
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const runtime = f.engine.runtime(ROOT_B)!;
+    const checkAccess = vi.spyOn(runtime, 'checkAccess');
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const nodes = f.engine.runtime(ROOT_A)!.store.nodes.bind(f.engine.runtime(ROOT_A)!.store);
+    vi.spyOn(f.engine.runtime(ROOT_A)!.store, 'nodes').mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return nodes();
+    });
+    f.api.listRoots = async () => [f.outer, f.nested];
+    const discovery = parentTree(f.engine).applyRemote([
+      { seq: 1, kind: 'root.mounted', node_id: REMOTE_FOLDER, node: f.mount },
+    ]);
+    await entered.promise;
+    const viewer = { ...f.nested, role: 'viewer' as const, name: 'Latest name' };
+    f.api.listRoots = async () => [f.outer, viewer];
+    const update = f.engine.updateRootFromAccount(viewer);
+    release.resolve();
+    await Promise.all([discovery, update]);
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ role: 'viewer', name: 'Latest name' });
+    expect(checkAccess).toHaveBeenCalledWith('feed');
+    expect(runtime.roleGate!.role()).toBe('viewer');
     expect(f.engine.isReadOnly('A/Shared/Note.md')).toBe(true);
   });
 
@@ -246,6 +322,48 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('A/Shared/Note.md')).toBe('draft');
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });
+
+  it.each(['ancestry', 'source path'] as const)(
+    'first discovery of a renamed split preserves unsynced descendants by %s for adoption', async (ownership) => {
+      const f = await nestedFixture(false);
+      const store = await openLocalStore('store-a', f.idb);
+      const folder = localNode(REMOTE_FOLDER, 'Shared', 'folder', null, 0);
+      const child = { ...localNode(NOTE_B, 'Shared/Note.md', 'note', null, 5),
+        parentId: ownership === 'ancestry' ? REMOTE_FOLDER : null, name: 'Note.md' };
+      await store.mutate({ putNodes: [folder, child] });
+      await store.setFilesReconciledAt(1);
+      store.close();
+      await f.vault.writeText('A/Shared/Note.md', 'saved text');
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      expect(f.engine.rootRecord(ROOT_B)).toBeNull();
+      const parentStore = f.engine.runtime(ROOT_A)!.store;
+      await f.vault.writeText('A/Shared/Note.md', 'unsynced draft');
+      await f.engine.runtime(ROOT_A)!.handleChange({ type: 'modify', path: 'Shared/Note.md', kind: 'file' });
+      const retainedChild = (await parentStore.nodes()).find(({ id }) => id === NOTE_B)!;
+      const updates = await parentStore.updates(NOTE_B);
+      f.mount.name = 'Renamed'; f.mount.revision = 2;
+      await parentTree(f.engine).applyRemote([
+        { seq: 1, kind: 'node.upsert', node_id: REMOTE_FOLDER, node: f.mount },
+      ]);
+      expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'A/Renamed', adoptionNeeded: true });
+      expect(f.engine.runtime(ROOT_B)).toBeNull();
+      expect((await parentStore.nodes()).find(({ id }) => id === NOTE_B)).toEqual(retainedChild);
+      expect(await parentStore.updates(NOTE_B)).toEqual(updates);
+      expect(await f.vault.readText('A/Renamed/Note.md')).toBe('unsynced draft');
+      expect(f.api.applyOps).not.toHaveBeenCalled();
+      expect(f.vault.calls.filter(({ method }) => method === 'trash' || method === 'deleteFile')).toEqual([]);
+      await f.engine.stop();
+      const next = engineFixture(f);
+      await next.engine.startAll(); await next.engine.rootsSettled();
+      expect(next.engine.rootRecord(ROOT_B)!.adoptionNeeded).toBe(true);
+      expect(next.engine.runtime(ROOT_B)).toBeNull();
+      expect((await next.engine.runtime(ROOT_A)!.store.nodes()).find(({ id }) => id === NOTE_B)).toEqual(retainedChild);
+      const restored = new Y.Doc();
+      for (const update of await next.engine.runtime(ROOT_A)!.store.updates(NOTE_B)) Y.applyUpdate(restored, update);
+      expect(restored.getText('content').toString()).toBe('unsynced draft');
+      restored.destroy();
+    },
+  );
 
   it('restart never ingests a handed-over file mount as a parent document', async () => {
     const f = await nestedFixture(false);

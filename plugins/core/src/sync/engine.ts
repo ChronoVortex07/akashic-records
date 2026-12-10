@@ -35,6 +35,7 @@ import type { Binding, LocalStore } from './store';
 import { StorageReader } from './storageReader';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { TransferLane, type TransferView } from './transferLane';
+import { belowMount } from './tree';
 
 export { fileNoticeText };
 export type {
@@ -268,8 +269,13 @@ export class SyncEngine {
   /** Idempotent discovery shared by account events and parent tree snapshots. */
   mountRoot(root: RootInfo): Promise<void> {
     const current = this.mountFlights.get(root.id);
-    if (current !== undefined) return current;
-    const work = this.mountRootNow(root).finally(() => { this.mountFlights.delete(root.id); });
+    // Discovery may overlap newer account metadata. Apply each update in arrival
+    // order so a shared discovery flight cannot discard a role change.
+    const run = current === undefined ? this.mountRootNow(root)
+      : current.then(() => this.mountRootNow(root), () => this.mountRootNow(root));
+    const work = run.finally(() => {
+      if (this.mountFlights.get(root.id) === work) this.mountFlights.delete(root.id);
+    });
     this.mountFlights.set(root.id, work);
     return work;
   }
@@ -281,7 +287,9 @@ export class SyncEngine {
     const parent = this.records.get(root.parent.rootId)!;
     const parentStore = this.held.get(parent.rootId)?.store;
     const local = await parentStore?.nodes() ?? [];
-    let rel = local.find((node) => node.id === root.parent!.mountNodeId)?.path;
+    const localById = new Map(local.map((node) => [node.id, node]));
+    const mountNode = localById.get(root.parent.mountNodeId);
+    let rel = mountNode?.path;
     if (rel === undefined) {
       const snapshot = await this.api.getTree(parent.rootId);
       const nodes = new Map(snapshot.nodes.map((node) => [node.id, node]));
@@ -306,8 +314,9 @@ export class SyncEngine {
       if (currentParent === undefined) throw new Error('Parent is no longer held');
       const path = currentParent.path === '' ? mountPath : `${currentParent.path}/${mountPath}`;
       const previous = this.records.get(root.id);
-      const adoptionNeeded = local.some((node) => node.id !== root.parent!.mountNodeId &&
-        (nameKey(node.path) === nameKey(mountPath) || nameKey(node.path).startsWith(`${nameKey(mountPath)}/`)));
+      const boundaries = new Map([[root.parent!.mountNodeId,
+        { ...mountNode, id: root.parent!.mountNodeId, path: mountPath }]]);
+      const adoptionNeeded = local.some((node) => belowMount(node.path, node.id, localById, boundaries));
       if (previous !== undefined && previous.path !== path) {
         if (!await this.moveRootLocallyNow(root.id, path)) throw new Error('Mount placement is occupied');
       }

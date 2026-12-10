@@ -1132,6 +1132,35 @@ describe('TreeSync remote reconciliation', () => {
     expect(await adapter.stat('Remote.md')).not.toBeNull();
   });
 
+  it('sends a conflict copy queued by a deferred upsert in the same reconciliation', async () => {
+    const store = await makeStore();
+    const adapter = new MemoryVault({ 'Note.md': 'local-only draft' });
+    await store.mutate({ putDeferred: [{ key: 'feed:1', event: {
+      seq: 1, kind: 'node.upsert', node_id: NOTE_ID,
+      node: view({ text_sha256: 'a'.repeat(64) }),
+    } }] });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [] })),
+      applyOps: vi.fn(async (_vaultId: string, operations: TreeOp[]) => ({
+        results: operations.map((operation) => okFor(operation)),
+      })),
+    };
+    const { tree, docs } = makeTree(api, store, adapter);
+    try {
+      await tree.flush();
+      expect(api.applyOps).toHaveBeenCalledExactlyOnceWith(VAULT_ID, [expect.objectContaining({
+        type: 'create', name: 'Note (from Phone).md', kind: 'note',
+      })]);
+      expect(await store.queued()).toEqual([]);
+      expect(await store.deferred()).toEqual([]);
+      expect(await adapter.readText('Note (from Phone).md')).toBe('local-only draft');
+      const copy = (await store.nodes()).find(({ name }) => name === 'Note (from Phone).md')!;
+      expect(docs.created).toContain(copy.id);
+    } finally {
+      tree.dispose(); store.close();
+    }
+  });
+
   it('remote events for a path with unsent local ops wait for the queue', async () => {
     const store = await makeStore();
     await store.mutate({

@@ -622,6 +622,9 @@ export class TreeSync {
       : candidate);
     await this.store.mutate({ putTreeNodes: moved, enqueueOps: operations });
     for (const candidate of moved) this.applyNode(candidate);
+    for (const candidate of moved) {
+      if (candidate.mount != null) await this.host?.mountPathChanged?.(candidate.mount.rootId);
+    }
   }
 
   private async renameUnsyncable(
@@ -656,20 +659,25 @@ export class TreeSync {
     await this.flush();
   }
 
+  private async runnableQueued(): Promise<QueuedOp[]> {
+    return (await this.store.queued()).filter((operation) => {
+      const node = this.localNodes.get(operation.node_id);
+      const parent = operation.parent_id == null ? undefined : this.localNodes.get(operation.parent_id);
+      return !(node !== undefined && this.belowMount(node.path, node.id)) &&
+        !(parent !== undefined && (parent.mount != null || this.belowMount(parent.path, parent.id)));
+    });
+  }
+
   private async runFlush(afterAwait?: AwaitCheckpoint): Promise<void> {
     await this.ensureReady();
     while (true) {
-      const queued = (await this.store.queued()).filter((operation) => {
-        const node = this.localNodes.get(operation.node_id);
-        const parent = operation.parent_id == null ? undefined : this.localNodes.get(operation.parent_id);
-        return !(node !== undefined && this.belowMount(node.path, node.id)) &&
-          !(parent !== undefined && (parent.mount != null || this.belowMount(parent.path, parent.id)));
-      });
+      const queued = await this.runnableQueued();
       if (this.disposed || this.roleGate?.role() === 'viewer' && queued.length > 0) return;
       if (queued.length === 0) {
         this.clearRetry();
         await this.drainDeferred();
-        return;
+        if ((await this.runnableQueued()).length === 0) return;
+        continue;
       }
       const pendingRecovery = queued.find((operation) => operation.pendingNameTaken !== undefined);
       if (pendingRecovery !== undefined) {
@@ -1482,6 +1490,10 @@ export class TreeSync {
     }
     const local = existing !== undefined && (node.revision < existing.revision || queued)
       ? { ...existing, mount: node.mount } : { ...await this.localFromView(node, path), mount: node.mount };
+    // Descendant rows keep their source paths until Task 7 adopts them. Retain that
+    // boundary across later mount views and restarts, including path-only records.
+    const sourcePath = existing?.mountSourcePath ?? (existing?.mount == null ? existing?.path : undefined);
+    if (sourcePath !== undefined) local.mountSourcePath = sourcePath;
     // Commit the boundary before publishing it or starting any nested producer.
     await this.store.mutate({ putTreeNodes: [local] });
     this.applyNode(local);
@@ -1956,20 +1968,20 @@ export function ownedTreeNodes(nodes: LocalNode[]): LocalNode[] {
   return nodes.filter((node) => node.mount == null && !belowMount(node.path, node.id, byId, mounts));
 }
 
-function belowMount(path: string, nodeId: string | undefined, nodes: ReadonlyMap<string, LocalNode>,
-  mounts: ReadonlyMap<string, LocalNode>): boolean {
+export function belowMount(path: string, nodeId: string | undefined, nodes: ReadonlyMap<string, LocalNode>,
+  mounts: ReadonlyMap<string, Pick<LocalNode, 'id' | 'path' | 'mountSourcePath'>>): boolean {
   if (mounts.size === 0) return false;
   let ancestor = nodeId === undefined ? undefined : nodes.get(nodeId)?.parentId;
   const seen = new Set<string>();
   while (ancestor != null && !seen.has(ancestor)) {
     seen.add(ancestor);
-    const parent = nodes.get(ancestor);
-    if (parent?.mount != null) return true;
-    ancestor = parent?.parentId;
+    if (mounts.has(ancestor)) return true;
+    ancestor = nodes.get(ancestor)?.parentId;
   }
   const key = nameKey(path);
   return [...mounts.values()].some((node) => node.id !== nodeId &&
-    (key === nameKey(node.path) || key.startsWith(`${nameKey(node.path)}/`)));
+    [node.path, node.mountSourcePath].some((boundary) => boundary !== undefined &&
+      (key === nameKey(boundary) || key.startsWith(`${nameKey(boundary)}/`))));
 }
 
 function localIncoming(incoming: IncomingContent | null): LocalIncoming | null {
