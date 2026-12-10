@@ -287,8 +287,9 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
    - **0e. 3R-2a "sharing part of an Akashic folder" — EXECUTING (subagent-driven, owner "Looks right. Proceed"
      2026-12-10).** Progress lives in the git-ignored SDD ledger
      `.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/progress.md` (pre-flight rulings R-pre1–10, R-T3a–c, the
-     C1 amendment: a nested-root rename colliding in the parent gives the MOUNT a keep-both name). Server tasks T1–T3
-     complete + reviewed (head `8c4777d`); resume from the ledger, never re-dispatch a task it marks complete.
+     C1 amendment: a nested-root rename colliding in the parent gives the MOUNT a keep-both name). T1–T6 complete +
+     reviewed (server T1–T4, plugin contracts T5, mounted roots T6; head `9f6daa4`); T7 adoption running. Resume from the
+     ledger, never re-dispatch a task it marks complete.
      Plan (local branch
      `akashic-3r2a`, plan `docs/superpowers/plans/2026-12-10-3r2a-share-part-of-a-folder.md`, 13 tasks, beta
      `0.7.0-beta.1`, schema 9, API revision 7). **Owner ruling S1 (2026-12-10):** 3R-2 ships as two betas — 3R-2a sharing
