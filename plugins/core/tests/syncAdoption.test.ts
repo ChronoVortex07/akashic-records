@@ -1,0 +1,421 @@
+// @vitest-environment happy-dom
+import { EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
+import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { startTestServer, type TestServer } from '@akashic-records/sync-server/testing';
+import { IDBFactory } from 'fake-indexeddb';
+import { editorInfoField } from 'obsidian';
+import * as Y from 'yjs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
+import { SyncApiError } from '../src/sync/api';
+import { syncEditorExtension } from '../src/sync/editor';
+import { sha256Bytes } from '../src/sync/hash';
+import { openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
+import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
+import type { NodeView, TreeOp } from '../src/sync/contract';
+import type { RootInfo } from '../src/sync/rootsContract';
+import type { TreeSync } from '../src/sync/tree';
+import { deferred } from './helpers';
+import { MemoryVault } from './memoryVault';
+
+const R = '1'.repeat(32), N = '2'.repeat(32), M = '3'.repeat(32), NOTE = '4'.repeat(32);
+const FILE = '5'.repeat(32), USER = '6'.repeat(32), SESSION = '7'.repeat(32), VERSION = '8'.repeat(32);
+const CREATE = '9'.repeat(32), RENAME_OP = 'a'.repeat(32), CREATE_OP = 'b'.repeat(32), LOCAL = 'c'.repeat(32);
+const steps = ['begun', 'stopped', 'exported', 'imported', 'copied', 'forgotten', 'registry', 'active', 'started', 'completed'] as const;
+const engines: SyncEngine[] = [], stores: LocalStore[] = [], registries: Registry[] = [], servers: TestServer[] = [];
+afterEach(async () => {
+  for (const engine of engines.splice(0)) await engine.stop();
+  for (const store of stores.splice(0)) store.close();
+  for (const registry of registries.splice(0)) registry.close();
+  for (const server of servers.splice(0)) await server.stop();
+  document.body.replaceChildren(); vi.restoreAllMocks();
+});
+
+describe('split adoption', () => {
+  it.each(['folder', 'file'] as const)('adoption hands over with zero transfers (%s)', async (kind) => {
+    const f = await fixture(kind);
+    const before = await disk(f.vault);
+    await f.split(); await f.engine.rootsSettled();
+    await assertAdopted(f);
+    expect(await disk(f.vault)).toEqual(before);
+    zeroTransfers(f);
+    expect(f.api.applyOps).not.toHaveBeenCalled();
+  });
+
+  it('queued ops on handed-over nodes land in the nested root', async () => {
+    const f = await fixture();
+    await f.vault.rename('A/Shared/Note.md', 'A/Shared/Renamed.md');
+    await f.vault.createFolder('A/Shared/New');
+    const note = (await f.parent.nodes()).find(({ id }) => id === NOTE)!;
+    await f.parent.mutate({ putNodes: [{ ...note, name: 'Renamed.md', path: 'Shared/Renamed.md' },
+      local(CREATE, 'Shared/New', 'folder', M)], enqueueOps: [
+      { op_id: RENAME_OP, node_id: NOTE, type: 'rename', name: 'Renamed.md', expected_revision: 1, originPath: 'Shared/Note.md' },
+      { op_id: CREATE_OP, node_id: CREATE, type: 'create', kind: 'folder', parent_id: M, name: 'New', originPath: 'Shared/New' },
+    ] });
+    await f.split(); await f.engine.rootsSettled();
+    expect(vi.mocked(f.api.applyOps).mock.calls).toEqual([[N, [
+      expect.objectContaining({ op_id: RENAME_OP, node_id: NOTE, type: 'rename' }),
+      expect.objectContaining({ op_id: CREATE_OP, node_id: CREATE, type: 'create', parent_id: null }),
+    ]]]);
+    expect(await f.parent.queued()).toEqual([]);
+    expect(await f.nested().then((s) => s.queued())).toEqual([]);
+    expect(await f.vault.readText('A/Shared/Renamed.md')).toBe('base');
+    expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(false);
+    zeroTransfers(f);
+  });
+
+  it('moved results are re-queued, not recreated', async () => {
+    const f = await fixture();
+    f.publishSplit();
+    await f.parent.mutate({ enqueueOps: [{ op_id: RENAME_OP, node_id: NOTE, type: 'rename', name: 'New.md', expected_revision: 1 }] });
+    await tree(f.engine).flush();
+    await f.engine.rootsSettled();
+    const calls = vi.mocked(f.api.applyOps).mock.calls;
+    expect(calls.map(([id]) => id)).toEqual([R, N]);
+    expect(calls[1]![1]).toEqual(calls[0]![1]);
+    expect(calls.flatMap(([, ops]) => ops).some(({ type }) => type === 'create')).toBe(false);
+    expect(await f.parent.queued()).toEqual([]);
+    expect(await f.vault.readText('A/Shared/New.md')).toBe('base');
+    zeroTransfers(f);
+  });
+
+  it('unacked note updates survive the handover', async () => {
+    const f = await fixture();
+    const doc = new Y.Doc(); Y.applyUpdate(doc, f.base);
+    const delta: Uint8Array[] = []; doc.on('update', (u: Uint8Array) => delta.push(u));
+    doc.getText('content').insert(4, ' offline');
+    await f.parent.appendUpdate(NOTE, delta[0]!);
+    await f.split();
+    const attached = await f.engine.attach(NOTE, 'live');
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base offline'));
+    expect(attached.getText('content').toString()).toBe('base offline');
+    expect(await f.parent.updates(NOTE)).toEqual([]);
+    zeroTransfers(f); doc.destroy();
+  });
+
+  it('open editor reattaches to the nested root', async () => {
+    const f = await fixture();
+    const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'base', extensions: [
+      editorInfoField.init(() => ({ file: { path: 'A/Shared/Note.md' } } as never)), syncEditorExtension(f.engine),
+    ] }) });
+    await vi.waitFor(() => expect(f.engine.awareness(NOTE)).not.toBeNull());
+    view.dispatch({ changes: { from: 4, insert: ' before' } });
+    const paused = deferred<void>(), resume = deferred<void>();
+    f.checkpoint = async (step) => { if (step === 'imported') { paused.resolve(); await resume.promise; } };
+    const splitting = f.split(); await paused.promise;
+    view.dispatch({ changes: { from: view.state.doc.length, insert: ' during' } });
+    resume.resolve(); await splitting;
+    await vi.waitFor(() => expect(f.engine.runtime(N)!.ydoc(NOTE)?.getText('content').toString()).toBe('base before during'));
+    view.dispatch({ changes: { from: view.state.doc.length, insert: ' after' } });
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base before during after'));
+    expect(f.engine.runtime(R)!.ydoc(NOTE)).toBeNull();
+    expect(view.state.doc.toString()).toBe('base before during after');
+    view.destroy(); zeroTransfers(f);
+  });
+
+  it('a pre-split rename seen late is applied by the relist', async () => {
+    const f = await fixture(); f.publishSplit();
+    f.nodes.set(N, f.nodes.get(N)!.map((node) => node.id === NOTE ? { ...node, name: 'Late.md', revision: 2 } : node));
+    await f.discover();
+    expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(false);
+    expect(await f.vault.readText('A/Shared/Late.md')).toBe('base');
+    expect(await (await f.nested()).relistRequired()).toBe(false);
+    zeroTransfers(f); expect(f.api.applyOps).not.toHaveBeenCalled();
+  });
+
+  it('download modes and local items follow the subtree', async () => {
+    const f = await fixture();
+    await f.registry.setDownloadMode(R, M, 'available-offline');
+    await f.registry.setDownloadMode(R, LOCAL, 'notes-downloaded');
+    await f.registry.addLocalItem(R, 'Shared/private');
+    await f.split();
+    expect(await f.registry.downloadMode(N, '')).toBe('available-offline');
+    expect(await f.registry.downloadMode(R, M)).toBeNull();
+    expect(await f.registry.localItems(N)).toEqual(['private']);
+    expect(await f.registry.localItems(R)).toEqual([]);
+    expect(await f.registry.downloadMode(R, LOCAL)).toBe('notes-downloaded');
+  });
+
+  it('an empty split still adopts the mount download mode and local items', async () => {
+    const f = await fixture();
+    await f.parent.forgetNodes([NOTE, FILE]);
+    await f.registry.setDownloadMode(R, M, 'notes-downloaded');
+    await f.registry.addLocalItem(R, 'Shared/private');
+    f.publishSplit(); f.nodes.set(N, []);
+    await f.discover();
+    expect(await f.registry.downloadMode(N, '')).toBe('notes-downloaded');
+    expect(await f.registry.downloadMode(R, M)).toBeNull();
+    expect(await f.registry.localItems(N)).toEqual(['private']);
+  });
+
+  it('adopts retained identities after the mount was renamed', async () => {
+    const f = await fixture(); f.publishSplit();
+    const mount = { ...f.nodes.get(R)![0]!, name: 'Renamed', revision: 2 };
+    f.nodes.set(R, [mount]);
+    await tree(f.engine).applyRemote([{ seq: 1, kind: 'root.mounted', node_id: M, node: mount }]);
+    expect(f.engine.mountedPath(N)).toBe('A/Renamed');
+    expect(await f.vault.readText('A/Renamed/Note.md')).toBe('base');
+    expect(await f.vault.pathExists('A/Shared')).toBe(false);
+    await assertAdopted(f); zeroTransfers(f);
+  });
+
+  it('renamed adoption keeps new unsyncable records at the vacated path in the parent', async () => {
+    const f = await fixture();
+    await f.parent.mutate({ putUnsyncable: [{ nodeId: LOCAL, path: 'Shared/private', kind: 'file', reason: 'preserved-local' }] });
+    f.checkpoint = async (step) => { if (step === 'begun') throw new Error('crash'); };
+    f.publishSplit();
+    const mount = { ...f.nodes.get(R)![0]!, name: 'Renamed', revision: 2 };
+    f.nodes.set(R, [mount]);
+    await expect(tree(f.engine).applyRemote([{ seq: 1, kind: 'root.mounted', node_id: M, node: mount }])).rejects.toThrow('crash');
+    const replacement = { nodeId: CREATE, path: 'Shared/replacement', kind: 'file' as const, reason: 'preserved-local' };
+    await f.parent.mutate({ putUnsyncable: [replacement] });
+    await f.engine.stop(); f.checkpoint = undefined; f.engine = f.makeEngine();
+    await f.engine.startAll();
+    expect(await f.parent.unsyncable()).toEqual([replacement]);
+    expect(await (await f.nested()).unsyncable()).toEqual([{ nodeId: LOCAL, path: 'private', kind: 'file', reason: 'preserved-local' }]);
+    zeroTransfers(f);
+  });
+
+  it('a vault rename during adoption reaches the nested root once', async () => {
+    const f = await fixture();
+    f.checkpoint = async (step) => {
+      if (step !== 'imported') return;
+      await f.vault.rename('A/Shared/Note.md', 'A/Shared/During.md');
+      f.vault.emit({ type: 'rename', kind: 'file', oldPath: 'A/Shared/Note.md', path: 'A/Shared/During.md' });
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toHaveLength(1));
+    };
+    await f.split();
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    expect(vi.mocked(f.api.applyOps).mock.calls).toEqual([[N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'During.md' })]]]);
+    expect(await f.vault.readText('A/Shared/During.md')).toBe('base');
+    expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(false);
+    zeroTransfers(f);
+  });
+
+  it('copy failure never forgets the parent before markAdoptionCopied', async () => {
+    const f = await fixture();
+    vi.spyOn(f.registry, 'markAdoptionCopied').mockImplementationOnce(async () => {
+      expect((await f.parent.nodes()).map((n) => n.id)).toContain(NOTE);
+      throw new Error('journal unavailable');
+    });
+    await expect(f.split()).rejects.toThrow('journal unavailable');
+    expect((await f.registry.pendingAdoptions())[0]?.step).toBe('copying');
+    await f.engine.stop(); f.engine = f.makeEngine(); await f.engine.startAll();
+    await assertAdopted(f); zeroTransfers(f);
+  });
+
+  it('account discovery waits for a durable parent mount before adoption', async () => {
+    const f = await fixture(); f.publishSplit();
+    const root = (await f.api.listRoots!()).find((r) => r.id === N)!;
+    await f.engine.mountRoot(root);
+    await vi.waitFor(() => expect(f.engine.runtime(N)).not.toBeNull());
+    await f.engine.rootsSettled(); await assertAdopted(f); zeroTransfers(f);
+    expect(tree(f.engine).trackedNodes().has(NOTE)).toBe(false);
+  });
+
+  it('a failed nested startup resumes the copied adoption in the same session', async () => {
+    const f = await fixture();
+    const getTree = f.api.getTree;
+    let fail = true;
+    f.api.getTree = vi.fn(async (id) => {
+      if (id === N && fail) { fail = false; throw new SyncApiError('network', 'Offline'); }
+      return getTree(id);
+    });
+    await expect(f.split()).rejects.toThrow('Offline');
+    expect((await f.registry.pendingAdoptions())[0]?.step).toBe('copied');
+    expect(f.engine.runtime(N)!.canHandleChanges()).toBe(false);
+    await f.discover();
+    expect(f.engine.runtime(N)!.canHandleChanges()).toBe(true);
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    await assertAdopted(f); zeroTransfers(f);
+  });
+
+  it('vault creates and deletes during adoption replay once in the nested root', async () => {
+    const f = await fixture();
+    f.checkpoint = async (step) => {
+      if (step !== 'imported') return;
+      await f.vault.createFolder('A/Shared/New');
+      f.vault.emit({ type: 'create', path: 'A/Shared/New', kind: 'folder' });
+      await f.vault.trash('A/Shared/asset.bin');
+      f.vault.emit({ type: 'delete', path: 'A/Shared/asset.bin', kind: 'file' });
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toHaveLength(2));
+    };
+    await f.split();
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    const ops = vi.mocked(f.api.applyOps).mock.calls;
+    expect(ops.every(([id]) => id === N)).toBe(true);
+    expect(ops.flatMap(([, batch]) => batch).map((op) => op.type)).toEqual(['create', 'delete']);
+    expect(await f.vault.pathExists('A/Shared/New')).toBe(true);
+    expect(await f.vault.pathExists('A/Shared/asset.bin')).toBe(false);
+  });
+
+  it('moved upload starts follow their durable transfer into the nested root', async () => {
+    const f = await fixture(); f.publishSplit();
+    const sha = await sha256Bytes(new TextEncoder().encode('edited'));
+    vi.mocked(f.api.startUpload).mockImplementation(async (rootId, request) => {
+      if (rootId === R) throw new SyncApiError('moved', 'Moved', { rootId: N });
+      const node = { ...f.nodes.get(N)!.find((n) => n.id === FILE)!, content: {
+        version_id: VERSION, sha256: sha, size: 6, seq: 2, thumbnail: false,
+      } };
+      expect(request.node_id).toBe(FILE);
+      f.nodes.set(N, f.nodes.get(N)!.map((n) => n.id === FILE ? node : n));
+      return { status: 'committed', upload_id: null, missing: [], piece_bytes: 4194304,
+        result: { node, version_id: VERSION, replaced: null } };
+    });
+    await f.vault.writeText('A/Shared/asset.bin', 'edited');
+    await f.engine.runtime(R)!.handleChange({ type: 'modify', path: 'Shared/asset.bin', kind: 'file' });
+    await vi.waitFor(() => expect(f.engine.runtime(N)).not.toBeNull());
+    await f.engine.rootsSettled();
+    expect(vi.mocked(f.api.startUpload).mock.calls.map(([rootId]) => rootId)).toEqual([R, N]);
+    const calls = vi.mocked(f.api.startUpload).mock.calls;
+    expect(calls[1]![1].intent_id).toBe(calls[0]![1].intent_id);
+    expect(await f.parent.transfers()).toEqual([]);
+    expect(await (await f.nested()).transfers()).toEqual([]);
+    expect(f.api.putPiece).not.toHaveBeenCalled(); expect(f.api.applyOps).not.toHaveBeenCalled();
+    expect(await f.vault.readText('A/Shared/asset.bin')).toBe('edited');
+  });
+
+  it('subtree export imports every durable local record idempotently', async () => {
+    const f = await fixture();
+    const state = (await f.parent.fileStates())[0]!;
+    await f.parent.putFileState({ ...state, status: 'placeholder', placeholderPath: 'Shared/asset.bin', placeholderHistory: ['Shared/asset.bin'] });
+    await f.parent.putContentThumbnail({ key: `${FILE}:${state.sha256}`, nodeId: FILE, sha256: state.sha256!, data: new Uint8Array([1, 2]), type: 'image/jpeg', fetchedAt: 5 });
+    await f.parent.putTransfer({ nodeId: FILE, uploadId: null, intentId: LOCAL, sha256: state.sha256!, size: 5, baseVersionId: VERSION, queuedAt: 8 });
+    await f.parent.mutate({ putUnsyncable: [{ nodeId: LOCAL, kind: 'file', path: 'Shared/private', reason: 'preserved-local' }],
+      putPendingHooks: [{ nodeId: FILE, kind: 'fileContentChanged' }],
+      putBindingJournal: [{ id: `${R}:remote:${FILE}`, vaultId: R, nodeId: FILE, kind: 'file', action: 'remote', stage: 'done', path: 'Shared/asset.bin', conflictPath: 'Shared/copy.bin' }],
+      putDeferred: [{ key: 'feed:2', event: { seq: 2, kind: 'node.upsert', node_id: NOTE, node: f.nodes.get(R)!.find((n) => n.id === NOTE)! } }],
+    });
+    const data = await f.parent.exportSubtree(M, 'folder');
+    const destination = await openLocalStore('roundtrip', new IDBFactory()); stores.push(destination);
+    await destination.importSubtree(data); await destination.importSubtree(data);
+    expect(await destination.updates(NOTE)).toEqual([f.base]);
+    expect(await destination.fileStates()).toEqual([{ ...state, status: 'placeholder', placeholderPath: 'asset.bin', placeholderHistory: ['asset.bin'] }]);
+    expect(await destination.contentThumbnail(FILE, state.sha256!)).toEqual(await f.parent.contentThumbnail(FILE, state.sha256!));
+    expect(await destination.transfers()).toEqual(await f.parent.transfers());
+    expect(await destination.unsyncable()).toEqual([{ nodeId: LOCAL, kind: 'file', path: 'private', reason: 'preserved-local' }]);
+    expect(await destination.pendingHooks()).toEqual([{ nodeId: FILE, kind: 'fileContentChanged' }]);
+    expect(await destination.bindingJournal()).toEqual([expect.objectContaining({ path: 'asset.bin', conflictPath: 'copy.bin' })]);
+    expect(await destination.deferred()).toEqual([]);
+    expect(await destination.relistRequired()).toBe(true); expect(await destination.cursor()).toBe(0);
+    await f.parent.forgetNodes(data.nodeIds);
+    expect(await f.parent.fileStates()).toEqual([]); expect(await f.parent.transfers()).toEqual([]);
+    expect(await f.parent.contentThumbnail(FILE, state.sha256!)).toBeNull(); expect(await f.parent.updates(NOTE)).toEqual([]);
+    expect(await f.parent.unsyncable()).toEqual([]); expect(await f.parent.pendingHooks()).toEqual([]);
+    expect(await f.parent.bindingJournal()).toEqual([]); expect(await f.parent.deferred()).toEqual([]);
+  });
+
+  it.each((['folder', 'file'] as const).flatMap((kind) => steps.map((step) => [kind, step] as const)))(
+    'adoption resumes after a crash at every step (%s, %s)', async (kind, step) => {
+    const f = await fixture(kind);
+    const doc = new Y.Doc(); Y.applyUpdate(doc, f.base);
+    doc.getText('content').insert(4, ' offline');
+    const update = Y.encodeStateAsUpdate(doc);
+    await f.parent.appendUpdate(NOTE, update);
+    f.checkpoint = async (current) => { if (current === step) throw new Error(`crash:${step}`); };
+    await expect(f.split()).rejects.toThrow(`crash:${step}`);
+    await f.engine.stop(); f.checkpoint = undefined;
+    f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
+    await assertAdopted(f);
+    const nested = await f.nested();
+    const restored = new Y.Doc(); for (const u of await nested.updates(NOTE)) Y.applyUpdate(restored, u);
+    expect(restored.getText('content').toString()).toBe('base offline');
+    expect(Y.encodeStateVector(restored)).toEqual(Y.encodeStateVector(doc));
+    const updates = await nested.updates(NOTE);
+    expect(new Set(updates.map((u) => [...u].join(','))).size).toBe(updates.length);
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    expect(await f.vault.readText(kind === 'folder' ? 'A/Shared/Note.md' : 'A/Note.md')).toBe('base');
+    zeroTransfers(f); doc.destroy(); restored.destroy();
+  });
+});
+
+async function fixture(kind: 'folder' | 'file' = 'folder') {
+  const idb = new IDBFactory(), registry = await openRegistry('adoption', idb); registries.push(registry);
+  const parent = await openLocalStore('parent', idb); stores.push(parent);
+  const server = await startTestServer(); servers.push(server);
+  const doc = new Y.Doc(); doc.getText('content').insert(0, 'base');
+  const base = Y.encodeStateAsUpdate(doc); doc.destroy(); server.kapi.documents.set(NOTE, base);
+  const path = kind === 'folder' ? 'Shared/Note.md' : 'Note.md';
+  const vault = new MemoryVault({ [`A/${path}`]: 'base', ...(kind === 'folder' ? { 'A/Shared/asset.bin': 'asset' } : {}) });
+  const hash = await sha256Bytes(new TextEncoder().encode('base'));
+  const assetHash = await sha256Bytes(new TextEncoder().encode('asset'));
+  const note = { ...local(NOTE, path, 'note', kind === 'folder' ? M : null), syncedSha256: hash, diskBaseline: base };
+  const file = { ...local(FILE, 'Shared/asset.bin', 'file', M), syncedSha256: assetHash,
+    contentVersionId: VERSION, contentSeq: 1, contentSize: 5, contentThumbnail: false, ...(await vault.stat('A/Shared/asset.bin')) };
+  const initial = kind === 'folder' ? [local(M, 'Shared', 'folder', null), note, file] : [note];
+  await parent.mutate({ putNodes: initial }); await parent.appendUpdate(NOTE, base);
+  if (kind === 'folder') await parent.putFileState({ nodeId: FILE, versionId: VERSION, sha256: assetHash,
+    size: file.size, mtime: file.mtime, status: 'synced', pinned: false, seq: 1 });
+  const parentRecord: RootRecord = { rootId: R, name: 'A', kind: 'folder', role: 'owner', ownerName: '', storeName: 'parent', path: 'A', state: 'active' };
+  await registry.putRoot(parentRecord);
+  await parent.setBinding({ vaultId: R, vaultName: 'A', serviceUrl: 'https://service.test', userId: USER, boundAt: 1, role: 'owner' });
+  const nestedInfo: RootInfo = { id: N, name: kind === 'folder' ? 'Shared' : 'Note.md', kind, role: 'owner', ownerName: '',
+    parent: { rootId: R, mountNodeId: M }, leadRootId: null };
+  const mount: NodeView = { ...view(kind === 'folder' ? initial[0]! : note), id: M, mount: { rootId: N, kind } };
+  const nodes = new Map<string, NodeView[]>([[R, initial.map(view)], [N, []]]);
+  let split = false;
+  const api: SyncEngineApi = {
+    listVaults: async () => ({ vaults: [] }), listRoots: async () => [{ ...nestedInfo, id: R, name: 'A', kind: 'folder', parent: null }, ...(split ? [nestedInfo] : [])],
+    people: async () => ({ people: [], invitations: null }),
+    capabilities: async () => ({ service: { name: 'knowledge-api', instance: 'test', version: 'test' }, api: { version: 2, revision: 7, supported_versions: [2] }, capabilities: [],
+      auth: { user: { id: USER, email: null, display_name: 'User', role: 'owner' }, device_session_id: SESSION, device_name: 'Laptop' }, sync: { url: server.url } }),
+    getTree: vi.fn(async (id) => ({ seq: 0, nodes: nodes.get(id) ?? [] })),
+    applyOps: vi.fn(async (id: string, ops: TreeOp[]) => ({ results: ops.map((op) => {
+      if (id === R && split) return { op_id: op.op_id, status: 'moved' as const, rootId: N, node: null };
+      let node = nodes.get(id)!.find((n) => n.id === op.node_id);
+      if (op.type === 'create') { node = { id: op.node_id, name: op.name!, parent_id: op.parent_id ?? null, kind: op.kind!, revision: 1, text_sha256: null, content: null, mount: null }; nodes.get(id)!.push(node); }
+      else if (node && op.type === 'rename') { node = { ...node, name: op.name!, revision: node.revision + 1 }; nodes.set(id, nodes.get(id)!.map((n) => n.id === node!.id ? node! : n)); }
+      return { op_id: op.op_id, status: 'ok' as const, node: node ?? null };
+    }) })),
+    getAccessToken: async () => 'token', onUnauthorized: async () => null,
+    getFeed: async (_id, after) => ({ events: [], last_seq: after, reset: false }),
+    issuePasses: async (ids) => ({ passes: ids.map((node_id) => ({ node_id, mode: 'edit' as const, expires_in: 300,
+      pass: server.keys.mintPass({ sub: USER, sid: SESSION, doc: node_id, mode: 'edit', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300 }) })) }),
+    storage: async () => ({ used_bytes: 0, quota_bytes: 1e9, max_file_bytes: 268435456, piece_bytes: 4194304, mobile_download_bytes: 20971520 }),
+    startUpload: vi.fn(async () => { throw new Error('unexpected upload'); }), putPiece: vi.fn(async () => ({ missing: [] })),
+    commitUpload: vi.fn(async () => { throw new Error('unexpected commit'); }), cancelUpload: vi.fn(async () => undefined), cancelUploadIntent: vi.fn(async () => undefined),
+    downloadRange: vi.fn(async () => new Uint8Array()), putContentThumbnail: vi.fn(async () => undefined), getContentThumbnail: vi.fn(async () => null),
+    putVersionThumbnail: vi.fn(async () => undefined), getVersionThumbnail: vi.fn(async () => null),
+  };
+  const f = { registry, parent, server, base, vault, api, nodes, engine: null as unknown as SyncEngine,
+    checkpoint: undefined as ((step: string) => Promise<void>) | undefined,
+    makeEngine: (): SyncEngine => {
+      const engine = new SyncEngine({ api, registry, adapter: vault, serviceUrl: 'https://service.test', userId: USER,
+        openStore: async (name) => { const s = await openLocalStore(name, idb); stores.push(s); return s; }, deviceName: 'Laptop', deviceSessionId: SESSION,
+        createThumbnailRenderer: () => ({ render: async () => null }),
+        onAdoptionStep: (step) => f.checkpoint?.(step) ?? Promise.resolve(),
+        openFeedSocket: () => ({ readyState: 0, onopen: null, onmessage: null, onerror: null, onclose: null, send() {}, close() {} }),
+        createDocSocket: (url) => new HocuspocusProviderWebsocket({ url, WebSocketPolyfill: WebSocket, delay: 10, minDelay: 10, maxDelay: 20, jitter: false }),
+      }); engines.push(engine); return engine;
+    },
+    nested: async () => { const record = (await registry.roots()).find(({ rootId }) => rootId === N)!; const s = await openLocalStore(record.storeName, idb); stores.push(s); return s; },
+    publishSplit: () => { split = true; nodes.set(R, [mount]); nodes.set(N, initial.filter((n) => n.id !== M).map((n) => ({ ...view(n), parent_id: n.parentId === M ? null : n.parentId }))); },
+    discover: () => tree(f.engine).applyRemote([{ seq: 1, kind: 'root.mounted', node_id: M, node: mount }]),
+    split: async () => { f.publishSplit(); await f.discover(); },
+  };
+  f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
+  return f;
+}
+function tree(engine: SyncEngine): TreeSync { return (engine.runtime(R) as unknown as { tree: TreeSync }).tree; }
+function local(id: string, path: string, kind: LocalNode['kind'], parentId: string | null): LocalNode {
+  return { id, path, name: path.split('/').at(-1)!, kind, parentId, revision: 1, mtime: 1, size: 4, syncedSha256: null };
+}
+function view(n: LocalNode): NodeView {
+  return { id: n.id, parent_id: n.parentId, name: n.name, kind: n.kind, revision: n.revision, text_sha256: n.kind === 'note' ? n.syncedSha256 : null,
+    content: n.contentVersionId ? { version_id: n.contentVersionId, sha256: n.syncedSha256!, size: n.contentSize!, seq: n.contentSeq!, thumbnail: false } : null, mount: null };
+}
+async function disk(vault: MemoryVault) { return Promise.all((await vault.list()).filter((e) => e.kind === 'file').map(async (e) => [e.path, [...await vault.readBinary(e.path)]])); }
+function zeroTransfers(f: Awaited<ReturnType<typeof fixture>>) {
+  expect(f.api.startUpload).not.toHaveBeenCalled(); expect(f.api.putPiece).not.toHaveBeenCalled(); expect(f.api.downloadRange).not.toHaveBeenCalled();
+}
+async function assertAdopted(f: Awaited<ReturnType<typeof fixture>>) {
+  expect(f.engine.runtime(N)).not.toBeNull();
+  expect((await f.parent.nodes()).map(({ id }) => id)).toEqual([M]);
+  const mount = (await f.parent.nodes())[0]!;
+  expect(mount.mountSourcePath).toBeUndefined(); expect(mount.mountRetainedNodeIds).toBeUndefined();
+  const nested = await f.nested();
+  expect((await nested.nodes()).find(({ id }) => id === NOTE)).toMatchObject({ path: 'Note.md', parentId: null });
+  expect(await f.parent.updates(NOTE)).toEqual([]);
+  expect((await nested.getBinding())?.vaultId).toBe(N);
+}

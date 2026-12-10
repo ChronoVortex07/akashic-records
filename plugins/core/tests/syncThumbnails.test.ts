@@ -43,6 +43,17 @@ OVERSIZED_JPEG.set(JPEG);
 const stores: LocalStore[] = [];
 const services: ThumbnailService[] = [];
 
+it('an in-flight thumbnail cannot recreate parent state after adoption', async () => {
+  const pending = deferred<Uint8Array | null>();
+  const f = await fixture({ get: () => pending.promise });
+  const loading = f.service.thumbnailFor(FILE, SOURCE_SHA256);
+  await vi.waitFor(() => expect(f.api.getContentThumbnail).toHaveBeenCalled());
+  await f.service.handOver([FILE]);
+  pending.resolve(JPEG);
+  await loading;
+  expect(await f.store.contentThumbnail(FILE, SOURCE_SHA256)).toBeNull();
+});
+
 afterEach(() => {
   for (const service of services.splice(0)) service.dispose();
   for (const store of stores.splice(0)) store.close();

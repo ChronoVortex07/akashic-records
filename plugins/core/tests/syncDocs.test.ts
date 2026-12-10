@@ -79,6 +79,21 @@ describe('DocManager', () => {
     expect(await f.vault.readText(copies[0]!.path)).toBe('private startup');
   });
 
+  it('a handed-over editor baseline still obeys the viewer write gate', async () => {
+    const f = await viewerFixture();
+    const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
+    const document = await manager.attach(NOTE_ID, 'live');
+    const baseline = new Y.Doc(); Y.applyUpdate(baseline, Y.encodeStateAsUpdate(document));
+    await manager.ingestDisk(NOTE_ID, 'private typing during handover', baseline);
+    expect(document.getText('content').toString()).toBe('shared');
+    expect(f.server.liveText(NOTE_ID)).toBe('shared');
+    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' &&
+      f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
+    expect(copies).toHaveLength(1);
+    expect(await f.vault.readText(copies[0]!.path)).toBe('private typing during handover');
+    baseline.destroy();
+  });
+
   it('viewer local creation replay with no stored updates preserves text and leaves Yjs unchanged', async () => {
     const f = await viewerFixture();
     f.server.kapi.documents.set(NOTE_ID, encodedText(''));
@@ -1173,6 +1188,12 @@ function storeWithOverrides(
   overrides: Partial<Pick<LocalStore, 'appendUpdate' | 'updates' | 'compact'>>,
 ): LocalStore {
   return {
+    exportSubtree: (id, kind) => store.exportSubtree(id, kind),
+    importSubtree: (data) => store.importSubtree(data),
+    adoptionSource: () => store.adoptionSource(),
+    forgetNodes: (ids) => store.forgetNodes(ids),
+    relistRequired: () => store.relistRequired(),
+    setRelistRequired: (required) => store.setRelistRequired(required),
     close: () => store.close(),
     getBinding: () => store.getBinding(),
     setBinding: (binding) => store.setBinding(binding),

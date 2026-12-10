@@ -271,6 +271,11 @@ function setup(
   let accountListener: ((seq: number) => void) | null = null;
   let accountError: string | null = null;
   const registry: Registry = {
+    pendingAdoptions: vi.fn(async () => []),
+    beginAdoption: vi.fn(async () => undefined),
+    markAdoptionCopied: vi.fn(async () => undefined),
+    completeAdoption: vi.fn(async () => undefined),
+    adoptSubtreeRows: vi.fn(async () => undefined),
     prepareLocalItem: vi.fn(async () => undefined),
     close: vi.fn(),
     stopped: vi.fn(async () => false),

@@ -35,6 +35,8 @@ export class DownloadModeController {
     private readonly target: (rootId: string) => DownloadModeTarget | null,
   ) {}
 
+  async settled(rootId: string): Promise<void> { await this.writes.get(rootId); }
+
   async applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
     const target = this.target(rootId);
     const previous = this.writes.get(rootId) ?? Promise.resolve();

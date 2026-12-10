@@ -5,6 +5,26 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 7 (2026-12-10): split adoption journals the local-store
+handoff, flushes and detaches documents, preserves operation/transfer identities,
+and retires parent state only after a durable copied marker. Folder and file
+adoptions are restarted after all ten handoff checkpoints with byte preservation,
+zero attachment transfers, exact Yjs state vectors and no duplicate update rows.
+The eight isolated mutations below were killed and restored. Full TDD, store
+inventory, gate and scope evidence is in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-7-report.md`.
+
+| 3R-2a Task 7 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Forget parent rows before `markAdoptionCopied`, retaining the forget checkpoint | `copy failure never forgets the parent before markAdoptionCopied`; `adoption resumes after a crash at every step` (folder/file, forgotten) | 3 failed; source missing before the marker and recovery cannot converge (`2638-scripts-plugin-sh-filter-akashic-records.log`) |
+| Route `moved` results through `not_found` | `moved results are re-queued, not recreated` | 1 failed; a second operation reached the parent instead of the nested root (`2639-scripts-plugin-sh-filter-akashic-records.log`) |
+| Skip the durable adoption relist flag | `a pre-split rename seen late is applied by the relist` | 1 failed; the adoption relist flag remains uncleared (`2640-scripts-plugin-sh-filter-akashic-records.log`) |
+| Let the initial relist recreate a path with a deferred local rename | `a vault rename during adoption reaches the nested root once` | 1 failed; an extra create remained in the vault-event journal (`2641-scripts-plugin-sh-filter-akashic-records.log`) |
+| Bypass the viewer gate for a handed-over editor baseline | `a handed-over editor baseline still obeys the viewer write gate` | 1 failed; private typing entered the shared Yjs document (`2642-scripts-plugin-sh-filter-akashic-records.log`) |
+| Permit late thumbnail cache writes by the retired owner | `an in-flight thumbnail cannot recreate parent state after adoption` | 1 failed; the parent cache row was recreated (`2643-scripts-plugin-sh-filter-akashic-records.log`) |
+| Import without first clearing the destination | `subtree export imports every durable local record idempotently` | 1 failed; repeated import duplicated the Yjs update row (`2644-scripts-plugin-sh-filter-akashic-records.log`) |
+| Adopt unsyncable records by historical path despite captured identities | `renamed adoption keeps new unsyncable records at the vacated path in the parent` | 1 failed; the replacement record disappeared from the parent (`2645-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 6 fix round 3 (2026-12-10): restarting after exact-filename
 reuse preserves the replacement node in the parent path index. Delete and rename
 coverage spans all six id orderings of replacement, retained row and mount. Both

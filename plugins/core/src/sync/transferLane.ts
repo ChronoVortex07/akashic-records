@@ -104,10 +104,10 @@ export class TransferLane {
   }
 
   /** Settles every queued/paused job owned by one retiring manager. */
-  cancel(scope: object): void {
+  cancel(scope: object, nodeIds?: ReadonlySet<string>): void {
     let changed = false;
     for (const entry of [...this.entries]) {
-      if (entry.job.scope !== scope) continue;
+      if (entry.job.scope !== scope || nodeIds !== undefined && !nodeIds.has(entry.job.nodeId)) continue;
       changed = true;
       const controller = this.controllers.get(entry);
       if (controller !== undefined) {

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import AkashicRecordsPlugin from '../src/main';
 import type { CapabilitiesV2 } from '../src/client/contract';
 import { AccountSync } from '../src/sync/accountSync';
+import * as adoption from '../src/sync/adoption';
 import { SyncApiError } from '../src/sync/api';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
@@ -310,6 +311,7 @@ describe('SyncEngine multi-root core', () => {
   });
 
   it('onMounted leaves local subtree records for adoption without starting the nested runtime', async () => {
+    vi.spyOn(adoption, 'adoptSubtree').mockResolvedValue(undefined);
     const f = await nestedFixture(false);
     const store = await openLocalStore('store-a', f.idb);
     const child = { ...localNode(NOTE_B, 'Shared/Note.md', 'note', null, 5), parentId: REMOTE_FOLDER, name: 'Note.md' };
@@ -325,6 +327,7 @@ describe('SyncEngine multi-root core', () => {
 
   it.each(['ancestry', 'source path'] as const)(
     'first discovery of a renamed split preserves unsynced descendants by %s for adoption', async (ownership) => {
+      vi.spyOn(adoption, 'adoptSubtree').mockResolvedValue(undefined);
       const f = await nestedFixture(false);
       const store = await openLocalStore('store-a', f.idb);
       const folder = localNode(REMOTE_FOLDER, 'Shared', 'folder', null, 0);
@@ -367,6 +370,7 @@ describe('SyncEngine multi-root core', () => {
 
   it.each(['empty', 'restart', 'account update'] as const)(
     'mount source ownership exists only while adoption is needed (%s)', async (completion) => {
+    vi.spyOn(adoption, 'adoptSubtree').mockResolvedValue(undefined);
     const retained = completion !== 'empty';
     const f = await nestedFixture(false);
     const store = await openLocalStore('store-a', f.idb);
@@ -408,6 +412,7 @@ describe('SyncEngine multi-root core', () => {
   });
 
   it('restart never ingests a handed-over file mount as a parent document', async () => {
+    vi.spyOn(adoption, 'adoptSubtree').mockResolvedValue(undefined);
     const f = await nestedFixture(false);
     f.mount.kind = 'note'; f.mount.name = 'Shared.md'; f.mount.mount!.kind = 'file'; f.nested.kind = 'file';
     const store = await openLocalStore('store-a', f.idb);

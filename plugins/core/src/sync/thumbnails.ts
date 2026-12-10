@@ -63,6 +63,8 @@ export class ThumbnailService {
   private idleJobRunning = false;
   private backfillStarted = false;
   private disposed = false;
+  private readonly handedOver = new Set<string>();
+  private readonly cacheWrites = new Map<Promise<void>, string>();
   private readonly offBudget: () => void;
 
   constructor(private readonly deps: ThumbnailServiceDeps) {
@@ -212,6 +214,18 @@ export class ThumbnailService {
     this.signaledFlags.clear();
   }
 
+  async handOver(nodeIds: readonly string[]): Promise<void> {
+    for (const id of nodeIds) this.handedOver.add(id);
+    await Promise.all([...this.cacheWrites].filter(([, id]) => this.handedOver.has(id)).map(([write]) => write));
+  }
+
+  private async cache(record: ContentThumbnailRecord): Promise<void> {
+    if (this.disposed || this.handedOver.has(record.nodeId)) return;
+    const write = this.deps.store.putContentThumbnail(record);
+    this.cacheWrites.set(write, record.nodeId);
+    try { await write; } finally { this.cacheWrites.delete(write); }
+  }
+
   private async backfill(nodeId: string, sha256: string): Promise<void> {
     if (this.disposed) return;
     const node = this.deps.nodes().get(nodeId);
@@ -324,11 +338,12 @@ export class ThumbnailService {
   }
 
   private async upload(nodeId: string, sha256: string, thumbnail: ThumbnailResult): Promise<void> {
+    if (this.handedOver.has(nodeId)) return;
     const versionId = this.legacyVersion(nodeId, sha256);
     if (versionId !== null) await this.deps.api.putVersionThumbnail(nodeId, versionId, thumbnail.data, thumbnail.type);
     else await this.deps.api.putContentThumbnail(nodeId, sha256, thumbnail.data, thumbnail.type);
     if (this.disposed) return;
-    await this.deps.store.putContentThumbnail({
+    await this.cache({
       key: contentKey(nodeId, sha256),
       nodeId,
       sha256,
@@ -339,6 +354,7 @@ export class ThumbnailService {
   }
 
   private async load(nodeId: string, sha256: string): Promise<AvailableThumbnail | null> {
+    if (this.handedOver.has(nodeId)) return null;
     const cached = await this.deps.store.contentThumbnail(nodeId, sha256);
     if (this.disposed) return null;
     const available = availableThumbnail(cached);
@@ -402,12 +418,13 @@ export class ThumbnailService {
     sha256: string,
     rememberMissing: boolean,
   ): Promise<AvailableThumbnail | null> {
+    if (this.handedOver.has(nodeId)) return null;
     const versionId = this.legacyVersion(nodeId, sha256);
     const data = versionId !== null ? await this.deps.api.getVersionThumbnail(nodeId, versionId)
       : await this.deps.api.getContentThumbnail(nodeId, sha256);
     if (this.disposed) return null;
     if (data === null) {
-      if (rememberMissing) await this.deps.store.putContentThumbnail({
+      if (rememberMissing) await this.cache({
         key: contentKey(nodeId, sha256),
         nodeId,
         sha256,
@@ -427,7 +444,7 @@ export class ThumbnailService {
       type,
       fetchedAt: this.deps.clock.now(),
     };
-    await this.deps.store.putContentThumbnail(record);
+    await this.cache(record);
     return this.disposed ? null : { data: record.data!, type };
   }
 

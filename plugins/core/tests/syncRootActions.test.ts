@@ -1084,6 +1084,11 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
   const localItems = new Map<string, string[]>();
   const order: string[] = [];
   const memoryRegistry: Registry = {
+    pendingAdoptions: vi.fn(async () => []),
+    beginAdoption: vi.fn(async () => undefined),
+    markAdoptionCopied: vi.fn(async () => undefined),
+    completeAdoption: vi.fn(async () => undefined),
+    adoptSubtreeRows: vi.fn(async () => undefined),
     close: vi.fn(),
     stopped: vi.fn(async () => false),
     setStopped: vi.fn(async () => undefined),

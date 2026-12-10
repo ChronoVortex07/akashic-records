@@ -3,7 +3,7 @@ import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-
 import { pathKey } from './paths';
 import type { LocalChange } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
-import { openLocalStore, type Binding, type LocalStore } from './store';
+import { openLocalStore, type Binding, type LocalStore, type SubtreeIdentity } from './store';
 
 export const DATABASE_VERSION = 1;
 const ROOTS = 'roots';
@@ -17,6 +17,7 @@ const STOPPED_ROOTS = 'stoppedRoots';
 const LOCAL_PATHS = 'localPaths';
 const INCLUDE_PATHS = 'includePaths';
 const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
+const ADOPTIONS = 'adoptions';
 const REGISTRY_PREFIX = 'akashic-records-vault:';
 const LEGACY_STORE_PREFIX = 'akashic-records-sync:';
 const BACKUP_FOLDER = 'Akashic Records backups';
@@ -27,6 +28,14 @@ const VAULT_RESERVATIONS_MIGRATED = 'vaultReservationsMigrated';
 
 export type RootState = 'active' | 'setting-up' | 'leaving';
 export type DownloadMode = 'available-offline' | 'notes-downloaded';
+
+export interface Adoption {
+  rootId: string;
+  fromRootId: string;
+  mountNodeId: string;
+  kind: RootKind;
+  step: 'copying' | 'copied';
+}
 
 export interface RootRecord {
   rootId: string;
@@ -80,6 +89,11 @@ export function accountScopeKey(scope: AccountScope): string {
 }
 
 export interface Registry {
+  pendingAdoptions(): Promise<Adoption[]>;
+  beginAdoption(adoption: Adoption): Promise<void>;
+  markAdoptionCopied(rootId: string): Promise<void>;
+  completeAdoption(rootId: string): Promise<void>;
+  adoptSubtreeRows(adoption: Adoption, subtree: SubtreeIdentity): Promise<void>;
   readonly scope?: AccountScope;
   stopped(rootId: string): Promise<boolean>;
   setStopped(rootId: string, stopped: boolean): Promise<void>;
@@ -104,7 +118,7 @@ export interface Registry {
   /** Protects moved local paths durably before publishing the moved placements. */
   rebasePaths(from: string, to: string, updated?: RootRecord): Promise<void>;
   deferredVaultChanges(): Promise<DeferredVaultChange[]>;
-  deferVaultChanges(changes: readonly LocalChange[]): Promise<void>;
+  deferVaultChanges(changes: readonly LocalChange[], includeDeletes?: boolean): Promise<void>;
   completeVaultChange(id: string): Promise<void>;
   downloadMode(rootId: string, folderNodeId: string): Promise<DownloadMode | null>;
   setDownloadMode(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void>;
@@ -161,6 +175,55 @@ class IndexedDbRegistry implements Registry {
     const result = this.boundaryTail.then(task);
     this.boundaryTail = result.catch(() => undefined);
     return result;
+  }
+
+  async pendingAdoptions(): Promise<Adoption[]> {
+    return adoptionRecords(await this.readMeta(ADOPTIONS));
+  }
+
+  beginAdoption(adoption: Adoption): Promise<void> {
+    adoptionRecords([adoption]);
+    return this.changeAdoptions((rows) => rows.some((row) => row.rootId === adoption.rootId) ? rows : [...rows, adoption]);
+  }
+
+  markAdoptionCopied(rootId: string): Promise<void> {
+    return this.changeAdoptions((rows) => rows.map((row) => row.rootId === rootId ? { ...row, step: 'copied' } : row));
+  }
+
+  completeAdoption(rootId: string): Promise<void> {
+    return this.changeAdoptions((rows) => rows.filter((row) => row.rootId !== rootId));
+  }
+
+  private async changeAdoptions(change: (rows: Adoption[]) => Adoption[]): Promise<void> {
+    const transaction = this.database.transaction(META, 'readwrite');
+    const meta = transaction.objectStore(META);
+    const previous = await requestResult(meta.get(ADOPTIONS)) as MetaRecord | undefined;
+    meta.put({ key: ADOPTIONS, value: change(adoptionRecords(previous?.value)) });
+    await transactionDone(transaction);
+  }
+
+  adoptSubtreeRows(adoption: Adoption, subtree: SubtreeIdentity): Promise<void> {
+    return this.queueBoundary(async () => {
+      const transaction = this.database.transaction([LOCAL_ITEMS, DOWNLOAD_MODES], 'readwrite');
+      const items = transaction.objectStore(LOCAL_ITEMS), modes = transaction.objectStore(DOWNLOAD_MODES);
+      const local = await requestResult(items.index(ROOT_ID).getAll(adoption.fromRootId)) as LocalItemRecord[];
+      const settings = await requestResult(modes.index(ROOT_ID).getAll(adoption.fromRootId)) as DownloadModeRecord[];
+      for (const item of local) {
+        const rel = relativePath(item.rel, subtree.sourcePath);
+        if (rel === null) continue;
+        const moved = { ...item, rootId: adoption.rootId, rel: subtree.kind === 'file' ? '' : rel };
+        moved.key = modeKey(moved.rootId, pathKey(moved.rel));
+        items.put(moved); items.delete(item.key);
+      }
+      const ids = new Set(subtree.nodeIds);
+      for (const mode of settings) {
+        if (mode.folderNodeId !== adoption.mountNodeId && !ids.has(mode.folderNodeId)) continue;
+        const folderNodeId = mode.folderNodeId === adoption.mountNodeId ? '' : mode.folderNodeId;
+        modes.put({ ...mode, rootId: adoption.rootId, folderNodeId, key: modeKey(adoption.rootId, folderNodeId) });
+        modes.delete(mode.key);
+      }
+      await transactionDone(transaction);
+    });
   }
 
   close(): void {
@@ -372,14 +435,14 @@ class IndexedDbRegistry implements Registry {
     return (await this.readMeta(DEFERRED_VAULT_CHANGES) ?? []) as DeferredVaultChange[];
   }
 
-  async deferVaultChanges(changes: readonly LocalChange[]): Promise<void> {
+  async deferVaultChanges(changes: readonly LocalChange[], includeDeletes = false): Promise<void> {
     if (changes.length === 0) return;
     const transaction = this.database.transaction(META, 'readwrite');
     const store = transaction.objectStore(META);
     const current = await requestResult(store.get(DEFERRED_VAULT_CHANGES)) as MetaRecord | undefined;
     const pending = (current?.value ?? []) as DeferredVaultChange[];
     for (const change of changes) {
-      if (change.type === 'delete') continue;
+      if (change.type === 'delete' && !includeDeletes) continue;
       pending.push({ id: newId(), change });
     }
     store.put({ key: DEFERRED_VAULT_CHANGES, value: pending });
@@ -883,6 +946,14 @@ function isRootRecord(value: unknown): value is RootRecord {
     (value.mount === undefined || isObject(value.mount) && isId(value.mount.parentRootId) && isId(value.mount.mountNodeId)) &&
     (value.adoptionNeeded === undefined || value.adoptionNeeded === true) &&
     (value.pendingPlacement === undefined || isPendingPlacement(value.pendingPlacement));
+}
+
+function adoptionRecords(value: unknown): Adoption[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((row): row is Adoption => isObject(row) && isId(row.rootId) &&
+    isId(row.fromRootId) && isId(row.mountNodeId) && (row.kind === 'folder' || row.kind === 'file') &&
+    (row.step === 'copying' || row.step === 'copied'))) throw new Error('Invalid adoption journal');
+  return value;
 }
 
 function isLocalItemRecord(value: unknown): value is LocalItemRecord {

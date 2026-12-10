@@ -258,6 +258,7 @@ describe('Akashic context menus', () => {
       receipts: new MoveBackReceipts(),
       adapter: { rename },
       held: new Map(),
+      adoptingRoots: new Set(),
       records: new Map([[ROOT, record]]),
       rootActions: null,
     });
@@ -299,6 +300,7 @@ describe('Akashic context menus', () => {
       receipts: new MoveBackReceipts(),
       adapter: { rename },
       held: new Map(),
+      adoptingRoots: new Set(),
       records: new Map([
         [ROOT, sourceRecord],
         [OTHER_ROOT, destinationRecord],

@@ -61,6 +61,7 @@ export interface TreeApi {
 }
 
 export interface TreeSyncHost {
+  pendingLocalChanges?(): Promise<LocalChange[]>;
   onMounted(mountNodeId: string, rootId: string, kind: RootKind): Promise<void>;
   mountPathChanged?(rootId: string): Promise<void>;
 }
@@ -421,6 +422,11 @@ export class TreeSync {
     const entryPaths = new Set(entries.map((entry) => entry.path));
     const queued = await this.store.queued();
     const queuedIds = new Set(queued.map((operation) => operation.node_id));
+    const pendingChanges = await this.host?.pendingLocalChanges?.() ?? [];
+    const pendingIds = new Set([...this.localNodes.values()].filter((node) => pendingChanges.some((change) => {
+      const path = change.type === 'rename' ? change.oldPath : change.path;
+      return nameKey(node.path) === nameKey(path) || nameKey(node.path).startsWith(`${nameKey(path)}/`);
+    })).map((node) => node.id));
     const blockedPaths = this.queuedPaths(queued);
     const snapshotById = new Map(snapshot.nodes.map((node) => [node.id, node]));
     const deferred: DeferredRemote[] = [];
@@ -430,6 +436,9 @@ export class TreeSync {
         await this.applyMount(node);
         continue;
       }
+      // A vault event already records the user's rename/delete. Recreating its
+      // old path here would manufacture a second item before journal replay.
+      if (this.snapshotNodeBlocked(node, snapshotById, pendingIds)) continue;
       const desiredPath = this.pathForNode(node);
       const blocked = this.snapshotNodeBlocked(node, snapshotById, queuedIds) ||
         desiredPath !== null && blockedPaths.has(pathIdentity(desiredPath));
@@ -450,6 +459,7 @@ export class TreeSync {
     // Refresh protection before classifying local nodes as absent from the snapshot.
     const queuedAfterUpserts = await this.store.queued();
     const protectedIds = new Set(queuedAfterUpserts.map((operation) => operation.node_id));
+    for (const id of pendingIds) protectedIds.add(id);
     const remoteIds = new Set(snapshot.nodes.map((node) => node.id));
     const missingIds = new Set([...this.localNodes.values()]
       .filter((local) => !remoteIds.has(local.id) && !protectedIds.has(local.id) && !this.belowMount(local.path, local.id))
@@ -473,11 +483,12 @@ export class TreeSync {
 
   private async loadState(): Promise<void> {
     const nodes = await this.store.nodes();
+    const unsyncable = await this.store.unsyncable();
     for (const node of nodes) this.localNodes.set(node.id, node);
     // Upgrade the old source-path marker once to fixed identities. Retire both
     // markers when adoption has removed the handed-over rows.
     const mounts = nodes.filter((node) => node.mount != null)
-      .map((node) => retainMountNodes(node, node, this.localNodes));
+      .map((node) => retainMountNodes(node, node, this.localNodes, unsyncable));
     if (mounts.length > 0) await this.store.mutate({ putTreeNodes: mounts });
     // Load every ownership boundary before indexing: a retained source row must
     // never displace the parent-owned replacement at the same path on restart.
@@ -742,8 +753,10 @@ export class TreeSync {
     result: OpResult,
     afterAwait?: AwaitCheckpoint,
   ): Promise<boolean> {
-    // Task 7 requeues these in the destination; never translate them into loss.
-    if (result.status === 'moved') return false;
+    if (result.status === 'moved') {
+      if (result.rootId !== undefined) await this.discoverMovedRoot(result.rootId);
+      return !(await this.store.queued()).some((op) => op.op_id === operation.op_id);
+    }
     if (result.status !== 'ok' && this.checkAccess !== undefined) {
       const access = await this.checkAccess('refusal');
       if (access !== 'unchanged' || this.disposed) return false;
@@ -1495,6 +1508,7 @@ export class TreeSync {
 
   private async applyMount(node: NodeView, deferredKey?: string): Promise<void> {
     if (node.mount === null) return;
+    const unsyncable = await this.store.unsyncable();
     const existing = this.localNodes.get(node.id);
     const queued = (await this.store.queued()).some((operation) => operation.node_id === node.id);
     const path = existing !== undefined && (node.revision < existing.revision || queued)
@@ -1511,7 +1525,7 @@ export class TreeSync {
       ? { ...existing, mount: node.mount } : { ...await this.localFromView(node, path), mount: node.mount };
     // Capture ownership before publishing the mount, without reserving its old
     // path for future local creates or remote upserts.
-    const local = retainMountNodes(updated, existing, this.localNodes);
+    const local = retainMountNodes(updated, existing, this.localNodes, unsyncable);
     // Commit the boundary before publishing it or starting any nested producer.
     await this.store.mutate({ putTreeNodes: [local] });
     this.applyNode(local);
@@ -1519,6 +1533,14 @@ export class TreeSync {
     await this.host?.mountPathChanged?.(node.mount.rootId);
     if (node.mount.kind === 'folder' && await this.adapter.stat(path) === null) await this.adapter.createFolder(path);
     if (deferredKey !== undefined) await this.store.mutate({ deleteDeferredKeys: [deferredKey] });
+  }
+
+  /** A moved receipt may arrive before the mounted feed event. Do not relist
+   * recursively from flush; install just the authoritative mount boundary. */
+  async discoverMovedRoot(rootId: string): Promise<void> {
+    const snapshot = await this.api.getTree(this.vaultId);
+    const mount = snapshot.nodes.find((node) => node.mount?.rootId === rootId);
+    if (mount !== undefined) await this.applyMount(mount);
   }
 
   private async canLinkFile(node: NodeView, path: string): Promise<boolean> {
@@ -2008,12 +2030,12 @@ export function belowMount(path: string, nodeId: string | undefined, nodes: Read
 
 /** Only discovery may use a historical path, against the records already present. */
 function retainMountNodes(node: LocalNode, previous: LocalNode | undefined,
-  nodes: ReadonlyMap<string, LocalNode>): LocalNode {
+  nodes: ReadonlyMap<string, LocalNode>, unsyncable: readonly UnsyncableRecord[]): LocalNode {
   const sourcePath = previous?.mountSourcePath ?? previous?.path ?? node.path;
   const boundary = new Map([[node.id, { id: node.id, path: sourcePath }]]);
-  const retained = previous?.mountRetainedNodeIds?.filter((id) => nodes.has(id)) ??
-    [...nodes.values()].filter((candidate) => belowMount(candidate.path, candidate.id, nodes, boundary))
-      .map((candidate) => candidate.id);
+  const retained = previous?.mountRetainedNodeIds?.filter((id) => nodes.has(id) || unsyncable.some((row) => row.nodeId === id)) ??
+    [...new Set([...nodes.values()].filter((candidate) => belowMount(candidate.path, candidate.id, nodes, boundary))
+      .map((candidate) => candidate.id).concat(unsyncable.filter((row) => belowMount(row.path, row.nodeId, nodes, boundary)).map((row) => row.nodeId)))];
   const updated = { ...node };
   delete updated.mountSourcePath;
   delete updated.mountRetainedNodeIds;

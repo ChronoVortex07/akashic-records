@@ -2215,10 +2215,10 @@ class EditorEngineHost implements EditorSyncEngine {
       ?? null;
   }
 
-  async ingestDisk(nodeId: string, text: string): Promise<void> {
+  async ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void> {
     const engine = this.engine;
     if (engine === null) throw new Error('Sync engine is not running');
-    await engine.ingestDisk(nodeId, text);
+    await engine.ingestDisk(nodeId, text, baseline);
   }
 
   subscribe(fn: () => void): () => void {

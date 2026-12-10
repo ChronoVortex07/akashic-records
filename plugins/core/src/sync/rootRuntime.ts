@@ -578,10 +578,10 @@ export class RootRuntime {
     return this.acceptingWork ? this.docs?.ydoc(nodeId) ?? null : null;
   }
 
-  async ingestDisk(nodeId: string, text: string): Promise<void> {
+  async ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void> {
     const docs = this.docs;
     if (!this.acceptingWork || docs === null) throw new Error('Sync engine is not running');
-    await docs.ingestDisk(nodeId, text);
+    await docs.ingestDisk(nodeId, text, baseline);
   }
 
   async downloadFile(nodeId: string): Promise<void> {
@@ -637,6 +637,15 @@ export class RootRuntime {
     delete updated.mountRetainedNodeIds;
     await this.store.mutate({ putTreeNodes: [updated] });
     this.tree?.adoptionCleared(updated);
+  }
+
+  async handOver(nodeIds: readonly string[]): Promise<void> {
+    for (const id of nodeIds) { this.workspaceLive.delete(id); this.explicitLive.delete(id); }
+    await Promise.all([this.docs?.handOver(nodeIds), this.files?.handOver(nodeIds), this.thumbnails?.handOver(nodeIds)]);
+  }
+
+  discoverMount(rootId: string): void {
+    void this.queueChange(async () => { await this.tree?.discoverMovedRoot(rootId); }).catch(() => undefined);
   }
 
   async prepareLocalSubtree(path: string): Promise<void> {
@@ -1201,6 +1210,9 @@ export class RootRuntime {
           this.api.downloadRange(nodeId, versionId, start, end),
       };
       files = new FileManager({
+        onMoved: (rootId) => {
+          void this.queueChange(async () => { await tree.discoverMovedRoot(rootId); }).catch(() => undefined);
+        },
         ...checkAccess,
         roleGate,
         byteBudget,
@@ -1327,6 +1339,10 @@ export class RootRuntime {
       await this.startupStep(tree.start());
       if (generation !== this.generation) return { committed, connected: false };
       treeReady = true;
+      if (await this.store.relistRequired()) {
+        await this.startupStep(tree.relist());
+        await this.store.setRelistRequired(false);
+      }
       if (this.restoreAfterAccessChange) {
         await this.startupStep(tree.relist());
         for (const node of tree.trackedNodes().values()) {

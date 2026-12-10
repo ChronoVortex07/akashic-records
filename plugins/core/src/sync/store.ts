@@ -9,6 +9,7 @@ import {
   type VaultRole,
 } from './contract';
 import { ID_PATTERN } from '@akashic-records/sync-shared';
+import type { RootKind } from './rootsContract';
 
 export interface Binding {
   serviceUrl: string;
@@ -122,6 +123,8 @@ export interface PendingHook {
 }
 
 export interface FileState {
+  placeholderPath?: string;
+  placeholderHistory?: string[];
   incoming?: true;
   seq?: number;
   nodeId: string;
@@ -216,6 +219,12 @@ export class LocalStoreError extends Error {
 }
 
 export interface LocalStore {
+  exportSubtree(topNodeId: string, kind: RootKind): Promise<SubtreeExport>;
+  importSubtree(data: SubtreeExport): Promise<void>;
+  adoptionSource(): Promise<SubtreeIdentity | null>;
+  forgetNodes(nodeIds: readonly string[]): Promise<void>;
+  relistRequired(): Promise<boolean>;
+  setRelistRequired(required: boolean): Promise<void>;
   close(): void;
   getBinding(): Promise<Binding | null>;
   setBinding(binding: Binding | null): Promise<void>;
@@ -245,6 +254,25 @@ export interface LocalStore {
   compact(nodeId: string, state: Uint8Array): Promise<void>;
   deleteDoc(nodeId: string): Promise<void>;
   clear(): Promise<void>;
+}
+
+export interface SubtreeIdentity {
+  topNodeId: string;
+  kind: RootKind;
+  sourcePath: string;
+  nodeIds: string[];
+}
+
+export interface SubtreeExport extends SubtreeIdentity {
+  nodes: LocalNode[];
+  queued: QueuedOp[];
+  unsyncable: UnsyncableRecord[];
+  pendingHooks: PendingHook[];
+  bindingJournal: BindingJournalEntry[];
+  updates: Array<{ node_id: string; update: Uint8Array }>;
+  fileStates: FileState[];
+  contentThumbnails: ContentThumbnailRecord[];
+  transfers: Transfer[];
 }
 
 const DATABASE_VERSION = 8;
@@ -297,6 +325,127 @@ export async function openLocalStore(name: string, idb: IDBFactory): Promise<Loc
 
 class IndexedDbLocalStore implements LocalStore {
   constructor(private readonly database: IDBDatabase) {}
+
+  async exportSubtree(topNodeId: string, kind: RootKind): Promise<SubtreeExport> {
+    const nodes = await this.nodes();
+    const top = nodes.find((node) => node.id === topNodeId);
+    if (top === undefined) throw new Error('Adoption mount is missing');
+    const sourcePath = top.mountSourcePath ?? top.path;
+    const ids = new Set(top.mountRetainedNodeIds ?? []);
+    if (kind === 'file' && top.mount == null) ids.add(top.id);
+    const queued = await this.queued();
+    let previous = -1;
+    while (previous !== ids.size) {
+      previous = ids.size;
+      for (const node of nodes) if (node.id !== topNodeId && node.parentId !== null &&
+        (ids.has(node.parentId) || kind === 'folder' && node.parentId === topNodeId)) ids.add(node.id);
+      for (const op of queued) if (op.parent_id != null &&
+        (ids.has(op.parent_id) || kind === 'folder' && op.parent_id === topNodeId)) ids.add(op.node_id);
+    }
+    const relative = (path: string): string => kind === 'file' ? path.split('/').at(-1)!
+      : path.startsWith(`${sourcePath}/`) ? path.slice(sourcePath.length + 1)
+        : path.startsWith(`${top.path}/`) ? path.slice(top.path.length + 1) : path;
+    const unsyncable = (await this.unsyncable()).filter((row) => ids.has(row.nodeId) ||
+      top.mountRetainedNodeIds === undefined && row.path.startsWith(`${sourcePath}/`));
+    for (const row of unsyncable) ids.add(row.nodeId);
+    const parent = (id: string | null): string | null => id === topNodeId || !ids.has(id ?? '') ? null : id;
+    const rebaseView = (node: NodeView): NodeView => ({ ...node, parent_id: parent(node.parent_id) });
+    const journals = (await this.bindingJournal()).filter((row) => ids.has(row.nodeId ?? '') || ids.has(row.conflictNodeId ?? ''));
+    const thumbnails = this.database.transaction(CONTENT_THUMBNAILS, 'readonly');
+    const contentThumbnails = await requestResult(thumbnails.objectStore(CONTENT_THUMBNAILS).getAll());
+    await transactionDone(thumbnails);
+    if (!Array.isArray(contentThumbnails) || !contentThumbnails.every(isContentThumbnailRecord)) throw invalidStoredValue('content thumbnails');
+    return {
+      topNodeId, kind, sourcePath, nodeIds: [...ids],
+      nodes: nodes.filter((node) => ids.has(node.id)).map((node) => ({ ...node, parentId: parent(node.parentId), path: relative(node.path) })),
+      queued: queued.filter((op) => ids.has(op.node_id)).map((op) => ({ ...op,
+        ...(op.parent_id === undefined ? {} : { parent_id: parent(op.parent_id) }),
+        ...(op.originPath === undefined ? {} : { originPath: relative(op.originPath) }),
+        ...(op.bindingConflict === undefined ? {} : { bindingConflict: { ...op.bindingConflict,
+          sourcePath: relative(op.bindingConflict.sourcePath), reservedPaths: op.bindingConflict.reservedPaths.map(relative) } }),
+        ...(op.pendingNameTaken === undefined ? {} : { pendingNameTaken: { ...op.pendingNameTaken,
+          fromPath: relative(op.pendingNameTaken.fromPath), serverNode: rebaseView(op.pendingNameTaken.serverNode) } }),
+        ...(op.pendingCollision === undefined ? {} : { pendingCollision: { ...op.pendingCollision,
+          fromPath: relative(op.pendingCollision.fromPath), ...(op.pendingCollision.followupParentId === undefined ? {}
+            : { followupParentId: parent(op.pendingCollision.followupParentId) }) } }),
+      })),
+      unsyncable: unsyncable.map((row) => ({ ...row, path: relative(row.path) })),
+      pendingHooks: (await this.pendingHooks()).filter((row) => ids.has(row.nodeId)),
+      bindingJournal: journals.map((row) => ({ ...row, path: relative(row.path),
+        ...(row.serverPath === undefined ? {} : { serverPath: relative(row.serverPath) }),
+        ...(row.conflictPath === undefined ? {} : { conflictPath: relative(row.conflictPath) }),
+        ...(row.reservedPaths === undefined ? {} : { reservedPaths: row.reservedPaths.map(relative) }),
+        ...(row.node === undefined ? {} : { node: rebaseView(row.node) }),
+      })),
+      updates: (await Promise.all([...ids].map(async (id) => (await this.updates(id)).map((update) => ({ node_id: id, update }))))).flat(),
+      fileStates: (await this.fileStates()).filter((row) => ids.has(row.nodeId)).map((row) => ({ ...row,
+        ...(row.placeholderPath === undefined ? {} : { placeholderPath: relative(row.placeholderPath) }),
+        ...(row.placeholderHistory === undefined ? {} : { placeholderHistory: row.placeholderHistory.map(relative) }),
+      })),
+      contentThumbnails: contentThumbnails.filter((row) => ids.has(row.nodeId)),
+      transfers: (await this.transfers()).filter((row) => ids.has(row.nodeId)),
+    };
+  }
+
+  async importSubtree(data: SubtreeExport): Promise<void> {
+    // This destination has never run. The copying journal remains authoritative
+    // across every await, including an interrupted clear or metadata write.
+    await this.clear();
+    await this.mutate({ putNodes: data.nodes, enqueueOps: data.queued, putUnsyncable: data.unsyncable,
+      putPendingHooks: data.pendingHooks, putBindingJournal: data.bindingJournal, cursor: 0 });
+    const transaction = this.database.transaction([META, UPDATES, FILE_STATES, CONTENT_THUMBNAILS, TRANSFERS], 'readwrite');
+    for (const row of data.updates) transaction.objectStore(UPDATES).add(row);
+    for (const row of data.fileStates) transaction.objectStore(FILE_STATES).put(row);
+    for (const row of data.contentThumbnails) transaction.objectStore(CONTENT_THUMBNAILS).put(row);
+    for (const row of data.transfers) transaction.objectStore(TRANSFERS).put(row);
+    const { topNodeId, kind, sourcePath, nodeIds } = data;
+    transaction.objectStore(META).put({ key: 'adoptionSource', value: { topNodeId, kind, sourcePath, nodeIds } });
+    transaction.objectStore(META).put({ key: 'relistRequired', value: true });
+    await transactionDone(transaction);
+  }
+
+  async adoptionSource(): Promise<SubtreeIdentity | null> {
+    const value = (await this.readMeta('adoptionSource'))?.value;
+    if (value === undefined) return null;
+    if (!isObject(value) || typeof value.topNodeId !== 'string' || !ID_PATTERN.test(value.topNodeId) ||
+      (value.kind !== 'folder' && value.kind !== 'file') || typeof value.sourcePath !== 'string' ||
+      !Array.isArray(value.nodeIds) || !value.nodeIds.every((id): id is string => typeof id === 'string' && ID_PATTERN.test(id))) {
+      throw invalidStoredValue('adoption source');
+    }
+    return { topNodeId: value.topNodeId, kind: value.kind, sourcePath: value.sourcePath, nodeIds: value.nodeIds };
+  }
+
+  async forgetNodes(nodeIds: readonly string[]): Promise<void> {
+    const ids = new Set(nodeIds);
+    const names = [NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES, FILE_STATES, CONTENT_THUMBNAILS, TRANSFERS];
+    const transaction = this.database.transaction(names, 'readwrite');
+    for (const name of names) {
+      const request = transaction.objectStore(name).openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (cursor === null) return;
+        const row = cursor.value as Record<string, unknown>;
+        const op = row.op as TreeOp | undefined;
+        const event = row.event as FeedEvent | undefined;
+        if ([row.id, row.nodeId, row.node_id, row.conflictNodeId, op?.node_id, event?.node_id]
+          .some((id) => typeof id === 'string' && ids.has(id))) cursor.delete();
+        cursor.continue();
+      };
+    }
+    await transactionDone(transaction);
+  }
+
+  async relistRequired(): Promise<boolean> {
+    const value = (await this.readMeta('relistRequired'))?.value;
+    if (value !== undefined && typeof value !== 'boolean') throw invalidStoredValue('relist flag');
+    return value === true;
+  }
+
+  async setRelistRequired(required: boolean): Promise<void> {
+    const transaction = this.database.transaction(META, 'readwrite');
+    transaction.objectStore(META).put({ key: 'relistRequired', value: required });
+    await transactionDone(transaction);
+  }
 
   close(): void {
     this.database.close();

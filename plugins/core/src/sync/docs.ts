@@ -240,10 +240,24 @@ export class DocManager implements DocHooks {
     return { failures, pendingUpdates };
   }
 
-  async ingestDisk(nodeId: string, text: string): Promise<void> {
+  async ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void> {
     this.ensureActive();
     await this.startup;
     this.ensureActive();
+    if (baseline !== undefined) {
+      const node = await this.note(nodeId);
+      if (node === null) return;
+      const state = await this.state(nodeId);
+      await this.enqueueLifecycle(state, async () => {
+        if (await this.preserveViewerText(state, node, text)) return;
+        // The editor snapshot already contains its pre-handover edits. Diff
+        // against their Yjs identities, not the older on-disk baseline.
+        applyTextDiff(baseline.getText(TEXT_KEY), text, 'editor');
+        Y.applyUpdate(state.document, Y.encodeStateAsUpdate(baseline), 'editor');
+        await this.awaitDurable(state);
+      });
+      return;
+    }
     await this.ingestDiskAfterStartup(nodeId, text);
   }
 
@@ -384,6 +398,26 @@ export class DocManager implements DocHooks {
       await this.store.deleteDoc(nodeId);
       this.unloadState(state);
     });
+  }
+
+  /** Retire providers without the deletion hook: their durable Yjs log belongs
+   * to the destination, including edits whose relay acknowledgement is pending. */
+  async handOver(nodeIds: readonly string[]): Promise<void> {
+    await this.startup;
+    for (const nodeId of nodeIds) {
+      this.liveRequests.delete(nodeId);
+      await this.loading.get(nodeId);
+      const state = this.states.get(nodeId);
+      if (state === undefined) continue;
+      state.releaseRequested = true;
+      this.cancelStateTimers(state);
+      this.rejectSyncWaiters(state, new Error('Document ownership changed'));
+      if (state.provider !== null) this.destroyProvider(state, state.provider);
+      await this.enqueueLifecycle(state, async () => {
+        await this.awaitDurable(state);
+        this.unloadState(state);
+      });
+    }
   }
 
   /** Capture editor memory before teardown; persistence may still be retrying. */

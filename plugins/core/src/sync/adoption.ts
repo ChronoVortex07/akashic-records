@@ -1,0 +1,60 @@
+import type { Adoption, Registry, RootRecord } from './registry';
+import type { LocalStore } from './store';
+
+export type AdoptionStep = 'begun' | 'stopped' | 'exported' | 'imported' | 'copied' |
+  'forgotten' | 'registry' | 'active' | 'started' | 'completed';
+
+export interface AdoptionHost {
+  registry: Registry;
+  parent: LocalStore;
+  nested: LocalStore;
+  record: RootRecord;
+  stopParent(nodeIds: readonly string[]): Promise<void>;
+  activate(record: RootRecord): Promise<void>;
+  start(record: RootRecord): Promise<void>;
+  clearMount(): Promise<void>;
+  checkpoint?(step: AdoptionStep): Promise<void>;
+}
+
+/** The copied marker is the sole authority for retiring the source. Neither
+ * database can transact with the other, so every interrupted phase is replayable. */
+export async function adoptSubtree(adoption: Adoption, host: AdoptionHost): Promise<void> {
+  const { registry, parent, nested } = host;
+  const step = async (value: AdoptionStep): Promise<void> => { await host.checkpoint?.(value); };
+  await registry.beginAdoption(adoption);
+  await step('begun');
+  const current = (await registry.pendingAdoptions()).find((row) => row.rootId === adoption.rootId)!;
+  if (current.step === 'copying') {
+    const identity = await parent.exportSubtree(adoption.mountNodeId, adoption.kind);
+    await host.stopParent(identity.nodeIds);
+    await step('stopped');
+    const data = await parent.exportSubtree(adoption.mountNodeId, adoption.kind);
+    await step('exported');
+    const binding = await parent.getBinding();
+    if (binding === null) throw new Error('Adoption source is not bound');
+    const root = host.record;
+    data.bindingJournal = data.bindingJournal.map((row) => ({ ...row, vaultId: root.rootId,
+      id: row.id.replace(`${adoption.fromRootId}:`, `${root.rootId}:`) }));
+    await nested.importSubtree(data);
+    await nested.setBinding({ serviceUrl: binding.serviceUrl, userId: binding.userId, boundAt: binding.boundAt,
+      vaultId: root.rootId, vaultName: root.name, role: root.role, ownerName: root.ownerName });
+    await step('imported');
+    await registry.markAdoptionCopied(adoption.rootId);
+    await step('copied');
+  }
+  const source = await nested.adoptionSource();
+  if (source === null) throw new Error('Copied adoption is missing its destination');
+  await parent.forgetNodes(source.nodeIds);
+  await step('forgotten');
+  await registry.adoptSubtreeRows(adoption, source);
+  await step('registry');
+  await host.clearMount();
+  const active = { ...host.record, state: 'active' as const };
+  delete active.adoptionNeeded;
+  await host.activate(active);
+  await step('active');
+  await host.start(active);
+  await step('started');
+  await registry.completeAdoption(adoption.rootId);
+  await step('completed');
+}

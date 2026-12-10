@@ -6,6 +6,7 @@ import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
 import type { VaultAdapter } from './adapter';
+import { adoptSubtree, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
@@ -55,6 +56,7 @@ export interface EngineStatus {
 }
 
 export interface SyncEngineDeps {
+  onAdoptionStep?: (step: AdoptionStep) => Promise<void>;
   api: SyncEngineApi;
   registry: Registry;
   openStore: (storeName: string) => Promise<LocalStore>;
@@ -100,6 +102,7 @@ const DELETE_QUIET_WINDOW_MS = 250;
 
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
+  private readonly onAdoptionStep?: SyncEngineDeps['onAdoptionStep'];
   private readonly api: SyncEngineApi;
   private readonly registry: Registry;
   private readonly openStore: (storeName: string) => Promise<LocalStore>;
@@ -165,9 +168,11 @@ export class SyncEngine {
   private readonly rootStarts = new Map<string, Promise<void>>();
   private readonly mountPaths = new Map<string, string>();
   private readonly mountFlights = new Map<string, Promise<void>>();
+  private readonly adoptingRoots = new Set<string>();
   private readonly lossFlights = new Map<string, Promise<boolean>>();
 
   constructor(deps: SyncEngineDeps) {
+    this.onAdoptionStep = deps.onAdoptionStep;
     if (deps.registry.scope !== undefined && (deps.serviceUrl === undefined || deps.userId === undefined ||
       accountScopeKey(deps.registry.scope) !== accountScopeKey({ serviceUrl: deps.serviceUrl, userId: deps.userId }))) {
       throw new Error('Registry belongs to another service or account');
@@ -212,6 +217,7 @@ export class SyncEngine {
     this.checkActive();
     this.records.clear();
     for (const record of records) this.records.set(record.rootId, record);
+    for (const adoption of await this.registry.pendingAdoptions()) this.adoptingRoots.add(adoption.rootId);
     await this.refreshIndex();
     this.checkActive();
     this.ensureVaultListener();
@@ -287,8 +293,10 @@ export class SyncEngine {
     const parent = this.records.get(root.parent.rootId)!;
     const parentStore = this.held.get(parent.rootId)?.store;
     const local = await parentStore?.nodes() ?? [];
+    const unsyncable = await parentStore?.unsyncable() ?? [];
     const localById = new Map(local.map((node) => [node.id, node]));
     const mountNode = localById.get(root.parent.mountNodeId);
+    const pending = (await this.registry.pendingAdoptions()).find((row) => row.rootId === root.id);
     let rel = mountNode?.path;
     if (rel === undefined) {
       const snapshot = await this.api.getTree(parent.rootId);
@@ -316,7 +324,12 @@ export class SyncEngine {
       const previous = this.records.get(root.id);
       const boundaries = new Map([[root.parent!.mountNodeId,
         { ...mountNode, id: root.parent!.mountNodeId, path: mountPath }]]);
-      const adoptionNeeded = local.some((node) => belowMount(node.path, node.id, localById, boundaries));
+      const sourcePath = mountNode?.mountSourcePath ?? mountPath;
+      const localItems = await this.registry.localItems(parent.rootId);
+      const adoptionNeeded = local.some((node) => belowMount(node.path, node.id, localById, boundaries)) ||
+        unsyncable.some((row) => mountNode?.mountRetainedNodeIds?.includes(row.nodeId)) ||
+        !this.held.has(root.id) && (await this.registry.downloadMode(parent.rootId, root.parent!.mountNodeId) !== null ||
+          localItems.some((path) => nameKey(path) === nameKey(sourcePath) || nameKey(path).startsWith(`${nameKey(sourcePath)}/`)));
       if (!adoptionNeeded && mountNode !== undefined &&
           (mountNode.mountSourcePath !== undefined || mountNode.mountRetainedNodeIds !== undefined)) {
         await this.held.get(parent.rootId)?.runtime.clearMountAdoption(mountNode);
@@ -327,15 +340,45 @@ export class SyncEngine {
       const record: RootRecord = { ...(this.records.get(root.id) ?? this.createRootRecord(root, path)),
         path, name: root.name, role: root.role, ownerName: root.ownerName,
         mount: { parentRootId: parent.rootId, mountNodeId: root.parent!.mountNodeId } };
-      if (adoptionNeeded) record.adoptionNeeded = true;
+      if (adoptionNeeded || pending !== undefined) record.adoptionNeeded = true;
       else delete record.adoptionNeeded;
       delete record.pendingPlacement;
       await this.updateRootRecord(record);
       await this.registry.setStopped(root.id, false);
     });
     const record = this.records.get(root.id)!;
-    // R-pre5: Task 7 fills this seam; never bind a second owner of existing records.
-    if (!record.adoptionNeeded && !this.held.has(root.id)) await this.startRoot(record);
+    if (record.adoptionNeeded && parentStore !== undefined && mountNode?.mount?.rootId === root.id) {
+      this.adoptingRoots.add(root.id);
+      const nested = await this.openStore(record.storeName);
+      try {
+        await adoptSubtree(pending ?? { rootId: root.id, fromRootId: parent.rootId,
+          mountNodeId: root.parent.mountNodeId, kind: root.kind, step: 'copying' }, {
+          registry: this.registry, parent: parentStore, nested, record,
+          checkpoint: async (step) => { this.checkActive(); await this.onAdoptionStep?.(step); },
+          stopParent: async (ids) => {
+            this.editorBindingToken = {};
+            this.emitStatus();
+            await this.downloadModes.settled(parent.rootId);
+            await this.held.get(parent.rootId)?.runtime.handOver(ids);
+          },
+          clearMount: async () => {
+            const current = (await parentStore.nodes()).find((node) => node.id === mountNode.id);
+            if (current !== undefined) await this.held.get(parent.rootId)?.runtime.clearMountAdoption(current);
+          },
+          activate: (active) => this.updateRootRecord(active),
+          start: async (active) => {
+            const running = this.runtime(active.rootId);
+            if (running !== null && !running.canHandleChanges()) await running.onResume();
+            else await this.startRoot(active);
+          },
+        });
+      } finally { nested.close(); }
+      this.adoptingRoots.delete(root.id);
+      this.editorBindingToken = {};
+      this.emitStatus();
+      void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
+    } else if (record.adoptionNeeded) this.held.get(parent.rootId)?.runtime.discoverMount(root.id);
+    else if (!this.held.has(root.id)) await this.startRoot(record);
     if (previousRole !== undefined && previousRole !== root.role) await this.runtime(root.id)?.checkAccess('feed');
   }
 
@@ -1056,8 +1099,8 @@ export class SyncEngine {
     return this.runtimeForNodeNow(nodeId)?.ydoc(nodeId) ?? null;
   }
 
-  async ingestDisk(nodeId: string, text: string): Promise<void> {
-    await (await this.requiredRuntimeForNode(nodeId)).ingestDisk(nodeId, text);
+  async ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void> {
+    await (await this.requiredRuntimeForNode(nodeId)).ingestDisk(nodeId, text, baseline);
   }
 
   async downloadFile(nodeId: string): Promise<void> {
@@ -1140,6 +1183,12 @@ export class SyncEngine {
     let held!: HeldRoot;
     const runtime = new RootRuntime({
       treeHost: {
+        pendingLocalChanges: async () => (await this.registry.deferredVaultChanges()).flatMap(({ change }) => {
+          const source = this.index.resolve(change.type === 'rename' ? change.oldPath : change.path);
+          if (source?.rootId !== record.rootId) return [];
+          return [change.type === 'rename' ? { ...change, oldPath: source.rel,
+            path: this.index.resolve(change.path)?.rel ?? change.path } : { ...change, path: source.rel }];
+        }),
         onMounted: (nodeId, rootId, kind) => this.onMounted(record.rootId, nodeId, rootId, kind),
         mountPathChanged: (rootId) => this.refreshMountedPath(rootId),
       },
@@ -1411,6 +1460,7 @@ export class SyncEngine {
     const candidates = new Map<string, boolean>();
     for (const change of batch) {
       if (change.type !== 'delete') continue;
+      if (this.adoptingChange(change)) continue;
       const resolved = this.index.resolve(change.path);
       if (resolved === null) continue;
       candidates.set(resolved.rootId, (candidates.get(resolved.rootId) ?? false) || resolved.rel === '');
@@ -1472,6 +1522,10 @@ export class SyncEngine {
 
   private async routeVaultChange(change: Parameters<typeof routeChange>[0], waitForWork = false): Promise<void> {
     if (this.placementPending > 0) await this.placementTail;
+    if (this.adoptingChange(change)) {
+      await this.registry.deferVaultChanges([change], true);
+      return;
+    }
     if (change.type === 'rename' && this.receipts.consume(change.oldPath, change.path)) {
       if (change.kind === 'folder') this.receipts.suppressDescendants(change.oldPath, change.path);
       return;
@@ -1531,6 +1585,7 @@ export class SyncEngine {
     for (const [offset, pending] of pendingChanges.entries()) {
       if (generation !== this.replayGeneration) return;
       let change = pending.change;
+      if (this.adoptingChange(change)) continue;
       for (const later of pendingChanges.slice(offset + 1)) {
         if (later.change.type !== 'rename') continue;
         const from = later.change.oldPath.split('/');
@@ -1539,7 +1594,7 @@ export class SyncEngine {
           change = { ...change, path: [later.change.path, ...parts.slice(from.length)].join('/') };
         }
       }
-      if (!await this.adapter.pathExists(change.path)) {
+      if (change.type !== 'delete' && !await this.adapter.pathExists(change.path)) {
         await this.registry.completeVaultChange(pending.id);
         continue;
       }
@@ -1551,6 +1606,12 @@ export class SyncEngine {
       if (generation !== this.replayGeneration) return;
       await this.registry.completeVaultChange(pending.id);
     }
+  }
+
+  private adoptingChange(change: Parameters<typeof routeChange>[0]): boolean {
+    return [...this.records.values()].some((record) => (record.adoptionNeeded || this.adoptingRoots.has(record.rootId)) &&
+      [change.path, ...(change.type === 'rename' ? [change.oldPath] : [])].some((path) =>
+        nameKey(path) === nameKey(record.path) || nameKey(path).startsWith(`${nameKey(record.path)}/`)));
   }
 
   private async refreshIndex(): Promise<void> {

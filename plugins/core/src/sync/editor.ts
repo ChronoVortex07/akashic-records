@@ -22,7 +22,7 @@ export interface EditorSyncEngine {
   attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc>;
   detach(nodeId: string): void;
   awareness(nodeId: string): Awareness | null;
-  ingestDisk(nodeId: string, text: string): Promise<void>;
+  ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void>;
   subscribe(fn: () => void): () => void;
   /** Emits a node id when its live provider, and so its Awareness, was replaced. */
   subscribeAwareness(fn: (nodeId: string) => void): () => void;
@@ -55,6 +55,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     private bindingToken: object | null = null;
     private undoManager: Y.UndoManager | null = null;
     private ytext: Y.Text | null = null;
+    private handover: { nodeId: string; baseline: Y.Doc } | null = null;
     private awareness: Awareness | null = null;
     private offPresence: (() => void) | null = null;
     private binding = false;
@@ -147,7 +148,8 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
         while (this.isCurrent(path, generation, sessionId, bindingToken)) {
           // Ingest only a stable editor snapshot. If typing wins the await, repeat with the newer value.
           const snapshot = this.view.state.doc.toString();
-          await engine.ingestDisk(nodeId, snapshot);
+          if (this.handover?.nodeId === nodeId) await engine.ingestDisk(nodeId, snapshot, this.handover.baseline);
+          else await engine.ingestDisk(nodeId, snapshot);
           if (!this.isCurrent(path, generation, sessionId, bindingToken)) return false;
           if (this.view.state.doc.toString() !== snapshot) continue;
 
@@ -170,6 +172,8 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
           this.undoManager = undoManager;
           this.ytext = ytext;
           this.awareness = awareness;
+          this.handover?.baseline.destroy();
+          this.handover = null;
           this.bindRetryMs = INITIAL_BIND_RETRY_MS;
           // Newly installed y-codemirror plugins calculate decorations on their first update.
           this.view.dispatch({});
@@ -247,6 +251,15 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     }
 
     private release(reconfigure = true): void {
+      if (reconfigure && this.nodeId !== null && this.ytext?.doc && this.sessionId === engine.deviceSessionId) {
+        this.handover?.baseline.destroy();
+        const baseline = new Y.Doc();
+        Y.applyUpdate(baseline, Y.encodeStateAsUpdate(this.ytext.doc));
+        this.handover = { nodeId: this.nodeId, baseline };
+      } else if (!reconfigure) {
+        this.handover?.baseline.destroy();
+        this.handover = null;
+      }
       this.generation++;
       this.bindRetryMs = INITIAL_BIND_RETRY_MS;
       this.clearBindRetry();

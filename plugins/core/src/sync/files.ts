@@ -64,6 +64,7 @@ export type FileManagerStartState =
   | { state: 'started' };
 
 export interface FileManagerDeps {
+  onMoved?: (rootId: string) => void;
   checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   byteBudget: ByteBudget;
@@ -167,6 +168,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private startJob: StartJob | null = null;
   private startAttempt = 0;
   private disposed = false;
+  private readonly handedOver = new Set<string>();
   private retryTimer: unknown = null;
   private startState: FileManagerStartState = { state: 'idle' };
   private quotaTimer: unknown = null;
@@ -489,6 +491,20 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     this.progress = null;
     this.placeholderDeletes.clear();
     this.stopOwnershipTracking();
+  }
+
+  async handOver(nodeIds: readonly string[]): Promise<void> {
+    for (const id of nodeIds) {
+      this.handedOver.add(id);
+      this.removeJobs(id);
+      this.uploadEpochs.set(id, (this.uploadEpochs.get(id) ?? 0) + 1);
+    }
+    this.transferLane.cancel(this.laneScope, new Set(nodeIds));
+    await this.settled();
+    for (const id of nodeIds) {
+      this.states.delete(id);
+      this.uploads.delete(id);
+    }
   }
 
   /** Unbinding waits for already-started work before resolving receipts and clearing them. */
@@ -1245,7 +1261,14 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     const started = await this.uploadMutation(nodeId, () => this.deps.api.startUpload(this.deps.vaultId, {
       intent_id: intentId,
       node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
-    }));
+    })).catch((error: unknown) => {
+      if (error instanceof SyncApiError && error.kind === 'moved' && error.details && 'rootId' in error.details) {
+        this.handedOver.add(nodeId);
+        this.removeJobs(nodeId);
+        this.deps.onMoved?.(error.details.rootId);
+      }
+      throw error;
+    });
     if (started.status === 'committed') {
       if (started.result === null) throw invalidResponse();
     } else {
@@ -1367,7 +1390,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     }
     this.placeholderLocations.add(node.path);
     this.revokedOwners.delete(node.id);
-    await this.saveState({ ...descriptor, placeholderHistory: [node.path] } as OwnedFileState);
+    await this.saveState({ ...descriptor, placeholderHistory: [node.path] });
     if (this.node(node.id)?.path !== node.path) { await this.reconcile(node.id, true); return; }
     const owner = { path: node.path };
     this.placeholderOwners.set(node.id, owner);
@@ -1432,6 +1455,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private scheduleJobs(): void {
     if (this.disposed || this.retryTimer !== null) return;
     for (const job of [...this.jobs]) {
+      if (this.handedOver.has(job.nodeId)) continue;
       if (job.direction === 'up' && this.quotaBlocked !== null) continue;
       const key = this.jobKey(job);
       if (this.laneJobs.has(key)) continue;
@@ -1465,12 +1489,13 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   private async executeJob(job: Job, signal: TransferSignal): Promise<void> {
-    if (this.disposed || this.retryTimer !== null) return;
+    if (this.disposed || this.retryTimer !== null || this.handedOver.has(job.nodeId)) return;
     await this.waitForLocalCreates();
     signal.throwIfAborted();
     const node = this.node(job.nodeId);
     if (node === null) {
       this.removeJobs(job.nodeId);
+      if ((await this.deps.store.nodes()).some((row) => row.id === job.nodeId)) return;
       await this.deleteUpload(job.nodeId);
       return;
     }
@@ -1491,6 +1516,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       this.uploadFailures.delete(job.nodeId);
     } catch (error: unknown) {
       if (signal.aborted) throw error;
+      if (this.handedOver.has(job.nodeId)) return;
       if (this.disposed) return;
       if (error instanceof SyncApiError && error.kind === 'not_found') {
         const access = await this.deps.checkAccess?.('refusal');
