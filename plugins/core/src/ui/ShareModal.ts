@@ -147,7 +147,7 @@ export class ShareModal extends Modal {
       void this.act(generation, async () => {
         await this.companions.grant(this.rootId, later);
         saved = true;
-      }, 'Files shared.').then(() => {
+      }, null).then(() => {
         if (saved && this.current(generation)) this.close();
       });
     });
@@ -439,7 +439,7 @@ export class ShareModal extends Modal {
   private async act(
     generation: number,
     action: () => Promise<unknown>,
-    done: string,
+    done: string | null,
     peopleChanged = false,
   ): Promise<void> {
     if (!this.current(generation) || this.view === null) return;
@@ -466,7 +466,7 @@ export class ShareModal extends Modal {
       const loaded = await this.load(generation);
       if (!this.current(generation)) return;
       this.error = loaded ? '' : 'The change was saved, but the list could not be reloaded. Reopen to see it.';
-      new Notice(done);
+      if (done !== null) new Notice(done);
     } finally {
       this.busy = false;
       if (this.current(generation) && this.view !== null) this.renderView(this.view, generation);

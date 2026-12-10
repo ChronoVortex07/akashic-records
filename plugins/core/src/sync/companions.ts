@@ -70,6 +70,12 @@ export function groupFolderName(ownerName: string, noteBasename: string): string
   return `${ownerName} · ${noteBasename}`;
 }
 
+/** A note's name without its extension. */
+export function noteBasename(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot <= 0 ? name : name.slice(0, dot);
+}
+
 /** Sets `shared` from each root's people: true when every given grantee already appears there. */
 export async function markShared(
   candidates: readonly CompanionCandidate[],

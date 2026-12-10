@@ -7,7 +7,7 @@ import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, ShareRole } from './contract';
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
-import { groupFolderName } from './companions';
+import { groupFolderName, noteBasename } from './companions';
 import { pathKey } from './paths';
 import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
@@ -422,10 +422,12 @@ export class RootActions {
     const invitation = (await this.api.myInvitations()).invitations.find((item) => item.id === id);
     this.checkActive();
     if (invitation === undefined) throw new Error('Invitation is no longer available');
-    const claims = [invitation.vaultId, ...invitation.companions.map(({ rootId }) => rootId)]
-      .map((rootId) => this.coordinator.claim(rootId));
-    const claim = claims[0]!;
+    const claims: RootActionClaim[] = [];
     try {
+      for (const rootId of [invitation.vaultId, ...invitation.companions.map((companion) => companion.rootId)]) {
+        claims.push(this.coordinator.claim(rootId));
+      }
+      const claim = claims[0]!;
       const { vault } = await this.api.acceptInvitation(id);
       claim.checkActive();
       if (vault.id !== invitation.vaultId) throw new Error('Accepted root does not match invitation');
@@ -734,11 +736,6 @@ class RootActionModal extends Modal {
     this.settle(choice);
     if (close) this.close();
   }
-}
-
-function noteBasename(name: string): string {
-  const dot = name.lastIndexOf('.');
-  return dot <= 0 ? name : name.slice(0, dot);
 }
 
 function fileName(path: string): string {

@@ -51,6 +51,18 @@ describe('AccountSync', () => {
     }));
   });
 
+  it('a companion of a lead this account owns is not moved into a group folder', async () => {
+    const LEAD = '5'.repeat(32);
+    const lead = { ...root('Plan.md', LEAD), kind: 'file' as const };
+    const image = { ...root('img.png', FIRST), kind: 'file' as const, leadRootId: LEAD };
+    const fixture = setup([record(lead, 'Notes/Plan.md')], [
+      { seq: 1, kind: 'root.added', rootId: FIRST, root: image, placement: null },
+    ]);
+    fixture.engine.placementAvailable.mockResolvedValue(true);
+    await fixture.sync.catchUp();
+    expect(fixture.engine.startRoot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: 'img.png' }));
+  });
+
   it('second root at the top lands at its name', async () => {
     const first = record(root('First', FIRST), '');
     const fixture = setup([first], [{

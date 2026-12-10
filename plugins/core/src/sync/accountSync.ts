@@ -1,6 +1,6 @@
 import type { FeedHub } from './feedHub';
 import { defaultClock, type Clock } from '../client/connection';
-import { groupFolderName } from './companions';
+import { groupFolderName, noteBasename } from './companions';
 import type { Registry, RootRecord, RootState } from './registry';
 import type { RootActionCoordinator } from './rootActionCoordinator';
 import type {
@@ -301,11 +301,6 @@ export class AccountSync {
 }
 
 const SHARED_WITH_ME = 'Shared with me';
-
-function noteBasename(name: string): string {
-  const dot = name.lastIndexOf('.');
-  return dot <= 0 ? name : name.slice(0, dot);
-}
 
 function standalonePath(root: RootInfo): string {
   return root.role === 'owner' ? root.name : `Shared with me/${root.ownerName} · ${root.name}`;

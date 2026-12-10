@@ -128,6 +128,7 @@ describe('embedded companions', () => {
   });
 
   it('new embeds are offered next time and granted to current people only', async () => {
+    (Notice as unknown as { messages: string[] }).messages.length = 0;
     const shown = [candidate('old.png', true, true), candidate('new.png', true, false)];
     const grant = vi.fn(async () => undefined);
     const opened = await openModal(shown, {
@@ -139,6 +140,7 @@ describe('embedded companions', () => {
       .find((element) => element.tagName === 'button' && element.textContent === 'Done')!.click();
     await flush();
     expect(grant).toHaveBeenCalledExactlyOnceWith(LEAD, [expect.objectContaining({ name: 'new.png' })]);
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([]);
 
     // The people list decides what "shared" means: only a file every current grantee reaches counts.
     const peopleOf = vi.fn(async (rootId: string) => new Set(rootId === IMG ? [GRANTEE] : []));
@@ -180,6 +182,22 @@ describe('embedded companions', () => {
 
 describe('recipient group folder', () => {
   beforeEach(() => { (Notice as unknown as { messages: string[] }).messages.length = 0; });
+
+  it('a companion claim that throws releases the lead claim and a retry can claim again', async () => {
+    const fx = actions({
+      invitation: { id: INVITE, vaultId: LEAD, vaultName: 'Plan.md', fromName: 'Alex', role: 'editor', createdAt: '',
+        companions: [{ rootId: IMG, name: 'img.png', kind: 'file' }] },
+      roots: [info(LEAD, 'Plan.md'), info(IMG, 'img.png')],
+    });
+    const busy = fx.coordinator.claim(IMG);
+    await expect(fx.actions.acceptInvitation(INVITE)).rejects.toThrow(/already pending/);
+    // The lead's claim was released: nothing waits on it and it can be claimed again.
+    await expect(fx.coordinator.wait(LEAD)).resolves.toBe('cancelled');
+    expect(fx.api.acceptInvitation).not.toHaveBeenCalled();
+    busy.cancel();
+    const accepted = await fx.actions.acceptInvitation(INVITE);
+    expect(accepted.path).toBe('Shared with me/Alex · Plan/Plan.md');
+  });
 
   it('names the folder after the owner and the note', () => {
     expect(groupFolderName('Alex', 'Plan')).toBe('Alex · Plan');
@@ -305,12 +323,13 @@ function actions(options: { invitation?: unknown; roots?: RootInfo[]; taken?: st
     invite: vi.fn(async () => ({}) as never),
     grantCompanions: vi.fn(async () => undefined),
   };
+  const coordinator = new RootActionCoordinator();
   const instance = new RootActions({
     engine: engine as unknown as RootActionEngine,
     registry: {} as Registry,
     api: api as never,
     prompt: vi.fn(async () => null),
-    coordinator: new RootActionCoordinator(),
+    coordinator,
   });
-  return { actions: instance, api, engine, placed };
+  return { actions: instance, api, engine, placed, coordinator };
 }
