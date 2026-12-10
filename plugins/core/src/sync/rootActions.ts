@@ -73,6 +73,16 @@ interface SplitIntent {
   intentId: string;
 }
 
+/** A split that stayed busy past the cap; its notice has already been shown. */
+export class SplitBusyError extends SyncApiError {
+  constructor() {
+    super('split_busy', 'Split is busy');
+    this.name = 'SplitBusyError';
+  }
+}
+
+const TRANSIENT_SPLIT_FAILURES: ReadonlySet<string> = new Set(['split_busy', 'network', 'unavailable', 'rate_limited']);
+
 /** C8: a busy split is retried after 1, 2, 4, 8… s until this much time has passed. */
 const SPLIT_BUSY_CAP_MS = 120_000;
 
@@ -211,31 +221,42 @@ export class RootActions {
    */
   async shareItem(target: ShareTarget, invite: ShareInvite): Promise<string> {
     this.checkActive();
-    let rootId = target.rootId;
-    const key = `${target.rootId}\u0000${pathKey(target.rel)}`;
-    if (target.rel !== '') {
-      const root = this.requiredRoot(target.rootId);
-      if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
-      let intent = this.splitIntents.get(key);
-      if (intent === undefined) {
-        const path = root.path === '' ? target.rel : `${root.path}/${target.rel}`;
-        const nodeId = await this.engine.nodeIdForPath(path);
-        this.checkActive();
-        if (nodeId === null) throw new Error('Item is not synced yet');
-        intent = { nodeId, newRootId: newId(), intentId: newId() };
-        this.splitIntents.set(key, intent);
-      }
-      try {
-        rootId = (await this.splitWithRetry(target, intent)).id;
-      } catch (error) {
-        if (!(error instanceof SyncApiError) || error.kind !== 'split_busy') this.splitIntents.delete(key);
-        throw error;
-      }
-    }
+    const split = await this.splitFor(target);
     this.checkActive();
-    await this.api.invite(rootId, invite.email, invite.role, invite.withRoots);
-    this.splitIntents.delete(key);
-    return rootId;
+    await this.api.invite(split.rootId, invite.email, invite.role, invite.withRoots);
+    this.splitIntents.delete(split.key);
+    return split.rootId;
+  }
+
+  /** Splits a sub-item into its own root without inviting; a root top is returned as it is. */
+  async splitItem(target: ShareTarget): Promise<string> {
+    this.checkActive();
+    const split = await this.splitFor(target);
+    this.splitIntents.delete(split.key);
+    return split.rootId;
+  }
+
+  private async splitFor(target: ShareTarget): Promise<{ rootId: string; key: string }> {
+    const key = `${target.rootId}\u0000${pathKey(target.rel)}`;
+    if (target.rel === '') return { rootId: target.rootId, key };
+    const root = this.requiredRoot(target.rootId);
+    if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
+    let intent = this.splitIntents.get(key);
+    if (intent === undefined) {
+      const path = root.path === '' ? target.rel : `${root.path}/${target.rel}`;
+      const nodeId = await this.engine.nodeIdForPath(path);
+      this.checkActive();
+      if (nodeId === null) throw new Error('Item is not synced yet');
+      intent = { nodeId, newRootId: newId(), intentId: newId() };
+      this.splitIntents.set(key, intent);
+    }
+    try {
+      return { rootId: (await this.splitWithRetry(target, intent)).id, key };
+    } catch (error) {
+      // Only a transient failure may have reached the server: keep the intent so the retry replays it.
+      if (!(error instanceof SyncApiError) || !TRANSIENT_SPLIT_FAILURES.has(error.kind)) this.splitIntents.delete(key);
+      throw error;
+    }
   }
 
   private async splitWithRetry(target: ShareTarget, intent: SplitIntent): Promise<RootInfo> {
@@ -249,7 +270,7 @@ export class RootActions {
         const remaining = SPLIT_BUSY_CAP_MS - (this.clock.monotonic() - started);
         if (remaining <= 0) {
           new Notice(`Could not share ‘${target.name}’ yet. Try again in a moment.`);
-          throw error;
+          throw new SplitBusyError();
         }
         await new Promise<void>((resolve) => { this.clock.setTimeout(resolve, Math.min(delay, remaining)); });
         this.checkActive();

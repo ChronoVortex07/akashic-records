@@ -10,7 +10,7 @@ import { DocManager } from '../src/sync/docs';
 import { sha256Bytes } from '../src/sync/hash';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { SyncApiError } from '../src/sync/api';
-import { RootActions, type RootActionEngine, type RootActionPrompt } from '../src/sync/rootActions';
+import { SplitBusyError, RootActions, type RootActionEngine, type RootActionPrompt } from '../src/sync/rootActions';
 import { openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
 import type { RootInfo } from '../src/sync/rootsContract';
 import { openLocalStore, type Binding, type FileState, type LocalNode } from '../src/sync/store';
@@ -94,6 +94,29 @@ describe('RootActions share item', () => {
       .toEqual(['Could not share ‘Labs’ yet. Try again in a moment.']);
     // Every attempt carried the same intent.
     expect(new Set(vi.mocked(f.api.splitRoot).mock.calls.map((call) => call.join()))).toHaveProperty('size', 1);
+  });
+
+  it('splitItem splits with the same intent an invite would use and does not invite', async () => {
+    const f = setup();
+    vi.mocked(f.api.splitRoot).mockRejectedValueOnce(new SyncApiError('network', 'offline'));
+    await expect(f.actions.splitItem(target)).rejects.toThrow('offline');
+    const nested = await f.actions.splitItem(target);
+    const [first, second] = vi.mocked(f.api.splitRoot).mock.calls;
+    expect(second).toEqual(first);
+    expect(nested).toBe(first![2]);
+    expect(f.api.invite).not.toHaveBeenCalled();
+  });
+
+  it('the busy cap throws the already-reported error', async () => {
+    const clock = new FakeClock();
+    const f = setup(record(), undefined, clock);
+    vi.mocked(f.api.splitRoot).mockRejectedValue(new SyncApiError('split_busy', 'busy'));
+    let failure: unknown = null;
+    const run = f.actions.splitItem(target).catch((error: unknown) => { failure = error; });
+    await flush();
+    for (const ms of [1, 2, 4, 8, 16, 32, 57]) { clock.advance(ms * 1_000); await flush(); }
+    await run;
+    expect(failure).toBeInstanceOf(SplitBusyError);
   });
 
   it('too_deep is not retried and forgets the intent', async () => {

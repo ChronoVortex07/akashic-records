@@ -1,7 +1,7 @@
 import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
-import type { ShareInvite, ShareTarget } from '../sync/rootActions';
+import { SplitBusyError, type ShareInvite, type ShareTarget } from '../sync/rootActions';
 import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
 import { ownersFirst, roleLabel, withArticle } from './format';
 
@@ -41,6 +41,7 @@ export class ShareModal extends Modal {
       await api.invite(item.rootId, invite.email, invite.role, invite.withRoots);
       return item.rootId;
     },
+    private readonly splitItem: (target: ShareTarget) => Promise<string> = async (item) => item.rootId,
   ) {
     super(app);
     this.context = { rootId: target.rootId, generation };
@@ -296,7 +297,14 @@ export class ShareModal extends Modal {
           if (!this.current(generation) || this.busy) return;
           void this.act(
             generation,
-            () => this.api.setRole(this.rootId, person.userId, role),
+            async () => {
+              // A sub-item's people are the folder above's: raising one splits first, then grants on the nested root.
+              if (this.rel !== '') {
+                this.rootId = await this.splitItem({ ...this.target, rootId: this.rootId, rel: this.rel });
+                this.rel = '';
+              }
+              await this.api.setRole(this.rootId, person.userId, role);
+            },
             `${person.displayName} is now ${withArticle(role)}.`,
             true,
           );
@@ -365,9 +373,10 @@ export class ShareModal extends Modal {
     try {
       try {
         await action();
-      } catch {
+      } catch (error) {
         if (!this.current(generation)) return;
-        this.error = 'The sharing change could not be saved. Try again.';
+        // A busy split has already shown its own notice.
+        this.error = error instanceof SplitBusyError ? '' : 'The sharing change could not be saved. Try again.';
         await this.load(generation);
         return;
       }

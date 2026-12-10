@@ -6,6 +6,7 @@ import type { SyncApi } from '../src/sync/api';
 import type { Invitation } from '../src/sync/contract';
 import type { SyncEngine } from '../src/sync/engine';
 import type { Binding } from '../src/sync/store';
+import { SplitBusyError } from '../src/sync/rootActions';
 import { ShareModal } from '../src/ui/ShareModal';
 import { FakeEl } from './stubs/obsidian';
 import { BASE, deferred, flush } from './helpers';
@@ -279,6 +280,57 @@ describe('share modal', () => {
     await flush();
     expect(descendants(rowWithText(modal, 'Sam')).some((element) => hasClass(element, 'akashic-share-lock'))).toBe(true);
     expect(textOf(modal)).not.toContain('wait@example.com');
+  });
+
+  it('raising a pre-split inherited person splits first, then sets the role on the nested root', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com', inherited: false };
+    const api = {
+      people: vi.fn(async () => ({ people: [sam], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(async () => undefined), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const shareItem = vi.fn(async () => NESTED_ID);
+    const splitItem = vi.fn(async () => NESTED_ID);
+    const modal = new ShareModal(
+      {} as App, api, folderTarget('Labs', 'Labs'), 0, () => true, () => undefined, null, shareItem, splitItem,
+    );
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    expect(shownMenu().items.map(({ title }) => title)).toEqual(['Manager']);
+    menuItem('Manager').callback?.();
+    await flush();
+    expect(splitItem).toHaveBeenCalledExactlyOnceWith({ rootId: VAULT_ID, rel: 'Labs', name: 'Labs', kind: 'folder' });
+    expect(api.setRole).toHaveBeenCalledExactlyOnceWith(NESTED_ID, sam.userId, 'manager');
+    expect(api.setRole).not.toHaveBeenCalledWith(VAULT_ID, expect.anything(), expect.anything());
+    expect(api.people).toHaveBeenLastCalledWith(NESTED_ID);
+    // Now targeting the nested root: a further invite does not split again.
+    const email = elementWithClass(modal, 'akashic-share-email') as InputEl;
+    email.value = 'kim@example.com';
+    email.input();
+    buttonWithText(modal, 'Invite').click();
+    await flush();
+    expect(shareItem).toHaveBeenLastCalledWith(
+      { rootId: NESTED_ID, rel: '', name: 'Labs', kind: 'folder' }, expect.anything(),
+    );
+    expect(splitItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('a busy-capped split shows no inline error', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const shareItem = vi.fn<ShareItemFn>().mockRejectedValue(new SplitBusyError());
+    const modal = new ShareModal({} as App, api, folderTarget('Labs', 'Labs'), 0, () => true, () => undefined, null, shareItem);
+    modal.open();
+    await flush();
+    const email = elementWithClass(modal, 'akashic-share-email') as InputEl;
+    email.value = 'sam@example.com';
+    email.input();
+    buttonWithText(modal, 'Invite').click();
+    await flush();
+    expect(textOf(modal)).not.toContain('could not be saved');
+    expect(elementWithClass(modal, 'akashic-error').textContent).toBe('');
   });
 
   it('renders people with access in the compact layout', async () => {

@@ -636,6 +636,13 @@ export default class AkashicRecordsPlugin extends Plugin {
         }
         return actions.shareItem(item, invite);
       },
+      async (item) => {
+        const actions = this.currentRootActions();
+        if (actions === null || !this.rootContextCurrent(rootId, generation)) {
+          throw new Error('Akashic account changed');
+        }
+        return actions.splitItem(item);
+      },
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;
