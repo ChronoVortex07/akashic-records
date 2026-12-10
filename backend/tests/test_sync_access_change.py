@@ -291,6 +291,32 @@ def test_raising_inherited_role_creates_active_grant_without_invitation(nesting_
     ]
 
 
+def test_changing_stronger_direct_grant_uses_role_changed_audit(nesting_case):
+    case = nesting_case
+    make_share(case.app.database, ROOT, case.member_id, "viewer")
+    make_share(case.app.database, NESTED, case.member_id, "manager")
+
+    response = case.client.put(
+        f"/v2/vaults/{NESTED}/people/{case.member_id}",
+        headers=case.owner_headers,
+        json={"role": "editor"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["role"] == "editor"
+    assert response.json()["inherited"] is False
+    with case.app.database.connect() as conn:
+        grant = conn.execute(
+            "SELECT role FROM vault_shares WHERE vault_id = ? AND user_id = ? AND status = 'active'",
+            (NESTED, case.member_id),
+        ).fetchone()
+        actions = [row[0] for row in conn.execute(
+            "SELECT action FROM audit_events WHERE action LIKE 'share.%' ORDER BY seq"
+        )]
+    assert grant["role"] == "editor"
+    assert actions == ["share.role_changed"]
+
+
 @pytest.mark.parametrize("role", ["viewer", "editor", "manager", "owner"])
 @pytest.mark.parametrize("action", ["people", "invite", "set_role", "remove"])
 def test_parent_role_controls_nested_sharing_actions(access_case, role, action):

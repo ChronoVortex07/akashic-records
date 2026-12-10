@@ -196,6 +196,10 @@ class ShareService:
             if row is None and inherited is None:
                 raise NotVisible()
             before = capture_access(conn, [vault_id])
+            role_was_inherited = (
+                inherited is not None
+                and before.get((user_id, vault_id)) == inherited
+            )
             if row is None:
                 # Inherited people already have access: a raise is active immediately.
                 share_id = secrets.token_hex(16)
@@ -216,7 +220,7 @@ class ShareService:
             elif row["role"] != granted_role:
                 conn.execute("UPDATE vault_shares SET role = ?, updated_at = ? WHERE id = ?", (granted_role, now, row["id"]))
                 self._audit.record(
-                    conn, action="share.raised" if inherited is not None else "share.role_changed", actor_user_id=actor_id,
+                    conn, action="share.raised" if role_was_inherited else "share.role_changed", actor_user_id=actor_id,
                     device_session_id=session_id, target_type="share", target_id=row["id"],
                     details={"vault_id": vault_id, "user_id": user_id, "old_role": row["role"], "role": str(granted_role)},
                 )
