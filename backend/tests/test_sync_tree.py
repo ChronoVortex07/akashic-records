@@ -18,7 +18,7 @@ from knowledge_api.sync.models import OpResult, TreeOp
 from knowledge_api.sync.policy import NotVisible, VaultRole
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock
-from tests.test_sync_split import split_case, sync_case, X, SUB, B, N, N2, OUTSIDE
+from tests.test_sync_split import split_case, sync_case, X, SUB, B, C, N, N2, OUTSIDE
 from tests.test_api_sync import NOTE_ID, OTHER_VAULT_ID as SPLIT_OTHER_ROOT
 
 
@@ -72,6 +72,45 @@ def test_redirected_op_can_land_once_in_the_nested_root(split_case):
     assert c.op("rename", NOTE_ID, root=N, op_id=op_id, name="landed.md") == result
 
 
+@pytest.mark.parametrize("operation", ["create", "rename", "move", "restore"])
+@pytest.mark.parametrize("split_file", [False, True])
+def test_completed_op_receipt_after_split_has_current_parent_without_reexecution(
+    split_case, operation, split_file,
+):
+    c = split_case
+    node = {"create": hex_id(730), "rename": NOTE_ID, "move": B, "restore": C}[operation]
+    op = {"op_id": hex_id(731), "type": operation, "node_id": node}
+    if operation == "create":
+        op.update(parent_id=X, name="created.md", kind="note")
+    elif operation == "rename":
+        op.update(name="renamed.md", expected_revision=3)
+    elif operation == "move":
+        op.update(parent_id=X, expected_revision=1)
+
+    def send(root):
+        response = c.base.client.post(
+            f"/v2/vaults/{root}/ops", headers=c.headers, json={"ops": [op]},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["results"][0]
+
+    # The operation commits, but its response is lost before the split.
+    completed = send(VAULT_ID)
+    assert completed["status"] == "ok" and completed["node"]["parent_id"] == X
+    assert c.split(node=node if split_file else X).status_code == 200
+    snapshot = c.base.client.get(f"/v2/vaults/{N}/tree", headers=c.headers).json()
+    current = next(item for item in snapshot["nodes"] if item["id"] == node)
+    assert current["parent_id"] is None
+    tables = ("nodes", "documents", "tree_ops", "feed_events", "account_feed_events", "audit_events")
+    before = {table: c.rows(f"SELECT * FROM {table} ORDER BY rowid") for table in tables}
+
+    assert send(VAULT_ID) == {"op_id": op["op_id"], "status": "moved", "node": None, "root_id": N}
+    replay = send(N)
+    assert replay == {"op_id": op["op_id"], "status": "ok", "node": current, "root_id": None}
+    assert send(N) == replay
+    assert {table: c.rows(f"SELECT * FROM {table} ORDER BY rowid") for table in tables} == before
+
+
 def test_moved_receipt_does_not_reveal_a_trashed_nested_root(split_case):
     c = split_case
     assert c.split().status_code == 200
@@ -109,15 +148,52 @@ def test_renaming_a_nested_file_node_keeps_its_mount_and_root_named_together(spl
     assert c.rows("SELECT name FROM vaults WHERE id = ?", (N,)) == [("renamed.md",)]
 
 
-def test_nested_root_rename_collision_rolls_back(split_case):
+@pytest.mark.parametrize("file", [False, True])
+def test_parent_mount_rename_collision_is_per_op_and_leaves_root_unchanged(split_case, file):
     c = split_case
-    assert c.split().status_code == 200
-    before = c.rows("SELECT * FROM nodes ORDER BY id")
+    response = c.split(node=NOTE_ID if file else X)
+    assert response.status_code == 200
+    mount = response.json()["parent"]["mount_node_id"]
+    parent = X if file else None
+    sibling = hex_id(740)
+    assert c.op("create", sibling, parent_id=parent, name="taken.md", kind="note").status == "ok"
+    before = c.rows("SELECT * FROM vaults WHERE id = ?", (N,))
     cursor = c.app.tree_service.get_tree(c.base.owner_id, VAULT_ID).seq
-    response = c.base.client.patch(f"/v2/roots/{N}", headers=c.headers, json={"name": "outside"})
-    assert (response.status_code, response.json()["error"]["code"]) == (409, "conflict")
-    assert c.rows("SELECT * FROM nodes ORDER BY id") == before
-    assert c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events == []
+    results = c.app.tree_service.apply_ops(c.base.owner_id, c.session, VAULT_ID, [
+        TreeOp(hex_id(741), "rename", mount, name="taken.md"),
+        TreeOp(hex_id(742), "create", hex_id(743), name="unrelated", kind="folder"),
+    ])
+    assert [result.status for result in results] == ["name_taken", "ok"]
+    assert results[0].node.id == sibling
+    assert c.rows("SELECT * FROM vaults WHERE id = ?", (N,)) == before
+    assert [(e.kind, e.node_id) for e in c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events] == [
+        ("node.upsert", hex_id(743)),
+    ]
+
+
+@pytest.mark.parametrize("rename_first", [False, True])
+def test_nested_file_rename_collision_does_not_abort_tree_batch(split_case, rename_first):
+    c = split_case
+    assert c.op("create", hex_id(750), parent_id=X, name="taken.md", kind="note").status == "ok"
+    response = c.split(node=NOTE_ID)
+    assert response.status_code == 200
+    mount = response.json()["parent"]["mount_node_id"]
+    cursor = c.app.tree_service.get_tree(c.base.owner_id, VAULT_ID).seq
+    rename = {"op_id": hex_id(751), "type": "rename", "node_id": NOTE_ID, "name": "taken.md", "expected_revision": 3}
+    create = {"op_id": hex_id(752), "type": "create", "node_id": hex_id(753), "parent_id": None, "name": "unrelated.md", "kind": "note"}
+    response = c.base.client.post(
+        f"/v2/vaults/{N}/ops", headers=c.headers,
+        json={"ops": [rename, create] if rename_first else [create, rename]},
+    )
+    assert response.status_code == 200, response.text
+    assert [result["status"] for result in response.json()["results"]] == ["ok", "ok"]
+    assert {n.id: n.name for n in c.app.tree_service.get_tree(c.base.owner_id, N).nodes} == {
+        NOTE_ID: "taken.md", hex_id(753): "unrelated.md",
+    }
+    assert c.rows("SELECT name FROM vaults WHERE id = ?", (N,)) == [("taken.md",)]
+    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("taken (restored).md",)]
+    events = c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events
+    assert [(e.kind, e.node_id) for e in events] == [("node.upsert", mount)]
 
 
 @pytest.mark.parametrize("delete_mount", [False, True])

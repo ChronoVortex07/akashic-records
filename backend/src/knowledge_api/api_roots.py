@@ -14,7 +14,7 @@ from .api_v2 import _ERROR_RESPONSES, _json_body
 from .config import Settings
 from .errors import ApiError, ErrorCode
 from .guards import device_session
-from .schemas import CreateRootRequest, RenameRootRequest, SplitRootRequest, RootInfo, RootsResponse
+from .schemas import CreateRootRequest, ErrorEnvelope, RenameRootRequest, SplitRootRequest, RootInfo, RootsResponse
 from .sync.account_feed import AccountFeedCoordinator
 from .sync.split import SplitService
 from .sync.policy import NotVisible
@@ -193,6 +193,7 @@ def build_roots_router(
     @router.post(
         "/roots/{root_id}/split", response_model=RootInfo, tags=["v2-roots"],
         dependencies=authenticated, openapi_extra=_request_body(SplitRootRequest),
+        responses={409: {"model": ErrorEnvelope, "description": "split_busy, too_deep, or conflict"}},
     )
     async def split_root(root_id: str, request: Request) -> RootInfo:
         body = await _json_body(request, _SPLIT_ROOT, _fields(SplitRootRequest))

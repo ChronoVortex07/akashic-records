@@ -46,39 +46,101 @@ def purge_roots(conn: sqlite3.Connection, root_ids: list[str]) -> int:
 
 def rename_root_nodes(
     conn: sqlite3.Connection, root_id: str, name: str, now: str,
+    *, file_node_id: str | None = None,
 ) -> list[tuple[str, int]]:
-    """Keep a root, its mount, and its sole file node named together."""
+    """Rename the root and file node, resolving mount names in the parent's scope."""
     root = conn.execute("SELECT * FROM vaults WHERE id = ?", (root_id,)).fetchone()
     nodes = []
     if root["mount_node_id"] is not None:
         mount = conn.execute("SELECT * FROM nodes WHERE id = ?", (root["mount_node_id"],)).fetchone()
-        collision = conn.execute(
-            """SELECT 1 FROM nodes WHERE vault_id = ? AND parent_id IS ?
-               AND name_key = ? AND deleted_at IS NULL AND id <> ?""",
-            (mount["vault_id"], mount["parent_id"], name_key(name), mount["id"]),
-        ).fetchone()
-        if collision is not None:
-            raise ApiError(409, ErrorCode.CONFLICT, "Name already used")
-        nodes.append(mount)
+        # A caller reaching the root directly may not see the parent namespace.
+        # Tree renames through the parent already check their own collisions.
+        mount_name = available_node_name(
+            conn, mount["vault_id"], mount["parent_id"], name, exclude_id=mount["id"],
+        )
+        nodes.append((mount, mount_name))
     if root["kind"] == "file":
+        # Tree operations already identify the file being renamed. Earlier
+        # operations in their batch may have created another node in this root.
         files = conn.execute(
             """SELECT * FROM nodes WHERE vault_id = ? AND parent_id IS NULL
-               AND deleted_at IS NULL ORDER BY id LIMIT 2""", (root_id,),
+               AND deleted_at IS NULL AND (? IS NULL OR id = ?)
+               ORDER BY id LIMIT 2""", (root_id, file_node_id, file_node_id),
         ).fetchall()
         if len(files) != 1 or files[0]["kind"] not in ("note", "file"):
             raise RuntimeError("file root must contain exactly one live file node")
-        nodes.extend(files)
+        nodes.extend((node, name) for node in files)
     notifications = []
-    for node in nodes:
-        if node["name"] == name:
+    for node, node_name in nodes:
+        if node["name"] == node_name:
             continue
         conn.execute(
             "UPDATE nodes SET name = ?, name_key = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
-            (name, name_key(name), now, node["id"]),
+            (node_name, name_key(node_name), now, node["id"]),
         )
         notifications.append((node["vault_id"], write_event(conn, node["vault_id"], node["id"], "node.upsert", now)))
     conn.execute("UPDATE vaults SET name = ?, updated_at = ? WHERE id = ?", (name, now, root_id))
     return notifications
+
+
+def available_node_name(
+    conn: sqlite3.Connection,
+    vault_id: str,
+    parent_id: str | None,
+    original: str,
+    *,
+    exclude_id: str | None = None,
+) -> str:
+    """Use the tree restore keep-both convention for a free sibling name."""
+    def available(candidate: str) -> bool:
+        return conn.execute(
+            """SELECT 1 FROM nodes WHERE vault_id = ? AND parent_id IS ?
+               AND name_key = ? AND deleted_at IS NULL AND (? IS NULL OR id <> ?)""",
+            (vault_id, parent_id, name_key(candidate), exclude_id, exclude_id),
+        ).fetchone() is None
+
+    if validate_name(original) is not None:
+        raise ValueError("stored node has an invalid name")
+    if available(original):
+        return original
+    dot = original.rfind(".")
+    if dot <= 0:
+        stem, extension = original, ""
+    else:
+        stem, extension = original[:dot], original[dot:]
+    number = 1
+    while True:
+        suffix = " (restored)" if number == 1 else f" (restored {number})"
+        candidate_extension = extension
+        stem_budget = 255 - len((suffix + candidate_extension).encode("utf-8"))
+        if stem_budget < 0:
+            # A long last-dot suffix cannot fit alongside the collision marker.
+            # Treat it as part of the stem to keep the name representable.
+            candidate_extension = ""
+            stem_budget = 255 - len(suffix.encode("utf-8"))
+            candidate_stem = _truncate_utf8(original, stem_budget)
+        else:
+            candidate_stem = _truncate_utf8(stem, stem_budget)
+        candidate = f"{candidate_stem}{suffix}{candidate_extension}"
+        if validate_name(candidate) is not None:
+            raise ValueError("could not construct a valid restore name")
+        if available(candidate):
+            return candidate
+        number += 1
+
+
+def _truncate_utf8(value: str, budget: int) -> str:
+    if budget <= 0:
+        return ""
+    used = 0
+    result: list[str] = []
+    for character in value:
+        size = len(character.encode("utf-8"))
+        if used + size > budget:
+            break
+        result.append(character)
+        used += size
+    return "".join(result)
 
 
 def require_root_revision(

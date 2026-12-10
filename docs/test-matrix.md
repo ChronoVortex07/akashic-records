@@ -5,6 +5,33 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Task 3 fix round 1 (2026-12-10): completed operation receipts project their node
+in the destination tree after a split without re-execution. Nested-root renames
+resolve parent mount collisions with the existing keep-both convention; callers
+authorized only on the nested root receive identical response bytes for taken
+and free parent names, apart from the requested name. Parent-side mount renames
+keep their ordinary per-operation collision result. The split route declares its
+409 error envelope. After the create-first batch refinement and restoration of
+all five isolated mutations below, the final covering gate passed **311/311**
+(`2454-scripts-test-backend-sh-tests-test-sync-.log`). The initial covering run
+passed **310/310** (`2442-scripts-test-backend-sh-tests-test-sync-.log`) and the
+initial restored regression set passed **14/14**
+(`2448-scripts-test-backend-sh-tests-test-sync-.log`). The final full backend
+gate passed **2,413/2,413** (`2456-scripts-test-backend-sh-q.log`), relay tests
+passed **88/88** (`2443-scripts-plugin-sh-filter-akashic-records.log`), and the
+final live e2e run passed **55/55** with all 82 log canaries rejected
+(`2455-scripts-e2e-sh.log`). Full commands and RED/GREEN
+evidence are appended under `## Fix round 1` in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-3-report.md`.
+
+| 3R-2a Task 3 fix round 1 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Return the original completed receipt's node after handoff | `test_completed_op_receipt_after_split_has_current_parent_without_reexecution` | 8 failed; folder/file split retries returned the old parent id (`2444-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Restore the parent collision error on the nested-root rename path | `test_nested_only_manager_rename_conceals_parent_name_collisions`; `test_nested_file_rename_collision_does_not_abort_tree_batch` | 3 failed; direct-only manager renames and the file rename batch returned 409 instead of 200 (`2445-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Bypass the ordinary parent-side mount rename collision guard | `test_parent_mount_rename_collision_is_per_op_and_leaves_root_unchanged` | 2 failed; folder/file mount renames returned `ok` instead of `name_taken` (`2446-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Remove the split route's 409 declaration | `test_split_openapi_declares_conflict_error_envelope` | 1 failed; the split operation had no 409 response (`2447-scripts-test-backend-sh-tests-test-contr.log`) |
+| Omit the already identified file node from the tree rename helper call | `test_nested_file_rename_collision_does_not_abort_tree_batch[False]` | 1 failed, 1 control passed; the create-first batch returned 500 from the singleton lookup (`2453-scripts-test-backend-sh-tests-test-sync-.log`) |
+
 Milestone 3R-2a Task 3 (2026-12-10): transactional splits preserve content and
 ids, return moved-node redirects, and trash nested roots with their mount batch.
 The required RED command had **24 failures** after correcting the fixture

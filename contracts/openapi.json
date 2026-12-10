@@ -6533,6 +6533,16 @@
             },
             "description": "Resource not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "split_busy, too_deep, or conflict"
+          },
           "413": {
             "content": {
               "application/json": {

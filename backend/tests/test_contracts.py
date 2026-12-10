@@ -286,6 +286,18 @@ def test_committed_openapi_matches_code() -> None:
     )
 
 
+def test_split_openapi_declares_conflict_error_envelope() -> None:
+    settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
+    document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()
+    responses = document["paths"]["/v2/roots/{root_id}/split"]["post"]["responses"]
+    assert "409" in responses
+    assert responses["409"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ErrorEnvelope",
+    }
+    for code in ("split_busy", "too_deep", "conflict"):
+        assert code in responses["409"]["description"]
+
+
 def test_server_vault_responses_always_include_owner_name() -> None:
     with pytest.raises(ValidationError):
         schemas.VaultInfo.model_validate({"id": "10" * 16, "name": "Personal", "role": "owner"})

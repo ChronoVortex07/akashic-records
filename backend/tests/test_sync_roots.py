@@ -17,6 +17,9 @@ from knowledge_api.sync.policy import NotVisible, vault_role
 from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock, make_share
+from tests.test_api_sync import NOTE_ID, VAULT_ID, sync_case
+from tests.test_api_v2 import _auth
+from tests.test_sync_split import N, X, split_case
 
 
 OWNER_ID = "01" * 16
@@ -29,6 +32,43 @@ FILE_ROOT_ID = "22" * 16
 NODE_ID = "30" * 16
 VERSION_ID = "31" * 16
 VERSION_SHA256 = "ab" * 32
+
+
+@pytest.mark.parametrize("file", [False, True])
+def test_nested_only_manager_rename_conceals_parent_name_collisions(split_case, file):
+    c = split_case
+    response = c.split(node=NOTE_ID if file else X)
+    assert response.status_code == 200
+    mount = response.json()["parent"]["mount_node_id"]
+    parent = X if file else None
+    for index, name in enumerate(("taken.md", "taken (restored).md", "TAKEN (restored 2).md")):
+        assert c.op("create", f"{760 + index:032x}", parent_id=parent, name=name, kind="note").status == "ok"
+    make_share(c.app.database, N, c.base.other_id, "manager")
+    headers = {**_auth(c.base.other_token), "X-Akashic-Client-Revision": "7"}
+    assert N in {root.id for root in c.app.root_service.list_roots(c.base.other_id, 7)}
+    assert VAULT_ID not in {root.id for root in c.app.root_service.list_roots(c.base.other_id, 7)}
+    cursor = c.app.tree_service.get_tree(c.base.owner_id, VAULT_ID).seq
+
+    taken = c.base.client.patch(f"/v2/roots/{N}", headers=headers, json={"name": "taken.md"})
+    assert taken.status_code == 200, taken.text
+    assert taken.json()["parent"] is None
+    assert taken.json()["name"] == "taken.md"
+    assert c.rows("SELECT name FROM vaults WHERE id = ?", (N,)) == [("taken.md",)]
+    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("taken (restored 3).md",)]
+    if file:
+        assert c.rows("SELECT name FROM nodes WHERE id = ?", (NOTE_ID,)) == [("taken.md",)]
+    events = c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events
+    assert [(e.kind, e.node_id, e.node.name) for e in events] == [("node.upsert", mount, "taken (restored 3).md")]
+
+    # Repeating the requested name must reuse the mount's free keep-both name.
+    repeat = c.base.client.patch(f"/v2/roots/{N}", headers=headers, json={"name": "taken.md"})
+    assert repeat.status_code == 200 and repeat.content == taken.content
+    assert c.app.tree_service.get_tree(c.base.owner_id, VAULT_ID).seq == events[0].seq
+
+    free = c.base.client.patch(f"/v2/roots/{N}", headers=headers, json={"name": "free.md"})
+    assert free.status_code == 200, free.text
+    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("free.md",)]
+    assert taken.content.replace(b'"taken.md"', b'"free.md"') == free.content
 
 
 @dataclass(frozen=True)

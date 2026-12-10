@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 import sqlite3
+from dataclasses import replace
 from datetime import timedelta
 from typing import cast
 
@@ -38,7 +39,7 @@ from .models import (
 )
 from .names import name_key, validate_name
 from .policy import Permission, VaultRole
-from .roots import purge_roots, rename_root_nodes
+from .roots import available_node_name, purge_roots, rename_root_nodes
 
 _ID_RE = re.compile(r"[0-9a-f]{32}")
 _KINDS = frozenset({"folder", "note", "file"})
@@ -166,7 +167,7 @@ class TreeService:
             results: list[OpResult] = []
             for op in ops:
                 stored = conn.execute(
-                    """SELECT result_json FROM tree_ops
+                    """SELECT vault_id, result_json FROM tree_ops
                        WHERE device_session_id = ? AND op_id = ?""",
                     (session_id, op.op_id),
                 ).fetchone()
@@ -180,6 +181,13 @@ class TreeService:
                     # Redirects are hints, not completed mutations: re-evaluate
                     # them after another split, trash, or retry in the new root.
                     if receipt.status != "moved":
+                        if stored["vault_id"] != vault_id and receipt.node is not None:
+                            # Keep the completed outcome, but project its node
+                            # in the destination tree after a split handoff.
+                            receipt = replace(
+                                receipt,
+                                node=self._get_live_node(conn, vault_id, receipt.node.id),
+                            )
                         results.append(receipt)
                         continue
                 policy.require(
@@ -460,7 +468,10 @@ class TreeService:
         root = conn.execute("SELECT kind FROM vaults WHERE id = ?", (vault_id,)).fetchone()
         renamed_root = current.mount.root_id if current.mount is not None else vault_id if root["kind"] == "file" else None
         if renamed_root is not None:
-            root_notifications.extend(rename_root_nodes(conn, renamed_root, op.name, now))
+            root_notifications.extend(rename_root_nodes(
+                conn, renamed_root, op.name, now,
+                file_node_id=current.id if renamed_root == vault_id else None,
+            ))
             account_notifications.extend(self._account_events.append_many(
                 conn, [user for user, root_id in capture_access(conn, [renamed_root]) if root_id == renamed_root],
                 "root.updated", renamed_root,
@@ -648,7 +659,7 @@ class TreeService:
             target_parent, folder_seq = self._restored_folder(conn, vault_id, now)
             if folder_seq is not None:
                 seqs.append(folder_seq)
-        restored_name = self._available_restore_name(
+        restored_name = available_node_name(
             conn,
             vault_id,
             target_parent,
@@ -724,7 +735,7 @@ class TreeService:
         if existing is not None and existing["kind"] == "folder" and existing["mount_root_id"] is None:
             return existing["id"], None
 
-        folder_name = self._available_restore_name(
+        folder_name = available_node_name(
             conn,
             vault_id,
             None,
@@ -740,59 +751,6 @@ class TreeService:
         )
         seq = self._write_feed(conn, vault_id, folder_id, "node.upsert", now)
         return folder_id, seq
-
-    def _available_restore_name(
-        self,
-        conn: sqlite3.Connection,
-        vault_id: str,
-        parent_id: str | None,
-        original: str,
-    ) -> str:
-        if validate_name(original) is not None:
-            raise ValueError("stored node has an invalid name")
-        if self._find_live_name(conn, vault_id, parent_id, original) is None:
-            return original
-        dot = original.rfind(".")
-        if dot <= 0:
-            stem, extension = original, ""
-        else:
-            stem, extension = original[:dot], original[dot:]
-        number = 1
-        while True:
-            suffix = " (restored)" if number == 1 else f" (restored {number})"
-            candidate_extension = extension
-            stem_budget = 255 - len(
-                (suffix + candidate_extension).encode("utf-8")
-            )
-            if stem_budget < 0:
-                # A pathologically long last-dot suffix cannot be preserved
-                # alongside the collision marker. Treat it as part of the stem
-                # so the restored node remains representable.
-                candidate_extension = ""
-                stem_budget = 255 - len(suffix.encode("utf-8"))
-                candidate_stem = self._truncate_utf8(original, stem_budget)
-            else:
-                candidate_stem = self._truncate_utf8(stem, stem_budget)
-            candidate = f"{candidate_stem}{suffix}{candidate_extension}"
-            if validate_name(candidate) is not None:
-                raise ValueError("could not construct a valid restore name")
-            if self._find_live_name(conn, vault_id, parent_id, candidate) is None:
-                return candidate
-            number += 1
-
-    @staticmethod
-    def _truncate_utf8(value: str, budget: int) -> str:
-        if budget <= 0:
-            return ""
-        used = 0
-        result: list[str] = []
-        for character in value:
-            size = len(character.encode("utf-8"))
-            if used + size > budget:
-                break
-            result.append(character)
-            used += size
-        return "".join(result)
 
     @staticmethod
     def _permission_for(op: TreeOp) -> Permission:
