@@ -64,6 +64,8 @@ export interface TreeSyncHost {
   pendingLocalChanges?(): Promise<LocalChange[]>;
   onMounted(mountNodeId: string, rootId: string, kind: RootKind): Promise<void>;
   mountPathChanged?(rootId: string): Promise<void>;
+  prepareNestedDeleteUndo?(path: string): Promise<void>;
+  restoreMountedDelete?(rootIds: readonly string[]): Promise<void>;
 }
 
 interface TreeSyncDeps {
@@ -113,6 +115,8 @@ export class TreeSync {
   private readonly unsyncableByPath = new Map<string, UnsyncableRecord>();
   private readonly removedHooks = new Set<string>();
   private readonly expectedFileRenames = new Map<string, BindingJournalEntry>();
+  private readonly awaitingDeleteResults = new Set<string>();
+  private readonly refusedDeletes = new Set<string>();
   private linkedFiles = 0;
   private copiedFiles = 0;
   private loading: Promise<void> | null = null;
@@ -299,17 +303,21 @@ export class TreeSync {
       const nodeId = this.index.byPath(change.path);
       const node = nodeId === null ? undefined : this.localNodes.get(nodeId);
       if (node === undefined) return;
-      await this.store.mutate({
-        enqueueOps: [{
-          op_id: newId(),
-          type: 'delete',
-          node_id: node.id,
-          expected_revision: node.revision,
-          retryCount: 0,
-          originPath: node.path,
-        }],
-      });
-      await this.flush();
+      const operation: QueuedOp = {
+        op_id: newId(),
+        type: 'delete',
+        node_id: node.id,
+        expected_revision: node.revision,
+        retryCount: 0,
+        originPath: node.path,
+      };
+      await this.store.mutate({ enqueueOps: [operation] });
+      this.awaitingDeleteResults.add(operation.op_id);
+      try { await this.flush(); }
+      finally {
+        this.awaitingDeleteResults.delete(operation.op_id);
+        this.refusedDeletes.delete(operation.op_id);
+      }
       return;
     }
 
@@ -319,24 +327,28 @@ export class TreeSync {
   }
 
   /** Queues a server subtree delete while deliberately leaving the local disk untouched. */
-  async forgetSubtree(nodeId: string): Promise<void> {
+  async forgetSubtree(nodeId: string): Promise<boolean> {
     await this.ensureReady();
     const node = this.localNodes.get(nodeId);
-    if (node === undefined) return;
+    if (node === undefined) return true;
     const queued = await this.store.queued();
-    if (!queued.some((operation) => operation.type === 'delete' && operation.node_id === nodeId)) {
-      await this.store.mutate({
-        enqueueOps: [{
+    let operation = queued.find((candidate) => candidate.type === 'delete' && candidate.node_id === nodeId);
+    if (operation === undefined) {
+      operation = {
           op_id: newId(),
           type: 'delete',
           node_id: node.id,
           expected_revision: node.revision,
           retryCount: 0,
           originPath: node.path,
-        }],
-      });
+      };
+      await this.store.mutate({ enqueueOps: [operation] });
     }
-    await this.flush();
+    this.awaitingDeleteResults.add(operation.op_id);
+    try {
+      await this.flush();
+      return !this.refusedDeletes.delete(operation.op_id);
+    } finally { this.awaitingDeleteResults.delete(operation.op_id); }
   }
 
   private async updatePreservedPaths(from: string, to: string | null): Promise<void> {
@@ -760,6 +772,24 @@ export class TreeSync {
     if (result.status === 'moved') {
       if (result.rootId !== undefined) await this.discoverMovedRoot(result.rootId);
       return !(await this.store.queued()).some((op) => op.op_id === operation.op_id);
+    }
+    if (result.status === 'nested_root' && operation.type === 'delete') {
+      const local = this.localNodes.get(operation.node_id);
+      if (local === undefined) {
+        await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+        return true;
+      }
+      const subtree = [...this.subtreeIds(local.id)].flatMap((id) => {
+        const node = this.localNodes.get(id);
+        return node === undefined ? [] : [node];
+      });
+      const mounts = subtree.filter((node) => node.mount != null);
+      await this.host?.prepareNestedDeleteUndo?.(operation.originPath ?? local.path);
+      await this.roleGate?.restoreRefusedDelete(local, mounts);
+      await this.host?.restoreMountedDelete?.(mounts.flatMap((node) => node.mount == null ? [] : [node.mount.rootId]));
+      await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      if (this.awaitingDeleteResults.has(operation.op_id)) this.refusedDeletes.add(operation.op_id);
+      return true;
     }
     if (result.status !== 'ok' && this.checkAccess !== undefined) {
       const access = await this.checkAccess('refusal');

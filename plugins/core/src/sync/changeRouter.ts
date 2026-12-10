@@ -9,7 +9,7 @@ export type Routed =
   | { type: 'into'; rootId: string; change: LocalChange }
   | { type: 'placement'; rootId: string; from: string; to: string }
   | { type: 'moveBack'; from: string; to: string; rootName: string }
-  | { type: 'topDeleted'; rootId: string }
+  | { type: 'topDeleted'; rootId: string; mounted: boolean }
   | { type: 'local' };
 
 /** Vault-path receipts are consumed before any root-top deletion classification. */
@@ -33,6 +33,7 @@ export class PluginDeleteReceipts {
 export class MoveBackReceipts {
   private readonly expected = new Map<string, number>();
   private descendantRename: DescendantRename | null = null;
+  private deletedMounts: string[][] = [];
 
   record(from: string, to: string): void {
     const key = receiptKey(from, to);
@@ -63,6 +64,19 @@ export class MoveBackReceipts {
     // event clears this record before it is classified.
     this.descendantRename = { from: from.split('/'), to: to.split('/') };
   }
+
+  suppressDeletedMounts(paths: readonly string[]): void {
+    this.deletedMounts = paths.map((path) => path.split('/'));
+  }
+
+  consumeDeletedDescendant(change: LocalChange): boolean {
+    if (change.type === 'delete') {
+      const path = change.path.split('/');
+      if (this.deletedMounts.some((mount) => path.length > mount.length && hasPrefix(path, mount))) return true;
+    }
+    this.deletedMounts = [];
+    return false;
+  }
 }
 
 interface DescendantRename {
@@ -76,6 +90,7 @@ export function routeChange(
   index: PlacementIndex,
   receipts: MoveBackReceipts,
 ): Routed[] {
+  if (receipts.consumeDeletedDescendant(change)) return [{ type: 'local' }];
   if (receipts.consumeDescendant(change)) return [{ type: 'local' }];
   if (change.type === 'rename' && receipts.consume(change.oldPath, change.path)) {
     if (change.kind === 'folder') receipts.suppressDescendants(change.oldPath, change.path);
@@ -83,8 +98,31 @@ export function routeChange(
   }
 
   const exactTop = placementAt(index, change.type === 'rename' ? change.oldPath : change.path);
-  if (change.type === 'delete' && exactTop !== null) {
-    return [{ type: 'topDeleted', rootId: exactTop.rootId }];
+  if (change.type === 'delete') {
+    const path = change.path.split('/');
+    const mounted = index.tops().flatMap((top) => {
+      const record = index.root(index.resolve(top)?.rootId ?? '');
+      return record?.mount !== undefined && hasPrefix(top.split('/'), path) ? [{ top, record }] : [];
+    });
+    if (mounted.length > 0) {
+      receipts.suppressDeletedMounts(mounted.map(({ top }) => top));
+      let routed: Routed;
+      const exact = exactTop === null ? null : index.root(exactTop.rootId);
+      if (exact?.mount !== undefined) {
+        const parent = index.root(exact.mount.parentRootId);
+        if (parent === null) return [{ type: 'local' }];
+        const relative = parent.path === '' ? change.path : change.path.slice(parent.path.length + 1);
+        routed = { type: 'root', rootId: parent.rootId, change: { ...change, path: relative } };
+      } else if (exactTop !== null) {
+        routed = { type: 'topDeleted', rootId: exactTop.rootId, mounted: false };
+      } else {
+        routed = routeSimple(change, index, exactTop)[0]!;
+      }
+      return [routed, ...mounted.map(({ record }) => ({
+        type: 'topDeleted' as const, rootId: record.rootId, mounted: true,
+      }))];
+    }
+    if (exactTop !== null) return [{ type: 'topDeleted', rootId: exactTop.rootId, mounted: false }];
   }
   if (change.type !== 'rename') return routeSimple(change, index, exactTop);
 

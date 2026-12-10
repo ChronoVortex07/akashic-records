@@ -325,7 +325,26 @@ describe('change router', () => {
 
     vault.emit({ type: 'delete', path: 'Akashic', kind: 'folder' });
 
-    expect(routes).toEqual([{ type: 'topDeleted', rootId: FIRST }]);
+    expect(routes).toEqual([{ type: 'topDeleted', rootId: FIRST, mounted: false }]);
+  });
+
+  it('delete covering a mounted top routes one parent delete and suppresses nested deletes', () => {
+    const index = placementIndex([root(FIRST, 'A'), { ...root(SECOND, 'A/Shared'),
+      mount: { parentRootId: FIRST, mountNodeId: '3'.repeat(32) } }]);
+    const receipts = new MoveBackReceipts();
+
+    expect(routeChange({ type: 'delete', path: 'A/Shared', kind: 'folder' }, index, receipts)).toEqual([
+      { type: 'root', rootId: FIRST, change: { type: 'delete', path: 'Shared', kind: 'folder' } },
+      { type: 'topDeleted', rootId: SECOND, mounted: true },
+    ]);
+    expect(routeChange({ type: 'delete', path: 'A/Shared/Note.md', kind: 'file' }, index, receipts))
+      .toEqual([{ type: 'local' }]);
+    expect(routeChange({ type: 'delete', path: 'A/Own.md', kind: 'file' }, index, receipts)).toEqual([
+      { type: 'root', rootId: FIRST, change: { type: 'delete', path: 'Own.md', kind: 'file' } },
+    ]);
+    expect(routeChange({ type: 'delete', path: 'A/Shared/Again.md', kind: 'file' }, index, receipts)).toEqual([
+      { type: 'root', rootId: SECOND, change: { type: 'delete', path: 'Again.md', kind: 'file' } },
+    ]);
   });
 
   it("a folder rename containing a placement top is placement-only for that root and a tree rename for its parent root's own children", async () => {

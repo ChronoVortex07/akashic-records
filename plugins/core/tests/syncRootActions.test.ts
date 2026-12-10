@@ -596,6 +596,7 @@ describe('RootActions', () => {
         expect(new TextDecoder().decode(await f.vault.readBinary('Projects/Assets/cold.bin'))).toBe('remote cold');
         expect(await f.vault.readText('Projects/Assets/download.bin')).toBe('download stays');
         expect(await f.registry.localPaths()).toContain('Projects/Assets');
+        return true;
       });
       await f.actions.makeLocal(ROOT, 'Assets');
       expect(deleting).toHaveBeenCalledOnce();
@@ -661,7 +662,7 @@ describe('RootActions', () => {
     const clock = new FakeClock();
     const actions = new RootActions({ ...fixture, clock });
     fixture.engine.rootRecord.mockReturnValue(null);
-    fixture.engine.forgetSubtree.mockImplementation(async () => recoveredTree.forgetSubtree(folderId));
+    fixture.engine.forgetSubtree.mockImplementation(async () => { await recoveredTree.forgetSubtree(folderId); });
     try {
       actions.start();
       await actions.retryPending();
@@ -780,7 +781,7 @@ describe('RootActions', () => {
     const recoveredTree = tree(store, vault, recoveredApi);
     await recoveredTree.start();
     const recovered = setup(record(), reopened);
-    recovered.engine.forgetSubtree.mockImplementation(async () => recoveredTree.forgetSubtree(folderId));
+    recovered.engine.forgetSubtree.mockImplementation(async () => { await recoveredTree.forgetSubtree(folderId); });
     await recovered.actions.retryPending();
 
     expect(recoveredApi.applyOps).toHaveBeenCalledWith(ROOT, [expect.objectContaining({
@@ -1026,6 +1027,30 @@ describe('RootActions', () => {
     expect(fixture.api.leave).not.toHaveBeenCalled();
   });
 
+  it('standalone nested top delete is still Leave', async () => {
+    const fixture = setup({ ...record(), role: 'editor', ownerName: 'Alex' });
+    fixture.prompt.mockResolvedValue('leave');
+
+    await fixture.actions.onTopDeleted(ROOT, false);
+
+    expect(fixture.prompt).toHaveBeenCalledWith({
+      message: "Leave ‘Projects’?",
+      actions: [{ id: 'leave', label: 'Leave', warning: true }, { id: 'move-back', label: 'Move back' }],
+    });
+    expect(fixture.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT);
+  });
+
+  it('make local stops finalization when the delete ruling refuses it', async () => {
+    const fixture = setup();
+    fixture.prompt.mockResolvedValue('make-local');
+    fixture.engine.commitLocalSubtree.mockResolvedValue('refused');
+
+    await fixture.actions.makeLocal(ROOT, 'Shared');
+
+    expect(fixture.engine.commitLocalSubtree).toHaveBeenCalledExactlyOnceWith(ROOT, 'Shared', true);
+    expect(fixture.registry.completeLocalItem).not.toHaveBeenCalled();
+  });
+
   it('accepted share lands under Shared with me', async () => {
     const fixture = setup();
     fixture.engine.startRoot.mockImplementation(async (root: RootRecord): Promise<undefined> => {
@@ -1152,7 +1177,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     prepareLocalSubtree: vi.fn(async () => undefined),
     hasPendingLocalDelete: vi.fn(async () => false),
     includeLocalSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`include:${rel}`); }),
-    commitLocalSubtree: vi.fn(async (rootId: string, rel: string, preparing: boolean) => {
+    commitLocalSubtree: vi.fn<RootActionEngine['commitLocalSubtree']>(async (rootId: string, rel: string, preparing: boolean) => {
       if (preparing) await registry.addLocalItem(rootId, rel);
       await engine.refreshPlacements();
       await engine.forgetSubtree(rootId, rel);

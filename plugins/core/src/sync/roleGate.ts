@@ -254,6 +254,15 @@ export class RoleGate {
     return 'handled';
   }
 
+  async restoreRefusedDelete(node: LocalNode, mounts: readonly LocalNode[]): Promise<void> {
+    await this.restore(node, mounts);
+    this.deps.notice(`‘${node.name}’ has its own sharing. Only its owner or a manager can delete it.`);
+  }
+
+  restoreDeletedSubtree(node: LocalNode): Promise<void> {
+    return this.restore(node);
+  }
+
   private captureRescueEvent(change: LocalChange): RescueEvent {
     const event: RescueEvent = { source: false, destination: this.isRescuePath(change.path), moved: [] };
     if (this.shared && change.type === 'rename') {
@@ -378,11 +387,17 @@ export class RoleGate {
   private at(path: string): LocalNode | undefined {
     return [...this.deps.tree.trackedNodes().values()].find((node) => nameKey(node.path) === nameKey(path));
   }
-  private async restore(node: LocalNode): Promise<void> {
-    const nodes = [...this.deps.tree.trackedNodes().values()]
+  private async restore(node: LocalNode, mounts: readonly LocalNode[] = []): Promise<void> {
+    const mountIds = new Set(mounts.map((entry) => entry.id));
+    const nodes = [...new Map([node, ...this.deps.tree.trackedNodes().values(), ...mounts]
+      .map((entry) => [entry.id, entry])).values()]
       .filter((entry) => entry.id === node.id || entry.path.startsWith(`${node.path}/`))
       .sort((a, b) => a.path.length - b.path.length);
     for (const entry of nodes) {
+      if (mountIds.has(entry.id)) {
+        if (entry.kind === 'folder') await this.adapter.createFolder(entry.path);
+        continue;
+      }
       if (entry.kind === 'folder') await this.adapter.createFolder(entry.path);
       else await this.deps.tree.restore(entry);
     }

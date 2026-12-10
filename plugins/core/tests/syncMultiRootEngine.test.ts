@@ -36,6 +36,7 @@ const VERSION_A = 'ffffffffffffffffffffffffffffffff';
 const UPLOAD_A = '99999999999999999999999999999999';
 const NOTE_KEEP = '77777777777777777777777777777777';
 const NOTE_CLEAN = '12121212121212121212121212121212';
+const CONTAINER_A = '56565656565656565656565656565656';
 const REMOTE_FOLDER = '66666666666666666666666666666666';
 const USER_ID = '33333333333333333333333333333333';
 const SESSION_ID = '44444444444444444444444444444444';
@@ -487,6 +488,183 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.startRoot(f.parent); await f.engine.rootsSettled();
     expect(f.engine.runtime(ROOT_A)).not.toBeNull(); expect(f.engine.runtime(ROOT_B)).not.toBeNull();
     expect(await f.vault.pathExists('A/Shared/Restored')).toBe(true);
+  });
+
+  it('deleting a folder holding a mounted root without manager is undone', async () => {
+    const f = await nestedFixture(true, 'editor');
+    vi.mocked(f.api.applyOps).mockImplementation(async (rootId, operations) => ({
+      results: operations.map((operation) => ({
+        op_id: operation.op_id,
+        status: rootId === ROOT_A && operation.type === 'delete' ? 'nested_root' as const : 'ok' as const,
+        node: f.nodes.get(rootId)?.find(({ id }) => id === operation.node_id) ?? null,
+      })),
+    }));
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => null);
+    f.engine.setRootActions(action.actions);
+    const noticeCount = Notice.messages.length;
+
+    await f.vault.trash('A/Shared');
+    f.vault.emit({ type: 'delete', path: 'A/Shared', kind: 'folder' });
+    f.vault.emit({ type: 'delete', path: 'A/Shared/Note.md', kind: 'file' });
+    f.clock.advance(250);
+    await vi.waitFor(() => expect(Notice.messages.length).toBe(noticeCount + 1));
+    await delay(40);
+
+    expect(await f.vault.pathExists('A/Shared')).toBe(true);
+    expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(true);
+    expect(Notice.messages.slice(noticeCount)).toEqual([
+      '‘Shared’ has its own sharing. Only its owner or a manager can delete it.',
+    ]);
+    const deletes = vi.mocked(f.api.applyOps).mock.calls.flatMap(([rootId, operations]) =>
+      operations.filter(({ type }) => type === 'delete').map((operation) => ({ rootId, operation })));
+    expect(deletes).toEqual([{ rootId: ROOT_A, operation: expect.objectContaining({ node_id: REMOTE_FOLDER }) }]);
+
+    vi.mocked(f.api.applyOps).mockClear();
+    await f.vault.trash('A/Shared/Note.md');
+    f.vault.emit({ type: 'delete', path: 'A/Shared/Note.md', kind: 'file' });
+    f.clock.advance(250);
+    await waitFor(() => vi.mocked(f.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_B && operations.some(({ type }) => type === 'delete')), 'later nested delete was suppressed');
+    expect(vi.mocked(f.api.applyOps).mock.calls.map(([rootId]) => rootId)).toEqual([ROOT_B]);
+  });
+
+  it('owner deleting a mounted folder trashes it as one batch', async () => {
+    const f = await nestedFixture(true);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => null);
+    f.engine.setRootActions(action.actions);
+
+    await f.vault.trash('A/Shared');
+    f.vault.emit({ type: 'delete', path: 'A/Shared', kind: 'folder' });
+    f.vault.emit({ type: 'delete', path: 'A/Shared/Note.md', kind: 'file' });
+    f.clock.advance(250);
+    await waitFor(() => vi.mocked(f.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_A && operations.some(({ type }) => type === 'delete')), 'mounted delete did not reach parent root');
+
+    const deletes = vi.mocked(f.api.applyOps).mock.calls.flatMap(([rootId, operations]) =>
+      operations.filter(({ type }) => type === 'delete').map((operation) => ({ rootId, operation })));
+    expect(deletes).toEqual([{ rootId: ROOT_A, operation: expect.objectContaining({ node_id: REMOTE_FOLDER }) }]);
+    expect(action.api.trashRoot).not.toHaveBeenCalled();
+  });
+
+  it('deleting one item inside a mounted root stays inside that root', async () => {
+    const f = await nestedFixture(true);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => null);
+    f.engine.setRootActions(action.actions);
+
+    await f.vault.trash('A/Shared/Note.md');
+    f.vault.emit({ type: 'delete', path: 'A/Shared/Note.md', kind: 'file' });
+    f.clock.advance(250);
+    await waitFor(() => vi.mocked(f.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_B && operations.some(({ type }) => type === 'delete')), 'nested delete did not reach its root');
+
+    const deletes = vi.mocked(f.api.applyOps).mock.calls.flatMap(([rootId, operations]) =>
+      operations.filter(({ type }) => type === 'delete').map((operation) => ({ rootId, operation })));
+    expect(deletes).toEqual([{ rootId: ROOT_B, operation: expect.objectContaining({ node_id: NOTE_B }) }]);
+    expect(action.api.trashRoot).not.toHaveBeenCalled();
+  });
+
+  it('make local over a mount follows the delete ruling', async () => {
+    const f = await nestedFixture(true);
+    f.mount.parent_id = CONTAINER_A;
+    f.nodes.get(ROOT_A)!.unshift(nodeView(CONTAINER_A, 'Container', 'folder'));
+    const cached = await openLocalStore('store-b', f.idb);
+    const downloaded = new Y.Doc();
+    downloaded.getText('content').insert(0, 'bravo');
+    await cached.appendUpdate(NOTE_B, Y.encodeStateAsUpdate(downloaded));
+    downloaded.destroy(); cached.close();
+    vi.mocked(f.api.applyOps).mockImplementation(async (rootId, operations) => ({
+      results: operations.map((operation) => ({
+        op_id: operation.op_id,
+        status: rootId === ROOT_A && operation.type === 'delete' ? 'nested_root' as const : 'ok' as const,
+        node: f.nodes.get(rootId)?.find(({ id }) => id === operation.node_id) ?? null,
+      })),
+    }));
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => 'make-local');
+    f.engine.setRootActions(action.actions);
+    const noticeCount = Notice.messages.length;
+
+    await action.actions.makeLocal(ROOT_A, 'Container');
+
+    expect(await f.registry.localItems(ROOT_A)).not.toContain('Container');
+    expect(await f.registry.pendingLocalItems()).toEqual([]);
+    expect(await f.registry.localPaths()).not.toContain('A/Container');
+    expect(await f.vault.pathExists('A/Container')).toBe(true);
+    expect(await f.vault.readText('A/Container/Shared/Note.md')).toBe('bravo');
+    const refused = '‘Container’ has its own sharing. Only its owner or a manager can delete it.';
+    expect(Notice.messages.slice(noticeCount)).toEqual([refused]);
+    const deletes = vi.mocked(f.api.applyOps).mock.calls.flatMap(([rootId, operations]) =>
+      operations.filter(({ type }) => type === 'delete').map((operation) => ({ rootId, operation })));
+    expect(deletes).toEqual([{ rootId: ROOT_A, operation: expect.objectContaining({ node_id: CONTAINER_A }) }]);
+  });
+
+  it('late make local refusal rolls back its completed boundary', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await nestedFixture(true);
+    f.mount.parent_id = CONTAINER_A;
+    f.nodes.get(ROOT_A)!.unshift(nodeView(CONTAINER_A, 'Container', 'folder'));
+    const cached = await openLocalStore('store-b', f.idb);
+    const downloaded = new Y.Doc();
+    downloaded.getText('content').insert(0, 'bravo');
+    await cached.appendUpdate(NOTE_B, Y.encodeStateAsUpdate(downloaded));
+    downloaded.destroy(); cached.close();
+    let offline = true;
+    vi.mocked(f.api.applyOps).mockImplementation(async (rootId, operations) => {
+      if (offline && rootId === ROOT_A && operations.some(({ type }) => type === 'delete')) {
+        offline = false;
+        throw new Error('offline');
+      }
+      return { results: operations.map((operation) => ({
+        op_id: operation.op_id,
+        status: rootId === ROOT_A && operation.type === 'delete' ? 'nested_root' as const : 'ok' as const,
+        node: f.nodes.get(rootId)?.find(({ id }) => id === operation.node_id) ?? null,
+      })) };
+    });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => 'make-local');
+    f.engine.setRootActions(action.actions);
+    const noticeCount = Notice.messages.length;
+
+    await action.actions.makeLocal(ROOT_A, 'Container');
+    expect(await f.registry.localItems(ROOT_A)).toContain('Container');
+    expect(await f.registry.pendingLocalItems()).toEqual([]);
+
+    await f.engine.forgetSubtree(ROOT_A, 'Container');
+
+    expect(await f.registry.localItems(ROOT_A)).not.toContain('Container');
+    expect(await f.registry.pendingLocalItems()).toEqual([]);
+    expect(await f.registry.localPaths()).not.toContain('A/Container');
+    expect(await f.vault.readText('A/Container/Shared/Note.md')).toBe('bravo');
+    expect(Notice.messages.slice(noticeCount)).toEqual([
+      '‘Container’ has its own sharing. Only its owner or a manager can delete it.',
+    ]);
+  });
+
+  it('other device gets one trash pass with unsynced nested edits rescued', async () => {
+    const f = await nestedFixture(true, 'editor');
+    const clean = 'clean nested note';
+    f.nodes.get(ROOT_B)!.push(nodeView(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean)));
+    const seeded = await openLocalStore('store-b', f.idb);
+    await seeded.mutate({ putNodes: [localNode(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean), clean.length)] });
+    seeded.close();
+    await f.vault.writeText('B/Clean.md', clean);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const nested = f.engine.runtime(ROOT_B)!;
+    const pending = new Y.Doc(); pending.getText('content').insert(0, 'unsynced nested edit');
+    await nested.store.appendUpdate(NOTE_B, Y.encodeStateAsUpdate(pending)); pending.destroy();
+    await f.vault.writeText('A/Shared/Note.md', 'unsynced nested edit');
+    f.api.listRoots = async () => [];
+    f.vault.calls.length = 0;
+
+    await Promise.all([f.engine.stopRoot(ROOT_A, 'removed'), f.engine.stopRoot(ROOT_B, 'removed')]);
+
+    const rescues = (await f.vault.list()).filter(({ path, kind }) =>
+      kind === 'file' && path.includes('/Unsynced changes/') && path.endsWith('.md'));
+    expect(await Promise.all(rescues.map(({ path }) => f.vault.readText(path)))).toContain('unsynced nested edit');
+    expect(f.vault.calls.filter((call) => call.method === 'trash' && call.path === 'A/Shared/Clean.md')).toHaveLength(1);
   });
 
   it('rolls back a runtime-viewer include while another root recovers, preserving local bytes', async () => {

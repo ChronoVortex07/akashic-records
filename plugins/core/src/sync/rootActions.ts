@@ -27,7 +27,7 @@ export interface RootActionEngine {
   placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
   prepareLocalSubtree(rootId: string, rel: string): Promise<void>;
-  commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean>;
+  commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean | 'refused'>;
   hasPendingLocalDelete(rootId: string, rel: string): Promise<boolean>;
   includeLocalSubtree(rootId: string, rel: string, includeId?: string): Promise<void>;
   forgetSubtree(rootId: string, rel: string): Promise<void>;
@@ -246,8 +246,9 @@ export class RootActions {
     } catch (error) { this.scheduleRetry(); throw error; }
   }
 
-  async onTopDeleted(rootId: string): Promise<'left' | 'kept'> {
+  async onTopDeleted(rootId: string, mounted = false): Promise<'left' | 'kept'> {
     const root = this.requiredRoot(rootId);
+    if (mounted) return 'kept';
     if (root.role === 'owner') {
       await this.api.trashRoot(rootId);
       return 'kept';
@@ -455,7 +456,9 @@ export class RootActions {
       if (preparing) await this.engine.prepareLocalSubtree(rootId, rel);
       this.checkActive();
       if (this.requiredRoot(rootId).role === 'viewer') throw new Error('Write access is required');
-      if (await this.engine.commitLocalSubtree(rootId, rel, preparing)) break;
+      const result = await this.engine.commitLocalSubtree(rootId, rel, preparing);
+      if (result === 'refused') return;
+      if (result) break;
       this.checkActive();
     }
     this.checkActive();

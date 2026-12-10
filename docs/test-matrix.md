@@ -5,6 +5,34 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 8 (2026-12-10): deletes covering mounted roots now route
+one parent-root delete while suppressing nested-root descendant operations. A
+`nested_root` refusal rolls back any pending or completed Make-local boundary, restores both
+trees and shows the exact one-per-attempt notice; an allowed delete remains one
+parent batch. Mounted top markers never invoke standalone root trash/leave
+actions. All eleven isolated mutations below were killed and restored; the final
+focused gate passed **205/205** (`2749-scripts-plugin-sh-filter-akashic-records.log`),
+and the full plugin gate passed **1,834** tests with **55 skipped**, lint,
+typechecks, build and package checks (`2750-scripts-plugin-sh-check.log`).
+
+| 3R-2a Task 8 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Disable mounted-top delete routing | `delete covering a mounted top routes one parent delete and suppresses nested deletes` | 1 failed; the delete became a standalone nested top deletion (`2721-scripts-plugin-sh-filter-akashic-records.log`) |
+| Disable mounted descendant-delete suppression | Same router regression | 1 failed; the nested note produced its own delete route (`2722-scripts-plugin-sh-filter-akashic-records.log`) |
+| Route `nested_root` through the ordinary result cases | `deleting a folder holding a mounted root without manager is undone` | 1 failed; no refusal notice or restore occurred (`2723-scripts-plugin-sh-filter-akashic-records.log`) |
+| Invert mounted versus standalone top-delete handling | `standalone nested top delete is still Leave`; `owner deleting a mounted folder trashes it as one batch` | 2 failed; standalone Leave was skipped and mounted root trash was called (`2724-scripts-plugin-sh-filter-akashic-records.log`) |
+| Finalize Make local after a refused result | `make local stops finalization when the delete ruling refuses it` | 1 failed; the refused local item was completed (`2725-scripts-plugin-sh-filter-akashic-records.log`) |
+| Keep the temporary Make-local boundary during refusal restore | `make local over a mount follows the delete ruling` | 1 failed; the boundary hid the restore path (`2726-scripts-plugin-sh-filter-akashic-records.log`) |
+| Skip mounted-root redownload after restoring the parent | `deleting a folder holding a mounted root without manager is undone` | 1 failed; the nested note stayed absent (`2727-scripts-plugin-sh-filter-akashic-records.log`) |
+| Remove the final period from the refused-delete notice | Same refused-delete regression | 1 failed; exact copy mismatch (`2728-scripts-plugin-sh-filter-akashic-records.log`) |
+| Retain mounted-delete suppression after an unrelated event | `delete covering a mounted top routes one parent delete and suppresses nested deletes` | 1 failed; a later legitimate nested delete was swallowed (`2741-scripts-plugin-sh-filter-akashic-records.log`) |
+| Ignore a completed Make-local boundary when a delayed refusal arrives | `late make local refusal rolls back its completed boundary` | 1 failed; the exclusion hid the restore path (`2742-scripts-plugin-sh-filter-akashic-records.log`) |
+| Treat every child delete inside a mounted root as a missing mounted top | `deleting one item inside a mounted root stays inside that root` | 1 failed; the nested delete never reached its own root (`2746-scripts-plugin-sh-filter-akashic-records.log`) |
+
+The required one-shot E2E run completed **54/55** tests; its only failure was the
+pre-existing live thumbnail timing case waiting for `thumbnail-prefetch.png` to
+commit (`2733-scripts-e2e-sh.log`). It was not rerun, per R-pre6.
+
 Milestone 3R-2a Task 7 fix round 3 (2026-12-10): NB2 now consumes each handover
 merge with an atomic document-update/disk-baseline commit and retires its marker.
 The 15-row merge table checks exact text, a second ingestion/write-back with no

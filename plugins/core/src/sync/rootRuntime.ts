@@ -663,8 +663,8 @@ export class RootRuntime {
   }
 
   /** The same queue owns remote events and the complete reservation/delete commit. */
-  async commitLocalSubtree(path: string, preparing: boolean, reserve: () => Promise<void>): Promise<boolean> {
-    let committed = false;
+  async commitLocalSubtree(path: string, preparing: boolean, reserve: () => Promise<void>): Promise<boolean | 'refused'> {
+    let committed: boolean | 'refused' = false;
     await this.queueChange(async () => {
       const tree = this.tree;
       const files = this.files;
@@ -681,20 +681,20 @@ export class RootRuntime {
         }
       }
       await reserve();
-      await this.forgetSubtree(path);
-      committed = true;
+      committed = await this.forgetSubtree(path) ? true : 'refused';
     });
     return committed;
   }
 
-  async forgetSubtree(path: string): Promise<void> {
+  async forgetSubtree(path: string): Promise<boolean> {
     const tree = this.tree;
     if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
     const node = [...tree.trackedNodes().values()].find((candidate) => candidate.path === path);
-    if (node === undefined) return;
-    await tree.forgetSubtree(node.id);
+    if (node === undefined) return true;
+    const accepted = await tree.forgetSubtree(node.id);
     this.notifyNodes();
     await this.refreshStatus();
+    return accepted;
   }
 
   async restoreRoot(): Promise<void> {
@@ -702,6 +702,21 @@ export class RootRuntime {
       const tree = this.tree;
       if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
       await tree.relist();
+      this.notifyNodes();
+      await this.refreshStatus();
+    });
+  }
+
+  async restoreDeletedRoot(): Promise<void> {
+    await this.queueChange(async () => {
+      const tree = this.tree;
+      if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
+      await tree.relist();
+      const tracked = tree.trackedNodes();
+      for (const node of tracked.values()) {
+        if (node.parentId !== null && tracked.has(node.parentId)) continue;
+        await this.roleGate?.restoreDeletedSubtree(node);
+      }
       this.notifyNodes();
       await this.refreshStatus();
     });

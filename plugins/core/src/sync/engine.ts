@@ -94,7 +94,7 @@ interface HeldRoot {
 }
 
 export interface EngineRootActions {
-  onTopDeleted(rootId: string): Promise<'left' | 'kept'>;
+  onTopDeleted(rootId: string, mounted?: boolean): Promise<'left' | 'kept'>;
   placementMoved(rootId: string, to: string): Promise<void>;
 }
 
@@ -656,7 +656,7 @@ export class SyncEngine {
     await runtime.prepareLocalSubtree(rel);
   }
 
-  async commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean> {
+  async commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean | 'refused'> {
     this.checkActive();
     const runtime = this.held.get(rootId)?.runtime;
     if (runtime === undefined) throw new Error('Root is not running');
@@ -737,6 +737,34 @@ export class SyncEngine {
     const runtime = this.held.get(rootId)?.runtime;
     if (runtime === undefined) throw new Error('Root is not running');
     await runtime.restoreRoot();
+  }
+
+  private async prepareNestedDeleteUndo(rootId: string, rel: string): Promise<void> {
+    const pending = (await this.registry.pendingLocalItems()).find((item) =>
+      item.rootId === rootId && !item.including && pathKey(item.rel) === pathKey(rel));
+    const committed = pending === undefined
+      ? (await this.registry.localItems(rootId)).find((item) => pathKey(item) === pathKey(rel))
+      : undefined;
+    const rollback = pending?.rel ?? committed;
+    if (rollback === undefined) return;
+    const includeId = await this.registry.beginInclude(rootId, rollback);
+    await this.registry.completeInclude(rootId, rollback, includeId);
+    await this.refreshIndex();
+  }
+
+  private async restoreMountedDelete(rootIds: readonly string[]): Promise<void> {
+    const restore = new Set(rootIds);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const record of this.records.values()) {
+        if (record.mount !== undefined && restore.has(record.mount.parentRootId) && !restore.has(record.rootId)) {
+          restore.add(record.rootId);
+          changed = true;
+        }
+      }
+    }
+    for (const rootId of restore) await this.held.get(rootId)?.runtime.restoreDeletedRoot();
   }
 
   async updatePlacement(rootId: string, to: string, name?: string): Promise<void> {
@@ -1192,6 +1220,8 @@ export class SyncEngine {
         }),
         onMounted: (nodeId, rootId, kind) => this.onMounted(record.rootId, nodeId, rootId, kind),
         mountPathChanged: (rootId) => this.refreshMountedPath(rootId),
+        prepareNestedDeleteUndo: (path) => this.prepareNestedDeleteUndo(record.rootId, path),
+        restoreMountedDelete: (rootIds) => this.restoreMountedDelete(rootIds),
       },
       downloadMode: (chain) => this.resolvedDownloadMode(record.rootId, chain),
       beforeAccessLoss: () => this.prepareMountedLoss(record.rootId),
@@ -1435,6 +1465,9 @@ export class SyncEngine {
           continue;
         }
         const batch = this.pendingChanges.splice(0);
+        const mounted = [...this.records.values()].filter((record) => record.mount !== undefined && batch.some((change) =>
+          change.type === 'delete' && pathContains(change.path, record.path)));
+        if (mounted.length > 0) this.receipts.suppressDeletedMounts(mounted.map(({ path }) => path));
         const deletedRoots = await this.deletedRoots(batch);
         for (const change of batch) {
           try {
@@ -1470,6 +1503,15 @@ export class SyncEngine {
     for (const [rootId, topEvent] of candidates) {
       const record = this.records.get(rootId);
       if (record === undefined) continue;
+      if (record.mount !== undefined) {
+        const covered = batch.some((change) => change.type === 'delete' && pathContains(change.path, record.path));
+        try {
+          if (!covered && await this.adapter.stat(record.path) === null) {
+            await this.routeVaultChange({ type: 'delete', path: record.path, kind: record.kind }, true);
+          }
+        } catch (error: unknown) { this.recordHostError(error); }
+        continue;
+      }
       try {
         if (topEvent || record.path !== '' && await this.adapter.stat(record.path) === null) deleted.add(rootId);
       } catch (error: unknown) {
@@ -1479,7 +1521,7 @@ export class SyncEngine {
     }
     for (const rootId of deleted) {
       try {
-        const outcome = await this.rootActions?.onTopDeleted(rootId);
+        const outcome = await this.rootActions?.onTopDeleted(rootId, false);
         if (outcome === 'left') await this.stopRootNow(rootId, 'left');
       } catch (error: unknown) {
         this.recordHostError(error);
@@ -1566,7 +1608,7 @@ export class SyncEngine {
           else await this.rootActions.placementMoved(routed.rootId, routed.to);
         }
       } else if (routed.type === 'topDeleted') {
-        const outcome = await this.rootActions?.onTopDeleted(routed.rootId);
+        const outcome = await this.rootActions?.onTopDeleted(routed.rootId, routed.mounted);
         if (outcome === 'left') await this.stopRootNow(routed.rootId, 'left');
       }
     }
@@ -1766,4 +1808,8 @@ function fileName(path: string): string {
 function parentPath(path: string): string {
   const slash = path.lastIndexOf('/');
   return slash < 0 ? '' : path.slice(0, slash);
+}
+
+function pathContains(parent: string, child: string): boolean {
+  return pathKey(parent) === pathKey(child) || pathKey(child).startsWith(`${pathKey(parent)}/`);
 }
