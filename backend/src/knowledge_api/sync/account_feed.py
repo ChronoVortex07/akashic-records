@@ -9,8 +9,9 @@ from typing import Iterable, Literal, Protocol, TypeAlias, cast
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
-from .models import Root, RootKind, RootParent
-from .policy import VaultRole, vault_role
+from .models import Root
+from .policy import vault_role
+from .root_projection import project_root
 
 AccountFeedKind: TypeAlias = Literal[
     "root.added",
@@ -64,9 +65,24 @@ class AccountFeed:
             raise RuntimeError("account feed state update returned no sequence")
         sequence = int(row[0])
         conn.execute(
-            """INSERT INTO account_feed_events(user_id, seq, kind, root_id, at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (user_id, sequence, kind, root_id, format_utc(self._clock.now())),
+            """INSERT INTO account_feed_events
+               (user_id, seq, kind, root_id, at, nested)
+               VALUES (
+                   ?, ?, ?, ?, ?,
+                   COALESCE(
+                       (SELECT parent_root_id IS NOT NULL
+                        FROM vaults WHERE id = ?),
+                       0
+                   )
+               )""",
+            (
+                user_id,
+                sequence,
+                kind,
+                root_id,
+                format_utc(self._clock.now()),
+                root_id,
+            ),
         )
         return sequence
 
@@ -92,9 +108,8 @@ class AccountFeed:
             sequence = 0 if state is None else int(state["sequence"])
             prune_watermark = 0 if state is None else int(state["prune_watermark"])
             scanned = conn.execute(
-                """SELECT e.seq, e.kind, e.root_id, v.parent_root_id
+                """SELECT e.seq, e.kind, e.root_id, e.nested
                    FROM account_feed_events AS e
-                   LEFT JOIN vaults AS v ON v.id = e.root_id
                    WHERE e.user_id = ? AND e.seq > ?
                    ORDER BY e.seq
                    LIMIT ?""",
@@ -103,7 +118,7 @@ class AccountFeed:
             rows = [
                 row
                 for row in scanned
-                if client_revision >= 7 or row["parent_root_id"] is None
+                if client_revision >= 7 or not bool(row["nested"])
             ]
             events = [self._event(conn, user_id, row) for row in rows]
 
@@ -140,33 +155,7 @@ class AccountFeed:
                     (root_id,),
                 ).fetchone()
                 if root_row is not None:
-                    parent = None
-                    if (
-                        root_row["parent_root_id"] is not None
-                        and root_row["mount_node_id"] is not None
-                        and vault_role(
-                            conn, user_id, root_row["parent_root_id"]
-                        ) is not None
-                    ):
-                        parent = RootParent(
-                            root_row["parent_root_id"],
-                            root_row["mount_node_id"],
-                        )
-                    lead_root_id = root_row["lead_root_id"]
-                    if (
-                        lead_root_id is not None
-                        and vault_role(conn, user_id, lead_root_id) is None
-                    ):
-                        lead_root_id = None
-                    root = Root(
-                        id=root_row["id"],
-                        name=root_row["name"],
-                        kind=cast(RootKind, root_row["kind"]),
-                        role=cast(VaultRole, role),
-                        owner_name=root_row["owner_name"],
-                        parent=parent,
-                        lead_root_id=lead_root_id,
-                    )
+                    root = project_root(conn, root_row, role, user_id)
 
         placement = None
         if kind == "placement.changed":

@@ -1255,9 +1255,19 @@ def test_revision_6_never_lists_a_nested_root(sync_case: SyncCase) -> None:
     )
     sync_case.app.placement_service.put(sync_case.owner_id, nested_id, "Nested")
     with sync_case.app.database.connect() as connection:
+        cursor = connection.execute(
+            "SELECT sequence FROM account_feed_state WHERE user_id = ?",
+            (sync_case.owner_id,),
+        ).fetchone()[0]
         connection.execute(
             "UPDATE vaults SET parent_root_id = ? WHERE id = ?",
             (VAULT_ID, nested_id),
+        )
+        sync_case.app.account_feed.append(
+            connection,
+            sync_case.owner_id,
+            "root.updated",
+            nested_id,
         )
 
     revision_6 = {**sync_case.headers, "X-Akashic-Client-Revision": "6"}
@@ -1274,7 +1284,10 @@ def test_revision_6_never_lists_a_nested_root(sync_case: SyncCase) -> None:
             in {placement["root_id"] for placement in placements.json()["placements"]}
         ) is expected
 
-        feed = sync_case.client.get("/v2/account/feed?after=0", headers=headers)
+        feed = sync_case.client.get(
+            f"/v2/account/feed?after={cursor}",
+            headers=headers,
+        )
         assert feed.status_code == 200, feed.text
         assert (nested_id in {event["root_id"] for event in feed.json()["events"]}) is expected
 

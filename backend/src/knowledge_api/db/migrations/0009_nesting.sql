@@ -13,6 +13,9 @@ WHERE parent_root_id IS NOT NULL;
 ALTER TABLE nodes
 ADD COLUMN mount_root_id TEXT REFERENCES vaults(id);
 
+ALTER TABLE account_feed_events
+ADD COLUMN nested INTEGER NOT NULL DEFAULT 0 CHECK (nested IN (0, 1));
+
 CREATE TABLE feed_events_v9 (
     vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,

@@ -24,6 +24,8 @@ MEMBER_ID = "02" * 16
 OTHER_ID = "03" * 16
 SESSION_ID = "10" * 16
 ROOT_ID = "20" * 16
+NESTED_ID = "21" * 16
+TOP_LEVEL_ID = "22" * 16
 
 
 class CommitCheckingNotifier:
@@ -138,6 +140,69 @@ def test_root_removed_reaches_every_grantee_and_the_owner_on_trash(
         (OWNER_ID, 2),
         (MEMBER_ID, 1),
         (OTHER_ID, 1),
+    ]
+
+
+def test_revision_6_omits_purged_nested_event_and_keeps_top_level_event(
+    account_case: AccountCase,
+) -> None:
+    for root_id, name in (
+        (NESTED_ID, "Nested"),
+        (TOP_LEVEL_ID, "Top level"),
+    ):
+        account_case.roots.create_root(
+            OWNER_ID,
+            SESSION_ID,
+            root_id=root_id,
+            name=name,
+            kind="folder",
+        )
+
+    with account_case.database.connect() as conn:
+        conn.execute(
+            "UPDATE vaults SET parent_root_id = ? WHERE id = ?",
+            (ROOT_ID, NESTED_ID),
+        )
+        nested_seq = account_case.feed.append(
+            conn, OWNER_ID, "root.updated", NESTED_ID
+        )
+        top_level_seq = account_case.feed.append(
+            conn, OWNER_ID, "root.updated", TOP_LEVEL_ID
+        )
+        conn.execute(
+            "DELETE FROM vaults WHERE id IN (?, ?)",
+            (NESTED_ID, TOP_LEVEL_ID),
+        )
+        assert [
+            tuple(row)
+            for row in conn.execute(
+                """SELECT seq, root_id FROM account_feed_events
+                   WHERE user_id = ? AND seq >= ? ORDER BY seq""",
+                (OWNER_ID, nested_seq),
+            )
+        ] == [
+            (nested_seq, NESTED_ID),
+            (top_level_seq, TOP_LEVEL_ID),
+        ]
+
+    legacy = account_case.feed.page(
+        OWNER_ID,
+        after=nested_seq - 1,
+        client_revision=6,
+    )
+    assert [(event.seq, event.root_id) for event in legacy.events] == [
+        (top_level_seq, TOP_LEVEL_ID)
+    ]
+    assert legacy.cursor == top_level_seq
+
+    current = account_case.feed.page(
+        OWNER_ID,
+        after=nested_seq - 1,
+        client_revision=7,
+    )
+    assert [(event.seq, event.root_id) for event in current.events] == [
+        (nested_seq, NESTED_ID),
+        (top_level_seq, TOP_LEVEL_ID),
     ]
 
 

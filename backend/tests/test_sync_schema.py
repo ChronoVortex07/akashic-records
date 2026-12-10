@@ -100,7 +100,14 @@ SYNC_COLUMNS = {
     "vault_feed_state": ["vault_id", "sequence", "prune_watermark"],
     "placements": ["user_id", "root_id", "path", "updated_at"],
     "account_feed_state": ["user_id", "sequence", "prune_watermark"],
-    "account_feed_events": ["user_id", "seq", "kind", "root_id", "at"],
+    "account_feed_events": [
+        "user_id",
+        "seq",
+        "kind",
+        "root_id",
+        "at",
+        "nested",
+    ],
     "tree_ops": [
         "device_session_id",
         "op_id",
@@ -784,6 +791,10 @@ def test_migration_0009_from_schema_8(tmp_path: Path) -> None:
         assert conn.execute(
             "SELECT group_id FROM vault_shares WHERE id = 'share-1'"
         ).fetchone()[0] is None
+        assert conn.execute(
+            """SELECT nested FROM account_feed_events
+               WHERE user_id = 'user-1' AND seq = 1"""
+        ).fetchone()[0] == 0
         conn.execute(
             """INSERT INTO feed_events(vault_id, seq, node_id, kind, at)
                VALUES ('vault-1', 8, 'note-1', 'root.mounted', ?)""",

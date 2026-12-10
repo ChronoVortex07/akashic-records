@@ -25,6 +25,7 @@ NESTED_ID = "11" * 16
 DEEP_ID = "12" * 16
 MOUNT_ID = "20" * 16
 DEEP_MOUNT_ID = "21" * 16
+BELOW_MOUNT_ID = "22" * 16
 UNKNOWN_ID = "ff" * 16
 
 
@@ -97,6 +98,21 @@ def nesting_case(
             owner.device_session_id,
             ROOT_ID,
             [TreeOp("40" * 16, "create", MOUNT_ID, name="Shared", kind="folder")],
+        )
+        app.tree_service.apply_ops(
+            owner.user.id,
+            owner.device_session_id,
+            ROOT_ID,
+            [
+                TreeOp(
+                    "42" * 16,
+                    "create",
+                    BELOW_MOUNT_ID,
+                    parent_id=MOUNT_ID,
+                    name="inside.md",
+                    kind="note",
+                )
+            ],
         )
         app.tree_service.apply_ops(
             owner.user.id,
@@ -254,13 +270,6 @@ def test_nested_grantee_does_not_see_parent(nesting_case: NestingCase) -> None:
 
 
 def test_mount_node_renders_as_mount(nesting_case: NestingCase) -> None:
-    child_node = "22" * 16
-    nesting_case.app.tree_service.apply_ops(
-        nesting_case.owner_id,
-        nesting_case.owner_session_id,
-        NESTED_ID,
-        [TreeOp("42" * 16, "create", child_node, name="inside.md", kind="note")],
-    )
     now = format_utc(nesting_case.app.clock.now())
     with nesting_case.app.database.connect() as conn:
         seq = write_event(conn, ROOT_ID, MOUNT_ID, "root.mounted", now)
@@ -269,7 +278,7 @@ def test_mount_node_renders_as_mount(nesting_case: NestingCase) -> None:
     mount = next(node for node in tree.nodes if node.id == MOUNT_ID)
     assert mount.mount is not None
     assert (mount.mount.root_id, mount.mount.kind) == (NESTED_ID, "folder")
-    assert child_node not in {node.id for node in tree.nodes}
+    assert BELOW_MOUNT_ID not in {node.id for node in tree.nodes}
 
     page = nesting_case.app.tree_service.feed(
         nesting_case.owner_id, ROOT_ID, after=seq - 1

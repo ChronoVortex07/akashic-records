@@ -22,6 +22,15 @@ their intended assertions and were restored.
 | Fill `RootInfo.parent` without checking the caller's parent role | `test_nested_grantee_does_not_see_parent` | 1 failed; the direct-only grantee received the parent and mount ids (`2358-scripts-test-backend-sh-tests-test-sync-.log`) |
 | Drop the revision filter from `list_roots` | `test_revision_6_never_lists_a_nested_root` | 1 failed; revision 6 listed the nested root (`2359-scripts-test-backend-sh-tests-test-api-s.log`) |
 
+Task 1 fix round 1 added durable account-feed nesting provenance and corrected
+the mount-descendant regression setup. Both isolated mutations failed at the
+intended assertion and were restored.
+
+| 3R-2a Task 1 fix round 1 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Replace recorded account-event nesting provenance with the live-vault `LEFT JOIN` | `test_revision_6_omits_purged_nested_event_and_keeps_top_level_event` | 1 failed; revision 6 received the purged nested root id while the top-level event remained (`2372-scripts-test-backend-sh-tests-test-accou.log`) |
+| Disable descendant suppression below a mount node | `test_mount_node_renders_as_mount` | 1 failed; the parent snapshot exposed the node beneath the mount (`2368-scripts-test-backend-sh-tests-test-sync-.log`) |
+
 Milestone 3R-1 final-review P4 (2026-12-09): F24–F30 now use root-scoped
 trash context, Obsidian's positioned `Menu`, an all-root/pending-work completion
 projection, the registry's saved auto-add preference, one shared people-change
