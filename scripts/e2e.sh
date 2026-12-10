@@ -127,6 +127,13 @@ wait_healthy "$NAME" "API before Akashic folders"
 docker restart "$SYNC_NAME" >/dev/null
 wait_healthy "$SYNC_NAME" "sync server before Akashic folders"
 run_live_test tests/e2e/roots.test.ts
+# The nesting proof signs in two owner devices and the member once each and splits one outer
+# folder several times. Reset the limiters and relay transport state before it.
+docker restart "$NAME" >/dev/null
+wait_healthy "$NAME" "API before nested Akashic folders"
+docker restart "$SYNC_NAME" >/dev/null
+wait_healthy "$SYNC_NAME" "sync server before nested Akashic folders"
+run_live_test tests/e2e/nesting.test.ts
 
 docker logs "$NAME" > "$WORK/api.log" 2>&1
 docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
@@ -211,6 +218,33 @@ LOG_CANARIES=(
   'AROldFolder-cd5f'
   'AROldFile-de60.md'
   'AROldClientNote-f071.md'
+  'nesting-unknown@example.com'
+  'E2E Nesting Device A'
+  'E2E Nesting Device B'
+  'E2E Nesting Friend C'
+  'ARNestOuter-1a2b'
+  'ARNestShared-2c3d'
+  'ARNestNote-3e4f.md'
+  'AR_NEST_NOTE_TEXT_4a5b'
+  'ARNestFile-5c6d.bin'
+  'AR_NEST_OWNER_EDIT_6e7f'
+  'AR_NEST_FRIEND_EDIT_7a8b'
+  'ARNestTyping-8c9d'
+  'ARNestTyped-9eaf.md'
+  'AR_NEST_TYPED_BASE_a1b2'
+  'AR_NEST_BEFORE_b3c4'
+  'AR_NEST_DURING_c5d6'
+  'AR_NEST_AFTER_d7e8'
+  'ARNestRename-e9fa'
+  'ARNestOld-f1a2.md'
+  'ARNestRenamed-a3b4.md'
+  'AR_NEST_RENAME_TEXT_b5c6'
+  'ARNestEmbed-c7d8.md'
+  'ARNestImage-d9ea.png'
+  'AR_NEST_EMBED_TEXT_ebfc'
+  'ARNestDeleted-fd0e'
+  'ARNestDeletedNote-0f1a.md'
+  'AR_NEST_DELETED_TEXT_1b2c'
 )
 scan_log() {
   if grep -qiE "$LOG_PATTERN" "$1" || grep -qF "$INTERNAL_BEARER_HEX" "$1"; then

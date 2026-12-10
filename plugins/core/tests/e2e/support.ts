@@ -1,8 +1,15 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 
-import type { SecretStore } from '../../src/account/session';
+import { TEXT_KEY } from '@akashic-records/sync-shared';
+import * as Y from 'yjs';
+
+import { SessionManager, type SecretStore } from '../../src/account/session';
+import { SignInFlow } from '../../src/account/signin';
+import type { CapabilitiesV2 } from '../../src/client/contract';
 import type { Clock } from '../../src/client/connection';
 import { NetworkError, type HttpTransport } from '../../src/client/transport';
+import { SyncApi } from '../../src/sync/api';
 
 const URL_ = process.env.KAPI_E2E_URL;
 const MAIL = process.env.KAPI_E2E_MAIL_DIR;
@@ -119,4 +126,143 @@ export function locationOf(response: Response): string {
   const location = response.headers.get('location');
   if (location === null) throw new Error('Expected a redirect Location header');
   return location;
+}
+
+export interface SignedInDevice {
+  sessions: SessionManager;
+  api: SyncApi;
+  capabilities: CapabilitiesV2;
+}
+
+/** Signs one device in through the browser flow; each call spends one sign-in code for `address`. */
+export async function signInDevice(address: string, deviceName: string, installId: string): Promise<SignedInDevice> {
+  if (URL_ === undefined) throw new Error('KAPI_E2E_URL is required');
+  const secrets = new MemorySecrets();
+  const sessions = new SessionManager(fetchTransport, secrets, installId, nodeClock);
+  const flow = new SignInFlow(sessions, secrets, installId, nodeClock);
+  const startUrl = await flow.begin(URL_, deviceName, 'linux');
+  if (startUrl === null) throw new Error('SignInFlow did not return the browser URL');
+  const browser = new BrowserSession();
+  const start = await browser.get(startUrl);
+  const before = mailFiles();
+  const requested = await browser.postForm('/auth/email', { csrf: csrfFrom(await start.text()), email: address });
+  const form = await browser.get(locationOf(requested));
+  const verified = await browser.postForm('/auth/email/verify', {
+    csrf: csrfFrom(await form.text()),
+    code: await emailCode(address, before),
+  });
+  if (locationOf(verified) !== '/auth/done') throw new Error(`Sign-in for ${deviceName} did not finish`);
+  const done = await browser.get(locationOf(verified));
+  const code = extract(await done.text(), /<p class="code">([0-9A-Z]{5}-[0-9A-Z]{5})<\/p>/, 'fallback code');
+  const result = await flow.completeFromTypedCode(code);
+  flow.dispose();
+  if (result.kind !== 'signed_in') throw new Error(`Sign-in for ${deviceName} ended as ${result.kind}`);
+  const api = new SyncApi(fetchTransport, sessions, URL_, 5_000);
+  return { sessions, api, capabilities: await api.capabilities() };
+}
+
+/**
+ * Makes `memberEmail` an active member: one web sign-in code for the member, plus one for the
+ * owner only when the member still waits for approval.
+ */
+export async function ensureActiveMember(ownerEmail: string, memberEmail: string): Promise<void> {
+  const member = await webEmailSignIn(memberEmail);
+  const destination = locationOf(member.response);
+  if (destination === '/account') return;
+  if (destination !== '/auth/waiting') throw new Error(`Member provisioning redirected to ${destination}`);
+  const owner = await webEmailSignIn(ownerEmail);
+  if (locationOf(owner.response) !== '/account') throw new Error('Owner web sign-in did not reach the account page');
+  const admin = await owner.browser.get('/admin');
+  if (admin.status !== 200) throw new Error(`Admin requests page returned ${admin.status}`);
+  const html = await admin.text();
+  const offset = html.indexOf(memberEmail);
+  if (offset < 0) throw new Error('Pending member was not listed for approval');
+  const end = html.indexOf('</li>', offset);
+  if (end < 0) throw new Error('Pending member approval row was malformed');
+  const approval = extract(html.slice(offset, end), /action="(\/admin\/requests\/[A-Za-z0-9_-]+\/approve)"/,
+    'member approval action');
+  const approved = await owner.browser.postForm(approval, { csrf: csrfFrom(html) });
+  if (approved.status !== 303 || locationOf(approved) !== '/admin') {
+    throw new Error(`Member approval returned ${approved.status}`);
+  }
+}
+
+async function webEmailSignIn(address: string): Promise<{ browser: BrowserSession; response: Response }> {
+  const browser = new BrowserSession();
+  const start = await browser.get('/auth/start?client=web');
+  if (start.status !== 200) throw new Error(`Web sign-in start returned ${start.status}`);
+  const before = mailFiles();
+  const requested = await browser.postForm('/auth/email', { csrf: csrfFrom(await start.text()), email: address });
+  if (requested.status !== 303) throw new Error(`Web email request returned ${requested.status}`);
+  const form = await browser.get(locationOf(requested));
+  if (form.status !== 200) throw new Error(`Web email form returned ${form.status}`);
+  const response = await browser.postForm('/auth/email/verify', {
+    csrf: csrfFrom(await form.text()),
+    code: await emailCode(address, before),
+  });
+  if (response.status !== 303) throw new Error(`Web email verification returned ${response.status}`);
+  return { browser, response };
+}
+
+/** The server's sync counters (uploads, pieces, versions, nodes), read over the internal socket. */
+export interface ServerSyncObservations {
+  uploadRequests: number;
+  pieceRequests: number;
+  commitRequests: number;
+  downloadRangeRequests: number;
+  uploads: number;
+  pieces: number;
+  fileVersions: number;
+  nodes: number;
+}
+
+export async function serverSyncObservations(): Promise<ServerSyncObservations> {
+  return JSON.parse((await internalRequest('GET', '/internal/e2e/sync-observations')).toString('utf8')) as
+    ServerSyncObservations;
+}
+
+/** The text Python persisted for a note, read back through the relay's internal document load. */
+export async function persistedText(nodeId: string): Promise<string> {
+  const state = await internalRequest('POST', `/internal/documents/${encodeURIComponent(nodeId)}/load`);
+  const document = new Y.Doc();
+  try {
+    Y.applyUpdate(document, state);
+    return document.getText(TEXT_KEY).toString();
+  } finally {
+    document.destroy();
+  }
+}
+
+function internalRequest(method: 'GET' | 'POST', path: string): Promise<Buffer> {
+  const socketPath = process.env.KAPI_E2E_INTERNAL_SOCKET;
+  const secretPath = process.env.KAPI_E2E_INTERNAL_SECRET_FILE;
+  if (socketPath === undefined || secretPath === undefined) throw new Error('Internal E2E socket is not configured');
+  const authorization = `Bearer ${readFileSync(secretPath).toString('hex')}`;
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({ socketPath, method, path, headers: { Authorization: authorization, Connection: 'close' } },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk: Buffer) => chunks.push(chunk));
+        response.on('end', () => {
+          if (response.statusCode !== 200) reject(new Error(`Internal ${path} returned ${response.statusCode ?? 0}`));
+          else resolve(Buffer.concat(chunks));
+        });
+      });
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+/** Polls `check` every `interval` ms (back off in budget-sensitive loops) until it holds or `timeout` passes. */
+export async function waitFor(
+  check: () => boolean | Promise<boolean>,
+  message: string,
+  timeout = 15_000,
+  interval = 20,
+): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!await check()) {
+    if (Date.now() >= deadline) throw new Error(message);
+    await new Promise((resolve) => setTimeout(resolve, interval));
+  }
 }
