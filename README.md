@@ -5,8 +5,8 @@ well-linked knowledge and remembering it: **capture → processing and verificat
 feedback.** Your notes stay plain Markdown in your vault. The server does the processing.
 
 > **Status: early (Phase 1).** Accounts, live Markdown and attachment sync, previews and sharing are deployed in
-> beta. Independently placed Akashic folders are in the 0.6 beta, and sharing part of a folder is prepared for 0.7; capture, processing and recall arrive in
-> later phases ([roadmap](docs/roadmap.md)).
+> beta. Independently placed Akashic folders are in the 0.6 beta and sharing part of a folder is prepared for 0.7;
+> capture, processing and recall arrive in later phases ([roadmap](docs/roadmap.md)).
 
 ## Requirements and disclosures
 

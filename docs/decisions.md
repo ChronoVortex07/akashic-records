@@ -401,8 +401,9 @@ written. A nested root whose parent the person cannot see is placed standalone u
 rules. Standalone to mounted and mounted to standalone are placement moves on disk done before the parent's own setup
 or cleanup touches that area. A parent relist after a split must never classify the moved subtree as deleted; a
 device never deletes files because a subtree left a root's tree. Losing the parent while keeping a direct grant
-re-places the nested root under `Shared with me` with its files and unsynced edits intact; a deleted mount folder
-falls back to a fresh placement at that path.
+re-places the nested root under `Shared with me` with its files and unsynced edits intact. A sharing-loss notice
+follows rule D2: a mounted root's loss never announces "stopped sharing" while its parent is still visible (it is a
+tree delete in the parent); a standalone root, or a root left standalone by losing its parent, announces its loss once.
 
 **Adoption.** A device that already holds the subtree hands it over to the nested root without transfers: the new
 root's local store adopts the parent store's records, journals, queued operations and Yjs state through a journal

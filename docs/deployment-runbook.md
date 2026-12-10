@@ -455,17 +455,109 @@ owner-gated step in section C.
    adds `parent_root_id`, `mount_node_id` and `trash_batch` to `vaults`, `mount_root_id` to `nodes`, `nested` to
    `account_feed_events` and `group_id` to `vault_shares`, rebuilds `feed_events` to allow the `root.mounted` kind, and
    creates `split_intents` and `companions`. Capture `post-counts.txt` and the same feed/floor listing as
-   `post-feed.txt`, then run a proof (same shape as `migration-0008.txt`, attaching the backup as `old`) that exits
-   nonzero unless all of these hold:
+   `post-feed.txt`, then run the proof with the backup attached as `old`. It exits nonzero on any mismatch:
 
-   - integrity `ok`, zero foreign-key violations, schema version 9;
-   - every pre-existing table has the same row count except `schema_version` (+1), and `feed_events` is identical row
-     by row (`vault_id`, `seq`, `node_id`, `kind`, `at`), so every `feed_events` seq is unchanged;
-   - `split_intents` and `companions` have 0 rows;
-   - every `vaults` row has null `parent_root_id`, `mount_node_id` and `trash_batch`, and `min_client_revision`
-     unchanged from `pre-feed.txt` on every existing root (the migration never raises a floor);
-   - every `nodes.mount_root_id` is null, every `account_feed_events.nested` is 0 and every
-     `vault_shares.group_id` is null.
+   ```bash
+   docker compose run --rm -T --no-deps --entrypoint python tokens - \
+     /data/akashic.db "/data/$BACKUP_NAME" <<'PY' > "$ARCHIVE/migration-0009.txt"
+   import sqlite3, sys
+
+   connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+   connection.execute("ATTACH DATABASE ? AS old", (sys.argv[2],))
+   integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+   foreign_key_violations = len(connection.execute("PRAGMA foreign_key_check").fetchall())
+   schema_version = connection.execute("SELECT max(version) FROM schema_version").fetchone()[0]
+   print("integrity", integrity)
+   print("foreign_key_violations", foreign_key_violations)
+   print("schema_version", schema_version)
+
+   old_tables = [
+       row[0]
+       for row in connection.execute(
+           "SELECT name FROM old.sqlite_schema "
+           "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+       )
+   ]
+   count_mismatches = 0
+   for table in old_tables:
+       quoted = '"' + table.replace('"', '""') + '"'
+       before = connection.execute(f"SELECT count(*) FROM old.{quoted}").fetchone()[0]
+       after = connection.execute(f"SELECT count(*) FROM main.{quoted}").fetchone()[0]
+       expected = before + 1 if table == "schema_version" else before
+       if after != expected:
+           count_mismatches += 1
+           print("count_mismatch", table, before, after)
+   print("preexisting_table_count_mismatches", count_mismatches)
+
+   feed_columns = "vault_id, seq, node_id, kind, at"
+   feed_only_old = connection.execute(
+       f"SELECT count(*) FROM (SELECT {feed_columns} FROM old.feed_events "
+       f"EXCEPT SELECT {feed_columns} FROM main.feed_events)"
+   ).fetchone()[0]
+   feed_only_new = connection.execute(
+       f"SELECT count(*) FROM (SELECT {feed_columns} FROM main.feed_events "
+       f"EXCEPT SELECT {feed_columns} FROM old.feed_events)"
+   ).fetchone()[0]
+   print("feed_rows_only_in_old", feed_only_old)
+   print("feed_rows_only_in_new", feed_only_new)
+
+   floors_only_old = connection.execute(
+       "SELECT count(*) FROM (SELECT id, min_client_revision FROM old.vaults "
+       "EXCEPT SELECT id, min_client_revision FROM main.vaults)"
+   ).fetchone()[0]
+   floors_only_new = connection.execute(
+       "SELECT count(*) FROM (SELECT id, min_client_revision FROM main.vaults "
+       "EXCEPT SELECT id, min_client_revision FROM old.vaults)"
+   ).fetchone()[0]
+   print("root_floor_rows_only_in_old", floors_only_old)
+   print("root_floor_rows_only_in_new", floors_only_new)
+
+   nested_roots = connection.execute(
+       "SELECT count(*) FROM vaults WHERE parent_root_id IS NOT NULL "
+       "OR mount_node_id IS NOT NULL OR trash_batch IS NOT NULL"
+   ).fetchone()[0]
+   mounted_nodes = connection.execute(
+       "SELECT count(*) FROM nodes WHERE mount_root_id IS NOT NULL"
+   ).fetchone()[0]
+   nested_feed_events = connection.execute(
+       "SELECT count(*) FROM account_feed_events WHERE nested <> 0"
+   ).fetchone()[0]
+   grouped_shares = connection.execute(
+       "SELECT count(*) FROM vault_shares WHERE group_id IS NOT NULL"
+   ).fetchone()[0]
+   new_table_rows = 0
+   for table in ("split_intents", "companions"):
+       rows = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+       new_table_rows += rows
+       print(table, rows)
+   print("roots_with_nesting_columns", nested_roots)
+   print("nodes_with_mount_root", mounted_nodes)
+   print("nested_account_feed_events", nested_feed_events)
+   print("grouped_shares", grouped_shares)
+
+   proof_failed = any((
+       integrity != "ok",
+       foreign_key_violations != 0,
+       schema_version != 9,
+       count_mismatches != 0,
+       feed_only_old != 0,
+       feed_only_new != 0,
+       floors_only_old != 0,
+       floors_only_new != 0,
+       nested_roots != 0,
+       mounted_nodes != 0,
+       nested_feed_events != 0,
+       grouped_shares != 0,
+       new_table_rows != 0,
+   ))
+   if proof_failed:
+       raise SystemExit("migration 0009 proof failed")
+   PY
+   ```
+
+   Expect schema 8 → 9, integrity `ok`, zero foreign-key violations, zero count mismatches, `feed_events` identical
+   row by row (every seq unchanged), every existing root's `min_client_revision` unchanged, and every new column
+   null/0 on existing rows with `split_intents` and `companions` empty.
 
    Only after the proof exits zero, start both services and confirm health:
 
@@ -474,6 +566,15 @@ owner-gated step in section C.
    docker compose up -d
    docker compose ps  # knowledge-api and sync-server must both be healthy before public-path checks
    ```
+
+   **If the proof fails (or either service is unhealthy after the start):** leave both services stopped and do not
+   serve traffic on the migrated database. Restore the pre-roll state from the archive taken in this roll:
+   `cp -a "$ARCHIVE/akashic.db" "$D/akashic.db"`, restore `blobs/` from `$ARCHIVE/blobs` (rsync with `--delete` into
+   `$D/blobs`, only if blobs were written after the backup), then set `KAPI_TAG` and `SYNC_TAG` in `$S/.env` back to the
+   previous schema-8 commit (recorded before the roll) and run `tokens check-config` and `docker compose up -d`.
+   Confirm `database schema version 8` in the startup log and re-run the pre-roll counts against the live database
+   before reopening. Once any client has written on schema 9, restoring the archive discards those writes; report
+   that to the owner rather than restoring silently. Keep the failed `migration-0009.txt` and the archive.
 
    Do not roll back to an image pair that is not schema-9-compatible. Schema 9 needs **no gateway edit**: the new
    `POST /v2/roots/{root_id}/split` and `POST /v2/roots/{root_id}/companions` routes sit under the existing
