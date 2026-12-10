@@ -261,6 +261,26 @@ def test_people_lists_only_active_grantees_with_active_accounts(sharing, databas
     assert {p.user_id for p in sharing.people(OWNER, VAULT).people} == {OWNER, f"{8:032x}"}
 
 
+@pytest.mark.parametrize("direct_role, expected_role, inherited", [
+    (None, "editor", True), ("viewer", "editor", True),
+    ("editor", "editor", True), ("manager", "manager", False),
+])
+def test_people_uses_effective_role_without_duplicates(sharing, database, clock, direct_role, expected_role, inherited):
+    nested = "11" * 16
+    RootService(database, clock).create_root(OWNER, SESSION, root_id=nested, name="Nested", kind="folder")
+    with database.connect() as conn:
+        conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (VAULT, nested))
+    make_share(database, VAULT, FRIEND, "editor")
+    if direct_role is not None:
+        make_share(database, nested, FRIEND, direct_role)
+    people = sharing.people(OWNER, nested).people
+    assert len(people) == 2
+    member, = [p for p in people if p.user_id == FRIEND]
+    assert (member.role, member.inherited) == (expected_role, inherited)
+    owner, = [p for p in people if p.user_id == OWNER]
+    assert owner.role == "owner" and owner.inherited is False
+
+
 def test_role_change_remove_and_leave_queue_user_root_kick(sharing, database):
     make_share(database, VAULT, FRIEND, "viewer")
     sharing.set_role(OWNER, SESSION, VAULT, FRIEND, "editor")

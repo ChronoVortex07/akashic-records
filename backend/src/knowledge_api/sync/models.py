@@ -60,6 +60,7 @@ class Person:
     display_name: str
     role: VaultRole
     email: str | None
+    inherited: bool = False
 
 
 @dataclass(frozen=True)

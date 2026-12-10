@@ -17,6 +17,7 @@ from .errors import ApiError, ErrorCode
 from .guards import device_session
 from .schemas import (
     AcceptInvitationResponse,
+    ErrorEnvelope,
     Invitation,
     InvitationsResponse,
     InviteRequest,
@@ -29,6 +30,7 @@ from .sync.policy import NotVisible
 
 _INVITE = TypeAdapter(InviteRequest)
 _SET_ROLE = TypeAdapter(SetRoleRequest)
+_INHERITED_RESPONSE = {409: {"model": ErrorEnvelope, "description": "Role inherited from a folder above"}}
 
 
 def register_shares_openapi_schemas(document: dict[str, Any]) -> None:
@@ -83,6 +85,7 @@ def build_shares_router(settings: Settings, require_api_version: Callable[[Reque
 
     @router.put(
         "/vaults/{vault_id}/people/{user_id}", response_model=Person, dependencies=authenticated,
+        responses=_INHERITED_RESPONSE,
         openapi_extra=_request_body(SetRoleRequest),
     )
     async def set_role(vault_id: str, user_id: str, request: Request) -> Person:
@@ -90,12 +93,12 @@ def build_shares_router(settings: Settings, require_api_version: Callable[[Reque
         person = await run_in_threadpool(call, request, "set_role", vault_id, user_id, body.role)
         return Person(**asdict(person))
 
-    @router.delete("/vaults/{vault_id}/people/{user_id}", status_code=204, dependencies=authenticated)
+    @router.delete("/vaults/{vault_id}/people/{user_id}", status_code=204, dependencies=authenticated, responses=_INHERITED_RESPONSE)
     def remove(vault_id: str, user_id: str, request: Request) -> Response:
         call(request, "remove", vault_id, user_id)
         return Response(status_code=204)
 
-    @router.post("/vaults/{vault_id}/leave", status_code=204, dependencies=authenticated)
+    @router.post("/vaults/{vault_id}/leave", status_code=204, dependencies=authenticated, responses=_INHERITED_RESPONSE)
     def leave(vault_id: str, request: Request) -> Response:
         call(request, "leave", vault_id)
         return Response(status_code=204)

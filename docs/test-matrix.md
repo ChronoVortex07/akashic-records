@@ -5,6 +5,26 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 2 (2026-12-10): one transactional access diff now drives
+nested-root kicks and account events; People exposes effective inherited roles
+without ancestor metadata. The required RED gate had 24 failing regressions
+(`2377-scripts-test-backend-sh-tests-test-sync-.log`); the restored required
+focused gate passed **747/747** (`2381-scripts-test-backend-sh-tests-test-sync-.log`).
+The affected account-feed and sharing-API suites also passed in the **140/140**
+covering run (`2379-scripts-test-backend-sh-tests-test-sync-.log`). The initial
+API fixture's live-client teardown error was eliminated by reusing the existing
+fake-client fixture. All four isolated mutations below failed and were restored.
+The final full backend gate passed **2,362/2,362** with warnings treated as errors
+(`2386-scripts-test-backend-sh-q.log`). Implementation details are recorded in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-2-report.md`.
+
+| 3R-2a Task 2 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Omit descendants from `capture_access` | `test_role_change_on_the_parent_kicks_nested_roots[False]` | 1 failed, 1 control passed; both nested kicks were missing (`2382-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Bypass the inherited-role floor in `set_role` | `test_inherited_role_cannot_be_lowered_or_removed[viewer]` and `[editor]` | 2 failed, 2 controls passed; lower/equal requests returned 200 instead of 409 (`2383-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Accept removal/leave of an inherited-only person | `test_inherited_role_cannot_be_lowered_or_removed[remove]` and `[leave]` | 2 failed, 2 controls passed; requests returned 204 instead of 409 (`2384-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Append the ancestor's name to an inherited People display name | `test_nested_grantee_learns_nothing_of_the_parent` | 1 failed; People contained the private ancestor name (`2385-scripts-test-backend-sh-tests-test-sync-.log`) |
+
 Milestone 3R-2a Task 1 (2026-12-10): schema 9, nested-root inheritance,
 private parent/lead metadata, mount views and revision-7 discovery are covered by
 the focused backend gate. The initial RED run failed at the absent schema and

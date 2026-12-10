@@ -178,6 +178,7 @@ class Person(_Model):
     display_name: str
     role: Literal["owner", "manager", "editor", "viewer"]
     email: str | None
+    inherited: bool = False
 
 
 class PendingInvitation(_Model):

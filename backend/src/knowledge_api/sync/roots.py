@@ -13,6 +13,7 @@ from knowledge_api.db import Database
 from knowledge_api.errors import ApiError, ErrorCode
 
 from .account_feed import AccountFeedCoordinator
+from .access_change import apply_access_change, capture_access
 from .feed_store import write_event
 from .models import Root, RootKind
 from .names import name_key, validate_name
@@ -277,7 +278,7 @@ class RootService:
             conn.execute("BEGIN IMMEDIATE")
             if vault_role(conn, user_id, root_id) is not VaultRole.OWNER:
                 raise NotVisible()
-            visible_users = self._account_events.visible_users(conn, root_id)
+            before = capture_access(conn, [root_id])
             changed = conn.execute(
                 """UPDATE vaults
                    SET deleted_at = ?, deleted_by_session = ?, purge_after = ?,
@@ -287,7 +288,6 @@ class RootService:
             ).rowcount
             if changed != 1:
                 raise NotVisible()
-            self._enqueue_kicks(conn, root_id, now)
             self._audit.record(
                 conn,
                 action="root.trashed",
@@ -296,8 +296,8 @@ class RootService:
                 target_type="root",
                 target_id=root_id,
             )
-            notifications = self._account_events.append_many(
-                conn, visible_users, "root.removed", root_id
+            notifications = apply_access_change(
+                conn, before, capture_access(conn, [root_id]), now, self._account_events,
             )
         self._account_events.publish_many(notifications)
 
@@ -314,6 +314,7 @@ class RootService:
             ).fetchone()
             if row is None or row["owner_id"] != user_id:
                 raise NotVisible()
+            before = capture_access(conn, [root_id])
             conn.execute(
                 """UPDATE vaults
                    SET deleted_at = NULL, deleted_by_session = NULL,
@@ -321,7 +322,6 @@ class RootService:
                    WHERE id = ?""",
                 (now, root_id),
             )
-            self._enqueue_kicks(conn, root_id, now)
             self._audit.record(
                 conn,
                 action="root.restored",
@@ -330,8 +330,8 @@ class RootService:
                 target_type="root",
                 target_id=root_id,
             )
-            notifications = self._account_events.append_visible(
-                conn, "root.added", root_id
+            notifications = apply_access_change(
+                conn, before, capture_access(conn, [root_id]), now, self._account_events,
             )
         self._account_events.publish_many(notifications)
 
@@ -366,27 +366,3 @@ class RootService:
             raise ValueError("invalid root name")
         if kind not in ("folder", "file"):
             raise ValueError("invalid root kind")
-
-    @staticmethod
-    def _enqueue_kicks(conn: sqlite3.Connection, root_id: str, now: str) -> None:
-        rows = conn.execute(
-            """SELECT user_id FROM (
-                   SELECT owner_id AS user_id, 0 AS sort_order
-                   FROM vaults WHERE id = ?
-                   UNION ALL
-                   SELECT s.user_id, 1 AS sort_order
-                   FROM vault_shares AS s
-                   JOIN users AS u ON u.id = s.user_id
-                   WHERE s.vault_id = ? AND s.status = 'active'
-                     AND u.status = 'active'
-               )
-               WHERE user_id IS NOT NULL
-               ORDER BY sort_order, user_id""",
-            (root_id, root_id),
-        ).fetchall()
-        conn.executemany(
-            """INSERT INTO kick_outbox
-               (kind, target_id, created_at, next_attempt_at)
-               VALUES ('user_root', ?, ?, ?)""",
-            ((f"{row['user_id']}:{root_id}", now, now) for row in rows),
-        )

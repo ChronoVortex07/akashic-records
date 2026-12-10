@@ -103,7 +103,7 @@ def test_people_role_remove_leave_withdraw_and_decline_routes(share_api):
     assert all(p["email"] is None for p in people.json()["people"])
     changed = client.put(f"/v2/vaults/{VAULT}/people/{FRIEND}", headers=owner, json={"role": "manager"})
     assert changed.status_code == 200
-    assert changed.json() == {"user_id": FRIEND, "display_name": "Friend", "role": "manager", "email": "friend@example.com"}
+    assert changed.json() == {"user_id": FRIEND, "display_name": "Friend", "role": "manager", "email": "friend@example.com", "inherited": False}
     assert client.post(f"/v2/vaults/{VAULT}/leave", headers=friend).status_code == 204
     make_share(app.database, VAULT, FRIEND, "editor")
     removed = client.delete(f"/v2/vaults/{VAULT}/people/{FRIEND}", headers=owner)

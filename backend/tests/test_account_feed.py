@@ -293,9 +293,9 @@ def test_role_change_emits_root_updated_with_the_new_role(
 
     owner = account_case.feed.page(OWNER_ID, after=1)
     member = account_case.feed.page(MEMBER_ID, after=0)
-    assert [(event.kind, event.root.role) for event in owner.events] == [
-        ("root.updated", "owner")
-    ]
+    # RootInfo contains no member roster/count: another person's role change
+    # leaves the owner's projection unchanged.
+    assert owner.events == []
     assert [(event.kind, event.root.role) for event in member.events] == [
         ("root.updated", "manager")
     ]

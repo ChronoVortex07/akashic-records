@@ -200,8 +200,15 @@ def sharing_case(database: Database, settings: Settings, clock: FakeClock, tmp_p
 
 @pytest.mark.parametrize("state", STATES)
 @pytest.mark.parametrize("operation", OPERATIONS)
-def test_sharing_matrix(sharing_case: SharingCase, state: str, operation: str):
+@pytest.mark.parametrize("inherited", [False, True], ids=["direct", "ancestor"])
+def test_sharing_matrix(sharing_case: SharingCase, state: str, operation: str, inherited: bool):
     case = sharing_case
+    grant_root = VAULT
+    if inherited:
+        grant_root = "11" * 16
+        case.tree.create_vault(OWNER, OWNER_SESSION, grant_root, "Parent")
+        with case.db.connect() as conn:
+            conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (grant_root, VAULT))
     user, session = (OWNER, OWNER_SESSION) if state == "owner" else (GRANTEE, GRANTEE_SESSION)
     # Fixture content is written while the owner is still active.
     if operation in {"thumbnail_get", "version_thumbnail_get"}:
@@ -210,7 +217,7 @@ def test_sharing_matrix(sharing_case: SharingCase, state: str, operation: str):
         role = state if state in {"viewer", "editor", "manager"} else "editor"
         role = "manager" if state in INACTIVE_OWNER else role
         status = state if state in {"waiting", "declined", "expired", "withdrawn", "removed", "left"} else "active"
-        make_share(case.db, VAULT, user, role, status)
+        make_share(case.db, grant_root, user, role, status)
         if state == "suspended-editor":
             with case.db.connect() as conn:
                 conn.execute("UPDATE users SET status = 'suspended' WHERE id = ?", (user,))

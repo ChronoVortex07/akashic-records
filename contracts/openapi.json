@@ -1353,6 +1353,11 @@
             ],
             "title": "Email"
           },
+          "inherited": {
+            "default": false,
+            "title": "Inherited",
+            "type": "boolean"
+          },
           "role": {
             "enum": [
               "owner",
@@ -7958,6 +7963,16 @@
             },
             "description": "Resource not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Role inherited from a folder above"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -8336,6 +8351,16 @@
             },
             "description": "Resource not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Role inherited from a folder above"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -8474,6 +8499,16 @@
               }
             },
             "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Role inherited from a folder above"
           },
           "413": {
             "content": {
