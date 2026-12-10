@@ -1,9 +1,10 @@
 import { nameKey, newId } from '@akashic-records/sync-shared';
-import { Modal, Setting, type App } from 'obsidian';
+import { Modal, Notice, Setting, type App } from 'obsidian';
 
 import { defaultClock, type Clock } from '../client/connection';
+import { SyncApiError } from './api';
 import type { BindingPlan, BindingProgress } from './binding';
-import type { AcceptInvitationResponse, InvitationsResponse } from './contract';
+import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, ShareRole } from './contract';
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
 import { pathKey } from './paths';
@@ -15,6 +16,7 @@ export interface RootActionEngine {
   rootRecord(rootId: string): RootRecord | null;
   createRootRecord(root: RootInfo, path: string, state?: RootState): RootRecord;
   placementAvailable(path: string, rootId?: string): Promise<boolean>;
+  nodeIdForPath(path: string): Promise<string | null>;
   planRootBinding(record: RootRecord): Promise<BindingPlan>;
   bindRoot(
     record: RootRecord,
@@ -47,7 +49,32 @@ export interface RootActionsApi {
   myInvitations(): Promise<InvitationsResponse>;
   listRoots(): Promise<RootInfo[]>;
   listPlacements(): Promise<Placement[]>;
+  splitRoot(rootId: string, nodeId: string, newRootId: string, intentId: string): Promise<RootInfo>;
+  invite(rootId: string, email: string, role: ShareRole, withRoots?: readonly string[]): Promise<InviteResponse>;
 }
+
+/** The item a Share dialog was opened on; `rel === ''` is a root top. */
+export interface ShareTarget {
+  rootId: string;
+  rel: string;
+  name: string;
+  kind: RootKind;
+}
+
+export interface ShareInvite {
+  email: string;
+  role: ShareRole;
+  withRoots: readonly string[];
+}
+
+interface SplitIntent {
+  nodeId: string;
+  newRootId: string;
+  intentId: string;
+}
+
+/** C8: a busy split is retried after 1, 2, 4, 8… s until this much time has passed. */
+const SPLIT_BUSY_CAP_MS = 120_000;
 
 export interface RootActionChoice {
   id: string;
@@ -98,6 +125,8 @@ export class RootActions {
   private retryPromise: Promise<void> | null = null;
   private readonly placementJobs = new Map<string, PlacementSyncJob>();
   private readonly localJobs = new Map<string, Promise<void>>();
+  /** In-memory claims so every retry of one dialog's split replays the same intent. */
+  private readonly splitIntents = new Map<string, SplitIntent>();
 
   constructor(deps: RootActionsDeps) {
     this.engine = deps.engine;
@@ -173,6 +202,59 @@ export class RootActions {
       claim.cancel();
       if (cleanupError !== undefined) throw cleanupError;
       throw error;
+    }
+  }
+
+  /**
+   * Invites on the target. A sub-item is split into its own root first (same intent on every retry);
+   * returns the root id the dialog now targets.
+   */
+  async shareItem(target: ShareTarget, invite: ShareInvite): Promise<string> {
+    this.checkActive();
+    let rootId = target.rootId;
+    const key = `${target.rootId}\u0000${pathKey(target.rel)}`;
+    if (target.rel !== '') {
+      const root = this.requiredRoot(target.rootId);
+      if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
+      let intent = this.splitIntents.get(key);
+      if (intent === undefined) {
+        const path = root.path === '' ? target.rel : `${root.path}/${target.rel}`;
+        const nodeId = await this.engine.nodeIdForPath(path);
+        this.checkActive();
+        if (nodeId === null) throw new Error('Item is not synced yet');
+        intent = { nodeId, newRootId: newId(), intentId: newId() };
+        this.splitIntents.set(key, intent);
+      }
+      try {
+        rootId = (await this.splitWithRetry(target, intent)).id;
+      } catch (error) {
+        if (!(error instanceof SyncApiError) || error.kind !== 'split_busy') this.splitIntents.delete(key);
+        throw error;
+      }
+    }
+    this.checkActive();
+    await this.api.invite(rootId, invite.email, invite.role, invite.withRoots);
+    this.splitIntents.delete(key);
+    return rootId;
+  }
+
+  private async splitWithRetry(target: ShareTarget, intent: SplitIntent): Promise<RootInfo> {
+    const started = this.clock.monotonic();
+    let delay = 1_000;
+    for (;;) {
+      try {
+        return await this.api.splitRoot(target.rootId, intent.nodeId, intent.newRootId, intent.intentId);
+      } catch (error) {
+        if (!(error instanceof SyncApiError) || error.kind !== 'split_busy') throw error;
+        const remaining = SPLIT_BUSY_CAP_MS - (this.clock.monotonic() - started);
+        if (remaining <= 0) {
+          new Notice(`Could not share ‘${target.name}’ yet. Try again in a moment.`);
+          throw error;
+        }
+        await new Promise<void>((resolve) => { this.clock.setTimeout(resolve, Math.min(delay, remaining)); });
+        this.checkActive();
+        delay *= 2;
+      }
     }
   }
 

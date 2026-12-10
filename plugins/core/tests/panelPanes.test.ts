@@ -65,7 +65,7 @@ async function openPanel(stored = new Map<string, unknown>()) {
     uiState: state,
     activeFilePath: () => 'Physics/Lecture.md',
     pendingSetup: () => null,
-    openShareModalForRoot: vi.fn(),
+    openShareTarget: vi.fn(),
   } as unknown as AkashicPanelHost;
   const panel = new AkashicPanel(realDomOwner({}) as never, host);
   const root = panel.contentEl as unknown as HTMLElement;

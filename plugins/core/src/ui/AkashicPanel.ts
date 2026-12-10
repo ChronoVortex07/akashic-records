@@ -2,6 +2,7 @@ import { ItemView, Menu, Notice, setIcon, type App, type WorkspaceLeaf } from 'o
 
 import type { CoreSettings } from '../settings';
 import type { Person, ShareRole } from '../sync/contract';
+import type { ShareTarget } from '../sync/rootActions';
 import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
 import { formatBytes, ownersFirst, roleLabel, withArticle } from './format';
@@ -36,7 +37,7 @@ export interface AkashicPanelHost {
   declineInvitation(id: string): Promise<void>;
   checkInvitations(): Promise<void>;
   activeFilePath(): string | null;
-  openShareModalForRoot(rootId: string): void;
+  openShareTarget(target: ShareTarget): void;
   changePersonRole(
     rootId: string,
     userId: string,
@@ -361,7 +362,7 @@ export class AkashicPanel extends ItemView {
   private refreshPane(id: PanelSectionId, activeRoot: RootView | undefined): void {
     const pane = this.panes.get(id);
     if (pane === undefined) return;
-    pane.context.setText(id === 'people' && activeRoot !== undefined ? `· ${activeRoot.name}` : '');
+    pane.context.setText(id === 'people' && activeRoot !== undefined ? `· ${this.openItemName(activeRoot)}` : '');
     pane.count.setText(this.sectionCount(id, this.openSections.has(id)));
     // Emptying a scrolled container clamps its scrollTop to 0 in a browser; put it back after the refill.
     const scrollTop = pane.body.scrollTop;
@@ -495,13 +496,18 @@ export class AkashicPanel extends ItemView {
     for (const person of ownersFirst(this.people)) {
       const canManage = activeRoot !== undefined && canShare(activeRoot)
         && person.role !== 'owner' && account.kind === 'signed-in'
-        && person.userId !== account.userId;
+        && person.userId !== account.userId && !person.inherited;
       const line = canManage
         ? keyed(section.createEl('button', { cls: 'akashic-panel-person' }), `person:${person.userId}`)
         : section.createDiv({ cls: 'akashic-panel-person' });
       if (canManage) (line as HTMLButtonElement).disabled = this.personAccessBusy;
       line.createSpan({ cls: 'akashic-panel-avatar', text: initial(person.displayName) });
       line.createSpan({ text: person.displayName });
+      if (person.inherited) {
+        const lock = line.createSpan({ cls: 'akashic-panel-lock' });
+        lock.setAttribute('aria-label', 'Access from a folder above');
+        setIcon(lock, 'lock');
+      }
       line.createSpan({ cls: 'akashic-panel-value', text: person.role });
       if (canManage) {
         line.addEventListener('click', (event) => {
@@ -515,8 +521,32 @@ export class AkashicPanel extends ItemView {
       const icon = share.createSpan({ cls: 'akashic-panel-share-icon' });
       setIcon(icon, 'share');
       share.createSpan({ text: 'Share' });
-      share.addEventListener('click', () => this.host.openShareModalForRoot(activeRoot.rootId));
+      share.addEventListener('click', () => {
+        const target = this.shareTarget(activeRoot);
+        if (target !== null) this.host.openShareTarget(target);
+      });
     }
+  }
+
+  /** The open file relative to its root; the root's own name when the file is the root top. */
+  private openItem(root: RootView): { rel: string; name: string } | null {
+    const path = this.host.activeFilePath();
+    if (path === null) return null;
+    const rel = path === root.path ? '' : root.path === '' ? path : path.startsWith(`${root.path}/`)
+      ? path.slice(root.path.length + 1) : null;
+    if (rel === null) return null;
+    const base = fileName(path);
+    return { rel, name: base.toLocaleLowerCase().endsWith('.md') ? base.slice(0, -3) : base };
+  }
+
+  private openItemName(root: RootView): string {
+    return this.openItem(root)?.name ?? root.name;
+  }
+
+  private shareTarget(root: RootView): ShareTarget | null {
+    const item = this.openItem(root);
+    return item === null ? null
+      : { rootId: root.rootId, rel: item.rel, name: item.name, kind: item.rel === '' ? root.kind : 'file' };
   }
 
   private openPersonMenu(event: MouseEvent, rootId: string, person: Person): void {

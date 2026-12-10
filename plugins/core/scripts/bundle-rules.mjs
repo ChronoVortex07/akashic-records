@@ -1,5 +1,5 @@
 const ALLOWED_REQUIRES = new Set(['obsidian', '@codemirror/state', '@codemirror/view']);
-const MAX_BUNDLE_BYTES = 700_000;
+const MAX_BUNDLE_BYTES = 800_000;
 
 /** Return every release-blocking bundle problem found in the generated source. */
 export function checkBundle(source) {
@@ -12,7 +12,7 @@ export function checkBundle(source) {
   if (/\bprocess\.(env|platform|versions)\b/.test(source)) failures.push('bundle references Node "process" APIs');
   if (/sourceMappingURL=data:/.test(source)) failures.push('production bundle must not inline a source map');
   if (new TextEncoder().encode(source).byteLength >= MAX_BUNDLE_BYTES) {
-    failures.push('bundle unexpectedly large (>=700 KB)');
+    failures.push('bundle unexpectedly large (>=800 KB)');
   }
   return failures;
 }

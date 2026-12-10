@@ -12,9 +12,13 @@ import { BASE, deferred, flush } from './helpers';
 
 const VAULT_ID = '1'.repeat(32);
 const USER_ID = '2'.repeat(32);
+const NESTED_ID = '7'.repeat(32);
+type ShareItemFn = NonNullable<ConstructorParameters<typeof ShareModal>[7]>;
 
 type ShareApiStub = Pick<SyncApi, 'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'>;
 type PeopleViewStub = Awaited<ReturnType<SyncApi['people']>>;
+const folderTarget = (name: string, rel = '', kind: 'folder' | 'file' = 'folder') =>
+  ({ rootId: VAULT_ID, rel, name, kind });
 type InputEl = FakeEl & { value: string; input(): void };
 type StubMenuItem = {
   title: string;
@@ -129,8 +133,7 @@ describe('share modal', () => {
     const modal = new ShareModal(
       {} as App,
       api,
-      VAULT_ID,
-      'Research',
+      folderTarget('Research'),
       generation,
       (context) => context.rootId === VAULT_ID && context.generation === generation,
     );
@@ -151,6 +154,131 @@ describe('share modal', () => {
 
     expect(api.people).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
     expect(textOf(modal)).not.toContain('Alex');
+  });
+
+  it('Share title names the clicked item', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    for (const [name, rel, kind] of [
+      ['Lecture 2', 'Labs/Lecture 2.md', 'file'], ['photo.png', 'Labs/photo.png', 'file'], ['Labs', 'Labs', 'folder'],
+    ] as const) {
+      const modal = new ShareModal({} as App, api, folderTarget(name, rel, kind));
+      modal.open();
+      await flush();
+      expect((modal.titleEl as unknown as FakeEl).textContent).toBe(`Share “${name}”`);
+    }
+  });
+
+  it('opening Share does not split', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const shareItem = vi.fn(async () => NESTED_ID);
+    const modal = new ShareModal({} as App, api, folderTarget('Labs', 'Labs'), 0, () => true, () => undefined, null, shareItem);
+    modal.open();
+    await flush();
+    expect(shareItem).not.toHaveBeenCalled();
+    expect(api.people).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
+  });
+
+  it('first invite on a sub-item splits once then invites', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const shareItem = vi.fn(async () => NESTED_ID);
+    const modal = new ShareModal({} as App, api, folderTarget('Labs', 'Labs'), 0, () => true, () => undefined, null, shareItem);
+    modal.open();
+    await flush();
+    const invite = async (address: string) => {
+      const email = elementWithClass(modal, 'akashic-share-email') as InputEl;
+      email.value = address;
+      email.input();
+      buttonWithText(modal, 'Invite').click();
+      await flush();
+    };
+    await invite('sam@example.com');
+    expect(shareItem).toHaveBeenLastCalledWith(
+      { rootId: VAULT_ID, rel: 'Labs', name: 'Labs', kind: 'folder' },
+      { email: 'sam@example.com', role: 'editor', withRoots: [] },
+    );
+    expect(api.people).toHaveBeenLastCalledWith(NESTED_ID);
+    await invite('kim@example.com');
+    expect(shareItem).toHaveBeenLastCalledWith(
+      { rootId: NESTED_ID, rel: '', name: 'Labs', kind: 'folder' },
+      { email: 'kim@example.com', role: 'editor', withRoots: [] },
+    );
+  });
+
+  it('a failed first invite keeps targeting the sub-item so a retry replays the same split', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const shareItem = vi.fn<ShareItemFn>()
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue(NESTED_ID);
+    const modal = new ShareModal({} as App, api, folderTarget('Labs', 'Labs'), 0, () => true, () => undefined, null, shareItem);
+    modal.open();
+    await flush();
+    const email = elementWithClass(modal, 'akashic-share-email') as InputEl;
+    email.value = 'sam@example.com';
+    email.input();
+    buttonWithText(modal, 'Invite').click();
+    await flush();
+    expect(textOf(modal)).toContain('The sharing change could not be saved. Try again.');
+    buttonWithText(modal, 'Invite').click();
+    await flush();
+    expect(shareItem.mock.calls.map(([item]) => [item.rootId, item.rel])).toEqual([[VAULT_ID, 'Labs'], [VAULT_ID, 'Labs']]);
+  });
+
+  it('inherited person offers only higher roles and no Remove', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com', inherited: true };
+    const kim = { userId: '4'.repeat(32), displayName: 'Kim', role: 'manager' as const, email: 'kim@example.com', inherited: true };
+    const lee = { userId: '5'.repeat(32), displayName: 'Lee', role: 'editor' as const, email: 'lee@example.com', inherited: false };
+    const api = {
+      people: vi.fn(async () => ({ people: [sam, kim, lee], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(async () => undefined), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, folderTarget('Labs'));
+    modal.open();
+    await flush();
+    const roleButton = (name: string) => descendants(rowWithText(modal, name))
+      .find((element) => hasClass(element, 'akashic-share-role'));
+    const lock = (name: string) => descendants(rowWithText(modal, name))
+      .find((element) => hasClass(element, 'akashic-share-lock'));
+    expect(lock('Sam')?.attributes['aria-label']).toBe('Access from a folder above');
+    expect(lock('Sam')?.textContent).toBe('');
+    expect(lock('Lee')).toBeUndefined();
+    roleButton('Sam')?.click();
+    expect(shownMenu().items.map(({ title }) => title)).toEqual(['Manager']);
+    menuItem('Manager').callback?.();
+    await flush();
+    expect(api.setRole).toHaveBeenCalledExactlyOnceWith(VAULT_ID, sam.userId, 'manager');
+    // Already at the top: nothing to offer, so no menu at all.
+    expect(roleButton('Kim')).toBeUndefined();
+    expect(rowWithText(modal, 'Kim').textContent).toContain('Manager');
+    // A direct person keeps the full menu with Remove.
+    roleButton('Lee')?.click();
+    expect(shownMenu().items.map(({ title }) => title)).toEqual(['Viewer', 'Editor', 'Manager', 'Remove access']);
+  });
+
+  it('before the split everyone listed is inherited and the folder above keeps its invitations', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com', inherited: false };
+    const api = {
+      people: vi.fn(async () => ({
+        people: [sam],
+        invitations: [{ id: '6'.repeat(32), email: 'wait@example.com', role: 'viewer' as const, status: 'waiting' as const, createdAt: '' }],
+      })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, folderTarget('Labs', 'Labs'));
+    modal.open();
+    await flush();
+    expect(descendants(rowWithText(modal, 'Sam')).some((element) => hasClass(element, 'akashic-share-lock'))).toBe(true);
+    expect(textOf(modal)).not.toContain('wait@example.com');
   });
 
   it('renders people with access in the compact layout', async () => {
@@ -174,7 +302,7 @@ describe('share modal', () => {
       invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
     } as unknown as ShareApiStub;
     const modal = new ShareModal(
-      {} as App, api, VAULT_ID, 'Research', 0, () => true, () => undefined, USER_ID,
+      {} as App, api, folderTarget('Research'), 0, () => true, () => undefined, USER_ID,
     );
 
     modal.open();
@@ -204,7 +332,7 @@ describe('share modal', () => {
       people: vi.fn(async () => ({ people: [], invitations: [] })),
       invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
     } as unknown as ShareApiStub;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
 
     modal.open();
     await flush();
@@ -228,7 +356,7 @@ describe('share modal', () => {
       people: vi.fn(async () => ({ people: [], invitations })),
       invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
     } as unknown as ShareApiStub;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
 
     modal.open();
     await flush();
@@ -258,7 +386,7 @@ describe('share modal', () => {
       invite: vi.fn(async () => ({})),
       withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
     } as unknown as ShareApiStub;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
 
     modal.open();
     await flush();
@@ -272,7 +400,7 @@ describe('share modal', () => {
     buttonWithText(modal, 'Invite').click();
     await flush();
 
-    expect(api.invite).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 'friend@example.com', 'manager');
+    expect(api.invite).toHaveBeenCalledExactlyOnceWith(VAULT_ID, 'friend@example.com', 'manager', []);
     expect(noticeMessages()).toEqual(['Invitation sent.']);
     expect((elementWithClass(modal, 'akashic-share-email') as InputEl).value).toBe('');
   });
@@ -285,7 +413,7 @@ describe('share modal', () => {
       setRole: vi.fn(async () => undefined), removePerson: vi.fn(),
     } as unknown as ShareApiStub;
     const changed = vi.fn();
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research', 6, () => true, changed);
+    const modal = new ShareModal({} as App, api, folderTarget('Research'), 6, () => true, changed);
 
     modal.open();
     await flush();
@@ -315,7 +443,7 @@ describe('share modal', () => {
       invite: vi.fn(), withdrawInvitation: vi.fn(),
       setRole: vi.fn(async () => undefined), removePerson: vi.fn(),
     } as unknown as ShareApiStub;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
 
     modal.open();
     await flush();
@@ -345,7 +473,7 @@ describe('share modal', () => {
       removePerson: vi.fn(async () => { people = []; }),
     } as unknown as ShareApiStub;
     const changed = vi.fn();
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research', 7, () => true, changed);
+    const modal = new ShareModal({} as App, api, folderTarget('Research'), 7, () => true, changed);
 
     modal.open();
     await flush();
@@ -370,7 +498,7 @@ describe('share modal', () => {
       invite: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
       withdrawInvitation: vi.fn(async () => { invitations = []; }),
     } as unknown as ShareApiStub;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
 
     modal.open();
     await flush();
@@ -401,7 +529,7 @@ describe('share modal', () => {
       people, invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(),
       removePerson: vi.fn(() => remove.promise),
     } as unknown as ShareApiStub;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
 
     modal.open();
     await flush();
@@ -431,7 +559,7 @@ describe('share modal', () => {
       invite: vi.fn(), withdrawInvitation: vi.fn(), removePerson: vi.fn(),
       setRole: vi.fn(async () => { throw new Error('refused'); }),
     } as unknown as ShareApiStub;
-    const modal = new ShareModal({} as App, api, VAULT_ID, 'Research');
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
 
     modal.open();
     await flush();
@@ -455,7 +583,7 @@ describe('share modal', () => {
     } as unknown as ShareApiStub;
     let contextCurrent = true;
     const modal = new ShareModal(
-      {} as App, api, VAULT_ID, 'Research', 2, () => contextCurrent,
+      {} as App, api, folderTarget('Research'), 2, () => contextCurrent,
     );
 
     modal.open();

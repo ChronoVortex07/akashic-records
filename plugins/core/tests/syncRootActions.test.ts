@@ -1,5 +1,5 @@
 import { IDBFactory } from 'fake-indexeddb';
-import type { App } from 'obsidian';
+import { Notice, type App } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BindingPlan } from '../src/sync/binding';
@@ -9,6 +9,7 @@ import type { RootFeed } from '../src/sync/feed';
 import { DocManager } from '../src/sync/docs';
 import { sha256Bytes } from '../src/sync/hash';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
+import { SyncApiError } from '../src/sync/api';
 import { RootActions, type RootActionEngine, type RootActionPrompt } from '../src/sync/rootActions';
 import { openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
 import type { RootInfo } from '../src/sync/rootsContract';
@@ -16,17 +17,102 @@ import { openLocalStore, type Binding, type FileState, type LocalNode } from '..
 import { NOOP_FILE_HOOKS, TreeSync } from '../src/sync/tree';
 import { AddRootsModal } from '../src/ui/AddRootsModal';
 import { MemoryVault } from './memoryVault';
-import { deferred, FakeClock } from './helpers';
+import { deferred, FakeClock, flush } from './helpers';
 import { FakeEl } from './stubs/obsidian';
 
 const ROOT = '11111111111111111111111111111111';
 const OTHER = '22222222222222222222222222222222';
 const INVITE = '33333333333333333333333333333333';
+const LABS_NODE = '44444444444444444444444444444444';
 const EMPTY_PLAN: BindingPlan = {
   identical: [], differ: [], localOnly: [], serverOnly: [], notSynced: [], attachments: 0, reservedLocalPaths: [],
 };
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe('RootActions share item', () => {
+  const target = { rootId: ROOT, rel: 'Labs', name: 'Labs', kind: 'folder' as const };
+  const invite = { email: 'sam@example.com', role: 'editor' as const, withRoots: [] as string[] };
+
+  it('first invite on a sub-item splits once then invites', async () => {
+    const f = setup();
+    const nested = await f.actions.shareItem(target, invite);
+    expect(f.api.splitRoot).toHaveBeenCalledExactlyOnceWith(ROOT, LABS_NODE, expect.stringMatching(/^[0-9a-f]{32}$/),
+      expect.stringMatching(/^[0-9a-f]{32}$/));
+    const newRootId = vi.mocked(f.api.splitRoot).mock.calls[0]![2];
+    expect(nested).toBe(newRootId);
+    expect(f.api.invite).toHaveBeenCalledExactlyOnceWith(newRootId, 'sam@example.com', 'editor', []);
+    // The dialog now targets the nested root top: no further split.
+    await f.actions.shareItem({ ...target, rootId: nested, rel: '' }, invite);
+    expect(f.api.splitRoot).toHaveBeenCalledTimes(1);
+    expect(f.api.invite).toHaveBeenLastCalledWith(newRootId, 'sam@example.com', 'editor', []);
+  });
+
+  it('a root top is invited directly without a split', async () => {
+    const f = setup();
+    expect(await f.actions.shareItem({ ...target, rel: '' }, invite)).toBe(ROOT);
+    expect(f.api.splitRoot).not.toHaveBeenCalled();
+    expect(f.api.invite).toHaveBeenCalledExactlyOnceWith(ROOT, 'sam@example.com', 'editor', []);
+  });
+
+  it('a retried split replays the same intent', async () => {
+    const f = setup();
+    vi.mocked(f.api.invite).mockRejectedValueOnce(new SyncApiError('network', 'offline'));
+    await expect(f.actions.shareItem(target, invite)).rejects.toThrow('offline');
+    f.engine.nodeIdForPath.mockResolvedValue(null); // the path now resolves into the nested root
+    await f.actions.shareItem(target, invite);
+    const [first, second] = vi.mocked(f.api.splitRoot).mock.calls;
+    expect(second).toEqual(first);
+    expect(f.api.invite).toHaveBeenCalledTimes(2);
+  });
+
+  it('split busy retries then one notice', async () => {
+    const clock = new FakeClock();
+    const f = setup(record(), undefined, clock);
+    (Notice as unknown as { messages: string[] }).messages.length = 0;
+    vi.mocked(f.api.splitRoot).mockRejectedValue(new SyncApiError('split_busy', 'busy'));
+    let failure: unknown = null;
+    const run = f.actions.shareItem(target, invite).catch((error: unknown) => { failure = error; });
+    await flush();
+    expect(f.api.splitRoot).toHaveBeenCalledTimes(1);
+    for (const delay of [1, 2, 4, 8, 16, 32]) {
+      clock.advance(delay * 1_000 - 1);
+      await flush();
+      const before = vi.mocked(f.api.splitRoot).mock.calls.length;
+      clock.advance(1);
+      await flush();
+      expect(vi.mocked(f.api.splitRoot).mock.calls.length).toBe(before + 1);
+    }
+    expect(failure).toBeNull();
+    clock.advance(57_000);
+    await flush();
+    await run;
+    expect(failure).toBeInstanceOf(SyncApiError);
+    expect(f.api.splitRoot).toHaveBeenCalledTimes(8);
+    expect(f.api.invite).not.toHaveBeenCalled();
+    expect((Notice as unknown as { messages: string[] }).messages)
+      .toEqual(['Could not share ‘Labs’ yet. Try again in a moment.']);
+    // Every attempt carried the same intent.
+    expect(new Set(vi.mocked(f.api.splitRoot).mock.calls.map((call) => call.join()))).toHaveProperty('size', 1);
+  });
+
+  it('too_deep is not retried and forgets the intent', async () => {
+    const f = setup();
+    vi.mocked(f.api.splitRoot).mockRejectedValueOnce(new SyncApiError('too_deep', 'deep'));
+    await expect(f.actions.shareItem(target, invite)).rejects.toThrow('deep');
+    expect(f.api.splitRoot).toHaveBeenCalledTimes(1);
+    await f.actions.shareItem(target, invite);
+    const [first, second] = vi.mocked(f.api.splitRoot).mock.calls;
+    expect(second![2]).not.toBe(first![2]);
+  });
+
+  it('a viewer or editor cannot share an item', async () => {
+    const f = setup({ ...record(), role: 'editor' });
+    await expect(f.actions.shareItem(target, invite)).rejects.toThrow('Sharing requires');
+    expect(f.api.splitRoot).not.toHaveBeenCalled();
+    expect(f.api.invite).not.toHaveBeenCalled();
+  });
+});
 
 describe('RootActions', () => {
   it('make Akashic again imports into the same root', async () => {
@@ -1102,7 +1188,7 @@ describe('RootActions', () => {
   });
 });
 
-function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
+function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clock?: FakeClock) {
   const roots = [selected, record(OTHER, 'Other')];
   const localItems = new Map<string, string[]>();
   const order: string[] = [];
@@ -1163,6 +1249,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
       storeName: `akashic-records-sync:test:${info.id}`, path, state,
     })),
     placementAvailable: vi.fn(async () => true),
+    nodeIdForPath: vi.fn(async (path: string) => path === 'Projects/Labs' ? LABS_NODE : null),
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
@@ -1210,10 +1297,15 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
       fromName: 'Alex', role: 'editor' as const, createdAt: '', companions: [] }] })),
     listRoots: vi.fn(async (): Promise<RootInfo[]> => []),
     listPlacements: vi.fn(async () => []),
+    splitRoot: vi.fn(async (_rootId: string, _nodeId: string, newRootId: string): Promise<RootInfo> => rootInfo('Labs', newRootId)),
+    invite: vi.fn(async () => ({}) as never),
   };
   const prompt = vi.fn<RootActionPrompt>(async () => null);
   const coordinator = new RootActionCoordinator();
-  const actions = new RootActions({ engine: engine as RootActionEngine, registry, api, prompt, coordinator });
+  const actions = new RootActions({
+    engine: engine as RootActionEngine, registry, api, prompt, coordinator,
+    ...(clock === undefined ? {} : { clock }),
+  });
   return { actions, engine, registry, api, prompt, coordinator, order };
 }
 
@@ -1393,7 +1485,7 @@ async function realStopFixture(forLocal = false) {
     createRoot: vi.fn(), putPlacement: vi.fn(async () => undefined), renameRoot: vi.fn(),
     trashRoot: vi.fn(), leave: vi.fn(), acceptInvitation: vi.fn(),
     myInvitations: vi.fn(async () => ({ invitations: [] })),
-    listRoots: vi.fn(async () => []), listPlacements: vi.fn(async () => []),
+    listRoots: vi.fn(async () => []), listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(),
   };
   const prompt = vi.fn<RootActionPrompt>(async () => 'stop');
   const actions = new RootActions({

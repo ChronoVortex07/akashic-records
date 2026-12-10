@@ -32,7 +32,7 @@ import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
 import { InvitationPoller } from './sync/invitations';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
-import { RootActions, createRootActionPrompt } from './sync/rootActions';
+import { RootActions, createRootActionPrompt, type ShareTarget } from './sync/rootActions';
 import { RootActionCoordinator } from './sync/rootActionCoordinator';
 import type { RootInfo, RootKind } from './sync/rootsContract';
 import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
@@ -610,20 +610,32 @@ export default class AkashicRecordsPlugin extends Plugin {
     const record = this.syncEngine?.rootRecord(rootId);
     const binding = this.syncBinding?.vaultId === rootId ? this.syncBinding : null;
     const name = record?.name ?? binding?.vaultName;
+    if (name === undefined) return;
+    this.openShareTarget({ rootId, rel: '', name, kind: record?.kind ?? 'folder' }, generation);
+  }
+
+  openShareTarget(target: ShareTarget, generation = this.syncGeneration): void {
+    const { rootId } = target;
     if (
-      !this.rootContextCurrent(rootId, generation) || name === undefined
+      !this.rootContextCurrent(rootId, generation)
       || !this.canShareRoot(rootId)
       || this.sessions.getState().kind !== 'signed_in' || this.activeShareModal !== null
     ) return;
     const modal = new ShareModal(
       this.app,
       this.createSyncApi(),
-      rootId,
-      name,
+      target,
       generation,
       (context) => this.rootContextCurrent(context.rootId, context.generation),
       (changedRootId, changedGeneration) => this.uiState.peopleChanged(changedRootId, changedGeneration),
       this.uiState.account.kind === 'signed-in' ? this.uiState.account.userId : null,
+      async (item, invite) => {
+        const actions = this.currentRootActions();
+        if (actions === null || !this.rootContextCurrent(rootId, generation)) {
+          throw new Error('Akashic account changed');
+        }
+        return actions.shareItem(item, invite);
+      },
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;
@@ -667,7 +679,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       stopSyncing: (rootId, generation) => this.stopSyncingFromMenu(rootId, generation),
       makeLocal: (rootId, rel, generation) => this.makeLocalFromMenu(rootId, rel, generation),
       includeLocal: (rootId, rel, generation) => this.includeLocalFromMenu(rootId, rel, generation),
-      share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
+      share: (target, generation) => this.openShareTarget(target, generation),
       history: (rootId, nodeId, mode, generation) =>
         this.openHistoryModal(rootId, nodeId, mode, generation),
       showTransfers: () => { void this.activateView(); },
@@ -695,6 +707,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       rel,
       role: record.role,
       generation,
+      ...(record.mount === undefined ? {} : { mounted: true }),
     };
   }
 

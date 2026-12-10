@@ -50,7 +50,7 @@ describe('rebuilt UI toggle focus', () => {
       signIn: vi.fn(), openSignInCodeModal: vi.fn(), openSettings: vi.fn(),
       pauseTransfers: vi.fn(), resumeTransfers: vi.fn(), acceptInvitation: vi.fn(),
       declineInvitation: vi.fn(), checkInvitations: vi.fn(), activeFilePath: () => null,
-      openShareModalForRoot: vi.fn(), changePersonRole: vi.fn(), removePerson: vi.fn(),
+      openShareTarget: vi.fn(), changePersonRole: vi.fn(), removePerson: vi.fn(),
       openDevicesModal: vi.fn(), signOut: vi.fn(), listRoots: vi.fn(), addRoots: vi.fn(),
       autoAdd: vi.fn(), setAutoAdd: vi.fn(), listDeletedRoots: vi.fn(),
       restoreDeletedRoot: vi.fn(), pendingSetup: () => null, resumeSyncSetup: vi.fn(),
@@ -91,8 +91,7 @@ describe('rebuilt UI toggle focus', () => {
     const modal = new ShareModal(
       realDomOwner({}) as unknown as App,
       api as never,
-      'a'.repeat(32),
-      'Physics',
+      { rootId: 'a'.repeat(32), rel: '', name: 'Physics', kind: 'folder' },
     );
     const root = modal.contentEl as unknown as HTMLElement;
     document.body.append(root);

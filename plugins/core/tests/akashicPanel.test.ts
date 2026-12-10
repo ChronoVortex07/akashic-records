@@ -61,8 +61,10 @@ class TestUiState implements AkashicUiStateReader {
     return Promise.resolve(this.people.get(rootId) ?? []);
   }
 
-  rootIdForPath(_path: string): string | null {
-    return this.activeRoot;
+  pathRoots = new Map<string, string>();
+
+  rootIdForPath(path: string): string | null {
+    return this.pathRoots.get(path) ?? this.activeRoot;
   }
 
   isLocalItem(_path: string): boolean {
@@ -122,7 +124,7 @@ function setup(state = new TestUiState(), storage = new Map<string, unknown>()) 
     declineInvitation: vi.fn(async () => undefined),
     checkInvitations: vi.fn(async () => undefined),
     activeFilePath: vi.fn(() => 'Physics 2026/Lecture 2.md'),
-    openShareModalForRoot: vi.fn(),
+    openShareTarget: vi.fn(),
     changePersonRole: vi.fn(async () => undefined),
     removePerson: vi.fn(async () => undefined),
     openDevicesModal: vi.fn(),
@@ -411,7 +413,7 @@ describe('Akashic panel', () => {
     await panel.onOpen();
 
     const people = sectionToggle(rootEl, 'People');
-    expect(people.textContent).toBe('People · Physics 2026');
+    expect(people.textContent).toBe('People · Lecture 2');
     expect(withClass(people, 'akashic-panel-count').map(({ text }) => text)).toEqual(['']);
   });
 
@@ -760,6 +762,59 @@ describe('Akashic panel', () => {
     ]);
     expect(peopleFor).toHaveBeenCalledTimes(2);
     expect(personRow(rootEl, 'Sam').textContent).toContain('editor');
+  });
+
+  it('panel People follows the open file and Share opens it', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    const nested = { ...root(ROOT_B, 'Labs'), path: 'Physics 2026/Labs' };
+    state.roots = [root(), nested];
+    state.pathRoots.set('Physics 2026/Labs/Bench.md', ROOT_B);
+    state.pathRoots.set('Physics 2026/Labs/photo.png', ROOT_B);
+    state.pathRoots.set('Physics 2026/Labs', ROOT_B);
+    const person = (id: string, displayName: string, inherited: boolean) =>
+      ({ userId: id, displayName, role: 'editor' as const, email: null, inherited });
+    state.people.set(ROOT_A, [person('4'.repeat(32), 'Ana', false)]);
+    state.people.set(ROOT_B, [person('5'.repeat(32), 'Ben', false), person('6'.repeat(32), 'Cy', true)]);
+    const { panel, root: rootEl, host } = setup(state);
+    await panel.onOpen();
+    await flush();
+    expect(sectionToggle(rootEl, 'People').textContent).toMatch(/^People · Lecture 2( \d+)?$/);
+    expect(personRow(rootEl, 'Ana')).toBeDefined();
+    button(rootEl, 'Share').click();
+    expect(host.openShareTarget).toHaveBeenLastCalledWith(
+      { rootId: ROOT_A, rel: 'Lecture 2.md', name: 'Lecture 2', kind: 'file' },
+    );
+
+    vi.mocked(host.activeFilePath).mockReturnValue('Physics 2026/Labs/Bench.md');
+    state.emit();
+    await flush();
+    expect(sectionToggle(rootEl, 'People').textContent).toMatch(/^People · Bench( \d+)?$/);
+    expect(rootEl.textContent).toContain('Ben');
+    expect(rootEl.textContent).not.toContain('Ana');
+    const lock = descendants(personRow(rootEl, 'Cy')).find((el) => hasClass(el, 'akashic-panel-lock'));
+    expect(lock?.attributes['aria-label']).toBe('Access from a folder above');
+    button(rootEl, 'Share').click();
+    expect(host.openShareTarget).toHaveBeenLastCalledWith(
+      { rootId: ROOT_B, rel: 'Bench.md', name: 'Bench', kind: 'file' },
+    );
+
+    vi.mocked(host.activeFilePath).mockReturnValue('Physics 2026/Labs/photo.png');
+    state.emit();
+    await flush();
+    expect(sectionToggle(rootEl, 'People').textContent).toMatch(/^People · photo\.png( \d+)?$/);
+  });
+
+  it('viewers and editors see no Share in the panel', async () => {
+    for (const role of ['viewer', 'editor'] as const) {
+      const state = new TestUiState();
+      signedIn(state);
+      state.roots = [{ ...root(), role }];
+      const { panel, root: rootEl } = setup(state);
+      await panel.onOpen();
+      await flush();
+      expect(descendants(rootEl).some((el) => el.tagName === 'button' && el.textContent === 'Share')).toBe(false);
+    }
   });
 
   it('Share is an accent button', async () => {

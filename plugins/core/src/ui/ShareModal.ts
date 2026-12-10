@@ -1,6 +1,7 @@
 import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
+import type { ShareInvite, ShareTarget } from '../sync/rootActions';
 import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
 import { ownersFirst, roleLabel, withArticle } from './format';
 
@@ -10,6 +11,8 @@ type ShareApi = Pick<
 >;
 
 const SHARE_ROLES: readonly ShareRole[] = ['viewer', 'editor', 'manager'];
+
+export type ShareItem = (target: ShareTarget, invite: ShareInvite) => Promise<string>;
 
 export class ShareModal extends Modal {
   private active = false;
@@ -22,19 +25,27 @@ export class ShareModal extends Modal {
   private declinedExpanded = false;
   private declinedFocusPending = false;
   private readonly context: { rootId: string; generation: number };
+  /** The root whose people are shown; becomes the nested root once the first invite splits the item. */
+  private rootId: string;
+  private rel: string;
 
   constructor(
     app: App,
     private readonly api: ShareApi,
-    rootId: string,
-    private readonly rootName: string,
+    private readonly target: ShareTarget,
     generation = 0,
     private readonly isContextCurrent: (context: { rootId: string; generation: number }) => boolean = () => true,
     private readonly onPeopleChanged: (rootId: string, generation: number) => void = () => undefined,
     private readonly currentUserId: string | null = null,
+    private readonly shareItem: ShareItem = async (item, invite) => {
+      await api.invite(item.rootId, invite.email, invite.role, invite.withRoots);
+      return item.rootId;
+    },
   ) {
     super(app);
-    this.context = { rootId, generation };
+    this.context = { rootId: target.rootId, generation };
+    this.rootId = target.rootId;
+    this.rel = target.rel;
   }
 
   override onOpen(): void {
@@ -46,8 +57,10 @@ export class ShareModal extends Modal {
     this.error = '';
     this.declinedExpanded = false;
     this.declinedFocusPending = false;
+    this.rootId = this.target.rootId;
+    this.rel = this.target.rel;
     const generation = ++this.generation;
-    this.setTitle(`Share “${this.rootName}”`);
+    this.setTitle(`Share “${this.target.name}”`);
     this.modalEl.addClass('akashic-share-modal');
     this.contentEl.addClass('akashic-share');
     this.contentEl.setText('Loading people with access…');
@@ -79,7 +92,7 @@ export class ShareModal extends Modal {
   /** Loads the people list into `view`; false when the request failed. */
   private async load(generation: number): Promise<boolean> {
     try {
-      const view = await this.api.people(this.context.rootId);
+      const view = await this.api.people(this.rootId);
       if (this.current(generation)) this.view = view;
       return true;
     } catch {
@@ -97,7 +110,8 @@ export class ShareModal extends Modal {
     const rows = access.createDiv({ cls: 'akashic-share-list' });
     for (const person of ownersFirst(view.people)) this.renderPerson(rows, person, generation);
 
-    const invitations = view.invitations ?? [];
+    // The item's own invitations start once it is split; the folder above keeps its own.
+    const invitations = this.rel !== '' ? [] : view.invitations ?? [];
     for (const invitation of invitations) {
       if (invitation.status === 'waiting') this.renderWaiting(rows, invitation, generation);
     }
@@ -144,7 +158,11 @@ export class ShareModal extends Modal {
         return;
       }
       void this.act(generation, async () => {
-        await this.api.invite(this.context.rootId, address, this.role);
+        this.rootId = await this.shareItem(
+          { ...this.target, rootId: this.rootId, rel: this.rel },
+          { email: address, role: this.role, withRoots: [] },
+        );
+        this.rel = '';
         this.email = '';
       }, 'Invitation sent.');
     });
@@ -163,9 +181,20 @@ export class ShareModal extends Modal {
       row.createSpan({ cls: 'akashic-share-owner', text: 'Owner' });
       return;
     }
+    // Until the first invite splits the item, everyone listed has access from the folder above.
+    const inherited = person.inherited || this.rel !== '';
+    if (inherited) {
+      const lock = row.createSpan({ cls: 'akashic-share-lock' });
+      lock.setAttribute('aria-label', 'Access from a folder above');
+      setIcon(lock, 'lock');
+      if (higherRoles(person.role).length === 0) {
+        row.createSpan({ cls: 'akashic-share-fixed-role', text: roleLabel(person.role) });
+        return;
+      }
+    }
     this.createRoleButton(row, roleLabel(person.role), '', (event) => {
       if (!this.current(generation) || this.busy) return;
-      this.openPersonMenu(event, person, generation);
+      this.openPersonMenu(event, person, inherited, generation);
     });
   }
 
@@ -256,9 +285,9 @@ export class ShareModal extends Modal {
     menu.showAtMouseEvent(event);
   }
 
-  private openPersonMenu(event: MouseEvent, person: Person, generation: number): void {
+  private openPersonMenu(event: MouseEvent, person: Person, inherited: boolean, generation: number): void {
     const menu = new Menu();
-    for (const role of SHARE_ROLES) {
+    for (const role of inherited ? higherRoles(person.role) : SHARE_ROLES) {
       menu.addItem((item) => item
         .setTitle(roleLabel(role))
         .setChecked(person.role === role)
@@ -267,11 +296,15 @@ export class ShareModal extends Modal {
           if (!this.current(generation) || this.busy) return;
           void this.act(
             generation,
-            () => this.api.setRole(this.context.rootId, person.userId, role),
+            () => this.api.setRole(this.rootId, person.userId, role),
             `${person.displayName} is now ${withArticle(role)}.`,
             true,
           );
         }));
+    }
+    if (inherited) {
+      menu.showAtMouseEvent(event);
+      return;
     }
     menu
       .addSeparator()
@@ -284,7 +317,7 @@ export class ShareModal extends Modal {
           if (!this.current(generation) || this.busy) return;
           void this.act(
             generation,
-            () => this.api.removePerson(this.context.rootId, person.userId),
+            () => this.api.removePerson(this.rootId, person.userId),
             `Removed ${person.displayName}.`,
             true,
           );
@@ -306,7 +339,7 @@ export class ShareModal extends Modal {
           if (!this.current(generation) || this.busy) return;
           void this.act(
             generation,
-            () => this.api.withdrawInvitation(this.context.rootId, invitation.id),
+            () => this.api.withdrawInvitation(this.rootId, invitation.id),
             'Invitation withdrawn.',
           );
         }))
@@ -339,7 +372,7 @@ export class ShareModal extends Modal {
         return;
       }
       if (!this.current(generation)) return;
-      if (peopleChanged) this.onPeopleChanged(this.context.rootId, this.context.generation);
+      if (peopleChanged) this.onPeopleChanged(this.rootId, this.context.generation);
       const loaded = await this.load(generation);
       if (!this.current(generation)) return;
       this.error = loaded ? '' : 'The change was saved, but the list could not be reloaded. Reopen to see it.';
@@ -354,6 +387,10 @@ export class ShareModal extends Modal {
     this.contentEl.empty();
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
   }
+}
+
+function higherRoles(role: Person['role']): readonly ShareRole[] {
+  return SHARE_ROLES.filter((candidate) => SHARE_ROLES.indexOf(candidate) > SHARE_ROLES.indexOf(role as ShareRole));
 }
 
 function initial(name: string): string {

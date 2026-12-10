@@ -204,6 +204,41 @@ describe('Akashic context menus', () => {
     expect(menuHost.makeLocal).not.toHaveBeenCalled();
   });
 
+  it('Share targets the clicked item under its display name', () => {
+    const cases = [
+      [file('Physics/Lecture 2.md'), 'Lecture 2', 'file', 'Lecture 2.md'],
+      [file('Physics/photo.png'), 'photo.png', 'file', 'photo.png'],
+      [folder('Physics/Labs'), 'Labs', 'folder', 'Labs'],
+    ] as const;
+    for (const [item, name, kind, rel] of cases) {
+      const menuHost = host(context(item.path));
+      const menu = new TestMenu();
+      addAkashicFileMenu(menu as never, item, menuHost);
+      menu.click('Share…');
+      expect(menuHost.share).toHaveBeenCalledExactlyOnceWith({ rootId: ROOT, rel, name, kind }, 3);
+    }
+  });
+
+  it('a mounted top offers neither Stop syncing nor Make local', () => {
+    const mounted = { ...context('Physics/Labs'), rel: '', rootPath: 'Physics/Labs', mounted: true };
+    const menu = new TestMenu();
+    addAkashicFileMenu(menu as never, folder('Physics/Labs'), host(mounted));
+    expect(menu.titles()).toEqual([
+      'Share…', 'Notes downloaded, files on open', 'Available offline', 'Version history', 'Show transfers',
+    ]);
+    const inside = new TestMenu();
+    addAkashicFileMenu(inside as never, file('Physics/Labs/a.md'), host({ ...mounted, rel: 'a.md', path: 'Physics/Labs/a.md' }));
+    expect(inside.titles()).toContain('Make local');
+  });
+
+  it('viewers and editors see no Share', () => {
+    for (const role of ['viewer', 'editor'] as const) {
+      const menu = new TestMenu();
+      addAkashicFileMenu(menu as never, file('Physics/Lecture 2.md'), host(context('Physics/Lecture 2.md', role)));
+      expect(menu.titles()).not.toContain('Share…');
+    }
+  });
+
   it('rechecks sharing permission after the menu opens', () => {
     let live = context('Physics/Labs', 'owner');
     const menuHost = host(live);
@@ -227,7 +262,9 @@ describe('Akashic context menus', () => {
     await flush();
 
     expect(menuHost.makeAkashic).toHaveBeenCalledExactlyOnceWith('Daily', 'folder', 3);
-    expect(menuHost.share).toHaveBeenCalledExactlyOnceWith(ROOT, 3);
+    expect(menuHost.share).toHaveBeenCalledExactlyOnceWith(
+      { rootId: ROOT, rel: '', name: 'Daily', kind: 'folder' }, 3,
+    );
   });
 
   it('always-local and Make-local items do not get root actions', () => {

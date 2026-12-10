@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 9 (2026-12-10): Share works on any item (split on the
+first invite, same intent on every retry, C8 busy retry capped at 120 s),
+inherited people offer only higher roles and no Remove, a mounted top offers
+neither Stop syncing nor Make local, and the panel's People and Share follow the
+open file. Owner ruling 2026-12-10: the plugin bundle guard is raised to
+800,000 B (`MAX_BUNDLE_BYTES`); the build is 701,568 B. Five mutations were
+killed and restored; the full plugin gate passed **1,869** with **55 skipped**
+(`2802-scripts-plugin-sh-check.log`).
+
+| 3R-2a Task 9 mutation | Failing regression | Result |
+|---|---|---|
+| Role gate in `shareItem` removed | `a viewer or editor cannot share an item` | 1 failed |
+| Fresh split ids on every retry | `a retried split replays the same intent` | 1 failed |
+| Inherited person menu offers Remove | `inherited person offers only higher roles and no Remove` | 1 failed |
+| Mounted top keeps Stop syncing | `a mounted top offers neither Stop syncing nor Make local` | 1 failed |
+| Inherited person offered every role | `inherited person offers only higher roles and no Remove` | 1 failed |
+
 Milestone 3R-2a Task 8 fix round 2 (2026-12-10): top-delete handling again sees
 the whole batch, and the covered-delete drop now removes only deletes in the
 covering delete's own root or in a mounted root. A placed root under a deleted

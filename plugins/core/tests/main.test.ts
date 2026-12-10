@@ -407,7 +407,7 @@ describe('plugin account wiring', () => {
       acceptInvitation: vi.fn(),
       myInvitations: vi.fn(async () => ({ invitations: [] })),
       listRoots: vi.fn(async () => [restored]),
-      listPlacements: vi.fn(async () => []),
+      listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(),
     };
     const createApi = vi.spyOn(
       plugin as unknown as { createSyncApi(): typeof api },
@@ -438,7 +438,7 @@ describe('plugin account wiring', () => {
         path,
         state,
       }),
-      placementAvailable: async () => true,
+      placementAvailable: async () => true, nodeIdForPath: async () => null,
       planRootBinding: vi.fn(),
       bindRoot: vi.fn(),
       startRoot,
@@ -2265,7 +2265,7 @@ describe('plugin account wiring', () => {
     const api = {
       getAccountFeed: vi.fn(() => page.promise),
       listRoots: vi.fn(async () => []),
-      listPlacements: vi.fn(async () => []),
+      listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(),
     };
     const accountSync = new AccountSync(engine, plugin.syncRegistry, api, {
       onAccount: () => () => undefined,

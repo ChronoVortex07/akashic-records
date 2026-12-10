@@ -265,9 +265,25 @@ body:not(.is-phone) .modal.akashic-share-modal {
   color: var(--text-muted);
   font-size: var(--font-ui-small);
 }
-.akashic-share-owner {
+.akashic-share-owner,
+.akashic-share-fixed-role {
   flex: none;
   padding: var(--size-4-2);
+}
+.akashic-share-fixed-role {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.akashic-share-lock,
+.akashic-panel-lock {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-faint);
+}
+.akashic-share-lock svg,
+.akashic-panel-lock svg {
+  width: var(--icon-xs);
+  height: var(--icon-xs);
 }
 .akashic-share button.akashic-share-declined-toggle {
   color: var(--text-muted);

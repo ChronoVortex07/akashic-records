@@ -1,6 +1,7 @@
-import { TFolder, type Menu, type MenuItem, type TAbstractFile } from 'obsidian';
+import { TFile, TFolder, type Menu, type MenuItem, type TAbstractFile } from 'obsidian';
 
 import type { DownloadMode } from '../sync/registry';
+import type { ShareTarget } from '../sync/rootActions';
 import type { RootKind, RootRole } from '../sync/rootsContract';
 import { roleRank } from './presenceProjection';
 
@@ -11,6 +12,8 @@ export interface MenuRootContext {
   rel: string;
   role: RootRole;
   generation: number;
+  /** The root hangs off a parent root at this path (a split-off nested root). */
+  mounted?: boolean;
 }
 
 export interface CreatedRootContext {
@@ -30,7 +33,7 @@ export interface AkashicMenuHost {
   stopSyncing(rootId: string, generation: number): Promise<void>;
   makeLocal(rootId: string, rel: string, generation: number): Promise<void>;
   includeLocal(rootId: string, rel: string, generation: number): Promise<void>;
-  share(rootId: string, generation: number): void;
+  share(target: ShareTarget, generation: number): void;
   history(rootId: string, nodeId: string, mode: 'note' | 'file', generation: number): void;
   showTransfers(): void;
 }
@@ -82,7 +85,10 @@ function addLocalItems(menu: Menu, file: TAbstractFile, host: AkashicMenuHost): 
     .onClick(() => {
       void host.makeAkashic(file.path, kind, generation).then((created) => {
         if (created !== null && created.generation === host.generation()) {
-          host.share(created.rootId, created.generation);
+          host.share(
+            { rootId: created.rootId, rel: '', name: shareName(file), kind },
+            created.generation,
+          );
         }
       }).catch(() => undefined);
     }));
@@ -105,7 +111,15 @@ function addRootItems(
       .onClick(() => {
         const live = current(host, context);
         if (live !== null && roleRank(live.role) >= 2) {
-          host.share(context.rootId, context.generation);
+          host.share(
+            {
+              rootId: context.rootId,
+              rel: context.rel,
+              name: shareName(file),
+              kind: file instanceof TFolder ? 'folder' : 'file',
+            },
+            context.generation,
+          );
         }
       }));
   }
@@ -159,6 +173,7 @@ function addRootItems(
       if (current(host, context)) host.showTransfers();
     }));
 
+  if (rootTop && context.mounted === true) return;
   addSeparator(menu);
   if (rootTop) {
     menu.addItem((item) => item
@@ -180,6 +195,11 @@ function addRootItems(
         }
       }));
   }
+}
+
+/** The item's name as the Share title shows it: a note without `.md`, anything else as it is. */
+function shareName(file: TAbstractFile): string {
+  return file instanceof TFile && file.extension.toLocaleLowerCase() === 'md' ? file.basename : file.name;
 }
 
 function modeItem(
