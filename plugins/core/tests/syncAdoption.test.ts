@@ -43,6 +43,20 @@ describe('split adoption', () => {
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });
 
+  it.each(['folder', 'file'] as const)('a parent started from its registry record hands over with zero transfers (%s)', async (kind) => {
+    const f = await fixture(kind, 'base', 'record');
+    expect(await f.parent.getBinding()).toBeNull();
+    expect(f.engine.runtime(R)!.canHandleChanges()).toBe(true);
+    const before = await disk(f.vault);
+    await f.split(); await f.engine.rootsSettled();
+    await assertAdopted(f);
+    expect(await (await f.nested()).getBinding()).toMatchObject({ vaultId: N, serviceUrl: 'https://service.test', userId: USER });
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    expect(await disk(f.vault)).toEqual(before);
+    zeroTransfers(f);
+    expect(f.api.applyOps).not.toHaveBeenCalled();
+  });
+
   it('queued ops on handed-over nodes land in the nested root', async () => {
     const f = await fixture();
     await f.vault.rename('A/Shared/Note.md', 'A/Shared/Renamed.md');
@@ -425,30 +439,39 @@ describe('split adoption', () => {
   });
 
   it.each((['folder', 'file'] as const).flatMap((kind) => steps.map((step) => [kind, step] as const)))(
-    'adoption resumes after a crash at every step (%s, %s)', async (kind, step) => {
-    const f = await fixture(kind);
-    const doc = new Y.Doc(); Y.applyUpdate(doc, f.base);
-    doc.getText('content').insert(4, ' offline');
-    const update = Y.encodeStateAsUpdate(doc);
-    await f.parent.appendUpdate(NOTE, update);
-    f.checkpoint = async (current) => { if (current === step) throw new Error(`crash:${step}`); };
-    await expect(f.split()).rejects.toThrow(`crash:${step}`);
-    await f.engine.stop(); f.checkpoint = undefined;
-    f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
-    await assertAdopted(f);
-    const nested = await f.nested();
-    const restored = new Y.Doc(); for (const u of await nested.updates(NOTE)) Y.applyUpdate(restored, u);
-    expect(restored.getText('content').toString()).toBe('base offline');
-    expect(Y.encodeStateVector(restored)).toEqual(Y.encodeStateVector(doc));
-    const updates = await nested.updates(NOTE);
-    expect(new Set(updates.map((u) => [...u].join(','))).size).toBe(updates.length);
-    expect(await f.registry.pendingAdoptions()).toEqual([]);
-    expect(await f.vault.readText(kind === 'folder' ? 'A/Shared/Note.md' : 'A/Note.md')).toBe('base');
-    zeroTransfers(f); doc.destroy(); restored.destroy();
-  });
+    'adoption resumes after a crash at every step (%s, %s)', (kind, step) => crashAndResume(kind, step, 'bound'));
+
+  it.each((['folder', 'file'] as const).flatMap((kind) => steps.map((step) => [kind, step] as const)))(
+    'adoption under a record-started parent resumes after a crash at every step (%s, %s)',
+    (kind, step) => crashAndResume(kind, step, 'record'));
 });
 
-async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base') {
+async function crashAndResume(kind: 'folder' | 'file', step: typeof steps[number], start: ParentStart): Promise<void> {
+  const f = await fixture(kind, 'base', start);
+  const doc = new Y.Doc(); Y.applyUpdate(doc, f.base);
+  doc.getText('content').insert(4, ' offline');
+  const update = Y.encodeStateAsUpdate(doc);
+  await f.parent.appendUpdate(NOTE, update);
+  f.checkpoint = async (current) => { if (current === step) throw new Error(`crash:${step}`); };
+  await expect(f.split()).rejects.toThrow(`crash:${step}`);
+  await f.engine.stop(); f.checkpoint = undefined;
+  f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
+  await assertAdopted(f);
+  const nested = await f.nested();
+  const restored = new Y.Doc(); for (const u of await nested.updates(NOTE)) Y.applyUpdate(restored, u);
+  expect(restored.getText('content').toString()).toBe('base offline');
+  expect(Y.encodeStateVector(restored)).toEqual(Y.encodeStateVector(doc));
+  const updates = await nested.updates(NOTE);
+  expect(new Set(updates.map((u) => [...u].join(','))).size).toBe(updates.length);
+  expect(await f.registry.pendingAdoptions()).toEqual([]);
+  expect(await f.vault.readText(kind === 'folder' ? 'A/Shared/Note.md' : 'A/Note.md')).toBe('base');
+  zeroTransfers(f); doc.destroy(); restored.destroy();
+}
+
+/** 'record': started the way AccountSync starts a root it receives, from its registry record with nothing bound locally. */
+type ParentStart = 'bound' | 'record';
+
+async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base', start: ParentStart = 'bound') {
   const idb = new IDBFactory(), registry = await openRegistry('adoption', idb); registries.push(registry);
   const parent = await openLocalStore('parent', idb); stores.push(parent);
   const server = await startTestServer(); servers.push(server);
@@ -466,8 +489,10 @@ async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base') {
   if (kind === 'folder') await parent.putFileState({ nodeId: FILE, versionId: VERSION, sha256: assetHash,
     size: file.size, mtime: file.mtime, status: 'synced', pinned: false, seq: 1 });
   const parentRecord: RootRecord = { rootId: R, name: 'A', kind: 'folder', role: 'owner', ownerName: '', storeName: 'parent', path: 'A', state: 'active' };
-  await registry.putRoot(parentRecord);
-  await parent.setBinding({ vaultId: R, vaultName: 'A', serviceUrl: 'https://service.test', userId: USER, boundAt: 1, role: 'owner' });
+  if (start === 'bound') {
+    await registry.putRoot(parentRecord);
+    await parent.setBinding({ vaultId: R, vaultName: 'A', serviceUrl: 'https://service.test', userId: USER, boundAt: 1, role: 'owner' });
+  }
   const nestedInfo: RootInfo = { id: N, name: kind === 'folder' ? 'Shared' : 'Note.md', kind, role: 'owner', ownerName: '',
     parent: { rootId: R, mountNodeId: M }, leadRootId: null };
   const mount: NodeView = { ...view(kind === 'folder' ? initial[0]! : note), id: M, mount: { rootId: N, kind } };
@@ -512,7 +537,9 @@ async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base') {
     discover: () => tree(f.engine).applyRemote([{ seq: 1, kind: 'root.mounted', node_id: M, node: mount }]),
     split: async () => { f.publishSplit(); await f.discover(); },
   };
-  f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
+  f.engine = f.makeEngine(); await f.engine.startAll();
+  if (start === 'record') await f.engine.startRoot(parentRecord);
+  await f.engine.rootsSettled();
   return f;
 }
 function tree(engine: SyncEngine): TreeSync { return (engine.runtime(R) as unknown as { tree: TreeSync }).tree; }

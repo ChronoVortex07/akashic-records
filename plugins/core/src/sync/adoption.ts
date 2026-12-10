@@ -1,5 +1,5 @@
 import type { Adoption, Registry, RootRecord } from './registry';
-import type { LocalStore } from './store';
+import type { Binding, LocalStore } from './store';
 
 export type AdoptionStep = 'begun' | 'stopped' | 'exported' | 'imported' | 'copied' |
   'forgotten' | 'registry' | 'active' | 'started' | 'completed';
@@ -9,6 +9,8 @@ export interface AdoptionHost {
   parent: LocalStore;
   nested: LocalStore;
   record: RootRecord;
+  /** The parent's binding as its runtime runs it; a root started from its record has none stored. */
+  sourceBinding(): Promise<Binding>;
   stopParent(nodeIds: readonly string[]): Promise<void>;
   activate(record: RootRecord): Promise<void>;
   start(record: RootRecord): Promise<void>;
@@ -30,8 +32,7 @@ export async function adoptSubtree(adoption: Adoption, host: AdoptionHost): Prom
     await step('stopped');
     const data = await parent.exportSubtree(adoption.mountNodeId, adoption.kind);
     await step('exported');
-    const binding = await parent.getBinding();
-    if (binding === null) throw new Error('Adoption source is not bound');
+    const binding = await host.sourceBinding();
     const root = host.record;
     data.bindingJournal = data.bindingJournal.map((row) => ({ ...row, vaultId: root.rootId,
       id: row.id.replace(`${adoption.fromRootId}:`, `${root.rootId}:`) }));

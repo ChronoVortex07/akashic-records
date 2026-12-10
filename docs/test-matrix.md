@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 12 defect fixes (2026-12-10): adoption takes the
+parent's binding as the engine resolves it, so it works when the parent was
+started from its registry record with no binding stored (D1). A mounted
+root's loss is never announced as "stopped sharing"; only a standalone root
+announces its own loss (D2). The first two mutations below are the pre-fix code
+(the RED run); the third was killed and restored.
+The focused gate passed **267/267**
+(`2854-scripts-plugin-sh-filter-akashic-records.log`). The full gate passed
+(`2859-scripts-check-sh.log`): backend **2,460**, plugin **1,922** with
+**64 skipped**, and live e2e with nesting at **9/9**. The build is 712,245 B.
+
+| 3R-2a Task 12 fix mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Adoption reads only the parent store's binding (the pre-fix code) | `a parent started from its registry record hands over with zero transfers` (folder, file); `adoption under a record-started parent resumes after a crash at every step` (20 cases) | 22 failed; `Adoption source is not bound` (`2853-scripts-plugin-sh-filter-akashic-records.log`) |
+| A mounted root announces while its parent is visible (the pre-fix code) | `deleting a mounted sub-folder is never announced as stopped sharing while its parent is held` (owner, editor) | 2 failed; `Owner stopped sharing Shared with you` (`2853-scripts-plugin-sh-filter-akashic-records.log`) |
+| A standalone root never announces its loss | `a direct-only grantee is told once when the owner deletes the shared sub-folder` | 1 failed; no notice (`2856-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 9 (2026-12-10): Share works on any item (split on the
 first invite, same intent on every retry, C8 busy retry capped at 120 s),
 inherited people offer only higher roles and no Remove, a mounted top offers

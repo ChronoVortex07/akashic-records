@@ -354,6 +354,7 @@ export class SyncEngine {
         await adoptSubtree(pending ?? { rootId: root.id, fromRootId: parent.rootId,
           mountNodeId: root.parent.mountNodeId, kind: root.kind, step: 'copying' }, {
           registry: this.registry, parent: parentStore, nested, record,
+          sourceBinding: () => this.bindingFor(parent, parentStore),
           checkpoint: async (step) => { this.checkActive(); await this.onAdoptionStep?.(step); },
           stopParent: async (ids) => {
             await this.downloadModes.settled(parent.rootId);
@@ -432,7 +433,9 @@ export class SyncEngine {
         await this.stopRootNow(child.rootId, 'removed');
       }
     }
-    return mount === undefined || visible.has(mount.parentRootId);
+    // A mounted root is reached through its parent: while the parent is visible its loss is a delete in the
+    // parent's tree, and a lost parent announces for both. Only a standalone root announces its own loss.
+    return mount === undefined;
   }
 
   async applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {

@@ -943,6 +943,44 @@ describe('SyncEngine multi-root core', () => {
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });
 
+  it.each(['owner', 'editor'] as const)('deleting a mounted sub-folder is never announced as stopped sharing while its parent is held (%s)', async (role) => {
+    const f = await nestedFixture(true, role);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.engine.rootRecord(ROOT_B)!.mount).toEqual({ parentRootId: ROOT_A, mountNodeId: REMOTE_FOLDER });
+    const notices = Notice.messages.length;
+    // The owner's delete trashes the mount with its nested root; the outer folder stays visible.
+    f.api.listRoots = async () => [f.outer];
+    f.nodes.set(ROOT_A, f.nodes.get(ROOT_A)!.filter(({ id }) => id !== REMOTE_FOLDER));
+
+    await Promise.all([
+      parentTree(f.engine).applyRemote([{ seq: 1, kind: 'node.removed', node_id: REMOTE_FOLDER, node: null }]),
+      f.engine.stopRoot(ROOT_B, 'removed'),
+    ]);
+
+    expect(f.engine.runtime(ROOT_B)).toBeNull();
+    expect(f.engine.runtime(ROOT_A)).not.toBeNull();
+    expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(false);
+    expect(Notice.messages.slice(notices)).toEqual([]);
+  });
+
+  it('a direct-only grantee is told once when the owner deletes the shared sub-folder', async () => {
+    const f = await nestedFixture(true, 'editor');
+    // Only the sub-folder was shared with this person, so the server reports it without a parent.
+    await f.registry.deleteRoot(ROOT_A);
+    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.engine.rootRecord(ROOT_B)!.mount).toBeUndefined();
+    const name = f.engine.rootRecord(ROOT_B)!.name;
+    const notices = Notice.messages.length;
+    f.api.listRoots = async () => [];
+
+    await Promise.all([f.engine.runtime(ROOT_B)!.checkAccess('kick'), f.engine.stopRoot(ROOT_B, 'removed')]);
+    await vi.waitFor(() => expect(f.engine.runtime(ROOT_B)).toBeNull());
+
+    expect(await f.vault.pathExists('B/Note.md')).toBe(false);
+    expect(Notice.messages.slice(notices)).toEqual([`Owner stopped sharing ${name} with you`]);
+  });
+
   it('standalone nested top delete is still Leave', async () => {
     const f = await nestedFixture(true, 'editor');
     // Only the nested root is held here, so the server reports it without a parent.
