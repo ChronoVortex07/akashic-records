@@ -97,7 +97,9 @@ describe('SyncEngine multi-root core', () => {
     const api = apiFixture(new Map([[ROOT_A, []], [ROOT_B, []]]));
     vi.mocked(api.applyOps).mockRejectedValue(new Error('offline'));
     const first = engineFixture({ idb, registry, vault, api, scope });
-    await registry.putRoot(first.engine.createRootRecord({ id: ROOT_A, name: 'A', kind: 'folder', role: 'owner', ownerName: '' }, 'A'));
+    await registry.putRoot(first.engine.createRootRecord({
+      id: ROOT_A, name: 'A', kind: 'folder', role: 'owner', ownerName: '', parent: null, leadRootId: null,
+    }, 'A'));
     await registry.addLocalItem(ROOT_A, 'Private');
     await registry.completeLocalItem(ROOT_A, 'Private');
     await first.engine.startAll();
@@ -115,7 +117,9 @@ describe('SyncEngine multi-root core', () => {
 
     const otherApi = apiFixture(new Map([[ROOT_B, []]]));
     const second = engineFixture({ idb, registry: otherRegistry, vault, api: otherApi, scope: nextScope });
-    await otherRegistry.putRoot(second.engine.createRootRecord({ id: ROOT_B, name: 'A', kind: 'folder', role: 'owner', ownerName: '' }, placement));
+    await otherRegistry.putRoot(second.engine.createRootRecord({
+      id: ROOT_B, name: 'A', kind: 'folder', role: 'owner', ownerName: '', parent: null, leadRootId: null,
+    }, placement));
     await second.engine.startAll();
     await second.engine.rootsSettled();
     expect(second.engine.rootForPath('A/Private/secret.bin') === null).toBe(true);
@@ -323,7 +327,7 @@ describe('SyncEngine multi-root core', () => {
     const gate = deferred<void>();
     const entered = deferred<void>();
     const root = f.engine.createRootRecord({ id: '9'.repeat(32), name: 'Late',
-      role: 'owner', ownerName: '', kind: 'folder' }, 'Late');
+      role: 'owner', ownerName: '', kind: 'folder', parent: null, leadRootId: null }, 'Late');
     if (step === 'storage') {
       const put = f.registry.putRoot.bind(f.registry);
       vi.spyOn(f.registry, 'putRoot').mockImplementation(async (record) => {
@@ -352,7 +356,7 @@ describe('SyncEngine multi-root core', () => {
     const put = vi.spyOn(f.registry, 'putRoot');
     const listen = vi.spyOn(f.vault, 'onChange');
     await expect(f.engine.startRoot(f.engine.createRootRecord({ id: '9'.repeat(32), name: 'Late',
-      role: 'owner', ownerName: '', kind: 'folder' }, 'Late'))).rejects.toThrow();
+      role: 'owner', ownerName: '', kind: 'folder', parent: null, leadRootId: null }, 'Late'))).rejects.toThrow();
     expect(put).not.toHaveBeenCalled();
     expect(listen).not.toHaveBeenCalled();
   });
@@ -385,7 +389,10 @@ describe('SyncEngine multi-root core', () => {
       getAccountFeed: async (after) => ({ events: after === 0 ? [
         { seq: 1, kind: 'root.removed', rootId: ROOT_B, root: null, placement: null },
         { seq: 2, kind: 'root.added', rootId: addedId, placement: 'New',
-          root: { id: addedId, name: 'New', kind: 'folder', role: 'owner', ownerName: '' } },
+          root: {
+            id: addedId, name: 'New', kind: 'folder', role: 'owner', ownerName: '',
+            parent: null, leadRootId: null,
+          } },
       ] : [], cursor: 2, reset: false }),
       listRoots: async () => [], listPlacements: async () => [],
     }, { onAccount: () => () => undefined }, new RootActionCoordinator(), fixture.clock);
@@ -567,7 +574,7 @@ describe('SyncEngine multi-root core', () => {
     await second.engine.startAll();
     const renamed = { ...second.nodes.get(ROOT_A)![0]!, name: 'Fresh.md', revision: 2 };
     const accountRename = () => second.engine.updateRootFromAccount({ id: ROOT_A, name: 'Fresh.md',
-      kind: 'file', role: 'owner', ownerName: '' });
+      kind: 'file', role: 'owner', ownerName: '', parent: null, leadRootId: null });
     const nodeRename = async () => {
       second.nodes.set(ROOT_A, [renamed]);
       second.api.getFeed = vi.fn(async (id, after): Promise<FeedPage> => ({ events: id === ROOT_A && after < 1 ? [{ seq: 1,
@@ -622,7 +629,7 @@ describe('SyncEngine multi-root core', () => {
     if (kind === 'viewer') expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
     else {
       const restored = fixture.engine.createRootRecord({ id: ROOT_A, name: 'Note.md', kind: 'file',
-        role: 'owner', ownerName: '' }, 'Note.md');
+        role: 'owner', ownerName: '', parent: null, leadRootId: null }, 'Note.md');
       await fixture.engine.startRoot(restored);
       expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
       expect(await fixture.engine.nodeIdForPath('Note.md')).toBe(NOTE_A);
@@ -675,7 +682,7 @@ describe('SyncEngine multi-root core', () => {
       await fixture.engine.startAll();
       if (source === 'account placement') await fixture.engine.moveRootLocally(ROOT_A, to);
       else if (source === 'account rename') await fixture.engine.updateRootFromAccount({
-        id: ROOT_A, name: to, kind: 'folder', role: 'owner', ownerName: 'Owner',
+        id: ROOT_A, name: to, kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null,
       });
       else await fixture.vault.renameFolderFromVault(from, to);
       // A subsequent event is the routing barrier: it must see all boundaries together.
@@ -1587,7 +1594,9 @@ describe('SyncEngine multi-root core', () => {
     });
     action.api.renameRoot.mockImplementation(async (id, name) => {
       if (id === ROOT_B) remoteName = name;
-      return { id, name, kind: 'folder', role: 'owner', ownerName: 'Me' };
+      return {
+        id, name, kind: 'folder', role: 'owner', ownerName: 'Me', parent: null, leadRootId: null,
+      };
     });
 
     // The sweep discovers Old, then waits on the earlier root before visiting it.
@@ -1639,7 +1648,9 @@ describe('SyncEngine multi-root core', () => {
     action.api.renameRoot.mockImplementation(async (id, name) => {
       if (name === 'C') await renameA.promise;
       remoteName = name;
-      return { id, name, kind: 'folder', role: 'owner', ownerName: 'Me' };
+      return {
+        id, name, kind: 'folder', role: 'owner', ownerName: 'Me', parent: null, leadRootId: null,
+      };
     });
     fixture.engine.setRootActions(action.actions);
 
@@ -1751,7 +1762,10 @@ describe('SyncEngine multi-root core', () => {
       cursor: 1, reset: false,
     }, {
       events: [{ seq: 2, kind: 'root.added' as const, rootId: ROOT_A,
-        root: { id: ROOT_A, name: 'A', kind: 'folder' as const, role: 'editor' as const, ownerName: 'Owner' },
+        root: {
+          id: ROOT_A, name: 'A', kind: 'folder' as const, role: 'editor' as const, ownerName: 'Owner',
+          parent: null, leadRootId: null,
+        },
         placement: 'A' }],
       cursor: 2, reset: false,
     }];
@@ -1905,7 +1919,7 @@ async function twoRootFixture(options: { roleA?: RootRecord['role'] } = {}) {
   }
   const api = apiFixture(nodes);
   let visibleRoots = records.map((record) => ({ id: record.rootId, name: record.name,
-    role: record.role, ownerName: record.ownerName, kind: record.kind }));
+    role: record.role, ownerName: record.ownerName, kind: record.kind, parent: null, leadRootId: null }));
   api.listRoots = async () => visibleRoots;
   const base = engineFixture({ idb, registry, vault, api });
   return { ...base, idb, registry, vault, api, nodes,
@@ -1916,7 +1930,9 @@ async function twoRootFixture(options: { roleA?: RootRecord['role'] } = {}) {
 function apiFixture(nodes: Map<string, NodeView[]>): SyncEngineApi {
   return {
     listVaults: async () => ({ vaults: [] }),
-    listRoots: async () => [...nodes.keys()].map((id) => ({ id, name: id, role: 'owner', ownerName: '', kind: 'folder' })),
+    listRoots: async () => [...nodes.keys()].map((id) => ({
+      id, name: id, role: 'owner', ownerName: '', kind: 'folder', parent: null, leadRootId: null,
+    })),
     people: async () => ({ people: [], invitations: null }),
     capabilities: async () => capabilities(),
     getTree: async (rootId) => ({ seq: 0, nodes: nodes.get(rootId) ?? [] }),
@@ -1973,7 +1989,7 @@ function localNode(id: string, path: string, kind: LocalNode['kind'], syncedSha2
 
 function nodeView(id: string, name: string, kind: NodeView['kind'], textSha256: string | null = null,
   content: NodeView['content'] = null): NodeView {
-  return { id, parent_id: null, name, kind, revision: 1, text_sha256: textSha256, content };
+  return { id, parent_id: null, name, kind, revision: 1, text_sha256: textSha256, content, mount: null };
 }
 
 function capabilities(): CapabilitiesV2 {
@@ -2006,11 +2022,12 @@ function actionFixture(
 function actionApiFixture(engineApi: SyncEngineApi) {
   return {
     createRoot: vi.fn(async (id: string, name: string, kind: 'folder' | 'file') => ({
-      id, name, kind, role: 'owner' as const, ownerName: 'Me',
+      id, name, kind, role: 'owner' as const, ownerName: 'Me', parent: null, leadRootId: null,
     })),
     putPlacement: vi.fn(async (_rootId: string, _path: string): Promise<void> => undefined),
     renameRoot: vi.fn(async (id: string, name: string) => ({
       id, name, kind: 'folder' as const, role: 'owner' as const, ownerName: 'Me',
+      parent: null, leadRootId: null,
     })),
     trashRoot: vi.fn(async () => undefined),
     leave: vi.fn(async () => undefined),

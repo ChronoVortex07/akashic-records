@@ -18,12 +18,19 @@ export type AccountFeedEventKind =
   | 'root.removed'
   | 'placement.changed';
 
+export interface RootParent {
+  rootId: string;
+  mountNodeId: string;
+}
+
 export interface RootInfo {
   id: string;
   name: string;
   kind: RootKind;
   role: RootRole;
   ownerName: string;
+  parent: RootParent | null;
+  leadRootId: string | null;
 }
 
 export interface RootsResponse {
@@ -38,6 +45,16 @@ export interface CreateRootRequest {
 
 export interface RenameRootRequest {
   name: string;
+}
+
+export interface SplitRootRequest {
+  nodeId: string;
+  newRootId: string;
+  intentId: string;
+}
+
+export interface GrantCompanionsRequest {
+  rootIds: string[];
 }
 
 export interface Placement {
@@ -111,6 +128,19 @@ export function parseRootInfo(value: unknown): Parsed<RootInfo> {
   ) {
     return fail('root: missing or malformed fields');
   }
+  const parent = value.parent === undefined || value.parent === null
+    ? null
+    : isObj(value.parent) && isId(value.parent.root_id) && isId(value.parent.mount_node_id)
+      ? { rootId: value.parent.root_id, mountNodeId: value.parent.mount_node_id }
+      : undefined;
+  const leadRootId = value.lead_root_id === undefined || value.lead_root_id === null
+    ? null
+    : isId(value.lead_root_id)
+      ? value.lead_root_id
+      : undefined;
+  if (parent === undefined || leadRootId === undefined) {
+    return fail('root: malformed nesting fields');
+  }
   return {
     ok: true,
     value: {
@@ -119,6 +149,8 @@ export function parseRootInfo(value: unknown): Parsed<RootInfo> {
       kind: value.kind,
       role: value.role,
       ownerName: value.owner_name,
+      parent,
+      leadRootId,
     },
   };
 }
@@ -144,6 +176,29 @@ export function parseRenameRootRequest(value: unknown): Parsed<RenameRootRequest
     return fail('rename root request: missing, extra or malformed fields');
   }
   return { ok: true, value: { name: value.name } };
+}
+
+export function parseSplitRootRequest(value: unknown): Parsed<SplitRootRequest> {
+  if (
+    !isObj(value) || !hasOnlyKeys(value, ['node_id', 'new_root_id', 'intent_id']) ||
+    !isId(value.node_id) || !isId(value.new_root_id) || !isId(value.intent_id)
+  ) {
+    return fail('split root request: missing, extra or malformed fields');
+  }
+  return {
+    ok: true,
+    value: { nodeId: value.node_id, newRootId: value.new_root_id, intentId: value.intent_id },
+  };
+}
+
+export function parseGrantCompanionsRequest(value: unknown): Parsed<GrantCompanionsRequest> {
+  if (
+    !isObj(value) || !hasOnlyKeys(value, ['root_ids']) ||
+    !Array.isArray(value.root_ids) || !value.root_ids.every(isId)
+  ) {
+    return fail('grant companions request: missing, extra or malformed fields');
+  }
+  return { ok: true, value: { rootIds: [...value.root_ids] } };
 }
 
 export function parsePlacement(value: unknown): Parsed<Placement> {

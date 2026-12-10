@@ -52,7 +52,7 @@ describe('SyncEngine lifecycle', () => {
     const refresh = vi.spyOn(f.api, 'onUnauthorized');
     const list = vi.spyOn(f.api, 'listVaults');
     for (const role of ['manager', 'editor', 'manager'] as const) {
-      list.mockResolvedValue({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex' }] });
+      list.mockResolvedValue({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex'}] });
       const socketCount = f.feedSockets.length;
       f.feedSockets.at(-1)!.message({ type: 'revoked', root_id: VAULT_ID });
       await waitForAsync(async () => (await f.store.getBinding())?.role === role, 'shared role was not refreshed');
@@ -73,7 +73,7 @@ describe('SyncEngine lifecycle', () => {
     const passes = vi.spyOn(f.api, 'issuePasses');
     const sockets = f.docSockets.length;
     expect(f.engine.isReadOnly('Note.md')).toBe(true);
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex'}] });
     await f.engine.accessMonitor!.check('kick');
     await f.engine.accessSettled;
     expect(f.engine.isReadOnly('Note.md')).toBe(false);
@@ -96,7 +96,7 @@ describe('SyncEngine lifecycle', () => {
       kind: 'note', revision: 1, syncedSha256: null, mtime: 0, size: 16 }],
       enqueueOps: [{ op_id: 'd'.repeat(32), type: 'create', node_id: id, parent_id: null,
         name: 'New.md', kind: 'note' }] });
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] });
     const apply = vi.spyOn(f.api, 'applyOps');
     await f.start(shared);
     const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
@@ -140,7 +140,7 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeText('C.md', 'c');
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const noticeStart = messages.length;
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] });
     await f.start(shared);
     await f.engine.accessSettled;
     const shown = messages.slice(noticeStart);
@@ -157,7 +157,7 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeText('C.md', 'c');
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const noticeStart = messages.length;
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] });
     await f.engine.accessMonitor!.check('kick');
     await f.engine.accessSettled;
     const shown = messages.slice(noticeStart);
@@ -188,7 +188,7 @@ describe('SyncEngine lifecycle', () => {
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const noticeStart = messages.length;
     f.api.listVaults = async () => ({ vaults: [{
-      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex', parent: null, leadRootId: null,
     }] });
 
     await f.engine.accessMonitor!.check('kick');
@@ -229,7 +229,7 @@ describe('SyncEngine lifecycle', () => {
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const noticeStart = messages.length;
     f.api.listVaults = async () => ({ vaults: [{
-      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex', parent: null, leadRootId: null,
     }] });
 
     await expect(f.engine.accessMonitor!.check('kick')).rejects.toThrow('role checkpoint unavailable');
@@ -287,7 +287,7 @@ describe('SyncEngine lifecycle', () => {
     const monitor = f.engine.accessMonitor!;
     const checking = monitor.check('feed');
     const leaving = monitor.check('left');
-    beforeLeave.resolve({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    beforeLeave.resolve({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] });
     await expect(checking).resolves.toBe('changed');
     await waitFor(() => listing.mock.calls.length === 2, 'queued Leave listing did not start');
 
@@ -315,7 +315,7 @@ describe('SyncEngine lifecycle', () => {
     const monitor = f.engine.accessMonitor!;
     const checking = monitor.check('feed');
     const leaving = monitor.check('left');
-    beforeLeave.resolve({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    beforeLeave.resolve({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] });
     await expect(checking).resolves.toBe('changed');
     await waitFor(() => listing.mock.calls.length === 2, 'queued Leave listing did not start');
 
@@ -387,7 +387,7 @@ describe('SyncEngine lifecycle', () => {
     f.api.listVaults = async () => {
       accessStarted.resolve();
       await releaseAccess.promise;
-      return { vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] };
+      return { vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] };
     };
 
     const kicked = f.server.kick('user_vault', `${USER_ID}:${VAULT_ID}`);
@@ -416,7 +416,7 @@ describe('SyncEngine lifecycle', () => {
     f.api.getTree = async () => ({ seq: 0, nodes: [{ ...nodeView(), text_sha256: await sha256('hello') },
       { ...nodeView(), id: second, name: 'Second.md', text_sha256: await sha256('second') }] });
     let role: 'editor' | 'viewer' = 'editor';
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex'}] });
     f.api.issuePasses = async (ids) => ({ passes: ids.map((id) => {
       const mode = role === 'viewer' ? 'read' as const : 'edit' as const;
       const now = Math.floor(Date.now() / 1000);
@@ -455,7 +455,7 @@ describe('SyncEngine lifecycle', () => {
     await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
     await f.engine.attach(NOTE_ID, 'live');
     const passes = vi.spyOn(f.api, 'issuePasses');
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex'}] });
     await f.server.kick('user_vault', `${USER_ID}:${VAULT_ID}`);
     await waitFor(() => f.engine.roleGate?.role() === 'editor', 'document kick did not check access');
     await f.engine.accessSettled;
@@ -503,7 +503,7 @@ describe('SyncEngine lifecycle', () => {
     const shared = { ...binding(f.server), role: 'editor' as const };
     await f.store.setBinding(shared);
     await f.vault.writeText('Note.md', 'interrupted private edit');
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] });
     const preserve = vi.spyOn(RoleGate.prototype, 'preserve').mockRejectedValueOnce(new Error('disk unavailable'));
     await expect(f.start(shared)).rejects.toThrow('disk unavailable');
     expect((await f.store.getBinding())?.accessReset).toBe(true);
@@ -524,7 +524,7 @@ describe('SyncEngine lifecycle', () => {
     await f.store.setBinding(shared);
     await f.vault.writeText('Note.md', 'private edit');
     f.api.listVaults = async () => ({ vaults: [{
-      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex', parent: null, leadRootId: null,
     }] });
     vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('tree unavailable'));
     const messages = (Notice as unknown as { messages: string[] }).messages;
@@ -562,7 +562,7 @@ describe('SyncEngine lifecycle', () => {
     await f.store.setBinding(shared);
     await f.vault.writeText('Note.md', 'private downgrade edit');
     f.api.listVaults = async () => ({ vaults: [{
-      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex',
+      id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex', parent: null, leadRootId: null,
     }] });
     vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('tree unavailable'));
     const messages = (Notice as unknown as { messages: string[] }).messages;
@@ -575,7 +575,7 @@ describe('SyncEngine lifecycle', () => {
 
     await f.vault.writeText('Note.md', 'private viewer edit');
     f.api.listVaults = async () => ({ vaults: [{
-      id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex',
+      id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex', parent: null, leadRootId: null,
     }] });
     const preserve = vi.spyOn(RoleGate.prototype, 'preserve')
       .mockRejectedValueOnce(new Error('rescue unavailable'));
@@ -921,7 +921,7 @@ describe('SyncEngine lifecycle', () => {
     const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
     await tree.applyRemote([{ kind: 'node.upsert', seq: 1, node_id: FILE_ID, node: {
       id: FILE_ID, parent_id: null, name: 'Unsynced changes', kind: 'folder', revision: 1,
-      text_sha256: null, content: null,
+      text_sha256: null, content: null, mount: null,
     } }]);
     expect(f.engine.roleGate!.rescueFolder()).toBe('Unsynced changes (Akashic)');
     expect(await f.vault.pathExists('Unsynced changes')).toBe(true);
@@ -1004,7 +1004,7 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeBinary('scan.pdf', new TextEncoder().encode('private attachment edit'));
     await f.vault.writeBinary('private.bin', new TextEncoder().encode('private new file'));
     const operations = vi.spyOn(f.api, 'applyOps');
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex'}] });
     await f.start((await f.store.getBinding())!);
     await waitForAsync(async () => await f.vault.readText('Note.md') === 'hello', 'shared note was not restored');
     await waitForAsync(async () => new TextDecoder().decode(f.vault.binary('scan.pdf') ?? new Uint8Array()) === 'shared file',
@@ -1035,7 +1035,7 @@ describe('SyncEngine lifecycle', () => {
     });
     await f.vault.writeText('Note.md', 'private racing edit');
     f.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex'}] });
     await expect(f.engine.accessMonitor!.check('kick')).resolves.toBe('changed');
     release.resolve();
     await f.engine.accessSettled;
@@ -1054,7 +1054,7 @@ describe('SyncEngine lifecycle', () => {
       action: 'server', stage: 'done', path: 'Note.md', serverPath: 'Note.md', nodeId: NOTE_ID, kind: 'note',
       node: nodeView() }] });
     await f.vault.writeText('Note.md', 'edited during the interruption');
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex'}] });
     const operations = vi.spyOn(f.api, 'applyOps');
     const plan: BindingPlan = { identical: [], differ: [], localOnly: [], notSynced: [], attachments: 0,
       serverOnly: [{ path: 'Note.md', serverPath: 'Note.md', nodeId: NOTE_ID, kind: 'note', node: nodeView() }],
@@ -2318,7 +2318,7 @@ describe('SyncEngine lifecycle', () => {
           if (operation.type !== 'create') throw new Error('expected create');
           return { op_id: operation.op_id, status: 'ok' as const, node: {
             id: operation.node_id, name: operation.name!, parent_id: operation.parent_id ?? null, kind: operation.kind!,
-            revision: 1, text_sha256: null, content: null,
+            revision: 1, text_sha256: null, content: null, mount: null,
           } };
         });
         if (results[0]?.node.name === 'first.bin') { acknowledged.resolve(); await releaseAck.promise; }
@@ -2665,6 +2665,7 @@ describe('SyncEngine lifecycle', () => {
               revision: 1,
               text_sha256: null,
               content: null,
+              mount: null,
             },
           };
         }),
@@ -3123,7 +3124,7 @@ async function startRegistered(engine: SyncEngine, registry: Registry, selected:
 function apiFor(server: TestServer): SyncEngineApi {
   const treeNode = nodeView();
   const api: SyncEngineApi = {
-    listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] }),
+    listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex'}] }),
     people: async () => ({ people: [], invitations: null }),
     capabilities: async () => capabilities(server.url),
     getTree: async () => ({ seq: 0, nodes: [{ ...treeNode, text_sha256: await sha256('hello') }] }),
@@ -3172,7 +3173,7 @@ function apiFor(server: TestServer): SyncEngineApi {
     getVersionThumbnail: vi.fn(async () => null),
   };
   api.listRoots = async () => (await api.listVaults({ includeShared: true })).vaults
-    .map((vault) => ({ ...vault, kind: 'folder' as const }));
+    .map((vault) => ({ ...vault, kind: 'folder' as const, parent: null, leadRootId: null }));
   return api;
 }
 
@@ -3226,6 +3227,7 @@ function nodeView(): NodeView {
     revision: 1,
     text_sha256: null,
     content: null,
+    mount: null,
   };
 }
 
@@ -3238,6 +3240,7 @@ function fileNodeView(): NodeView {
     revision: 1,
     text_sha256: null,
     content: null,
+    mount: null,
   };
 }
 

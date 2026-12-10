@@ -89,11 +89,16 @@ export type SyncApiErrorKind =
   | 'file_too_large'
   | 'upload_mismatch'
   | 'conflict'
+  | 'split_busy'
+  | 'too_deep'
+  | 'role_inherited'
+  | 'moved'
   | SyncErrorCode;
 
 export type SyncApiErrorDetails =
   | { usedBytes: number; quotaBytes: number; owner: string }
-  | { maxFileBytes: number };
+  | { maxFileBytes: number }
+  | { rootId: string };
 
 export class SyncApiError extends Error {
   readonly code: SyncApiErrorKind;
@@ -145,6 +150,23 @@ export class SyncApi {
     return this.request(`/v2/roots/${segment(id)}`, 'PATCH', { name }, parseRootInfo);
   }
 
+  splitRoot(rootId: string, nodeId: string, newRootId: string, intentId: string): Promise<RootInfo> {
+    return this.request(
+      `/v2/roots/${segment(rootId)}/split`,
+      'POST',
+      { node_id: nodeId, new_root_id: newRootId, intent_id: intentId },
+      parseRootInfo,
+    );
+  }
+
+  grantCompanions(leadRootId: string, rootIds: readonly string[]): Promise<void> {
+    return this.requestNoContentWithBody(
+      `/v2/roots/${segment(leadRootId)}/companions`,
+      'POST',
+      { root_ids: [...rootIds] },
+    );
+  }
+
   trashRoot(id: string): Promise<void> {
     return this.requestNoContent(`/v2/roots/${segment(id)}/trash`, 'POST');
   }
@@ -182,11 +204,16 @@ export class SyncApi {
     return this.request(`/v2/vaults/${segment(vaultId)}/people`, 'GET', undefined, parsePeopleView);
   }
 
-  invite(vaultId: string, email: string, role: ShareRole): Promise<InviteResponse> {
+  invite(
+    vaultId: string,
+    email: string,
+    role: ShareRole,
+    withRoots: readonly string[] = [],
+  ): Promise<InviteResponse> {
     return this.request(
       `/v2/vaults/${segment(vaultId)}/invitations`,
       'POST',
-      { email, role },
+      { email, role, with_roots: [...withRoots] },
       parseInviteResponse,
     );
   }
@@ -593,6 +620,16 @@ function responseError(response: HttpResponse): SyncApiError {
       }
       return apiError('invalid_response');
     }
+    if (parsed.value.error.code === 'moved') {
+      const fields = errorFields(body);
+      if (fields !== null && isId(fields.root_id)) {
+        return apiError('moved', { rootId: fields.root_id });
+      }
+      return apiError('invalid_response');
+    }
+    if (parsed.value.error.code === 'split_busy') return apiError('split_busy');
+    if (parsed.value.error.code === 'too_deep') return apiError('too_deep');
+    if (parsed.value.error.code === 'role_inherited') return apiError('role_inherited');
     if (parsed.value.error.code === 'upload_mismatch') return apiError('upload_mismatch');
     if (parsed.value.error.code === 'update_required') return apiError('update_required');
   }
@@ -616,6 +653,10 @@ function apiError(kind: SyncApiErrorKind, details?: SyncApiErrorDetails): SyncAp
     file_too_large: 'The file is too large to sync',
     upload_mismatch: 'The uploaded file did not match its expected content',
     conflict: 'The sync request conflicts with the current server state',
+    split_busy: 'The root split conflicts with an active transfer or restore',
+    too_deep: 'The root split would exceed the nesting limit',
+    role_inherited: 'The requested role is inherited from an ancestor root',
+    moved: 'The sync node moved to another root',
     update_required: 'Update Akashic Records',
   };
   return new SyncApiError(kind, messages[kind], details);
@@ -631,6 +672,10 @@ function errorFields(value: unknown): Record<string, unknown> | null {
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
 }
 
 function segment(value: string): string {

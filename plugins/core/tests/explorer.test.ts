@@ -403,8 +403,8 @@ describe('Akashic explorer', () => {
     explorer(folder);
     const state = new TestUiState();
     state.people = [
-      { userId: '1', displayName: 'Alex', role: 'owner', email: null },
-      { userId: '2', displayName: 'Ana', role: 'editor', email: null },
+      { userId: '1', displayName: 'Alex', role: 'owner', email: null, inherited: false },
+      { userId: '2', displayName: 'Ana', role: 'editor', email: null, inherited: false },
     ];
     const peopleFor = vi.spyOn(state, 'peopleFor');
     const integration = new Explorer(document, state, actions());
@@ -428,7 +428,7 @@ describe('Akashic explorer', () => {
     const folder = row('Physics', 'folder');
     explorer(folder);
     const state = new TestUiState();
-    state.people = [{ userId: '1', displayName: 'Alex', role: 'owner', email: null }];
+    state.people = [{ userId: '1', displayName: 'Alex', role: 'owner', email: null, inherited: false }];
     const peopleFor = vi.spyOn(state, 'peopleFor');
     const integration = new Explorer(document, state, actions());
     integration.start();
@@ -436,8 +436,8 @@ describe('Akashic explorer', () => {
     expect(peopleFor).toHaveBeenCalledOnce();
 
     state.people = [
-      { userId: '1', displayName: 'Alex', role: 'owner', email: null },
-      { userId: '2', displayName: 'Ana', role: 'editor', email: null },
+      { userId: '1', displayName: 'Alex', role: 'owner', email: null, inherited: false },
+      { userId: '2', displayName: 'Ana', role: 'editor', email: null, inherited: false },
     ];
     state.emit({ type: 'people', rootId: ROOT, generation: state.generation });
     await flush();

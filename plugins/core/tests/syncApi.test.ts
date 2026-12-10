@@ -61,12 +61,14 @@ import {
   parseAccountFeedEvent,
   parseAccountFeedPage,
   parseCreateRootRequest,
+  parseGrantCompanionsRequest,
   parseMuxServerFrame,
   parsePlacement,
   parsePlacementsResponse,
   parseRenameRootRequest,
   parseRootInfo,
   parseRootsResponse,
+  parseSplitRootRequest,
 } from '../src/sync/rootsContract';
 import { scripted } from './helpers';
 import type { Parsed } from '../src/client/contract';
@@ -77,11 +79,13 @@ const FEED_V2_EXAMPLES = join(EXAMPLES, 'feed-v2');
 
 const ROOT_VALIDATORS: Record<string, (value: unknown) => boolean> = {
   CreateRootRequest: (value) => parseCreateRootRequest(value).ok,
+  GrantCompanionsRequest: (value) => parseGrantCompanionsRequest(value).ok,
   Placement: (value) => parsePlacement(value).ok,
   PlacementsResponse: (value) => parsePlacementsResponse(value).ok,
   RenameRootRequest: (value) => parseRenameRootRequest(value).ok,
   RootInfo: (value) => parseRootInfo(value).ok,
   RootsResponse: (value) => parseRootsResponse(value).ok,
+  SplitRootRequest: (value) => parseSplitRootRequest(value).ok,
 };
 
 const FEED_V2_VALIDATORS: Record<string, (value: unknown) => boolean> = {
@@ -116,7 +120,7 @@ it('parses incoming uploads and optional content thumbnail flags', () => {
       thumbnail: true,
     },
   };
-  expect(parseNodeView(node)).toEqual({ ok: true, value: node });
+  expect(parseNodeView(node)).toEqual({ ok: true, value: { ...node, mount: null } });
   expect(parseNodeView({
     ...node,
     incoming: null,
@@ -132,6 +136,7 @@ it('parses incoming uploads and optional content thumbnail flags', () => {
     value: {
       ...node,
       incoming: null,
+      mount: null,
       content: {
         version_id: 'c'.repeat(32),
         sha256: 'd'.repeat(64),
@@ -284,7 +289,36 @@ it('serializes mux subscriptions and pins the public and revision subprotocols',
   expect(JSON.parse(muxSubscribe(rootId))).toEqual({ type: 'subscribe', root_id: rootId });
   expect(JSON.parse(muxUnsubscribe(rootId))).toEqual({ type: 'unsubscribe', root_id: rootId });
   expect(MUX_FEED_SUBPROTOCOL).toBe('akashic.feed.v2');
-  expect(CLIENT_REVISION_SUBPROTOCOL).toBe('akashic.client-revision.6');
+  expect(CLIENT_REVISION_SUBPROTOCOL).toBe('akashic.client-revision.7');
+});
+
+it('defaults omitted root ancestry and normalizes visible nesting', () => {
+  const root = {
+    id: '1'.repeat(32), name: 'Research', kind: 'folder', role: 'owner', owner_name: 'Alex',
+  };
+  expect(parseRootInfo(root)).toEqual({
+    ok: true,
+    value: {
+      id: '1'.repeat(32),
+      name: 'Research',
+      kind: 'folder',
+      role: 'owner',
+      ownerName: 'Alex',
+      parent: null,
+      leadRootId: null,
+    },
+  });
+  expect(parseRootInfo({
+    ...root,
+    parent: { root_id: '2'.repeat(32), mount_node_id: '3'.repeat(32) },
+    lead_root_id: '4'.repeat(32),
+  })).toMatchObject({
+    ok: true,
+    value: {
+      parent: { rootId: '2'.repeat(32), mountNodeId: '3'.repeat(32) },
+      leadRootId: '4'.repeat(32),
+    },
+  });
 });
 
 describe('shared sync contract fixtures (also validated by the backend)', () => {
@@ -349,7 +383,45 @@ describe('shared sync contract fixtures (also validated by the backend)', () => 
         revision: 1,
         text_sha256: null,
         content: null,
+        mount: null,
       },
+    });
+  });
+
+  it('normalizes mounts, moved results, inheritance and invitation companions', () => {
+    expect(parseNodeView({
+      id: '2'.repeat(32),
+      parent_id: null,
+      name: 'Shared folder',
+      kind: 'folder',
+      revision: 1,
+      text_sha256: null,
+      content: null,
+      mount: { root_id: '1'.repeat(32), kind: 'folder' },
+    })).toMatchObject({
+      ok: true,
+      value: { mount: { rootId: '1'.repeat(32), kind: 'folder' } },
+    });
+    expect(parseOpResult({
+      op_id: '3'.repeat(32), status: 'moved', node: null, root_id: '1'.repeat(32),
+    })).toEqual({
+      ok: true,
+      value: { op_id: '3'.repeat(32), status: 'moved', node: null, rootId: '1'.repeat(32) },
+    });
+    expect(parsePerson({
+      user_id: '2'.repeat(32), display_name: 'Sam', role: 'editor', email: null,
+    })).toMatchObject({ ok: true, value: { inherited: false } });
+    expect(parseInvitation({
+      id: '3'.repeat(32),
+      vault_id: '1'.repeat(32),
+      vault_name: 'Reading.md',
+      from_name: 'Alex',
+      role: 'editor',
+      created_at: '2026-12-05T00:00:00Z',
+      companions: [{ root_id: '2'.repeat(32), name: 'photo.png', kind: 'file' }],
+    })).toMatchObject({
+      ok: true,
+      value: { companions: [{ rootId: '2'.repeat(32), name: 'photo.png', kind: 'file' }] },
     });
   });
 
@@ -393,6 +465,7 @@ const fileNode = {
   revision: 2,
   text_sha256: null,
   content: { version_id: versionId, sha256: fileSha256, size: 3, seq: 1 },
+  mount: null,
 };
 const commitResponse = { node: fileNode, version_id: versionId, replaced: null };
 
@@ -425,7 +498,7 @@ describe('SyncApi', () => {
       method: 'DELETE', url: `https://service.test/base/v2/uploads/${'a'.repeat(32)}`,
       headers: expect.objectContaining({
         Authorization: 'Bearer access-token-1',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
       }),
     }));
   });
@@ -438,12 +511,12 @@ describe('SyncApi', () => {
       method: 'DELETE', url: `https://service.test/base/v2/upload-intents/${'a'.repeat(32)}`,
       headers: expect.objectContaining({
         Authorization: 'Bearer access-token-1',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
       }),
     }));
   });
 
-  it('sends root, placement and account-feed routes with revision 6', async () => {
+  it('sends root, placement and account-feed routes with revision 7', async () => {
     const rootId = '1'.repeat(32);
     const root = {
       id: rootId, name: 'Research', kind: 'folder', role: 'owner', owner_name: 'Alex',
@@ -476,6 +549,7 @@ describe('SyncApi', () => {
 
     await expect(api.listRoots()).resolves.toEqual([{
       id: rootId, name: 'Research', kind: 'folder', role: 'owner', ownerName: 'Alex',
+      parent: null, leadRootId: null,
     }]);
     await expect(api.createRoot(rootId, 'Research', 'folder')).resolves.toMatchObject({ id: rootId });
     await expect(api.renameRoot(rootId, 'Renamed')).resolves.toMatchObject({ name: 'Renamed' });
@@ -505,6 +579,49 @@ describe('SyncApi', () => {
     }
   });
 
+  it('sends split and companion calls with revision 7 and exact wire bodies', async () => {
+    const rootId = '1'.repeat(32);
+    const nodeId = '2'.repeat(32);
+    const newRootId = '3'.repeat(32);
+    const intentId = '4'.repeat(32);
+    const companionId = '5'.repeat(32);
+    const requests: Parameters<HttpTransport>[0][] = [];
+    const nestedRoot = {
+      id: newRootId,
+      name: 'Shared folder',
+      kind: 'folder',
+      role: 'owner',
+      owner_name: 'Alex',
+      parent: { root_id: rootId, mount_node_id: nodeId },
+      lead_root_id: null,
+    };
+    const replies: HttpResponse[] = [response(200, nestedRoot), { status: 204, headers: {}, text: '' }];
+    const api = new SyncApi(async (request) => {
+      requests.push(request);
+      return replies.shift()!;
+    }, authSource(), 'https://service.test/base', 1_000);
+
+    await expect(api.splitRoot(rootId, nodeId, newRootId, intentId)).resolves.toMatchObject({
+      id: newRootId,
+      parent: { rootId, mountNodeId: nodeId },
+    });
+    await expect(api.grantCompanions(rootId, [companionId])).resolves.toBeUndefined();
+
+    expect(requests.map(({ method, url, body }) => [method, url, body])).toEqual([
+      ['POST', `https://service.test/base/v2/roots/${rootId}/split`, JSON.stringify({
+        node_id: nodeId,
+        new_root_id: newRootId,
+        intent_id: intentId,
+      })],
+      ['POST', `https://service.test/base/v2/roots/${rootId}/companions`, JSON.stringify({
+        root_ids: [companionId],
+      })],
+    ]);
+    for (const request of requests) {
+      expect(request.headers[CLIENT_REVISION_HEADER]).toBe('7');
+    }
+  });
+
   it('exposes update_required as a distinguishable SyncApiError code', async () => {
     const api = new SyncApi(async () => response(426, {
       error: { code: 'update_required', message: 'upgrade', request_id: 'req_1' },
@@ -518,11 +635,13 @@ describe('SyncApi', () => {
   it('lists shared vaults only when asked and sends every sharing route exactly', async () => {
     const requests: Parameters<HttpTransport>[0][] = [];
     const person = {
-      user_id: '2'.repeat(32), display_name: 'Sam', role: 'editor', email: 'sam@example.com',
+      user_id: '2'.repeat(32), display_name: 'Sam', role: 'editor', email: 'sam@example.com', inherited: true,
     };
     const invitation = {
       id: '3'.repeat(32), vault_id: vaultId, vault_name: 'Personal', from_name: 'Alex',
-      role: 'editor', created_at: '2026-12-05T00:00:00Z',
+      role: 'editor', created_at: '2026-12-05T00:00:00Z', companions: [{
+        root_id: '4'.repeat(32), name: 'photo.png', kind: 'file',
+      }],
     };
     const vault = { id: vaultId, name: 'Personal', role: 'editor', owner_name: 'Alex' };
     const replies: HttpResponse[] = [
@@ -548,10 +667,12 @@ describe('SyncApi', () => {
       vaults: [{ id: vaultId, name: 'Personal', role: 'editor', ownerName: 'Alex' }],
     });
     await expect(api.people(vaultId)).resolves.toEqual({
-      people: [{ userId: '2'.repeat(32), displayName: 'Sam', role: 'editor', email: 'sam@example.com' }],
+      people: [{
+        userId: '2'.repeat(32), displayName: 'Sam', role: 'editor', email: 'sam@example.com', inherited: true,
+      }],
       invitations: null,
     });
-    await expect(api.invite(vaultId, 'sam@example.com', 'editor')).resolves.toEqual({});
+    await expect(api.invite(vaultId, 'sam@example.com', 'editor', ['4'.repeat(32)])).resolves.toEqual({});
     await expect(api.withdrawInvitation(vaultId, '3'.repeat(32))).resolves.toBeUndefined();
     await expect(api.setRole(vaultId, '2'.repeat(32), 'manager')).resolves.toMatchObject({ role: 'editor' });
     await expect(api.removePerson(vaultId, '2'.repeat(32))).resolves.toBeUndefined();
@@ -560,6 +681,7 @@ describe('SyncApi', () => {
       invitations: [{
         id: '3'.repeat(32), vaultId, vaultName: 'Personal', fromName: 'Alex', role: 'editor',
         createdAt: '2026-12-05T00:00:00Z',
+        companions: [{ rootId: '4'.repeat(32), name: 'photo.png', kind: 'file' }],
       }],
     });
     await expect(api.acceptInvitation('3'.repeat(32))).resolves.toEqual({
@@ -572,7 +694,7 @@ describe('SyncApi', () => {
       ['GET', 'https://service.test/base/v2/vaults?include=shared', undefined],
       ['GET', `https://service.test/base/v2/vaults/${vaultId}/people`, undefined],
       ['POST', `https://service.test/base/v2/vaults/${vaultId}/invitations`,
-        JSON.stringify({ email: 'sam@example.com', role: 'editor' })],
+        JSON.stringify({ email: 'sam@example.com', role: 'editor', with_roots: ['4'.repeat(32)] })],
       ['DELETE', `https://service.test/base/v2/vaults/${vaultId}/invitations/${'3'.repeat(32)}`, undefined],
       ['PUT', `https://service.test/base/v2/vaults/${vaultId}/people/${'2'.repeat(32)}`,
         JSON.stringify({ role: 'manager' })],
@@ -716,7 +838,7 @@ describe('SyncApi', () => {
     for (const request of requests) {
       expect(request.headers.Authorization).toBe('Bearer access-token-1');
       expect(request.headers['X-Knowledge-Api-Version']).toBe('2');
-      expect(request.headers['X-Akashic-Client-Revision']).toBe('6');
+      expect(request.headers['X-Akashic-Client-Revision']).toBe('7');
       expect(request.headers.Accept).toBe('application/json');
       if (request.body !== undefined) expect(request.headers['Content-Type']).toBe('application/json');
     }
@@ -757,7 +879,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(uploadRequest),
@@ -769,7 +891,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
         'Content-Type': 'application/octet-stream',
         'X-Piece-Sha256': pieceSha256,
       },
@@ -783,7 +905,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
         'Content-Type': 'application/json',
       },
       body: '{}',
@@ -795,7 +917,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/octet-stream',
         'X-Knowledge-Api-Version': '2',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
         Range: 'bytes=4-6',
       },
       responseType: 'bytes',
@@ -828,7 +950,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
         'Content-Type': 'image/jpeg',
       },
       body: expect.any(ArrayBuffer),
@@ -841,7 +963,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/octet-stream',
         'X-Knowledge-Api-Version': '2',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
       },
       responseType: 'bytes',
     });
@@ -899,7 +1021,7 @@ describe('SyncApi', () => {
         Authorization: 'Bearer access-token-1',
         Accept: 'application/json',
         'X-Knowledge-Api-Version': '2',
-        'X-Akashic-Client-Revision': '6',
+        'X-Akashic-Client-Revision': '7',
       });
     }
     expect(requests[2]?.headers['Content-Type']).toBe('application/json');
@@ -957,6 +1079,74 @@ describe('SyncApi', () => {
 
     await expect(mismatch.commitUpload(uploadId)).rejects.toMatchObject({ kind: 'upload_mismatch' });
     await expect(conflict.commitUpload(uploadId)).rejects.toMatchObject({ kind: 'conflict' });
+  });
+
+  it.each([
+    'split_busy',
+    'too_deep',
+    'role_inherited',
+  ] as const)('maps the %s conflict code without exposing server wording', async (code) => {
+    const api = new SyncApi(async () => response(409, {
+      error: { code, message: 'secret server wording', request_id: 'req_1' },
+    }), authSource(), 'https://service.test', 1_000);
+
+    const request = code === 'role_inherited'
+      ? api.setRole(vaultId, '2'.repeat(32), 'viewer')
+      : api.splitRoot(vaultId, nodeId, '3'.repeat(32), '4'.repeat(32));
+    const error = await request.catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ kind: code, code });
+    expect((error as Error).message).not.toContain('secret server wording');
+  });
+
+  it('maps update_required from both new root mutation calls', async () => {
+    const requests: Parameters<HttpTransport>[0][] = [];
+    const api = new SyncApi(async (request) => {
+      requests.push(request);
+      return response(426, {
+        error: { code: 'update_required', message: 'upgrade', request_id: 'req_1' },
+      });
+    }, authSource(), 'https://service.test', 1_000);
+
+    await expect(api.splitRoot(vaultId, nodeId, '3'.repeat(32), '4'.repeat(32)))
+      .rejects.toMatchObject({ kind: 'update_required' });
+    await expect(api.grantCompanions(vaultId, ['5'.repeat(32)]))
+      .rejects.toMatchObject({ kind: 'update_required' });
+    expect(requests.map(({ url }) => new URL(url).pathname)).toEqual([
+      `/v2/roots/${vaultId}/split`,
+      `/v2/roots/${vaultId}/companions`,
+    ]);
+    expect(requests.every(({ headers }) => headers[CLIENT_REVISION_HEADER] === '7')).toBe(true);
+  });
+
+  it('maps moved upload errors only with a valid destination root id', async () => {
+    const valid = new SyncApi(async () => response(409, {
+      error: {
+        code: 'moved',
+        message: 'secret server wording',
+        request_id: 'req_1',
+        root_id: '5'.repeat(32),
+      },
+    }), authSource(), 'https://service.test', 1_000);
+    const missing = new SyncApi(async () => response(409, {
+      error: { code: 'moved', message: 'moved', request_id: 'req_2' },
+    }), authSource(), 'https://service.test', 1_000);
+    const malformed = new SyncApi(async () => response(409, {
+      error: { code: 'moved', message: 'moved', request_id: 'req_3', root_id: 'not-a-root-id' },
+    }), authSource(), 'https://service.test', 1_000);
+    const request = {
+      node_id: nodeId,
+      intent_id: 'a'.repeat(32),
+      sha256: fileSha256,
+      size: 3,
+      base_version_id: null,
+    };
+
+    await expect(valid.startUpload(vaultId, request)).rejects.toMatchObject({
+      kind: 'moved',
+      details: { rootId: '5'.repeat(32) },
+    });
+    await expect(missing.startUpload(vaultId, request)).rejects.toMatchObject({ kind: 'invalid_response' });
+    await expect(malformed.startUpload(vaultId, request)).rejects.toMatchObject({ kind: 'invalid_response' });
   });
 });
 

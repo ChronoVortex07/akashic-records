@@ -5,7 +5,7 @@
 
 export const CLIENT_API_VERSION = 2;
 export const API_VERSION_HEADER = 'X-Knowledge-Api-Version';
-export const CLIENT_REVISION = 6;
+export const CLIENT_REVISION = 7;
 export const CLIENT_REVISION_HEADER = 'X-Akashic-Client-Revision';
 export const SERVICE_NAME = 'knowledge-api';
 export const REQUIRED_CAPABILITY = 'connection-test';

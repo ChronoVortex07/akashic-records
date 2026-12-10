@@ -227,7 +227,10 @@ describe('plugin account wiring', () => {
     await vi.waitFor(() => expect(listing).toHaveBeenCalled());
     const put = vi.spyOn(plugin.syncRegistry, 'putRoot');
     const signingOut = transition.setSyncState({ kind: 'signed_out' });
-    roots.resolve([{ id: 'a'.repeat(32), name: 'Late', kind: 'folder', role: 'owner', ownerName: '' }]);
+    roots.resolve([{
+      id: 'a'.repeat(32), name: 'Late', kind: 'folder', role: 'owner', ownerName: '',
+      parent: null, leadRootId: null,
+    }]);
     try {
       await expect(add).rejects.toThrow();
       expect(put).not.toHaveBeenCalled();
@@ -242,14 +245,14 @@ describe('plugin account wiring', () => {
     await store.setPendingBinding({ serviceUrl: BASE, userId: USER.id, vaultId: rootId,
       vaultName: 'Interrupted', boundAt: 1 });
     const serverNode = { id: nodeId, parent_id: null, name: 'Recovered', kind: 'folder' as const,
-      revision: 1, text_sha256: null, content: null };
+      revision: 1, text_sha256: null, content: null, mount: null };
     await store.mutate({ putBindingJournal: [{ id: `${rootId}:server:${nodeId}`, vaultId: rootId,
       action: 'folder', stage: 'planned', path: 'Recovered', nodeId, kind: 'folder', node: serverNode }] });
     store.close();
     secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({ v: 1, base_url: BASE,
       refresh_token: 'refresh-token', device_session_id: '1'.repeat(32), user: USER, device_name: 'Linux desktop' }));
     vi.spyOn(SyncApi.prototype, 'listRoots').mockResolvedValue([{ id: rootId, name: 'Interrupted',
-      kind: 'folder', role: 'owner', ownerName: 'Alex' }]);
+      kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null }]);
     vi.spyOn(SyncApi.prototype, 'people').mockResolvedValue({ people: [], invitations: null });
     vi.spyOn(SyncApi.prototype, 'getTree').mockResolvedValue({ seq: 0, nodes: [serverNode] });
     vi.spyOn(SyncApi.prototype, 'getFeed').mockResolvedValue({ last_seq: 0, reset: false, events: [] });
@@ -391,7 +394,7 @@ describe('plugin account wiring', () => {
       deviceName: 'Linux desktop',
     });
     const restored: RootInfo = {
-      id: 'a'.repeat(32), name: 'Restored', kind: 'folder', role: 'owner', ownerName: 'Alex',
+      id: 'a'.repeat(32), name: 'Restored', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null,
     };
     const restoreRoot = vi.fn(async () => undefined);
     const api = {
@@ -1325,9 +1328,9 @@ describe('plugin account wiring', () => {
     const folderId = '6'.repeat(32);
     const noteId = '7'.repeat(32);
     const folder = { id: folderId, parent_id: null, name: 'Docs', kind: 'folder' as const, revision: 1,
-      text_sha256: null, content: null };
+      text_sha256: null, content: null, mount: null };
     const note = { id: noteId, parent_id: folderId, name: 'Remote.md', kind: 'note' as const, revision: 1,
-      text_sha256: 'a'.repeat(64), content: null };
+      text_sha256: 'a'.repeat(64), content: null, mount: null };
     await store.setPendingBinding({ serviceUrl: BASE, vaultId, vaultName: 'Team', userId: USER.id, boundAt: 1,
       role: 'editor', ownerName: 'Alex', rescueFolder: 'Unsynced changes' });
     await store.mutate({
@@ -2239,6 +2242,7 @@ describe('plugin account wiring', () => {
     const page = deferred<{
       events: [{ seq: number; kind: 'root.added'; rootId: string; root: {
         id: string; name: string; kind: 'folder'; role: 'owner'; ownerName: string;
+        parent: null; leadRootId: null;
       }; placement: string }];
       cursor: number;
       reset: false;
@@ -2305,7 +2309,10 @@ describe('plugin account wiring', () => {
         seq: 1,
         kind: 'root.added',
         rootId: 'a'.repeat(32),
-        root: { id: 'a'.repeat(32), name: 'Late', kind: 'folder', role: 'owner', ownerName: 'Me' },
+        root: {
+          id: 'a'.repeat(32), name: 'Late', kind: 'folder', role: 'owner', ownerName: 'Me',
+          parent: null, leadRootId: null,
+        },
         placement: 'Late',
       }],
       cursor: 1,

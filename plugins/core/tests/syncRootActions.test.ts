@@ -333,7 +333,7 @@ describe('RootActions', () => {
         }
         return { results: ops.map((op) => ({ op_id: op.op_id, status: 'ok' as const,
           node: op.type === 'create' ? { id: op.node_id, parent_id: op.parent_id ?? null,
-            name: op.name!, kind: op.kind!, revision: 1, text_sha256: null, content: null } : null,
+            name: op.name!, kind: op.kind!, revision: 1, text_sha256: null, content: null, mount: null } : null,
         })) };
       });
       await f.vault.createFolder('Projects/RetryFolder');
@@ -1036,7 +1036,7 @@ describe('RootActions', () => {
       vault: { id: OTHER, name: 'Research', role: 'editor', ownerName: 'Alex' },
     });
     fixture.api.listRoots.mockResolvedValue([{
-      id: OTHER, name: 'Research', kind: 'folder', role: 'editor', ownerName: 'Alex',
+      id: OTHER, name: 'Research', kind: 'folder', role: 'editor', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
 
     const accepted = await fixture.actions.acceptInvitation(INVITE);
@@ -1056,7 +1056,7 @@ describe('RootActions', () => {
       vault: { id: OTHER, name: 'Map.canvas', role: 'editor', ownerName: 'Alex' },
     });
     fixture.api.listRoots.mockResolvedValue([{
-      id: OTHER, name: 'Map.canvas', kind: 'file', role: 'editor', ownerName: 'Alex',
+      id: OTHER, name: 'Map.canvas', kind: 'file', role: 'editor', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
 
     const accepted = await fixture.actions.acceptInvitation(INVITE);
@@ -1179,7 +1179,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry) {
     leave: vi.fn(async () => undefined),
     acceptInvitation: vi.fn(),
     myInvitations: vi.fn(async () => ({ invitations: [{ id: INVITE, vaultId: OTHER, vaultName: 'Research',
-      fromName: 'Alex', role: 'editor' as const, createdAt: '' }] })),
+      fromName: 'Alex', role: 'editor' as const, createdAt: '', companions: [] }] })),
     listRoots: vi.fn(async (): Promise<RootInfo[]> => []),
     listPlacements: vi.fn(async () => []),
   };
@@ -1197,7 +1197,9 @@ function record(rootId = ROOT, name = 'Projects'): RootRecord {
 }
 
 function rootInfo(name: string, id: string): RootInfo {
-  return { id, name, kind: 'folder', role: 'owner', ownerName: 'Me' };
+  return {
+    id, name, kind: 'folder', role: 'owner', ownerName: 'Me', parent: null, leadRootId: null,
+  };
 }
 
 function node(
@@ -1298,7 +1300,7 @@ async function realStopFixture(forLocal = false) {
     await vault.createFolder('Projects');
     await vault.rename('Temp', 'Projects/Assets');
     roots.set(ROOT, [{ id: '4'.repeat(32), parent_id: null, name: 'Assets', kind: 'folder',
-      revision: 1, text_sha256: null, content: null }, ...roots.get(ROOT)!.map((item) => ({
+      revision: 1, text_sha256: null, content: null, mount: null }, ...roots.get(ROOT)!.map((item) => ({
       ...item, parent_id: '4'.repeat(32), ...(item.id === placeholder ? {
         content: { version_id: version, sha256: '', size: 11, seq: 1 },
       } : {}),
@@ -1390,7 +1392,7 @@ function serverNode(
   return { id, parent_id: null, name, kind, revision: 1, text_sha256: textSha256,
     content: versionId === undefined ? null : {
       version_id: versionId, sha256: sha256!, size: size!, seq: 1,
-    } };
+    }, mount: null };
 }
 
 async function hashText(text: string): Promise<string> {

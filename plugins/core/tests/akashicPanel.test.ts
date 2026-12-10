@@ -419,9 +419,9 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
-      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
-      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
+      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null, inherited: false },
+      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null, inherited: false },
     ]);
     const { panel, root: rootEl } = setup(state);
 
@@ -445,7 +445,7 @@ describe('Akashic panel', () => {
         vaultName: 'Biology',
         fromName: 'Cara',
         role: 'editor',
-        createdAt: '2026-12-08T00:00:00Z',
+        createdAt: '2026-12-08T00:00:00Z', companions: [],
       },
       {
         id: 'd'.repeat(32),
@@ -453,7 +453,7 @@ describe('Akashic panel', () => {
         vaultName: 'Chemistry',
         fromName: 'Dee',
         role: 'viewer',
-        createdAt: '2026-12-08T00:00:00Z',
+        createdAt: '2026-12-08T00:00:00Z', companions: [],
       },
     ];
     const people = deferred<readonly Person[]>();
@@ -467,9 +467,9 @@ describe('Akashic panel', () => {
     expect(withClass(sectionToggle(rootEl, 'Invitations'), 'akashic-panel-count')[0]?.text).toBe('1');
 
     people.resolve([
-      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
-      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null },
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null, inherited: false },
+      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null, inherited: false },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     await flush();
     expect(withClass(sectionToggle(rootEl, 'People'), 'akashic-panel-count')[0]?.text).toBe('3');
@@ -482,9 +482,9 @@ describe('Akashic panel', () => {
       signedIn(state);
       state.roots = [{ ...root(), role }];
       state.people.set(ROOT_A, [
-        { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
-        { userId: USER_ME, displayName: 'Alex', role, email: null },
-        { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+        { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null, inherited: false },
+        { userId: USER_ME, displayName: 'Alex', role, email: null, inherited: false },
+        { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
       ]);
       const { panel, root: rootEl } = setup(state);
       await panel.onOpen();
@@ -504,13 +504,13 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const peopleFor = vi.spyOn(state, 'peopleFor');
     const { host, panel, root: rootEl } = setup(state);
     vi.mocked(host.changePersonRole).mockImplementation(async () => {
       state.people.set(ROOT_A, [
-        { userId: USER_SAM, displayName: 'Sam', role: 'viewer', email: null },
+        { userId: USER_SAM, displayName: 'Sam', role: 'viewer', email: null, inherited: false },
       ]);
       state.emit({ type: 'people', rootId: ROOT_A, generation: state.generation });
     });
@@ -535,7 +535,7 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     const sam: Person = {
-      userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null,
+      userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false,
     };
     vi.spyOn(state, 'peopleFor')
       .mockResolvedValueOnce([sam])
@@ -572,7 +572,7 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     const sam: Person = {
-      userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null,
+      userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false,
     };
     state.people.set(ROOT_A, [sam]);
     const mutation = deferred<void>();
@@ -620,7 +620,7 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const { host, panel, root: rootEl } = setup(state);
     await panel.onOpen();
@@ -641,7 +641,7 @@ describe('Akashic panel', () => {
     signedIn(state);
     state.roots = [{ ...root(), role }];
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const { panel, root: rootEl } = setup(state);
     await panel.onOpen();
@@ -656,9 +656,9 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [
-      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null },
-      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null },
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_OWNER, displayName: 'Owner', role: 'owner', email: null, inherited: false },
+      { userId: USER_ME, displayName: 'Alex', role: 'manager', email: null, inherited: false },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const { panel, root: rootEl } = setup(state);
     await panel.onOpen();
@@ -676,7 +676,7 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const { host, panel, root: rootEl } = setup(state);
     await panel.onOpen();
@@ -698,7 +698,7 @@ describe('Akashic panel', () => {
     signedIn(state);
     state.roots = [root(), root(ROOT_B, 'Biology')];
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const { host, panel, root: rootEl } = setup(state);
     await panel.onOpen();
@@ -720,7 +720,7 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const peopleFor = vi.spyOn(state, 'peopleFor');
     const { host, panel, root: rootEl } = setup(state);
@@ -743,7 +743,7 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [
-      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null },
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
     ]);
     const peopleFor = vi.spyOn(state, 'peopleFor');
     const { host, panel, root: rootEl } = setup(state);
@@ -827,7 +827,7 @@ describe('Akashic panel', () => {
     const { host, panel } = setup(state);
     vi.mocked(host.autoAdd).mockResolvedValue(false);
     vi.mocked(host.listRoots).mockResolvedValue([{
-      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex',
+      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     const originalOpen = Modal.prototype.open;
     let opened: AddRootsModal | null = null;
@@ -849,7 +849,7 @@ describe('Akashic panel', () => {
     const state = new TestUiState();
     signedIn(state);
     state.people.set(ROOT_A, [{
-      userId: '1'.repeat(32), displayName: 'Alex', role: 'owner', email: null,
+      userId: '1'.repeat(32), displayName: 'Alex', role: 'owner', email: null, inherited: false,
     }]);
     const peopleFor = vi.spyOn(state, 'peopleFor');
     const { panel, root: rootEl } = setup(state);
@@ -858,7 +858,7 @@ describe('Akashic panel', () => {
     expect(rootEl.textContent).toContain('Alex');
 
     state.people.set(ROOT_A, [{
-      userId: '2'.repeat(32), displayName: 'Ana', role: 'editor', email: null,
+      userId: '2'.repeat(32), displayName: 'Ana', role: 'editor', email: null, inherited: false,
     }]);
     state.emit({ type: 'people', rootId: ROOT_A, generation: state.generation });
     await flush();
@@ -924,7 +924,7 @@ describe('Akashic panel', () => {
       vaultName: 'Biology',
       fromName: 'Cara',
       role: 'editor',
-      createdAt: '2026-12-08T00:00:00Z',
+      createdAt: '2026-12-08T00:00:00Z', companions: [],
     }];
     const { host, panel, root: rootEl } = setup(state);
     vi.mocked(host.acceptInvitation).mockImplementation(async (id) => {
@@ -947,8 +947,8 @@ describe('Akashic panel', () => {
     signedIn(state);
     const { host, panel, root: rootEl } = setup(state);
     const roots: RootInfo[] = [
-      { id: ROOT_A, name: 'Physics 2026', kind: 'folder', role: 'owner', ownerName: 'Alex' },
-      { id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex' },
+      { id: ROOT_A, name: 'Physics 2026', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null },
+      { id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null },
     ];
     vi.mocked(host.listRoots).mockResolvedValue(roots);
     let opened: AddRootsModal | null = null;
@@ -979,6 +979,8 @@ describe('Akashic panel', () => {
       kind: 'folder',
       role: 'owner',
       ownerName: 'Alex',
+      parent: null,
+      leadRootId: null,
     };
     const { host, panel, root: rootEl } = setup(state);
     vi.mocked(host.listDeletedRoots).mockResolvedValue([deleted]);
@@ -1006,7 +1008,7 @@ describe('Akashic panel', () => {
         vaultName: 'Biology',
         fromName: 'Cara',
         role: 'editor',
-        createdAt: '2026-12-08T00:00:00Z',
+        createdAt: '2026-12-08T00:00:00Z', companions: [],
       }];
       const { host, panel, root: rootEl } = setup(state);
       vi.mocked(host.checkInvitations).mockRejectedValueOnce(new Error('offline'));
@@ -1046,13 +1048,13 @@ describe('Akashic panel', () => {
     menuItem('Deleted Akashic folders').click();
 
     oldTrash.resolve([{
-      id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex',
+      id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     await flush();
     expect(rootEl.textContent).not.toContain('Account A secret');
 
     newTrash.resolve([{
-      id: ROOT_A, name: 'Account B trash', kind: 'folder', role: 'owner', ownerName: 'Bea',
+      id: ROOT_A, name: 'Account B trash', kind: 'folder', role: 'owner', ownerName: 'Bea', parent: null, leadRootId: null,
     }]);
     await flush();
     expect(rootEl.textContent).toContain('Account B trash');
@@ -1063,7 +1065,7 @@ describe('Akashic panel', () => {
     signedIn(state);
     const { host, panel, root: rootEl } = setup(state);
     vi.mocked(host.listRoots).mockResolvedValue([{
-      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex',
+      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     let opened: AddRootsModal | null = null;
     const originalOpen = Modal.prototype.open;
@@ -1104,7 +1106,7 @@ describe('Akashic panel', () => {
     };
     state.emit();
     roots.resolve([{
-      id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex',
+      id: ROOT_B, name: 'Account A secret', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     await flush();
 
@@ -1131,7 +1133,7 @@ describe('Akashic panel', () => {
     await flush();
 
     vi.mocked(host.listDeletedRoots).mockResolvedValueOnce([{
-      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex',
+      id: ROOT_B, name: 'Biology', kind: 'folder', role: 'owner', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     button(rootEl, 'Back').click();
     labelledButton(rootEl, 'Account menu').click();
@@ -1158,7 +1160,7 @@ describe('Akashic panel', () => {
       vaultName: 'Biology',
       fromName: 'Cara',
       role: 'editor',
-      createdAt: '2026-12-08T00:00:00Z',
+      createdAt: '2026-12-08T00:00:00Z', companions: [],
     }];
     const { panel, root: rootEl } = setup(state);
     await panel.onOpen();
@@ -1217,6 +1219,7 @@ describe('Akashic UI state', () => {
       displayName: 'Cara',
       role: 'editor' as const,
       email: null,
+      inherited: false,
     }]);
     const host: AkashicUiStateHost = {
       generation: () => 1,
@@ -1293,7 +1296,7 @@ describe('Akashic UI state', () => {
     expect(await ui.peopleFor(ROOT_A)).toEqual([]);
     expect(people).toHaveBeenCalledOnce();
     pendingPeople.resolve([{
-      userId: '5'.repeat(32), displayName: 'Cara', role: 'editor', email: null,
+      userId: '5'.repeat(32), displayName: 'Cara', role: 'editor', email: null, inherited: false,
     }]);
     expect(await oldPeople).toEqual([]);
     nextRecords.resolve([record(ROOT_B, 'Visible B')]);

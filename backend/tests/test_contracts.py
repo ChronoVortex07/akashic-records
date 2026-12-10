@@ -95,16 +95,22 @@ OP_SPECIFIC_INVALID = {
     "TreeOp--move-null-expected-revision.json",
     "TreeOp--delete-null-expected-revision.json",
 }
+CLIENT_SEMANTIC_INVALID = {
+    "FeedEvent--root-mounted-without-mount.json",
+    "OpResult--moved-without-root-id.json",
+}
 
 ROOT_MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
         "CreateRootRequest",
+        "GrantCompanionsRequest",
         "Placement",
         "PlacementsResponse",
         "RenameRootRequest",
         "RootInfo",
         "RootsResponse",
+        "SplitRootRequest",
     )
 }
 ROOT_VALID = sorted((CONTRACTS / "examples" / "sync" / "roots").glob("*.json"))
@@ -268,12 +274,33 @@ def test_attachment_error_codes_are_pinned() -> None:
     )}
 
 
-@pytest.mark.parametrize("path", SYNC_INVALID, ids=lambda p: p.name)
+@pytest.mark.parametrize(
+    "path",
+    [path for path in SYNC_INVALID if path.name not in CLIENT_SEMANTIC_INVALID],
+    ids=lambda p: p.name,
+)
 def test_invalid_sync_fixture_is_rejected_by_server_model(path: Path) -> None:
     with pytest.raises(ValidationError):
         ALL_SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
             json.loads(path.read_text()), strict=True
         )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [path for path in SYNC_INVALID if path.name in CLIENT_SEMANTIC_INVALID],
+    ids=lambda p: p.name,
+)
+def test_client_semantic_invalid_fixture_matches_server_openapi_shape(
+    path: Path,
+) -> None:
+    # These response relationships are guaranteed by server behavior but are
+    # not declared by the generated Pydantic/OpenAPI field schema. Confirm the
+    # shared fixture still uses the authoritative wire fields; the plugin parser
+    # separately rejects the impossible response.
+    ALL_SYNC_MODELS[path.name.split("--", 1)[0]].model_validate(
+        json.loads(path.read_text()), strict=True
+    )
 
 
 def test_committed_openapi_matches_code() -> None:

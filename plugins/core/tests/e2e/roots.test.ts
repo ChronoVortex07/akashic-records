@@ -305,7 +305,7 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     for (const runtime of [fixture.a, fixture.b]) {
       expect(openFeedSockets(runtime)).toHaveLength(1);
       expect(openFeedSockets(runtime)[0]).toMatchObject({ path: '/v2/feed/ws' });
-      expect(openFeedSockets(runtime)[0]!.protocols).toContain('akashic.client-revision.6');
+      expect(openFeedSockets(runtime)[0]!.protocols).toContain('akashic.client-revision.7');
       await waitFor(() => subscribeFrames(runtime).length === 3,
         'device did not send three root subscriptions');
       expect(subscribeFrames(runtime)).toEqual(roots.map(({ rootId }) => rootId));

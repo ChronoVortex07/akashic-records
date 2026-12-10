@@ -1,0 +1,15 @@
+{
+  "id": "30303030303030303030303030303030",
+  "vault_id": "10101010101010101010101010101010",
+  "vault_name": "Reading.md",
+  "from_name": "Alex",
+  "role": "editor",
+  "created_at": "2026-12-05T00:00:00Z",
+  "companions": [
+    {
+      "root_id": "not-a-root-id",
+      "name": "photo.png",
+      "kind": "file"
+    }
+  ]
+}

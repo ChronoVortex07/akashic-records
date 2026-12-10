@@ -339,7 +339,15 @@ async function flushPromises(): Promise<void> {
 }
 
 function root(name: string, id: string, role: RootInfo['role'] = 'owner'): RootInfo {
-  return { id, name, kind: 'folder', role, ownerName: role === 'owner' ? 'Me' : 'Alex' };
+  return {
+    id,
+    name,
+    kind: 'folder',
+    role,
+    ownerName: role === 'owner' ? 'Me' : 'Alex',
+    parent: null,
+    leadRootId: null,
+  };
 }
 
 function record(info: RootInfo, path: string, state: RootRecord['state'] = 'active'): RootRecord {

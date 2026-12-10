@@ -18,6 +18,7 @@ const PEOPLE: Person[] = ['Alex', 'Ben', 'Cara', 'Dee'].map((name, index) => ({
   displayName: name,
   role: index === 0 ? 'owner' : 'editor',
   email: null,
+  inherited: false,
 }));
 
 beforeAll(() => {

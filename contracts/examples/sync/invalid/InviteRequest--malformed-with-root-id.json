@@ -1,0 +1,7 @@
+{
+  "email": "sam@example.com",
+  "role": "editor",
+  "with_roots": [
+    "not-a-root-id"
+  ]
+}

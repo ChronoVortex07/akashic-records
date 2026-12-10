@@ -12,7 +12,7 @@ function fixture(role: Binding['role'] = 'editor') {
   const binding: Binding = { serviceUrl: 'https://sync.test', vaultId: 'a'.repeat(32),
     userId: 'b'.repeat(32), vaultName: 'Shared notes', ownerName: 'Alex', boundAt: 0, role };
   const listRoots = vi.fn(async (): Promise<RootInfo[]> => [{
-    id: binding.vaultId, name: binding.vaultName, kind: 'folder', role: 'editor', ownerName: 'Alex',
+    id: binding.vaultId, name: binding.vaultName, kind: 'folder', role: 'editor', ownerName: 'Alex', parent: null, leadRootId: null,
   }]);
   const setRole = vi.fn((next) => { binding.role = next; });
   const changed = vi.fn();
@@ -40,7 +40,10 @@ describe('AccessMonitor', () => {
     f.listRoots.mockReturnValue(listing.promise);
     const first = f.monitor.check('feed');
     expect(f.monitor.check('refusal')).toBe(first);
-    listing.resolve([{ id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex' }]);
+    listing.resolve([{
+      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex',
+      parent: null, leadRootId: null,
+    }]);
     await expect(first).resolves.toBe('changed');
     expect(f.setRole).toHaveBeenCalledWith('viewer');
     expect(f.persist).toHaveBeenCalledOnce();
@@ -60,14 +63,14 @@ describe('AccessMonitor', () => {
     expect(f.listRoots).toHaveBeenCalledOnce();
 
     beforeKick.resolve([{
-      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'editor', ownerName: 'Alex',
+      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'editor', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     await expect(checking).resolves.toBe('unchanged');
     await Promise.resolve();
     expect(f.listRoots).toHaveBeenCalledTimes(2);
 
     afterKick.resolve([{
-      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex',
+      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     await expect(kicked).resolves.toBe('changed');
     expect(f.setRole).toHaveBeenCalledWith('viewer');
@@ -95,7 +98,7 @@ describe('AccessMonitor', () => {
     expect(f.listRoots).toHaveBeenCalledOnce();
 
     beforeLeave.resolve([{
-      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'editor', ownerName: 'Alex',
+      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'editor', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     await expect(checking).resolves.toBe('unchanged');
     await Promise.resolve();
@@ -120,7 +123,7 @@ describe('AccessMonitor', () => {
     await Promise.resolve();
 
     beforeLeave.resolve([{
-      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex',
+      id: f.binding.vaultId, name: 'Shared notes', kind: 'folder', role: 'viewer', ownerName: 'Alex', parent: null, leadRootId: null,
     }]);
     await expect(checking).resolves.toBe('changed');
     expect(f.changed).toHaveBeenCalledOnce();

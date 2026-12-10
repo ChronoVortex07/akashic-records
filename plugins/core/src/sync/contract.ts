@@ -3,13 +3,22 @@
 // Request validators reject unknown fields because the plugin builds those bodies itself.
 
 import type { Parsed } from '../client/contract';
+import type { RootKind } from './rootsContract';
 
 export type VaultRole = 'owner' | 'manager' | 'editor' | 'viewer';
 export type ShareRole = Exclude<VaultRole, 'owner'>;
 export type NodeKind = 'folder' | 'note' | 'file';
 export type TreeOpType = 'create' | 'rename' | 'move' | 'delete' | 'restore';
-export type OpStatus = 'ok' | 'conflict' | 'name_taken' | 'invalid_name' | 'not_found' | 'invalid_parent';
-export type FeedEventKind = 'node.upsert' | 'node.removed' | 'note.content';
+export type OpStatus =
+  | 'ok'
+  | 'conflict'
+  | 'name_taken'
+  | 'invalid_name'
+  | 'not_found'
+  | 'invalid_parent'
+  | 'moved'
+  | 'nested_root';
+export type FeedEventKind = 'node.upsert' | 'node.removed' | 'note.content' | 'root.mounted';
 export type PassMode = 'read' | 'edit';
 export type VersionReason = 'idle' | 'interval' | 'before-restore' | 'restored';
 export type FileVersionReason = 'upload' | 'restored';
@@ -35,6 +44,7 @@ export interface Person {
   displayName: string;
   role: VaultRole;
   email: string | null;
+  inherited: boolean;
 }
 
 export interface PendingInvitation {
@@ -57,6 +67,13 @@ export interface Invitation {
   fromName: string;
   role: ShareRole;
   createdAt: string;
+  companions: InvitationCompanion[];
+}
+
+export interface InvitationCompanion {
+  rootId: string;
+  name: string;
+  kind: RootKind;
 }
 
 export interface InvitationsResponse {
@@ -66,6 +83,7 @@ export interface InvitationsResponse {
 export interface InviteRequest {
   email: string;
   role: ShareRole;
+  with_roots: string[];
 }
 
 export type InviteResponse = Record<string, never>;
@@ -112,6 +130,12 @@ export interface NodeView {
   text_sha256: string | null;
   content: FileContent | null;
   incoming?: IncomingContent | null;
+  mount: NodeMount | null;
+}
+
+export interface NodeMount {
+  rootId: string;
+  kind: RootKind;
 }
 
 export interface StorageInfo {
@@ -195,6 +219,7 @@ export interface OpResult {
   op_id: string;
   status: OpStatus;
   node: NodeView | null;
+  rootId?: string;
 }
 
 export interface ApplyOpsResponse {
@@ -285,6 +310,7 @@ const hasOnlyKeys = (value: Obj, allowed: readonly string[]): boolean =>
   Object.keys(value).every((key) => allowed.includes(key));
 const isNodeKind = (value: unknown): value is NodeKind =>
   value === 'folder' || value === 'note' || value === 'file';
+const isRootKind = (value: unknown): value is RootKind => value === 'folder' || value === 'file';
 const isVaultRole = (value: unknown): value is VaultRole =>
   value === 'owner' || value === 'manager' || value === 'editor' || value === 'viewer';
 const isShareRole = (value: unknown): value is ShareRole =>
@@ -332,9 +358,10 @@ export function parseVaultsResponse(value: unknown): Parsed<VaultsResponse> {
 }
 
 export function parsePerson(value: unknown): Parsed<Person> {
+  const inherited = isObj(value) && value.inherited === undefined ? false : isObj(value) ? value.inherited : undefined;
   if (
     !isObj(value) || !isId(value.user_id) || !isString(value.display_name) || !isVaultRole(value.role) ||
-    (value.email !== null && !isString(value.email))
+    (value.email !== null && !isString(value.email)) || typeof inherited !== 'boolean'
   ) {
     return fail('person: missing or malformed fields');
   }
@@ -345,6 +372,7 @@ export function parsePerson(value: unknown): Parsed<Person> {
       displayName: value.display_name,
       role: value.role,
       email: value.email,
+      inherited,
     },
   };
 }
@@ -388,6 +416,8 @@ export function parseInvitation(value: unknown): Parsed<Invitation> {
   ) {
     return fail('invitation: missing or malformed fields');
   }
+  const companions = parseArray(value.companions, 'invitation companions', parseInvitationCompanion);
+  if (!companions.ok) return companions;
   return {
     ok: true,
     value: {
@@ -397,7 +427,18 @@ export function parseInvitation(value: unknown): Parsed<Invitation> {
       fromName: value.from_name,
       role: value.role,
       createdAt: value.created_at,
+      companions: companions.value,
     },
+  };
+}
+
+function parseInvitationCompanion(value: unknown): Parsed<InvitationCompanion> {
+  if (!isObj(value) || !isId(value.root_id) || !isString(value.name) || !isRootKind(value.kind)) {
+    return fail('invitation companion: missing or malformed fields');
+  }
+  return {
+    ok: true,
+    value: { rootId: value.root_id, name: value.name, kind: value.kind },
   };
 }
 
@@ -409,12 +450,14 @@ export function parseInvitationsResponse(value: unknown): Parsed<InvitationsResp
 
 export function parseInviteRequest(value: unknown): Parsed<InviteRequest> {
   const email = isObj(value) ? normalizeEmail(value.email) : null;
+  const withRoots = isObj(value) && value.with_roots === undefined ? [] : isObj(value) ? value.with_roots : undefined;
   if (
-    !isObj(value) || !hasOnlyKeys(value, ['email', 'role']) || email === null || !isShareRole(value.role)
+    !isObj(value) || !hasOnlyKeys(value, ['email', 'role', 'with_roots']) || email === null ||
+    !isShareRole(value.role) || !Array.isArray(withRoots) || !withRoots.every(isId)
   ) {
     return fail('invite request: missing, extra or malformed fields');
   }
-  return { ok: true, value: { email, role: value.role } };
+  return { ok: true, value: { email, role: value.role, with_roots: [...withRoots] } };
 }
 
 export function parseInviteResponse(value: unknown): Parsed<InviteResponse> {
@@ -510,6 +553,13 @@ function parseIncomingContent(value: unknown): Parsed<IncomingContent> {
   };
 }
 
+function parseNodeMount(value: unknown): Parsed<NodeMount> {
+  if (!isObj(value) || !isId(value.root_id) || !isRootKind(value.kind)) {
+    return fail('node mount: missing or malformed fields');
+  }
+  return { ok: true, value: { rootId: value.root_id, kind: value.kind } };
+}
+
 export function parseNodeView(value: unknown): Parsed<NodeView> {
   if (
     !isObj(value) || !isId(value.id) ||
@@ -529,6 +579,10 @@ export function parseNodeView(value: unknown): Parsed<NodeView> {
       ? { ok: true, value: null } as const
       : parseIncomingContent(value.incoming);
   if (!incoming.ok) return fail(`node: ${incoming.reason}`);
+  const mount = value.mount === undefined || value.mount === null
+    ? { ok: true, value: null } as const
+    : parseNodeMount(value.mount);
+  if (!mount.ok) return fail(`node: ${mount.reason}`);
   return {
     ok: true,
     value: {
@@ -540,6 +594,7 @@ export function parseNodeView(value: unknown): Parsed<NodeView> {
       text_sha256: value.text_sha256,
       content: content.value,
       ...(incoming.value === undefined ? {} : { incoming: incoming.value }),
+      mount: mount.value,
     },
   };
 }
@@ -730,15 +785,42 @@ export function parseOpResult(value: unknown): Parsed<OpResult> {
   if (
     !isObj(value) || !isId(value.op_id) ||
     (value.status !== 'ok' && value.status !== 'conflict' && value.status !== 'name_taken' &&
-      value.status !== 'invalid_name' && value.status !== 'not_found' && value.status !== 'invalid_parent') ||
+      value.status !== 'invalid_name' && value.status !== 'not_found' && value.status !== 'invalid_parent' &&
+      value.status !== 'moved' && value.status !== 'nested_root') ||
     (value.node !== null && !isObj(value.node))
   ) {
     return fail('operation result: missing or malformed fields');
   }
-  if (value.node === null) return { ok: true, value: { op_id: value.op_id, status: value.status, node: null } };
+  const rootId = value.root_id === undefined || value.root_id === null
+    ? undefined
+    : isId(value.root_id)
+      ? value.root_id
+      : null;
+  if (rootId === null || (value.status === 'moved' && rootId === undefined)) {
+    return fail('operation result: missing or malformed root id');
+  }
+  if (value.node === null) {
+    return {
+      ok: true,
+      value: {
+        op_id: value.op_id,
+        status: value.status,
+        node: null,
+        ...(rootId === undefined ? {} : { rootId }),
+      },
+    };
+  }
   const node = parseNodeView(value.node);
   return node.ok
-    ? { ok: true, value: { op_id: value.op_id, status: value.status, node: node.value } }
+    ? {
+        ok: true,
+        value: {
+          op_id: value.op_id,
+          status: value.status,
+          node: node.value,
+          ...(rootId === undefined ? {} : { rootId }),
+        },
+      }
     : fail(`operation result: ${node.reason}`);
 }
 
@@ -751,7 +833,8 @@ export function parseApplyOpsResponse(value: unknown): Parsed<ApplyOpsResponse> 
 export function parseFeedEvent(value: unknown): Parsed<FeedEvent> {
   if (
     !isObj(value) || !isIntAtLeast(value.seq, 0) ||
-    (value.kind !== 'node.upsert' && value.kind !== 'node.removed' && value.kind !== 'note.content') ||
+    (value.kind !== 'node.upsert' && value.kind !== 'node.removed' && value.kind !== 'note.content' &&
+      value.kind !== 'root.mounted') ||
     !isId(value.node_id)
   ) {
     return fail('feed event: missing or malformed fields');
@@ -759,9 +842,13 @@ export function parseFeedEvent(value: unknown): Parsed<FeedEvent> {
   const node = value.kind === 'note.content' && value.node === undefined ? null : value.node;
   if (node !== null && !isObj(node)) return fail('feed event: missing or malformed fields');
   if (node === null) {
+    if (value.kind === 'root.mounted') return fail('feed event: root.mounted requires a mount node');
     return { ok: true, value: { seq: value.seq, kind: value.kind, node_id: value.node_id, node: null } };
   }
   const parsedNode = parseNodeView(node);
+  if (parsedNode.ok && value.kind === 'root.mounted' && parsedNode.value.mount === null) {
+    return fail('feed event: root.mounted requires a mount node');
+  }
   return parsedNode.ok
     ? { ok: true, value: { seq: value.seq, kind: value.kind, node_id: value.node_id, node: parsedNode.value } }
     : fail(`feed event: ${parsedNode.reason}`);

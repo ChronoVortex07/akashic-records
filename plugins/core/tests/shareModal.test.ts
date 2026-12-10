@@ -138,7 +138,13 @@ describe('share modal', () => {
 
     generation++;
     response.resolve({
-      people: [{ userId: USER_ID, displayName: 'Alex', role: 'owner', email: 'alex@example.com' }],
+      people: [{
+        userId: USER_ID,
+        displayName: 'Alex',
+        role: 'owner',
+        email: 'alex@example.com',
+        inherited: false,
+      }],
       invitations: [],
     });
     await flush();
@@ -621,7 +627,7 @@ describe('share modal', () => {
     Object.assign(plugin as unknown as Record<string, unknown>, { workspaceReady: true });
     const oldInvitation: Invitation = {
       id: '4'.repeat(32), vaultId: '5'.repeat(32), vaultName: 'Old service vault',
-      fromName: 'Old owner', role: 'editor', createdAt: '2026-12-05T00:00:00Z',
+      fromName: 'Old owner', role: 'editor', createdAt: '2026-12-05T00:00:00Z', companions: [],
     };
     const newInvitation: Invitation = {
       ...oldInvitation, vaultName: 'New service vault', fromName: 'New owner',

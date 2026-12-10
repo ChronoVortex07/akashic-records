@@ -187,6 +187,7 @@ export class TreeSync {
         size: local.contentSize ?? 0,
         seq: local.contentSeq ?? 0,
       },
+      mount: null,
     }, local.path, undefined, localOnly, reserveLocal);
     // FileManager may call this from a removal inside runFlush; never await that flush recursively.
     if (!localOnly) this.scheduleRetry();

@@ -14,6 +14,7 @@ const invitation = {
   fromName: 'Alex',
   role: 'editor' as const,
   createdAt: '2026-12-05T00:00:00Z',
+  companions: [],
 };
 
 describe('invitation poller', () => {

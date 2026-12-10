@@ -21,7 +21,13 @@ import { MemoryVault } from './memoryVault';
 const LOCAL = '1'.repeat(32);
 const REMOTE = '2'.repeat(32);
 const OTHER = '3'.repeat(32);
-const person = (userId = REMOTE, displayName = 'Alex'): Person => ({ userId, displayName, role: 'editor', email: null });
+const person = (userId = REMOTE, displayName = 'Alex'): Person => ({
+  userId,
+  displayName,
+  role: 'editor',
+  email: null,
+  inherited: false,
+});
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {

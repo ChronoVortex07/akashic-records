@@ -567,6 +567,7 @@ function nodeView(): NodeView {
     revision: 1,
     text_sha256: null,
     content: null,
+    mount: null,
   };
 }
 

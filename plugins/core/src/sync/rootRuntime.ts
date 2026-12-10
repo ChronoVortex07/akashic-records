@@ -1644,7 +1644,12 @@ export class RootRuntime {
   private async listRoots(): Promise<Awaited<ReturnType<SyncApi['listRoots']>>> {
     if (this.api.listRoots !== undefined) return this.api.listRoots();
     const listing = await this.api.listVaults({ includeShared: true });
-    return listing.vaults.map((vault) => ({ ...vault, kind: 'folder' as const }));
+    return listing.vaults.map((vault) => ({
+      ...vault,
+      kind: 'folder' as const,
+      parent: null,
+      leadRootId: null,
+    }));
   }
 
   private releaseExplicit(nodeId: string, detach: boolean): void {

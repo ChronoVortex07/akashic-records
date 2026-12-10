@@ -103,6 +103,7 @@ class FakeFilesApi implements FilesApi {
         id: upload.request.node_id, parent_id: null, name: 'asset.bin', kind: 'file', revision: 1,
         text_sha256: null,
         content: { version_id: version, sha256: upload.request.sha256, size: data.length, seq: ++this.contentSequence },
+        mount: null,
       },
       version_id: version, replaced: this.replaced,
     };
@@ -1142,6 +1143,7 @@ describe('FileManager', () => {
         await tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE, node: {
           id: FILE, parent_id: null, name: 'moved.bin', kind: 'file', revision: 2, text_sha256: null,
           content: { version_id: VERSION, sha256: node.syncedSha256!, size: node.contentSize!, seq: 1 },
+          mount: null,
         } }], false, 2);
         expect(f.vault.calls.some((call) => call.method === 'rename' && call.from === 'asset.bin')).toBe(false);
         expect(f.manager.isPlaceholder('moved.bin')).toBe(false);
@@ -1405,7 +1407,7 @@ describe('FileManager', () => {
       expect(f.vault.binary('asset.bin')).toEqual(bytes('large'));
       await f.tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE, node: {
         id: FILE, parent_id: null, name: rename === 'remote' ? 'moved.bin' : 'asset.bin', kind: 'file',
-        revision: rename === 'remote' ? 2 : 1, text_sha256: null, content,
+        revision: rename === 'remote' ? 2 : 1, text_sha256: null, content, mount: null,
       } }], false, 2);
       if (rename === true) await f.rename('moved.bin');
       const path = rename ? 'moved.bin' : 'asset.bin';
@@ -1479,7 +1481,7 @@ describe('FileManager', () => {
         });
       }
       await f.tree.applyRemotePage([{ seq: 2, kind: 'node.upsert', node_id: FILE, node: {
-        id: FILE, parent_id: null, name: path, kind: 'file', revision: 2, text_sha256: null, content,
+        id: FILE, parent_id: null, name: path, kind: 'file', revision: 2, text_sha256: null, content, mount: null,
       } }], false, 2);
       expect(f.tree.trackedNodes().get(FILE)?.path).toBe(path);
       expect(f.vault.calls.some((call) => call.method === 'rename' && call.from === 'asset.bin')).toBe(false);
