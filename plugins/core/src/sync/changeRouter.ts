@@ -33,7 +33,7 @@ export class PluginDeleteReceipts {
 export class MoveBackReceipts {
   private readonly expected = new Map<string, number>();
   private descendantRename: DescendantRename | null = null;
-  private deletedMounts: string[][] = [];
+  private deletedSubtree: string[] | null = null;
 
   record(from: string, to: string): void {
     const key = receiptKey(from, to);
@@ -65,16 +65,18 @@ export class MoveBackReceipts {
     this.descendantRename = { from: from.split('/'), to: to.split('/') };
   }
 
-  suppressDeletedMounts(paths: readonly string[]): void {
-    this.deletedMounts = paths.map((path) => path.split('/'));
+  /** A delete covering a mount stands for its whole subtree; the engine drops the rest of its batch. */
+  suppressDeletedSubtree(path: string): void {
+    this.deletedSubtree = path.split('/');
   }
 
   consumeDeletedDescendant(change: LocalChange): boolean {
-    if (change.type === 'delete') {
+    const top = this.deletedSubtree;
+    if (change.type === 'delete' && top !== null) {
       const path = change.path.split('/');
-      if (this.deletedMounts.some((mount) => path.length > mount.length && hasPrefix(path, mount))) return true;
+      if (path.length > top.length && hasPrefix(path, top)) return true;
     }
-    this.deletedMounts = [];
+    this.deletedSubtree = null;
     return false;
   }
 }
@@ -105,7 +107,7 @@ export function routeChange(
       return record?.mount !== undefined && hasPrefix(top.split('/'), path) ? [{ top, record }] : [];
     });
     if (mounted.length > 0) {
-      receipts.suppressDeletedMounts(mounted.map(({ top }) => top));
+      receipts.suppressDeletedSubtree(change.path);
       let routed: Routed;
       const exact = exactTop === null ? null : index.root(exactTop.rootId);
       if (exact?.mount !== undefined) {

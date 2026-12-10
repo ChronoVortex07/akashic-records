@@ -6,6 +6,7 @@ import type { FileHooks } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync, type DocHooks, type TreeApi } from '../src/sync/tree';
+import { deferred } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const VAULT_ID = '10101010101010101010101010101010';
@@ -815,6 +816,32 @@ describe('TreeSync local operation queue', () => {
 
     expect(await store.queued()).toEqual([]);
     expect(await store.nodes()).toEqual([]);
+  });
+
+  it('a refused delete reads as refused for a forget that shares its queued operation', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [localNode({ id: FOLDER_ID, name: 'Shared', path: 'Shared', kind: 'folder' })] });
+    const answer = deferred<void>();
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [view({ id: FOLDER_ID, name: 'Shared', kind: 'folder' })] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => {
+        await answer.promise;
+        return { results: ops.map((op) => ({ op_id: op.op_id, status: 'nested_root' as const, node: null })) };
+      }),
+    };
+    const { tree } = makeTree(api, store, new MemoryVault());
+    const flush = vi.spyOn(tree, 'flush');
+
+    const deleting = tree.onLocalChange({ type: 'delete', path: 'Shared', kind: 'folder' });
+    await vi.waitFor(() => expect(api.applyOps).toHaveBeenCalledOnce());
+    const forgetting = tree.forgetSubtree(FOLDER_ID);
+    await vi.waitFor(() => expect(flush).toHaveBeenCalledTimes(2));
+    answer.resolve();
+    await deleting;
+
+    await expect(forgetting).resolves.toBe(false);
+    expect(api.applyOps).toHaveBeenCalledOnce();
+    expect(await store.queued()).toEqual([]);
   });
 
   it('sends at most 100 persisted operations per request and preserves order', async () => {

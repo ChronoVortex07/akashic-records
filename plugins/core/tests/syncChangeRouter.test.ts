@@ -347,6 +347,26 @@ describe('change router', () => {
     ]);
   });
 
+  it('a late delete beneath a folder covering a mount is suppressed in every root', () => {
+    const index = placementIndex([root(FIRST, 'A'), { ...root(SECOND, 'A/Container/Shared'),
+      mount: { parentRootId: FIRST, mountNodeId: '3'.repeat(32) } }]);
+    const receipts = new MoveBackReceipts();
+
+    expect(routeChange({ type: 'delete', path: 'A/Container', kind: 'folder' }, index, receipts)).toEqual([
+      { type: 'root', rootId: FIRST, change: { type: 'delete', path: 'Container', kind: 'folder' } },
+      { type: 'topDeleted', rootId: SECOND, mounted: true },
+    ]);
+    for (const path of ['A/Container/Own.md', 'A/Container/Shared/Note.md', 'A/Container/Shared']) {
+      expect(routeChange({ type: 'delete', path, kind: 'file' }, index, receipts)).toEqual([{ type: 'local' }]);
+    }
+    expect(routeChange({ type: 'delete', path: 'A/Note.md', kind: 'file' }, index, receipts)).toEqual([
+      { type: 'root', rootId: FIRST, change: { type: 'delete', path: 'Note.md', kind: 'file' } },
+    ]);
+    expect(routeChange({ type: 'delete', path: 'A/Container/Own.md', kind: 'file' }, index, receipts)).toEqual([
+      { type: 'root', rootId: FIRST, change: { type: 'delete', path: 'Container/Own.md', kind: 'file' } },
+    ]);
+  });
+
   it("a folder rename containing a placement top is placement-only for that root and a tree rename for its parent root's own children", async () => {
     const records = [root(FIRST, '', 'Whole vault'), root(SECOND, 'Projects/Shared')];
     const vault = new MemoryVault({

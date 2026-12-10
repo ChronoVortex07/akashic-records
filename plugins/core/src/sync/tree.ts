@@ -303,21 +303,17 @@ export class TreeSync {
       const nodeId = this.index.byPath(change.path);
       const node = nodeId === null ? undefined : this.localNodes.get(nodeId);
       if (node === undefined) return;
-      const operation: QueuedOp = {
-        op_id: newId(),
-        type: 'delete',
-        node_id: node.id,
-        expected_revision: node.revision,
-        retryCount: 0,
-        originPath: node.path,
-      };
-      await this.store.mutate({ enqueueOps: [operation] });
-      this.awaitingDeleteResults.add(operation.op_id);
-      try { await this.flush(); }
-      finally {
-        this.awaitingDeleteResults.delete(operation.op_id);
-        this.refusedDeletes.delete(operation.op_id);
-      }
+      await this.store.mutate({
+        enqueueOps: [{
+          op_id: newId(),
+          type: 'delete',
+          node_id: node.id,
+          expected_revision: node.revision,
+          retryCount: 0,
+          originPath: node.path,
+        }],
+      });
+      await this.flush();
       return;
     }
 
@@ -779,15 +775,17 @@ export class TreeSync {
         await this.store.mutate({ dequeueOpIds: [operation.op_id] });
         return true;
       }
-      const subtree = [...this.subtreeIds(local.id)].flatMap((id) => {
+      const order = (node: LocalNode): string => node.path.split('/').map(nameKey).join('\0');
+      const mounts = [...this.subtreeIds(local.id)].flatMap((id) => {
         const node = this.localNodes.get(id);
-        return node === undefined ? [] : [node];
-      });
-      const mounts = subtree.filter((node) => node.mount != null);
+        return node?.mount == null ? [] : [node];
+      }).sort((left, right) => order(left) < order(right) ? -1 : 1);
       await this.host?.prepareNestedDeleteUndo?.(operation.originPath ?? local.path);
-      await this.roleGate?.restoreRefusedDelete(local, mounts);
-      await this.host?.restoreMountedDelete?.(mounts.flatMap((node) => node.mount == null ? [] : [node.mount.rootId]));
+      await this.roleGate?.restoreDeletedSubtree(local, mounts);
+      await this.host?.restoreMountedDelete?.(mounts.map((node) => node.mount!.rootId));
       await this.store.mutate({ dequeueOpIds: [operation.op_id] });
+      // Dequeued first: a refused op is never handled twice, so it is announced at most once.
+      this.roleGate?.refusedDelete(mounts[0]?.name ?? local.name);
       if (this.awaitingDeleteResults.has(operation.op_id)) this.refusedDeletes.add(operation.op_id);
       return true;
     }

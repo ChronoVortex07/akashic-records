@@ -764,7 +764,10 @@ export class SyncEngine {
         }
       }
     }
-    for (const rootId of restore) await this.held.get(rootId)?.runtime.restoreDeletedRoot();
+    for (const rootId of restore) {
+      try { await this.held.get(rootId)?.runtime.restoreDeletedRoot(); }
+      catch (error: unknown) { this.recordHostError(error); }
+    }
   }
 
   async updatePlacement(rootId: string, to: string, name?: string): Promise<void> {
@@ -1464,10 +1467,7 @@ export class SyncEngine {
           await this.deleteQuietPromise;
           continue;
         }
-        const batch = this.pendingChanges.splice(0);
-        const mounted = [...this.records.values()].filter((record) => record.mount !== undefined && batch.some((change) =>
-          change.type === 'delete' && pathContains(change.path, record.path)));
-        if (mounted.length > 0) this.receipts.suppressDeletedMounts(mounted.map(({ path }) => path));
+        const batch = this.withoutCoveredDeletes(this.pendingChanges.splice(0));
         const deletedRoots = await this.deletedRoots(batch);
         for (const change of batch) {
           try {
@@ -1488,6 +1488,19 @@ export class SyncEngine {
     } finally {
       this.routingChanges = false;
     }
+  }
+
+  /** A delete covering a mount is the only delete for its subtree, in every root and in any event order. */
+  private withoutCoveredDeletes(batch: Parameters<typeof routeChange>[0][]): Parameters<typeof routeChange>[0][] {
+    const mounts = [...this.records.values()].flatMap((record) => record.mount === undefined ? [] : [record.path]);
+    const covering = batch.flatMap((change) =>
+      change.type === 'delete' && mounts.some((mount) => pathContains(change.path, mount)) ? [change.path] : []);
+    return batch.filter((change) => {
+      const covered = change.type === 'delete' &&
+        covering.some((top) => pathKey(top) !== pathKey(change.path) && pathContains(top, change.path));
+      if (covered) this.arrivals.delete(change);
+      return !covered;
+    });
   }
 
   private async deletedRoots(batch: readonly Parameters<typeof routeChange>[0][]): Promise<Set<string>> {
@@ -1811,5 +1824,6 @@ function parentPath(path: string): string {
 }
 
 function pathContains(parent: string, child: string): boolean {
-  return pathKey(parent) === pathKey(child) || pathKey(child).startsWith(`${pathKey(parent)}/`);
+  const path = child.split('/');
+  return parent.split('/').every((part, index) => nameKey(part) === nameKey(path[index] ?? ''));
 }

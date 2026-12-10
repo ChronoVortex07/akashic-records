@@ -254,13 +254,13 @@ export class RoleGate {
     return 'handled';
   }
 
-  async restoreRefusedDelete(node: LocalNode, mounts: readonly LocalNode[]): Promise<void> {
-    await this.restore(node, mounts);
-    this.deps.notice(`‘${node.name}’ has its own sharing. Only its owner or a manager can delete it.`);
+  /** A refused delete brings back only what is missing on disk; mounts keep their folder, not content. */
+  restoreDeletedSubtree(node: LocalNode, mounts: readonly LocalNode[] = []): Promise<void> {
+    return this.restore(node, mounts, true);
   }
 
-  restoreDeletedSubtree(node: LocalNode): Promise<void> {
-    return this.restore(node);
+  refusedDelete(name: string): void {
+    this.deps.notice(`‘${name}’ has its own sharing. Only its owner or a manager can delete it.`);
   }
 
   private captureRescueEvent(change: LocalChange): RescueEvent {
@@ -387,19 +387,17 @@ export class RoleGate {
   private at(path: string): LocalNode | undefined {
     return [...this.deps.tree.trackedNodes().values()].find((node) => nameKey(node.path) === nameKey(path));
   }
-  private async restore(node: LocalNode, mounts: readonly LocalNode[] = []): Promise<void> {
+  private async restore(node: LocalNode, mounts: readonly LocalNode[] = [], missingOnly = false): Promise<void> {
     const mountIds = new Set(mounts.map((entry) => entry.id));
     const nodes = [...new Map([node, ...this.deps.tree.trackedNodes().values(), ...mounts]
       .map((entry) => [entry.id, entry])).values()]
       .filter((entry) => entry.id === node.id || entry.path.startsWith(`${node.path}/`))
       .sort((a, b) => a.path.length - b.path.length);
     for (const entry of nodes) {
-      if (mountIds.has(entry.id)) {
-        if (entry.kind === 'folder') await this.adapter.createFolder(entry.path);
-        continue;
-      }
       if (entry.kind === 'folder') await this.adapter.createFolder(entry.path);
-      else await this.deps.tree.restore(entry);
+      else if (!mountIds.has(entry.id) && !(missingOnly && await this.adapter.stat(entry.path) !== null)) {
+        await this.deps.tree.restore(entry);
+      }
     }
   }
   private get rescueAdapter(): VaultAdapter { return this.deps.rescue?.adapter ?? this.adapter; }

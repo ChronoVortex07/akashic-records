@@ -5,6 +5,36 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 8 fix round 1 (2026-12-10): the highest delete in a batch
+that covers a mount (or is one) is now the only delete for its subtree in every
+root, in any event order; a late delete beneath it is suppressed by the router.
+A refusal restores only entries missing on disk, names the first blocking mount
+in path order, is announced once per operation after its dequeue, and a nested
+restore failure is recorded instead of resending the operation. The nested root
+restores from its tracked durable copy without a relist. All fourteen mutations
+below were killed and restored; the focused gate passed **331/331**
+(`2781-scripts-plugin-sh-filter-akashic-records.log`), the full plugin gate
+**1,846** with **55 skipped** (`2782-scripts-plugin-sh-check.log`), and the
+one-shot E2E run **55/55** (`2780-scripts-e2e-sh.log`). Evidence is appended
+under `## Fix round 1` in the Task 8 report.
+
+| 3R-2a Task 8 fix round 1 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Route the whole batch without dropping deletes beneath a covering delete | `deleting a folder holding a mounted root without manager is undone`; `owner deleting a mounted folder trashes it as one batch` (children first, mount before sibling) | 4 failed; sibling, mount and nested deletes sent separately (`2763-scripts-plugin-sh-filter-akashic-records.log`) |
+| Key the late-delete receipt on the mount top | `a late delete beneath a folder covering a mount is suppressed in every root` | 1 failed; the parent's own child was routed (`2764-scripts-plugin-sh-filter-akashic-records.log`) |
+| Engine path containment by equality only | Same four engine cases | 4 failed (`2765-scripts-plugin-sh-filter-akashic-records.log`) |
+| Name the deleted item in the refusal notice | Container delete, Make-local and refusal-notice regressions | 7 failed; `‘Container’` instead of `‘Shared’` (`2766-scripts-plugin-sh-filter-akashic-records.log`) |
+| Leave the reached mounts unsorted | `a refused delete reaching several mounts names the first in path order` | 1 failed (`2767-scripts-plugin-sh-filter-akashic-records.log`) |
+| Let a nested restore failure propagate | `a refused delete whose nested restore fails is announced once and never resent` | 1 failed; resent with a second notice (`2768-scripts-plugin-sh-filter-akashic-records.log`) |
+| Restore every entry of a refused subtree | `make local over a mount follows the delete ruling` | 1 failed; intact attachment re-downloaded (`2769-scripts-plugin-sh-filter-akashic-records.log`) |
+| Announce the refusal before the parent restore | `a refused delete is announced once when its own restore has to be retried` | 1 failed; notice before a failed restore (`2772-scripts-plugin-sh-filter-akashic-records.log`) |
+| Restore the delete markers in the plain local-delete path | `a refused delete reads as refused for a forget that shares its queued operation` | 1 failed; refusal read as accepted (`2773-scripts-plugin-sh-filter-akashic-records.log`) |
+| Mark a standalone top delete as mounted | `standalone nested top delete is still Leave` | 1 failed; no Leave (`2774-scripts-plugin-sh-filter-akashic-records.log`) |
+| Resolve the root before the mounted short-circuit | `a mounted top delete is a no-op even when the root is not in view` | 1 failed; threw (`2775-scripts-plugin-sh-filter-akashic-records.log`) |
+| Relist the nested root before restoring it | Refused-delete regressions | 6 failed; nested note restored empty (`2776-scripts-plugin-sh-filter-akashic-records.log`) |
+| Let the parent trash inside a mount | `other device gets one trash pass with unsynced nested edits rescued` | 1 failed (`2777-scripts-plugin-sh-filter-akashic-records.log`) |
+| Let the parent trash non-empty folders | Same | 1 failed; unsynced disk edit trashed before rescue (`2778-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 8 (2026-12-10): deletes covering mounted roots now route
 one parent-root delete while suppressing nested-root descendant operations. A
 `nested_root` refusal rolls back any pending or completed Make-local boundary, restores both

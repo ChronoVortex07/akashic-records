@@ -1027,17 +1027,15 @@ describe('RootActions', () => {
     expect(fixture.api.leave).not.toHaveBeenCalled();
   });
 
-  it('standalone nested top delete is still Leave', async () => {
-    const fixture = setup({ ...record(), role: 'editor', ownerName: 'Alex' });
-    fixture.prompt.mockResolvedValue('leave');
+  it('a mounted top delete is a no-op even when the root is not in view', async () => {
+    const fixture = setup();
+    fixture.engine.rootRecord.mockReturnValue(null);
 
-    await fixture.actions.onTopDeleted(ROOT, false);
+    await expect(fixture.actions.onTopDeleted(ROOT, true)).resolves.toBe('kept');
 
-    expect(fixture.prompt).toHaveBeenCalledWith({
-      message: "Leave ‘Projects’?",
-      actions: [{ id: 'leave', label: 'Leave', warning: true }, { id: 'move-back', label: 'Move back' }],
-    });
-    expect(fixture.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT);
+    expect(fixture.prompt).not.toHaveBeenCalled();
+    expect(fixture.api.trashRoot).not.toHaveBeenCalled();
+    expect(fixture.api.leave).not.toHaveBeenCalled();
   });
 
   it('make local stops finalization when the delete ruling refuses it', async () => {

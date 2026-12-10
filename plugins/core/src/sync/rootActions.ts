@@ -247,8 +247,8 @@ export class RootActions {
   }
 
   async onTopDeleted(rootId: string, mounted = false): Promise<'left' | 'kept'> {
-    const root = this.requiredRoot(rootId);
     if (mounted) return 'kept';
+    const root = this.requiredRoot(rootId);
     if (root.role === 'owner') {
       await this.api.trashRoot(rootId);
       return 'kept';
