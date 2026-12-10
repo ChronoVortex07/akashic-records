@@ -122,6 +122,7 @@ def _op_result(value: Any) -> OpResult:
         op_id=value.op_id,
         status=value.status,
         node=None if value.node is None else _node(value.node),
+        root_id=value.root_id,
     )
 
 

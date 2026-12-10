@@ -16,6 +16,8 @@ from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
 from . import node_rows, policy, quota
+from .access_change import apply_access_change, capture_access
+from .account_feed import AccountFeed, AccountFeedCoordinator, AccountFeedNotification
 from .feed_notify import FeedNotifier
 from .feed_store import current_sequence, write_event
 from .models import (
@@ -36,6 +38,7 @@ from .models import (
 )
 from .names import name_key, validate_name
 from .policy import Permission, VaultRole
+from .roots import purge_roots, rename_root_nodes
 
 _ID_RE = re.compile(r"[0-9a-f]{32}")
 _KINDS = frozenset({"folder", "note", "file"})
@@ -54,6 +57,7 @@ class TreeService:
         self._audit = audit
         self._clock = clock
         self._notifier = notifier
+        self._account_events = AccountFeedCoordinator(AccountFeed(db, clock), notifier)
 
     def create_vault(
         self,
@@ -154,6 +158,8 @@ class TreeService:
         ops: list[TreeOp],
     ) -> list[OpResult]:
         published_seqs: list[int] = []
+        root_notifications: list[tuple[str, int]] = []
+        account_notifications: list[AccountFeedNotification] = []
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             policy.require(conn, user_id, vault_id, Permission.READ)
@@ -164,28 +170,38 @@ class TreeService:
                        WHERE device_session_id = ? AND op_id = ?""",
                     (session_id, op.op_id),
                 ).fetchone()
-                if stored is not None:
-                    results.append(self._decode_result(stored["result_json"]))
-                    continue
-
                 self._validate_op(op)
+                moved = self._moved_result(conn, user_id, vault_id, op)
+                if moved is not None and stored is not None:
+                    results.append(moved)
+                    continue
+                if stored is not None:
+                    receipt = self._decode_result(stored["result_json"])
+                    # Redirects are hints, not completed mutations: re-evaluate
+                    # them after another split, trash, or retry in the new root.
+                    if receipt.status != "moved":
+                        results.append(receipt)
+                        continue
                 policy.require(
                     conn,
                     user_id,
                     vault_id,
                     self._permission_for(op),
                 )
-                result, seqs = self._apply_one(
-                    conn,
-                    user_id,
-                    session_id,
-                    vault_id,
-                    op,
-                )
+                if moved is not None:
+                    result, seqs = moved, []
+                else:
+                    result, seqs = self._apply_one(
+                        conn, user_id, session_id, vault_id, op,
+                        account_notifications, root_notifications,
+                    )
                 conn.execute(
                     """INSERT INTO tree_ops
                        (device_session_id, op_id, vault_id, result_json, created_at)
-                       VALUES (?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(device_session_id, op_id) DO UPDATE SET
+                           vault_id = excluded.vault_id, result_json = excluded.result_json,
+                           created_at = excluded.created_at""",
                     (
                         session_id,
                         op.op_id,
@@ -199,7 +215,30 @@ class TreeService:
 
         if published_seqs:
             self._notifier.publish(vault_id, max(published_seqs))
+        for notification in root_notifications:
+            self._notifier.publish(*notification)
+        self._account_events.publish_many(account_notifications)
         return results
+
+    @staticmethod
+    def _moved_result(conn: sqlite3.Connection, user_id: str, vault_id: str, op: TreeOp) -> OpResult | None:
+        node = conn.execute("SELECT vault_id FROM nodes WHERE id = ?", (op.node_id,)).fetchone()
+        if node is not None and node["vault_id"] != vault_id:
+            if (policy.vault_role(conn, user_id, node["vault_id"]) is not None
+                    and vault_id in {row["id"] for row in policy.root_chain(conn, node["vault_id"])[1:]}):
+                return OpResult(op.op_id, "moved", None, node["vault_id"])
+        if op.type == "create" and op.parent_id is not None:
+            parent = conn.execute(
+                "SELECT vault_id, mount_root_id FROM nodes WHERE id = ? AND deleted_at IS NULL", (op.parent_id,),
+            ).fetchone()
+            if parent is not None:
+                if (parent["vault_id"] == vault_id and parent["mount_root_id"] is not None
+                        and policy.vault_role(conn, user_id, parent["mount_root_id"]) is not None):
+                    return OpResult(op.op_id, "moved", None, parent["mount_root_id"])
+                if (policy.vault_role(conn, user_id, parent["vault_id"]) is not None
+                        and vault_id in {row["id"] for row in policy.root_chain(conn, parent["vault_id"])[1:]}):
+                    return OpResult(op.op_id, "moved", None, parent["vault_id"])
+        return None
 
     def list_trash(self, user_id: str, vault_id: str) -> list[TrashEntry]:
         with self._db.connect() as conn:
@@ -233,10 +272,21 @@ class TreeService:
             conn.execute("BEGIN IMMEDIATE")
             policy.require(conn, user_id, vault_id, Permission.EMPTY_TRASH)
             owner_id = quota.vault_owner(conn, vault_id)
+            nested_roots = [row["id"] for row in conn.execute(
+                """SELECT id FROM vaults WHERE trash_batch IN (
+                   SELECT trash_batch FROM nodes WHERE vault_id = ? AND deleted_at IS NOT NULL
+                )""", (vault_id,),
+            )]
+            conn.execute(
+                """DELETE FROM split_intents WHERE node_id IN (
+                   SELECT id FROM nodes WHERE vault_id = ? AND deleted_at IS NOT NULL
+                )""", (vault_id,),
+            )
             purged = conn.execute(
                 "DELETE FROM nodes WHERE vault_id = ? AND deleted_at IS NOT NULL",
                 (vault_id,),
             ).rowcount
+            purge_roots(conn, nested_roots)
             quota.recompute(conn, owner_id)
             self._audit.record(
                 conn,
@@ -303,17 +353,19 @@ class TreeService:
         session_id: str,
         vault_id: str,
         op: TreeOp,
+        account_notifications: list[AccountFeedNotification],
+        root_notifications: list[tuple[str, int]],
     ) -> tuple[OpResult, list[int]]:
         if op.type == "create":
             return self._create_node(conn, vault_id, op)
         if op.type == "rename":
-            return self._rename_node(conn, vault_id, op)
+            return self._rename_node(conn, vault_id, op, account_notifications, root_notifications)
         if op.type == "move":
             return self._move_node(conn, vault_id, op)
         if op.type == "delete":
-            return self._delete_node(conn, user_id, session_id, vault_id, op)
+            return self._delete_node(conn, user_id, session_id, vault_id, op, account_notifications)
         if op.type == "restore":
-            return self._restore_node(conn, user_id, session_id, vault_id, op)
+            return self._restore_node(conn, user_id, session_id, vault_id, op, account_notifications, root_notifications)
         raise ValueError("unsupported tree operation")
 
     def _create_node(
@@ -382,6 +434,8 @@ class TreeService:
         conn: sqlite3.Connection,
         vault_id: str,
         op: TreeOp,
+        account_notifications: list[AccountFeedNotification],
+        root_notifications: list[tuple[str, int]],
     ) -> tuple[OpResult, list[int]]:
         current = self._get_live_node(conn, vault_id, op.node_id)
         if current is None:
@@ -403,6 +457,15 @@ class TreeService:
             return OpResult(op.op_id, "ok", current), []
 
         now = format_utc(self._clock.now())
+        root = conn.execute("SELECT kind FROM vaults WHERE id = ?", (vault_id,)).fetchone()
+        renamed_root = current.mount.root_id if current.mount is not None else vault_id if root["kind"] == "file" else None
+        if renamed_root is not None:
+            root_notifications.extend(rename_root_nodes(conn, renamed_root, op.name, now))
+            account_notifications.extend(self._account_events.append_many(
+                conn, [user for user, root_id in capture_access(conn, [renamed_root]) if root_id == renamed_root],
+                "root.updated", renamed_root,
+            ))
+            return OpResult(op.op_id, "ok", self._get_live_node(conn, vault_id, current.id)), []
         conn.execute(
             """UPDATE nodes SET name = ?, name_key = ?, revision = revision + 1,
                                 updated_at = ?
@@ -463,6 +526,7 @@ class TreeService:
         session_id: str,
         vault_id: str,
         op: TreeOp,
+        account_notifications: list[AccountFeedNotification],
     ) -> tuple[OpResult, list[int]]:
         current = self._get_live_node(conn, vault_id, op.node_id)
         if current is None:
@@ -478,15 +542,37 @@ class TreeService:
                    JOIN subtree AS s ON n.parent_id = s.id
                    WHERE n.vault_id = ? AND n.deleted_at IS NULL
                )
-               SELECT n.id, n.parent_id FROM nodes AS n
+               SELECT n.id, n.parent_id, n.mount_root_id FROM nodes AS n
                JOIN subtree AS s ON s.id = n.id
                ORDER BY n.id""",
             (op.node_id, vault_id, vault_id),
         ).fetchall()
+        nested_roots: set[str] = set()
+        for row in rows:
+            if row["mount_root_id"] is not None:
+                nested_roots.add(row["mount_root_id"])
+                nested_roots.update(policy.descendant_roots(conn, row["mount_root_id"]))
+        if any(policy.vault_role(conn, user_id, nested) not in (VaultRole.OWNER, VaultRole.MANAGER) for nested in nested_roots):
+            return OpResult(op.op_id, "nested_root", None), []
+        before = capture_access(conn, nested_roots)
         now_value = self._clock.now()
         now = format_utc(now_value)
         purge_after = format_utc(now_value + timedelta(days=30))
         trash_batch = secrets.token_hex(16)
+        for nested in nested_roots:
+            conn.execute(
+                """UPDATE vaults SET deleted_at = ?, deleted_by_session = ?,
+                   purge_after = ?, trash_batch = ?, updated_at = ? WHERE id = ?""",
+                (now, session_id, purge_after, trash_batch, now, nested),
+            )
+            # Until renewal a moved document can still be tagged with the
+            # parent. A real delete closes those sockets by document id too.
+            conn.execute(
+                """INSERT INTO kick_outbox(kind, target_id, created_at, next_attempt_at)
+                   SELECT 'node', id, ?, ? FROM nodes WHERE vault_id = ?
+                     AND kind = 'note' AND deleted_at IS NULL AND mount_root_id IS NULL""",
+                (now, now, nested),
+            )
         seqs: list[int] = []
         for row in rows:
             conn.execute(
@@ -522,6 +608,9 @@ class TreeService:
                 "count": len(rows),
             },
         )
+        account_notifications.extend(apply_access_change(
+            conn, before, capture_access(conn, nested_roots), now, self._account_events,
+        ))
         return OpResult(op.op_id, "ok", None), seqs
 
     def _restore_node(
@@ -531,6 +620,8 @@ class TreeService:
         session_id: str,
         vault_id: str,
         op: TreeOp,
+        account_notifications: list[AccountFeedNotification],
+        root_notifications: list[tuple[str, int]],
     ) -> tuple[OpResult, list[int]]:
         root = conn.execute(
             """SELECT * FROM nodes
@@ -541,6 +632,8 @@ class TreeService:
         if root is None:
             return OpResult(op.op_id, "not_found", None), []
         batch = root["trash_batch"]
+        nested_roots = [row["id"] for row in conn.execute("SELECT id FROM vaults WHERE trash_batch = ?", (batch,))]
+        before = capture_access(conn, nested_roots)
         rows = conn.execute(
             """SELECT id FROM nodes
                WHERE vault_id = ? AND trash_batch = ? AND deleted_at IS NOT NULL
@@ -595,6 +688,15 @@ class TreeService:
                 self._write_feed(conn, vault_id, row["id"], "node.upsert", now)
             )
 
+        conn.execute(
+            """UPDATE vaults SET deleted_at = NULL, deleted_by_session = NULL,
+               purge_after = NULL, trash_batch = NULL, updated_at = ? WHERE trash_batch = ?""", (now, batch),
+        )
+        if root["mount_root_id"] is not None:
+            root_notifications.extend(rename_root_nodes(conn, root["mount_root_id"], restored_name, now))
+        account_notifications.extend(apply_access_change(
+            conn, before, capture_access(conn, nested_roots), now, self._account_events,
+        ))
         self._audit.record(
             conn,
             action="node.restored",
@@ -619,7 +721,7 @@ class TreeService:
         now: str,
     ) -> tuple[str, int | None]:
         existing = self._find_live_name(conn, vault_id, None, "Restored")
-        if existing is not None and existing["kind"] == "folder":
+        if existing is not None and existing["kind"] == "folder" and existing["mount_root_id"] is None:
             return existing["id"], None
 
         folder_name = self._available_restore_name(
@@ -726,7 +828,7 @@ class TreeService:
             conn.execute(
                 """SELECT 1 FROM nodes
                    WHERE id = ? AND vault_id = ? AND kind = 'folder'
-                     AND deleted_at IS NULL""",
+                     AND deleted_at IS NULL AND mount_root_id IS NULL""",
                 (parent_id, vault_id),
             ).fetchone()
             is not None
@@ -849,7 +951,7 @@ class TreeService:
                 ),
             }
         return json.dumps(
-            {"op_id": result.op_id, "status": result.status, "node": node},
+            {"op_id": result.op_id, "status": result.status, "node": node, "root_id": result.root_id},
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -908,4 +1010,5 @@ class TreeService:
             op_id=value["op_id"],
             status=cast(OpStatus, value["status"]),
             node=node,
+            root_id=value.get("root_id"),
         )

@@ -5,6 +5,45 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 3 (2026-12-10): transactional splits preserve content and
+ids, return moved-node redirects, and trash nested roots with their mount batch.
+The required RED command had **24 failures** after correcting the fixture
+(`2398-scripts-test-backend-sh-tests-test-sync-.log`); the required focused GREEN
+command passed **132/132** (`2408-scripts-test-backend-sh-tests-test-sync-.log`).
+Additional regressions cover HTTP redirect serialization, contentless mounts,
+hidden redirect receipts, restore races, post-commit publication and stale
+parent-tagged relay connections on actual deletion. All 19 isolated mutations
+below failed and were restored. Relay tests passed **88/88**
+(`2431-scripts-plugin-sh-filter-akashic-records.log`), relay typechecking passed
+(`2433-scripts-plugin-sh-filter-akashic-records.log`), and the single live e2e
+run passed **55/55** with all 82 log mutations rejected and clean service logs
+(`2434-scripts-e2e-sh.log`). The full backend gate passed **2,399/2,399** with
+warnings treated as errors (`2432-scripts-test-backend-sh-q.log`). Implementation
+and TDD details are in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-3-report.md`.
+
+| 3R-2a Task 3 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Write `node.removed` for split descendants | `test_split_emits_one_root_mounted_and_no_removals` | 1 failed; four forbidden removal events appeared (`2409-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Skip the open/committing upload busy check | `test_split_refuses_while_busy` | 2 failed; busy splits returned 200 instead of 409 (`2424-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Return `not_found` for a moved node | `test_ops_on_moved_nodes_answer_moved` | 1 failed; HTTP response lost the moved status and destination (`2411-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Allow editors to delete over mounts | `test_delete_over_a_mount` | 2 failed; refused deletes became successful (`2412-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Require READ instead of SHARE for split | `test_split_needs_share_permission` | 2 failed; editor/viewer requests returned 200 instead of concealed 404 (`2413-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Ignore the tuple bound to an intent | `test_split_is_idempotent_by_intent` | 1 failed; a conflicting tuple returned 200 (`2425-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Raise the explicit depth cap to nine | `test_depth_9_is_refused` | 2 failed; both direct and reparenting cases reached the policy invariant instead of returning 409 (`2415-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Omit the parent's revision-floor bump | `test_split_bumps_both_client_floors` | 1 failed; the parent floor stayed zero (`2416-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Make the sharer the new root's owner | `test_manager_split_preserves_parent_owner` | 1 failed; the same-owner invariant rejected the manager split (`2417-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Allow uploads on a mount | `test_upload_cannot_attach_content_to_a_mount` | 1 failed; upload start was accepted (`2418-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Replay a cached redirect without revalidation | `test_moved_receipt_does_not_reveal_a_trashed_nested_root` | 1 failed; the hidden destination id was returned (`2419-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Omit document kicks for batch-trashed roots | `test_delete_over_a_mount` | 2 failed; the moved note had no kick to close a stale parent tag (`2420-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Allow direct trash of a nested root | `test_nested_root_lifecycle_requires_the_mount` | 1 failed; trash returned 204 instead of 409 (`2426-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Skip the nested-root restore conflict | `test_nested_root_lifecycle_requires_the_mount` | 1 failed; restore returned 404 instead of the required 409 (`2422-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Commit the split before applying access events | `test_split_is_one_transaction_and_publishes_only_after_commit` | 1 failed; injected failure left changed database state (`2423-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Allow a mount as a move destination | `test_ops_on_moved_nodes_answer_moved` | 1 failed; the move returned ok instead of invalid_parent (`2427-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Omit descendants from root purge | `test_purging_a_trashed_parent_root_purges_its_nested_roots` | 1 failed, 2 controls passed; parent purge violated immediate FKs (`2428-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Remove the split route's device guard | `test_split_route_guard_and_validation`; `test_root_route_inventory_is_complete_and_device_guarded` | 2 failed; authentication and one-guard inventory checks caught it (`2429-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Remove the relay renewal root-mismatch check | `a connection tagged with the parent closes at renewal once validation names the nested root` | 1 failed, 63 skipped; the stale connection did not close (`2430-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 2 (2026-12-10): one transactional access diff now drives
 nested-root kicks and account events; People exposes effective inherited roles
 without ancestor metadata. The required RED gate had 24 failing regressions

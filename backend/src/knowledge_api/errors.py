@@ -32,6 +32,10 @@ class ErrorCode(StrEnum):
     TOO_MANY_UPLOADS = "too_many_uploads"
     UPDATE_REQUIRED = "update_required"
     ROLE_INHERITED = "role_inherited"
+    SPLIT_BUSY = "split_busy"
+    TOO_DEEP = "too_deep"
+    CONFLICT = "conflict"
+    MOVED = "moved"
     RANGE_NOT_SATISFIABLE = "range_not_satisfiable"
     INTERNAL_ERROR = "internal_error"
 

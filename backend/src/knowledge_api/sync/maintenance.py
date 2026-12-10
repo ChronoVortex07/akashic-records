@@ -14,6 +14,7 @@ from .blobs import BlobStore
 from .documents import DocumentService
 from .files import FileService
 from .shares import ShareService
+from .roots import purge_roots
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,11 @@ def run_maintenance(
                ORDER BY v.owner_id""",
             (now,),
         ).fetchall()
+        conn.execute(
+            """DELETE FROM split_intents WHERE node_id IN (
+               SELECT id FROM nodes WHERE deleted_at IS NOT NULL AND purge_after <= ?
+            )""", (now,),
+        )
         nodes_purged = conn.execute(
             """DELETE FROM nodes
                WHERE deleted_at IS NOT NULL AND purge_after <= ?""",
@@ -136,11 +142,10 @@ def run_maintenance(
                ORDER BY owner_id""",
             (now,),
         ).fetchall()
-        roots_purged = conn.execute(
-            """DELETE FROM vaults
-               WHERE deleted_at IS NOT NULL AND purge_after <= ?""",
-            (now,),
-        ).rowcount
+        expired_roots = [row["id"] for row in conn.execute(
+            "SELECT id FROM vaults WHERE deleted_at IS NOT NULL AND purge_after <= ?", (now,),
+        )]
+        roots_purged = purge_roots(conn, expired_roots)
         for row in root_owners:
             quota.recompute(conn, row["owner_id"])
 

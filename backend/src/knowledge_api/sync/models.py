@@ -17,6 +17,8 @@ OpStatus: TypeAlias = Literal[
     "invalid_name",
     "not_found",
     "invalid_parent",
+    "moved",
+    "nested_root",
 ]
 FeedKind: TypeAlias = Literal[
     "node.upsert", "node.removed", "note.content", "root.mounted"
@@ -141,6 +143,7 @@ class OpResult:
     op_id: str
     status: OpStatus
     node: NodeView | None
+    root_id: str | None = None
 
 
 @dataclass(frozen=True)

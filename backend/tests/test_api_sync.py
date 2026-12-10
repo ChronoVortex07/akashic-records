@@ -1052,6 +1052,7 @@ def test_sync_route_inventory_is_complete_and_guarded(sync_case: SyncCase) -> No
         ("PATCH", "/v2/roots/{root_id}"),
         ("POST", "/v2/roots/{root_id}/trash"),
         ("POST", "/v2/roots/{root_id}/restore"),
+        ("POST", "/v2/roots/{root_id}/split"),
         ("GET", "/v2/roots/trash"),
     }
     found = {

@@ -17,6 +17,7 @@ from knowledge_api.audit import AuditLog
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.config import PIECE_BYTES, Settings
 from knowledge_api.db import Database
+from knowledge_api.errors import ApiError, ErrorCode
 
 from . import node_rows, policy, quota
 from .blobs import BlobStore
@@ -193,6 +194,9 @@ class FileService:
                             raise UploadCancelled()
                         node = self._require_file(conn, user_id, node_id, Permission.WRITE, allow_trashed=True)
                         if node["vault_id"] != vault_id:
+                            policy.require(conn, user_id, vault_id, Permission.WRITE)
+                            if vault_id in {row["id"] for row in policy.root_chain(conn, node["vault_id"])[1:]}:
+                                raise ApiError(409, ErrorCode.MOVED, "Item moved to a nested root", extra={"root_id": node["vault_id"]})
                             raise NotVisible()
                         if size < 0 or _SHA256_RE.fullmatch(sha256) is None:
                             raise ValueError("invalid upload size or content address")
@@ -1010,7 +1014,7 @@ class FileService:
         *, allow_trashed: bool = False,
     ) -> sqlite3.Row:
         node = policy.require_node(conn, user_id, node_id, need, allow_trashed=allow_trashed)
-        if node["kind"] != "file":
+        if node["kind"] != "file" or node["mount_root_id"] is not None:
             raise NotVisible()
         return node
 

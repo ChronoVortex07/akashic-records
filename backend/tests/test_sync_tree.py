@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 from dataclasses import dataclass
 from typing import get_args
 
@@ -17,11 +18,138 @@ from knowledge_api.sync.models import OpResult, TreeOp
 from knowledge_api.sync.policy import NotVisible, VaultRole
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock
+from tests.test_sync_split import split_case, sync_case, X, SUB, B, N, N2, OUTSIDE
+from tests.test_api_sync import NOTE_ID, OTHER_VAULT_ID as SPLIT_OTHER_ROOT
 
 
 VAULT_ID = "10" * 16
 OTHER_VAULT_ID = "20" * 16
 SESSION_ID = "30" * 16
+
+
+def test_ops_on_moved_nodes_answer_moved(split_case):
+    c = split_case
+    assert c.split().status_code == 200
+    response = c.base.client.post(
+        f"/v2/vaults/{VAULT_ID}/ops", headers=c.headers,
+        json={"ops": [{"op_id": hex_id(599), "type": "rename", "node_id": NOTE_ID,
+                       "name": "queued.md", "expected_revision": 3}]},
+    )
+    assert response.status_code == 200
+    assert response.json()["results"][0] == {"op_id": hex_id(599), "status": "moved", "node": None, "root_id": N}
+    for kind, node, kwargs in (
+        ("rename", NOTE_ID, {"name": "renamed.md"}),
+        ("delete", NOTE_ID, {}),
+        ("move", NOTE_ID, {"parent_id": None}),
+        ("create", hex_id(600), {"parent_id": X, "name": "new.md", "kind": "note"}),
+        ("create", hex_id(601), {"parent_id": SUB, "name": "new.md", "kind": "note"}),
+    ):
+        op_id = secrets.token_hex(16)
+        result = c.op(kind, node, op_id=op_id, **kwargs)
+        assert (result.status, result.root_id, result.node) == ("moved", N, None)
+        assert c.op(kind, node, op_id=op_id, **kwargs) == result
+    assert c.op("move", OUTSIDE, parent_id=X).status == "invalid_parent"
+    response = c.base.client.post(
+        f"/v2/vaults/{VAULT_ID}/uploads", headers=c.headers,
+        json={"node_id": B, "sha256": "ab" * 32, "size": 10, "base_version_id": None, "intent_id": hex_id(700)},
+    )
+    assert (response.status_code, response.json()["error"]["code"], response.json()["error"]["root_id"]) == (409, "moved", N)
+    assert c.split(node=NOTE_ID, root=N, new=N2, intent=hex_id(702)).status_code == 200
+    assert c.op("rename", NOTE_ID, name="deep.md").root_id == N2
+    result = c.op("rename", NOTE_ID, root=SPLIT_OTHER_ROOT, user=c.base.other_id, name="hidden.md")
+    assert result.status == "not_found" and result.root_id is None
+
+
+def test_redirected_op_can_land_once_in_the_nested_root(split_case):
+    c = split_case
+    assert c.split().status_code == 200
+    op_id = hex_id(710)
+    before = next(n for n in c.app.tree_service.get_tree(c.base.owner_id, N).nodes if n.id == NOTE_ID)
+    assert c.op("rename", NOTE_ID, op_id=op_id, name="landed.md").status == "moved"
+    result = c.op("rename", NOTE_ID, root=N, op_id=op_id, name="landed.md")
+    assert result.status == "ok" and result.node.name == "landed.md"
+    assert result.node.revision == before.revision + 1
+    assert c.op("rename", NOTE_ID, root=N, op_id=op_id, name="landed.md") == result
+
+
+def test_moved_receipt_does_not_reveal_a_trashed_nested_root(split_case):
+    c = split_case
+    assert c.split().status_code == 200
+    op_id = hex_id(711)
+    assert c.op("rename", NOTE_ID, op_id=op_id, name="queued.md").status == "moved"
+    assert c.op("delete", X).status == "ok"
+    result = c.op("rename", NOTE_ID, op_id=op_id, name="queued.md")
+    assert (result.status, result.root_id) == ("not_found", None)
+
+
+@pytest.mark.parametrize("file", [False, True])
+def test_renaming_a_mount_renames_its_root(split_case, file):
+    c = split_case
+    response = c.split(node=NOTE_ID if file else X)
+    assert response.status_code == 200
+    mount = response.json()["parent"]["mount_node_id"]
+    assert c.op("rename", mount, name="new.md").status == "ok"
+    assert c.rows("SELECT name FROM vaults WHERE id = ?", (N,)) == [("new.md",)]
+    if file:
+        assert c.rows("SELECT name FROM nodes WHERE id = ?", (NOTE_ID,)) == [("new.md",)]
+    cursor = c.app.tree_service.get_tree(c.base.owner_id, VAULT_ID).seq
+    c.app.root_service.rename_root(c.base.owner_id, N, "again.md")
+    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("again.md",)]
+    events = c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events
+    assert [(e.kind, e.node_id) for e in events] == [("node.upsert", mount)]
+
+
+def test_renaming_a_nested_file_node_keeps_its_mount_and_root_named_together(split_case):
+    c = split_case
+    response = c.split(node=NOTE_ID)
+    assert response.status_code == 200
+    mount = response.json()["parent"]["mount_node_id"]
+    assert c.op("rename", NOTE_ID, root=N, name="renamed.md").status == "ok"
+    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("renamed.md",)]
+    assert c.rows("SELECT name FROM vaults WHERE id = ?", (N,)) == [("renamed.md",)]
+
+
+def test_nested_root_rename_collision_rolls_back(split_case):
+    c = split_case
+    assert c.split().status_code == 200
+    before = c.rows("SELECT * FROM nodes ORDER BY id")
+    cursor = c.app.tree_service.get_tree(c.base.owner_id, VAULT_ID).seq
+    response = c.base.client.patch(f"/v2/roots/{N}", headers=c.headers, json={"name": "outside"})
+    assert (response.status_code, response.json()["error"]["code"]) == (409, "conflict")
+    assert c.rows("SELECT * FROM nodes ORDER BY id") == before
+    assert c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events == []
+
+
+@pytest.mark.parametrize("delete_mount", [False, True])
+def test_delete_over_a_mount(split_case, delete_mount):
+    from tests.conftest import make_share
+    c = split_case
+    assert c.split(node=SUB, new=N2, intent=hex_id(720)).status_code == 200
+    assert c.split().status_code == 200
+    make_share(c.app.database, VAULT_ID, c.base.other_id, "editor")
+    if not delete_mount:
+        assert c.op("move", X, parent_id=OUTSIDE).status == "ok"
+    target = X if delete_mount else OUTSIDE
+    before = c.rows("SELECT * FROM nodes ORDER BY id")
+    result = c.op("delete", target, user=c.base.other_id)
+    assert result.status == "nested_root"
+    assert c.rows("SELECT * FROM nodes ORDER BY id") == before
+    with c.app.database.connect() as conn:
+        conn.execute("DELETE FROM vault_shares WHERE user_id = ?", (c.base.other_id,))
+    make_share(c.app.database, N, c.base.other_id, "viewer")
+    assert c.op("delete", target).status == "ok"
+    batch = c.rows("SELECT trash_batch, deleted_at, purge_after FROM nodes WHERE id = ?", (target,))[0]
+    assert c.rows("SELECT trash_batch, deleted_at, purge_after FROM vaults WHERE id IN (?, ?)", (N, N2)) == [batch, batch]
+    assert c.app.root_service.list_root_trash(c.base.owner_id) == []
+    assert set(c.rows("SELECT root_id FROM account_feed_events WHERE user_id = ? AND kind = 'root.removed'", (c.base.other_id,))) == {(N,), (N2,)}
+    kicks = c.rows("SELECT target_id FROM kick_outbox WHERE kind = 'user_root'")
+    assert (f"{c.base.other_id}:{N}",) in kicks and (f"{c.base.other_id}:{N2}",) in kicks
+    # A connection admitted before the split can still carry the parent tag.
+    # A real delete must close it immediately, even before its next renewal.
+    assert (NOTE_ID,) in c.rows("SELECT target_id FROM kick_outbox WHERE kind = 'node'")
+    assert c.op("restore", target).status == "ok"
+    assert c.rows("SELECT trash_batch, deleted_at, purge_after FROM vaults WHERE id IN (?, ?)", (N, N2)) == [(None, None, None)] * 2
+    assert {r.id for r in c.app.root_service.list_roots(c.base.other_id, 7)} >= {N, N2}
 
 
 def hex_id(number: int) -> str:

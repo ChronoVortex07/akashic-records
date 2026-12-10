@@ -1012,6 +1012,28 @@ describe('sync server', () => {
     expect(server.kapi.text(DOC_A)).toBe('allowed');
   });
 
+  it('a connection tagged with the parent closes at renewal once validation names the nested root', async () => {
+    const clock = new ManualClock(34_000);
+    const { keys, server, kapi } = await setup([DOC_A], clock);
+    kapi.vaults.set(DOC_A, VAULT_A);
+    const token = pass(keys, DOC_A, { sub: USER_A, iat: clock.now(), exp: clock.now() + 300 });
+    const parent = await openClient(server.url, DOC_A, token);
+    parent.doc.getText('content').insert(0, 'before split');
+    kapi.vaults.set(DOC_A, VAULT_B);
+    await parent.provider.sendToken();
+    await waitFor(() => parent.closeEvents.includes(4408), 'root mismatch did not close at renewal');
+    parent.provider.destroy();
+    const nested = await openClient(server.url, DOC_A, token);
+    try {
+      expect(await server.kick('user_root', `${USER_A}:${VAULT_A}`)).toEqual({ closed: 0 });
+      expect(nested.doc.getText('content').toString()).toBe('before split');
+      expect(await server.kick('user_root', `${USER_A}:${VAULT_B}`)).toEqual({ closed: 1 });
+      await waitFor(() => nested.closeEvents.includes(4403), 'reconnected socket did not carry nested tag');
+    } finally {
+      nested.provider.destroy();
+    }
+  });
+
   it.each([
     ['sub', { sub: 'other-user' }],
     ['sid', { sid: 'other-session' }],

@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .accounts.email import normalize_email
 
+_ID_PATTERN = r"^[0-9a-f]{32}$"
+
 
 class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -141,13 +143,13 @@ class ErrorBody(_Model):
     quota_bytes: int | None = Field(default=None, ge=0)
     owner: str | None = None
     max_file_bytes: int | None = Field(default=None, ge=0)
+    root_id: str | None = Field(default=None, pattern=_ID_PATTERN)
 
 
 class ErrorEnvelope(_Model):
     error: ErrorBody
 
 
-_ID_PATTERN = r"^[0-9a-f]{32}$"
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
 
 
@@ -276,6 +278,12 @@ class CreateRootRequest(_Model):
 
 class RenameRootRequest(_Model):
     name: str
+
+
+class SplitRootRequest(_Model):
+    node_id: str = Field(pattern=_ID_PATTERN)
+    new_root_id: str = Field(pattern=_ID_PATTERN)
+    intent_id: str = Field(pattern=_ID_PATTERN)
 
 
 class CreateVaultRequest(_Model):
@@ -478,8 +486,11 @@ class OpResult(_Model):
         "invalid_name",
         "not_found",
         "invalid_parent",
+        "moved",
+        "nested_root",
     ]
     node: NodeView | None
+    root_id: str | None = Field(default=None, pattern=_ID_PATTERN)
 
 
 class ApplyOpsResponse(_Model):

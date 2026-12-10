@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
+
 from pycrdt import Doc, Text
 
 from knowledge_api.audit import AuditLog
@@ -24,6 +26,7 @@ from knowledge_api.sync.maintenance import run_maintenance
 from knowledge_api.sync.staging import StagingStore
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock
+from tests.test_sync_split import split_case, sync_case, X, SUB, N, N2
 
 
 OWNER_ID = "01" * 16
@@ -33,6 +36,27 @@ SECOND_NOTE_ID = "31" * 16
 FILE_ID = "32" * 16
 SECOND_FILE_ID = "33" * 16
 SESSION_ID = "40" * 16
+
+
+@pytest.mark.parametrize("mode", ["root", "batch", "empty"])
+def test_purging_a_trashed_parent_root_purges_its_nested_roots(split_case, mode):
+    c = split_case
+    assert c.split(node=SUB, new=N2, intent="ea" * 16).status_code == 200
+    assert c.split().status_code == 200
+    if mode == "root":
+        c.app.root_service.trash_root(c.base.owner_id, c.session, VAULT_ID)
+    else:
+        assert c.op("delete", X).status == "ok"
+    if mode == "empty":
+        c.app.tree_service.empty_trash(c.base.owner_id, c.session, VAULT_ID)
+    else:
+        c.app.clock.advance(timedelta(days=31).total_seconds())
+        report = run_maintenance(c.app.database, c.app.documents._blobs, c.app.clock)
+        assert report.roots_purged == (3 if mode == "root" else 2)
+    assert c.rows("SELECT id FROM vaults WHERE id IN (?, ?)", (N, N2)) == []
+    assert c.rows("SELECT count(*) FROM vaults WHERE id = ?", (VAULT_ID,)) == [(0 if mode == "root" else 1,)]
+    assert c.rows("SELECT used_bytes FROM users WHERE id = ?", (c.base.owner_id,)) == [(0,)]
+    assert c.rows("PRAGMA foreign_key_check") == []
 
 
 def client_doc(text: str) -> bytes:

@@ -14,12 +14,15 @@ from .api_v2 import _ERROR_RESPONSES, _json_body
 from .config import Settings
 from .errors import ApiError, ErrorCode
 from .guards import device_session
-from .schemas import CreateRootRequest, RenameRootRequest, RootInfo, RootsResponse
+from .schemas import CreateRootRequest, RenameRootRequest, SplitRootRequest, RootInfo, RootsResponse
+from .sync.account_feed import AccountFeedCoordinator
+from .sync.split import SplitService
 from .sync.policy import NotVisible
 
 _CREATE_ROOT = TypeAdapter(CreateRootRequest)
 _RENAME_ROOT = TypeAdapter(RenameRootRequest)
-_REQUEST_MODELS = (CreateRootRequest, RenameRootRequest)
+_SPLIT_ROOT = TypeAdapter(SplitRootRequest)
+_REQUEST_MODELS = (CreateRootRequest, RenameRootRequest, SplitRootRequest)
 
 
 def register_root_openapi_schemas(document: dict[str, Any]) -> None:
@@ -186,5 +189,29 @@ def build_roots_router(
         except NotVisible:
             raise _not_found() from None
         return Response(status_code=204)
+
+    @router.post(
+        "/roots/{root_id}/split", response_model=RootInfo, tags=["v2-roots"],
+        dependencies=authenticated, openapi_extra=_request_body(SplitRootRequest),
+    )
+    async def split_root(root_id: str, request: Request) -> RootInfo:
+        body = await _json_body(request, _SPLIT_ROOT, _fields(SplitRootRequest))
+        state = request.app.state
+        service = SplitService(
+            state.database, state.clock,
+            AccountFeedCoordinator(state.account_feed, state.feed_notifier),
+            state.feed_notifier,
+        )
+        try:
+            root = await run_in_threadpool(
+                service.split, request.state.user.id, request.state.device_session.id,
+                root_id=root_id, node_id=body.node_id,
+                new_root_id=body.new_root_id, intent_id=body.intent_id,
+            )
+        except NotVisible:
+            raise _not_found() from None
+        except ValueError:
+            raise _invalid_root() from None
+        return _root(root)
 
     return router

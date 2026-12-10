@@ -217,7 +217,9 @@ def test_capture_access_omits_hidden_roots_and_inactive_people(access_case):
     case = access_case
     make_share(case.db, ROOT, MEMBER, "editor")
     make_share(case.db, NESTED, DIRECT, "viewer", "waiting")
-    case.roots.trash_root(OWNER, SESSION, NESTED)
+    tree = TreeService(case.db, AuditLog(case.db, case.clock), case.clock, case.notifier)
+    result, = tree.apply_ops(OWNER, SESSION, ROOT, [TreeOp("ee" * 16, "delete", "20" * 16)])
+    assert result.status == "ok"
     with case.db.connect() as conn:
         assert capture_access(conn, [ROOT]) == {(OWNER, ROOT): VaultRole.OWNER, (MEMBER, ROOT): VaultRole.EDITOR}
         conn.execute("UPDATE users SET status = 'suspended' WHERE id = ?", (MEMBER,))

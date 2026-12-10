@@ -50,6 +50,7 @@ SHARING_ROUTES = {
     ("POST", "/v2/invitations/{id}/decline"),
 }
 ROOT_ROUTES = {
+    ("POST", "/v2/roots/{root_id}/split"),
     ("GET", "/v2/roots"),
     ("POST", "/v2/roots"),
     ("PATCH", "/v2/roots/{root_id}"),
