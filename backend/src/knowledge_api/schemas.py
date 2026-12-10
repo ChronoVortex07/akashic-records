@@ -158,12 +158,19 @@ class VaultInfo(_Model):
     owner_name: str
 
 
+class RootParent(_Model):
+    root_id: str = Field(pattern=_ID_PATTERN)
+    mount_node_id: str = Field(pattern=_ID_PATTERN)
+
+
 class RootInfo(_Model):
     id: str = Field(pattern=_ID_PATTERN)
     name: str
     kind: Literal["folder", "file"]
     role: Literal["owner", "manager", "editor", "viewer"]
     owner_name: str
+    parent: RootParent | None = None
+    lead_root_id: str | None = Field(default=None, pattern=_ID_PATTERN)
 
 
 class Person(_Model):
@@ -299,6 +306,11 @@ class IncomingContent(_Model):
     thumbnail: bool
 
 
+class MountView(_Model):
+    root_id: str = Field(pattern=_ID_PATTERN)
+    kind: Literal["folder", "file"]
+
+
 class NodeView(_Model):
     id: str = Field(pattern=_ID_PATTERN)
     parent_id: str | None = Field(pattern=_ID_PATTERN)
@@ -308,6 +320,7 @@ class NodeView(_Model):
     text_sha256: str | None = Field(pattern=_SHA256_PATTERN)
     content: FileContent | None
     incoming: IncomingContent | None = None
+    mount: MountView | None = None
 
 
 class StorageInfo(_Model):
@@ -474,7 +487,7 @@ class ApplyOpsResponse(_Model):
 
 class FeedEvent(_Model):
     seq: int = Field(ge=0)
-    kind: Literal["node.upsert", "node.removed", "note.content"]
+    kind: Literal["node.upsert", "node.removed", "note.content", "root.mounted"]
     node_id: str = Field(pattern=_ID_PATTERN)
     node: NodeView | None
 

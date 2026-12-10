@@ -9,7 +9,7 @@ from typing import Iterable, Literal, Protocol, TypeAlias, cast
 from knowledge_api.clock import Clock, format_utc
 from knowledge_api.db import Database
 
-from .models import Root, RootKind
+from .models import Root, RootKind, RootParent
 from .policy import VaultRole, vault_role
 
 AccountFeedKind: TypeAlias = Literal[
@@ -70,7 +70,13 @@ class AccountFeed:
         )
         return sequence
 
-    def page(self, user_id: str, after: int, limit: int = 500) -> AccountFeedPage:
+    def page(
+        self,
+        user_id: str,
+        after: int,
+        limit: int = 500,
+        client_revision: int = 7,
+    ) -> AccountFeedPage:
         if after < 0:
             raise ValueError("account feed cursor cannot be negative")
         if not 1 <= limit <= 500:
@@ -85,18 +91,25 @@ class AccountFeed:
             ).fetchone()
             sequence = 0 if state is None else int(state["sequence"])
             prune_watermark = 0 if state is None else int(state["prune_watermark"])
-            rows = conn.execute(
-                """SELECT seq, kind, root_id FROM account_feed_events
-                   WHERE user_id = ? AND seq > ?
-                   ORDER BY seq
+            scanned = conn.execute(
+                """SELECT e.seq, e.kind, e.root_id, v.parent_root_id
+                   FROM account_feed_events AS e
+                   LEFT JOIN vaults AS v ON v.id = e.root_id
+                   WHERE e.user_id = ? AND e.seq > ?
+                   ORDER BY e.seq
                    LIMIT ?""",
                 (user_id, after, limit),
             ).fetchall()
+            rows = [
+                row
+                for row in scanned
+                if client_revision >= 7 or row["parent_root_id"] is None
+            ]
             events = [self._event(conn, user_id, row) for row in rows]
 
         reset = after < prune_watermark
-        if events:
-            cursor = events[-1].seq
+        if scanned:
+            cursor = int(scanned[-1]["seq"])
         elif reset:
             cursor = sequence
         else:
@@ -116,19 +129,43 @@ class AccountFeed:
             role = vault_role(conn, user_id, root_id)
             if role is not None:
                 root_row = conn.execute(
-                    """SELECT v.id, v.name, v.kind, u.display_name AS owner_name
+                    """SELECT v.id, v.name, v.kind,
+                              v.parent_root_id, v.mount_node_id,
+                              u.display_name AS owner_name,
+                              c.lead_root_id
                        FROM vaults AS v
                        JOIN users AS u ON u.id = v.owner_id
+                       LEFT JOIN companions AS c ON c.root_id = v.id
                        WHERE v.id = ?""",
                     (root_id,),
                 ).fetchone()
                 if root_row is not None:
+                    parent = None
+                    if (
+                        root_row["parent_root_id"] is not None
+                        and root_row["mount_node_id"] is not None
+                        and vault_role(
+                            conn, user_id, root_row["parent_root_id"]
+                        ) is not None
+                    ):
+                        parent = RootParent(
+                            root_row["parent_root_id"],
+                            root_row["mount_node_id"],
+                        )
+                    lead_root_id = root_row["lead_root_id"]
+                    if (
+                        lead_root_id is not None
+                        and vault_role(conn, user_id, lead_root_id) is None
+                    ):
+                        lead_root_id = None
                     root = Root(
                         id=root_row["id"],
                         name=root_row["name"],
                         kind=cast(RootKind, root_row["kind"]),
                         role=cast(VaultRole, role),
                         owner_name=root_row["owner_name"],
+                        parent=parent,
+                        lead_root_id=lead_root_id,
                     )
 
         placement = None

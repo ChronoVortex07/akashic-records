@@ -86,7 +86,10 @@ def build_roots_router(
         dependencies=authenticated,
     )
     def list_roots(request: Request) -> RootsResponse:
-        roots = request.app.state.root_service.list_roots(request.state.user.id)
+        roots = request.app.state.root_service.list_roots(
+            request.state.user.id,
+            request.state.client_revision,
+        )
         return RootsResponse(roots=[_root(root) for root in roots])
 
     @router.get(

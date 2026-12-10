@@ -24,6 +24,7 @@ from .models import (
     FeedKind,
     FeedPage,
     IncomingContent,
+    MountView,
     NodeKind,
     NodeView,
     OpResult,
@@ -125,7 +126,24 @@ class TreeService:
                    ORDER BY n.id""",
                 (vault_id,),
             ).fetchall()
-            nodes = [node_rows.node_view(row) for row in rows]
+            by_id = {row["id"]: row for row in rows}
+
+            def below_mount(row: sqlite3.Row) -> bool:
+                parent_id = row["parent_id"]
+                seen: set[str] = set()
+                while parent_id is not None and parent_id not in seen:
+                    seen.add(parent_id)
+                    parent = by_id.get(parent_id)
+                    if parent is None:
+                        return False
+                    if parent["mount_root_id"] is not None:
+                        return True
+                    parent_id = parent["parent_id"]
+                return False
+
+            nodes = [
+                node_rows.node_view(row) for row in rows if not below_mount(row)
+            ]
         return TreeSnapshot(int(seq), nodes)
 
     def apply_ops(
@@ -263,7 +281,7 @@ class TreeService:
             events: list[FeedEvent] = []
             for row in rows:
                 node = None
-                if row["kind"] == "node.upsert":
+                if row["kind"] in ("node.upsert", "root.mounted"):
                     node = self._get_live_node(conn, vault_id, row["node_id"])
                 events.append(
                     FeedEvent(
@@ -821,6 +839,14 @@ class TreeService:
                         "thumbnail": result.node.incoming.thumbnail,
                     }
                 ),
+                "mount": (
+                    None
+                    if result.node.mount is None
+                    else {
+                        "root_id": result.node.mount.root_id,
+                        "kind": result.node.mount.kind,
+                    }
+                ),
             }
         return json.dumps(
             {"op_id": result.op_id, "status": result.status, "node": node},
@@ -858,6 +884,15 @@ class TreeService:
                     thumbnail=raw_incoming["thumbnail"],
                 )
             )
+            raw_mount = raw_node.get("mount")
+            mount = (
+                None
+                if raw_mount is None
+                else MountView(
+                    root_id=raw_mount["root_id"],
+                    kind=raw_mount["kind"],
+                )
+            )
             node = NodeView(
                 id=raw_node["id"],
                 parent_id=raw_node["parent_id"],
@@ -867,6 +902,7 @@ class TreeService:
                 text_sha256=raw_node["text_sha256"],
                 content=content,
                 incoming=incoming,
+                mount=mount,
             )
         return OpResult(
             op_id=value["op_id"],

@@ -14,7 +14,7 @@ from knowledge_api.errors import ApiError, ErrorCode
 
 from .account_feed import AccountFeedCoordinator
 from .feed_store import write_event
-from .models import Root, RootKind
+from .models import Root, RootKind, RootParent
 from .names import name_key, validate_name
 from .policy import NotVisible, VaultRole, vault_role
 
@@ -116,9 +116,12 @@ class RootService:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 """SELECT v.id, v.name, v.kind, v.owner_id,
-                          u.display_name AS owner_name
+                          v.parent_root_id, v.mount_node_id,
+                          u.display_name AS owner_name,
+                          c.lead_root_id
                    FROM vaults AS v
                    JOIN users AS u ON u.id = v.owner_id
+                   LEFT JOIN companions AS c ON c.root_id = v.id
                    WHERE v.id = ?""",
                 (root_id,),
             ).fetchone()
@@ -133,7 +136,7 @@ class RootService:
                     or vault_role(conn, user_id, root_id) is not VaultRole.OWNER
                 ):
                     raise NotVisible()
-                return self._root(existing, VaultRole.OWNER), False
+                return self._root(conn, existing, VaultRole.OWNER, user_id), False
 
             owner = conn.execute(
                 """SELECT display_name FROM users
@@ -164,21 +167,27 @@ class RootService:
         self._account_events.publish(notification)
         return Root(root_id, name, kind, VaultRole.OWNER, owner["display_name"]), True
 
-    def list_roots(self, user_id: str) -> list[Root]:
+    def list_roots(self, user_id: str, client_revision: int) -> list[Root]:
         with self._db.connect() as conn:
             conn.execute("BEGIN")
             rows = conn.execute(
-                """SELECT v.id, v.name, v.kind, u.display_name AS owner_name
+                """SELECT v.id, v.name, v.kind,
+                          v.parent_root_id, v.mount_node_id,
+                          u.display_name AS owner_name,
+                          c.lead_root_id
                    FROM vaults AS v
                    JOIN users AS u ON u.id = v.owner_id
+                   LEFT JOIN companions AS c ON c.root_id = v.id
                    WHERE v.deleted_at IS NULL
-                   ORDER BY v.name COLLATE NOCASE, v.id"""
+                     AND (? >= 7 OR v.parent_root_id IS NULL)
+                   ORDER BY v.name COLLATE NOCASE, v.id""",
+                (client_revision,),
             ).fetchall()
             roots = []
             for row in rows:
                 role = vault_role(conn, user_id, row["id"])
                 if role is not None:
-                    roots.append(self._root(row, role))
+                    roots.append(self._root(conn, row, role, user_id))
             return roots
 
     def rename_root(self, user_id: str, root_id: str, name: str) -> Root:
@@ -193,8 +202,11 @@ class RootService:
             if role not in (VaultRole.OWNER, VaultRole.MANAGER):
                 raise NotVisible()
             row = conn.execute(
-                """SELECT v.id, v.kind, u.display_name AS owner_name
-                   FROM vaults AS v JOIN users AS u ON u.id = v.owner_id
+                """SELECT v.id, v.kind, v.parent_root_id, v.mount_node_id,
+                          u.display_name AS owner_name, c.lead_root_id
+                   FROM vaults AS v
+                   JOIN users AS u ON u.id = v.owner_id
+                   LEFT JOIN companions AS c ON c.root_id = v.id
                    WHERE v.id = ?""",
                 (root_id,),
             ).fetchone()
@@ -244,7 +256,12 @@ class RootService:
             notifications = self._account_events.append_visible(
                 conn, "root.updated", root_id
             )
-            result = Root(root_id, name, row["kind"], role, row["owner_name"])
+            result = self._root(
+                conn,
+                {**dict(row), "name": name},
+                role,
+                user_id,
+            )
         if root_feed_notification is not None and self._root_notifier is not None:
             self._root_notifier.publish(*root_feed_notification)
         self._account_events.publish_many(notifications)
@@ -320,23 +337,50 @@ class RootService:
     def list_root_trash(self, user_id: str) -> list[Root]:
         with self._db.connect() as conn:
             rows = conn.execute(
-                """SELECT v.id, v.name, v.kind, u.display_name AS owner_name
+                """SELECT v.id, v.name, v.kind,
+                          v.parent_root_id, v.mount_node_id,
+                          u.display_name AS owner_name, c.lead_root_id
                    FROM vaults AS v
                    JOIN users AS u ON u.id = v.owner_id
+                   LEFT JOIN companions AS c ON c.root_id = v.id
                    WHERE v.owner_id = ? AND v.deleted_at IS NOT NULL
                    ORDER BY v.deleted_at DESC, v.id""",
                 (user_id,),
             ).fetchall()
-        return [self._root(row, VaultRole.OWNER) for row in rows]
+            return [
+                self._root(conn, row, VaultRole.OWNER, user_id) for row in rows
+            ]
 
     @staticmethod
-    def _root(row: sqlite3.Row, role: VaultRole) -> Root:
+    def _root(
+        conn: sqlite3.Connection,
+        row: sqlite3.Row | dict[str, object],
+        role: VaultRole,
+        user_id: str,
+    ) -> Root:
+        parent = None
+        parent_root_id = cast(str | None, row["parent_root_id"])
+        mount_node_id = cast(str | None, row["mount_node_id"])
+        if (
+            parent_root_id is not None
+            and mount_node_id is not None
+            and vault_role(conn, user_id, parent_root_id) is not None
+        ):
+            parent = RootParent(parent_root_id, mount_node_id)
+        lead_root_id = cast(str | None, row["lead_root_id"])
+        if (
+            lead_root_id is not None
+            and vault_role(conn, user_id, lead_root_id) is None
+        ):
+            lead_root_id = None
         return Root(
-            id=row["id"],
-            name=row["name"],
+            id=cast(str, row["id"]),
+            name=cast(str, row["name"]),
             kind=cast(RootKind, row["kind"]),
             role=role,
-            owner_name=row["owner_name"],
+            owner_name=cast(str, row["owner_name"]),
+            parent=parent,
+            lead_root_id=lead_root_id,
         )
 
     @staticmethod

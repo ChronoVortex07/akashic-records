@@ -951,7 +951,7 @@ class FileService:
         result_node = conn.execute(
             f"""SELECT {node_rows.NODE_COLUMNS}
                 FROM (
-                    SELECT id, parent_id, name, kind, revision,
+                    SELECT id, parent_id, name, kind, revision, mount_root_id,
                            ? AS current_version_id
                     FROM nodes
                     WHERE id = ?

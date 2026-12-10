@@ -65,7 +65,10 @@ def build_account_sync_router(
         dependencies=authenticated,
     )
     def list_placements(request: Request) -> PlacementsResponse:
-        placements = request.app.state.placement_service.list(request.state.user.id)
+        placements = request.app.state.placement_service.list(
+            request.state.user.id,
+            request.state.client_revision,
+        )
         return PlacementsResponse(
             placements=[Placement(**asdict(placement)) for placement in placements]
         )
@@ -129,6 +132,7 @@ def build_account_sync_router(
             request.state.user.id,
             after,
             limit,
+            request.state.client_revision,
         )
         with request.app.state.database.connect() as connection:
             for root_id in dict.fromkeys(event.root_id for event in page.events):

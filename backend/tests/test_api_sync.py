@@ -917,7 +917,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
 ) -> None:
     enabled = sync_case.client.get("/v2/capabilities", headers=sync_case.headers)
     assert enabled.status_code == 200
-    assert enabled.json()["api"]["revision"] == 6
+    assert enabled.json()["api"]["revision"] == 7
     assert {item["id"] for item in enabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",
@@ -928,7 +928,7 @@ def test_sync_capability_and_url_are_advertised_only_when_enabled(
     pair = _exchange(client, app)
     disabled = client.get("/v2/capabilities", headers=_auth(pair.access_token))
     assert disabled.status_code == 200
-    assert disabled.json()["api"]["revision"] == 6
+    assert disabled.json()["api"]["revision"] == 7
     assert {item["id"] for item in disabled.json()["capabilities"]} == {
         "connection-test",
         "accounts",
@@ -1078,6 +1078,8 @@ def test_root_routes_create_list_rename_trash_and_restore(sync_case: SyncCase) -
         "kind": "folder",
         "role": "owner",
         "owner_name": "owner",
+        "parent": None,
+        "lead_root_id": None,
     }
     repeated = sync_case.client.post(
         "/v2/roots",
@@ -1193,6 +1195,88 @@ def test_revision_5_gets_update_required_across_root_data_routes(
             kwargs["json"] = body
         response = sync_case.client.request(method, path, **kwargs)
         assert response.status_code == 200, response.text
+
+
+def test_revision_6_is_refused_on_a_split_root(sync_case: SyncCase) -> None:
+    file_id = "24" * 16
+    sync_case.app.tree_service.apply_ops(
+        sync_case.owner_id,
+        sync_case.app.session_service.authenticate_access_token(
+            sync_case.owner_token
+        ).id,
+        VAULT_ID,
+        [TreeOp("47" * 16, "create", file_id, name="split.bin", kind="file")],
+    )
+    with sync_case.app.database.connect() as connection:
+        connection.execute(
+            "UPDATE vaults SET min_client_revision = 7 WHERE id = ?", (VAULT_ID,)
+        )
+
+    upload = {
+        "intent_id": "48" * 16,
+        "node_id": file_id,
+        "sha256": hashlib.sha256(b"").hexdigest(),
+        "size": 0,
+        "base_version_id": None,
+    }
+    requests = (
+        ("GET", f"/v2/vaults/{VAULT_ID}/tree", None),
+        ("POST", f"/v2/vaults/{VAULT_ID}/ops", {"ops": []}),
+        ("GET", f"/v2/vaults/{VAULT_ID}/feed?after=0", None),
+        ("POST", "/v2/passes", {"node_ids": [NOTE_ID]}),
+        ("POST", f"/v2/vaults/{VAULT_ID}/uploads", upload),
+    )
+    revision_6 = {**sync_case.headers, "X-Akashic-Client-Revision": "6"}
+    revision_7 = {**sync_case.headers, "X-Akashic-Client-Revision": "7"}
+    for method, path, body in requests:
+        kwargs: dict[str, Any] = {"headers": revision_6}
+        if body is not None:
+            kwargs["json"] = body
+        _error(sync_case.client.request(method, path, **kwargs), 426, "update_required")
+
+    for method, path, body in requests:
+        kwargs = {"headers": revision_7}
+        if body is not None:
+            kwargs["json"] = body
+        response = sync_case.client.request(method, path, **kwargs)
+        assert response.status_code == 200, response.text
+
+
+def test_revision_6_never_lists_a_nested_root(sync_case: SyncCase) -> None:
+    nested_id = "15" * 16
+    sync_case.app.root_service.create_root(
+        sync_case.owner_id,
+        sync_case.app.session_service.authenticate_access_token(
+            sync_case.owner_token
+        ).id,
+        root_id=nested_id,
+        name="Nested",
+        kind="folder",
+    )
+    sync_case.app.placement_service.put(sync_case.owner_id, nested_id, "Nested")
+    with sync_case.app.database.connect() as connection:
+        connection.execute(
+            "UPDATE vaults SET parent_root_id = ? WHERE id = ?",
+            (VAULT_ID, nested_id),
+        )
+
+    revision_6 = {**sync_case.headers, "X-Akashic-Client-Revision": "6"}
+    revision_7 = {**sync_case.headers, "X-Akashic-Client-Revision": "7"}
+    for headers, expected in ((revision_6, False), (revision_7, True)):
+        roots = sync_case.client.get("/v2/roots", headers=headers)
+        assert roots.status_code == 200, roots.text
+        assert (nested_id in {root["id"] for root in roots.json()["roots"]}) is expected
+
+        placements = sync_case.client.get("/v2/placements", headers=headers)
+        assert placements.status_code == 200, placements.text
+        assert (
+            nested_id
+            in {placement["root_id"] for placement in placements.json()["placements"]}
+        ) is expected
+
+        feed = sync_case.client.get("/v2/account/feed?after=0", headers=headers)
+        assert feed.status_code == 200, feed.text
+        assert (nested_id in {event["root_id"] for event in feed.json()["events"]}) is expected
 
 
 def test_non_integer_client_revision_is_validation_failed(sync_case: SyncCase) -> None:

@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 1 (2026-12-10): schema 9, nested-root inheritance,
+private parent/lead metadata, mount views and revision-7 discovery are covered by
+the focused backend gate. The initial RED run failed at the absent schema and
+revision contracts (`2348-scripts-test-backend-sh-tests-test-sync-.log`); the
+restored focused run passed all **128/128** cases
+(`2360-scripts-test-backend-sh-tests-test-sync-.log`). The full backend gate
+passed **1,995/1,995** (`2361-scripts-test-backend-sh-q.log`), and live e2e
+passed **55/55** with all 82 log mutations detected and clean service logs
+(`2362-scripts-e2e-sh.log`). All three required isolated mutations failed at
+their intended assertions and were restored.
+
+| 3R-2a Task 1 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Ignore ancestors in `vault_role` | `test_access_flows_down` | 1 failed; inherited editor role became invisible (`2357-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Fill `RootInfo.parent` without checking the caller's parent role | `test_nested_grantee_does_not_see_parent` | 1 failed; the direct-only grantee received the parent and mount ids (`2358-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Drop the revision filter from `list_roots` | `test_revision_6_never_lists_a_nested_root` | 1 failed; revision 6 listed the nested root (`2359-scripts-test-backend-sh-tests-test-api-s.log`) |
+
 Milestone 3R-1 final-review P4 (2026-12-09): F24–F30 now use root-scoped
 trash context, Obsidian's positioned `Menu`, an all-root/pending-work completion
 projection, the registry's saved auto-add preference, one shared people-change

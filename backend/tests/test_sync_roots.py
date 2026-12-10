@@ -225,7 +225,10 @@ def test_list_roots_includes_direct_grants_but_not_trashed_or_suspended_owners(
     root_case: RootCase,
 ) -> None:
     make_share(root_case.database, ROOT_ID, MEMBER_ID, "editor")
-    assert [(root.id, root.role) for root in root_case.roots.list_roots(MEMBER_ID)] == [
+    assert [
+        (root.id, root.role)
+        for root in root_case.roots.list_roots(MEMBER_ID, client_revision=7)
+    ] == [
         (ROOT_ID, "editor")
     ]
 
@@ -243,8 +246,8 @@ def test_list_roots_includes_direct_grants_but_not_trashed_or_suspended_owners(
         )
     root_case.roots.trash_root(OWNER_ID, SESSION_ID, ROOT_ID)
 
-    assert root_case.roots.list_roots(MEMBER_ID) == []
-    assert root_case.roots.list_roots(OWNER_ID) == []
+    assert root_case.roots.list_roots(MEMBER_ID, client_revision=7) == []
+    assert root_case.roots.list_roots(OWNER_ID, client_revision=7) == []
     assert [root.id for root in root_case.roots.list_root_trash(OWNER_ID)] == [ROOT_ID]
 
 

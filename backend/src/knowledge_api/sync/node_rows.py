@@ -10,10 +10,11 @@ from typing import Any, cast
 
 from knowledge_api.config import PIECE_BYTES
 
-from .models import FileContent, IncomingContent, NodeKind, NodeView
+from .models import FileContent, IncomingContent, MountView, NodeKind, NodeView, RootKind
 
 NODE_COLUMNS = """
     n.id, n.parent_id, n.name, n.kind, n.revision,
+    n.mount_root_id, mount_root.kind AS mount_kind,
     d.text_sha256,
     v.id AS content_version_id,
     v.sha256 AS content_sha256,
@@ -28,6 +29,7 @@ NODE_COLUMNS = """
 """
 
 NODE_JOINS = """
+    LEFT JOIN vaults AS mount_root ON mount_root.id = n.mount_root_id
     LEFT JOIN documents AS d ON d.node_id = n.id
     LEFT JOIN versions AS v
       ON v.id = n.current_version_id AND n.kind = 'file'
@@ -117,6 +119,13 @@ def node_view(row: sqlite3.Row | Mapping[str, Any]) -> NodeView:
             thumbnail=bool(row["incoming_thumbnail"]),
         )
 
+    mount = None
+    if row["mount_root_id"] is not None:
+        mount = MountView(
+            root_id=row["mount_root_id"],
+            kind=cast(RootKind, row["mount_kind"]),
+        )
+
     return NodeView(
         id=row["id"],
         parent_id=row["parent_id"],
@@ -126,4 +135,5 @@ def node_view(row: sqlite3.Row | Mapping[str, Any]) -> NodeView:
         text_sha256=row["text_sha256"],
         content=content,
         incoming=incoming,
+        mount=mount,
     )

@@ -29,13 +29,16 @@ class PlacementService:
         self._clock = clock
         self._account_events = account_events
 
-    def list(self, user_id: str) -> list[Placement]:
+    def list(self, user_id: str, client_revision: int = 7) -> list[Placement]:
         with self._db.connect() as conn:
             rows = conn.execute(
-                """SELECT root_id, path FROM placements
-                   WHERE user_id = ?
-                   ORDER BY path COLLATE NOCASE, root_id""",
-                (user_id,),
+                """SELECT p.root_id, p.path
+                   FROM placements AS p
+                   JOIN vaults AS v ON v.id = p.root_id
+                   WHERE p.user_id = ?
+                     AND (? >= 7 OR v.parent_root_id IS NULL)
+                   ORDER BY p.path COLLATE NOCASE, p.root_id""",
+                (user_id, client_revision),
             ).fetchall()
         return [Placement(row["root_id"], row["path"]) for row in rows]
 

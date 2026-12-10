@@ -18,7 +18,21 @@ OpStatus: TypeAlias = Literal[
     "not_found",
     "invalid_parent",
 ]
-FeedKind: TypeAlias = Literal["node.upsert", "node.removed", "note.content"]
+FeedKind: TypeAlias = Literal[
+    "node.upsert", "node.removed", "note.content", "root.mounted"
+]
+
+
+@dataclass(frozen=True)
+class RootParent:
+    root_id: str
+    mount_node_id: str
+
+
+@dataclass(frozen=True)
+class MountView:
+    root_id: str
+    kind: RootKind
 
 
 @dataclass(frozen=True)
@@ -36,6 +50,8 @@ class Root:
     kind: RootKind
     role: VaultRole
     owner_name: str
+    parent: RootParent | None = None
+    lead_root_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +115,7 @@ class NodeView:
     text_sha256: str | None
     content: FileContent | None
     incoming: IncomingContent | None = None
+    mount: MountView | None = None
 
 
 @dataclass(frozen=True)

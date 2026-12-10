@@ -34,36 +34,106 @@ _PERMISSIONS = {
     VaultRole.OWNER: frozenset(Permission),
 }
 
+_ROLE_RANK = {
+    VaultRole.VIEWER: 0,
+    VaultRole.EDITOR: 1,
+    VaultRole.MANAGER: 2,
+    VaultRole.OWNER: 3,
+}
+
+
+def root_chain(conn: sqlite3.Connection, root_id: str) -> list[sqlite3.Row]:
+    """Return a root and its ancestors, self first, rejecting depth beyond eight."""
+
+    rows = conn.execute(
+        """WITH RECURSIVE chain(
+               id, parent_root_id, owner_id, deleted_at, owner_status, depth
+           ) AS (
+               SELECT v.id, v.parent_root_id, v.owner_id, v.deleted_at,
+                      u.status, 1
+               FROM vaults AS v
+               JOIN users AS u ON u.id = v.owner_id
+               WHERE v.id = ?
+               UNION ALL
+               SELECT parent.id, parent.parent_root_id, parent.owner_id,
+                      parent.deleted_at, owner.status, chain.depth + 1
+               FROM chain
+               JOIN vaults AS parent ON parent.id = chain.parent_root_id
+               JOIN users AS owner ON owner.id = parent.owner_id
+               WHERE chain.depth <= 8
+           )
+           SELECT id, parent_root_id, owner_id, deleted_at, owner_status, depth
+           FROM chain
+           ORDER BY depth""",
+        (root_id,),
+    ).fetchall()
+    if len(rows) > 8:
+        raise RuntimeError("root nesting exceeds 8")
+    return rows
+
+
+def descendant_roots(
+    conn: sqlite3.Connection,
+    root_id: str,
+    *,
+    include_trashed: bool = False,
+) -> list[str]:
+    """Return descendants breadth-first, ordered by id within each level."""
+
+    if conn.execute("SELECT 1 FROM vaults WHERE id = ?", (root_id,)).fetchone() is None:
+        return []
+    result: list[str] = []
+    frontier = [root_id]
+    seen = {root_id}
+    while frontier:
+        placeholders = ", ".join("?" for _ in frontier)
+        trashed = "" if include_trashed else "AND deleted_at IS NULL"
+        rows = conn.execute(
+            f"""SELECT id FROM vaults
+                WHERE parent_root_id IN ({placeholders}) {trashed}
+                ORDER BY id""",
+            frontier,
+        ).fetchall()
+        next_frontier = [row["id"] for row in rows if row["id"] not in seen]
+        result.extend(next_frontier)
+        seen.update(next_frontier)
+        frontier = next_frontier
+    return result
+
+
+def nesting_depth(conn: sqlite3.Connection, root_id: str) -> int:
+    return len(root_chain(conn, root_id))
+
 
 def vault_role(
     conn: sqlite3.Connection,
     user_id: str,
     vault_id: str,
 ) -> VaultRole | None:
-    row = conn.execute(
-        """SELECT v.owner_id, v.deleted_at, u.status AS owner_status
-           FROM vaults AS v JOIN users AS u ON u.id = v.owner_id
-           WHERE v.id = ?""",
-        (vault_id,),
-    ).fetchone()
-    # A vault whose owner is suspended or deleted grants nothing to anyone.
-    if (
-        row is None
-        or row["deleted_at"] is not None
-        or row["owner_status"] != "active"
+    chain = root_chain(conn, vault_id)
+    if not chain:
+        return None
+    if len({row["owner_id"] for row in chain}) != 1:
+        raise RuntimeError("nested roots must share one owner")
+    # A trashed ancestor or inactive owner makes the complete chain invisible.
+    if any(
+        row["deleted_at"] is not None or row["owner_status"] != "active"
+        for row in chain
     ):
         return None
-    if row["owner_id"] == user_id:
+    if chain[0]["owner_id"] == user_id:
         return VaultRole.OWNER
-    share = conn.execute(
-        """SELECT s.role
+    placeholders = ", ".join("?" for _ in chain)
+    shares = conn.execute(
+        f"""SELECT s.role
            FROM vault_shares AS s
            JOIN users AS u ON u.id = s.user_id
-           WHERE s.vault_id = ? AND s.user_id = ?
+           WHERE s.vault_id IN ({placeholders}) AND s.user_id = ?
              AND s.status = 'active' AND u.status = 'active'""",
-        (vault_id, user_id),
-    ).fetchone()
-    return None if share is None else VaultRole(share["role"])
+        (*[row["id"] for row in chain], user_id),
+    ).fetchall()
+    roles = [VaultRole(row["role"]) for row in shares]
+    return None if not roles else max(roles, key=_ROLE_RANK.__getitem__)
 
 
 def require(

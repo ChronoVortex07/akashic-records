@@ -219,11 +219,13 @@ def test_file_content_changes_are_emitted_as_node_upsert(
         "node.upsert",
         "node.removed",
         "note.content",
+        "root.mounted",
     }
     assert {event.kind for event in page.events} <= {
         "node.upsert",
         "node.removed",
         "note.content",
+        "root.mounted",
     }
     assert len(page.events) == 1
     assert page.events[0].kind == "node.upsert"

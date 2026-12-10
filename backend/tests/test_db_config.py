@@ -12,7 +12,7 @@ from knowledge_api.db import Database
 def test_migrate_from_empty_creates_schema(tmp_path: Path) -> None:
     db = Database(tmp_path / "a.db")
 
-    assert db.migrate() == 8
+    assert db.migrate() == 9
     with db.connect() as connection:
         tables = {
             row[0]
@@ -39,14 +39,14 @@ def test_migrate_from_empty_creates_schema(tmp_path: Path) -> None:
 def test_migrate_is_idempotent(tmp_path: Path) -> None:
     db = Database(tmp_path / "a.db")
 
-    assert db.migrate() == 8
-    assert db.migrate() == 8
+    assert db.migrate() == 9
+    assert db.migrate() == 9
     with db.connect() as connection:
         applied = connection.execute(
             "select version from schema_version order by version"
         ).fetchall()
 
-    assert [row[0] for row in applied] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [row[0] for row in applied] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_foreign_keys_enforced(tmp_path: Path) -> None:

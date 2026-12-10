@@ -680,7 +680,8 @@
             "enum": [
               "node.upsert",
               "node.removed",
-              "note.content"
+              "note.content",
+              "root.mounted"
             ],
             "title": "Kind",
             "type": "string"
@@ -1032,6 +1033,30 @@
         "title": "MeResponse",
         "type": "object"
       },
+      "MountView": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "folder",
+              "file"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "root_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Root Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_id",
+          "kind"
+        ],
+        "title": "MountView",
+        "type": "object"
+      },
       "NodeView": {
         "additionalProperties": false,
         "properties": {
@@ -1068,6 +1093,16 @@
             ],
             "title": "Kind",
             "type": "string"
+          },
+          "mount": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MountView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "name": {
             "title": "Name",
@@ -1529,6 +1564,18 @@
             "title": "Kind",
             "type": "string"
           },
+          "lead_root_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lead Root Id"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -1536,6 +1583,16 @@
           "owner_name": {
             "title": "Owner Name",
             "type": "string"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RootParent"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "role": {
             "enum": [
@@ -1556,6 +1613,27 @@
           "owner_name"
         ],
         "title": "RootInfo",
+        "type": "object"
+      },
+      "RootParent": {
+        "additionalProperties": false,
+        "properties": {
+          "mount_node_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Mount Node Id",
+            "type": "string"
+          },
+          "root_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Root Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_id",
+          "mount_node_id"
+        ],
+        "title": "RootParent",
         "type": "object"
       },
       "RootsResponse": {
