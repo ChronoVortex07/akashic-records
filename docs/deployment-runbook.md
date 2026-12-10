@@ -424,6 +424,64 @@ owner-gated step in section C.
    `akashic-sync:8090`. All new request bodies fit the ordinary 64 KB handle. Validate the unchanged live Caddyfile,
    but do not edit or reload it for 3R-1.
 
+   **Milestone 3R-2a schema-9 roll (owner approval required; preparation only):** the structure is the schema-8 roll
+   above. Build both images from the same reviewed commit and change neither tag until the stopped-service backup and
+   pre-roll counts are complete. Use `ARCHIVE=/srv/dev/archives/akashic-records-pre-3r2a-$ROLL_DATE` and
+   `BACKUP_NAME=akashic-pre-3r2a-$ROLL_DATE.db`, stop `knowledge-api` and `sync-server`, take the SQLite backup-API
+   copy into `/data` (it must print `ok`), archive `akashic.db`, `blobs/`, `tokens.json`, `.env`, `compose.yaml` and
+   `config/`, and capture `pre-counts.txt` with the same per-table `count_3r1_db` function, which prints schema names
+   and counts only. Also capture, from the backup, the feed and revision baseline (ids and counts only):
+
+   ```bash
+   docker compose run --rm -T --no-deps --entrypoint python tokens - "/data/$BACKUP_NAME" <<'PY' > "$ARCHIVE/pre-feed.txt"
+   import sqlite3, sys
+
+   connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+   print("feed_rows", connection.execute("SELECT count(*) FROM feed_events").fetchone()[0])
+   for vault_id, high, rows in connection.execute(
+       "SELECT vault_id, max(seq), count(*) FROM feed_events GROUP BY vault_id ORDER BY vault_id"
+   ):
+       print("feed_root", vault_id, high, rows)
+   for vault_id, floor in connection.execute(
+       "SELECT id, min_client_revision FROM vaults ORDER BY id"
+   ):
+       print("root_floor", vault_id, floor)
+   PY
+   ```
+
+   With the services still stopped, set both tags to the reviewed commit, run `tokens check-config`, and apply
+   `0009_nesting.sql` once in the network-disabled `tokens` one-off container
+   (`Database(Path("/data/akashic.db")).migrate()` must print schema version 9; exit nonzero otherwise). The migration
+   adds `parent_root_id`, `mount_node_id` and `trash_batch` to `vaults`, `mount_root_id` to `nodes`, `nested` to
+   `account_feed_events` and `group_id` to `vault_shares`, rebuilds `feed_events` to allow the `root.mounted` kind, and
+   creates `split_intents` and `companions`. Capture `post-counts.txt` and the same feed/floor listing as
+   `post-feed.txt`, then run a proof (same shape as `migration-0008.txt`, attaching the backup as `old`) that exits
+   nonzero unless all of these hold:
+
+   - integrity `ok`, zero foreign-key violations, schema version 9;
+   - every pre-existing table has the same row count except `schema_version` (+1), and `feed_events` is identical row
+     by row (`vault_id`, `seq`, `node_id`, `kind`, `at`), so every `feed_events` seq is unchanged;
+   - `split_intents` and `companions` have 0 rows;
+   - every `vaults` row has null `parent_root_id`, `mount_node_id` and `trash_batch`, and `min_client_revision`
+     unchanged from `pre-feed.txt` on every existing root (the migration never raises a floor);
+   - every `nodes.mount_root_id` is null, every `account_feed_events.nested` is 0 and every
+     `vault_shares.group_id` is null.
+
+   Only after the proof exits zero, start both services and confirm health:
+
+   ```bash
+   cd "$S"
+   docker compose up -d
+   docker compose ps  # knowledge-api and sync-server must both be healthy before public-path checks
+   ```
+
+   Do not roll back to an image pair that is not schema-9-compatible. Schema 9 needs **no gateway edit**: the new
+   `POST /v2/roots/{root_id}/split` and `POST /v2/roots/{root_id}/companions` routes sit under the existing
+   `/v2/*` matcher, and their bodies fit the ordinary 64 KB handle. Validate the unchanged live Caddyfile but do not
+   edit or reload it. After the roll, both routes (zero id, no body) must return 401 `auth_missing` with
+   `WWW-Authenticate: Bearer` through the public API path, and `/v2/capabilities` must advertise revision 7. Then
+   run the §13 deployment checks before publishing `0.7.0-beta.1`.
+
 5. Roll both images. Build and verify them from the worktree, update both staged tags to the same commit, validate
    all configuration before starting, then recreate the services. Python startup applies database migrations
    before accepting traffic and logs only the schema version. (If step 2 already built the images and set both
@@ -859,6 +917,8 @@ scripts/release.sh --beta 0.4.0-beta.3
 scripts/release.sh --beta 0.5.0-beta.1
 # Milestone 3R-1 controller step only after final review, merge, approved schema-8 roll, and §10 deployment checks (device rows R1–R10 run on the beta):
 scripts/release.sh --beta 0.6.0-beta.1
+# Milestone 3R-2a controller step only after final review, merge, approved schema-9 roll, and §13 deployment checks (device rows N1–N10 run on the beta):
+scripts/release.sh --beta 0.7.0-beta.1
 ```
 
 Beta releases use `AKASHIC_RELEASE_VERSION` while packaging, so `0.6.0-beta.1` does not change the stable

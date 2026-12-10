@@ -355,3 +355,87 @@ other devices and grantees. The bundle guard was raised from 600 KB to 700 KB be
 multi-root engine and its UI; it still guards against accidentally bundling a large dependency without forcing
 user-facing copy to be shortened.
 
+
+## ADR-019 — Milestone 3R-2a sharing part of a folder (2026-12-10)
+
+Owner ruling S1 splits 3R-2 into two betas. 3R-2a, recorded here, lets the owner share a sub-folder, a single file or
+a note with its embedded files. 3R-2b (move prompts, out-to-local as its own root, cross-root moves with history,
+*Make my own copy here*) follows after 3R-2a merges. Schema 9 (`0009_nesting.sql`) and API revision 7 carry the
+change. Names follow ADR-018: the server keeps `vaults`/`vault_id`, every public surface says root, and the new
+error codes are `split_busy`, `too_deep` and `role_inherited` (all 409), with `update_required` (426) reused.
+
+**Nesting and the split.** A root can have a parent. Sharing an item that is not a root top *splits* it into a new
+nested root with its own grants, in one transaction: a folder split keeps the folder node in the parent as the
+**mount** (`mount_root_id` set) and moves its descendants into the new root; a file split moves the file node into a
+new file root and leaves a content-less mount node at the same position and name. A mount never lists children and
+never carries content, and its name always equals the nested root's name (a rename of either renames both). A
+nested root's owner is always its parent's owner. Chains are at most 8 roots deep (`too_deep`). A split never
+writes `node.removed`; the moved nodes are answered `moved` (HTTP 409 `moved` with `root_id` on an upload start), and
+the parent's feed gets one `root.mounted` event. A split is idempotent per persisted intent (`split_intents`), so
+every retry of the same Share reuses the same nested root. It answers `split_busy` while any node of the subtree has
+an open or committing upload; the plugin retries after 1, 2, 4, 8 seconds up to 120 seconds, then shows one notice.
+A nested root left with no grants of its own stays nested (no join). The first invitation, companion grant or
+raise for a non-top item splits (C2, amended: a raise of an inherited person from a sub-item's dialog splits first and
+then raises on the nested root as a direct grant, so the person is never raised on the parent).
+
+**Inheritance and privacy.** The effective role on a root is the highest of the owner check and every active grant
+on the root and its ancestors; a trashed ancestor or an inactive owner makes the whole chain invisible. A nested
+root's People list carries inherited people with `inherited: true` and nothing naming the ancestor; raising one
+creates a direct grant without an invitation, and lowering below the inherited role or removing one answers
+`role_inherited`. A person who reaches a nested root only through a direct grant learns nothing about its parent:
+`parent` is `null` in their `RootInfo`, the parent's routes answer exactly as for an unknown id, People rows carry no
+ancestor name and their account feed never names the parent. Every role change on a root also kicks that user on each
+root nested below it, so a stale relay tag never hides a revocation.
+
+**Revision 7.** `API_REVISION` is 7 and the plugin sends `X-Akashic-Client-Revision: 7` or the subprotocol
+`akashic.client-revision.7`. A split raises the parent's and the nested root's `min_client_revision` to 7; roots that
+are never split keep their floor, so 0.6 betas keep syncing them. For revision 6 and below, root listings,
+placements and account feed pages omit every nested root; nestedness is recorded on each account-feed event at
+append time (`account_feed_events.nested`) so a purged top-level root's `root.removed` still reaches old clients. The
+split parent answers 426 `update_required` and an old device shows the existing update notice, keeps every file and
+never lists the nested root. The revision-6 feed-socket refusal is covered by backend unit tests only.
+
+**Mounted roots on devices.** A nested root is mounted on every device holding its parent, regardless of *Add new
+items automatically*; its path is the parent's placement plus the mount node's path, and no account placement row is
+written. A nested root whose parent the person cannot see is placed standalone under `Shared with me` by the 3R-1
+rules. Standalone to mounted and mounted to standalone are placement moves on disk done before the parent's own setup
+or cleanup touches that area. A parent relist after a split must never classify the moved subtree as deleted; a
+device never deletes files because a subtree left a root's tree. Losing the parent while keeping a direct grant
+re-places the nested root under `Shared with me` with its files and unsynced edits intact; a deleted mount folder
+falls back to a fresh placement at that path.
+
+**Adoption.** A device that already holds the subtree hands it over to the nested root without transfers: the new
+root's local store adopts the parent store's records, journals, queued operations and Yjs state through a journal
+that resumes at every step after a crash, so no file is owned by neither root and no update is lost or doubled.
+Queued operations on handed-over nodes land once in the nested root via the `moved` status. Adoption takes the
+parent's binding as the engine resolves it, so it also works when the parent was started from its registry record
+with no stored binding.
+
+**Deleting over mounts.** A delete whose subtree holds mounts needs manager or owner on every nested root it reaches;
+otherwise the op answers `nested_root` and the plugin undoes the delete locally with one notice, naming the item that
+has its own sharing (the first in path order). When allowed, nested roots are root-trashed in the delete's batch
+(`vaults.trash_batch`, same `purge_after`), restored with it, absent from the owner's root-trash list and purged with
+it; the purge takes a root with every root nested below it in one statement because the parent and mount keys have no
+cascade. `trash_root`/`restore_root` called directly on a nested root answer 409 `conflict`. A rename that reaches a
+nested root's name through the nested root never fails on the parent's namespace: if the name is taken among the
+mount's siblings, the mount node takes the first free keep-both name while the root and its node take the requested
+name. A restored version after a split lands in the nested root; there is no pending-restore busy state.
+
+**Embeds and groups.** A note's invitations to one person form a group (`vault_shares.group_id`) and the recipient sees
+one invitation, accepted or declined atomically. The note's embedded Akashic files in roots with the same owner
+where the sharer is manager or better become *companions*: file roots split from the embeds and linked to the note's
+root (`companions`). Recipient collision rules: an owner recipient makes the call a no-op; a waiting invitation on the
+lead has companions join its group; an active direct grant on the lead grants companions directly at the lead's role;
+otherwise a new group; companions the person already holds at that role or higher, or has waiting, are skipped. The
+recipient places a group flat in one local folder `Shared with me/{owner} · {note basename}/`, so bare-name embeds
+(Obsidian's default shortest-path links) resolve; whether path-style embeds resolve is a device row, not an
+assumption. Embeds added later are offered as *Also share {n} new files it uses* and granted to current people only.
+
+**Explorer.** Invitations also appear under `Shared with me` in the explorer as `{owner} · {name}` with Accept and
+Decline, with an `{n} new` badge, and as a phone card under 600 px. Inherited People rows show a lock icon labelled
+*Access from a folder above*. The plugin bundle guard is raised from 700 KB to 800 KB by owner ruling (the build is
+712,245 B at the final fix wave); it still guards against bundling a large dependency.
+
+Builder's calls C1–C11 (mounts, split on first grant, inherited people, no join, embeds, deleting over mounts,
+revision, busy, live documents, mounted vs standalone, depth) are as above and in the plan header
+(`docs/superpowers/plans/2026-12-10-3r2a-share-part-of-a-folder.md`).

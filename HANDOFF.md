@@ -2,7 +2,7 @@
 
 Notes for whoever (human or agent) picks this up next. Public repo `ChronoVortex07/akashic-records` (MIT). The
 project brief is gated into phases. **Phase 0 is complete** (owner approved the gate 2026-12-01) and the **Phase 1
-platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 is the latest), and evidence is in
+platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
 ## State (Phase 0, 2026-12-01)
@@ -284,21 +284,26 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-018 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0e. 3R-2a "sharing part of an Akashic folder" — EXECUTING (subagent-driven, owner "Looks right. Proceed"
-     2026-12-10).** Progress lives in the git-ignored SDD ledger
-     `.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/progress.md` (pre-flight rulings R-pre1–10, R-T3a–c, the
-     C1 amendment: a nested-root rename colliding in the parent gives the MOUNT a keep-both name). T1–T11 complete +
-     reviewed (server T1–T4, contracts T5, mounted roots T6, adoption T7, deletes T8, Share UI T9, embeds T10, explorer
-     invitations T11); T12 live e2e running. Owner rulings 2026-12-10: bundle guard 700 KB → 800 KB (applied in T9);
-     Codex past 80% → native Claude subagents for the rest. Deferred minors for the final review are in the ledger. Resume from the
-     ledger, never re-dispatch a task it marks complete.
+   - **0e. 3R-2a "sharing part of an Akashic folder" — IMPLEMENTATION COMPLETE on `akashic-3r2a` (2026-12-10); NOT
+     pushed, deployed or published.** All 13 tasks done and reviewed (server nesting/split/inheritance, contracts,
+     mounted roots, adoption, delete rules, Share UI, embed groups, explorer invitations, live nesting e2e, docs).
+     Design ADR-019, test matrix §13 (schema-9 checks + device rows N1–N10), runbook "Milestone 3R-2a schema-9 roll",
+     release notes `docs/release-notes/0.7.0-beta.1.md`. The git-ignored SDD ledger
+     `.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/progress.md` holds every ruling and the deferred minors.
+     Last full gate: backend 2,460, plugin 1,922 (64 skipped), live e2e 9/9 with nesting; bundle 712,245 B under the
+     owner-approved 800 KB guard. **Next:** final whole-branch review (and its fix wave), then the owner-approved
+     merge, push, schema-9 roll, `scripts/release.sh --beta 0.7.0-beta.1` and the device check N1–N10 (Android + iPad,
+     owner + a second account; run N9 before upgrading the 0.6 device). Known one-off live flakes, each failed once
+     and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
+     offline … later committer" notice. Deferred: partial group placement if a companion start fails after the lead
+     is accepted. Owner ruling S1 (2026-12-10): 3R-2 ships as two betas.
      Plan (local branch
      `akashic-3r2a`, plan `docs/superpowers/plans/2026-12-10-3r2a-share-part-of-a-folder.md`, 13 tasks, beta
      `0.7.0-beta.1`, schema 9, API revision 7). **Owner ruling S1 (2026-12-10):** 3R-2 ships as two betas — 3R-2a sharing
      sub-folders/single files/notes with embeds, per-file panel People/Share, Share titled with the clicked item,
      invitations under `Shared with me` in the explorer, old-client refusal; **3R-2b** (move prompts, out-to-local as its
      own root, cross-root moves with history, *Make my own copy here*) is planned after 2a merges. Builder's calls C1–C11
-     are in the plan header. Next: owner review of the plan + execution method.
+     are in the plan header.
    - **0d. Panel panes + Share frame → plugin beta `0.6.0-beta.3` — PUBLISHED 2026-12-09; owner Android + iPad device
      check PASSED 2026-12-10 (G1, G2a–G2e, test-matrix §12).** Tag on `6ef9d8e`; release assets identical to the local
      build. G1: the Share dialog's empty right strip was Obsidian's 560 px `--dialog-width` frame around our 30rem

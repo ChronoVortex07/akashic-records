@@ -5,7 +5,7 @@ well-linked knowledge and remembering it: **capture → processing and verificat
 feedback.** Your notes stay plain Markdown in your vault. The server does the processing.
 
 > **Status: early (Phase 1).** Accounts, live Markdown and attachment sync, previews and sharing are deployed in
-> beta. Independently placed Akashic folders are prepared for the 0.6 beta; capture, processing and recall arrive in
+> beta. Independently placed Akashic folders are in the 0.6 beta, and sharing part of a folder is prepared for 0.7; capture, processing and recall arrive in
 > later phases ([roadmap](docs/roadmap.md)).
 
 ## Requirements and disclosures
@@ -37,6 +37,16 @@ feedback.** Your notes stay plain Markdown in your vault. The server does the pr
 - **Device credentials are secret.** API v2 refresh credentials and legacy v1 tokens are stored in Obsidian's
   device-local secret storage, never in the vault or the plugin settings file.
 - No telemetry, no ads, no payment. Free and open source under the [MIT license](LICENSE).
+
+## Sharing part of a folder
+
+You can share a sub-folder, a single file or a note without sharing the whole Akashic folder around it. Choose
+**Share** on the item and invite someone; it keeps its place in your vault and gets its own list of people. When you
+share a note, you can include the images and files it uses. People who already have access through a folder above
+appear with a lock and can be given more access but not less from the item itself. Invitations show up under
+**Shared with me** in the explorer and in the Akashic panel, and accepting a note's invitation brings its files with
+it. Deleting an item that holds something with its own sharing needs that item's owner or a manager. Devices on
+older plugin versions are asked to update before they can open a folder that has been split; they keep their files.
 
 ## Install
 
