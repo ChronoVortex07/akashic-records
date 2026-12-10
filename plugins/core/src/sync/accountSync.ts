@@ -1,5 +1,6 @@
 import type { FeedHub } from './feedHub';
 import { defaultClock, type Clock } from '../client/connection';
+import { groupFolderName } from './companions';
 import type { Registry, RootRecord, RootState } from './registry';
 import type { RootActionCoordinator } from './rootActionCoordinator';
 import type {
@@ -245,7 +246,7 @@ export class AccountSync {
   private async add(root: RootInfo, accountPath: string | null, generation: number): Promise<RootRecord> {
     const path = await selectPlacement(
       this.engine,
-      accountPath ?? standalonePath(root),
+      accountPath ?? this.groupPath(root) ?? standalonePath(root),
       standalonePath(root),
       root.id,
     );
@@ -254,6 +255,21 @@ export class AccountSync {
     await this.engine.startRoot(record);
     this.checkpoint(generation);
     return record;
+  }
+
+  /** A shared file whose note is already held lands beside it, in the note's group folder. */
+  private groupPath(root: RootInfo): string | null {
+    if (root.leadRootId === null) return null;
+    const lead = this.engine.rootRecord(root.leadRootId);
+    if (lead === null || lead.mount !== undefined) return null;
+    const slash = lead.path.lastIndexOf('/');
+    const folder = slash < 0 ? '' : lead.path.slice(0, slash);
+    // Only a folder below Shared with me is a group folder; a lone shared note has none yet.
+    if (!folder.startsWith(`${SHARED_WITH_ME}/`)) {
+      return lead.role === 'owner' || lead.ownerName !== root.ownerName ? null
+        : `${SHARED_WITH_ME}/${groupFolderName(root.ownerName, noteBasename(lead.name))}/${root.name}`;
+    }
+    return `${folder}/${root.name}`;
   }
 
   private current(generation: number): boolean {
@@ -282,6 +298,13 @@ export class AccountSync {
       if (this.running && this.current(generation)) void this.catchUp().catch(() => undefined);
     }, delay);
   }
+}
+
+const SHARED_WITH_ME = 'Shared with me';
+
+function noteBasename(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot <= 0 ? name : name.slice(0, dot);
 }
 
 function standalonePath(root: RootInfo): string {

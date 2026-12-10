@@ -23,6 +23,34 @@ describe('AccountSync', () => {
     expect(fixture.engine.placementAvailable).not.toHaveBeenCalled();
   });
 
+  it('a companion whose lead is held lands in the lead group folder', async () => {
+    const LEAD = '5'.repeat(32);
+    const lead = { ...root('Plan.md', LEAD, 'editor'), kind: 'file' as const };
+    const image = { ...root('img.png', FIRST, 'editor'), kind: 'file' as const, leadRootId: LEAD };
+    const fixture = setup([record(lead, 'Shared with me/Alex · Plan/Plan.md')], [
+      { seq: 1, kind: 'root.added', rootId: FIRST, root: image, placement: null },
+    ]);
+    fixture.engine.placementAvailable.mockResolvedValue(true);
+    await fixture.sync.catchUp();
+    expect(fixture.engine.startRoot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      rootId: FIRST, path: 'Shared with me/Alex · Plan/img.png',
+    }));
+  });
+
+  it('a companion of a lone shared note gets the note group folder name', async () => {
+    const LEAD = '5'.repeat(32);
+    const lead = { ...root('Plan.md', LEAD, 'editor'), kind: 'file' as const };
+    const image = { ...root('img.png', FIRST, 'editor'), kind: 'file' as const, leadRootId: LEAD };
+    const fixture = setup([record(lead, 'Shared with me/Alex · Plan.md')], [
+      { seq: 1, kind: 'root.added', rootId: FIRST, root: image, placement: null },
+    ]);
+    fixture.engine.placementAvailable.mockResolvedValue(true);
+    await fixture.sync.catchUp();
+    expect(fixture.engine.startRoot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      path: 'Shared with me/Alex · Plan/img.png',
+    }));
+  });
+
   it('second root at the top lands at its name', async () => {
     const first = record(root('First', FIRST), '');
     const fixture = setup([first], [{

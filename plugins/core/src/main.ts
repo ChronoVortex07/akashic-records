@@ -8,7 +8,7 @@ import {
   type EventRef,
   type FileView,
   type Modal,
-  type TFile,
+  TFile,
   type WorkspaceLeaf,
 } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
@@ -20,6 +20,7 @@ import { NetworkError } from './client/transport';
 import { SyncApi, SyncApiError } from './sync/api';
 import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
+import { embeddedCompanions, markShared, type CompanionCandidate, type CompanionSource } from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
 import type { Invitation, ShareRole, VaultInfo } from './sync/contract';
@@ -643,6 +644,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         }
         return actions.splitItem(item);
       },
+      this.companionSource(target, generation),
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;
@@ -652,6 +654,46 @@ export default class AkashicRecordsPlugin extends Plugin {
         this.activeShareRootId = null;
       }
     });
+  }
+
+  /** The files a shared note embeds, and how to share later ones with the people who already have the note. */
+  private companionSource(target: ShareTarget, generation: number): CompanionSource {
+    const none: CompanionSource = { list: async () => [], grant: async () => undefined };
+    const engine = this.syncEngineGeneration === generation ? this.syncEngine : null;
+    const record = engine?.rootRecord(target.rootId) ?? null;
+    if (engine === null || record === null || target.kind !== 'file' || !target.name.toLowerCase().endsWith('.md')) {
+      return none;
+    }
+    const path = target.rel === '' ? record.path : record.path === '' ? target.rel : `${record.path}/${target.rel}`;
+    return {
+      list: async () => {
+        const note = this.app.vault.getAbstractFileByPath(path);
+        if (!(note instanceof TFile)) return [];
+        const found = embeddedCompanions(this.app.metadataCache, note, engine);
+        if (found.length === 0) return found;
+        const api = this.createSyncApi();
+        // After a split the note is its own root; its direct people decide which embeds are still missing.
+        const leadRootId = engine.rootForPath(path)?.rootId ?? target.rootId;
+        const people = new Map<string, ReadonlySet<string>>();
+        const peopleOf = async (rootId: string): Promise<ReadonlySet<string>> => {
+          const known = people.get(rootId);
+          if (known !== undefined) return known;
+          const ids = new Set((await api.people(rootId)).people.map((person) => person.userId));
+          people.set(rootId, ids);
+          return ids;
+        };
+        const lead = (await api.people(leadRootId)).people;
+        const grantees = lead.filter((person) => person.role !== 'owner' && !person.inherited)
+          .map((person) => person.userId);
+        return markShared(found, grantees, peopleOf);
+      },
+      grant: async (leadRootId, items: readonly CompanionCandidate[]) => {
+        const actions = this.currentRootActions();
+        if (actions === null || this.syncGeneration !== generation) throw new Error('Akashic account changed');
+        await actions.shareCompanions(leadRootId, items.map(({ rootId, rel, name }) => (
+          { rootId, rel, name, kind: 'file' as const })));
+      },
+    };
   }
 
   async changePersonRole(

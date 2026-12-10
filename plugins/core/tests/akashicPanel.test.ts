@@ -997,6 +997,24 @@ describe('Akashic panel', () => {
     expect(rootEl.textContent).not.toContain('Cara shared “Biology”');
   });
 
+  it('an invitation group shows as one invitation answered once', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.invitations = [{
+      id: INVITATION, vaultId: ROOT_B, vaultName: 'Plan.md', fromName: 'Cara', role: 'editor',
+      createdAt: '2026-12-08T00:00:00Z',
+      companions: [{ rootId: ROOT_A, name: 'photo.png', kind: 'file' }],
+    }];
+    const { host, panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+
+    expect(rootEl.textContent).toContain('Cara shared “Plan.md” with you as editor');
+    expect(rootEl.textContent).not.toContain('photo.png');
+    button(rootEl, 'Accept').click();
+    await flush();
+    expect(host.acceptInvitation).toHaveBeenCalledExactlyOnceWith(INVITATION);
+  });
+
   it('Add from Akashic lists only roots this vault does not hold', async () => {
     const state = new TestUiState();
     signedIn(state);

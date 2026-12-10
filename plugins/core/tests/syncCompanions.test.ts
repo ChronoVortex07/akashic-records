@@ -1,0 +1,316 @@
+import type { App, MetadataCache, TFile } from 'obsidian';
+import { Notice } from 'obsidian';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  embeddedCompanions,
+  groupFolderName,
+  markShared,
+  type CompanionCandidate,
+  type CompanionEngine,
+} from '../src/sync/companions';
+import type { SyncApi } from '../src/sync/api';
+import type { Registry, RootRecord } from '../src/sync/registry';
+import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
+import { RootActions, type RootActionEngine } from '../src/sync/rootActions';
+import type { RootInfo } from '../src/sync/rootsContract';
+import { ShareModal } from '../src/ui/ShareModal';
+import { FakeEl } from './stubs/obsidian';
+import { flush } from './helpers';
+
+const FOLDER = '1'.repeat(32);
+const FOREIGN = '2'.repeat(32);
+const VIEWED = '3'.repeat(32);
+const LEAD = '4'.repeat(32);
+const IMG = '5'.repeat(32);
+const DOC = '6'.repeat(32);
+const INVITE = '7'.repeat(32);
+const NEW_IMG = '8'.repeat(32);
+const GRANTEE = '9'.repeat(32);
+
+function rootRecord(rootId: string, path: string, over: Partial<RootRecord> = {}): RootRecord {
+  return {
+    rootId, name: path.slice(path.lastIndexOf('/') + 1), kind: 'folder', role: 'owner', ownerName: 'Me',
+    storeName: `store-${rootId}`, path, state: 'active', ...over,
+  };
+}
+
+function file(path: string): TFile {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const dot = name.lastIndexOf('.');
+  return { path, name, basename: name.slice(0, dot), extension: name.slice(dot + 1) } as unknown as TFile;
+}
+
+/** A fake engine: roots are matched by path prefix. */
+function fakeEngine(records: RootRecord[]): CompanionEngine {
+  const held = (path: string) => records.find((record) =>
+    record.path === path || path.startsWith(`${record.path}/`)) ?? null;
+  return {
+    rootForPath: (path) => { const record = held(path); return record === null ? null : { rootId: record.rootId }; },
+    rootRecord: (rootId) => records.find((record) => record.rootId === rootId) ?? null,
+  };
+}
+
+function fakeCache(note: TFile, links: string[], files: Record<string, TFile>) {
+  return {
+    getFileCache: (target: TFile) => target.path === note.path
+      ? { embeds: links.map((link) => ({ link, original: `![[${link}]]`, displayText: link })) } : null,
+    getFirstLinkpathDest: (link: string) => files[link] ?? null,
+  } as unknown as MetadataCache;
+}
+
+const NOTE = file('Notes/Plan.md');
+const IMG_A = file('Notes/a.png');
+const IMG_B = file('Notes/media/b.jpg');
+const PDF = file('Notes/c.pdf');
+const records = [
+  rootRecord(FOLDER, 'Notes'),
+  rootRecord(FOREIGN, 'Other/x.png', { kind: 'file', ownerName: 'Alex', role: 'manager' }),
+  rootRecord(VIEWED, 'View/y.png', { kind: 'file', role: 'viewer' }),
+];
+
+describe('embedded companions', () => {
+  it('embeds of a note are offered ticked', async () => {
+    const engine = fakeEngine(records);
+    const cache = fakeCache(NOTE, ['a.png', 'media/b.jpg', 'a.png', 'c.pdf'],
+      { 'a.png': IMG_A, 'media/b.jpg': IMG_B, 'c.pdf': PDF });
+    const found = embeddedCompanions(cache, NOTE, engine);
+    // De-duplicated, in embed order, with the path inside its root.
+    expect(found.map(({ path, rel, name, isImage, rootId }) => ({ path, rel, name, isImage, rootId }))).toEqual([
+      { path: 'Notes/a.png', rel: 'a.png', name: 'a.png', isImage: true, rootId: FOLDER },
+      { path: 'Notes/media/b.jpg', rel: 'media/b.jpg', name: 'b.jpg', isImage: true, rootId: FOLDER },
+      { path: 'Notes/c.pdf', rel: 'c.pdf', name: 'c.pdf', isImage: false, rootId: FOLDER },
+    ]);
+
+    const images = await openModal(found.slice(0, 2));
+    expect(rowText(images.modal)).toBe('Also share 2 images it uses');
+    expect(box(images.modal).checked).toBe(true);
+    const one = await openModal(found.slice(0, 1));
+    expect(rowText(one.modal)).toBe('Also share 1 image it uses');
+    const mixed = await openModal(found);
+    expect(rowText(mixed.modal)).toBe('Also share 3 files it uses');
+    const single = await openModal(found.slice(2));
+    expect(rowText(single.modal)).toBe('Also share 1 file it uses');
+
+    await invite(mixed.modal, 'sam@example.com');
+    expect(mixed.shareItem).toHaveBeenCalledExactlyOnceWith(
+      { rootId: LEAD, rel: '', name: 'Plan.md', kind: 'file' },
+      {
+        email: 'sam@example.com', role: 'editor', withRoots: [],
+        companions: found.map(({ rootId, rel, name }) => ({ rootId, rel, name, kind: 'file' })),
+      },
+    );
+  });
+
+  it('local, foreign and note embeds are not offered', () => {
+    const local = file('Scratch/local.png');
+    const sibling = file('Notes/Other.md');
+    const canvas = file('Notes/Map.canvas');
+    const foreign = file('Other/x.png');
+    const viewed = file('View/y.png');
+    const cache = fakeCache(NOTE, ['local.png', 'Other.md', 'Map.canvas', 'x.png', 'y.png', 'gone.png', 'a.png#frag'], {
+      'local.png': local, 'Other.md': sibling, 'Map.canvas': canvas, 'x.png': foreign, 'y.png': viewed, 'a.png': IMG_A,
+    });
+    const found = embeddedCompanions(cache, NOTE, fakeEngine(records));
+    expect(found.map(({ path }) => path)).toEqual(['Notes/a.png']);
+  });
+
+  it('an unticked embed is not shared', async () => {
+    const opened = await openModal([candidate('a.png', true), candidate('b.png', true)]);
+    // One box for the row, then one per file; all start ticked.
+    expect(boxes(opened.modal).map((element) => element.checked)).toEqual([true, true, true]);
+    const second = boxes(opened.modal)[2]!;
+    second.checked = false;
+    second.click();
+    await invite(opened.modal, 'sam@example.com');
+    const sent = opened.shareItem.mock.calls[0]![1];
+    expect(sent.companions?.map(({ name }) => name)).toEqual(['a.png']);
+  });
+
+  it('new embeds are offered next time and granted to current people only', async () => {
+    const shown = [candidate('old.png', true, true), candidate('new.png', true, false)];
+    const grant = vi.fn(async () => undefined);
+    const opened = await openModal(shown, {
+      people: [{ userId: GRANTEE, displayName: 'Sam', role: 'editor', email: 's@example.com', inherited: false }],
+      grant,
+    });
+    expect(rowText(opened.modal)).toBe('Also share 1 new file it uses');
+    descendants(opened.modal.contentEl as unknown as FakeEl)
+      .find((element) => element.tagName === 'button' && element.textContent === 'Done')!.click();
+    await flush();
+    expect(grant).toHaveBeenCalledExactlyOnceWith(LEAD, [expect.objectContaining({ name: 'new.png' })]);
+
+    // The people list decides what "shared" means: only a file every current grantee reaches counts.
+    const peopleOf = vi.fn(async (rootId: string) => new Set(rootId === IMG ? [GRANTEE] : []));
+    const marked = await markShared(
+      [{ ...candidate('old.png', true), rootId: IMG }, { ...candidate('new.png', true), rootId: NEW_IMG }],
+      [GRANTEE],
+      peopleOf,
+    );
+    expect(marked.map(({ name, shared }) => ({ name, shared }))).toEqual([
+      { name: 'old.png', shared: true }, { name: 'new.png', shared: false },
+    ]);
+  });
+
+  it('later embeds are split and granted to the lead root through the engine', async () => {
+    const fx = actions();
+    const ids = await fx.actions.shareCompanions(LEAD, [
+      { rootId: FOLDER, rel: 'a.png', name: 'a.png', kind: 'file' },
+      { rootId: IMG, rel: '', name: 'b.png', kind: 'file' },
+    ]);
+    expect(fx.api.splitRoot).toHaveBeenCalledExactlyOnceWith(FOLDER, 'node:Notes/a.png', expect.any(String), expect.any(String));
+    expect(fx.api.grantCompanions).toHaveBeenCalledExactlyOnceWith(LEAD, ids);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(IMG);
+  });
+
+  it('invite splits each ticked companion into a file root and passes their ids', async () => {
+    const fx = actions();
+    await fx.actions.shareItem(
+      { rootId: LEAD, rel: '', name: 'Plan.md', kind: 'file' },
+      { email: 'sam@example.com', role: 'editor', withRoots: [], companions: [
+        { rootId: FOLDER, rel: 'a.png', name: 'a.png', kind: 'file' },
+        { rootId: IMG, rel: '', name: 'b.png', kind: 'file' },
+      ] },
+    );
+    const split = (await fx.api.splitRoot.mock.results[0]!.value as RootInfo).id;
+    expect(fx.api.invite).toHaveBeenCalledExactlyOnceWith(LEAD, 'sam@example.com', 'editor', [split, IMG]);
+  });
+});
+
+describe('recipient group folder', () => {
+  beforeEach(() => { (Notice as unknown as { messages: string[] }).messages.length = 0; });
+
+  it('names the folder after the owner and the note', () => {
+    expect(groupFolderName('Alex', 'Plan')).toBe('Alex · Plan');
+  });
+
+  it('group accept places the note and its files flat in one folder', async () => {
+    const fx = actions({
+      invitation: { id: INVITE, vaultId: LEAD, vaultName: 'Plan.md', fromName: 'Alex', role: 'editor', createdAt: '',
+        companions: [{ rootId: IMG, name: 'img.png', kind: 'file' }, { rootId: DOC, name: 'img.png', kind: 'file' }] },
+      roots: [
+        info(LEAD, 'Plan.md'), info(IMG, 'img.png'), info(DOC, 'img.png'),
+      ],
+    });
+    const accepted = await fx.actions.acceptInvitation(INVITE);
+    expect(accepted.path).toBe('Shared with me/Alex · Plan/Plan.md');
+    expect(fx.placed).toEqual([
+      'Shared with me/Alex · Plan/Plan.md',
+      'Shared with me/Alex · Plan/img.png',
+      // Keep-both: a second file with the same name beside the first.
+      'Shared with me/Alex · Plan/img.png (2)',
+    ]);
+    expect(fx.api.putPlacement).toHaveBeenCalledWith(IMG, 'Shared with me/Alex · Plan/img.png');
+    // `![[img.png]]` in the placed note resolves to the placed file beside it.
+    const resolve = (link: string, from: string) => {
+      const folder = from.slice(0, from.lastIndexOf('/'));
+      return fx.placed.find((path) => path === `${folder}/${link}`) ?? null;
+    };
+    expect(resolve('img.png', accepted.path)).toBe('Shared with me/Alex · Plan/img.png');
+    expect(fx.api.acceptInvitation).toHaveBeenCalledOnce();
+  });
+
+  it('group folder keeps both when the folder name is taken', async () => {
+    const fx = actions({
+      invitation: { id: INVITE, vaultId: LEAD, vaultName: 'Plan.md', fromName: 'Alex', role: 'editor', createdAt: '',
+        companions: [{ rootId: IMG, name: 'img.png', kind: 'file' }] },
+      roots: [info(LEAD, 'Plan.md'), info(IMG, 'img.png')],
+      taken: ['Shared with me/Alex · Plan/img.png'],
+    });
+    const accepted = await fx.actions.acceptInvitation(INVITE);
+    expect(accepted.path).toBe('Shared with me/Alex · Plan (2)/Plan.md');
+    expect(fx.placed[1]).toBe('Shared with me/Alex · Plan (2)/img.png');
+  });
+});
+
+// ---- helpers ----
+
+function candidate(name: string, isImage: boolean, shared = false): CompanionCandidate {
+  return { path: `Notes/${name}`, rootId: FOLDER, rel: name, name, isImage, shared };
+}
+
+function info(id: string, name: string): RootInfo {
+  return { id, name, kind: 'file', role: 'editor', ownerName: 'Alex', parent: null, leadRootId: null };
+}
+
+type Person = Awaited<ReturnType<SyncApi['people']>>['people'][number];
+
+async function openModal(
+  candidates: CompanionCandidate[],
+  options: { people?: Person[]; grant?: (lead: string, items: CompanionCandidate[]) => Promise<void> } = {},
+) {
+  const api = {
+    people: vi.fn(async () => ({ people: options.people ?? [], invitations: [] })),
+    invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+  } as unknown as ConstructorParameters<typeof ShareModal>[1];
+  const shareItem = vi.fn(async (_target: unknown, _invite: { companions?: { name: string }[] }) => LEAD);
+  const modal = new ShareModal(
+    {} as App, api, { rootId: LEAD, rel: '', name: 'Plan.md', kind: 'file' }, 0, () => true, () => undefined, null,
+    shareItem as never, undefined,
+    { list: async () => candidates, grant: options.grant ?? (async () => undefined) },
+  );
+  modal.open();
+  await flush();
+  return { modal, shareItem, api };
+}
+
+const descendants = (element: FakeEl): FakeEl[] => [...element.children, ...element.children.flatMap(descendants)];
+const boxes = (modal: ShareModal) => descendants(modal.contentEl as unknown as FakeEl)
+  .filter((element) => element.tagName === 'input' && (element as unknown as { type: string }).type === 'checkbox') as
+    Array<FakeEl & { checked: boolean }>;
+function box(modal: ShareModal) {
+  const [first] = boxes(modal);
+  if (first === undefined) throw new Error('no embeds checkbox');
+  return first;
+}
+function rowText(modal: ShareModal): string {
+  const row = descendants(modal.contentEl as unknown as FakeEl).find((element) => element.cls.includes('akashic-share-embeds-title'));
+  if (row === undefined) throw new Error('no embeds row');
+  return row.textContent;
+}
+async function invite(modal: ShareModal, address: string) {
+  const email = descendants(modal.contentEl as unknown as FakeEl).find((element) => element.cls.includes('akashic-share-email'))!;
+  email.value = address;
+  email.input();
+  descendants(modal.contentEl as unknown as FakeEl)
+    .find((element) => element.tagName === 'button' && element.textContent === 'Invite')!.click();
+  await flush();
+}
+
+function actions(options: { invitation?: unknown; roots?: RootInfo[]; taken?: string[] } = {}) {
+  const placed: string[] = [];
+  const held = new Map<string, RootRecord>([
+    [LEAD, rootRecord(LEAD, 'Shared with me/Alex · Plan.md', { kind: 'file', role: 'owner' })],
+    [FOLDER, rootRecord(FOLDER, 'Notes')],
+    [IMG, rootRecord(IMG, 'Notes/b.png', { kind: 'file' })],
+  ]);
+  const taken = new Set(options.taken ?? []);
+  const engine = {
+    rootRecord: (id: string) => held.get(id) ?? null,
+    createRootRecord: (root: RootInfo, path: string) => rootRecord(root.id, path, {
+      name: root.name, kind: root.kind, role: root.role, ownerName: root.ownerName }),
+    placementAvailable: vi.fn(async (path: string) => !taken.has(path) && !placed.includes(path)),
+    nodeIdForPath: vi.fn(async (path: string) => `node:${path}`),
+    startRoot: vi.fn(async (record: RootRecord) => { placed.push(record.path); }),
+  };
+  const api = {
+    acceptInvitation: vi.fn(async () => ({ vault: { id: LEAD, name: 'Plan.md', role: 'editor', ownerName: 'Alex' } })),
+    myInvitations: vi.fn(async () => ({ invitations: [options.invitation ?? {
+      id: INVITE, vaultId: LEAD, vaultName: 'Plan.md', fromName: 'Alex', role: 'editor', createdAt: '', companions: [] }] })),
+    listRoots: vi.fn(async () => options.roots ?? []),
+    putPlacement: vi.fn(async () => undefined),
+    splitRoot: vi.fn(async (_root: string, _node: string, newRootId: string): Promise<RootInfo> =>
+      info(newRootId, 'split')),
+    invite: vi.fn(async () => ({}) as never),
+    grantCompanions: vi.fn(async () => undefined),
+  };
+  const instance = new RootActions({
+    engine: engine as unknown as RootActionEngine,
+    registry: {} as Registry,
+    api: api as never,
+    prompt: vi.fn(async () => null),
+    coordinator: new RootActionCoordinator(),
+  });
+  return { actions: instance, api, engine, placed };
+}

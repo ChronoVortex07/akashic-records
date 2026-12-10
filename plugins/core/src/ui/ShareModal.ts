@@ -1,6 +1,7 @@
 import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
+import type { CompanionCandidate, CompanionSource } from '../sync/companions';
 import { SplitBusyError, type ShareInvite, type ShareTarget } from '../sync/rootActions';
 import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
 import { ownersFirst, roleLabel, withArticle } from './format';
@@ -28,6 +29,9 @@ export class ShareModal extends Modal {
   /** The root whose people are shown; becomes the nested root once the first invite splits the item. */
   private rootId: string;
   private rel: string;
+  private candidates: CompanionCandidate[] = [];
+  /** Embedded files the user unticked, by vault path. */
+  private excluded = new Set<string>();
 
   constructor(
     app: App,
@@ -42,6 +46,7 @@ export class ShareModal extends Modal {
       return item.rootId;
     },
     private readonly splitItem: (target: ShareTarget) => Promise<string> = async (item) => item.rootId,
+    private readonly companions: CompanionSource = NO_COMPANIONS,
   ) {
     super(app);
     this.context = { rootId: target.rootId, generation };
@@ -58,6 +63,8 @@ export class ShareModal extends Modal {
     this.error = '';
     this.declinedExpanded = false;
     this.declinedFocusPending = false;
+    this.candidates = [];
+    this.excluded = new Set();
     this.rootId = this.target.rootId;
     this.rel = this.target.rel;
     const generation = ++this.generation;
@@ -94,7 +101,11 @@ export class ShareModal extends Modal {
   private async load(generation: number): Promise<boolean> {
     try {
       const view = await this.api.people(this.rootId);
-      if (this.current(generation)) this.view = view;
+      const candidates = await this.companions.list().catch(() => []);
+      if (this.current(generation)) {
+        this.view = view;
+        this.candidates = candidates;
+      }
       return true;
     } catch {
       return false;
@@ -104,6 +115,7 @@ export class ShareModal extends Modal {
   private renderView(view: PeopleView, generation: number): void {
     this.contentEl.empty();
     this.renderInvite(generation);
+    this.renderEmbeds(generation);
     this.contentEl.createDiv({ cls: 'akashic-error', text: this.error });
 
     const access = this.contentEl.createDiv({ cls: 'akashic-share-access' });
@@ -124,7 +136,20 @@ export class ShareModal extends Modal {
     done.type = 'button';
     done.disabled = this.busy;
     done.addEventListener('click', () => {
-      if (this.current(generation) && !this.busy) this.close();
+      if (!this.current(generation) || this.busy) return;
+      const later = this.laterEmbeds();
+      if (later.length === 0) {
+        this.close();
+        return;
+      }
+      // Files embedded since the last share go to the people who already have the note.
+      let saved = false;
+      void this.act(generation, async () => {
+        await this.companions.grant(this.rootId, later);
+        saved = true;
+      }, 'Files shared.').then(() => {
+        if (saved && this.current(generation)) this.close();
+      });
     });
   }
 
@@ -159,14 +184,70 @@ export class ShareModal extends Modal {
         return;
       }
       void this.act(generation, async () => {
+        const ticked = this.candidates.filter((candidate) => !this.excluded.has(candidate.path));
         this.rootId = await this.shareItem(
           { ...this.target, rootId: this.rootId, rel: this.rel },
-          { email: address, role: this.role, withRoots: [] },
+          {
+            email: address,
+            role: this.role,
+            withRoots: [],
+            ...(ticked.length === 0 ? {} : { companions: ticked.map(({ rootId, rel, name }) => (
+              { rootId, rel, name, kind: 'file' as const })) }),
+          },
         );
         this.rel = '';
         this.email = '';
       }, 'Invitation sent.');
     });
+  }
+
+  /** Files the people who already have the note are still missing (the note has direct people). */
+  private laterMode(): boolean {
+    return this.rel === '' && (this.view?.people ?? []).some((person) => person.role !== 'owner' && !person.inherited);
+  }
+
+  private offeredEmbeds(): CompanionCandidate[] {
+    return this.laterMode() ? this.candidates.filter((candidate) => !candidate.shared) : this.candidates;
+  }
+
+  /** Offered embeds still ticked once people already have the note; empty before the first share. */
+  private laterEmbeds(): CompanionCandidate[] {
+    return this.laterMode() ? this.offeredEmbeds().filter((candidate) => !this.excluded.has(candidate.path)) : [];
+  }
+
+  private renderEmbeds(generation: number): void {
+    const offered = this.offeredEmbeds();
+    if (offered.length === 0) return;
+    const later = this.laterMode();
+    const wrap = this.contentEl.createDiv({ cls: 'akashic-share-embeds' });
+    const master = wrap.createEl('label', { cls: 'akashic-share-embeds-row' });
+    const all = master.createEl('input');
+    all.type = 'checkbox';
+    all.checked = offered.every((candidate) => !this.excluded.has(candidate.path));
+    all.disabled = this.busy;
+    master.createSpan({ cls: 'akashic-share-embeds-title', text: embedsTitle(offered, later) });
+    all.addEventListener('click', () => {
+      if (!this.current(generation) || this.busy || this.view === null) return;
+      for (const candidate of offered) {
+        if (all.checked) this.excluded.delete(candidate.path);
+        else this.excluded.add(candidate.path);
+      }
+      this.renderView(this.view, generation);
+    });
+    for (const candidate of offered) {
+      const row = wrap.createEl('label', { cls: 'akashic-share-embeds-file' });
+      const box = row.createEl('input');
+      box.type = 'checkbox';
+      box.checked = !this.excluded.has(candidate.path);
+      box.disabled = this.busy;
+      row.createSpan({ text: candidate.name });
+      box.addEventListener('click', () => {
+        if (!this.current(generation) || this.busy || this.view === null) return;
+        if (box.checked) this.excluded.delete(candidate.path);
+        else this.excluded.add(candidate.path);
+        this.renderView(this.view, generation);
+      });
+    }
   }
 
   private renderPerson(parent: HTMLElement, person: Person, generation: number): void {
@@ -396,6 +477,15 @@ export class ShareModal extends Modal {
     this.contentEl.empty();
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
   }
+}
+
+const NO_COMPANIONS: CompanionSource = { list: async () => [], grant: async () => undefined };
+
+function embedsTitle(offered: readonly CompanionCandidate[], later: boolean): string {
+  const count = offered.length;
+  if (later) return `Also share ${count} new ${count === 1 ? 'file' : 'files'} it uses`;
+  const noun = offered.every((candidate) => candidate.isImage) ? 'image' : 'file';
+  return `Also share ${count} ${count === 1 ? noun : `${noun}s`} it uses`;
 }
 
 function higherRoles(role: Person['role']): readonly ShareRole[] {

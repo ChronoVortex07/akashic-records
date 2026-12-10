@@ -3056,7 +3056,7 @@ function actionApiFixture(engineApi: SyncEngineApi) {
     acceptInvitation: vi.fn(),
     myInvitations: vi.fn(async () => ({ invitations: [] })),
     listRoots: vi.fn(() => engineApi.listRoots?.() ?? Promise.resolve([])),
-    listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(),
+    listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(), grantCompanions: vi.fn(),
   };
 }
 

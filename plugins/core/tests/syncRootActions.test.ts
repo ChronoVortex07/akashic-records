@@ -1322,6 +1322,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     listPlacements: vi.fn(async () => []),
     splitRoot: vi.fn(async (_rootId: string, _nodeId: string, newRootId: string): Promise<RootInfo> => rootInfo('Labs', newRootId)),
     invite: vi.fn(async () => ({}) as never),
+    grantCompanions: vi.fn(async () => undefined),
   };
   const prompt = vi.fn<RootActionPrompt>(async () => null);
   const coordinator = new RootActionCoordinator();
@@ -1508,7 +1509,7 @@ async function realStopFixture(forLocal = false) {
     createRoot: vi.fn(), putPlacement: vi.fn(async () => undefined), renameRoot: vi.fn(),
     trashRoot: vi.fn(), leave: vi.fn(), acceptInvitation: vi.fn(),
     myInvitations: vi.fn(async () => ({ invitations: [] })),
-    listRoots: vi.fn(async () => []), listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(),
+    listRoots: vi.fn(async () => []), listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(), grantCompanions: vi.fn(),
   };
   const prompt = vi.fn<RootActionPrompt>(async () => 'stop');
   const actions = new RootActions({

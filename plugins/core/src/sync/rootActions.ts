@@ -7,6 +7,7 @@ import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, ShareRole } from './contract';
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
+import { groupFolderName } from './companions';
 import { pathKey } from './paths';
 import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
@@ -51,6 +52,7 @@ export interface RootActionsApi {
   listPlacements(): Promise<Placement[]>;
   splitRoot(rootId: string, nodeId: string, newRootId: string, intentId: string): Promise<RootInfo>;
   invite(rootId: string, email: string, role: ShareRole, withRoots?: readonly string[]): Promise<InviteResponse>;
+  grantCompanions(leadRootId: string, rootIds: readonly string[]): Promise<void>;
 }
 
 /** The item a Share dialog was opened on; `rel === ''` is a root top. */
@@ -65,6 +67,8 @@ export interface ShareInvite {
   email: string;
   role: ShareRole;
   withRoots: readonly string[];
+  /** Embedded files to share with the note: each is split into a file root first and invited in the same group. */
+  companions?: readonly ShareTarget[];
 }
 
 interface SplitIntent {
@@ -223,9 +227,35 @@ export class RootActions {
     this.checkActive();
     const split = await this.splitFor(target);
     this.checkActive();
-    await this.api.invite(split.rootId, invite.email, invite.role, invite.withRoots);
+    const companions = await this.companionRoots(invite.companions ?? []);
+    this.checkActive();
+    await this.api.invite(split.rootId, invite.email, invite.role, [
+      ...invite.withRoots, ...companions.map(({ rootId }) => rootId)]);
     this.splitIntents.delete(split.key);
+    for (const { key } of companions) this.splitIntents.delete(key);
     return split.rootId;
+  }
+
+  /** Splits files embedded after the first share into file roots and grants them to the note's current people. */
+  async shareCompanions(leadRootId: string, companions: readonly ShareTarget[]): Promise<string[]> {
+    this.checkActive();
+    const roots = await this.companionRoots(companions);
+    this.checkActive();
+    const ids = roots.map(({ rootId }) => rootId);
+    if (ids.length > 0) await this.api.grantCompanions(leadRootId, ids);
+    for (const { key } of roots) this.splitIntents.delete(key);
+    return ids;
+  }
+
+  /** Every split keeps its intent until the invite or grant lands, so a retry replays the same ids. */
+  private async companionRoots(companions: readonly ShareTarget[]): Promise<Array<{ rootId: string; key: string }>> {
+    const roots: Array<{ rootId: string; key: string }> = [];
+    for (const companion of companions) {
+      const split = await this.splitFor(companion);
+      this.checkActive();
+      if (!roots.some(({ rootId }) => rootId === split.rootId)) roots.push(split);
+    }
+    return roots;
   }
 
   /** Splits a sub-item into its own root without inviting; a root top is returned as it is. */
@@ -392,15 +422,23 @@ export class RootActions {
     const invitation = (await this.api.myInvitations()).invitations.find((item) => item.id === id);
     this.checkActive();
     if (invitation === undefined) throw new Error('Invitation is no longer available');
-    const claim = this.coordinator.claim(invitation.vaultId);
+    const claims = [invitation.vaultId, ...invitation.companions.map(({ rootId }) => rootId)]
+      .map((rootId) => this.coordinator.claim(rootId));
+    const claim = claims[0]!;
     try {
       const { vault } = await this.api.acceptInvitation(id);
       claim.checkActive();
       if (vault.id !== invitation.vaultId) throw new Error('Accepted root does not match invitation');
-      const info = (await this.api.listRoots()).find((root) => root.id === vault.id);
+      const roots = await this.api.listRoots();
       claim.checkActive();
+      const info = roots.find((root) => root.id === vault.id);
       if (info === undefined) throw new Error('Accepted root is not visible to this account');
-      const preferred = `Shared with me/${info.ownerName} · ${info.name}`;
+      // A group lands flat in one folder; a single share lands directly under Shared with me.
+      const companions = invitation.companions
+        .map(({ rootId }) => roots.find((root) => root.id === rootId))
+        .filter((root): root is RootInfo => root !== undefined);
+      const folder = companions.length === 0 ? null : await this.groupFolder(info, companions, () => claim.checkActive());
+      const preferred = folder === null ? `Shared with me/${info.ownerName} · ${info.name}` : `${folder}/${info.name}`;
       const path = await selectPlacement(this.engine, preferred, preferred, info.id, () => claim.checkActive());
       claim.checkActive();
       await this.api.putPlacement(info.id, path);
@@ -408,9 +446,45 @@ export class RootActions {
       const record = this.engine.createRootRecord(info, path);
       await this.engine.startRoot(record);
       claim.checkActive();
-      claim.complete();
+      if (folder !== null) {
+        const used = new Set([pathKey(path)]);
+        for (const companion of companions) {
+          const place = await this.groupPlacement(`${folder}/${companion.name}`, companion.id, used, () => claim.checkActive());
+          used.add(pathKey(place));
+          await this.api.putPlacement(companion.id, place);
+          claim.checkActive();
+          await this.engine.startRoot(this.engine.createRootRecord(companion, place));
+          claim.checkActive();
+        }
+      }
+      for (const held of claims) held.complete();
       return record;
-    } catch (error) { claim.cancel(); throw error; }
+    } catch (error) { for (const held of claims) held.cancel(); throw error; }
+  }
+
+  /** The first `Shared with me/{owner} · {note}` folder (keep-both on collision) where every group file fits. */
+  private async groupFolder(lead: RootInfo, companions: readonly RootInfo[], check: () => void): Promise<string> {
+    const base = `Shared with me/${groupFolderName(lead.ownerName, noteBasename(lead.name))}`;
+    for (let ordinal = 1; ; ordinal++) {
+      const folder = ordinal === 1 ? base : `${base} (${ordinal})`;
+      let free = true;
+      for (const root of [lead, ...companions]) {
+        free = await this.engine.placementAvailable(`${folder}/${root.name}`, root.id);
+        check();
+        if (!free) break;
+      }
+      if (free) return folder;
+    }
+  }
+
+  /** A file's path inside the group folder; two files with one name keep both. */
+  private async groupPlacement(preferred: string, rootId: string, used: ReadonlySet<string>, check: () => void): Promise<string> {
+    for (let ordinal = 1; ; ordinal++) {
+      const candidate = ordinal === 1 ? preferred : `${preferred} (${ordinal})`;
+      const free = !used.has(pathKey(candidate)) && await this.engine.placementAvailable(candidate, rootId);
+      check();
+      if (free) return candidate;
+    }
   }
 
   async addRoots(rootIds: readonly string[]): Promise<RootRecord[]> {
@@ -660,6 +734,11 @@ class RootActionModal extends Modal {
     this.settle(choice);
     if (close) this.close();
   }
+}
+
+function noteBasename(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot <= 0 ? name : name.slice(0, dot);
 }
 
 function fileName(path: string): string {
