@@ -191,9 +191,13 @@ export class TreeSync {
 
   async adoptUntrackedFiles(): Promise<{ created: number; linked: number; copies: number }> {
     await this.ensureReady();
+    const pending = await this.host?.pendingLocalChanges?.() ?? [];
     let created = 0;
     for (const entry of await this.adapter.list()) {
       if (this.classifyLocal(entry.path, entry.kind) !== 'file' || this.index.byPath(entry.path) !== null) continue;
+      // Deferred renames still own their destination, including folder descendants.
+      if (pending.some((change) => nameKey(entry.path) === nameKey(change.path) ||
+        nameKey(entry.path).startsWith(`${nameKey(change.path)}/`))) continue;
       if (this.unsyncableAt(entry.path) !== null) continue;
       if (await this.createLocal(entry.path, 'file') !== null) created++;
     }

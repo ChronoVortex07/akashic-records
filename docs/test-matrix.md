@@ -5,6 +5,20 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 7 fix round 1 (2026-12-10): deferred attachment discovery and
+reconciliation preserve the original renamed node without transfers. Saved
+editor typing survives adoption restarts at `imported` and `copied` with exact
+relay text and original Yjs identities. All five isolated mutations below were
+killed and restored; evidence is appended under `## Fix round 1` in the Task 7 report.
+
+| 3R-2a Task 7 fix round 1 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Discover a deferred rename destination as an untracked attachment | `an attachment renamed during imported keeps one original node without create or upload` | 1 failed; a new-node create precedes the original rename (`2664-scripts-plugin-sh-filter-akashic-records.log`) |
+| Reconcile the old attachment path before deferred rename replay | Same attachment regression | 1 failed; an unnecessary download range was requested (`2665-scripts-plugin-sh-filter-akashic-records.log`) |
+| Omit durable handover baseline persistence | `saved editor changes survive adoption restart at imported/copied with their Yjs identity` | 2 failed; relay duplicates ` before` (`2666-scripts-plugin-sh-filter-akashic-records.log`) |
+| Forget parent rows before `markAdoptionCopied`, retaining the forget checkpoint | `copy failure never forgets the parent before markAdoptionCopied`; folder/file crashes at `forgotten` | 3 failed; source absent before marker and restart cannot recover (`2667-scripts-plugin-sh-filter-akashic-records.log`) |
+| Route `moved` results through `not_found` | `moved results are re-queued, not recreated` | 1 failed; second request reaches R instead of N (`2668-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 7 (2026-12-10): split adoption journals the local-store
 handoff, flushes and detaches documents, preserves operation/transfer identities,
 and retires parent state only after a durable copied marker. Folder and file

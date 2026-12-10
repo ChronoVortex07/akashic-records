@@ -94,7 +94,7 @@ describe('split adoption', () => {
     zeroTransfers(f); doc.destroy();
   });
 
-  it('open editor reattaches to the nested root', async () => {
+  it.each([false, true])('open editor reattaches to the nested root (disk save: %s)', async (save) => {
     const f = await fixture();
     const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'base', extensions: [
       editorInfoField.init(() => ({ file: { path: 'A/Shared/Note.md' } } as never)), syncEditorExtension(f.engine),
@@ -105,6 +105,11 @@ describe('split adoption', () => {
     f.checkpoint = async (step) => { if (step === 'imported') { paused.resolve(); await resume.promise; } };
     const splitting = f.split(); await paused.promise;
     view.dispatch({ changes: { from: view.state.doc.length, insert: ' during' } });
+    if (save) {
+      await f.vault.writeText('A/Shared/Note.md', view.state.doc.toString());
+      f.vault.emit({ type: 'modify', path: 'A/Shared/Note.md', kind: 'file' });
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toHaveLength(1));
+    }
     resume.resolve(); await splitting;
     await vi.waitFor(() => expect(f.engine.runtime(N)!.ydoc(NOTE)?.getText('content').toString()).toBe('base before during'));
     view.dispatch({ changes: { from: view.state.doc.length, insert: ' after' } });
@@ -122,6 +127,50 @@ describe('split adoption', () => {
     expect(await f.vault.readText('A/Shared/Late.md')).toBe('base');
     expect(await (await f.nested()).relistRequired()).toBe(false);
     zeroTransfers(f); expect(f.api.applyOps).not.toHaveBeenCalled();
+  });
+
+  it.each(['imported', 'copied'] as const)('saved editor changes survive adoption restart at %s with their Yjs identity', async (step) => {
+    const f = await fixture();
+    const path = 'A/Shared/Note.md';
+    const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'base', extensions: [
+      editorInfoField.init(() => ({ file: { path } } as never)), syncEditorExtension(f.engine),
+    ] }) });
+    await vi.waitFor(() => expect(f.engine.awareness(NOTE)).not.toBeNull());
+    view.dispatch({ changes: { from: 4, insert: ' before' } });
+    const before = Y.encodeStateAsUpdate(f.engine.runtime(R)!.ydoc(NOTE)!);
+    const beforeVector = Y.decodeStateVector(Y.encodeStateVector(f.engine.runtime(R)!.ydoc(NOTE)!));
+    f.checkpoint = async (current) => {
+      if (current !== step) return;
+      // Obsidian saves the pre-handover typing, then more typing while detached.
+      await f.vault.writeText(path, view.state.doc.toString());
+      f.vault.emit({ type: 'modify', path, kind: 'file' });
+      view.dispatch({ changes: { from: view.state.doc.length, insert: ' during' } });
+      await f.vault.writeText(path, view.state.doc.toString());
+      f.vault.emit({ type: 'modify', path, kind: 'file' });
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toHaveLength(2));
+      throw new Error(`crash:${step}`);
+    };
+    await expect(f.split()).rejects.toThrow(`crash:${step}`);
+    expect(await f.vault.readText(path)).toBe('base before during');
+    view.destroy(); await f.engine.stop(); f.checkpoint = undefined;
+    f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    const attached = await f.engine.attach(NOTE, 'live');
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base before during'));
+    expect(attached.getText('content').toString()).toBe('base before during');
+    expect(await f.vault.readText(path)).toBe('base before during');
+    await f.server.flush(NOTE);
+    const relay = new Y.Doc(); Y.applyUpdate(relay, f.server.kapi.documents.get(NOTE)!);
+    const vector = Y.decodeStateVector(Y.encodeStateVector(relay));
+    for (const [client, clock] of beforeVector) expect(vector.get(client)).toBe(clock);
+    expect([...vector.values()].reduce((sum, clock) => sum + clock, 0)).toBe('base before during'.length);
+    // Reapplying the original identities must be a no-op, not append the earlier typing again.
+    const relayState = Y.encodeStateAsUpdate(relay);
+    Y.applyUpdate(relay, before);
+    expect(Y.encodeStateAsUpdate(relay)).toEqual(relayState);
+    expect(Y.encodeStateVector(attached)).toEqual(Y.encodeStateVector(relay));
+    expect((await (await f.nested()).nodes()).find((node) => node.id === NOTE)!.handoverBaseline).toBeUndefined();
+    relay.destroy(); zeroTransfers(f);
   });
 
   it('download modes and local items follow the subtree', async () => {
@@ -190,6 +239,28 @@ describe('split adoption', () => {
     expect(vi.mocked(f.api.applyOps).mock.calls).toEqual([[N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'During.md' })]]]);
     expect(await f.vault.readText('A/Shared/During.md')).toBe('base');
     expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(false);
+    zeroTransfers(f);
+  });
+
+  it('an attachment renamed during imported keeps one original node without create or upload', async () => {
+    const f = await fixture();
+    f.checkpoint = async (step) => {
+      if (step !== 'imported') return;
+      await f.vault.rename('A/Shared/asset.bin', 'A/Shared/During.bin');
+      f.vault.emit({ type: 'rename', kind: 'file', oldPath: 'A/Shared/asset.bin', path: 'A/Shared/During.bin' });
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toHaveLength(1));
+    };
+    await f.split(); await f.engine.rootsSettled();
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    expect(vi.mocked(f.api.applyOps).mock.calls).toEqual([[N, [expect.objectContaining({ type: 'rename', node_id: FILE, name: 'During.bin' })]]]);
+    expect(f.nodes.get(N)!.filter((node) => node.kind === 'file')).toEqual([
+      expect.objectContaining({ id: FILE, name: 'During.bin' }),
+    ]);
+    expect((await (await f.nested()).nodes()).filter((node) => node.kind === 'file')).toEqual([
+      expect.objectContaining({ id: FILE, path: 'During.bin' }),
+    ]);
+    expect(await f.vault.readText('A/Shared/During.bin')).toBe('asset');
+    expect(await f.vault.pathExists('A/Shared/asset.bin')).toBe(false);
     zeroTransfers(f);
   });
 

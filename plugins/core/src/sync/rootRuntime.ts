@@ -934,6 +934,7 @@ export class RootRuntime {
       putNodes: nodes.filter((node) => !created.has(node.id)).map((node) => {
         const copy = { ...node, mtime: 0 };
         delete copy.diskBaseline;
+        delete copy.handoverBaseline;
         return copy;
       }) });
     for (const transfer of await this.store.transfers()) await this.store.deleteTransfer(transfer.nodeId);
@@ -1210,6 +1211,7 @@ export class RootRuntime {
           this.api.downloadRange(nodeId, versionId, start, end),
       };
       files = new FileManager({
+        pendingLocalChanges: () => this.treeHost?.pendingLocalChanges?.() ?? Promise.resolve([]),
         onMoved: (rootId) => {
           void this.queueChange(async () => { await tree.discoverMovedRoot(rootId); }).catch(() => undefined);
         },

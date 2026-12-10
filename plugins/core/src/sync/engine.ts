@@ -356,10 +356,11 @@ export class SyncEngine {
           registry: this.registry, parent: parentStore, nested, record,
           checkpoint: async (step) => { this.checkActive(); await this.onAdoptionStep?.(step); },
           stopParent: async (ids) => {
+            await this.downloadModes.settled(parent.rootId);
+            const stopping = this.held.get(parent.rootId)?.runtime.handOver(ids);
             this.editorBindingToken = {};
             this.emitStatus();
-            await this.downloadModes.settled(parent.rootId);
-            await this.held.get(parent.rootId)?.runtime.handOver(ids);
+            await stopping;
           },
           clearMount: async () => {
             const current = (await parentStore.nodes()).find((node) => node.id === mountNode.id);

@@ -1,5 +1,5 @@
 import type { CheckAccess } from './access';
-import { newId } from '@akashic-records/sync-shared';
+import { nameKey, newId } from '@akashic-records/sync-shared';
 
 import type { Clock } from '../client/connection';
 import type { LocalChange, VaultAdapter } from './adapter';
@@ -75,6 +75,7 @@ export interface FileManagerDeps {
   store: LocalStore;
   adapter: VaultAdapter;
   nodes: () => ReadonlyMap<string, LocalNode>;
+  pendingLocalChanges?: () => Promise<LocalChange[]>;
   /** May await FileHooks, but must never call beforeRemoteRemoval from inside a split. */
   splitOccupied: (nodeId: string, localOnly?: boolean) => Promise<string | null>;
   /** Local I/O only, called on the tree queue before its removal commit. */
@@ -1006,6 +1007,12 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     await this.flushOwnership();
     const node = this.node(nodeId);
     if (!node || this.disposed) return;
+    const pending = await this.deps.pendingLocalChanges?.() ?? [];
+    if (pending.some((change) => {
+      if (change.type !== 'rename' && change.type !== 'delete') return false;
+      const path = change.type === 'rename' ? change.oldPath : change.path;
+      return nameKey(node.path) === nameKey(path) || nameKey(node.path).startsWith(`${nameKey(path)}/`);
+    })) return;
     if (this.deps.roleGate?.role() === 'viewer' && this.uploads.has(nodeId)) {
       if (await this.deps.adapter.pathExists(node.path)) await this.deps.roleGate.preserve(node.path);
       await this.deleteUpload(nodeId);

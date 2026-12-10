@@ -72,6 +72,7 @@ interface ManagedDoc {
   document: Y.Doc;
   networkDocument: Y.Doc;
   diskDocument: Y.Doc;
+  handoverBaseline: Uint8Array | undefined;
   needsServerDiskBaseline: boolean;
   provider: HocuspocusProvider | null;
   lifecycleTail: Promise<void>;
@@ -133,6 +134,7 @@ export class DocManager implements DocHooks {
   private readonly onStatusChange: () => void;
   private readonly onAwarenessChange: (nodeId: string) => void;
   private readonly states = new Map<string, ManagedDoc>();
+  private readonly ingestedHandovers = new Map<string, Uint8Array>();
   private readonly loading = new Map<string, Promise<ManagedDoc>>();
   private readonly liveRequests = new Set<string>();
   private readonly revokedNodeIds = new Set<string>();
@@ -250,6 +252,12 @@ export class DocManager implements DocHooks {
       const state = await this.state(nodeId);
       await this.enqueueLifecycle(state, async () => {
         if (await this.preserveViewerText(state, node, text)) return;
+        // Startup may have ingested a save while this editor was detached.
+        const ingested = this.ingestedHandovers.get(nodeId);
+        if (ingested !== undefined) {
+          Y.applyUpdate(baseline, ingested);
+          this.ingestedHandovers.delete(nodeId);
+        }
         // The editor snapshot already contains its pre-handover edits. Diff
         // against their Yjs identities, not the older on-disk baseline.
         applyTextDiff(baseline.getText(TEXT_KEY), text, 'editor');
@@ -384,6 +392,7 @@ export class DocManager implements DocHooks {
     await this.startup;
     this.ensureActive();
     this.liveRequests.delete(nodeId);
+    this.ingestedHandovers.delete(nodeId);
     const state = this.states.get(nodeId);
     if (state === undefined) {
       await this.store.deleteDoc(nodeId);
@@ -403,8 +412,19 @@ export class DocManager implements DocHooks {
   /** Retire providers without the deletion hook: their durable Yjs log belongs
    * to the destination, including edits whose relay acknowledgement is pending. */
   async handOver(nodeIds: readonly string[]): Promise<void> {
+    // Capture before the engine detaches editors. Their next save includes these
+    // identities even when the last acknowledged disk value predates the typing.
+    const baselines = new Map(nodeIds.flatMap((id) => {
+      const state = this.states.get(id);
+      return state && this.liveRequests.has(id) ? [[id, Y.encodeStateAsUpdate(state.document)] as const] : [];
+    }));
     await this.startup;
     for (const nodeId of nodeIds) {
+      const baseline = baselines.get(nodeId);
+      if (baseline !== undefined) {
+        const node = (await this.store.nodes()).find((node) => node.id === nodeId);
+        if (node !== undefined) await this.store.mutate({ putNodes: [{ ...node, handoverBaseline: baseline }] });
+      }
       this.liveRequests.delete(nodeId);
       await this.loading.get(nodeId);
       const state = this.states.get(nodeId);
@@ -447,6 +467,7 @@ export class DocManager implements DocHooks {
       });
       await Promise.allSettled(releases);
     } finally {
+      this.ingestedHandovers.clear();
       try {
         this.prepareStatesForDisposal();
         for (const state of [...this.states.values()]) this.unloadState(state);
@@ -549,6 +570,7 @@ export class DocManager implements DocHooks {
           mtime: stats.mtime,
           size: stats.size,
           diskBaseline: diskState,
+          handoverBaseline: undefined,
         }],
       });
       this.resetDiskDocument(state, diskState);
@@ -681,6 +703,7 @@ export class DocManager implements DocHooks {
           mtime: stats.mtime,
           size: stats.size,
           diskBaseline: written.state,
+          handoverBaseline: undefined,
         }],
       });
       return;
@@ -734,6 +757,7 @@ export class DocManager implements DocHooks {
       document,
       networkDocument,
       diskDocument,
+      handoverBaseline: node?.handoverBaseline,
       needsServerDiskBaseline: initialDiskText === undefined && storedUpdates.length === 0,
       provider: null,
       lifecycleTail: Promise.resolve(),
@@ -1194,6 +1218,11 @@ export class DocManager implements DocHooks {
   }
 
   private applyDiskText(state: ManagedDoc, text: string): void {
+    const handover = state.handoverBaseline;
+    const savedHandover = handover !== undefined && text !== state.diskDocument.getText(TEXT_KEY).toJSON();
+    if (savedHandover) {
+      this.resetDiskDocument(state, handover);
+    }
     const updates: Uint8Array[] = [];
     const capture = (update: Uint8Array) => updates.push(update);
     state.diskDocument.on('update', capture);
@@ -1205,6 +1234,7 @@ export class DocManager implements DocHooks {
     if (updates.length > 0) {
       Y.applyUpdate(state.document, Y.mergeUpdates(updates), 'disk');
     }
+    if (savedHandover) this.ingestedHandovers.set(state.nodeId, Y.encodeStateAsUpdate(state.diskDocument));
   }
 
   private async alignDiskBaseline(state: ManagedDoc): Promise<void> {
@@ -1216,7 +1246,7 @@ export class DocManager implements DocHooks {
     this.resetDiskDocument(state, baseline);
     state.needsServerDiskBaseline = false;
     const node = await this.note(state.nodeId);
-    if (node !== null) await this.store.mutate({ putNodes: [{ ...node, diskBaseline: baseline }] });
+    if (node !== null) await this.store.mutate({ putNodes: [{ ...node, diskBaseline: baseline, handoverBaseline: undefined }] });
   }
 
   private async persistIngestBaseline(state: ManagedDoc, hash: string): Promise<void> {
@@ -1231,6 +1261,7 @@ export class DocManager implements DocHooks {
         mtime: stats.mtime,
         size: stats.size,
         diskBaseline: Y.encodeStateAsUpdate(state.diskDocument),
+        handoverBaseline: undefined,
       }],
     });
   }
@@ -1242,6 +1273,7 @@ export class DocManager implements DocHooks {
     state.diskDocument.destroy();
     state.diskDocument = new Y.Doc();
     Y.applyUpdate(state.diskDocument, update);
+    state.handoverBaseline = undefined;
   }
 
   private restoreStatus(state: ManagedDoc): void {
@@ -1320,7 +1352,8 @@ function sameNode(left: LocalNode, right: LocalNode): boolean {
     && left.syncedSha256 === right.syncedSha256
     && left.mtime === right.mtime
     && left.size === right.size
-    && sameBytes(left.diskBaseline, right.diskBaseline);
+    && sameBytes(left.diskBaseline, right.diskBaseline)
+    && sameBytes(left.handoverBaseline, right.handoverBaseline);
 }
 
 function sameBytes(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {
