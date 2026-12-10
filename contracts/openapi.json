@@ -338,6 +338,35 @@
         "title": "CommitUploadRequest",
         "type": "object"
       },
+      "CompanionView": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "folder",
+              "file"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "root_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Root Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_id",
+          "name",
+          "kind"
+        ],
+        "title": "CompanionView",
+        "type": "object"
+      },
       "ConnectionTestResponse": {
         "additionalProperties": false,
         "properties": {
@@ -876,6 +905,24 @@
         "title": "FileVersionsResponse",
         "type": "object"
       },
+      "GrantCompanionsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "root_ids": {
+            "items": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "title": "Root Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "root_ids"
+        ],
+        "title": "GrantCompanionsRequest",
+        "type": "object"
+      },
       "HealthResponse": {
         "additionalProperties": false,
         "properties": {
@@ -938,6 +985,13 @@
       "Invitation": {
         "additionalProperties": false,
         "properties": {
+          "companions": {
+            "items": {
+              "$ref": "#/components/schemas/CompanionView"
+            },
+            "title": "Companions",
+            "type": "array"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -1013,6 +1067,14 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "with_roots": {
+            "items": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "title": "With Roots",
+            "type": "array"
           }
         },
         "required": [
@@ -6348,6 +6410,131 @@
           }
         },
         "summary": "Rename Root",
+        "tags": [
+          "v2-roots"
+        ]
+      }
+    },
+    "/v2/roots/{root_id}/companions": {
+      "post": {
+        "operationId": "grant_companions_v2_roots__root_id__companions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "root_id",
+            "required": true,
+            "schema": {
+              "title": "Root Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantCompanionsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unsupported API version or invalid authorization grant"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, invalid, or revoked device session"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request body too large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Content-Type must be application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request body failed validation"
+          },
+          "426": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Client update required"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many requests"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Service unavailable or request timed out"
+          }
+        },
+        "summary": "Grant Companions",
         "tags": [
           "v2-roots"
         ]

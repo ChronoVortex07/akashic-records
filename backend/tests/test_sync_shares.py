@@ -410,6 +410,60 @@ def test_invite_runs_same_queries_for_every_recipient(sharing, database, clock, 
         assert conn.execute("SELECT role FROM vault_shares WHERE user_id = ?", (OTHER,)).fetchone()[0] == "viewer"
 
 
+def test_equal_queries_for_an_unknown_email_with_companions(
+    sharing,
+    database,
+    clock,
+    monkeypatch,
+):
+    companion = "12" * 16
+    RootService(database, clock).create_root(
+        OWNER,
+        SESSION,
+        root_id=companion,
+        name="Image.png",
+        kind="file",
+    )
+    real_connect = database.connect
+    queries = []
+
+    class RecordingConnection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, parameters=()):
+            queries.append(sql)
+            return self.conn.execute(sql, parameters)
+
+    @contextmanager
+    def connect():
+        with real_connect() as conn:
+            yield RecordingConnection(conn)
+
+    monkeypatch.setattr(database, "connect", connect)
+    captured = []
+    for email in ("unknown@example.com", "friend@example.com"):
+        queries.clear()
+        sharing.invite(
+            OWNER,
+            SESSION,
+            VAULT,
+            email,
+            "editor",
+            [companion],
+        )
+        captured.append(list(queries))
+
+    assert captured[0] == captured[1]
+    with real_connect() as conn:
+        assert conn.execute(
+            "SELECT count(DISTINCT group_id) FROM vault_shares"
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT lead_root_id FROM companions WHERE root_id = ?", (companion,)
+        ).fetchone()[0] == VAULT
+
+
 @pytest.mark.parametrize("status", ["waiting", "declined", "withdrawn", "expired", "removed", "left"])
 def test_shared_listing_excludes_inactive_shares(sharing, database, clock, status):
     make_share(database, VAULT, FRIEND, "viewer", status)

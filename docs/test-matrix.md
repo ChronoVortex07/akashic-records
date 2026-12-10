@@ -5,6 +5,32 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 4 (2026-12-10): invitation groups expose one lead row
+with companion file roots, answer the complete group atomically, and preserve
+the recipient-independent invitation query path. Later companion grants copy
+only direct active lead grants, preserve higher roles, raise lower roles, and
+emit transactional account-feed access changes. The required RED gate had
+**16 failures** (`2460-scripts-test-backend-sh-tests-test-sync-.log`); the final
+required focused gate passed **716/716**
+(`2472-scripts-test-backend-sh-tests-test-sync-.log`). The route/OpenAPI
+covering gate passed **919/919**
+(`2463-scripts-test-backend-sh-tests-test-sync-.log`), and the restored
+mutation regression set passed **18/18**
+(`2471-scripts-test-backend-sh-tests-test-sync-.log`). All six isolated
+mutations below failed and were restored. The full backend gate passed
+**2,431/2,431** with warnings treated as errors
+(`2473-scripts-test-backend-sh-q.log`). Implementation and TDD details are in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-4-report.md`.
+
+| 3R-2a Task 4 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Accept only the lead invitation | `test_accept_answers_the_group_atomically` | 1 failed; the injected second-member failure was never reached (`2465-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Grant companions to inherited People rows | `test_grant_companions_gives_current_direct_grantees_the_files` | 1 failed; two forbidden manager grants were created for the inherited-only person (`2466-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Skip the same-owner check | `test_companion_must_share_the_owner` | 1 failed; an authorized manager could attach another owner's root (`2467-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Allow a folder as a companion | `test_companion_must_be_a_file_root` | 1 failed; the folder was accepted instead of concealed (`2468-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Skip SHARE authorization on the lead and companions | `test_grant_companions_requires_share_on_lead_and_file_root` | 4 failed; direct and inherited editors/viewers attached the companion (`2469-scripts-test-backend-sh-tests-test-shari.log`) |
+| Remove the companions route's device guard | `test_every_route_has_exactly_one_guard`; `test_companions_route_is_guarded_and_returns_no_content` | 2 failed; inventory found zero guards and an unauthenticated malformed body reached content-type validation (`2470-scripts-test-backend-sh-tests-test-route.log`) |
+
 Task 3 fix round 1 (2026-12-10): completed operation receipts project their node
 in the destination tree after a split without re-execution. Nested-root renames
 resolve parent mount collisions with the existing keep-both convention; callers

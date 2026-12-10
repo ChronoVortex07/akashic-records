@@ -75,7 +75,15 @@ def build_shares_router(settings: Settings, require_api_version: Callable[[Reque
     )
     async def invite(vault_id: str, request: Request) -> InviteResponse:
         body = await _json_body(request, _INVITE, _fields(InviteRequest))
-        await run_in_threadpool(call, request, "invite", vault_id, body.email, body.role)
+        await run_in_threadpool(
+            call,
+            request,
+            "invite",
+            vault_id,
+            body.email,
+            body.role,
+            body.with_roots,
+        )
         return InviteResponse()
 
     @router.delete("/vaults/{vault_id}/invitations/{invitation_id}", status_code=204, dependencies=authenticated)

@@ -196,6 +196,12 @@ class PeopleView(_Model):
     invitations: list[PendingInvitation] | None
 
 
+class CompanionView(_Model):
+    root_id: str = Field(pattern=_ID_PATTERN)
+    name: str
+    kind: Literal["folder", "file"]
+
+
 class Invitation(_Model):
     id: str = Field(pattern=_ID_PATTERN)
     vault_id: str = Field(pattern=_ID_PATTERN)
@@ -203,6 +209,7 @@ class Invitation(_Model):
     from_name: str
     role: Literal["manager", "editor", "viewer"]
     created_at: str
+    companions: list[CompanionView] = Field(default_factory=list)
 
 
 class InvitationsResponse(_Model):
@@ -212,6 +219,9 @@ class InvitationsResponse(_Model):
 class InviteRequest(_Model):
     email: str
     role: Literal["manager", "editor", "viewer"]
+    with_roots: list[Annotated[str, Field(pattern=_ID_PATTERN)]] = Field(
+        default_factory=list
+    )
 
     @field_validator("email")
     @classmethod
@@ -284,6 +294,10 @@ class SplitRootRequest(_Model):
     node_id: str = Field(pattern=_ID_PATTERN)
     new_root_id: str = Field(pattern=_ID_PATTERN)
     intent_id: str = Field(pattern=_ID_PATTERN)
+
+
+class GrantCompanionsRequest(_Model):
+    root_ids: list[Annotated[str, Field(pattern=_ID_PATTERN)]]
 
 
 class CreateVaultRequest(_Model):

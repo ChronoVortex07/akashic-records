@@ -14,7 +14,15 @@ from .api_v2 import _ERROR_RESPONSES, _json_body
 from .config import Settings
 from .errors import ApiError, ErrorCode
 from .guards import device_session
-from .schemas import CreateRootRequest, ErrorEnvelope, RenameRootRequest, SplitRootRequest, RootInfo, RootsResponse
+from .schemas import (
+    CreateRootRequest,
+    ErrorEnvelope,
+    GrantCompanionsRequest,
+    RenameRootRequest,
+    RootInfo,
+    RootsResponse,
+    SplitRootRequest,
+)
 from .sync.account_feed import AccountFeedCoordinator
 from .sync.split import SplitService
 from .sync.policy import NotVisible
@@ -22,7 +30,13 @@ from .sync.policy import NotVisible
 _CREATE_ROOT = TypeAdapter(CreateRootRequest)
 _RENAME_ROOT = TypeAdapter(RenameRootRequest)
 _SPLIT_ROOT = TypeAdapter(SplitRootRequest)
-_REQUEST_MODELS = (CreateRootRequest, RenameRootRequest, SplitRootRequest)
+_GRANT_COMPANIONS = TypeAdapter(GrantCompanionsRequest)
+_REQUEST_MODELS = (
+    CreateRootRequest,
+    RenameRootRequest,
+    SplitRootRequest,
+    GrantCompanionsRequest,
+)
 
 
 def register_root_openapi_schemas(document: dict[str, Any]) -> None:
@@ -214,5 +228,30 @@ def build_roots_router(
         except ValueError:
             raise _invalid_root() from None
         return _root(root)
+
+    @router.post(
+        "/roots/{root_id}/companions",
+        status_code=204,
+        tags=["v2-roots"],
+        dependencies=authenticated,
+        openapi_extra=_request_body(GrantCompanionsRequest),
+    )
+    async def grant_companions(root_id: str, request: Request) -> Response:
+        body = await _json_body(
+            request,
+            _GRANT_COMPANIONS,
+            _fields(GrantCompanionsRequest),
+        )
+        try:
+            await run_in_threadpool(
+                request.app.state.share_service.grant_companions,
+                request.state.user.id,
+                request.state.device_session.id,
+                root_id,
+                body.root_ids,
+            )
+        except NotVisible:
+            raise _not_found() from None
+        return Response(status_code=204)
 
     return router

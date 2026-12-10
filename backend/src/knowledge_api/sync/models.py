@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 from .policy import VaultRole
@@ -81,6 +81,13 @@ class PeopleView:
 
 
 @dataclass(frozen=True)
+class CompanionView:
+    root_id: str
+    name: str
+    kind: RootKind
+
+
+@dataclass(frozen=True)
 class Invitation:
     id: str
     vault_id: str
@@ -88,6 +95,7 @@ class Invitation:
     from_name: str
     role: VaultRole
     created_at: str
+    companions: list[CompanionView] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

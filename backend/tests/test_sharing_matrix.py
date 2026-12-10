@@ -22,6 +22,8 @@ from knowledge_api.sync.files import FileService
 from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.passes import PassIssuer, PassService, load_pass_keys
 from knowledge_api.sync.policy import NotVisible, VaultRole, vault_role
+from knowledge_api.sync.roots import RootService
+from knowledge_api.sync.shares import ShareService
 from knowledge_api.sync.staging import StagingStore
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock, make_share
@@ -274,3 +276,68 @@ def test_inactive_owner_vault_grants_no_role(sharing_case: SharingCase, state: s
         assert vault_role(conn, user, VAULT) is VaultRole(actor)
         conn.execute(INACTIVE_OWNER[state], (OWNER,))
         assert vault_role(conn, user, VAULT) is None
+
+
+@pytest.mark.parametrize("role", ["owner", "manager", "editor", "viewer"])
+@pytest.mark.parametrize("inherited", [False, True], ids=["direct", "ancestor"])
+def test_grant_companions_requires_share_on_lead_and_file_root(
+    sharing_case: SharingCase,
+    role: str,
+    inherited: bool,
+):
+    case = sharing_case
+    companion = "44" * 16
+    roots = RootService(case.db, case.clock)
+    roots.create_root(
+        OWNER,
+        OWNER_SESSION,
+        root_id=companion,
+        name="Image.png",
+        kind="file",
+    )
+    actor = OWNER if role == "owner" else GRANTEE
+    if inherited:
+        parent = "45" * 16
+        roots.create_root(
+            OWNER,
+            OWNER_SESSION,
+            root_id=parent,
+            name="Parent",
+            kind="folder",
+        )
+        with case.db.connect() as conn:
+            conn.execute(
+                "UPDATE vaults SET parent_root_id = ? WHERE id IN (?, ?)",
+                (parent, VAULT, companion),
+            )
+        if role != "owner":
+            make_share(case.db, parent, GRANTEE, role)
+    elif role != "owner":
+        make_share(case.db, VAULT, GRANTEE, role)
+        make_share(case.db, companion, GRANTEE, role)
+
+    shares = ShareService(case.db, case.audit, case.clock)
+    if role in {"owner", "manager"}:
+        shares.grant_companions(
+            actor,
+            GRANTEE_SESSION if actor == GRANTEE else OWNER_SESSION,
+            VAULT,
+            [companion],
+        )
+        with case.db.connect() as conn:
+            assert conn.execute(
+                "SELECT lead_root_id FROM companions WHERE root_id = ?",
+                (companion,),
+            ).fetchone()[0] == VAULT
+    else:
+        with pytest.raises(NotVisible):
+            shares.grant_companions(
+                actor,
+                GRANTEE_SESSION,
+                VAULT,
+                [companion],
+            )
+        with case.db.connect() as conn:
+            assert conn.execute(
+                "SELECT 1 FROM companions WHERE root_id = ?", (companion,)
+            ).fetchone() is None
