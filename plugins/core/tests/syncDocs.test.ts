@@ -356,6 +356,15 @@ describe('DocManager', () => {
   });
 
   it.each([
+    { base: 'base', live: 'base before', disk: 'base before during', expected: 'base before during' },
+    { base: 'abc', live: 'abc remote', disk: 'local abc', expected: 'local abc remote' },
+    { base: 'abc', live: 'abc remote', disk: 'local abc remote typed', expected: 'local abc remote typed' },
+    { base: 'abc', live: 'a', disk: 'abXc', expected: 'aX' },
+    { base: 'abcd', live: 'ad', disk: 'aXbcd', expected: 'aXd' },
+    { base: 'abcd', live: 'ad', disk: 'abcXd', expected: 'aXd' },
+    { base: 'abcde', live: 'abe', disk: 'ade', expected: 'ae' },
+    { base: 'abc', live: 'abXc', disk: 'abXc', expected: 'abXc' },
+    { base: '', live: 'remote', disk: 'local', expected: 'remotelocal' },
     { base: 'abc', live: 'abc remote', disk: 'ac', expected: 'ac remote' },
     { base: 'abc', live: 'abc remote', disk: 'aBc', expected: 'aBc remote' },
     { base: 'abc', live: 'aBc', disk: 'local aBc typed', expected: 'local aBc typed' },
@@ -378,38 +387,97 @@ describe('DocManager', () => {
     expect(reconciled.getText('content').toString()).toBe(expected);
     await waitFor(() => server.liveText(NOTE_ID) === expected, 'handover merge did not reach relay');
     expect(await vault.readText('Note.md')).toBe(expected);
+    expect((await store.nodes())[0]!.handoverBaseline).toBeUndefined();
     const update = Y.encodeStateAsUpdate(reconciled);
-    await second.manager.ingestDisk(NOTE_ID, expected);
+    const emitted = vi.fn();
+    reconciled.on('update', emitted);
+    await second.manager.ingestDisk(NOTE_ID, await vault.readText('Note.md'));
+    await second.manager.writeBack(NOTE_ID);
+    expect(reconciled.getText('content').toString()).toBe(expected);
+    expect(emitted).not.toHaveBeenCalled();
     expect(Y.encodeStateAsUpdate(reconciled)).toEqual(update);
+    expect(await vault.readText('Note.md')).toBe(server.liveText(NOTE_ID));
+    reconciled.off('update', emitted);
   });
 
-  it('retries a handover merge after restart before disk write-back without duplicating identities', async () => {
-    const server = await serverWith([[NOTE_ID, 'abc']]);
+  it.each([
+    { live: 'abc remote', disk: 'local abc', expected: 'local abc remote', nextDisk: 'local abc', nextExpected: 'local abc remote' },
+    { live: 'a', disk: 'abXc', expected: 'aX', nextDisk: 'abXc', nextExpected: 'aX' },
+    { live: 'abc remote', disk: 'local abc', expected: 'local abc remote', nextDisk: 'next local abc', nextExpected: 'next local abc remote' },
+    { live: 'a', disk: 'abXc', expected: 'aX', nextDisk: 'abXYc', nextExpected: 'aXY' },
+  ])('retries a handover merge after restart before disk write-back ($disk → $nextDisk)', async ({ live, disk, expected, nextDisk, nextExpected }) => {
+    const base = 'abc';
+    const server = await serverWith([[NOTE_ID, base]]);
     const store = await makeStore();
-    const vault = new MemoryVault({ 'Note.md': 'abc' });
+    const vault = new MemoryVault({ 'Note.md': base });
     await putNote(store, vault, NOTE_ID, 'Note.md');
     const first = makeManager(server, store, vault, [NOTE_ID]);
     await first.manager.attach(NOTE_ID, 'live');
-    await server.replaceText(NOTE_ID, 'abc remote');
-    await waitFor(() => first.manager.ydoc(NOTE_ID)!.getText('content').toString() === 'abc remote', 'live edit did not arrive');
+    await server.replaceText(NOTE_ID, live);
+    await waitFor(() => first.manager.ydoc(NOTE_ID)!.getText('content').toString() === live, 'live edit did not arrive');
     await first.manager.handOver([NOTE_ID]); await first.manager.dispose();
-    await vault.writeText('Note.md', 'local abc');
+    await vault.writeText('Note.md', disk);
     const process = vi.spyOn(vault, 'processText').mockRejectedValue(new Error('write-back failed'));
     const second = makeManager(server, store, vault, [NOTE_ID]);
     await expect(second.manager.attach(NOTE_ID, 'live')).rejects.toThrow('write-back failed');
     const durable = new Y.Doc();
     for (const update of await store.updates(NOTE_ID)) Y.applyUpdate(durable, update);
-    expect(durable.getText('content').toString()).toBe('local abc remote');
-    expect((await store.nodes())[0]!.handoverBaseline).toBeDefined();
+    expect(durable.getText('content').toString()).toBe(expected);
+    const ingested = (await store.nodes())[0]!;
+    expect(ingested.handoverBaseline).toBeUndefined();
+    const baseline = new Y.Doc();
+    Y.applyUpdate(baseline, ingested.diskBaseline!);
+    expect(baseline.getText('content').toString()).toBe(disk);
+    baseline.destroy();
     await second.manager.dispose(); process.mockRestore();
+    if (nextDisk !== disk) await vault.writeText('Note.md', nextDisk);
     const third = makeManager(server, store, vault, [NOTE_ID]);
     const reconciled = await third.manager.attach(NOTE_ID, 'live');
-    expect(reconciled.getText('content').toString()).toBe('local abc remote');
-    expect(Y.encodeStateAsUpdate(reconciled)).toEqual(Y.encodeStateAsUpdate(durable));
-    await waitFor(() => server.liveText(NOTE_ID) === 'local abc remote', 'retried merge did not reach relay');
-    expect(await vault.readText('Note.md')).toBe('local abc remote');
+    expect(reconciled.getText('content').toString()).toBe(nextExpected);
+    if (nextDisk === disk) expect(Y.encodeStateAsUpdate(reconciled)).toEqual(Y.encodeStateAsUpdate(durable));
+    await waitFor(() => server.liveText(NOTE_ID) === nextExpected, 'retried merge did not reach relay');
+    expect(await vault.readText('Note.md')).toBe(nextExpected);
     expect((await store.nodes())[0]!.handoverBaseline).toBeUndefined();
     durable.destroy();
+  });
+
+  it('a failed handover ingestion transaction keeps the original baseline and update together for retry', async () => {
+    const server = await serverWith([[NOTE_ID, 'abc']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'abc' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const first = makeManager(server, store, vault, [NOTE_ID]);
+    const original = await first.manager.attach(NOTE_ID, 'live');
+    await server.replaceText(NOTE_ID, 'a');
+    await waitFor(() => original.getText('content').toString() === 'a', 'live deletion did not arrive');
+    await first.manager.handOver([NOTE_ID]); await first.manager.dispose();
+    const beforeNode = (await store.nodes())[0]!;
+    const beforeUpdates = await store.updates(NOTE_ID);
+    await vault.writeText('Note.md', 'abXc');
+    const mutate = store.mutate.bind(store);
+    const failed = vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
+      if (mutation.appendUpdates !== undefined) {
+        // Duplicate queue keys abort the real transaction after its node and
+        // document writes have been issued, exercising IndexedDB rollback.
+        const op = { op_id: 'failed-ingest', type: 'rename' as const, node_id: NOTE_ID, name: 'Other.md', expected_revision: 1 };
+        return mutate({ ...mutation, enqueueOps: [op, op] });
+      }
+      return mutate(mutation);
+    });
+    const second = makeManager(server, store, vault, [NOTE_ID]);
+    await expect(second.manager.attach(NOTE_ID, 'live')).rejects.toThrow();
+    expect((await store.nodes())[0]).toEqual(beforeNode);
+    expect(await store.updates(NOTE_ID)).toEqual(beforeUpdates);
+    expect(server.liveText(NOTE_ID)).toBe('a');
+    expect(await vault.readText('Note.md')).toBe('abXc');
+    failed.mockRestore();
+    await second.manager.dispose();
+    const third = makeManager(server, store, vault, [NOTE_ID]);
+    const reconciled = await third.manager.attach(NOTE_ID, 'live');
+    expect(reconciled.getText('content').toString()).toBe('aX');
+    await waitFor(() => server.liveText(NOTE_ID) === 'aX', 'retried transaction did not reach relay');
+    expect(await vault.readText('Note.md')).toBe('aX');
+    expect((await store.nodes())[0]!.handoverBaseline).toBeUndefined();
   });
 
   it('keeps a live promotion attached while one-shot cleanup is finishing', async () => {

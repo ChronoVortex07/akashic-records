@@ -511,6 +511,7 @@ export class DocManager implements DocHooks {
       if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash)) return;
       if (this.isRevoked(nodeId)) {
         if (!await this.refreshRevocation(nodeId)) {
+          await this.ingestHandover(state, text);
           this.applyDiskText(state, text);
           await this.awaitDurable(state);
           return;
@@ -524,15 +525,17 @@ export class DocManager implements DocHooks {
         this.setStatus(state, 'connecting');
         await this.connect(state);
         if (this.isRevoked(nodeId)) {
+          await this.ingestHandover(state, text);
           this.applyDiskText(state, text);
           await this.awaitDurable(state);
           return;
         }
         await this.awaitDurable(state);
         await this.alignDiskBaseline(state);
+        await this.ingestHandover(state, text);
         this.applyDiskText(state, text);
         await this.awaitDurable(state);
-        await this.persistIngestBaseline(state, hash);
+        await this.persistIngestBaseline(state);
         if (!recoveredRevocation) await this.waitUntilSettled(state);
         await this.performWriteBack(state);
         complete = true;
@@ -648,6 +651,9 @@ export class DocManager implements DocHooks {
       let skipped = false;
       let preserve: string | undefined;
       try {
+        if (!restoring && this.roleGate?.role() !== 'viewer' && state.handoverBaseline !== undefined) {
+          await this.ingestHandover(state, await this.adapter.readText(startedNode.path));
+        }
         if ((restoring || this.roleGate?.role() === 'viewer') && !await this.adapter.pathExists(startedNode.path)) {
           // Exclusive creation prevents a racing new file from being overwritten.
           await this.adapter.createEmptyFile(startedNode.path);
@@ -1218,15 +1224,37 @@ export class DocManager implements DocHooks {
     return result;
   }
 
-  private applyDiskText(state: ManagedDoc, text: string): void {
-    if (state.handoverBaseline !== undefined) {
-      const live = state.document.getText(TEXT_KEY);
-      // The save may include some live edits and omit others. Merge both
-      // changes from the acknowledged disk value, reusing live Yjs identities.
-      applyTextDiff(live, mergeHandoverText(state.diskDocument, state.document, text), 'disk');
+  private async ingestHandover(state: ManagedDoc, text: string): Promise<void> {
+    if (state.handoverBaseline === undefined) return;
+    await this.awaitDurable(state);
+    const node = await this.note(state.nodeId);
+    if (node === null) return;
+    const merged = cloneDocument(state.document);
+    let baseline: Y.Doc | undefined;
+    try {
+      applyTextDiff(merged.getText(TEXT_KEY), mergeHandoverText(state.diskDocument, merged, text), 'disk');
+      baseline = diskBaselineFor(merged, text);
+      const update = Y.encodeStateAsUpdate(merged, Y.encodeStateVector(state.document));
+      // A crash must observe either the unconsumed handover or both its merged
+      // update and the newly acknowledged disk text, never a stale merge base.
+      await this.store.mutate({
+        putNodes: [{ ...node, diskBaseline: Y.encodeStateAsUpdate(baseline), handoverBaseline: undefined }],
+        appendUpdates: [{ nodeId: state.nodeId, update }],
+      });
+      Y.applyUpdate(state.document, update, REMOTE_RELAY);
+      Y.applyUpdate(state.networkDocument, update, LOCAL_RELAY);
+      state.diskDocument.destroy();
+      state.diskDocument = baseline;
+      baseline = undefined;
+      state.handoverBaseline = undefined;
       this.ingestedHandovers.set(state.nodeId, Y.encodeStateAsUpdate(state.document));
-      return;
+    } finally {
+      baseline?.destroy();
+      merged.destroy();
     }
+  }
+
+  private applyDiskText(state: ManagedDoc, text: string): void {
     const updates: Uint8Array[] = [];
     const capture = (update: Uint8Array) => updates.push(update);
     state.diskDocument.on('update', capture);
@@ -1252,20 +1280,14 @@ export class DocManager implements DocHooks {
     if (node !== null) await this.store.mutate({ putNodes: [{ ...node, diskBaseline: baseline, handoverBaseline: undefined }] });
   }
 
-  private async persistIngestBaseline(state: ManagedDoc, hash: string): Promise<void> {
-    // Until write-back succeeds, disk still omits some durable edits. Keep the
-    // original base and marker so a retry/restart repeats the three-way merge.
-    if (state.handoverBaseline !== undefined) return;
+  private async persistIngestBaseline(state: ManagedDoc): Promise<void> {
     const node = await this.note(state.nodeId);
     if (node === null) return;
-    const stats = await this.adapter.stat(node.path);
-    if (stats === null) return;
+    // Keep the file metadata dirty until write-back succeeds, so a restart
+    // retries that write using the updated baseline without re-ingesting it.
     await this.store.mutate({
       putNodes: [{
         ...node,
-        syncedSha256: hash,
-        mtime: stats.mtime,
-        size: stats.size,
         diskBaseline: Y.encodeStateAsUpdate(state.diskDocument),
         handoverBaseline: undefined,
       }],
@@ -1394,6 +1416,33 @@ function cloneDocument(source: Y.Doc): Y.Doc {
   const clone = new Y.Doc();
   Y.applyUpdate(clone, Y.encodeStateAsUpdate(source));
   return clone;
+}
+
+/** Retain shared identities while acknowledging the exact text read from disk.
+ * Disk-only base characters removed by the merge remain tombstoned in the live
+ * doc, so later disk edits can still refer to their positions. */
+function diskBaselineFor(merged: Y.Doc, disk: string): Y.Doc {
+  const baseline = cloneDocument(merged);
+  const text = baseline.getText(TEXT_KEY);
+  let index = 0;
+  merged.transact(() => {
+    for (const [operation, value] of diff(text.toJSON(), disk)) {
+      if (operation === diff.DELETE) text.delete(index, value.length);
+      else {
+        if (operation === diff.INSERT) {
+          const copy = (update: Uint8Array) => Y.applyUpdate(merged, update);
+          baseline.on('update', copy);
+          text.insert(index, value);
+          baseline.off('update', copy);
+          const position = Y.createRelativePositionFromTypeIndex(text, index);
+          const target = Y.createAbsolutePositionFromRelativePosition(position, merged)!;
+          merged.getText(TEXT_KEY).delete(target.index, value.length);
+        }
+        index += value.length;
+      }
+    }
+  });
+  return baseline;
 }
 
 function sameNode(left: LocalNode, right: LocalNode): boolean {

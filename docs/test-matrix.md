@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 7 fix round 3 (2026-12-10): NB2 now consumes each handover
+merge with an atomic document-update/disk-baseline commit and retires its marker.
+The 15-row merge table checks exact text, a second ingestion/write-back with no
+Yjs update, and disk/relay equality. Recovery covers failed write-back, further
+disk edits and an actual IndexedDB transaction abort. This supersedes round 2's
+requirement to retain the old handover marker until write-back: the newly
+ingested disk text is now the durable baseline. All five mutations below were
+killed and restored; evidence is appended under `## Fix round 3` in the Task 7 report.
+
+| 3R-2a Task 7 fix round 3 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Keep the old in-memory disk baseline and handover marker after ingestion | `handover merges` table | 12 failed, including reviewer row `aXX` instead of `aX` (`2698-scripts-plugin-sh-filter-akashic-records.log`) |
+| Append the merged update outside the baseline transaction | `a failed handover ingestion transaction keeps the original baseline and update together for retry` | 1 failed; aborted baseline transaction leaves an extra durable update (`2699-scripts-plugin-sh-filter-akashic-records.log`) |
+| Omit live tombstones for disk baseline positions removed by the merge | `retries a handover merge ... (abXc → abXYc)` | 1 failed; subsequent `Y` insertion is lost (`2700-scripts-plugin-sh-filter-akashic-records.log`) |
+| Forget parent rows before `markAdoptionCopied`, moving the forgotten checkpoint with it | `copy failure never forgets`; folder/file restart at `forgotten` | 3 failed; source missing before marker and recovery fails (`2701-scripts-plugin-sh-filter-akashic-records.log`) |
+| Route `moved` receipts into `not_found` | `moved results are re-queued, not recreated` | 1 failed; second request goes to R instead of N (`2702-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 7 fix round 2 (2026-12-10): handover ingestion merges the
 acknowledged disk baseline, durable Yjs text and current disk text. All three
 required text/identity cases pass at both `imported` and `copied`; independent

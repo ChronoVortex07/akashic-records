@@ -195,6 +195,8 @@ export interface BindingJournalEntry {
 
 export interface TreeMutation {
   putNodes?: readonly LocalNode[];
+  /** Commit document ingestion and its disk baseline in the same transaction. */
+  appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array }>;
   /** TreeSync-owned fields; the stored DocManager-owned disk baseline is preserved atomically. */
   putTreeNodes?: readonly LocalNode[];
   deleteNodeIds?: readonly string[];
@@ -656,7 +658,7 @@ class IndexedDbLocalStore implements LocalStore {
       throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
     }
     const transaction = this.database.transaction(
-      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL],
+      [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES],
       'readwrite',
     );
     const nodes = transaction.objectStore(NODES);
@@ -667,6 +669,9 @@ class IndexedDbLocalStore implements LocalStore {
     const bindingJournal = transaction.objectStore(BINDING_JOURNAL);
 
     for (const node of mutation.putNodes ?? []) nodes.put(node);
+    for (const update of mutation.appendUpdates ?? []) {
+      transaction.objectStore(UPDATES).add({ node_id: update.nodeId, update: update.update.slice() } satisfies UpdateRecord);
+    }
     for (const node of mutation.putTreeNodes ?? []) {
       const currentRequest = nodes.get(node.id);
       currentRequest.onsuccess = () => {
