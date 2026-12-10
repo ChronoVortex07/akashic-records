@@ -5,6 +5,22 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 7 fix round 2 (2026-12-10): handover ingestion merges the
+acknowledged disk baseline, durable Yjs text and current disk text. All three
+required text/identity cases pass at both `imported` and `copied`; independent
+disk edits preserve unseen durable text, while saved shared edits appear once.
+The six isolated mutations below were killed and restored. Evidence is appended
+under `## Fix round 2` in the Task 7 report.
+
+| 3R-2a Task 7 fix round 2 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Replace durable text directly with disk text | `merges disk and durable edits on adoption restart` (independent disk edit, imported/copied) | 2 failed; relay loses ` remote` (`2681-scripts-plugin-sh-filter-akashic-records.log`) |
+| Concatenate shared insertions instead of reusing them | `saved editor changes survive`; `merges disk and durable edits` | 6 failed; saved typing and replayed disk edits duplicate (`2682-scripts-plugin-sh-filter-akashic-records.log`) |
+| Clear the handover marker before write-back succeeds | `retries a handover merge after restart before disk write-back without duplicating identities` | 1 failed; durable marker already absent after write-back failure (`2683-scripts-plugin-sh-filter-akashic-records.log`) |
+| Infer durable changes from a fresh string diff instead of Yjs identities | `handover merges base "abc", live "ac", disk "local abc"` | 1 failed; repeat merge produces `local al ac` (`2684-scripts-plugin-sh-filter-akashic-records.log`) |
+| Forget parent rows before `markAdoptionCopied`, moving the forgotten checkpoint with it | `copy failure never forgets`; folder/file restart at `forgotten` | 3 failed; source missing before marker and recovery fails (`2685-scripts-plugin-sh-filter-akashic-records.log`) |
+| Route `moved` receipts into `not_found` | `moved results are re-queued, not recreated` | 1 failed; second request goes to R instead of N (`2686-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 7 fix round 1 (2026-12-10): deferred attachment discovery and
 reconciliation preserve the original renamed node without transfers. Saved
 editor typing survives adoption restarts at `imported` and `copied` with exact

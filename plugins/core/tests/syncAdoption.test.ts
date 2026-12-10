@@ -173,6 +173,53 @@ describe('split adoption', () => {
     relay.destroy(); zeroTransfers(f);
   });
 
+  it.each([
+    { step: 'imported', savedEditor: false }, { step: 'copied', savedEditor: false },
+    { step: 'imported', savedEditor: true }, { step: 'copied', savedEditor: true },
+  ])('merges disk and durable edits on adoption restart at $step (saved editor: $savedEditor)', async ({ step, savedEditor }) => {
+    const f = await fixture('folder', 'abc');
+    const path = 'A/Shared/Note.md';
+    const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'abc', extensions: [
+      editorInfoField.init(() => ({ file: { path } } as never)), syncEditorExtension(f.engine),
+    ] }) });
+    await vi.waitFor(() => expect(f.engine.awareness(NOTE)).not.toBeNull());
+    await f.server.replaceText(NOTE, 'abc remote');
+    await vi.waitFor(() => expect(view.state.doc.toString()).toBe('abc remote'));
+    expect(await f.vault.readText(path)).toBe('abc');
+    const before = Y.encodeStateAsUpdate(f.engine.runtime(R)!.ydoc(NOTE)!);
+    const beforeVector = Y.decodeStateVector(Y.encodeStateVector(f.engine.runtime(R)!.ydoc(NOTE)!));
+    const expected = savedEditor ? 'local abc remote typed' : 'local abc remote';
+    f.checkpoint = async (current) => {
+      if (current !== step) return;
+      if (savedEditor) view.dispatch({ changes: [
+        { from: 0, insert: 'local ' }, { from: view.state.doc.length, insert: ' typed' },
+      ] });
+      await f.vault.writeText(path, savedEditor ? view.state.doc.toString() : 'local abc');
+      f.vault.emit({ type: 'modify', path, kind: 'file' });
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toHaveLength(1));
+      throw new Error(`crash:${step}`);
+    };
+    await expect(f.split()).rejects.toThrow(`crash:${step}`);
+    view.destroy(); await f.engine.stop(); f.checkpoint = undefined;
+    f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    const attached = await f.engine.attach(NOTE, 'live');
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe(expected));
+    expect(attached.getText('content').toString()).toBe(expected);
+    expect(await f.vault.readText(path)).toBe(expected);
+    await f.server.flush(NOTE);
+    const relay = new Y.Doc(); Y.applyUpdate(relay, f.server.kapi.documents.get(NOTE)!);
+    const vector = Y.decodeStateVector(Y.encodeStateVector(relay));
+    for (const [client, clock] of beforeVector) expect(vector.get(client)).toBe(clock);
+    expect([...vector.values()].reduce((sum, clock) => sum + clock, 0)).toBe(expected.length);
+    const relayState = Y.encodeStateAsUpdate(relay);
+    Y.applyUpdate(relay, before);
+    expect(Y.encodeStateAsUpdate(relay)).toEqual(relayState);
+    expect(Y.encodeStateVector(attached)).toEqual(Y.encodeStateVector(relay));
+    expect((await (await f.nested()).nodes()).find((node) => node.id === NOTE)!.handoverBaseline).toBeUndefined();
+    relay.destroy(); zeroTransfers(f);
+  });
+
   it('download modes and local items follow the subtree', async () => {
     const f = await fixture();
     await f.registry.setDownloadMode(R, M, 'available-offline');
@@ -401,15 +448,15 @@ describe('split adoption', () => {
   });
 });
 
-async function fixture(kind: 'folder' | 'file' = 'folder') {
+async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base') {
   const idb = new IDBFactory(), registry = await openRegistry('adoption', idb); registries.push(registry);
   const parent = await openLocalStore('parent', idb); stores.push(parent);
   const server = await startTestServer(); servers.push(server);
-  const doc = new Y.Doc(); doc.getText('content').insert(0, 'base');
+  const doc = new Y.Doc(); doc.getText('content').insert(0, baseText);
   const base = Y.encodeStateAsUpdate(doc); doc.destroy(); server.kapi.documents.set(NOTE, base);
   const path = kind === 'folder' ? 'Shared/Note.md' : 'Note.md';
-  const vault = new MemoryVault({ [`A/${path}`]: 'base', ...(kind === 'folder' ? { 'A/Shared/asset.bin': 'asset' } : {}) });
-  const hash = await sha256Bytes(new TextEncoder().encode('base'));
+  const vault = new MemoryVault({ [`A/${path}`]: baseText, ...(kind === 'folder' ? { 'A/Shared/asset.bin': 'asset' } : {}) });
+  const hash = await sha256Bytes(new TextEncoder().encode(baseText));
   const assetHash = await sha256Bytes(new TextEncoder().encode('asset'));
   const note = { ...local(NOTE, path, 'note', kind === 'folder' ? M : null), syncedSha256: hash, diskBaseline: base };
   const file = { ...local(FILE, 'Shared/asset.bin', 'file', M), syncedSha256: assetHash,

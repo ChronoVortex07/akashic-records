@@ -6,6 +6,7 @@ import {
   WebSocketStatus,
 } from '@hocuspocus/provider';
 import { type Awareness } from 'y-protocols/awareness';
+import diff from 'fast-diff';
 import * as Y from 'yjs';
 
 import type { VaultAdapter } from './adapter';
@@ -1218,10 +1219,13 @@ export class DocManager implements DocHooks {
   }
 
   private applyDiskText(state: ManagedDoc, text: string): void {
-    const handover = state.handoverBaseline;
-    const savedHandover = handover !== undefined && text !== state.diskDocument.getText(TEXT_KEY).toJSON();
-    if (savedHandover) {
-      this.resetDiskDocument(state, handover);
+    if (state.handoverBaseline !== undefined) {
+      const live = state.document.getText(TEXT_KEY);
+      // The save may include some live edits and omit others. Merge both
+      // changes from the acknowledged disk value, reusing live Yjs identities.
+      applyTextDiff(live, mergeHandoverText(state.diskDocument, state.document, text), 'disk');
+      this.ingestedHandovers.set(state.nodeId, Y.encodeStateAsUpdate(state.document));
+      return;
     }
     const updates: Uint8Array[] = [];
     const capture = (update: Uint8Array) => updates.push(update);
@@ -1234,7 +1238,6 @@ export class DocManager implements DocHooks {
     if (updates.length > 0) {
       Y.applyUpdate(state.document, Y.mergeUpdates(updates), 'disk');
     }
-    if (savedHandover) this.ingestedHandovers.set(state.nodeId, Y.encodeStateAsUpdate(state.diskDocument));
   }
 
   private async alignDiskBaseline(state: ManagedDoc): Promise<void> {
@@ -1250,6 +1253,9 @@ export class DocManager implements DocHooks {
   }
 
   private async persistIngestBaseline(state: ManagedDoc, hash: string): Promise<void> {
+    // Until write-back succeeds, disk still omits some durable edits. Keep the
+    // original base and marker so a retry/restart repeats the three-way merge.
+    if (state.handoverBaseline !== undefined) return;
     const node = await this.note(state.nodeId);
     if (node === null) return;
     const stats = await this.adapter.stat(node.path);
@@ -1334,6 +1340,54 @@ function closeSignal(payload: string): CloseSignal | null {
   if (signal.code === 4403 && signal.reason === 'access-revoked') return signal as CloseSignal;
   if (signal.code === 4408 && signal.reason === 'pass-expired') return signal as CloseSignal;
   return null;
+}
+
+/** Walk both diffs in base coordinates. Shared insertions appear once; a
+ * deletion on either side removes only base text, never the other's insertion. */
+function mergeHandoverText(base: Y.Doc, ours: Y.Doc, theirs: string): string {
+  const current = ours.getText(TEXT_KEY).toJSON();
+  const original = base.getText(TEXT_KEY).toJSON();
+  if (current === theirs || original === theirs) return current;
+  // Yjs identities anchor the durable side, even when repeated text makes a
+  // fresh string diff choose another occurrence after an earlier merge.
+  const comparison = new Y.Doc({ gc: false });
+  Y.applyUpdate(comparison, Y.encodeStateAsUpdate(base));
+  const before = Y.snapshot(comparison);
+  Y.applyUpdate(comparison, Y.encodeStateAsUpdate(ours));
+  const changes = comparison.getText(TEXT_KEY).toDelta(Y.snapshot(comparison), before) as
+    Array<{ insert: string; attributes?: { ychange?: { type: 'added' | 'removed' } } }>;
+  const left: diff.Diff[] = [];
+  for (const change of changes) {
+    const type = change.attributes?.ychange?.type;
+    const operation = type === 'added' ? diff.INSERT : type === 'removed' ? diff.DELETE : diff.EQUAL;
+    const previous = left.at(-1);
+    if (previous?.[0] === operation) previous[1] += change.insert;
+    else left.push([operation, change.insert]);
+  }
+  comparison.destroy();
+  const right = diff(original, theirs);
+  const merged: string[] = [];
+  let i = 0, j = 0, leftOffset = 0, rightOffset = 0;
+  while (i < left.length || j < right.length) {
+    const a = left[i], b = right[j];
+    if (a?.[0] === diff.INSERT || b?.[0] === diff.INSERT) {
+      const own = a?.[0] === diff.INSERT ? a[1] : '';
+      const saved = b?.[0] === diff.INSERT ? b[1] : '';
+      // Reuse a saved insertion including further typing. Distinct concurrent
+      // insertions stay whole; coincident characters must not interleave them.
+      merged.push(saved.includes(own) ? saved : own.includes(saved) ? own : own + saved);
+      if (a?.[0] === diff.INSERT) i += 1;
+      if (b?.[0] === diff.INSERT) j += 1;
+      continue;
+    }
+    if (a === undefined || b === undefined) break;
+    const length = Math.min(a[1].length - leftOffset, b[1].length - rightOffset);
+    if (a[0] === diff.EQUAL && b[0] === diff.EQUAL) merged.push(a[1].slice(leftOffset, leftOffset + length));
+    leftOffset += length; rightOffset += length;
+    if (leftOffset === a[1].length) { i += 1; leftOffset = 0; }
+    if (rightOffset === b[1].length) { j += 1; rightOffset = 0; }
+  }
+  return merged.join('');
 }
 
 function cloneDocument(source: Y.Doc): Y.Doc {
