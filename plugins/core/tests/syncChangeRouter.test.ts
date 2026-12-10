@@ -48,6 +48,32 @@ function captureRoutes(
 }
 
 describe('change router', () => {
+  it('local rename of a mounted top is a tree rename in the parent', () => {
+    const index = placementIndex([root(FIRST, 'A'), { ...root(SECOND, 'A/Shared'),
+      mount: { parentRootId: FIRST, mountNodeId: '3'.repeat(32) } }]);
+    expect(routeChange({ type: 'rename', oldPath: 'A/Shared', path: 'A/Renamed', kind: 'folder' }, index,
+      new MoveBackReceipts())).toEqual([
+      { type: 'root', rootId: FIRST, change: { type: 'rename', oldPath: 'Shared', path: 'Renamed', kind: 'folder' } },
+    ]);
+  });
+
+  it('moving a parent placement never writes an account placement for its mounted child', () => {
+    const index = placementIndex([root(FIRST, 'A'), { ...root(SECOND, 'A/Shared'),
+      mount: { parentRootId: FIRST, mountNodeId: '3'.repeat(32) } }]);
+    expect(routeChange({ type: 'rename', oldPath: 'A', path: 'Moved', kind: 'folder' }, index,
+      new MoveBackReceipts())).toEqual([{ type: 'placement', rootId: FIRST, from: 'A', to: 'Moved' }]);
+  });
+
+  it.each([
+    ['A/Note.md', 'A/Shared/Note.md'], ['A/Shared/Note.md', 'A/Note.md'],
+    ['Local.md', 'A/Shared/Note.md'], ['A/Shared', 'Local'], ['A/Shared', 'A/Other/Shared'],
+  ])('into or out of a mounted root moves back (%s → %s)', (oldPath, path) => {
+    const index = placementIndex([root(FIRST, 'A'), { ...root(SECOND, 'A/Shared'),
+      mount: { parentRootId: FIRST, mountNodeId: '3'.repeat(32) } }, root('4'.repeat(32), 'A/Other')]);
+    expect(routeChange({ type: 'rename', oldPath, path, kind: oldPath.endsWith('.md') ? 'file' : 'folder' },
+      index, new MoveBackReceipts())).toEqual([expect.objectContaining({ type: 'moveBack', from: path, to: oldPath })]);
+  });
+
   it.each([
     ['a sibling create', { type: 'create', path: 'Beside.md', kind: 'file' }],
     ['a sibling modify', { type: 'modify', path: 'Beside.md', kind: 'file' }],

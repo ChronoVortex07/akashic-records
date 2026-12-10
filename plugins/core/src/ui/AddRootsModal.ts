@@ -20,8 +20,9 @@ export class AddRootsModal extends Modal {
     private readonly host: AddRootsModalHost,
   ) {
     super(app);
+    this.roots = roots.filter((root) => root.parent === null);
     this.autoAdd = initialAutoAdd;
-    for (const root of roots) this.selected.add(root.id);
+    for (const root of this.roots) this.selected.add(root.id);
   }
 
   override onOpen(): void {

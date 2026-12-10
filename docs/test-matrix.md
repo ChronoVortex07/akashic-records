@@ -5,6 +5,25 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 6 (2026-12-10): mounted-root boundaries preserve handed-over
+records through parent relists and restarts, keep surviving direct grants outside
+parent cleanup, and retain the existing role gate and one-pass access-loss rescue.
+All nine isolated mutations below were killed and restored before the final plugin gate.
+Full implementation, TDD, gate and scope evidence is in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-6-report.md`.
+
+| 3R-2a Task 6 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Let the parent relist classify nodes below a mount as absent | `parent relist after a split never removes the subtree` | 1 failed; both subtree files were trashed (`2547-scripts-plugin-sh-filter-akashic-records.log`) |
+| Include handed-over records in parent document startup | `restart never ingests a handed-over file mount as a parent document` | 1 failed; startup ingested the moved note in the parent (`2548-scripts-plugin-sh-filter-akashic-records.log`) |
+| Remove the parent adapter's mounted-content guard | `the parent adapter can rename a mount top but cannot read or write its content` | 1 failed; the parent read was admitted (`2549-scripts-plugin-sh-filter-akashic-records.log`) |
+| Treat a surviving direct nested grant as lost with its parent | `losing the parent keeps a directly granted nested root` (account and kick) | 2 failed; the surviving nested record was removed (`2550-scripts-plugin-sh-filter-akashic-records.log`) |
+| Include local notes below a mount in the parent's binding plan | `binding a parent never imports local notes below a snapshot mount` | 1 failed; the nested note entered the parent's upload plan (`2551-scripts-plugin-sh-filter-akashic-records.log`) |
+| Bypass the mounted-top and local-to-mounted move-back guards | `into or out of a mounted root moves back` | 3 failed; moves became creates or placement writes (`2552-scripts-plugin-sh-filter-akashic-records.log`) |
+| Skip the access check after a mounted account role change | `a mounted account role downgrade immediately closes the write gate` | 1 failed; the runtime retained editor access (`2557-scripts-plugin-sh-filter-akashic-records.log`) |
+| Let overlapping removals restart the access-loss lifecycle | `trashing the parent root removes the mounted root once (overlapping=true)` | 1 failed; the nested rescue pass was skipped (`2558-scripts-plugin-sh-filter-akashic-records.log`) |
+| Skip the role check when only a direct viewer grant survives parent loss | `losing inherited write access applies the surviving direct viewer grant` | 1 failed; the standalone runtime retained editor access (`2564-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 4 fix round 2 (2026-12-10): accepting an
 invitation now merges with a newer active direct grant on every group member.
 Equal or higher active roles and their grant rows remain unchanged; lower

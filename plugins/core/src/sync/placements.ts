@@ -122,6 +122,15 @@ export class PlacementIndex {
     return placement.record.name;
   }
 
+  root(rootId: string): RootRecord | null {
+    return this.byRootId.get(rootId)?.record ?? null;
+  }
+
+  mountAt(parentRootId: string, vaultPath: string): RootRecord | null {
+    return this.byDepth.find(({ record }) => record.mount?.parentRootId === parentRootId &&
+      pathKey(record.path) === pathKey(vaultPath))?.record ?? null;
+  }
+
   tops(): string[] {
     return [...this.byRootId.values()]
       .map(({ record }) => record.path)

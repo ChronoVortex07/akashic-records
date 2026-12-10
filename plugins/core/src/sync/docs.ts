@@ -11,7 +11,7 @@ import * as Y from 'yjs';
 import type { VaultAdapter } from './adapter';
 import { PassCache, type PassApi } from './passes';
 import type { LocalNode, LocalStore } from './store';
-import type { DocHooks } from './tree';
+import { ownedTreeNodes, type DocHooks } from './tree';
 import type { RoleGate } from './roleGate';
 
 const LOCAL_RELAY = Symbol('akashic-local-relay');
@@ -434,7 +434,7 @@ export class DocManager implements DocHooks {
   }
 
   private async reconcileStartup(): Promise<void> {
-    for (const node of await this.store.nodes()) {
+    for (const node of ownedTreeNodes(await this.store.nodes())) {
       if (node.kind !== 'note') continue;
       const stats = await this.adapter.stat(node.path);
       if (stats === null || stats.mtime === node.mtime && stats.size === node.size) continue;
@@ -1247,7 +1247,7 @@ export class DocManager implements DocHooks {
   }
 
   private async note(nodeId: string): Promise<LocalNode | null> {
-    return (await this.store.nodes()).find((node) => node.id === nodeId && node.kind === 'note') ?? null;
+    return ownedTreeNodes(await this.store.nodes()).find((node) => node.id === nodeId && node.kind === 'note') ?? null;
   }
 
   private ensureActive(): void {

@@ -2257,6 +2257,7 @@ describe('plugin account wiring', () => {
       placementAvailable: async () => true,
       startRoot,
       updateRootFromAccount: async () => undefined,
+      mountRoot: async () => undefined,
       stopRoot: async () => undefined,
       moveRootLocally: async () => true,
       setAccountSyncError: () => undefined,

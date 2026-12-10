@@ -37,6 +37,9 @@ export interface RootRecord {
   storeName: string;
   path: string;
   state: RootState;
+  mount?: { parentRootId: string; mountNodeId: string };
+  /** Task 7 adopts the parent's durable subtree before this runtime may start. */
+  adoptionNeeded?: true;
   pendingPlacement?: PendingPlacement;
 }
 
@@ -877,6 +880,8 @@ function isRootRecord(value: unknown): value is RootRecord {
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer') &&
     typeof value.ownerName === 'string' && typeof value.storeName === 'string' && typeof value.path === 'string' &&
     (value.state === 'active' || value.state === 'setting-up' || value.state === 'leaving') &&
+    (value.mount === undefined || isObject(value.mount) && isId(value.mount.parentRootId) && isId(value.mount.mountNodeId)) &&
+    (value.adoptionNeeded === undefined || value.adoptionNeeded === true) &&
     (value.pendingPlacement === undefined || isPendingPlacement(value.pendingPlacement));
 }
 

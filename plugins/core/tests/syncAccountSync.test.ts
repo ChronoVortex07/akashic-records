@@ -11,6 +11,18 @@ const FIRST = '11111111111111111111111111111111';
 const SECOND = '22222222222222222222222222222222';
 
 describe('AccountSync', () => {
+  it('nested root of a held root is always held at its mount', async () => {
+    const nested = { ...root('Nested', SECOND), parent: { rootId: FIRST, mountNodeId: '3'.repeat(32) } };
+    const fixture = setup([record(root('Parent', FIRST), 'Parent')], [
+      { seq: 1, kind: 'root.added', rootId: SECOND, root: nested, placement: 'Wrong' },
+    ]);
+    vi.mocked(fixture.registry.autoAdd).mockResolvedValue(false);
+    await fixture.sync.catchUp();
+    expect(fixture.engine.mountRoot).toHaveBeenCalledExactlyOnceWith(nested);
+    expect(fixture.engine.startRoot).not.toHaveBeenCalled();
+    expect(fixture.engine.placementAvailable).not.toHaveBeenCalled();
+  });
+
   it('second root at the top lands at its name', async () => {
     const first = record(root('First', FIRST), '');
     const fixture = setup([first], [{
@@ -308,6 +320,7 @@ function setup(
       await registry.putRoot(next);
     }),
     updateRootFromAccount: vi.fn(async () => undefined),
+    mountRoot: vi.fn(async () => undefined),
     stopRoot: vi.fn(async () => undefined),
     moveRootLocally: vi.fn(async () => true),
     setAccountSyncError: vi.fn((error: string | null) => { accountError = error; }),

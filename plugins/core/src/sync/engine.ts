@@ -10,6 +10,8 @@ import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgres
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
 import { DownloadModeController } from './downloadModes';
+import { folderChain } from './downloadModes';
+import { selectPlacement } from './accountSync';
 import { FeedHub } from './feedHub';
 import type { WebSocketLike } from './feed';
 import { PlacedRootAdapter } from './placedAdapter';
@@ -19,7 +21,7 @@ import {
   accountScopeKey, serviceIdentity,
   type DownloadMode, type PendingPlacement, type Registry, type RootRecord, type RootState,
 } from './registry';
-import type { RootInfo } from './rootsContract';
+import type { RootInfo, RootKind } from './rootsContract';
 import {
   RootRuntime,
   fileNoticeText,
@@ -160,6 +162,9 @@ export class SyncEngine {
   private readonly lifecycle = new AbortController();
   private readonly starts = new Set<Promise<unknown>>();
   private readonly rootStarts = new Map<string, Promise<void>>();
+  private readonly mountPaths = new Map<string, string>();
+  private readonly mountFlights = new Map<string, Promise<void>>();
+  private readonly lossFlights = new Map<string, Promise<boolean>>();
 
   constructor(deps: SyncEngineDeps) {
     if (deps.registry.scope !== undefined && (deps.serviceUrl === undefined || deps.userId === undefined ||
@@ -209,7 +214,7 @@ export class SyncEngine {
     await this.refreshIndex();
     this.checkActive();
     this.ensureVaultListener();
-    const active = records.filter((record) => record.state === 'active');
+    const active = records.filter((record) => record.state === 'active' && record.mount === undefined && !record.adoptionNeeded);
     const prepared = await Promise.allSettled(active.map((record) => this.prepareRootRecord(record)));
     this.checkActive();
     // Only local preparation belongs on the account barrier. In particular, an
@@ -227,15 +232,162 @@ export class SyncEngine {
 
   /** Waits for every held root's initial attachment reconcile and transfer drain. */
   async rootsSettled(): Promise<void> {
-    const results = await Promise.allSettled(
-      [...this.held.values()].map(({ runtime }) => runtime.attachmentsReady()),
-    );
-    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
-    if (failed !== undefined) throw failed.reason;
+    let size: number;
+    do {
+      size = this.held.size;
+      const results = await Promise.allSettled([...this.held.values()].map(({ runtime }) => runtime.attachmentsReady()));
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      if (failed !== undefined) throw failed.reason;
+    } while (size !== this.held.size);
   }
 
-  applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
-    return this.downloadModes.applyModeChange(rootId, folderNodeId, mode);
+  mountedPath(rootId: string): string | null {
+    const mount = this.records.get(rootId)?.mount;
+    if (mount === undefined) return null;
+    const parent = this.records.get(mount.parentRootId);
+    const rel = this.runtime(mount.parentRootId)?.trackedPath(mount.mountNodeId) ?? this.mountPaths.get(rootId);
+    return parent === undefined || rel === undefined || rel === null ? null
+      : parent.path === '' ? rel : `${parent.path}/${rel}`;
+  }
+
+  async resolvedDownloadMode(rootId: string, chain: string[]): Promise<DownloadMode> {
+    for (const id of [...chain].reverse().concat('')) {
+      const mode = await this.registry.downloadMode(rootId, id);
+      if (mode !== null) return mode;
+    }
+    const mount = this.records.get(rootId)?.mount;
+    if (mount !== undefined) {
+      const store = this.held.get(mount.parentRootId)?.store;
+      const nodes = new Map((await store?.nodes() ?? []).map((node) => [node.id, node]));
+      const node = nodes.get(mount.mountNodeId);
+      return this.resolvedDownloadMode(mount.parentRootId, node === undefined ? [mount.mountNodeId] : folderChain(node, nodes));
+    }
+    return this.isMobile ? 'notes-downloaded' : 'available-offline';
+  }
+
+  /** Idempotent discovery shared by account events and parent tree snapshots. */
+  mountRoot(root: RootInfo): Promise<void> {
+    const current = this.mountFlights.get(root.id);
+    if (current !== undefined) return current;
+    const work = this.mountRootNow(root).finally(() => { this.mountFlights.delete(root.id); });
+    this.mountFlights.set(root.id, work);
+    return work;
+  }
+
+  private async mountRootNow(root: RootInfo): Promise<void> {
+    this.checkActive();
+    if (root.parent === null || !this.records.has(root.parent.rootId)) return;
+    const previousRole = this.records.get(root.id)?.role;
+    const parent = this.records.get(root.parent.rootId)!;
+    const parentStore = this.held.get(parent.rootId)?.store;
+    const local = await parentStore?.nodes() ?? [];
+    let rel = local.find((node) => node.id === root.parent!.mountNodeId)?.path;
+    if (rel === undefined) {
+      const snapshot = await this.api.getTree(parent.rootId);
+      const nodes = new Map(snapshot.nodes.map((node) => [node.id, node]));
+      const parts: string[] = [];
+      let id: string | null = root.parent.mountNodeId;
+      const seen = new Set<string>();
+      while (id !== null) {
+        if (seen.has(id)) return;
+        seen.add(id);
+        const node = nodes.get(id);
+        if (node === undefined) return;
+        parts.unshift(node.name); id = node.parent_id;
+      }
+      rel = parts.join('/');
+    }
+    const mountPath = rel;
+    this.checkActive();
+    this.mountPaths.set(root.id, mountPath);
+    await this.queuePlacement(async () => {
+      this.checkActive();
+      const currentParent = this.records.get(parent.rootId);
+      if (currentParent === undefined) throw new Error('Parent is no longer held');
+      const path = currentParent.path === '' ? mountPath : `${currentParent.path}/${mountPath}`;
+      const previous = this.records.get(root.id);
+      const adoptionNeeded = local.some((node) => node.id !== root.parent!.mountNodeId &&
+        (nameKey(node.path) === nameKey(mountPath) || nameKey(node.path).startsWith(`${nameKey(mountPath)}/`)));
+      if (previous !== undefined && previous.path !== path) {
+        if (!await this.moveRootLocallyNow(root.id, path)) throw new Error('Mount placement is occupied');
+      }
+      const record: RootRecord = { ...(this.records.get(root.id) ?? this.createRootRecord(root, path)),
+        path, name: root.name, role: root.role, ownerName: root.ownerName,
+        mount: { parentRootId: parent.rootId, mountNodeId: root.parent!.mountNodeId },
+        ...(adoptionNeeded ? { adoptionNeeded: true } : {}) };
+      delete record.pendingPlacement;
+      await this.updateRootRecord(record);
+      await this.registry.setStopped(root.id, false);
+    });
+    const record = this.records.get(root.id)!;
+    // R-pre5: Task 7 fills this seam; never bind a second owner of existing records.
+    if (!record.adoptionNeeded && !this.held.has(root.id)) await this.startRoot(record);
+    if (previousRole !== undefined && previousRole !== root.role) await this.runtime(root.id)?.checkAccess('feed');
+  }
+
+  private async onMounted(parentRootId: string, mountNodeId: string, rootId: string, kind: RootKind): Promise<void> {
+    if (this.api.listRoots === undefined) throw new Error('Root listing is unavailable');
+    const root = (await this.api.listRoots()).find((root) => root.id === rootId);
+    if (root === undefined) return;
+    await this.mountRoot({ ...root, kind, parent: { rootId: parentRootId, mountNodeId } });
+  }
+
+  private async refreshMountedPath(rootId: string): Promise<void> {
+    const record = this.records.get(rootId);
+    const path = this.mountedPath(rootId);
+    if (record !== undefined && path !== null && record.path !== path) {
+      await this.queuePlacement(() => this.updatePlacement(rootId, path));
+    }
+  }
+
+  private prepareMountedLoss(rootId: string): Promise<boolean> {
+    const flight = this.lossFlights.get(rootId);
+    if (flight !== undefined) return flight;
+    const work = this.prepareMountedLossNow(rootId).finally(() => { this.lossFlights.delete(rootId); });
+    this.lossFlights.set(rootId, work);
+    return work;
+  }
+
+  private async prepareMountedLossNow(rootId: string): Promise<boolean> {
+    const children = [...this.records.values()].filter((root) => root.mount?.parentRootId === rootId);
+    const mount = this.records.get(rootId)?.mount;
+    if (children.length === 0 && mount === undefined) return true;
+    // Only a successful authenticated listing can decide which nested grants survive.
+    if (this.api.listRoots === undefined) throw new Error('Root listing is unavailable');
+    const visible = new Map((await this.api.listRoots()).map((root) => [root.id, root]));
+    for (const child of children) {
+      const surviving = visible.get(child.rootId);
+      if (surviving !== undefined) {
+        await this.queuePlacement(async () => {
+          const preferred = `Shared with me/${surviving.ownerName} · ${surviving.name}`;
+          const path = await selectPlacement(this, preferred, preferred, child.rootId);
+          this.receipts.record(child.path, path);
+          await this.adapter.rename(child.path, path);
+          const updated = { ...child, path, name: surviving.name, role: surviving.role, ownerName: surviving.ownerName };
+          delete updated.mount;
+          await this.updateRootRecord(updated);
+        });
+        const updated = this.records.get(child.rootId)!;
+        if (!updated.adoptionNeeded && !this.held.has(child.rootId)) await this.startRoot(updated);
+        if (child.role !== surviving.role) await this.runtime(child.rootId)?.checkAccess('feed');
+      } else {
+        await this.stopRootNow(child.rootId, 'removed');
+      }
+    }
+    return mount === undefined || visible.has(mount.parentRootId);
+  }
+
+  async applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
+    await this.downloadModes.applyModeChange(rootId, folderNodeId, mode);
+    await this.refreshMountedModes(rootId);
+  }
+
+  private async refreshMountedModes(parentRootId: string): Promise<void> {
+    for (const record of this.records.values()) {
+      if (record.mount?.parentRootId !== parentRootId) continue;
+      await this.downloadModes.refresh(record.rootId);
+      await this.refreshMountedModes(record.rootId);
+    }
   }
 
   pauseTransfers(): void { this.transferLane.pause(); }
@@ -257,6 +409,7 @@ export class SyncEngine {
 
   private async startRootNow(record: RootRecord): Promise<void> {
     this.checkActive();
+    if (record.adoptionNeeded) return;
     const held = this.held.get(record.rootId);
     if (held !== undefined) {
       if (held.record.path !== record.path && !await this.moveRootLocally(record.rootId, record.path)) {
@@ -320,6 +473,11 @@ export class SyncEngine {
       const record = this.records.get(rootId);
       if (record !== undefined) await this.deleteRootStorage(record);
       return;
+    }
+    if (mode === 'stop') {
+      for (const child of [...this.records.values()].filter((root) => root.mount?.parentRootId === rootId)) {
+        await this.stopRootNow(child.rootId, 'stop');
+      }
     }
     if (mode === 'stop') await held.runtime.clearBinding();
     else await held.runtime.loseAccess(mode);
@@ -605,6 +763,7 @@ export class SyncEngine {
   private async moveRootLocallyNow(rootId: string, to: string): Promise<boolean> {
     const record = this.records.get(rootId);
     if (record === undefined) return false;
+    if (record.mount !== undefined && this.mountedPath(rootId) !== to) return false;
     if (pathKey(record.path) === pathKey(to)) {
       if (record.path !== to) await this.updatePlacement(rootId, to);
       return true;
@@ -620,6 +779,10 @@ export class SyncEngine {
   }
 
   async updateRootFromAccount(root: RootInfo): Promise<void> {
+    if (root.parent !== null && this.records.has(root.parent.rootId)) {
+      await this.mountRoot(root);
+      return;
+    }
     return this.queuePlacement(() => this.updateRootFromAccountNow(root));
   }
 
@@ -627,7 +790,7 @@ export class SyncEngine {
     const record = this.records.get(root.id);
     if (record === undefined) return;
     let path = record.path;
-    if (record.path !== '' && nameKey(fileName(record.path)) === nameKey(record.name)
+    if (record.mount === undefined && record.path !== '' && nameKey(fileName(record.path)) === nameKey(record.name)
       && nameKey(record.name) !== nameKey(root.name)) {
       const parent = parentPath(record.path);
       const target = parent === '' ? root.name : `${parent}/${root.name}`;
@@ -962,6 +1125,12 @@ export class SyncEngine {
     const hub = this.ensureHub(this.serviceUrl ?? binding.serviceUrl);
     let held!: HeldRoot;
     const runtime = new RootRuntime({
+      treeHost: {
+        onMounted: (nodeId, rootId, kind) => this.onMounted(record.rootId, nodeId, rootId, kind),
+        mountPathChanged: (rootId) => this.refreshMountedPath(rootId),
+      },
+      downloadMode: (chain) => this.resolvedDownloadMode(record.rootId, chain),
+      beforeAccessLoss: () => this.prepareMountedLoss(record.rootId),
       api: this.api,
       store,
       adapter: new PlacedRootAdapter(

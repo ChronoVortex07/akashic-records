@@ -1,4 +1,5 @@
 import type { CheckAccess } from './access';
+import type { RootKind } from './rootsContract';
 import { SyncApiError } from './api';
 import { nameKey, newId } from '@akashic-records/sync-shared';
 
@@ -59,7 +60,13 @@ export interface TreeApi {
   applyOps(vaultId: string, ops: TreeOp[]): Promise<ApplyOpsResponse>;
 }
 
+export interface TreeSyncHost {
+  onMounted(mountNodeId: string, rootId: string, kind: RootKind): Promise<void>;
+  mountPathChanged?(rootId: string): Promise<void>;
+}
+
 interface TreeSyncDeps {
+  host?: TreeSyncHost;
   checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   api: TreeApi;
@@ -85,6 +92,8 @@ type AwaitCheckpoint = (completed: string) => void;
 
 /** Reconciles vault paths with one durable tree-state mutation boundary. */
 export class TreeSync {
+  private readonly host?: TreeSyncHost;
+  private readonly announcedMounts = new Set<string>();
   private readonly checkAccess?: CheckAccess;
   private readonly roleGate: RoleGate | undefined;
   private readonly api: TreeApi;
@@ -99,6 +108,7 @@ export class TreeSync {
   private readonly reserveLocal: ((path: string) => Promise<void>) | undefined;
   private readonly index = new PathIndex();
   private readonly localNodes = new Map<string, LocalNode>();
+  private readonly mounts = new Map<string, LocalNode>();
   private readonly unsyncableByPath = new Map<string, UnsyncableRecord>();
   private readonly removedHooks = new Set<string>();
   private readonly expectedFileRenames = new Map<string, BindingJournalEntry>();
@@ -112,6 +122,7 @@ export class TreeSync {
   private disposed = false;
 
   constructor(deps: TreeSyncDeps) {
+    this.host = deps.host;
     this.checkAccess = deps.checkAccess;
     this.roleGate = deps.roleGate;
     this.api = deps.api;
@@ -131,7 +142,21 @@ export class TreeSync {
   }
 
   trackedNodes(): ReadonlyMap<string, LocalNode> {
-    return this.localNodes;
+    if (this.mounts.size === 0) return this.localNodes;
+    return new Map([...this.localNodes].filter(([, node]) => node.mount == null && !this.belowMount(node.path, node.id)));
+  }
+
+  trackedPath(nodeId: string): string | null { return this.localNodes.get(nodeId)?.path ?? null; }
+
+  /** Records stay durable for adoption; parent producers must not consume them. */
+  private belowMount(path: string, nodeId?: string): boolean {
+    return belowMount(path, nodeId, this.localNodes, this.mounts);
+  }
+
+  private async announceMount(node: LocalNode): Promise<void> {
+    if (node.mount == null || this.announcedMounts.has(node.id)) return;
+    await this.host?.onMounted(node.id, node.mount.rootId, node.mount.kind);
+    this.announcedMounts.add(node.id);
   }
 
   /** FileManager acknowledges the server commit before clearing its durable transfer. */
@@ -216,6 +241,8 @@ export class TreeSync {
     if (change.type === 'rename' && await this.consumeExpectedFileRename(change.oldPath, change.path)) return;
 
     const previousPath = change.type === 'rename' ? change.oldPath : change.path;
+    if (this.belowMount(previousPath, this.index.byPath(previousPath) ?? undefined) ||
+      this.belowMount(change.path, this.index.byPath(previousPath) ?? undefined)) return;
     const tooLarge = this.unsyncableByPath.get(previousPath);
     if (change.type === 'delete' || change.type === 'rename') {
       await this.updatePreservedPaths(previousPath, change.type === 'rename' ? change.path : null);
@@ -393,6 +420,10 @@ export class TreeSync {
     const deferred: DeferredRemote[] = [];
 
     for (const node of orderParentsFirst(snapshot.nodes)) {
+      if (node.mount !== null) {
+        await this.applyMount(node);
+        continue;
+      }
       const desiredPath = this.pathForNode(node);
       const blocked = this.snapshotNodeBlocked(node, snapshotById, queuedIds) ||
         desiredPath !== null && blockedPaths.has(pathIdentity(desiredPath));
@@ -415,7 +446,7 @@ export class TreeSync {
     const protectedIds = new Set(queuedAfterUpserts.map((operation) => operation.node_id));
     const remoteIds = new Set(snapshot.nodes.map((node) => node.id));
     const missingIds = new Set([...this.localNodes.values()]
-      .filter((local) => !remoteIds.has(local.id) && !protectedIds.has(local.id))
+      .filter((local) => !remoteIds.has(local.id) && !protectedIds.has(local.id) && !this.belowMount(local.path, local.id))
       .map((local) => local.id));
     for (const local of [...this.localNodes.values()]) {
       if (!missingIds.has(local.id) || local.parentId !== null && missingIds.has(local.parentId)) continue;
@@ -436,11 +467,13 @@ export class TreeSync {
 
   private async loadState(): Promise<void> {
     for (const node of await this.store.nodes()) this.applyNode(node);
+    for (const node of this.localNodes.values()) await this.announceMount(node);
     for (const status of await this.store.unsyncable()) this.unsyncableByPath.set(status.path, status);
     await this.resumeRemoteConflicts();
   }
 
   private classifyLocal(path: string, kind: 'file' | 'folder'): NodeKind | null {
+    if (this.belowMount(path, this.index.byPath(path) ?? undefined)) return null;
     const classification = classify(path, kind, this.adapter.configDir);
     if (classification === 'note') return 'note';
     if (classification === 'folder') return 'folder';
@@ -453,6 +486,7 @@ export class TreeSync {
     kind: NodeKind,
     options?: LocalCreateOptions,
   ): Promise<string | null> {
+    if (this.belowMount(path)) return null;
     if (this.roleGate?.isRescuePath(path)) return null;
     if (this.roleGate?.role() === 'viewer') {
       await this.roleGate.admit({ type: 'create', path, kind: kind === 'folder' ? 'folder' : 'file' });
@@ -625,12 +659,16 @@ export class TreeSync {
   private async runFlush(afterAwait?: AwaitCheckpoint): Promise<void> {
     await this.ensureReady();
     while (true) {
-      const queued = await this.store.queued();
+      const queued = (await this.store.queued()).filter((operation) => {
+        const node = this.localNodes.get(operation.node_id);
+        const parent = operation.parent_id == null ? undefined : this.localNodes.get(operation.parent_id);
+        return !(node !== undefined && this.belowMount(node.path, node.id)) &&
+          !(parent !== undefined && (parent.mount != null || this.belowMount(parent.path, parent.id)));
+      });
       if (this.disposed || this.roleGate?.role() === 'viewer' && queued.length > 0) return;
       if (queued.length === 0) {
         this.clearRetry();
         await this.drainDeferred();
-        if ((await this.store.queued()).length > 0) continue;
         return;
       }
       const pendingRecovery = queued.find((operation) => operation.pendingNameTaken !== undefined);
@@ -677,6 +715,8 @@ export class TreeSync {
     result: OpResult,
     afterAwait?: AwaitCheckpoint,
   ): Promise<boolean> {
+    // Task 7 requeues these in the destination; never translate them into loss.
+    if (result.status === 'moved') return false;
     if (result.status !== 'ok' && this.checkAccess !== undefined) {
       const access = await this.checkAccess('refusal');
       if (access !== 'unchanged' || this.disposed) return false;
@@ -1274,6 +1314,12 @@ export class TreeSync {
       const records = await this.store.deferred();
       for (const record of records) {
         const event = record.event;
+        if (event.node?.mount != null) {
+          await this.applyMount(event.node, record.key);
+          continue;
+        }
+        const local = this.localNodes.get(event.node_id);
+        if (local !== undefined && this.belowMount(local.path, local.id)) continue;
         const eventPath = event.node === null ? null : this.pathForNode(event.node);
         const blocked = blockedIds.has(event.node_id) || heldNodes.has(event.node_id) ||
           eventPath !== null && blockedPaths.has(pathIdentity(eventPath));
@@ -1289,7 +1335,7 @@ export class TreeSync {
 
   private async applyDeferred(record: DeferredRemote): Promise<void> {
     const { event } = record;
-    if (event.kind === 'node.upsert') {
+    if (event.kind === 'node.upsert' || event.kind === 'root.mounted') {
       if (event.node === null) {
         await this.store.mutate({ deleteDeferredKeys: [record.key] });
       } else {
@@ -1316,6 +1362,7 @@ export class TreeSync {
     knownPaths?: Set<string>,
     adoptedSha256?: string,
   ): Promise<void> {
+    if (node.mount !== null) { await this.applyMount(node, deferredKey); return; }
     const existing = this.localNodes.get(node.id);
     const fileContentChanged = node.kind === 'file' &&
       ((node.content?.version_id ?? null) !== (existing?.contentVersionId ?? null) ||
@@ -1328,6 +1375,7 @@ export class TreeSync {
     }
     const desiredPath = this.pathForNode(node);
     if (desiredPath === null) return;
+    if (this.belowMount(desiredPath, node.id)) return;
     if (await this.roleGate?.prepareRemotePath(desiredPath)) {
       // The snapshot of occupied paths predates the local rescue-folder move.
       for (const path of [...(knownPaths ?? [])]) {
@@ -1411,8 +1459,36 @@ export class TreeSync {
     if (linkedFile) this.linkedFiles++;
     this.applyNode(local);
     for (const descendant of repathed) this.applyNode(descendant);
+    for (const descendant of repathed) {
+      if (descendant.mount != null) await this.host?.mountPathChanged?.(descendant.mount.rootId);
+    }
     this.removedHooks.delete(node.id);
     if (hooks.length > 0) await this.replayPendingHooks();
+  }
+
+  private async applyMount(node: NodeView, deferredKey?: string): Promise<void> {
+    if (node.mount === null) return;
+    const existing = this.localNodes.get(node.id);
+    const queued = (await this.store.queued()).some((operation) => operation.node_id === node.id);
+    const path = existing !== undefined && (node.revision < existing.revision || queued)
+      ? existing.path : this.pathForNode(node);
+    if (path === null) return;
+    if (existing !== undefined && existing.path !== path) {
+      if (await this.adapter.stat(existing.path) !== null) {
+        if (await this.adapter.stat(path) !== null && pathKey(path) !== pathKey(existing.path)) return;
+        await this.adapter.rename(existing.path, path);
+        await this.updatePreservedPaths(existing.path, path);
+      }
+    }
+    const local = existing !== undefined && (node.revision < existing.revision || queued)
+      ? { ...existing, mount: node.mount } : { ...await this.localFromView(node, path), mount: node.mount };
+    // Commit the boundary before publishing it or starting any nested producer.
+    await this.store.mutate({ putTreeNodes: [local] });
+    this.applyNode(local);
+    await this.announceMount(local);
+    await this.host?.mountPathChanged?.(node.mount.rootId);
+    if (node.mount.kind === 'folder' && await this.adapter.stat(path) === null) await this.adapter.createFolder(path);
+    if (deferredKey !== undefined) await this.store.mutate({ deleteDeferredKeys: [deferredKey] });
   }
 
   private async canLinkFile(node: NodeView, path: string): Promise<boolean> {
@@ -1674,7 +1750,10 @@ export class TreeSync {
   private async runPendingHooks(): Promise<void> {
     try {
       while (true) {
-        const hooks = await this.store.pendingHooks();
+        const hooks = (await this.store.pendingHooks()).filter((hook) => {
+          const node = this.localNodes.get(hook.nodeId);
+          return node === undefined || node.mount == null && !this.belowMount(node.path, node.id);
+        });
         if (hooks.length === 0) return;
         for (const hook of hooks) {
           if (hook.kind === 'noteCreatedLocally') {
@@ -1759,6 +1838,7 @@ export class TreeSync {
       kind: node.kind,
       revision: node.revision,
       path,
+      ...(node.mount == null ? {} : { mount: node.mount }),
       syncedSha256: node.kind === 'file' ? node.content?.sha256 ?? null : node.text_sha256,
       ...(node.kind === 'file' ? {
         contentVersionId: node.content?.version_id ?? null,
@@ -1778,10 +1858,13 @@ export class TreeSync {
   private applyNode(node: LocalNode): void {
     node = withNewestFileContent(node, this.localNodes.get(node.id));
     this.localNodes.set(node.id, node);
+    if (node.mount != null) this.mounts.set(node.id, node);
+    else this.mounts.delete(node.id);
     this.index.set(node.id, node.path);
   }
 
   private deleteNode(id: string): void {
+    this.mounts.delete(id);
     this.localNodes.delete(id);
     this.index.delete(id);
   }
@@ -1863,6 +1946,30 @@ export class TreeSync {
     this.retryTimer = null;
     this.retryMs = INITIAL_RETRY_MS;
   }
+}
+
+/** Persisted handed-over rows remain available to adoption, not parent producers. */
+export function ownedTreeNodes(nodes: LocalNode[]): LocalNode[] {
+  const mounts = new Map(nodes.filter((node) => node.mount != null).map((node) => [node.id, node]));
+  if (mounts.size === 0) return nodes;
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  return nodes.filter((node) => node.mount == null && !belowMount(node.path, node.id, byId, mounts));
+}
+
+function belowMount(path: string, nodeId: string | undefined, nodes: ReadonlyMap<string, LocalNode>,
+  mounts: ReadonlyMap<string, LocalNode>): boolean {
+  if (mounts.size === 0) return false;
+  let ancestor = nodeId === undefined ? undefined : nodes.get(nodeId)?.parentId;
+  const seen = new Set<string>();
+  while (ancestor != null && !seen.has(ancestor)) {
+    seen.add(ancestor);
+    const parent = nodes.get(ancestor);
+    if (parent?.mount != null) return true;
+    ancestor = parent?.parentId;
+  }
+  const key = nameKey(path);
+  return [...mounts.values()].some((node) => node.id !== nodeId &&
+    (key === nameKey(node.path) || key.startsWith(`${nameKey(node.path)}/`)));
 }
 
 function localIncoming(incoming: IncomingContent | null): LocalIncoming | null {

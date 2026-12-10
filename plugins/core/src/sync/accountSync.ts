@@ -15,6 +15,7 @@ export interface AccountSyncEngine {
   placementAvailable(path: string, rootId?: string): Promise<boolean>;
   startRoot(record: RootRecord): Promise<void>;
   updateRootFromAccount(root: RootInfo): Promise<void>;
+  mountRoot(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
   moveRootLocally(rootId: string, to: string): Promise<boolean>;
   setAccountSyncError(error: string | null): void;
@@ -155,6 +156,10 @@ export class AccountSync {
       const pending = this.coordinator.wait(event.rootId);
       if (pending !== null && await pending === 'cancelled') return;
       this.checkpoint(generation);
+      if (event.root.parent !== null) {
+        if (this.engine.rootRecord(event.root.parent.rootId) !== null) await this.engine.mountRoot(event.root);
+        return;
+      }
       const held = this.engine.rootRecord(event.rootId);
       if (held !== null) {
         await this.engine.updateRootFromAccount(event.root);
@@ -181,7 +186,8 @@ export class AccountSync {
       }
       return;
     }
-    if (event.placement !== null && this.engine.rootRecord(event.rootId) !== null) {
+    if (event.placement !== null && this.engine.rootRecord(event.rootId) !== null &&
+      this.engine.rootRecord(event.rootId)?.mount === undefined) {
       await this.engine.moveRootLocally(event.rootId, event.placement);
       this.checkpoint(generation);
     }
@@ -213,17 +219,22 @@ export class AccountSync {
       await this.engine.updateRootFromAccount(current);
       this.checkpoint(generation);
       const path = paths.get(held.rootId);
-      if (path !== undefined && path !== held.path) {
+      if (current.parent === null && held.mount === undefined && path !== undefined && path !== held.path) {
         await this.engine.moveRootLocally(held.rootId, path);
         this.checkpoint(generation);
       }
     }
-    if (!await this.registry.autoAdd()) return;
+    const autoAdd = await this.registry.autoAdd();
     this.checkpoint(generation);
     for (const root of roots) {
       const pending = this.coordinator.wait(root.id);
       if (pending !== null && await pending === 'cancelled') continue;
       this.checkpoint(generation);
+      if (root.parent !== null) {
+        if (this.engine.rootRecord(root.parent.rootId) !== null) await this.engine.mountRoot(root);
+        continue;
+      }
+      if (!autoAdd) continue;
       if (this.engine.rootRecord(root.id) === null && !await this.registry.stopped(root.id)) {
         await this.add(root, paths.get(root.id) ?? null, generation);
         this.checkpoint(generation);
@@ -234,8 +245,8 @@ export class AccountSync {
   private async add(root: RootInfo, accountPath: string | null, generation: number): Promise<RootRecord> {
     const path = await selectPlacement(
       this.engine,
-      accountPath ?? root.name,
-      root.name,
+      accountPath ?? standalonePath(root),
+      standalonePath(root),
       root.id,
     );
     this.checkpoint(generation);
@@ -271,6 +282,10 @@ export class AccountSync {
       if (this.running && this.current(generation)) void this.catchUp().catch(() => undefined);
     }, delay);
   }
+}
+
+function standalonePath(root: RootInfo): string {
+  return root.role === 'owner' ? root.name : `Shared with me/${root.ownerName} · ${root.name}`;
 }
 
 class AccountSyncStopped extends Error {}

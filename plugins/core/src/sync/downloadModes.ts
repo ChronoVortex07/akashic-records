@@ -49,6 +49,12 @@ export class DownloadModeController {
     this.writes.set(rootId, settled);
     try { await pending; }
     finally { if (this.writes.get(rootId) === settled) this.writes.delete(rootId); }
+    await this.refresh(rootId, folderNodeId);
+  }
+
+  /** Re-evaluate inherited settings without persisting a root override. */
+  async refresh(rootId: string, folderNodeId = ''): Promise<void> {
+    const target = this.target(rootId);
     if (target === null) return;
     const nodes = target.nodes();
     // Read after the write job: an earlier eviction may just have created a

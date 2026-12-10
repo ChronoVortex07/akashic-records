@@ -1,4 +1,4 @@
-import { newId } from '@akashic-records/sync-shared';
+import { nameKey, newId } from '@akashic-records/sync-shared';
 
 import type { LocalEntry, VaultAdapter } from './adapter';
 import type { NodeKind, NodeView, TreeSnapshot } from './contract';
@@ -124,8 +124,12 @@ export function planBinding(
   const localById = new Map<string, LocalNoteInfo>();
   const matchedLocalIds = new Set<string>();
   const candidates = new Map<string, Array<{ id: string; entry: LocalPathInfo }>>();
+  const serverPaths = resolveServerPaths(server.nodes);
+  const mounts = serverPaths.filter(({ node }) => node.mount != null).map(({ path }) => nameKey(path));
 
   local.forEach((entry, index) => {
+    const keyPath = nameKey(entry.path);
+    if (mounts.some((mount) => keyPath === mount || keyPath.startsWith(`${mount}/`))) return;
     const kind = entry.kind ?? 'file';
     const classification = classify(entry.path, kind, configDir);
     if (classification === 'excluded') {
@@ -165,7 +169,7 @@ export function planBinding(
     localById.set(candidate.id, note);
   }
 
-  for (const resolved of resolveServerPaths(server.nodes)) {
+  for (const resolved of serverPaths) {
     const { node, path, valid } = resolved;
     const entry = serverPath(resolved);
     const classification = node.kind === 'folder'
@@ -177,6 +181,10 @@ export function planBinding(
     }
     if (!valid || classification === 'not-synced' || classification === 'excluded') {
       plan.notSynced.push(entry);
+      continue;
+    }
+    if (node.mount != null) {
+      plan.serverOnly.push(entry);
       continue;
     }
     if (node.kind === 'file') {
@@ -447,13 +455,13 @@ async function availableConflictPath(
 function planWork(plan: BindingPlan): BindingWork[] {
   return [
     ...plan.serverOnly
-      .filter((entry) => entry.kind === 'folder')
+      .filter((entry) => entry.kind === 'folder' || entry.node?.mount != null)
       .map((entry) => ({ entry, action: 'folder' as const })),
     ...plan.identical.map((entry) => ({ entry, action: 'server' as const })),
     ...plan.differ.map((entry) => ({ entry, action: 'differ' as const })),
     ...plan.localOnly.map((entry) => ({ entry, action: 'local' as const })),
     ...plan.serverOnly
-      .filter((entry) => entry.kind === 'note')
+      .filter((entry) => entry.kind === 'note' && entry.node?.mount == null)
       .map((entry) => ({ entry, action: 'server' as const })),
   ];
 }

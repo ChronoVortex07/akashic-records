@@ -22,14 +22,14 @@ import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, 
 import type { PassApi } from './passes';
 import { Presence } from './presence';
 import { classify, PathIndex } from './paths';
-import type { Registry } from './registry';
+import type { DownloadMode, Registry } from './registry';
 import type { StorageReader } from './storageReader';
 import { isSharedBinding, type Binding, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
 import { RoleGate, type RescueNamespace } from './roleGate';
-import { TreeSync, trashSyncedEntries, type TreeApi } from './tree';
+import { TreeSync, ownedTreeNodes, trashSyncedEntries, type TreeApi, type TreeSyncHost } from './tree';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
 const DEFAULT_PIECE_BYTES = 4_194_304;
@@ -86,6 +86,9 @@ export interface OpenNotesSource {
 }
 
 export interface RootRuntimeDeps {
+  treeHost?: TreeSyncHost;
+  downloadMode?: (chain: string[]) => Promise<DownloadMode>;
+  beforeAccessLoss?: () => Promise<boolean>;
   rescue?: RescueNamespace;
   reserveLocal: (path: string) => Promise<void>;
   /** Called once access is gone; `rescueFolder` is the vault's local-only rescue folder, which stays on disk. */
@@ -124,6 +127,9 @@ interface AttachmentsReadyState {
 
 /** Composes one root's tree, feed, document, role and transfer lifecycles. */
 export class RootRuntime {
+  private readonly treeHost?: TreeSyncHost;
+  private readonly downloadMode?: (chain: string[]) => Promise<DownloadMode>;
+  private readonly beforeAccessLoss?: () => Promise<boolean>;
   presence: Presence | null = null;
   roleGate: RoleGate | null = null;
   accessMonitor: AccessMonitor | null = null;
@@ -132,6 +138,7 @@ export class RootRuntime {
   private readonly onAccessLost: (rescueFolder?: string) => void;
   private readonly onRescueFolderReady: (path: string, nonce: string) => void;
   private restoreAfterAccessChange = false;
+  private accessLossInProgress = false;
   private readonly pendingAccessSnapshots = new Map<string, string>();
   /** Rescues counted during the access change being settled; null outside one. */
   private accessRescued: number | null = null;
@@ -214,6 +221,9 @@ export class RootRuntime {
   private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: RootRuntimeDeps) {
+    this.treeHost = deps.treeHost;
+    this.downloadMode = deps.downloadMode;
+    this.beforeAccessLoss = deps.beforeAccessLoss;
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
     this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
     this.api = deps.api;
@@ -395,6 +405,7 @@ export class RootRuntime {
   }
 
   async loseAccess(mode: 'removed' | 'left'): Promise<void> {
+    if (this.accessLossInProgress) return this.accessSettled;
     const binding = this.binding ?? await this.store.getBinding();
     if (binding === null) return;
     let gate = this.roleGate;
@@ -424,7 +435,7 @@ export class RootRuntime {
     return nodes.length === 1 && nodes[0]!.kind !== 'folder' ? { id: nodes[0]!.id, path: nodes[0]!.path } : null;
   }
 
-  trackedPath(nodeId: string): string | null { return this.tree?.trackedNodes().get(nodeId)?.path ?? null; }
+  trackedPath(nodeId: string): string | null { return this.tree?.trackedPath(nodeId) ?? null; }
 
   containsNodeNow(nodeId: string): boolean {
     return this.tree?.trackedNodes().has(nodeId) === true || this.docs !== null && this.docs.ydoc(nodeId) !== null;
@@ -699,6 +710,10 @@ export class RootRuntime {
   }
 
   private changeAccess(binding: Binding, gate: RoleGate, message?: string): void {
+    if (message !== undefined) {
+      if (this.accessLossInProgress) return;
+      this.accessLossInProgress = true;
+    }
     if (message !== undefined) gate.setRole('viewer');
     // Cover admissions already in flight before any producer is quiesced.
     gate.beginBatch();
@@ -728,6 +743,7 @@ export class RootRuntime {
         }
       } finally {
         this.accessRescued = null;
+        if (message !== undefined) this.accessLossInProgress = false;
       }
     });
     void this.accessSettled.catch((error: unknown) => {
@@ -766,6 +782,7 @@ export class RootRuntime {
     }
     if (failure !== null) throw failure.error;
     if (generation !== this.generation) return false;
+    const announceLoss = message === undefined ? true : await this.beforeAccessLoss?.() ?? true;
     if (message !== undefined && !binding.accessLossNotified) {
       // Claim the notice before displaying it, independently of retryable rescue/trash.
       // A failed write leaves it unclaimed so recovery can still notify once.
@@ -773,7 +790,7 @@ export class RootRuntime {
       binding.accessLossNotified = true;
       if (generation !== this.generation) return false;
       this.binding = { ...binding };
-      new Notice(message);
+      if (announceLoss) new Notice(message);
     }
     if (message !== undefined || gate.role() === 'viewer') {
       this.accessRescued = (this.accessRescued ?? 0) + await this.rescueAccessEdits(gate, snapshots);
@@ -955,7 +972,7 @@ export class RootRuntime {
       this.presence = presence;
       await this.startupStep(presence.refresh());
       if (generation !== this.generation) return { committed, connected: false };
-      const cachedNodes = new Map((await this.startupStep(this.store.nodes())).map((node) => [node.id, node]));
+      const cachedNodes = new Map(ownedTreeNodes(await this.startupStep(this.store.nodes())).map((node) => [node.id, node]));
       if (generation !== this.generation) return { committed, connected: false };
       const limits = {
         maxFileBytes: DEFAULT_MAX_FILE_BYTES,
@@ -1199,7 +1216,7 @@ export class RootRuntime {
         thumbnailSignal: (node) => thumbnails.notifyNode(node),
         vaultId: binding.vaultId,
         isMobile: this.isMobile,
-        downloadMode: (chain) => resolveDownloadMode(this.registry, binding.vaultId, chain, this.isMobile),
+        downloadMode: this.downloadMode ?? ((chain) => resolveDownloadMode(this.registry, binding.vaultId, chain, this.isMobile)),
         isOpen: (path) => this.openNotes?.current().includes(path) ?? false,
         downloadThreshold: () => effectiveMobileDownloadBytes(
           this.mobileDownloadMb(),
@@ -1278,6 +1295,7 @@ export class RootRuntime {
       // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       tree = new TreeSync({
+        host: this.treeHost,
         ...checkAccess,
         roleGate,
         api: this.api,
@@ -1473,7 +1491,7 @@ export class RootRuntime {
           await this.queueChange(async () => {
             if (generation !== this.generation || this.tree !== tree) return;
             await tree.applyRemotePage(events, reset, cursor);
-            if (reset || events.some((event) => event.kind === 'node.upsert' || event.kind === 'node.removed')) {
+            if (reset || events.some((event) => event.kind === 'node.upsert' || event.kind === 'node.removed' || event.kind === 'root.mounted')) {
               this.notifyNodes();
             }
             await this.reconcileOpenNotes();

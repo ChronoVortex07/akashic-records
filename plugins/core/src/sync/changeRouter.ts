@@ -89,7 +89,18 @@ export function routeChange(
   if (change.type !== 'rename') return routeSimple(change, index, exactTop);
 
   let routes: Routed[];
-  if (exactTop !== null) {
+  const mounted = exactTop === null ? undefined : index.root(exactTop.rootId)?.mount;
+  if (exactTop !== null && mounted !== undefined) {
+    const parent = index.root(mounted.parentRootId);
+    const destination = index.resolve(change.path);
+    if (parent === null || destination?.rootId !== parent.rootId && destination?.rootId !== exactTop.rootId) {
+      routes = [{ type: 'moveBack', from: change.path, to: change.oldPath, rootName: index.rootName(exactTop.rootId) }];
+    } else {
+      const relative = (path: string): string => parent.path === '' ? path : path.slice(parent.path.length + 1);
+      routes = [{ type: 'root', rootId: parent.rootId,
+        change: { ...change, oldPath: relative(change.oldPath), path: relative(change.path) } }];
+    }
+  } else if (exactTop !== null) {
     routes = [{
       type: 'placement',
       rootId: exactTop.rootId,
@@ -131,6 +142,9 @@ function routeRename(change: Extract<LocalChange, { type: 'rename' }>, index: Pl
   const destination = index.resolve(change.path);
   if (source === null && destination === null) return { type: 'local' };
   if (source === null) {
+    if (index.root(destination!.rootId)?.mount !== undefined) return {
+      type: 'moveBack', from: change.path, to: change.oldPath, rootName: index.rootName(destination!.rootId),
+    };
     return {
       type: 'into',
       rootId: destination!.rootId,
@@ -181,6 +195,7 @@ function movedDescendantPlacements(from: string, to: string, index: PlacementInd
     if (topParts.length <= fromParts.length || !hasPrefix(topParts, fromParts)) continue;
     const placement = index.resolve(top);
     if (placement === null) continue;
+    if (index.root(placement.rootId)?.mount !== undefined) continue;
     routes.push({
       type: 'placement',
       rootId: placement.rootId,

@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { App } from 'obsidian';
+import { AddRootsModal } from '../src/ui/AddRootsModal';
+import type { FakeEl } from './stubs/obsidian';
 
 import { PlacedRootAdapter } from '../src/sync/placedAdapter';
 import { PlacementIndex } from '../src/sync/placements';
@@ -30,6 +33,35 @@ function root(
 }
 
 describe('placement index', () => {
+  it('the parent adapter can rename a mount top but cannot read or write its content', async () => {
+    const parent = root(FIRST, 'A');
+    const nested = root(SECOND, 'A/Shared.md', { kind: 'file', mount: { parentRootId: FIRST, mountNodeId: FILE } });
+    const vault = new MemoryVault({ 'A/Shared.md': 'private bytes' });
+    const index = new PlacementIndex([parent, nested], new Map(), '.obsidian');
+    const adapter = new PlacedRootAdapter(vault, parent, index);
+    expect(await adapter.list()).toEqual([]);
+    expect(() => adapter.readText('Shared.md')).toThrow('Path is outside this root');
+    expect(() => adapter.writeText('Shared.md', 'wrong owner')).toThrow('Path is outside this root');
+    await adapter.trash('Shared.md');
+    expect(await vault.readText('A/Shared.md')).toBe('private bytes');
+    await adapter.rename('Shared.md', 'Renamed.md');
+    expect(await vault.readText('A/Renamed.md')).toBe('private bytes');
+  });
+
+  it('a nested root is never offered on its own while its parent is visible', async () => {
+    const outer = { id: FIRST, name: 'Outer', kind: 'folder' as const, role: 'owner' as const,
+      ownerName: 'Owner', parent: null, leadRootId: null };
+    const addRoots = vi.fn(async () => undefined);
+    const modal = new AddRootsModal({} as App, [outer, { ...outer, id: SECOND, name: 'Nested',
+      parent: { rootId: FIRST, mountNodeId: FILE } }], true, { addRoots, setAutoAdd: async () => undefined });
+    modal.onOpen();
+    const content = modal.contentEl as unknown as FakeEl;
+    expect(content.settings.map(({ nameEl }) => nameEl.text)).toEqual(['Outer', 'Add new items automatically', '']);
+    (content.settings.at(-1)!.controls[1] as unknown as { handler: () => void }).handler();
+    await Promise.resolve();
+    expect(addRoots).toHaveBeenCalledExactlyOnceWith([FIRST]);
+  });
+
   it('an include exempts only its own root and exact reservation, retaining nested exclusions', () => {
     const records = [root(FIRST, 'Physics'), root(SECOND, 'Physics/Private/OtherRoot')];
     const pending = [{ rootId: FIRST, rel: 'Private', including: true as const }];

@@ -552,7 +552,7 @@ describe('RootActions', () => {
       entered.resolve(); await response.promise;
       return { vault: { id: OTHER, name: root.name, role: root.role, ownerName: root.ownerName } };
     });
-    const account = new AccountSync({ ...f.engine, updateRootFromAccount: vi.fn(),
+    const account = new AccountSync({ ...f.engine, updateRootFromAccount: vi.fn(), mountRoot: vi.fn(),
       moveRootLocally: vi.fn(), setAccountSyncError: vi.fn() }, f.registry, {
       ...f.api, getAccountFeed: async (after) => ({ cursor: 1, reset: reset && after === 0, events: !reset && after === 0 ? [{
         seq: 1, kind: 'root.added', rootId: OTHER, root, placement: null,

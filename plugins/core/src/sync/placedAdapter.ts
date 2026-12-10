@@ -83,11 +83,11 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   createFolder(path: string): Promise<void> {
-    return this.adapter.createFolder(this.requiredVaultPath(path));
+    return this.adapter.createFolder(this.requiredVaultPath(path, true));
   }
 
   createFolderExclusive(path: string): Promise<boolean> {
-    return this.adapter.createFolderExclusive(this.requiredVaultPath(path));
+    return this.adapter.createFolderExclusive(this.requiredVaultPath(path, true));
   }
 
   rename(from: string, to: string): Promise<void> {
@@ -97,10 +97,12 @@ export class PlacedRootAdapter implements VaultAdapter {
       // FR: node.upsert changes the node name; account placement owns the disk top.
       return Promise.resolve();
     }
-    return this.adapter.rename(this.requiredVaultPath(from), this.requiredVaultPath(to));
+    return this.adapter.rename(this.requiredVaultPath(from, true), this.requiredVaultPath(to, true));
   }
 
   async trash(path: string): Promise<void> {
+    const visible = this.visibleVaultPath(path);
+    if (visible !== null && this.placements().mountAt(this.root().rootId, visible) !== null) return;
     const vaultPath = this.requiredVaultPath(path);
     if (!await this.physicallySafeToTrash(vaultPath)) return;
     await this.pluginDelete(vaultPath, () => this.adapter.trash(vaultPath));
@@ -154,9 +156,11 @@ export class PlacedRootAdapter implements VaultAdapter {
     };
   }
 
-  private requiredVaultPath(rel: string): string {
+  private requiredVaultPath(rel: string, mountTop = false): string {
     const path = this.visibleVaultPath(rel);
-    if (path === null) throw new Error('Path is outside this root');
+    if (path === null || !mountTop && this.placements().mountAt(this.root().rootId, path) !== null) {
+      throw new Error('Path is outside this root');
+    }
     return path;
   }
 
@@ -170,6 +174,8 @@ export class PlacedRootAdapter implements VaultAdapter {
       return null;
     }
     const resolved = placements.resolve(path);
+    // The parent owns the content-less mount top, but never its descendants.
+    if (placements.mountAt(root.rootId, path) !== null) return path;
     return resolved?.rootId === root.rootId && resolved.rel === rel ? path : null;
   }
 

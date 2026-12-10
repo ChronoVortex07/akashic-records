@@ -130,6 +130,89 @@ afterAll(() => {
 });
 
 describe('TreeSync local operation queue', () => {
+  it('parent relist after a split never removes the subtree', async () => {
+    const store = await makeStore();
+    const subtree = [localNode({ id: CHILD_ID, parentId: FOLDER_ID, path: 'Shared/Note.md' }),
+      localNode({ id: COLLISION_ID, parentId: FOLDER_ID, name: 'asset.bin', kind: 'file', path: 'Shared/asset.bin' })];
+    await store.mutate({ putNodes: [localNode({ id: FOLDER_ID, name: 'Shared', path: 'Shared', kind: 'folder' }), ...subtree] });
+    const adapter = new MemoryVault({ 'Shared/Note.md': 'unsynced words', 'Shared/asset.bin': 'bytes' });
+    const mount = view({ id: FOLDER_ID, name: 'Shared', kind: 'folder', mount: { rootId: SERVER_FOLDER_ID, kind: 'folder' } });
+    const api = { getTree: vi.fn(async () => ({ seq: 1, nodes: [mount] })), applyOps: vi.fn(async () => ({ results: [] })) };
+    const onMounted = vi.fn(async () => undefined);
+    const docs = new RecordingDocs();
+    const files = new RecordingFiles();
+    const tree = new TreeSync({ api, store, adapter, vaultId: VAULT_ID, deviceName: 'Phone', docs, files,
+      maxFileBytes: () => 1000, host: { onMounted } });
+    await tree.relist();
+    await tree.onLocalChange({ type: 'create', path: 'Shared/New.md', kind: 'file' });
+    await tree.onLocalChange({ type: 'delete', path: 'Shared/Note.md', kind: 'file' });
+    await tree.adoptUntrackedFiles();
+    await tree.relist();
+    expect(adapter.calls.filter(({ method }) => method === 'trash' || method === 'deleteFile')).toEqual([]);
+    expect(api.applyOps).not.toHaveBeenCalled();
+    expect(await store.queued()).toEqual([]);
+    expect((await store.nodes()).filter(({ id }) => id !== FOLDER_ID)).toEqual(subtree);
+    expect(await adapter.readText('Shared/Note.md')).toBe('unsynced words');
+    expect(await adapter.readText('Shared/asset.bin')).toBe('bytes');
+    expect(docs.removed).toEqual([]);
+    expect(files.removed).toEqual([]);
+    expect(onMounted).toHaveBeenCalledExactlyOnceWith(FOLDER_ID, SERVER_FOLDER_ID, 'folder');
+    tree.dispose(); store.close();
+  });
+
+  it('an old upsert carrying mount starts the mount once', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [localNode({ id: FOLDER_ID, name: 'Shared', path: 'Shared', kind: 'folder', revision: 4 })] });
+    const adapter = new MemoryVault({ 'Shared/Note.md': 'local' });
+    const onMounted = vi.fn(async () => undefined);
+    const tree = new TreeSync({ api: { getTree: async () => ({ seq: 0, nodes: [] }), applyOps: async () => ({ results: [] }) },
+      store, adapter, vaultId: VAULT_ID, deviceName: 'Phone', docs: new RecordingDocs(), files: new RecordingFiles(),
+      maxFileBytes: () => 1000, host: { onMounted } });
+    const node = view({ id: FOLDER_ID, name: 'Shared', kind: 'folder', mount: { rootId: SERVER_FOLDER_ID, kind: 'folder' } });
+    await tree.applyRemote([{ seq: 2, kind: 'node.upsert', node_id: FOLDER_ID, node },
+      { seq: 3, kind: 'root.mounted', node_id: FOLDER_ID, node }]);
+    expect(onMounted).toHaveBeenCalledExactlyOnceWith(FOLDER_ID, SERVER_FOLDER_ID, 'folder');
+    expect((await store.nodes())[0]!.revision).toBe(4);
+    tree.dispose(); store.close();
+  });
+
+  it('a file mount preserves the moved file and pending hooks through restart', async () => {
+    const store = await makeStore();
+    const original = localNode();
+    await store.mutate({ putNodes: [original] });
+    const adapter = new MemoryVault({ 'Note.md': 'draft' });
+    const mount = view({ id: FOLDER_ID, mount: { rootId: SERVER_FOLDER_ID, kind: 'file' } });
+    const api = { getTree: async () => ({ seq: 1, nodes: [mount] }), applyOps: vi.fn(async () => ({ results: [] })) };
+    const { tree, docs } = makeTree(api, store, adapter);
+    await tree.relist();
+    await store.mutate({ putPendingHooks: [{ nodeId: NOTE_ID, kind: 'upload' }] });
+    tree.dispose();
+    const next = makeTree(api, store, adapter, docs);
+    await next.tree.start(); await next.tree.relist();
+    expect((await store.nodes()).find(({ id }) => id === NOTE_ID)).toEqual(original);
+    expect(await store.pendingHooks()).toEqual([{ nodeId: NOTE_ID, kind: 'upload' }]);
+    expect(next.tree.trackedNodes().size).toBe(0);
+    expect(docs.uploads).toEqual([]); expect(docs.changed).toEqual([]);
+    expect(adapter.calls.filter(({ method }) => method === 'trash' || method === 'deleteFile' || method === 'createEmptyFile')).toEqual([]);
+    expect(api.applyOps).not.toHaveBeenCalled();
+    expect(await adapter.readText('Note.md')).toBe('draft');
+    next.tree.dispose(); store.close();
+  });
+
+  it('moved results leave the queued operation untouched for adoption', async () => {
+    const store = await makeStore();
+    const operation = { op_id: CHILD_ID, type: 'rename' as const, node_id: NOTE_ID, name: 'Edited.md', expected_revision: 1 };
+    await store.mutate({ putNodes: [localNode()], enqueueOps: [operation] });
+    const api = { getTree: async () => ({ seq: 0, nodes: [] }), applyOps: vi.fn(async () => ({ results: [
+      { op_id: CHILD_ID, status: 'moved' as const, rootId: SERVER_FOLDER_ID, node: null },
+    ] })) };
+    const { tree } = makeTree(api, store, new MemoryVault({ 'Note.md': 'local' }));
+    await tree.flush();
+    expect(await store.queued()).toEqual([operation]);
+    expect(await store.nodes()).toEqual([localNode()]);
+    tree.dispose(); store.close();
+  });
+
   it.each([false, true])('a removal whose local path is already absent skips trashing (removed by hook=%s)', async (removedByHook) => {
     const store = await makeStore();
     await store.mutate({ putNodes: [fileNode()] });

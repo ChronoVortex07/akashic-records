@@ -8,6 +8,7 @@ import {
   type TreeOp,
   type VaultRole,
 } from './contract';
+import { ID_PATTERN } from '@akashic-records/sync-shared';
 
 export interface Binding {
   serviceUrl: string;
@@ -40,6 +41,7 @@ export function isSharedBinding(binding: Binding): boolean {
 }
 
 export interface LocalNode {
+  mount?: NodeView['mount'];
   id: string;
   parentId: string | null;
   name: string;
@@ -773,6 +775,9 @@ function isBinding(value: unknown): value is Binding {
 
 function isLocalNode(value: unknown): value is LocalNode {
   return isObject(value) &&
+    (value.mount === undefined || value.mount === null || isObject(value.mount) &&
+      typeof value.mount.rootId === 'string' && ID_PATTERN.test(value.mount.rootId) &&
+      (value.mount.kind === 'folder' || value.mount.kind === 'file')) &&
     typeof value.id === 'string' &&
     (value.parentId === null || typeof value.parentId === 'string') &&
     typeof value.name === 'string' &&
@@ -806,8 +811,15 @@ function isUpdateRecord(value: unknown): value is UpdateRecord {
 
 function isDeferredRecord(value: unknown): value is DeferredRecord {
   if (!isObject(value) || typeof value.key !== 'string') return false;
-  const event = parseFeedEvent(value.event);
+  const event = parseFeedEvent(isObject(value.event)
+    ? { ...value.event, node: storedNodeWire(value.event.node) } : value.event);
   return event.ok;
+}
+
+/** Journals contain normalized client nodes; parsers validate the wire shape. */
+function storedNodeWire(value: unknown): unknown {
+  if (!isObject(value) || !isObject(value.mount)) return value;
+  return { ...value, mount: { root_id: value.mount.rootId, kind: value.mount.kind } };
 }
 
 function isUnsyncableRecord(value: unknown): value is UnsyncableRecord {
@@ -895,7 +907,7 @@ function isBindingConflictRetry(value: unknown): value is BindingConflictRetry {
 
 function isPendingNameTakenRecovery(value: unknown): value is PendingNameTakenRecovery {
   if (!isObject(value)) return false;
-  const serverNode = parseNodeView(value.serverNode);
+  const serverNode = parseNodeView(storedNodeWire(value.serverNode));
   return typeof value.fromPath === 'string' && serverNode.ok &&
     (value.stage === 'rename-planned' || value.stage === 'local-renamed');
 }
@@ -910,7 +922,7 @@ function isPendingOperationCollision(value: unknown): value is PendingOperationC
 
 function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
   if (!isObject(value)) return false;
-  const node = value.node === undefined ? null : parseNodeView(value.node);
+  const node = value.node === undefined ? null : parseNodeView(storedNodeWire(value.node));
   return typeof value.id === 'string' &&
     typeof value.vaultId === 'string' &&
     (value.action === 'folder' || value.action === 'server' ||
