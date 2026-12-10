@@ -5,6 +5,35 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 4 fix round 1 (2026-12-10): invitation collisions now
+resolve atomically from the recipient's lead-root state. Owner recipients are a
+no-op; companions join an existing waiting lead invitation or are granted at an
+active direct grantee's lead role; existing waiting or equal/higher companion
+access is skipped; and links are written only for companion invitations or
+grants actually created. Withdrawing the lead withdraws the waiting group,
+while withdrawing one companion leaves the rest answerable. Public invitation
+responses now require `companions`. The RED covering gate failed the seven new
+regressions (`2478-scripts-test-backend-sh-tests-test-sync-.log`); the final
+covering gate passed **916/916**
+(`2495-scripts-test-backend-sh-tests-test-sync-.log`), and the full backend gate
+passed **2,438/2,438** (`2496-scripts-test-backend-sh-q.log`). All ten isolated
+mutations below failed and were restored before the final gates. Full evidence
+is appended under `## Fix round 1` in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-4-report.md`.
+
+| 3R-2a Task 4 fix round 1 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Upsert every companion link before resolving the lead collision | `test_inviting_the_owner_is_a_noop_and_does_not_relink_companions`; `test_invite_skips_a_companion_already_held_at_the_lead_role`; `test_invite_skips_a_companion_with_an_existing_waiting_invitation` | 3 failed; the owner link was reassigned and skipped active/waiting companions were linked (`2484-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Suppress companion members when the lead already has a waiting invitation | `test_companions_join_an_existing_waiting_lead_invitation` | 1 failed; the legacy lead remained visible without its requested companions (`2485-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Suppress companion grants for an active direct lead grantee | `test_active_lead_grantee_receives_direct_companion_grants` | 1 failed; both direct companion grants were absent (`2486-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Withdraw only the lead invitation | `test_withdrawing_the_lead_withdraws_the_group_and_allows_reinvite` | 1 failed; both companion invitations remained waiting (`2487-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Make public `Invitation.companions` optional again | `test_invitation_openapi_requires_companions` | 1 failed; OpenAPI omitted `companions` from `required` (`2488-scripts-test-backend-sh-tests-test-contr.log`) |
+| Grant active recipients the newly requested role instead of their direct lead role | `test_active_lead_grantee_receives_direct_companion_grants` | 1 failed; viewer companion grants became manager grants (`2489-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Give joined companion invitations the newly requested role instead of the waiting lead role | `test_companions_join_an_existing_waiting_lead_invitation` | 1 failed; viewer group companions became manager invitations (`2490-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Ignore the recipient's equal/higher role on a companion | `test_invite_skips_a_companion_already_held_at_the_lead_role` | 1 failed; an existing manager grant was downgraded to editor (`2491-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Do not skip a companion with an existing waiting invitation | `test_invite_skips_a_companion_with_an_existing_waiting_invitation` | 1 failed; the duplicate insert hit the waiting-invitation uniqueness constraint (`2492-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Withdraw the complete group for any member, not only the lead | `test_withdrawing_the_lead_withdraws_the_group_and_allows_reinvite` | 1 failed; withdrawing one companion removed the lead and other companion from the recipient's list (`2494-scripts-test-backend-sh-tests-test-sync-.log`) |
+
 Milestone 3R-2a Task 4 (2026-12-10): invitation groups expose one lead row
 with companion file roots, answer the complete group atomically, and preserve
 the recipient-independent invitation query path. Later companion grants copy

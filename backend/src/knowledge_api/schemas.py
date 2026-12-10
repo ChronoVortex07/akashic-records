@@ -209,7 +209,7 @@ class Invitation(_Model):
     from_name: str
     role: Literal["manager", "editor", "viewer"]
     created_at: str
-    companions: list[CompanionView] = Field(default_factory=list)
+    companions: list[CompanionView]
 
 
 class InvitationsResponse(_Model):

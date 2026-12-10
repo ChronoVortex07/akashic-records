@@ -150,6 +150,110 @@ class ShareService:
                 (root["id"], lead_root_id, now),
             )
 
+    @staticmethod
+    def _expire_waiting(
+        conn: sqlite3.Connection,
+        vault_id: str,
+        email: str,
+        now: str,
+    ) -> None:
+        conn.execute(
+            """INSERT INTO audit_events
+               (at, actor_user_id, device_session_id, action, target_type,
+                target_id, details_json)
+               SELECT ?, NULL, NULL, 'share.expired', 'share', id,
+                      json_object('role', role, 'vault_id', vault_id)
+               FROM vault_shares
+               WHERE vault_id = ? AND email = ? AND status = 'waiting'
+                 AND expires_at <= ?""",
+            (now, vault_id, email, now),
+        )
+        conn.execute(
+            """UPDATE vault_shares SET status = 'expired', updated_at = ?
+               WHERE vault_id = ? AND email = ? AND status = 'waiting'
+                 AND expires_at <= ?""",
+            (now, vault_id, email, now),
+        )
+
+    @staticmethod
+    def _recipient_state(
+        conn: sqlite3.Connection,
+        lead_root_id: str,
+        email: str,
+    ) -> sqlite3.Row:
+        return conn.execute(
+            """WITH recipient AS (
+                   SELECT id FROM users WHERE email = ? LIMIT 1
+               ), waiting AS (
+                   SELECT id, group_id, role, expires_at
+                   FROM vault_shares
+                   WHERE vault_id = ? AND email = ? AND status = 'waiting'
+                   LIMIT 1
+               ), active AS (
+                   SELECT s.user_id, s.role
+                   FROM vault_shares AS s
+                   JOIN users AS u ON u.id = s.user_id
+                   WHERE s.vault_id = ? AND u.email = ?
+                     AND s.status = 'active'
+                   LIMIT 1
+               )
+               SELECT EXISTS (
+                          SELECT 1 FROM vaults AS v
+                          JOIN users AS u ON u.id = v.owner_id
+                          WHERE v.id = ? AND u.email = ?
+                      ) AS is_owner,
+                      (SELECT id FROM recipient) AS recipient_user_id,
+                      (SELECT id FROM waiting) AS waiting_id,
+                      (SELECT group_id FROM waiting) AS waiting_group_id,
+                      (SELECT role FROM waiting) AS waiting_role,
+                      (SELECT expires_at FROM waiting) AS waiting_expires_at,
+                      (SELECT user_id FROM active) AS active_user_id,
+                      (SELECT role FROM active) AS active_role""",
+            (
+                email,
+                lead_root_id,
+                email,
+                lead_root_id,
+                email,
+                lead_root_id,
+                email,
+            ),
+        ).fetchone()
+
+    @staticmethod
+    def _companion_state(
+        conn: sqlite3.Connection,
+        root_id: str,
+        email: str,
+        user_id: str,
+    ) -> sqlite3.Row:
+        return conn.execute(
+            """SELECT
+                   (SELECT id FROM vault_shares
+                    WHERE vault_id = ? AND email = ? AND status = 'waiting'
+                    LIMIT 1) AS waiting_id,
+                   (SELECT id FROM vault_shares
+                    WHERE vault_id = ? AND user_id = ? AND status = 'active'
+                    LIMIT 1) AS active_id,
+                   (SELECT role FROM vault_shares
+                    WHERE vault_id = ? AND user_id = ? AND status = 'active'
+                    LIMIT 1) AS active_role""",
+            (root_id, email, root_id, user_id, root_id, user_id),
+        ).fetchone()
+
+    @staticmethod
+    def _holds_at_least(
+        held: VaultRole | None,
+        direct_role: str | None,
+        needed: VaultRole,
+    ) -> bool:
+        roles = ([] if held is None else [held]) + (
+            [] if direct_role is None else [VaultRole(direct_role)]
+        )
+        return bool(roles) and max(
+            policy._ROLE_RANK[role] for role in roles
+        ) >= policy._ROLE_RANK[needed]
+
     def invite(
         self,
         actor_id: str,
@@ -167,6 +271,7 @@ class ShareService:
         now = format_utc(now_value)
         expires_at = format_utc(now_value + INVITATION_TTL)
         group_id = secrets.token_hex(16)
+        notifications: list[tuple[str, int]] = []
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             companions = self._validated_companions(
@@ -175,113 +280,148 @@ class ShareService:
                 vault_id,
                 with_roots,
             )
-            self._link_companions(conn, vault_id, companions, now)
-            # A fixed query path for every recipient, including existing members.
-            # Waiting rows never bind an account or reveal its existence/status.
-            # Audit and expire a stale blocker before inserting its replacement.
-            # INSERT ... SELECT executes even when no row expires, and writes the
-            # same ids/role-only system event as maintenance without branching.
-            conn.execute(
-                """INSERT INTO audit_events
-                   (at, actor_user_id, device_session_id, action, target_type, target_id, details_json)
-                   SELECT ?, NULL, NULL, 'share.expired', 'share', id,
-                          json_object('role', role, 'vault_id', vault_id)
-                   FROM vault_shares
-                   WHERE vault_id = ? AND email = ? AND status = 'waiting' AND expires_at <= ?""",
-                (now, vault_id, normalized, now),
-            )
-            conn.execute(
-                """UPDATE vault_shares SET status = 'expired', updated_at = ?
-                   WHERE vault_id = ? AND email = ? AND status = 'waiting' AND expires_at <= ?""",
-                (now, vault_id, normalized, now),
-            )
-            conn.execute(
-                """INSERT INTO vault_shares
-                   (id, vault_id, email, role, status, invited_by, created_at,
-                    updated_at, expires_at, group_id)
-                   SELECT ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?
-                   WHERE NOT EXISTS (
-                       SELECT 1 FROM vault_shares
-                       WHERE vault_id = ? AND email = ? AND status = 'waiting'
-                   ) AND NOT EXISTS (
-                       SELECT 1 FROM users AS u JOIN vaults AS v ON v.owner_id = u.id
-                       WHERE v.id = ? AND u.email = ?
-                   ) AND NOT EXISTS (
-                       SELECT 1 FROM vault_shares AS s JOIN users AS u ON u.id = s.user_id
-                       WHERE s.vault_id = ? AND u.email = ? AND s.status = 'active'
-                   )""",
-                (group_id, vault_id, normalized, granted_role, actor_id,
-                 now, now, expires_at, group_id,
-                 vault_id, normalized, vault_id, normalized, vault_id, normalized),
-            )
-            for root in companions:
-                root_id = root["id"]
-                conn.execute(
-                    """INSERT INTO audit_events
-                       (at, actor_user_id, device_session_id, action,
-                        target_type, target_id, details_json)
-                       SELECT ?, NULL, NULL, 'share.expired', 'share', id,
-                              json_object('role', role, 'vault_id', vault_id)
-                       FROM vault_shares
-                       WHERE vault_id = ? AND email = ? AND status = 'waiting'
-                         AND expires_at <= ?
-                         AND EXISTS (
-                             SELECT 1 FROM vault_shares
-                             WHERE id = ? AND group_id = ? AND status = 'waiting'
-                         )""",
-                    (now, root_id, normalized, now, group_id, group_id),
-                )
-                conn.execute(
-                    """UPDATE vault_shares SET status = 'expired', updated_at = ?
-                       WHERE vault_id = ? AND email = ? AND status = 'waiting'
-                         AND expires_at <= ?
-                         AND EXISTS (
-                             SELECT 1 FROM vault_shares
-                             WHERE id = ? AND group_id = ? AND status = 'waiting'
-                         )""",
-                    (now, root_id, normalized, now, group_id, group_id),
-                )
+            # Keep the 3A no-companion path fixed for every recipient. The grouped
+            # path also uses the same statements for an unknown or known email;
+            # only an actual lead collision selects different write behavior.
+            # Expired blockers get the same ids/role-only maintenance audit.
+            self._expire_waiting(conn, vault_id, normalized, now)
+            if not companions:
                 conn.execute(
                     """INSERT INTO vault_shares
-                       (id, vault_id, email, role, status, invited_by,
-                        created_at, updated_at, expires_at, group_id)
+                       (id, vault_id, email, role, status, invited_by, created_at,
+                        updated_at, expires_at, group_id)
                        SELECT ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?
-                       WHERE EXISTS (
-                           SELECT 1 FROM vault_shares
-                           WHERE id = ? AND group_id = ? AND status = 'waiting'
-                       ) AND NOT EXISTS (
+                       WHERE NOT EXISTS (
                            SELECT 1 FROM vault_shares
                            WHERE vault_id = ? AND email = ? AND status = 'waiting'
                        ) AND NOT EXISTS (
-                           SELECT 1 FROM users AS u
-                           JOIN vaults AS v ON v.owner_id = u.id
+                           SELECT 1 FROM users AS u JOIN vaults AS v ON v.owner_id = u.id
                            WHERE v.id = ? AND u.email = ?
                        ) AND NOT EXISTS (
-                           SELECT 1 FROM vault_shares AS s
-                           JOIN users AS u ON u.id = s.user_id
-                           WHERE s.vault_id = ? AND u.email = ?
-                             AND s.status = 'active'
+                           SELECT 1 FROM vault_shares AS s JOIN users AS u ON u.id = s.user_id
+                           WHERE s.vault_id = ? AND u.email = ? AND s.status = 'active'
                        )""",
-                    (
-                        secrets.token_hex(16),
-                        root_id,
-                        normalized,
-                        granted_role,
-                        actor_id,
-                        now,
-                        now,
-                        expires_at,
-                        group_id,
-                        group_id,
-                        group_id,
-                        root_id,
-                        normalized,
-                        root_id,
-                        normalized,
-                        root_id,
-                        normalized,
-                    ),
+                    (group_id, vault_id, normalized, granted_role, actor_id,
+                     now, now, expires_at, group_id,
+                     vault_id, normalized, vault_id, normalized,
+                     vault_id, normalized),
                 )
+            else:
+                state = self._recipient_state(conn, vault_id, normalized)
+                if not state["is_owner"]:
+                    if state["waiting_id"] is not None:
+                        group_id = state["waiting_group_id"] or state["waiting_id"]
+                        group_role = VaultRole(state["waiting_role"])
+                        group_expires_at = state["waiting_expires_at"]
+                        if state["waiting_group_id"] is None:
+                            conn.execute(
+                                "UPDATE vault_shares SET group_id = ? WHERE id = ?",
+                                (group_id, state["waiting_id"]),
+                            )
+                        mode = "waiting"
+                    elif state["active_user_id"] is not None:
+                        group_role = VaultRole(state["active_role"])
+                        group_expires_at = expires_at
+                        mode = "active"
+                    else:
+                        group_role = granted_role
+                        group_expires_at = expires_at
+                        mode = "new"
+                        conn.execute(
+                            """INSERT INTO vault_shares
+                               (id, vault_id, email, role, status, invited_by,
+                                created_at, updated_at, expires_at, group_id)
+                               VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?)""",
+                            (group_id, vault_id, normalized, group_role, actor_id,
+                             now, now, group_expires_at, group_id),
+                        )
+
+                    recipient_id = (
+                        state["active_user_id"]
+                        if mode == "active"
+                        else state["recipient_user_id"]
+                    )
+                    recipient_key = recipient_id or ""
+                    companion_ids = [root["id"] for root in companions]
+                    before = (
+                        capture_access(conn, companion_ids)
+                        if mode == "active"
+                        else {}
+                    )
+                    for root in companions:
+                        root_id = root["id"]
+                        self._expire_waiting(conn, root_id, normalized, now)
+                        companion_state = self._companion_state(
+                            conn,
+                            root_id,
+                            normalized,
+                            recipient_key,
+                        )
+                        held = policy.vault_role(conn, recipient_key, root_id)
+                        if (
+                            companion_state["waiting_id"] is not None
+                            or self._holds_at_least(
+                                held,
+                                companion_state["active_role"],
+                                group_role,
+                            )
+                        ):
+                            continue
+                        if mode == "active":
+                            if companion_state["active_id"] is None:
+                                conn.execute(
+                                    """INSERT INTO vault_shares
+                                       (id, vault_id, user_id, email, role,
+                                        status, invited_by, created_at,
+                                        updated_at, expires_at)
+                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
+                                    (
+                                        secrets.token_hex(16),
+                                        root_id,
+                                        recipient_id,
+                                        normalized,
+                                        group_role,
+                                        actor_id,
+                                        now,
+                                        now,
+                                        expires_at,
+                                    ),
+                                )
+                            else:
+                                conn.execute(
+                                    """UPDATE vault_shares
+                                       SET role = ?, updated_at = ?
+                                       WHERE id = ?""",
+                                    (group_role, now, companion_state["active_id"]),
+                                )
+                        else:
+                            conn.execute(
+                                """INSERT INTO vault_shares
+                                   (id, vault_id, email, role, status,
+                                    invited_by, created_at, updated_at,
+                                    expires_at, group_id)
+                                   VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?)""",
+                                (
+                                    secrets.token_hex(16),
+                                    root_id,
+                                    normalized,
+                                    group_role,
+                                    actor_id,
+                                    now,
+                                    now,
+                                    group_expires_at,
+                                    group_id,
+                                ),
+                            )
+                        self._link_companions(conn, vault_id, [root], now)
+                    if mode == "active":
+                        notifications = apply_access_change(
+                            conn,
+                            before,
+                            capture_access(conn, companion_ids),
+                            now,
+                            self._account_events,
+                        )
             # Audit the authorized invitation request uniformly, including no-ops.
             # The event exposes only the vault and requested role, never the email.
             self._audit.record(
@@ -289,6 +429,7 @@ class ShareService:
                 device_session_id=session_id, target_type="vault", target_id=vault_id,
                 details={"role": str(granted_role)},
             )
+        self._account_events.publish_many(notifications)
 
     def grant_companions(
         self,
@@ -391,8 +532,29 @@ class ShareService:
             ).fetchone()
             if row is None:
                 raise NotVisible()
-            conn.execute("UPDATE vault_shares SET status = 'withdrawn', updated_at = ? WHERE id = ?", (now, invitation_id))
-            self._audit_change(conn, "withdrawn", actor_id, session_id, row)
+            if row["group_id"] is not None and row["id"] == row["group_id"]:
+                rows = conn.execute(
+                    """SELECT * FROM vault_shares
+                       WHERE group_id = ? AND status = 'waiting'
+                       ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, vault_id""",
+                    (row["group_id"], row["id"]),
+                ).fetchall()
+            else:
+                rows = [row]
+            for member in rows:
+                conn.execute(
+                    """UPDATE vault_shares
+                       SET status = 'withdrawn', updated_at = ?
+                       WHERE id = ?""",
+                    (now, member["id"]),
+                )
+                self._audit_change(
+                    conn,
+                    "withdrawn",
+                    actor_id,
+                    session_id,
+                    member,
+                )
 
     @staticmethod
     def _member(conn: sqlite3.Connection, vault_id: str, user_id: str) -> sqlite3.Row | None:
@@ -575,6 +737,14 @@ class ShareService:
             root_ids = [member["vault_id"] for member in rows]
             before = capture_access(conn, root_ids)
             for member in rows:
+                if status == "active":
+                    conn.execute(
+                        """UPDATE vault_shares
+                           SET status = 'removed', updated_at = ?
+                           WHERE vault_id = ? AND user_id = ?
+                             AND status = 'active' AND id <> ?""",
+                        (now, member["vault_id"], user_id, member["id"]),
+                    )
                 conn.execute(
                     """UPDATE vault_shares
                        SET user_id = ?, status = ?, updated_at = ?

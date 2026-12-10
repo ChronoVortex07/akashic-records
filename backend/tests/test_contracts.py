@@ -286,6 +286,13 @@ def test_committed_openapi_matches_code() -> None:
     )
 
 
+def test_invitation_openapi_requires_companions() -> None:
+    settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
+    document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()
+    invitation = document["components"]["schemas"]["Invitation"]
+    assert "companions" in invitation["required"]
+
+
 def test_split_openapi_declares_conflict_error_envelope() -> None:
     settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
     document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()

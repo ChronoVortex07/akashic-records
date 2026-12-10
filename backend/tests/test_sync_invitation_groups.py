@@ -126,6 +126,182 @@ def test_group_invitation_shows_once_with_companions(invitation_group_case):
     ) == [(IMAGE, LEAD), (ATTACHMENT, LEAD)]
 
 
+def test_inviting_the_owner_is_a_noop_and_does_not_relink_companions(
+    invitation_group_case,
+):
+    case = invitation_group_case
+    with case.database.connect() as conn:
+        conn.execute(
+            """INSERT INTO companions(root_id, lead_root_id, created_at)
+               SELECT ?, ?, created_at FROM vaults WHERE id = ?""",
+            (IMAGE, OUTER, IMAGE),
+        )
+    before = case.rows(
+        "SELECT root_id, lead_root_id, created_at FROM companions"
+    )
+
+    case.invite(recipient="owner@example.com", with_roots=[IMAGE])
+
+    assert case.rows("SELECT * FROM vault_shares") == []
+    assert case.rows(
+        "SELECT root_id, lead_root_id, created_at FROM companions"
+    ) == before
+    assert case.rows("SELECT * FROM account_feed_events") == []
+
+
+def test_companions_join_an_existing_waiting_lead_invitation(
+    invitation_group_case,
+):
+    case = invitation_group_case
+    case.shares.invite(
+        OWNER,
+        SESSION,
+        LEAD,
+        "ana@example.com",
+        "viewer",
+    )
+    with case.database.connect() as conn:
+        lead_id = conn.execute(
+            "SELECT id FROM vault_shares WHERE vault_id = ?",
+            (LEAD,),
+        ).fetchone()[0]
+        # Model a waiting invitation created before invitation groups existed.
+        conn.execute(
+            "UPDATE vault_shares SET group_id = NULL WHERE id = ?",
+            (lead_id,),
+        )
+
+    case.shares.invite(
+        OWNER,
+        SESSION,
+        LEAD,
+        "ana@example.com",
+        "manager",
+        [IMAGE, ATTACHMENT],
+    )
+
+    invitation, = case.shares.my_invitations(ANA)
+    assert (invitation.id, invitation.role) == (lead_id, VaultRole.VIEWER)
+    assert [item.root_id for item in invitation.companions] == [
+        IMAGE,
+        ATTACHMENT,
+    ]
+    assert case.rows(
+        """SELECT vault_id, role, group_id FROM vault_shares
+           WHERE status = 'waiting' ORDER BY vault_id"""
+    ) == [
+        (LEAD, "viewer", lead_id),
+        (IMAGE, "viewer", lead_id),
+        (ATTACHMENT, "viewer", lead_id),
+    ]
+
+    case.shares.accept(ANA, SESSION, invitation.id)
+    assert case.rows(
+        "SELECT vault_id, status, user_id FROM vault_shares ORDER BY vault_id"
+    ) == [
+        (LEAD, "active", ANA),
+        (IMAGE, "active", ANA),
+        (ATTACHMENT, "active", ANA),
+    ]
+
+
+def test_active_lead_grantee_receives_direct_companion_grants(
+    invitation_group_case,
+):
+    case = invitation_group_case
+    make_share(case.database, LEAD, ANA, "viewer")
+
+    case.shares.invite(
+        OWNER,
+        SESSION,
+        LEAD,
+        "ana@example.com",
+        "manager",
+        [IMAGE, ATTACHMENT],
+    )
+
+    assert case.rows(
+        """SELECT vault_id, role, status, group_id FROM vault_shares
+           WHERE user_id = ? ORDER BY vault_id""",
+        (ANA,),
+    ) == [
+        (LEAD, "viewer", "active", None),
+        (IMAGE, "viewer", "active", None),
+        (ATTACHMENT, "viewer", "active", None),
+    ]
+    assert case.rows(
+        "SELECT count(*) FROM vault_shares WHERE status = 'waiting'"
+    ) == [(0,)]
+    assert case.rows(
+        "SELECT root_id, lead_root_id FROM companions ORDER BY root_id"
+    ) == [(IMAGE, LEAD), (ATTACHMENT, LEAD)]
+    assert case.rows(
+        """SELECT user_id, root_id, kind FROM account_feed_events
+           ORDER BY root_id"""
+    ) == [
+        (ANA, IMAGE, "root.added"),
+        (ANA, ATTACHMENT, "root.added"),
+    ]
+
+
+def test_invite_skips_a_companion_already_held_at_the_lead_role(
+    invitation_group_case,
+):
+    case = invitation_group_case
+    make_share(case.database, LEAD, ANA, "editor")
+    existing_id = make_share(case.database, IMAGE, ANA, "manager")
+    before = case.rows(
+        "SELECT id, vault_id, user_id, role, status FROM vault_shares ORDER BY vault_id"
+    )
+
+    case.invite(recipient="ana@example.com", with_roots=[IMAGE])
+
+    assert case.rows(
+        "SELECT id, vault_id, user_id, role, status FROM vault_shares ORDER BY vault_id"
+    ) == before
+    assert case.rows(
+        "SELECT id, role FROM vault_shares WHERE vault_id = ?",
+        (IMAGE,),
+    ) == [(existing_id, "manager")]
+    assert case.rows("SELECT * FROM companions") == []
+    assert case.rows("SELECT * FROM account_feed_events") == []
+
+
+def test_invite_skips_a_companion_with_an_existing_waiting_invitation(
+    invitation_group_case,
+):
+    case = invitation_group_case
+    case.shares.invite(
+        OWNER,
+        SESSION,
+        IMAGE,
+        "ana@example.com",
+        "viewer",
+    )
+    with case.database.connect() as conn:
+        existing = tuple(conn.execute(
+            """SELECT id, role, group_id FROM vault_shares
+               WHERE vault_id = ? AND status = 'waiting'""",
+            (IMAGE,),
+        ).fetchone())
+
+    case.invite(recipient="ana@example.com", with_roots=[IMAGE, ATTACHMENT])
+
+    invitations = case.shares.my_invitations(ANA)
+    lead_invitation, = [item for item in invitations if item.vault_id == LEAD]
+    image_invitation, = [item for item in invitations if item.vault_id == IMAGE]
+    assert [item.root_id for item in lead_invitation.companions] == [ATTACHMENT]
+    assert image_invitation.companions == []
+    assert case.rows(
+        """SELECT id, role, group_id FROM vault_shares
+           WHERE vault_id = ? AND status = 'waiting'""",
+        (IMAGE,),
+    ) == [existing]
+    assert case.rows(
+        "SELECT root_id, lead_root_id FROM companions ORDER BY root_id"
+    ) == [(ATTACHMENT, LEAD)]
+
+
 def test_accept_answers_the_group_atomically(invitation_group_case, monkeypatch):
     case = invitation_group_case
     case.invite()
@@ -194,6 +370,64 @@ def test_decline_answers_the_group(invitation_group_case):
     ]
     with case.database.connect() as conn:
         assert all(vault_role(conn, BEN, root_id) is None for root_id in (LEAD, IMAGE, ATTACHMENT))
+
+
+def test_withdrawing_the_lead_withdraws_the_group_and_allows_reinvite(
+    invitation_group_case,
+):
+    case = invitation_group_case
+    case.invite()
+    invitation, = case.shares.my_invitations(ANA)
+
+    case.shares.withdraw(OWNER, SESSION, LEAD, invitation.id)
+
+    assert case.shares.my_invitations(ANA) == []
+    assert case.rows(
+        "SELECT vault_id, status FROM vault_shares ORDER BY vault_id"
+    ) == [
+        (LEAD, "withdrawn"),
+        (IMAGE, "withdrawn"),
+        (ATTACHMENT, "withdrawn"),
+    ]
+    case.invite()
+    replacement, = case.shares.my_invitations(ANA)
+    assert [item.root_id for item in replacement.companions] == [
+        IMAGE,
+        ATTACHMENT,
+    ]
+    assert case.rows(
+        "SELECT vault_id FROM vault_shares WHERE status = 'waiting' ORDER BY vault_id"
+    ) == [(LEAD,), (IMAGE,), (ATTACHMENT,)]
+
+    with case.database.connect() as conn:
+        companion_id = conn.execute(
+            """SELECT id FROM vault_shares
+               WHERE group_id = ? AND vault_id = ? AND status = 'waiting'""",
+            (replacement.id, IMAGE),
+        ).fetchone()[0]
+    case.shares.withdraw(OWNER, SESSION, IMAGE, companion_id)
+
+    remaining, = case.shares.my_invitations(ANA)
+    assert [item.root_id for item in remaining.companions] == [ATTACHMENT]
+    assert case.rows(
+        """SELECT vault_id, status FROM vault_shares
+           WHERE group_id = ? ORDER BY vault_id""",
+        (replacement.id,),
+    ) == [
+        (LEAD, "waiting"),
+        (IMAGE, "withdrawn"),
+        (ATTACHMENT, "waiting"),
+    ]
+    case.shares.accept(ANA, SESSION, remaining.id)
+    assert case.rows(
+        """SELECT vault_id, status FROM vault_shares
+           WHERE group_id = ? ORDER BY vault_id""",
+        (replacement.id,),
+    ) == [
+        (LEAD, "active"),
+        (IMAGE, "withdrawn"),
+        (ATTACHMENT, "active"),
+    ]
 
 
 def test_companion_must_share_the_owner(invitation_group_case):
