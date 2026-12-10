@@ -130,6 +130,81 @@ afterAll(() => {
 });
 
 describe('TreeSync local operation queue', () => {
+  describe.each(['none', 'ancestry', 'source path'] as const)('vacated mount path with %s retained ownership', (ownership) => {
+    async function renamedMount() {
+      const store = await makeStore();
+      const retained = ownership === 'none' ? [] : [localNode({ id: CHILD_ID,
+        parentId: ownership === 'ancestry' ? FOLDER_ID : null, path: 'Shared/x.md', name: 'x.md' })];
+      await store.mutate({ putNodes: [localNode({ id: FOLDER_ID, name: 'Shared', path: 'Shared', kind: 'folder' }), ...retained] });
+      const adapter = new MemoryVault(ownership === 'none' ? {} : { 'Shared/x.md': 'retained draft' });
+      await adapter.createFolder('Shared');
+      const api = { getTree: vi.fn(async (): Promise<TreeSnapshot> => ({ seq: 1, nodes: [] })),
+        applyOps: vi.fn(async (_root: string, ops: TreeOp[]) => ({ results: ops.map((op) => okFor(op)) })) };
+      const mount = view({ id: FOLDER_ID, name: 'Renamed', kind: 'folder', revision: 2,
+        mount: { rootId: SERVER_FOLDER_ID, kind: 'folder' } });
+      const first = makeTree(api, store, adapter);
+      await first.tree.applyRemote([{ seq: 1, kind: 'root.mounted', node_id: FOLDER_ID, node: mount }]);
+      first.tree.dispose();
+      // Identity ownership must survive restart, without reserving the old path.
+      const next = makeTree(api, store, adapter);
+      await next.tree.start();
+      return { ...next, api, adapter, store, retained, mount };
+    }
+
+    it('sends local folder and note creates at the vacated mount path to the parent', async () => {
+      const f = await renamedMount();
+      try {
+        await f.adapter.createFolder('Shared');
+        await f.tree.onLocalChange({ type: 'create', path: 'Shared', kind: 'folder' });
+        await f.adapter.writeText('Shared/x.md', 'new parent note');
+        await f.tree.onLocalChange({ type: 'create', path: 'Shared/x.md', kind: 'file' });
+        const calls = f.api.applyOps.mock.calls;
+        expect(calls.map(([root]) => root)).toEqual([VAULT_ID, VAULT_ID]);
+        const ops = calls.flatMap(([, operations]) => operations);
+        expect(ops).toEqual([
+          expect.objectContaining({ type: 'create', name: 'Shared', kind: 'folder', parent_id: null }),
+          expect.objectContaining({ type: 'create', name: 'x.md', kind: 'note', parent_id: ops[0]?.node_id }),
+        ]);
+        expect(ops.map(({ node_id }) => node_id)).not.toContain(CHILD_ID);
+        expect(f.docs.created).toEqual([ops[1]!.node_id]);
+        expect(f.tree.trackedNodes().get(ops[1]!.node_id)?.path).toBe('Shared/x.md');
+        await f.adapter.rename('Shared', 'Reused');
+        await f.tree.onLocalChange({ type: 'rename', oldPath: 'Shared', path: 'Reused', kind: 'folder' });
+        expect((await f.store.nodes()).filter(({ id }) => id === CHILD_ID)).toEqual(f.retained);
+        expect(await f.adapter.readText('Reused/x.md')).toBe('new parent note');
+        if (ownership !== 'none') expect(await f.adapter.readText('Renamed/x.md')).toBe('retained draft');
+        expect(await f.store.queued()).toEqual([]);
+      } finally { f.tree.dispose(); f.store.close(); }
+    });
+
+    it('applies remote folder and note upserts at the vacated mount path to disk', async () => {
+      const f = await renamedMount();
+      try {
+        const folder = view({ id: COLLISION_ID, name: 'Shared', kind: 'folder' });
+        const note = view({ id: NOTE_ID, parent_id: COLLISION_ID, name: 'x.md', text_sha256: 'a'.repeat(64) });
+        await f.tree.applyRemote([
+          { seq: 2, kind: 'node.upsert', node_id: folder.id, node: folder },
+          { seq: 3, kind: 'node.upsert', node_id: note.id, node: note },
+        ]);
+        expect(await f.adapter.stat('Shared/x.md')).toMatchObject({ size: 0 });
+        expect(await f.adapter.readText('Shared/x.md')).toBe('');
+        expect(f.docs.changed).toEqual([[NOTE_ID]]);
+        expect(f.tree.trackedNodes().get(NOTE_ID)?.path).toBe('Shared/x.md');
+        // A subsequent relist must preserve both the handed-over row and new parent content.
+        f.api.getTree.mockResolvedValue({ seq: 3, nodes: [f.mount, folder, note] });
+        await f.tree.relist();
+        await f.tree.applyRemote([{ seq: 4, kind: 'node.upsert', node_id: folder.id,
+          node: { ...folder, name: 'Reused', revision: 2 } }]);
+        expect(f.tree.trackedNodes().get(NOTE_ID)?.path).toBe('Reused/x.md');
+        expect(await f.adapter.readText('Reused/x.md')).toBe('');
+        expect((await f.store.nodes()).filter(({ id }) => id === CHILD_ID)).toEqual(f.retained);
+        expect(f.api.applyOps).not.toHaveBeenCalled();
+        expect(f.adapter.calls.filter(({ method }) => method === 'trash' || method === 'deleteFile')).toEqual([]);
+        if (ownership !== 'none') expect(await f.adapter.readText('Renamed/x.md')).toBe('retained draft');
+      } finally { f.tree.dispose(); f.store.close(); }
+    });
+  });
+
   it('parent relist after a split never removes the subtree', async () => {
     const store = await makeStore();
     const subtree = [localNode({ id: CHILD_ID, parentId: FOLDER_ID, path: 'Shared/Note.md' }),

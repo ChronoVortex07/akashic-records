@@ -317,13 +317,18 @@ export class SyncEngine {
       const boundaries = new Map([[root.parent!.mountNodeId,
         { ...mountNode, id: root.parent!.mountNodeId, path: mountPath }]]);
       const adoptionNeeded = local.some((node) => belowMount(node.path, node.id, localById, boundaries));
+      if (!adoptionNeeded && mountNode !== undefined &&
+          (mountNode.mountSourcePath !== undefined || mountNode.mountRetainedNodeIds !== undefined)) {
+        await this.held.get(parent.rootId)?.runtime.clearMountAdoption(mountNode);
+      }
       if (previous !== undefined && previous.path !== path) {
         if (!await this.moveRootLocallyNow(root.id, path)) throw new Error('Mount placement is occupied');
       }
       const record: RootRecord = { ...(this.records.get(root.id) ?? this.createRootRecord(root, path)),
         path, name: root.name, role: root.role, ownerName: root.ownerName,
-        mount: { parentRootId: parent.rootId, mountNodeId: root.parent!.mountNodeId },
-        ...(adoptionNeeded ? { adoptionNeeded: true } : {}) };
+        mount: { parentRootId: parent.rootId, mountNodeId: root.parent!.mountNodeId } };
+      if (adoptionNeeded) record.adoptionNeeded = true;
+      else delete record.adoptionNeeded;
       delete record.pendingPlacement;
       await this.updateRootRecord(record);
       await this.registry.setStopped(root.id, false);

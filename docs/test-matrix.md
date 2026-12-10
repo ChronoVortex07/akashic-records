@@ -5,6 +5,23 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a Task 6 fix round 2 (2026-12-10): vacated mount paths can be
+reused by local creates and remote upserts, while adoption ownership stays tied
+to the originally retained node ids. Coverage includes exact-filename reuse,
+restart, subsequent folder renames, and clearing ownership when adoption ends.
+All six isolated mutations below were killed and restored. Full evidence is
+appended under `## Fix round 2` in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/task-6-report.md`.
+
+| 3R-2a Task 6 fix round 2 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Treat the historical source path as a live boundary again | Local creates and remote upserts at the vacated mount path, with retained descendants | 4 failed; creates suppressed and remote file absent (`2597-scripts-plugin-sh-filter-akashic-records.log`) |
+| Leave retained records in the parent's path index | Local note reusing the exact retained filename | 2 failed; only the folder create reached the server (`2598-scripts-plugin-sh-filter-akashic-records.log`) |
+| Let replacement-folder renames repath retained records | Local and remote renames after vacated-path reuse | 4 failed; retained `Shared/x.md` row changed to `Reused/x.md` (`2599-scripts-plugin-sh-filter-akashic-records.log`) |
+| Skip live ownership cleanup when adoption clears | `mount source ownership exists only while adoption is needed (account update)` | 1 failed; source marker remained (`2600-scripts-plugin-sh-filter-akashic-records.log`) |
+| Ignore captured retained identities | Fix round 1's renamed-split source-path adoption regression | 1 failed; adoption barrier missing (`2601-scripts-plugin-sh-filter-akashic-records.log`) |
+| Classify mounted descendants as absent during parent relists | `parent relist after a split never removes the subtree` | 1 failed; both subtree files trashed (`2602-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 6 fix round 1 (2026-12-10): regression coverage now includes
 first discovery after a mount rename with unsynced descendants, local placement
 refresh before a pending flush, overlapping discovery and a role downgrade, and

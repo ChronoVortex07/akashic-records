@@ -42,8 +42,10 @@ export function isSharedBinding(binding: Binding): boolean {
 
 export interface LocalNode {
   mount?: NodeView['mount'];
-  /** Original placement of records retained for split adoption, before mount renames. */
+  /** Source of the captured adoption records; never a boundary for new content. */
   mountSourcePath?: string;
+  /** Fixed identities captured at split discovery, retired with the adoption seam. */
+  mountRetainedNodeIds?: string[];
   id: string;
   parentId: string | null;
   name: string;
@@ -778,6 +780,8 @@ function isBinding(value: unknown): value is Binding {
 function isLocalNode(value: unknown): value is LocalNode {
   return isObject(value) &&
     (value.mountSourcePath === undefined || typeof value.mountSourcePath === 'string') &&
+    (value.mountRetainedNodeIds === undefined || Array.isArray(value.mountRetainedNodeIds) &&
+      value.mountRetainedNodeIds.every((id) => typeof id === 'string' && ID_PATTERN.test(id))) &&
     (value.mount === undefined || value.mount === null || isObject(value.mount) &&
       typeof value.mount.rootId === 'string' && ID_PATTERN.test(value.mount.rootId) &&
       (value.mount.kind === 'folder' || value.mount.kind === 'file')) &&

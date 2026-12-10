@@ -365,6 +365,48 @@ describe('SyncEngine multi-root core', () => {
     },
   );
 
+  it.each(['empty', 'restart', 'account update'] as const)(
+    'mount source ownership exists only while adoption is needed (%s)', async (completion) => {
+    const retained = completion !== 'empty';
+    const f = await nestedFixture(false);
+    const store = await openLocalStore('store-a', f.idb);
+    const folder = localNode(REMOTE_FOLDER, 'Shared', 'folder', null, 0);
+    const child = { ...localNode(NOTE_B, 'Shared/Note.md', 'note', null, 5), name: 'Note.md' };
+    await store.mutate({ putNodes: [folder, ...(retained ? [child] : [])] });
+    await store.setFilesReconciledAt(1);
+    store.close();
+    await f.vault.createFolder('A/Shared');
+    if (retained) await f.vault.writeText('A/Shared/Note.md', 'draft');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.mount.name = 'Renamed'; f.mount.revision = 2;
+    await parentTree(f.engine).applyRemote([
+      { seq: 1, kind: 'node.upsert', node_id: REMOTE_FOLDER, node: f.mount },
+    ]);
+    const parentStore = f.engine.runtime(ROOT_A)!.store;
+    const mounted = (await parentStore.nodes()).find(({ id }) => id === REMOTE_FOLDER)!;
+    expect(mounted.mountSourcePath).toBe(retained ? 'Shared' : undefined);
+    expect(mounted.mountRetainedNodeIds).toEqual(retained ? [NOTE_B] : undefined);
+    expect(f.engine.rootRecord(ROOT_B)!.adoptionNeeded).toBe(retained ? true : undefined);
+    if (!retained) return;
+    expect(f.engine.runtime(ROOT_B)).toBeNull();
+    // Simulate Task 7 removing the handed-over row, then re-evaluate discovery.
+    await parentStore.mutate({ deleteNodeIds: [NOTE_B] });
+    let engine = f.engine;
+    if (completion === 'restart') {
+      await engine.stop();
+      engine = engineFixture(f).engine;
+      await engine.startAll(); await engine.rootsSettled();
+    } else {
+      await engine.updateRootFromAccount(f.nested);
+    }
+    expect(engine.rootRecord(ROOT_B)!.adoptionNeeded).toBeUndefined();
+    expect(engine.runtime(ROOT_B)).not.toBeNull();
+    const cleared = (await engine.runtime(ROOT_A)!.store.nodes()).find(({ id }) => id === REMOTE_FOLDER)!;
+    expect(cleared.mountSourcePath).toBeUndefined();
+    expect(cleared.mountRetainedNodeIds).toBeUndefined();
+    expect(await f.vault.readText('A/Renamed/Note.md')).toBe('draft');
+  });
+
   it('restart never ingests a handed-over file mount as a parent document', async () => {
     const f = await nestedFixture(false);
     f.mount.kind = 'note'; f.mount.name = 'Shared.md'; f.mount.mount!.kind = 'file'; f.nested.kind = 'file';

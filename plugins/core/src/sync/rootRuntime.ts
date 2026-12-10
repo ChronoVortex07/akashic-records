@@ -24,7 +24,7 @@ import { Presence } from './presence';
 import { classify, PathIndex } from './paths';
 import type { DownloadMode, Registry } from './registry';
 import type { StorageReader } from './storageReader';
-import { isSharedBinding, type Binding, type LocalStore } from './store';
+import { isSharedBinding, type Binding, type LocalNode, type LocalStore } from './store';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
@@ -629,6 +629,14 @@ export class RootRuntime {
     const files = this.files;
     if (!this.acceptingWork || files === null) throw new Error('Sync engine is not running');
     await files.downloadAll();
+  }
+
+  async clearMountAdoption(mount: LocalNode): Promise<void> {
+    const updated = { ...mount };
+    delete updated.mountSourcePath;
+    delete updated.mountRetainedNodeIds;
+    await this.store.mutate({ putTreeNodes: [updated] });
+    this.tree?.adoptionCleared(updated);
   }
 
   async prepareLocalSubtree(path: string): Promise<void> {
