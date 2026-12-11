@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 
 import pytest
@@ -14,7 +15,9 @@ from tests.conftest import FakeClock, make_share
 from tests.test_account_feed import CommitCheckingNotifier
 from tests.test_accounts import insert_user
 from tests.test_api_shares import share_api
+from tests.test_api_sync import NOTE_ID
 from tests.test_api_v2 import _auth, _error
+from tests.test_sync_split import B, N, split_case, sync_case
 
 
 OWNER, OTHER_OWNER = (value * 16 for value in ("01", "02"))
@@ -25,6 +28,7 @@ OUTER, LEAD, IMAGE, ATTACHMENT, FOREIGN = (
     value * 16 for value in ("10", "11", "12", "13", "14")
 )
 SESSION = "20" * 16
+SPLIT_NOTE, SPLIT_IMAGE = (value * 16 for value in ("31", "32"))
 
 
 @dataclass
@@ -353,6 +357,43 @@ def test_accept_answers_the_group_atomically(invitation_group_case, monkeypatch)
     assert roots[IMAGE].parent is None
 
 
+@pytest.mark.parametrize("answer", ["accept", "decline"])
+def test_a_trashed_companion_leaves_the_group_answerable(split_case, answer):
+    c = split_case
+    note = c.split(node=NOTE_ID, new=SPLIT_NOTE, intent=secrets.token_hex(16))
+    image = c.split(node=B, new=SPLIT_IMAGE, intent=secrets.token_hex(16))
+    assert note.status_code == 200 and image.status_code == 200
+    image_mount = image.json()["parent"]["mount_node_id"]
+    (recipient_session,), = c.rows(
+        "SELECT id FROM device_sessions WHERE user_id = ?", (c.base.other_id,),
+    )
+    (email,), = c.rows("SELECT email FROM users WHERE id = ?", (c.base.other_id,))
+    shares = c.app.share_service
+    shares.invite(c.base.owner_id, c.session, SPLIT_NOTE, email, "editor", [SPLIT_IMAGE])
+    # The owner deletes the embedded image before the recipient answers: its file root is batch-trashed.
+    assert c.op("delete", image_mount).status == "ok"
+    assert c.rows("SELECT deleted_at IS NOT NULL FROM vaults WHERE id = ?", (SPLIT_IMAGE,)) == [(1,)]
+    invitation, = shares.my_invitations(c.base.other_id)
+    assert (invitation.vault_id, invitation.companions) == (SPLIT_NOTE, [])
+
+    if answer == "accept":
+        assert shares.accept(c.base.other_id, recipient_session, invitation.id).id == SPLIT_NOTE
+    else:
+        shares.decline(c.base.other_id, recipient_session, invitation.id)
+
+    statuses = {"accept": "active", "decline": "declined"}
+    assert c.rows("SELECT vault_id, status FROM vault_shares ORDER BY vault_id") == sorted(
+        [(SPLIT_NOTE, statuses[answer]), (SPLIT_IMAGE, "waiting")],
+    )
+    assert shares.my_invitations(c.base.other_id) == []
+    # The trashed member waits with its root and comes back with the delete's batch.
+    assert c.op("restore", image_mount).status == "ok"
+    assert c.rows("SELECT deleted_at, trash_batch FROM vaults WHERE id = ?", (SPLIT_IMAGE,)) == [(None, None)]
+    assert c.rows("SELECT status, user_id FROM vault_shares WHERE vault_id = ?", (SPLIT_IMAGE,)) == [
+        ("waiting", None),
+    ]
+
+
 def test_accept_preserves_a_higher_active_direct_grant(invitation_group_case):
     case = invitation_group_case
     case.shares.invite(
@@ -438,6 +479,67 @@ def test_accept_raises_a_lower_active_direct_grant(invitation_group_case):
         "SELECT target_id FROM kick_outbox WHERE target_id = ?",
         (f"{ANA}:{IMAGE}",),
     ) == [(f"{ANA}:{IMAGE}",)]
+
+
+def test_a_companion_keeps_its_first_lead(invitation_group_case):
+    case = invitation_group_case
+    second_lead = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=second_lead, name="Second.md", kind="file")
+    case.invite(with_roots=[IMAGE])
+    first = case.rows("SELECT root_id, lead_root_id, created_at FROM companions")
+    assert first == [(IMAGE, LEAD, first[0][2])]
+    case.clock.advance(60)
+
+    case.shares.invite(OWNER, SESSION, second_lead, "ben@example.com", "editor", [IMAGE])
+
+    assert case.rows("SELECT root_id, lead_root_id, created_at FROM companions") == first
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+    roots = {root.id: root for root in case.roots.list_roots(ANA, 7)}
+    assert roots[IMAGE].lead_root_id == LEAD
+
+
+def test_old_clients_do_not_list_invitations_to_nested_roots(invitation_group_case):
+    case = invitation_group_case
+    case.invite()  # LEAD is nested under OUTER
+    case.shares.invite(OWNER, SESSION, OUTER, "ana@example.com", "viewer")
+
+    assert {item.vault_id for item in case.shares.my_invitations(ANA, 7)} == {LEAD, OUTER}
+    old, = case.shares.my_invitations(ANA, 6)
+    assert (old.vault_id, old.companions) == (OUTER, [])
+
+
+def test_old_clients_do_not_list_invitations_to_nested_roots_on_the_route(split_case):
+    c = split_case
+    assert c.split().status_code == 200
+    (email,), = c.rows("SELECT email FROM users WHERE id = ?", (c.base.other_id,))
+    c.app.share_service.invite(c.base.owner_id, c.session, N, email, "viewer")
+    headers = _auth(c.base.other_token)
+    listed = {
+        revision: c.base.client.get(
+            "/v2/invitations",
+            headers=headers if revision is None else {**headers, "X-Akashic-Client-Revision": revision},
+        )
+        for revision in (None, "6", "7")
+    }
+    assert {revision: response.status_code for revision, response in listed.items()} == {None: 200, "6": 200, "7": 200}
+    assert [item["vault_id"] for item in listed["7"].json()["invitations"]] == [N]
+    assert listed[None].json() == listed["6"].json() == {"invitations": []}
+
+
+def test_an_invitation_under_a_trashed_ancestor_is_hidden_until_restored(invitation_group_case):
+    case = invitation_group_case
+    case.invite()
+    invitation, = case.shares.my_invitations(ANA)
+    case.roots.trash_root(OWNER, SESSION, OUTER)
+
+    assert case.shares.my_invitations(ANA) == []
+    with pytest.raises(NotVisible):
+        case.shares.accept(ANA, SESSION, invitation.id)
+    assert {status for (status,) in case.rows("SELECT status FROM vault_shares")} == {"waiting"}
+
+    case.roots.restore_root(OWNER, SESSION, OUTER)
+    assert [item.id for item in case.shares.my_invitations(ANA)] == [invitation.id]
 
 
 def test_decline_answers_the_group(invitation_group_case):

@@ -173,6 +173,7 @@ def build_roots_router(
         status_code=204,
         tags=["v2-roots"],
         dependencies=authenticated,
+        responses={409: {"model": ErrorEnvelope, "description": "conflict: a nested root is trashed through its mount"}},
     )
     async def trash_root(root_id: str, request: Request) -> Response:
         try:
@@ -191,6 +192,7 @@ def build_roots_router(
         status_code=204,
         tags=["v2-roots"],
         dependencies=authenticated,
+        responses={409: {"model": ErrorEnvelope, "description": "conflict: a nested root is restored through its mount"}},
     )
     async def restore_root(root_id: str, request: Request) -> Response:
         try:

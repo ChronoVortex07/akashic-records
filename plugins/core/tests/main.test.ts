@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
-import { MarkdownView, Modal, Notice, requestUrl, Vault } from 'obsidian';
+import { MarkdownView, Menu, Modal, Notice, requestUrl, Vault } from 'obsidian';
 import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
 import AkashicRecordsPlugin, {
   SHARED_SETUP_ROLE_CHANGED,
@@ -427,6 +427,7 @@ describe('plugin account wiring', () => {
     const engine: RootActionEngine = {
       prepareLocalSubtree: vi.fn(),
       commitLocalSubtree: vi.fn(),
+      mountRoot: vi.fn(),
       rootRecord: (rootId) => records.get(rootId) ?? null,
       createRootRecord: (root, path, state = 'active') => ({
         rootId: root.id,
@@ -2801,5 +2802,150 @@ describe('plugin account wiring', () => {
       'Signed in as Alex (alex@example.com) on Linux desktop.',
     ]);
     expect(plugin.sessions.getState()).toMatchObject({ kind: 'signed_in', user: USER });
+  });
+
+  describe('Share entry points', () => {
+    const FOLDER_ROOT = 'c'.repeat(32);
+    const NOTE_ROOT = 'd'.repeat(32);
+    const NESTED_ROOT = 'e'.repeat(32);
+    const IMAGE_EMBEDS = 'Also share 1 image it uses';
+    const liveStatus = {
+      state: 'live' as const, queued: 0, notSynced: [], pendingDocumentUpdates: 0, documentFailures: [],
+      files: { transfer: null, queued: 0, placeholders: [], incoming: [], tooLarge: [], storage: null,
+        quotaBlocked: null, maxFileBytes: 268_435_456 },
+      filesSummary: null, lastError: null,
+    };
+
+    /**
+     * A held folder root `Research` (`Labs/Recipe.md` embeds `Labs/photo.png`), its mounted nested root
+     * `Research/Nested` (`Plan.md`), and the note file root `Recipe.md`; every note embeds the photo.
+     */
+    async function shareFixture() {
+      const harness = setup();
+      const { app, plugin } = harness;
+      await plugin.onload();
+      vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
+        kind: 'signed_in', user: { ...USER, role: 'member' },
+        deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop',
+      });
+      const generation = (plugin as unknown as { syncGeneration: number }).syncGeneration;
+      const records: RootRecord[] = [
+        { rootId: FOLDER_ROOT, name: 'Research', kind: 'folder', role: 'owner', ownerName: 'Alex',
+          storeName: `test:${FOLDER_ROOT}`, path: 'Research', state: 'active' },
+        { rootId: NOTE_ROOT, name: 'Recipe.md', kind: 'file', role: 'owner', ownerName: 'Alex',
+          storeName: `test:${NOTE_ROOT}`, path: 'Recipe.md', state: 'active' },
+        { rootId: NESTED_ROOT, name: 'Nested', kind: 'folder', role: 'owner', ownerName: 'Alex',
+          storeName: `test:${NESTED_ROOT}`, path: 'Research/Nested', state: 'active',
+          mount: { parentRootId: FOLDER_ROOT, mountNodeId: '9'.repeat(32) } },
+      ];
+      for (const record of records) await plugin.syncRegistry.putRoot(record);
+      // The deepest root holding a path owns it.
+      const held = (path: string) => records.filter((record) =>
+        record.path === path || record.kind === 'folder' && path.startsWith(`${record.path}/`))
+        .sort((a, b) => b.path.length - a.path.length)[0] ?? null;
+      plugin.syncEngine = {
+        rootForPath: (path: string) => { const record = held(path); return record === null ? null : { rootId: record.rootId }; },
+        rootRecord: (id: string) => records.find((record) => record.rootId === id) ?? null,
+        status: () => ({ aggregate: liveStatus, roots: new Map(records.map(({ rootId }) => [rootId, liveStatus])) }),
+        transfers: () => [],
+        localItemForPath: () => null,
+        nodeIdForPath: async () => null,
+        stop: vi.fn(async () => undefined),
+      } as unknown as SyncEngine;
+      Object.assign(plugin as unknown as Record<string, unknown>, { syncEngineGeneration: generation });
+      const people = vi.fn(async () => ({ people: [], invitations: [] }));
+      vi.spyOn(plugin as unknown as { createSyncApi(): unknown }, 'createSyncApi').mockReturnValue({
+        people, invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+      });
+      await app.vault.createFolder('Research');
+      await app.vault.createFolder('Research/Labs');
+      await app.vault.createFolder('Research/Nested');
+      const note = await app.vault.create('Research/Labs/Recipe.md', '![[photo.png]]');
+      const rootNote = await app.vault.create('Recipe.md', '![[photo.png]]');
+      const nestedNote = await app.vault.create('Research/Nested/Plan.md', '![[photo.png]]');
+      const photo = await app.vault.createBinary('Research/Labs/photo.png', new Uint8Array([1]).buffer);
+      const notes = new Set([note.path, rootNote.path, nestedNote.path]);
+      const getFileCache = vi.fn((file: { path: string }) => notes.has(file.path)
+        ? { embeds: [{ link: 'photo.png', original: '![[photo.png]]', displayText: 'photo.png' }] } : null);
+      Object.assign(app, { metadataCache: {
+        getFileCache, getFirstLinkpathDest: (link: string) => link === 'photo.png' ? photo : null,
+      } });
+      return { ...harness, generation, note, rootNote, getFileCache, people };
+    }
+
+    const shareModal = (plugin: AkashicRecordsPlugin) =>
+      (plugin as unknown as { activeShareModal: Modal | null }).activeShareModal;
+    const titleOf = (modal: Modal) => (modal.titleEl as unknown as FakeEl).textContent;
+    const embedsOf = (modal: Modal) => {
+      const all = (el: FakeEl): FakeEl[] => [el, ...el.children.flatMap(all)];
+      return all(modal.contentEl as unknown as FakeEl)
+        .find((el) => el.cls.split(' ').includes('akashic-share-embeds-title'))?.textContent ?? null;
+    };
+
+    it('menu Share on a note in a folder offers the files it embeds', async () => {
+      const f = await shareFixture();
+      const menu = new Menu() as unknown as { items: Array<{ title: string; callback: (() => unknown) | null }> };
+      f.workspaceHandlers.get('file-menu')!(menu, f.note);
+      const share = menu.items.find((item) => item.title === 'Share…');
+      share!.callback!();
+      const modal = shareModal(f.plugin)!;
+      expect(titleOf(modal)).toBe('Share “Recipe”');
+      await vi.waitFor(() => expect(embedsOf(modal)).toBe(IMAGE_EMBEDS));
+      expect(f.getFileCache).toHaveBeenCalledWith(f.note);
+      expect(f.people).toHaveBeenCalledWith(FOLDER_ROOT);
+      modal.close(); f.plugin.syncEngine = null; f.plugin.onunload();
+    });
+
+    it('panel Share on the open note offers the files it embeds', async () => {
+      const f = await shareFixture();
+      f.setActiveFile(f.note);
+      await f.plugin.uiState.refresh();
+      const panel = new AkashicPanel({} as WorkspaceLeaf, f.plugin);
+      try {
+        await panel.onOpen();
+        const all = (el: FakeEl): FakeEl[] => [el, ...el.children.flatMap(all)];
+        const button = () => all(panel.contentEl as unknown as FakeEl)
+          .find((el) => el.tagName === 'button' && el.textContent === 'Share');
+        await vi.waitFor(() => expect(button()).toBeDefined());
+        button()!.click();
+        const modal = shareModal(f.plugin)!;
+        expect(titleOf(modal)).toBe('Share “Recipe”');
+        await vi.waitFor(() => expect(embedsOf(modal)).toBe(IMAGE_EMBEDS));
+        expect(f.getFileCache).toHaveBeenCalledWith(f.note);
+        modal.close();
+      } finally { await panel.onClose(); f.plugin.syncEngine = null; f.plugin.onunload(); }
+    });
+
+    it('explorer Share on a note file root is titled with its basename', async () => {
+      const f = await shareFixture();
+      f.plugin.openShareModalForRoot(NOTE_ROOT, f.generation);
+      const modal = shareModal(f.plugin)!;
+      expect(titleOf(modal)).toBe('Share “Recipe”');
+      await vi.waitFor(() => expect(embedsOf(modal)).toBe(IMAGE_EMBEDS));
+      expect(f.getFileCache).toHaveBeenCalledWith(f.rootNote);
+      modal.close(); f.plugin.syncEngine = null; f.plugin.onunload();
+    });
+
+    // Owner ruling 2026-12-11: the note header's Share shares only that note.
+    it.each([
+      ['inside a folder root', 'Research/Labs/Recipe.md',
+        { rootId: FOLDER_ROOT, rel: 'Labs/Recipe.md', name: 'Recipe', kind: 'file' }],
+      ['that is its own file root', 'Recipe.md', { rootId: NOTE_ROOT, rel: '', name: 'Recipe', kind: 'file' }],
+      ['in a mounted nested root', 'Research/Nested/Plan.md',
+        { rootId: NESTED_ROOT, rel: 'Plan.md', name: 'Plan', kind: 'file' }],
+    ] as const)('note header Share on a note %s shares only that note', async (_case, path, target) => {
+      const f = await shareFixture();
+      const header = (f.plugin as unknown as {
+        noteHeader: { actions: { share(rootId: string, path: string, generation: number): void } };
+      }).noteHeader;
+      header.actions.share(target.rootId, path, f.generation);
+      const modal = shareModal(f.plugin)!;
+      expect((modal as unknown as { target: unknown }).target).toEqual(target);
+      expect(titleOf(modal)).toBe(`Share “${target.name}”`);
+      await vi.waitFor(() => expect(embedsOf(modal)).toBe(IMAGE_EMBEDS));
+      expect(f.getFileCache).toHaveBeenCalledWith(f.app.vault.getAbstractFileByPath(path));
+      expect(f.people).toHaveBeenCalledWith(target.rootId);
+      modal.close(); f.plugin.syncEngine = null; f.plugin.onunload();
+    });
   });
 });

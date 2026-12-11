@@ -376,7 +376,8 @@ every retry of the same Share reuses the same nested root. It answers `split_bus
 an open or committing upload; the plugin retries after 1, 2, 4, 8 seconds up to 120 seconds, then shows one notice.
 A nested root left with no grants of its own stays nested (no join). The first invitation, companion grant or
 raise for a non-top item splits (C2, amended: a raise of an inherited person from a sub-item's dialog splits first and
-then raises on the nested root as a direct grant, so the person is never raised on the parent).
+then raises on the nested root as a direct grant, so the person is never raised on the parent). Raising an inherited
+person on a sub-item therefore always turns that sub-item into a nested root of its own, even when no one is invited.
 
 **Inheritance and privacy.** The effective role on a root is the highest of the owner check and every active grant
 on the root and its ancestors; a trashed ancestor or an inactive owner makes the whole chain invisible. A nested
@@ -385,12 +386,14 @@ creates a direct grant without an invitation, and lowering below the inherited r
 `role_inherited`. A person who reaches a nested root only through a direct grant learns nothing about its parent:
 `parent` is `null` in their `RootInfo`, the parent's routes answer exactly as for an unknown id, People rows carry no
 ancestor name and their account feed never names the parent. Every role change on a root also kicks that user on each
-root nested below it, so a stale relay tag never hides a revocation.
+root nested below it, so a stale relay tag never hides a revocation. A `root.mounted` feed row renders its node live,
+so it carries `node: null` once the mount was deleted or moved into a newer nested root; clients read that as a null
+upsert.
 
 **Revision 7.** `API_REVISION` is 7 and the plugin sends `X-Akashic-Client-Revision: 7` or the subprotocol
 `akashic.client-revision.7`. A split raises the parent's and the nested root's `min_client_revision` to 7; roots that
 are never split keep their floor, so 0.6 betas keep syncing them. For revision 6 and below, root listings,
-placements and account feed pages omit every nested root; nestedness is recorded on each account-feed event at
+placements, account feed pages and the invitation list omit every nested root; nestedness is recorded on each account-feed event at
 append time (`account_feed_events.nested`) so a purged top-level root's `root.removed` still reaches old clients. The
 split parent answers 426 `update_required` and an old device shows the existing update notice, keeps every file and
 never lists the nested root. The revision-6 feed-socket refusal is covered by backend unit tests only.
@@ -401,7 +404,11 @@ written. A nested root whose parent the person cannot see is placed standalone u
 rules. Standalone to mounted and mounted to standalone are placement moves on disk done before the parent's own setup
 or cleanup touches that area. A parent relist after a split must never classify the moved subtree as deleted; a
 device never deletes files because a subtree left a root's tree. Losing the parent while keeping a direct grant
-re-places the nested root under `Shared with me` with its files and unsynced edits intact. A sharing-loss notice
+re-places the nested root under `Shared with me` with its files and unsynced edits intact; when its mount folder
+went with a deleted parent top, its tracked copy is restored at the new placement, and a nested root still waiting
+for adoption binds fresh there while the parent's own cleanup takes the subtree. Each nested root is re-placed on
+its own, so one failure never stops the parent from finishing its loss. Accepting an invitation to a nested root
+whose parent is held mounts it at its mount node; it is never placed. A sharing-loss notice
 follows rule D2: a mounted root's loss never announces "stopped sharing" while its parent is still visible (it is a
 tree delete in the parent); a standalone root, or a root left standalone by losing its parent, announces its loss once.
 
@@ -419,18 +426,25 @@ has its own sharing (the first in path order). When allowed, nested roots are ro
 it; the purge takes a root with every root nested below it in one statement because the parent and mount keys have no
 cascade. `trash_root`/`restore_root` called directly on a nested root answer 409 `conflict`. A rename that reaches a
 nested root's name through the nested root never fails on the parent's namespace: if the name is taken among the
-mount's siblings, the mount node takes the first free keep-both name while the root and its node take the requested
-name. A restored version after a split lands in the nested root; there is no pending-restore busy state.
+mount's siblings, the mount node takes the first free plain keep-both name (` (2)`, ` (3)`, … before the
+extension) while the root and its node take the requested name. A restored version after a split lands in the nested root; there is no pending-restore busy state.
 
 **Embeds and groups.** A note's invitations to one person form a group (`vault_shares.group_id`) and the recipient sees
 one invitation, accepted or declined atomically. The note's embedded Akashic files in roots with the same owner
 where the sharer is manager or better become *companions*: file roots split from the embeds and linked to the note's
-root (`companions`). Recipient collision rules: an owner recipient makes the call a no-op; a waiting invitation on the
+root (`companions`). A file's companion link is first-wins: a file
+embedded in two shared notes keeps the first note as its lead. A group answer covers the members whose roots are
+visible; a member whose root is trashed stays waiting and comes back with its trash batch. An invitation under a
+trashed ancestor is not listed or answerable. Recipient collision rules: an owner recipient makes the call a no-op; a waiting invitation on the
 lead has companions join its group; an active direct grant on the lead grants companions directly at the lead's role;
 otherwise a new group; companions the person already holds at that role or higher, or has waiting, are skipped. The
 recipient places a group flat in one local folder `Shared with me/{owner} · {note basename}/`, so bare-name embeds
 (Obsidian's default shortest-path links) resolve; whether path-style embeds resolve is a device row, not an
 assumption. Embeds added later are offered as *Also share {n} new files it uses* and granted to current people only.
+
+**Share entry points.** The file menu and the panel share the clicked or open item; owner ruling 2026-12-11: the
+note header's Share shares only that note (the note as an item of the root holding it, or the top of its own file
+root), titled with its basename, with the files it embeds offered.
 
 **Explorer.** Invitations also appear under `Shared with me` in the explorer as `{owner} · {name}` with Accept and
 Decline, with an `{n} new` badge, and as a phone card under 600 px. Inherited People rows show a lock icon labelled

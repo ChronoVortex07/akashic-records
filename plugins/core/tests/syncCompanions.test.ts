@@ -229,6 +229,20 @@ describe('recipient group folder', () => {
     expect(fx.api.acceptInvitation).toHaveBeenCalledOnce();
   });
 
+  it('a companion whose parent is held is mounted, not placed in the group folder', async () => {
+    const mountedImage: RootInfo = { ...info(NEW_IMG, 'b.png'), parent: { rootId: FOLDER, mountNodeId: 'node:Notes/b.png' } };
+    const fx = actions({
+      invitation: { id: INVITE, vaultId: LEAD, vaultName: 'Plan.md', fromName: 'Alex', role: 'editor', createdAt: '',
+        companions: [{ rootId: NEW_IMG, name: 'b.png', kind: 'file' }, { rootId: DOC, name: 'c.pdf', kind: 'file' }] },
+      roots: [info(LEAD, 'Plan.md'), mountedImage, info(DOC, 'c.pdf')],
+    });
+    const accepted = await fx.actions.acceptInvitation(INVITE);
+    expect(fx.engine.mountRoot).toHaveBeenCalledExactlyOnceWith(mountedImage);
+    expect(accepted.path).toBe('Shared with me/Alex · Plan/Plan.md');
+    expect(fx.placed).toEqual(['Shared with me/Alex · Plan/Plan.md', 'Shared with me/Alex · Plan/c.pdf']);
+    expect(fx.api.putPlacement.mock.calls.map(([rootId]) => rootId)).toEqual([LEAD, DOC]);
+  });
+
   it('group folder keeps both when the folder name is taken', async () => {
     const fx = actions({
       invitation: { id: INVITE, vaultId: LEAD, vaultName: 'Plan.md', fromName: 'Alex', role: 'editor', createdAt: '',
@@ -311,13 +325,14 @@ function actions(options: { invitation?: unknown; roots?: RootInfo[]; taken?: st
     placementAvailable: vi.fn(async (path: string) => !taken.has(path) && !placed.includes(path)),
     nodeIdForPath: vi.fn(async (path: string) => `node:${path}`),
     startRoot: vi.fn(async (record: RootRecord) => { placed.push(record.path); }),
+    mountRoot: vi.fn(async (_root: RootInfo) => undefined),
   };
   const api = {
     acceptInvitation: vi.fn(async () => ({ vault: { id: LEAD, name: 'Plan.md', role: 'editor', ownerName: 'Alex' } })),
     myInvitations: vi.fn(async () => ({ invitations: [options.invitation ?? {
       id: INVITE, vaultId: LEAD, vaultName: 'Plan.md', fromName: 'Alex', role: 'editor', createdAt: '', companions: [] }] })),
     listRoots: vi.fn(async () => options.roots ?? []),
-    putPlacement: vi.fn(async () => undefined),
+    putPlacement: vi.fn(async (_rootId: string, _path: string) => undefined),
     splitRoot: vi.fn(async (_root: string, _node: string, newRootId: string): Promise<RootInfo> =>
       info(newRootId, 'split')),
     invite: vi.fn(async () => ({}) as never),

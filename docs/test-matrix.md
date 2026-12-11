@@ -5,6 +5,34 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a final fix wave (2026-12-11): a `root.mounted` row whose mount has left the root (deleted, or moved
+into a newer nested root) is served and parsed with `node: null`; a group invitation stays answerable when a
+companion root is trashed; invitations honour the client revision and the trashed chain; companion links are
+first-wins; the mount's keep-both name on a rename collision is ` (2)`, ` (3)`, …; Share reads a note's embeds from
+every entry point, and (owner ruling 2026-12-11) the note header's Share shares only that note; accepting an
+invitation to a nested root of a held root mounts it; losing a parent re-places each surviving nested root on its
+own, restoring a mount folder deleted with the parent top and binding a not-yet-adopted root fresh. Rows marked
+"pre-fix code" are the RED runs of the new regressions; the others were killed and restored.
+The full gate passed (`2892-scripts-check-sh.log`): backend **2,471**, plugin **1,941** with **64 skipped**, and live
+e2e with nesting at **9/9**. The build is 713,407 B.
+
+| 3R-2a final fix wave mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Parser refuses a null-node `root.mounted` (pre-fix code) | `accepts FeedEvent--root-mounted-null-node.json`; `accepts root.mounted with a null node once the mount has left the root` | 2 failed; `root.mounted requires a mount node` (`2868-scripts-plugin-sh-filter-akashic-records.log`) |
+| A group answer counts trashed members (pre-fix code) | `test_a_trashed_companion_leaves_the_group_answerable` (accept, decline) | 2 failed; `NotVisible` at the member count (`2864-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Invitation listing ignores the client revision | `test_old_clients_do_not_list_invitations_to_nested_roots`, `…_on_the_route` | 2 failed (`2888-scripts-test-backend-sh-tests-test-sync-.log`) |
+| The invitations route does not pass the client revision | `test_old_clients_do_not_list_invitations_to_nested_roots_on_the_route` | 1 failed (`2886-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Invitation listing ignores a trashed ancestor | `test_an_invitation_under_a_trashed_ancestor_is_hidden_until_restored` | 1 failed (`2887-scripts-test-backend-sh-tests-test-sync-.log`) |
+| A later lead overwrites a companion link (pre-fix code) | `test_a_companion_keeps_its_first_lead` | 1 failed; lead moved to the second note (`2864-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Share gates embeds on the title instead of the vault path (pre-fix code) | `menu Share on a note in a folder offers the files it embeds`; `panel Share on the open note offers the files it embeds` | 2 failed; no embeds row (`2869-scripts-plugin-sh-filter-akashic-records.log`) |
+| A note file root's Share is titled with its extension | `explorer Share on a note file root is titled with its basename` | 1 failed (`2889-scripts-plugin-sh-filter-akashic-records.log`) |
+| The note header shares the whole root (pre-fix code) | `note header Share on a note … shares only that note` (3 cases); `phone actions invoke callbacks only for the current Share context`; `note header shows people and Share` | 5 failed (`2875-scripts-plugin-sh-filter-akashic-records.log`, `2876-scripts-plugin-sh-filter-akashic-records.log`) |
+| Accept places a nested root of a held root standalone (pre-fix code) | `accepting an invitation to a nested root of a held root mounts it` (held, waiting for adoption); `a companion whose parent is held is mounted, not placed in the group folder`; `accepting an invitation to a mounted nested root keeps it at its mount` | 4 failed; the real engine threw `Root placement is occupied` (`2871-…`, `2873-scripts-plugin-sh-filter-akashic-records.log`) |
+| Parent loss renames a missing mount folder and keeps `adoptionNeeded` (pre-fix code) | `Leave after deleting a parent top whose mount folder is gone …`; `a survivor that fails to come back …`; `a restart after leaving a deleted parent top …`; `a survivor whose adoption is pending binds fresh …` | 4 failed; `Vault path does not exist: A/Shared`, parent record kept, `adoptionNeeded` kept (`2878-scripts-plugin-sh-filter-akashic-records.log`) |
+| One survivor's failure aborts the parent's loss | `a survivor that fails to come back never keeps the parent from finishing its loss` | 1 failed (`2889-scripts-plugin-sh-filter-akashic-records.log`) |
+| `invalid_response` drops the split intent (pre-fix code) | `a split whose answer could not be read keeps its intent for the retry` | 1 failed; a fresh intent (`2880-scripts-plugin-sh-filter-akashic-records.log`) |
+| A refused-delete restore that throws schedules no retry (pre-fix code) | `a refused delete whose restore fails stays queued and is retried` | 1 failed; no retry timer (`2882-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a Task 12 defect fixes (2026-12-10): adoption takes the
 parent's binding as the engine resolves it, so it works when the parent was
 started from its registry record with no binding stored (D1). A mounted

@@ -320,6 +320,17 @@ def test_invitation_openapi_requires_companions() -> None:
     assert "companions" in invitation["required"]
 
 
+@pytest.mark.parametrize("action", ["trash", "restore"])
+def test_root_trash_and_restore_openapi_declare_the_nested_root_conflict(action: str) -> None:
+    settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
+    document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()
+    responses = document["paths"][f"/v2/roots/{{root_id}}/{action}"]["post"]["responses"]
+    assert "409" in responses
+    assert responses["409"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ErrorEnvelope",
+    }
+
+
 def test_split_openapi_declares_conflict_error_envelope() -> None:
     settings = Settings(tokens_file=Path("/nonexistent/tokens.json"))
     document = build_fastapi(settings, TokenStore(settings.tokens_file)).openapi()

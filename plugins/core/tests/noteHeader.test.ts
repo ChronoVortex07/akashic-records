@@ -166,7 +166,7 @@ describe('Akashic note header', () => {
 
     share!.click();
     stateAction!.click();
-    expect(actions.share).toHaveBeenCalledExactlyOnceWith(ROOT, 7);
+    expect(actions.share).toHaveBeenCalledExactlyOnceWith(ROOT, 'Physics/Lecture 2.md', 7);
     expect(actions.openPanel).toHaveBeenCalledOnce();
 
     view.file = { path: 'Local.md' } as never;
@@ -205,7 +205,7 @@ describe('Akashic note header', () => {
     expect(group?.textContent).toContain('Synced');
     expect(group?.textContent).toContain('Share');
     group?.querySelector<HTMLButtonElement>('.akashic-note-header-share')?.click();
-    expect(actions.share).toHaveBeenCalledExactlyOnceWith(ROOT, 7);
+    expect(actions.share).toHaveBeenCalledExactlyOnceWith(ROOT, 'Physics/Lecture 2.md', 7);
 
     header.stop();
     expect(containerEl.querySelector('.akashic-note-header')).toBeNull();

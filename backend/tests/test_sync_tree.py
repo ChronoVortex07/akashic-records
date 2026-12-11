@@ -191,7 +191,7 @@ def test_nested_file_rename_collision_does_not_abort_tree_batch(split_case, rena
         NOTE_ID: "taken.md", hex_id(753): "unrelated.md",
     }
     assert c.rows("SELECT name FROM vaults WHERE id = ?", (N,)) == [("taken.md",)]
-    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("taken (restored).md",)]
+    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("taken (2).md",)]
     events = c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events
     assert [(e.kind, e.node_id) for e in events] == [("node.upsert", mount)]
 

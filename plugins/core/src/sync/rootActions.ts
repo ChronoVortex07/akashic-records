@@ -25,6 +25,8 @@ export interface RootActionEngine {
     onProgress: (progress: BindingProgress) => void,
   ): Promise<InitialBindResult>;
   startRoot(record: RootRecord): Promise<void>;
+  /** Mounts a nested root of a held root at its mount node (C10). */
+  mountRoot(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
   rollbackRootSetup(rootId: string): Promise<void>;
   placeholderCount(rootId: string): number;
@@ -85,7 +87,10 @@ export class SplitBusyError extends SyncApiError {
   }
 }
 
-const TRANSIENT_SPLIT_FAILURES: ReadonlySet<string> = new Set(['split_busy', 'network', 'unavailable', 'rate_limited']);
+/** Failures after which the split may have reached the server; `invalid_response` is an applied split we could not read. */
+const TRANSIENT_SPLIT_FAILURES: ReadonlySet<string> = new Set([
+  'split_busy', 'network', 'unavailable', 'rate_limited', 'invalid_response',
+]);
 
 /** C8: a busy split is retried after 1, 2, 4, 8… s until this much time has passed. */
 const SPLIT_BUSY_CAP_MS = 120_000;
@@ -435,22 +440,38 @@ export class RootActions {
       claim.checkActive();
       const info = roots.find((root) => root.id === vault.id);
       if (info === undefined) throw new Error('Accepted root is not visible to this account');
-      // A group lands flat in one folder; a single share lands directly under Shared with me.
       const companions = invitation.companions
         .map(({ rootId }) => roots.find((root) => root.id === rootId))
         .filter((root): root is RootInfo => root !== undefined);
-      const folder = companions.length === 0 ? null : await this.groupFolder(info, companions, () => claim.checkActive());
-      const preferred = folder === null ? `Shared with me/${info.ownerName} · ${info.name}` : `${folder}/${info.name}`;
-      const path = await selectPlacement(this.engine, preferred, preferred, info.id, () => claim.checkActive());
-      claim.checkActive();
-      await this.api.putPlacement(info.id, path);
-      claim.checkActive();
-      const record = this.engine.createRootRecord(info, path);
-      await this.engine.startRoot(record);
-      claim.checkActive();
+      // C10: a nested root whose parent is held here is mounted at its mount node, never placed. Mounting also
+      // keeps a record that is still waiting for adoption.
+      const mounted = (root: RootInfo): boolean =>
+        root.parent !== null && this.engine.rootRecord(root.parent.rootId) !== null;
+      for (const root of [info, ...companions]) {
+        if (!mounted(root)) continue;
+        await this.engine.mountRoot(root);
+        claim.checkActive();
+      }
+      // A group lands flat in one folder; a single share lands directly under Shared with me.
+      const loose = companions.filter((root) => !mounted(root));
+      const placed = [...(mounted(info) ? [] : [info]), ...loose];
+      const folder = loose.length === 0 ? null : await this.groupFolder(info, placed, () => claim.checkActive());
+      // A mounted lead answers with the engine's record; until its mount is discovered, with the accepted root.
+      let record = this.engine.rootRecord(info.id) ?? this.engine.createRootRecord(info, '');
+      const used = new Set<string>();
+      if (!mounted(info)) {
+        const preferred = folder === null ? `Shared with me/${info.ownerName} · ${info.name}` : `${folder}/${info.name}`;
+        const path = await selectPlacement(this.engine, preferred, preferred, info.id, () => claim.checkActive());
+        claim.checkActive();
+        await this.api.putPlacement(info.id, path);
+        claim.checkActive();
+        record = this.engine.createRootRecord(info, path);
+        await this.engine.startRoot(record);
+        claim.checkActive();
+        used.add(pathKey(path));
+      }
       if (folder !== null) {
-        const used = new Set([pathKey(path)]);
-        for (const companion of companions) {
+        for (const companion of loose) {
           const place = await this.groupPlacement(`${folder}/${companion.name}`, companion.id, used, () => claim.checkActive());
           used.add(pathKey(place));
           await this.api.putPlacement(companion.id, place);
@@ -464,13 +485,13 @@ export class RootActions {
     } catch (error) { for (const held of claims) held.cancel(); throw error; }
   }
 
-  /** The first `Shared with me/{owner} · {note}` folder (keep-both on collision) where every group file fits. */
-  private async groupFolder(lead: RootInfo, companions: readonly RootInfo[], check: () => void): Promise<string> {
+  /** The first `Shared with me/{owner} · {note}` folder (keep-both on collision) where every placed group file fits. */
+  private async groupFolder(lead: RootInfo, placed: readonly RootInfo[], check: () => void): Promise<string> {
     const base = `Shared with me/${groupFolderName(lead.ownerName, noteBasename(lead.name))}`;
     for (let ordinal = 1; ; ordinal++) {
       const folder = ordinal === 1 ? base : `${base} (${ordinal})`;
       let free = true;
-      for (const root of [lead, ...companions]) {
+      for (const root of placed) {
         free = await this.engine.placementAvailable(`${folder}/${root.name}`, root.id);
         check();
         if (!free) break;

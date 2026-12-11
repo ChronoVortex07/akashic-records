@@ -31,6 +31,7 @@ INVITATION_TTL = timedelta(days=30)
 
 # Both listing and answering use the same primary-email and active-account gate.
 _INVITATIONS = """SELECT s.*, v.name AS vault_name, v.kind AS vault_kind,
+                         v.parent_root_id AS vault_parent_root_id,
                          owner.display_name AS owner_name,
                          inviter.display_name AS from_name
                   FROM vault_shares AS s
@@ -41,6 +42,19 @@ _INVITATIONS = """SELECT s.*, v.name AS vault_name, v.kind AS vault_kind,
                   WHERE recipient.id = ? AND recipient.status = 'active'
                     AND v.deleted_at IS NULL
                     AND s.status = 'waiting' AND s.expires_at > ?"""
+# The same visibility without the recipient join: the members a group answer must cover.
+_GROUP_MEMBERS = """SELECT s.vault_id
+                    FROM vault_shares AS s
+                    JOIN vaults AS v ON v.id = s.vault_id
+                    JOIN users AS owner ON owner.id = v.owner_id
+                    JOIN users AS inviter ON inviter.id = s.invited_by
+                    WHERE s.group_id = ? AND v.deleted_at IS NULL
+                      AND s.status = 'waiting' AND s.expires_at > ?"""
+
+
+def _chain_live(conn: sqlite3.Connection, vault_id: str) -> bool:
+    """A trashed ancestor hides an invitation exactly as a trashed root does."""
+    return all(row["deleted_at"] is None for row in policy.root_chain(conn, vault_id))
 
 
 def _inherited_role(conn: sqlite3.Connection, vault_id: str, user_id: str) -> VaultRole | None:
@@ -144,9 +158,7 @@ class ShareService:
             conn.execute(
                 """INSERT INTO companions(root_id, lead_root_id, created_at)
                    VALUES (?, ?, ?)
-                   ON CONFLICT(root_id) DO UPDATE SET
-                       lead_root_id = excluded.lead_root_id,
-                       created_at = excluded.created_at""",
+                   ON CONFLICT(root_id) DO NOTHING""",
                 (root["id"], lead_root_id, now),
             )
 
@@ -661,12 +673,18 @@ class ShareService:
                 invitations = [PendingInvitation(r["id"], r["email"], VaultRole(r["role"]), r["status"], r["created_at"]) for r in rows]
             return PeopleView(people, invitations)
 
-    def my_invitations(self, user_id: str) -> list[Invitation]:
+    def my_invitations(self, user_id: str, client_revision: int = 7) -> list[Invitation]:
         with self._db.connect() as conn:
-            rows = conn.execute(
-                _INVITATIONS + " ORDER BY s.created_at, s.id",
-                (user_id, format_utc(self._clock.now())),
-            ).fetchall()
+            conn.execute("BEGIN")
+            rows = [
+                row for row in conn.execute(
+                    _INVITATIONS + " ORDER BY s.created_at, s.id",
+                    (user_id, format_utc(self._clock.now())),
+                ).fetchall()
+                # Revision 6 and below never sees a nested root (C7).
+                if (client_revision >= 7 or row["vault_parent_root_id"] is None)
+                and _chain_live(conn, row["vault_id"])
+            ]
             by_group: dict[str, list[sqlite3.Row]] = {}
             for row in rows:
                 if row["group_id"] is not None:
@@ -709,24 +727,28 @@ class ShareService:
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(_INVITATIONS + " AND s.id = ?", (user_id, now, invitation_id)).fetchone()
-            if row is None:
+            if row is None or not _chain_live(conn, row["vault_id"]):
                 raise NotVisible()
             if row["group_id"] is None:
                 rows = [row]
                 lead = row
             else:
-                rows = conn.execute(
-                    _INVITATIONS
-                    + " AND s.group_id = ? ORDER BY CASE WHEN s.id = ? THEN 0 ELSE 1 END, s.vault_id",
-                    (user_id, now, row["group_id"], row["group_id"]),
-                ).fetchall()
-                count = conn.execute(
-                    """SELECT count(*) FROM vault_shares
-                       WHERE group_id = ? AND status = 'waiting'
-                         AND expires_at > ?""",
-                    (row["group_id"], now),
-                ).fetchone()[0]
-                if len(rows) != count:
+                rows = [
+                    member for member in conn.execute(
+                        _INVITATIONS
+                        + " AND s.group_id = ? ORDER BY CASE WHEN s.id = ? THEN 0 ELSE 1 END, s.vault_id",
+                        (user_id, now, row["group_id"], row["group_id"]),
+                    ).fetchall()
+                    if _chain_live(conn, member["vault_id"])
+                ]
+                # A trashed member stays waiting and comes back with its trash batch.
+                members = [
+                    member for member in conn.execute(
+                        _GROUP_MEMBERS, (row["group_id"], now),
+                    ).fetchall()
+                    if _chain_live(conn, member["vault_id"])
+                ]
+                if len(rows) != len(members):
                     raise NotVisible()
                 lead = next(
                     (member for member in rows if member["id"] == row["group_id"]),

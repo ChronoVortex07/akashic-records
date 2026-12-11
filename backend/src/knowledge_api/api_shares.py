@@ -56,7 +56,7 @@ def build_shares_router(settings: Settings, require_api_version: Callable[[Reque
 
     authenticated = [Depends(device_session), Depends(require_api_version), Depends(require_sync_enabled)]
 
-    def call(request: Request, method: str, *args: str, mutation: bool = True) -> Any:
+    def call(request: Request, method: str, *args: Any, mutation: bool = True) -> Any:
         service = request.app.state.share_service
         principal = (request.state.user.id, request.state.device_session.id) if mutation else (request.state.user.id,)
         try:
@@ -114,7 +114,8 @@ def build_shares_router(settings: Settings, require_api_version: Callable[[Reque
     @router.get("/invitations", response_model=InvitationsResponse, dependencies=authenticated)
     def my_invitations(request: Request) -> InvitationsResponse:
         return InvitationsResponse(invitations=[
-            Invitation(**asdict(item)) for item in call(request, "my_invitations", mutation=False)
+            Invitation(**asdict(item))
+            for item in call(request, "my_invitations", request.state.client_revision, mutation=False)
         ])
 
     @router.post("/invitations/{id}/accept", response_model=AcceptInvitationResponse, dependencies=authenticated)

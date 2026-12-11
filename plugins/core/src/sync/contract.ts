@@ -841,10 +841,8 @@ export function parseFeedEvent(value: unknown): Parsed<FeedEvent> {
   }
   const node = value.kind === 'note.content' && value.node === undefined ? null : value.node;
   if (node !== null && !isObj(node)) return fail('feed event: missing or malformed fields');
-  if (node === null) {
-    if (value.kind === 'root.mounted') return fail('feed event: root.mounted requires a mount node');
-    return { ok: true, value: { seq: value.seq, kind: value.kind, node_id: value.node_id, node: null } };
-  }
+  // A root.mounted row renders its node live: null once the mount was deleted or moved into a newer nested root.
+  if (node === null) return { ok: true, value: { seq: value.seq, kind: value.kind, node_id: value.node_id, node: null } };
   const parsedNode = parseNodeView(node);
   if (parsedNode.ok && value.kind === 'root.mounted' && parsedNode.value.mount === null) {
     return fail('feed event: root.mounted requires a mount node');

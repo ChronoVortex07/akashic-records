@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import pytest
 
+from knowledge_api.schemas import FeedPage
 from knowledge_api.sync.models import TreeOp
 from tests.conftest import make_share
 from tests.test_api_sync import (
@@ -206,6 +207,30 @@ def test_split_of_a_folder_holding_a_nested_root_reparents_it(split_case, direct
         assert N not in {root.id for root in roots}
     assert set(c.rows("SELECT user_id, root_id, kind FROM account_feed_events")) == expected
     assert c.rows("SELECT * FROM kick_outbox ORDER BY id") == before
+
+
+@pytest.mark.parametrize("later", ["delete_mount", "split_ancestor"])
+def test_root_mounted_serves_a_null_node_once_the_mount_leaves_the_root(split_case, later):
+    # A device whose cursor sits before the split reads the event after the mount left R.
+    c = split_case
+    cursor = c.app.tree_service.get_tree(c.base.owner_id, VAULT_ID).seq
+    if later == "delete_mount":
+        assert c.split().status_code == 200
+        assert c.op("delete", X).status == "ok"
+        expected = [("root.mounted", X, None), ("node.removed", X, None)]
+    else:
+        assert c.split(node=SUB, new=N2, intent=secrets.token_hex(16)).status_code == 200
+        assert c.split().status_code == 200
+        expected = [("root.mounted", SUB, None), ("root.mounted", X, N)]
+    response = c.base.client.get(f"/v2/vaults/{VAULT_ID}/feed?after={cursor}", headers=c.headers)
+    assert response.status_code == 200, response.text
+    page = response.json()
+    FeedPage.model_validate(page, strict=True)
+    assert [
+        (e["kind"], e["node_id"], None if e["node"] is None else e["node"]["mount"]["root_id"])
+        for e in page["events"]
+    ] == expected
+    assert page["events"][0]["node"] is None
 
 
 @pytest.mark.parametrize("reparent", [False, True])

@@ -414,24 +414,46 @@ export class SyncEngine {
     // Only a successful authenticated listing can decide which nested grants survive.
     if (this.api.listRoots === undefined) throw new Error('Root listing is unavailable');
     const visible = new Map((await this.api.listRoots()).map((root) => [root.id, root]));
+    // Each child on its own: one child's failure never keeps the parent from finishing its cleanup.
     for (const child of children) {
-      const surviving = visible.get(child.rootId);
-      if (surviving !== undefined) {
+      try {
+        const surviving = visible.get(child.rootId);
+        if (surviving === undefined) {
+          await this.stopRootNow(child.rootId, 'removed');
+          continue;
+        }
+        let restore = false;
         await this.queuePlacement(async () => {
           const preferred = `Shared with me/${surviving.ownerName} · ${surviving.name}`;
           const path = await selectPlacement(this, preferred, preferred, child.rootId);
-          this.receipts.record(child.path, path);
-          await this.adapter.rename(child.path, path);
+          if (child.adoptionNeeded === true) {
+            // Not handed over yet: the subtree stays the parent's (its rescue runs on it) and the survivor binds
+            // fresh at its new placement from the complete server copy.
+            const store = await this.openStore(child.storeName);
+            try { await store.clear(); } finally { store.close(); }
+            await this.registry.completeAdoption(child.rootId);
+          } else if (await this.adapter.stat(child.path) !== null) {
+            this.receipts.record(child.path, path);
+            await this.adapter.rename(child.path, path);
+          } else {
+            // The mount folder went with a deleted parent top; its deletes were never sent, so the tracked copy
+            // comes back at the new placement.
+            restore = true;
+          }
           const updated = { ...child, path, name: surviving.name, role: surviving.role, ownerName: surviving.ownerName };
           delete updated.mount;
+          delete updated.adoptionNeeded;
           await this.updateRootRecord(updated);
         });
         const updated = this.records.get(child.rootId)!;
-        if (!updated.adoptionNeeded && !this.held.has(child.rootId)) await this.startRoot(updated);
+        if (!this.held.has(child.rootId)) await this.startRoot(updated);
+        if (restore) {
+          const folder = updated.kind === 'folder' ? updated.path : parentPath(updated.path);
+          if (folder !== '') await this.adapter.createFolder(folder);
+          await this.runtime(child.rootId)?.restoreDeletedRoot((error) => this.recordHostError(error));
+        }
         if (child.role !== surviving.role) await this.runtime(child.rootId)?.checkAccess('feed');
-      } else {
-        await this.stopRootNow(child.rootId, 'removed');
-      }
+      } catch (error: unknown) { this.recordHostError(error); }
     }
     // A mounted root is reached through its parent: while the parent is visible its loss is a delete in the
     // parent's tree, and a lost parent announces for both. Only a standalone root announces its own loss.

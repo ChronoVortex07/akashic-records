@@ -844,6 +844,45 @@ describe('TreeSync local operation queue', () => {
     expect(await store.queued()).toEqual([]);
   });
 
+  it('a refused delete whose restore fails stays queued and is retried', async () => {
+    const timers: Array<() => void> = [];
+    vi.stubGlobal('window', {
+      setTimeout: (callback: () => void) => { timers.push(callback); return timers.length; },
+      clearTimeout: () => undefined,
+    });
+    const store = await makeStore();
+    await store.mutate({
+      putNodes: [localNode({ id: FOLDER_ID, name: 'Shared', path: 'Shared', kind: 'folder' })],
+      enqueueOps: [{ op_id: 'adadadadadadadadadadadadadadadad', type: 'delete', node_id: FOLDER_ID, expected_revision: 1 }],
+    });
+    const api: TreeApi = {
+      getTree: vi.fn(async () => ({ seq: 0, nodes: [view({ id: FOLDER_ID, name: 'Shared', kind: 'folder' })] })),
+      applyOps: vi.fn(async (_vaultId: string, ops: TreeOp[]) => ({
+        results: ops.map((op) => ({ op_id: op.op_id, status: 'nested_root' as const, node: null })),
+      })),
+    };
+    let failures = 1;
+    const host = {
+      onMounted: vi.fn(async () => undefined),
+      prepareNestedDeleteUndo: vi.fn(async () => { if (failures-- > 0) throw new Error('disk busy'); }),
+    };
+    const tree = new TreeSync({ api, store, adapter: new MemoryVault(), vaultId: VAULT_ID, deviceName: 'Phone',
+      docs: new RecordingDocs(), files: new RecordingFiles(), maxFileBytes: () => 268_435_456, host });
+
+    try {
+      await expect(tree.flush()).rejects.toThrow('disk busy');
+      expect((await store.queued()).map(({ op_id }) => op_id)).toEqual(['adadadadadadadadadadadadadadadad']);
+      expect(timers).toHaveLength(1);
+
+      timers[0]!();
+      await vi.waitFor(async () => expect(await store.queued()).toEqual([]));
+      expect(api.applyOps).toHaveBeenCalledTimes(2);
+      expect(host.prepareNestedDeleteUndo).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.stubGlobal('window', { setTimeout, clearTimeout });
+    }
+  });
+
   it('sends at most 100 persisted operations per request and preserves order', async () => {
     const store = await makeStore();
     for (let index = 0; index < 101; index++) {

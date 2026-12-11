@@ -41,7 +41,7 @@ def test_nested_only_manager_rename_conceals_parent_name_collisions(split_case, 
     assert response.status_code == 200
     mount = response.json()["parent"]["mount_node_id"]
     parent = X if file else None
-    for index, name in enumerate(("taken.md", "taken (restored).md", "TAKEN (restored 2).md")):
+    for index, name in enumerate(("taken.md", "taken (2).md", "TAKEN (3).md")):
         assert c.op("create", f"{760 + index:032x}", parent_id=parent, name=name, kind="note").status == "ok"
     make_share(c.app.database, N, c.base.other_id, "manager")
     headers = {**_auth(c.base.other_token), "X-Akashic-Client-Revision": "7"}
@@ -54,11 +54,11 @@ def test_nested_only_manager_rename_conceals_parent_name_collisions(split_case, 
     assert taken.json()["parent"] is None
     assert taken.json()["name"] == "taken.md"
     assert c.rows("SELECT name FROM vaults WHERE id = ?", (N,)) == [("taken.md",)]
-    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("taken (restored 3).md",)]
+    assert c.rows("SELECT name FROM nodes WHERE id = ?", (mount,)) == [("taken (4).md",)]
     if file:
         assert c.rows("SELECT name FROM nodes WHERE id = ?", (NOTE_ID,)) == [("taken.md",)]
     events = c.app.tree_service.feed(c.base.owner_id, VAULT_ID, cursor).events
-    assert [(e.kind, e.node_id, e.node.name) for e in events] == [("node.upsert", mount, "taken (restored 3).md")]
+    assert [(e.kind, e.node_id, e.node.name) for e in events] == [("node.upsert", mount, "taken (4).md")]
 
     # Repeating the requested name must reuse the mount's free keep-both name.
     repeat = c.base.client.patch(f"/v2/roots/{N}", headers=headers, json={"name": "taken.md"})

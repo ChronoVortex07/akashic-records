@@ -780,9 +780,15 @@ export class TreeSync {
         const node = this.localNodes.get(id);
         return node?.mount == null ? [] : [node];
       }).sort((left, right) => order(left) < order(right) ? -1 : 1);
-      await this.host?.prepareNestedDeleteUndo?.(operation.originPath ?? local.path);
-      await this.roleGate?.restoreDeletedSubtree(local, mounts);
-      await this.host?.restoreMountedDelete?.(mounts.map((node) => node.mount!.rootId));
+      try {
+        await this.host?.prepareNestedDeleteUndo?.(operation.originPath ?? local.path);
+        await this.roleGate?.restoreDeletedSubtree(local, mounts);
+        await this.host?.restoreMountedDelete?.(mounts.map((node) => node.mount!.rootId));
+      } catch (error) {
+        // The refused op stays queued; the retry replays the refusal and its restore.
+        this.scheduleRetry();
+        throw error;
+      }
       await this.store.mutate({ dequeueOpIds: [operation.op_id] });
       // Dequeued first: a refused op is never handled twice, so it is announced at most once.
       this.roleGate?.refusedDelete(mounts[0]?.name ?? local.name);

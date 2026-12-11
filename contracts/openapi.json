@@ -6589,6 +6589,16 @@
             },
             "description": "Resource not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "conflict: a nested root is restored through its mount"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -6845,6 +6855,16 @@
               }
             },
             "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "conflict: a nested root is trashed through its mount"
           },
           "413": {
             "content": {

@@ -20,7 +20,9 @@ import { NetworkError } from './client/transport';
 import { SyncApi, SyncApiError } from './sync/api';
 import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
-import { embeddedCompanions, markShared, type CompanionCandidate, type CompanionSource } from './sync/companions';
+import {
+  embeddedCompanions, markShared, noteBasename, type CompanionCandidate, type CompanionSource,
+} from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
 import type { Invitation, ShareRole, VaultInfo } from './sync/contract';
@@ -276,7 +278,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.explorer.start();
     this.noteHeader = new NoteHeader(this.app.workspace, workspaceDocument, this.uiState, {
       openPanel: () => { void this.activateView(); },
-      share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
+      share: (rootId, path, generation) => this.openShareNote(rootId, path, generation),
     }, Platform.isPhone);
     this.noteHeader.start();
     this.register(() => {
@@ -621,7 +623,25 @@ export default class AkashicRecordsPlugin extends Plugin {
     const binding = this.syncBinding?.vaultId === rootId ? this.syncBinding : null;
     const name = record?.name ?? binding?.vaultName;
     if (name === undefined) return;
-    this.openShareTarget({ rootId, rel: '', name, kind: record?.kind ?? 'folder' }, generation);
+    // A note that is its own file root is titled like any note: without `.md`.
+    const title = record?.kind === 'file' && name.toLowerCase().endsWith('.md') ? noteBasename(name) : name;
+    this.openShareTarget({ rootId, rel: '', name: title, kind: record?.kind ?? 'folder' }, generation);
+  }
+
+  /**
+   * The note header shares only its note (owner ruling 2026-12-11): the note as an item of the root holding it
+   * (the deepest, so a mounted nested root's own), or the top of a file root that is the note itself.
+   */
+  openShareNote(rootId: string, path: string, generation = this.syncGeneration): void {
+    const record = this.syncEngineGeneration === generation ? this.syncEngine?.rootRecord(rootId) ?? null : null;
+    if (record === null) return;
+    const rel = nameKey(path) === nameKey(record.path) ? ''
+      : record.path === '' ? path
+        : nameKey(path).startsWith(`${nameKey(record.path)}/`) ? path.slice(record.path.length + 1) : null;
+    if (rel === null) return;
+    const base = path.slice(path.lastIndexOf('/') + 1);
+    const name = base.toLowerCase().endsWith('.md') ? noteBasename(base) : base;
+    this.openShareTarget({ rootId, rel, name, kind: rel === '' ? record.kind : 'file' }, generation);
   }
 
   openShareTarget(target: ShareTarget, generation = this.syncGeneration): void {
@@ -670,10 +690,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     const none: CompanionSource = { list: async () => [], grant: async () => undefined };
     const engine = this.syncEngineGeneration === generation ? this.syncEngine : null;
     const record = engine?.rootRecord(target.rootId) ?? null;
-    if (engine === null || record === null || target.kind !== 'file' || !target.name.toLowerCase().endsWith('.md')) {
-      return none;
-    }
+    if (engine === null || record === null || target.kind !== 'file') return none;
     const path = target.rel === '' ? record.path : record.path === '' ? target.rel : `${record.path}/${target.rel}`;
+    // The Share title drops `.md`, so only the item's vault path says whether it is a note.
+    if (!path.toLowerCase().endsWith('.md')) return none;
     return {
       list: async () => {
         const note = this.app.vault.getAbstractFileByPath(path);

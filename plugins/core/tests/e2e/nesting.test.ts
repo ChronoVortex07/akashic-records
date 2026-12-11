@@ -248,7 +248,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
   it('typing on B across the split lands in the nested root', async () => {
     const path = `${OUTER}/${TYPING}/${TYPED_NOTE}`;
     const noteId = await nodeIdIn(outerId, `${TYPING}/${TYPED_NOTE}`);
-    const dom = installDom();
+    const { dom, restore: restoreDom } = installDom();
     const { EditorState } = await import('@codemirror/state');
     const { EditorView } = await import('@codemirror/view');
     const { syncEditorExtension } = await import('../../src/sync/editor');
@@ -304,10 +304,12 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     } finally {
       view.destroy();
       await dom.happyDOM.close();
+      restoreDom();
     }
   }, TEST_TIMEOUT);
 
   it('a rename queued on B at the split lands once', async () => {
+    expect(Reflect.get(globalThis, 'document')).toBe(NODE_DOCUMENT);
     const oldPath = `${OUTER}/${RENAMING}/${OLD_NOTE}`;
     const newPath = `${OUTER}/${RENAMING}/${RENAMED_NOTE}`;
     const noteId = await nodeIdIn(outerId, `${RENAMING}/${OLD_NOTE}`);
@@ -967,9 +969,24 @@ function revisionApi(auth: SignedInDevice, revision: number): SyncApi {
   return new SyncApi(transport, auth.sessions, URL_!, 5_000);
 }
 
-/** A happy-dom document for the one real CodeMirror editor; network globals stay Node's. */
-function installDom(): Window {
+const DOM_GLOBALS = ['document', 'MutationObserver', 'innerHeight', 'innerWidth', 'requestAnimationFrame',
+  'cancelAnimationFrame', 'getComputedStyle', 'getSelection'] as const;
+/** What the suite's other scenarios run against: Node's globals, never a closed happy-dom window. */
+const NODE_DOCUMENT: unknown = Reflect.get(globalThis, 'document');
+
+/**
+ * A happy-dom document for the one real CodeMirror editor; network globals stay Node's. `restore` puts back the
+ * globals it replaced once the window is closed.
+ */
+function installDom(): { dom: Window; restore: () => void } {
   const dom = new Window();
+  const saved = DOM_GLOBALS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  const restore = (): void => {
+    for (const [key, descriptor] of saved) {
+      if (descriptor === undefined) Reflect.deleteProperty(globalThis, key);
+      else Object.defineProperty(globalThis, key, descriptor);
+    }
+  };
   Object.assign(globalThis, {
     document: dom.document,
     MutationObserver: dom.MutationObserver,
@@ -980,7 +997,7 @@ function installDom(): Window {
     getComputedStyle: dom.getComputedStyle.bind(dom),
     getSelection: dom.getSelection.bind(dom),
   });
-  return dom;
+  return { dom, restore };
 }
 
 async function within<T>(promise: Promise<T>, timeout: number, message: string): Promise<T> {

@@ -512,6 +512,17 @@ owner-gated step in section C.
    print("root_floor_rows_only_in_old", floors_only_old)
    print("root_floor_rows_only_in_new", floors_only_new)
 
+   sequences_only_old = connection.execute(
+       "SELECT count(*) FROM (SELECT name, seq FROM old.sqlite_sequence "
+       "EXCEPT SELECT name, seq FROM main.sqlite_sequence)"
+   ).fetchone()[0]
+   sequences_only_new = connection.execute(
+       "SELECT count(*) FROM (SELECT name, seq FROM main.sqlite_sequence "
+       "EXCEPT SELECT name, seq FROM old.sqlite_sequence)"
+   ).fetchone()[0]
+   print("sqlite_sequence_rows_only_in_old", sequences_only_old)
+   print("sqlite_sequence_rows_only_in_new", sequences_only_new)
+
    nested_roots = connection.execute(
        "SELECT count(*) FROM vaults WHERE parent_root_id IS NOT NULL "
        "OR mount_node_id IS NOT NULL OR trash_batch IS NOT NULL"
@@ -544,6 +555,8 @@ owner-gated step in section C.
        feed_only_new != 0,
        floors_only_old != 0,
        floors_only_new != 0,
+       sequences_only_old != 0,
+       sequences_only_new != 0,
        nested_roots != 0,
        mounted_nodes != 0,
        nested_feed_events != 0,
@@ -556,8 +569,8 @@ owner-gated step in section C.
    ```
 
    Expect schema 8 → 9, integrity `ok`, zero foreign-key violations, zero count mismatches, `feed_events` identical
-   row by row (every seq unchanged), every existing root's `min_client_revision` unchanged, and every new column
-   null/0 on existing rows with `split_intents` and `companions` empty.
+   row by row (every seq unchanged), every existing root's `min_client_revision` unchanged, `sqlite_sequence`
+   identical row by row, and every new column null/0 on existing rows with `split_intents` and `companions` empty.
 
    Only after the proof exits zero, start both services and confirm health:
 
@@ -568,13 +581,23 @@ owner-gated step in section C.
    ```
 
    **If the proof fails (or either service is unhealthy after the start):** leave both services stopped and do not
-   serve traffic on the migrated database. Restore the pre-roll state from the archive taken in this roll:
-   `cp -a "$ARCHIVE/akashic.db" "$D/akashic.db"`, restore `blobs/` from `$ARCHIVE/blobs` (rsync with `--delete` into
-   `$D/blobs`, only if blobs were written after the backup), then set `KAPI_TAG` and `SYNC_TAG` in `$S/.env` back to the
-   previous schema-8 commit (recorded before the roll) and run `tokens check-config` and `docker compose up -d`.
-   Confirm `database schema version 8` in the startup log and re-run the pre-roll counts against the live database
-   before reopening. Once any client has written on schema 9, restoring the archive discards those writes; report
-   that to the owner rather than restoring silently. Keep the failed `migration-0009.txt` and the archive.
+   serve traffic on the migrated database. Restore the pre-roll state from the archive taken in this roll. Remove the
+   migrated database's WAL and shared-memory files first, so SQLite never pairs a schema-9 WAL with the restored
+   schema-8 file:
+
+   ```bash
+   cd "$S"
+   docker compose stop knowledge-api sync-server
+   rm -f "$D/akashic.db-wal" "$D/akashic.db-shm"
+   cp -a "$ARCHIVE/akashic.db" "$D/akashic.db"
+   rsync -a --delete "$ARCHIVE/blobs/" "$D/blobs/"
+   ```
+
+   Then set `KAPI_TAG` and `SYNC_TAG` in `$S/.env` back to the previous schema-8 commit (recorded before the roll)
+   and run `tokens check-config` and `docker compose up -d`. Confirm `database schema version 8` in the startup log
+   and re-run the pre-roll counts against the live database before reopening. Once any client has written on
+   schema 9, restoring the archive discards those writes; report that to the owner rather than restoring silently.
+   Keep the failed `migration-0009.txt` and the archive.
 
    Do not roll back to an image pair that is not schema-9-compatible. Schema 9 needs **no gateway edit**: the new
    `POST /v2/roots/{root_id}/split` and `POST /v2/roots/{root_id}/companions` routes sit under the existing

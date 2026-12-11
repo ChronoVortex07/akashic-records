@@ -56,7 +56,7 @@ def rename_root_nodes(
         # A caller reaching the root directly may not see the parent namespace.
         # Tree renames through the parent already check their own collisions.
         mount_name = available_node_name(
-            conn, mount["vault_id"], mount["parent_id"], name, exclude_id=mount["id"],
+            conn, mount["vault_id"], mount["parent_id"], name, exclude_id=mount["id"], keep_both=True,
         )
         nodes.append((mount, mount_name))
     if root["kind"] == "file":
@@ -90,8 +90,9 @@ def available_node_name(
     original: str,
     *,
     exclude_id: str | None = None,
+    keep_both: bool = False,
 ) -> str:
-    """Use the tree restore keep-both convention for a free sibling name."""
+    """A free sibling name: the restore suffix, or plain keep-both numbering (` (2)`, ` (3)`, …)."""
     def available(candidate: str) -> bool:
         return conn.execute(
             """SELECT 1 FROM nodes WHERE vault_id = ? AND parent_id IS ?
@@ -108,9 +109,12 @@ def available_node_name(
         stem, extension = original, ""
     else:
         stem, extension = original[:dot], original[dot:]
-    number = 1
+    number = 2 if keep_both else 1
     while True:
-        suffix = " (restored)" if number == 1 else f" (restored {number})"
+        if keep_both:
+            suffix = f" ({number})"
+        else:
+            suffix = " (restored)" if number == 1 else f" (restored {number})"
         candidate_extension = extension
         stem_budget = 255 - len((suffix + candidate_extension).encode("utf-8"))
         if stem_budget < 0:

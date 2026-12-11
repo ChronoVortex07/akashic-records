@@ -445,6 +445,29 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('A/Shared.md')).toBe('unsynced file-root edit');
   });
 
+  it('accepting an invitation to a mounted nested root keeps it at its mount', async () => {
+    const f = await nestedFixture(true, 'viewer');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions, api } = actionFixture(f, async () => null);
+    const raised: RootInfo = { ...f.nested, role: 'editor' };
+    f.api.listRoots = async () => [f.outer, raised];
+    api.myInvitations.mockResolvedValue({ invitations: [{ id: OP_A, vaultId: ROOT_B, vaultName: 'Shared',
+      fromName: 'Owner', role: 'editor', createdAt: '', companions: [] }] } as never);
+    api.acceptInvitation.mockResolvedValue({ vault: { id: ROOT_B, name: 'Shared', role: 'editor', ownerName: 'Owner' } });
+    f.vault.calls.length = 0;
+
+    const accepted = await actions.acceptInvitation(OP_A);
+
+    expect(accepted).toMatchObject({ rootId: ROOT_B, path: 'A/Shared' });
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'A/Shared', role: 'editor',
+      mount: { parentRootId: ROOT_A, mountNodeId: REMOTE_FOLDER } });
+    expect(f.engine.runtime(ROOT_B)!.roleGate!.role()).toBe('editor');
+    expect(api.putPlacement).not.toHaveBeenCalled();
+    expect(f.vault.calls.filter(({ method }) => method === 'rename')).toEqual([]);
+    expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+    actions.stop();
+  });
+
   it.each(['account', 'kick'] as const)('losing the parent keeps a directly granted nested root (%s)', async (trigger) => {
     const f = await nestedFixture(true, 'editor');
     await f.engine.startAll(); await f.engine.rootsSettled();
@@ -477,6 +500,96 @@ describe('SyncEngine multi-root core', () => {
     expect(move).toBeGreaterThanOrEqual(0); expect(trash).toBeGreaterThan(move);
     expect(f.vault.calls.filter((call) => (call.method === 'trash' || call.method === 'deleteFile') &&
       (call.path.includes('Shared') || call.path.includes('Note.md') && call.path !== 'A/Note.md'))).toEqual([]);
+    expect(f.api.applyOps).not.toHaveBeenCalled();
+  });
+
+  it('Leave after deleting a parent top whose mount folder is gone re-places the survivor and finishes leaving', async () => {
+    const f = await placedNestedFixture('', 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => 'leave');
+    f.engine.setRootActions(action.actions);
+    // After the Leave the nested root is reached only through its direct grant.
+    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+
+    await f.vault.trash('A');
+    emitDeletes(f.vault, ['A', 'A/Note.md', 'A/Shared', 'A/Shared/Note.md']);
+    f.clock.advance(250);
+    await vi.waitFor(() => expect(f.engine.rootRecord(ROOT_A)).toBeNull());
+    const path = 'Shared with me/Owner · Shared';
+    await vi.waitFor(async () => expect(await f.vault.pathExists(`${path}/Note.md`)).toBe(true));
+
+    expect(action.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT_A);
+    expect(f.engine.runtime(ROOT_A)).toBeNull();
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path });
+    expect(f.engine.rootRecord(ROOT_B)!.mount).toBeUndefined();
+    expect(f.engine.runtime(ROOT_B)).not.toBeNull();
+    expect(await f.vault.readText(`${path}/Note.md`)).toBe('bravo');
+    expect(f.engine.status().aggregate.lastError ?? null).toBeNull();
+    expect(deleteOps(f)).toEqual([]);
+  });
+
+  it('a survivor that fails to come back never keeps the parent from finishing its loss', async () => {
+    const f = await placedNestedFixture('', 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    vi.spyOn(f.engine.runtime(ROOT_B)!, 'restoreDeletedRoot').mockRejectedValue(new Error('restore failed'));
+    await f.vault.trash('A');
+    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+
+    await f.engine.stopRoot(ROOT_A, 'left');
+
+    expect(f.engine.runtime(ROOT_A)).toBeNull();
+    expect(f.engine.rootRecord(ROOT_A)).toBeNull();
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'Shared with me/Owner · Shared' });
+    expect(f.engine.status().aggregate.lastError).toBe('restore failed');
+  });
+
+  it('a restart after leaving a deleted parent top finishes the leave and re-places the survivor', async () => {
+    const f = await placedNestedFixture('', 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    await f.engine.stop();
+    // Obsidian was closed with the Leave sent: the folder is gone and only the direct grant remains.
+    await f.vault.trash('A');
+    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    const path = 'Shared with me/Owner · Shared';
+    await vi.waitFor(() => expect(next.engine.rootRecord(ROOT_A)).toBeNull());
+    await vi.waitFor(async () => expect(await f.vault.pathExists(`${path}/Note.md`)).toBe(true));
+
+    expect(next.engine.runtime(ROOT_A)).toBeNull();
+    expect(next.engine.rootRecord(ROOT_B)).toMatchObject({ path });
+    expect(next.engine.rootRecord(ROOT_B)!.mount).toBeUndefined();
+    expect(await f.vault.readText(`${path}/Note.md`)).toBe('bravo');
+    expect(deleteOps(next)).toEqual([]);
+  });
+
+  it('a survivor whose adoption is pending binds fresh at its new placement when the parent is lost', async () => {
+    vi.spyOn(adoption, 'adoptSubtree').mockResolvedValue(undefined);
+    const f = await nestedFixture(false);
+    const store = await openLocalStore('store-a', f.idb);
+    const child = { ...localNode(NOTE_B, 'Shared/Note.md', 'note', null, 5), parentId: REMOTE_FOLDER, name: 'Note.md' };
+    await store.mutate({ putNodes: [child] }); store.close();
+    await f.vault.writeText('A/Shared/Note.md', 'draft');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'A/Shared', adoptionNeeded: true });
+    // The nested start failed mid-adoption: the journal row stays at its first step.
+    await f.registry.beginAdoption({ rootId: ROOT_B, fromRootId: ROOT_A, mountNodeId: REMOTE_FOLDER,
+      kind: 'folder', step: 'copying' });
+    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+
+    await f.engine.stopRoot(ROOT_A, 'removed');
+    await f.engine.rootsSettled();
+
+    const path = 'Shared with me/Owner · Shared';
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path });
+    expect(f.engine.rootRecord(ROOT_B)!.adoptionNeeded).toBeUndefined();
+    expect(f.engine.rootRecord(ROOT_B)!.mount).toBeUndefined();
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    expect(f.engine.runtime(ROOT_B)).not.toBeNull();
+    expect(await f.vault.pathExists(`${path}/Inside`)).toBe(true);
+    expect(f.engine.runtime(ROOT_A)).toBeNull();
+    // Nothing was moved under the survivor: the not-yet-handed-over subtree stays with the parent's own cleanup.
+    expect(f.vault.calls.filter((call) => call.method === 'rename' && call.from === 'A/Shared')).toEqual([]);
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });
 

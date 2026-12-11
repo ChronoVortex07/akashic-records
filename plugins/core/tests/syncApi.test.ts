@@ -365,6 +365,22 @@ describe('shared sync contract fixtures (also validated by the backend)', () => 
     });
   });
 
+  it('accepts root.mounted with a null node once the mount has left the root', () => {
+    // Served when the mount was deleted, or moved into a newer nested root, after the event was written.
+    const event = JSON.parse(readFileSync(join(EXAMPLES, 'FeedEvent--root-mounted-null-node.json'), 'utf8')) as unknown;
+    expect(parseFeedEvent(event)).toEqual({
+      ok: true,
+      value: { seq: 8, kind: 'root.mounted', node_id: '20202020202020202020202020202020', node: null },
+    });
+    const withMount = JSON.parse(readFileSync(join(EXAMPLES, 'FeedEvent--root-mounted.json'), 'utf8')) as unknown;
+    expect(parseFeedPage({ events: [event, { ...(withMount as object), seq: 9 }], last_seq: 9, reset: false }))
+      .toMatchObject({ ok: true, value: { events: [{ node: null }, { node: { mount: { kind: 'folder' } } }] } });
+    const without = JSON.parse(readFileSync(join(EXAMPLES, 'invalid', 'FeedEvent--root-mounted-without-mount.json'),
+      'utf8')) as { node: unknown };
+    expect(without.node).not.toBeNull();
+    expect(parseFeedEvent(without)).toEqual({ ok: false, reason: 'feed event: root.mounted requires a mount node' });
+  });
+
   it('normalizes omitted content on a 2A-shaped node to null', () => {
     expect(parseNodeView({
       id: '20202020202020202020202020202020',

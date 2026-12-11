@@ -15,7 +15,8 @@ export interface NoteHeaderSyncSource {
 
 export interface NoteHeaderActions {
   openPanel(): void;
-  share(rootId: string, generation: number): void;
+  /** Shares only the note at `path` (owner ruling 2026-12-11), not its whole root. */
+  share(rootId: string, path: string, generation: number): void;
 }
 
 interface PhoneViewActions {
@@ -210,8 +211,8 @@ export class NoteHeader {
     } else if (owned.share === null) {
       owned.share = view.addAction('share', 'Share', () => {
         const currentPath = view.file?.path;
-        if (!this.shareContextCurrent(currentPath, owned.rootId, owned.generation)) return;
-        this.actions.share(owned.rootId, owned.generation);
+        if (currentPath === undefined || !this.shareContextCurrent(currentPath, owned.rootId, owned.generation)) return;
+        this.actions.share(owned.rootId, currentPath, owned.generation);
       });
       owned.share.classList.add('akashic-note-action', 'akashic-note-action-share');
       setIcon(owned.share, 'share');
@@ -285,7 +286,7 @@ export class NoteHeader {
       text.textContent = 'Share';
       share.append(icon, text);
       const generation = this.state.generation;
-      share.addEventListener('click', () => this.actions.share(root.rootId, generation));
+      share.addEventListener('click', () => this.actions.share(root.rootId, path, generation));
       group.append(share);
     }
   }

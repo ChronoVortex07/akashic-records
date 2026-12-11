@@ -66,6 +66,18 @@ describe('RootActions share item', () => {
     expect(f.api.invite).toHaveBeenCalledTimes(2);
   });
 
+  it('a split whose answer could not be read keeps its intent for the retry', async () => {
+    const f = setup();
+    // The server may have applied the split; only the same intent replays it to success.
+    vi.mocked(f.api.splitRoot).mockRejectedValueOnce(new SyncApiError('invalid_response', 'unreadable'));
+    await expect(f.actions.shareItem(target, invite)).rejects.toThrow('unreadable');
+    f.engine.nodeIdForPath.mockResolvedValue(null);
+    await f.actions.shareItem(target, invite);
+    const [first, second] = vi.mocked(f.api.splitRoot).mock.calls;
+    expect(second).toEqual(first);
+    expect(f.api.invite).toHaveBeenCalledOnce();
+  });
+
   it('split busy retries then one notice', async () => {
     const clock = new FakeClock();
     const f = setup(record(), undefined, clock);
@@ -1199,6 +1211,48 @@ describe('RootActions', () => {
     }));
   });
 
+  it.each(['held', 'waiting for adoption'] as const)(
+    'accepting an invitation to a nested root of a held root mounts it (%s)', async (state) => {
+      const fixture = setup();
+      const nested: RootRecord = { ...record(OTHER, 'Labs'), role: 'viewer', path: 'Projects/Labs',
+        mount: { parentRootId: ROOT, mountNodeId: LABS_NODE },
+        ...(state === 'held' ? {} : { adoptionNeeded: true as const }) };
+      await fixture.registry.putRoot(nested);
+      vi.mocked(fixture.registry.putRoot).mockClear();
+      const info: RootInfo = { id: OTHER, name: 'Labs', kind: 'folder', role: 'editor', ownerName: 'Me',
+        parent: { rootId: ROOT, mountNodeId: LABS_NODE }, leadRootId: null };
+      fixture.engine.mountRoot.mockImplementation(async (root: RootInfo) => {
+        await fixture.registry.putRoot({ ...nested, role: root.role });
+      });
+      fixture.api.acceptInvitation.mockResolvedValue({ vault: { id: OTHER, name: 'Labs', role: 'editor', ownerName: 'Me' } });
+      fixture.api.listRoots.mockResolvedValue([info]);
+
+      const accepted = await fixture.actions.acceptInvitation(INVITE);
+
+      expect(fixture.engine.mountRoot).toHaveBeenCalledExactlyOnceWith(info);
+      expect(accepted).toMatchObject({ rootId: OTHER, path: 'Projects/Labs', role: 'editor' });
+      expect(fixture.api.putPlacement).not.toHaveBeenCalled();
+      expect(fixture.engine.startRoot).not.toHaveBeenCalled();
+      expect(fixture.engine.createRootRecord).not.toHaveBeenCalled();
+      // Only the engine's mount wrote the record: an adoption-pending record keeps its journal state.
+      expect(vi.mocked(fixture.registry.putRoot).mock.calls).toEqual([[{ ...nested, role: 'editor' }]]);
+    },
+  );
+
+  it('accepting an invitation to a nested root whose parent is not held places it standalone', async () => {
+    const fixture = setup();
+    const info: RootInfo = { id: OTHER, name: 'Labs', kind: 'folder', role: 'editor', ownerName: 'Alex',
+      parent: { rootId: 'f'.repeat(32), mountNodeId: LABS_NODE }, leadRootId: null };
+    fixture.api.acceptInvitation.mockResolvedValue({ vault: { id: OTHER, name: 'Labs', role: 'editor', ownerName: 'Alex' } });
+    fixture.api.listRoots.mockResolvedValue([info]);
+
+    const accepted = await fixture.actions.acceptInvitation(INVITE);
+
+    expect(accepted.path).toBe('Shared with me/Alex · Labs');
+    expect(fixture.engine.mountRoot).not.toHaveBeenCalled();
+    expect(fixture.api.putPlacement).toHaveBeenCalledExactlyOnceWith(OTHER, 'Shared with me/Alex · Labs');
+  });
+
   it('renaming an owned root in place updates its placement and root name', async () => {
     const fixture = setup();
 
@@ -1276,6 +1330,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
+    mountRoot: vi.fn(async (_root: RootInfo) => undefined),
     stopRoot: vi.fn(async () => undefined),
     rollbackRootSetup: vi.fn(async (rootId: string) => {
       await registry.deleteRoot(rootId);
