@@ -336,14 +336,20 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      of the file's own text and older editor snapshots; reading one is never an edit; catch-up clears it. codex-astra's
      final review found 2 Critical + 4 Important in the first version (all reproduced, all fixed RED→GREEN in one pass).
      Gate green (backend 2,474, plugin 2,015, e2e); CPU-limited nesting 30/30 before the review fixes. **Merged + pushed
-     2026-12-12 (main `3505327`)**; beta.2 publishing approved by the owner (and deleting the 0.7.0-beta.1 draft) but
-     **ON HOLD: CI hang H1** — live `sync.test.ts` tests time out at 30 s with no `waitFor` message (2 of 3 CI e2e runs
-     since Z1/N1c; locally ~3–5% of runs with every container at `--cpus 0.5`, harness `.claude/spool/h1/sync-loop.sh`).
-     Traced (`.claude/spool/h1/`): a RootRuntime feed `onEvents` task in the serial change queue (`tree.applyRemotePage`
-     → `notifyNodes` → `reconcileOpenNotes` → `refreshStatus`) stalls for one device while the other's identical task
-     takes 1 ms; earlier dumps show the same stall as `startNow`'s `feed.catchUp()` (and once inside `applyBinding`).
-     Next: trace inside that task; check whether H1 predates today's waves (loop on `c6bf35b` and `47199ba`); fix
-     red-first; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`, delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
+     2026-12-12 (main `3505327`)**; beta.2 publishing approved by the owner (and deleting the 0.7.0-beta.1 draft), held for H1.
+     **CI hang H1 ROOT-CAUSED + FIXED 2026-12-12 on local branch `h1-session-keys` (`b0a6197`, not merged/pushed).**
+     Every document provider was addressed by the bare note id on the engine's shared doc socket; after a one-shot
+     release, the server's late replies to the released provider (its SyncStatus ack; the Close Hocuspocus echoes back
+     from `Connection.close()`) reached the next provider for the same note → it counted itself synced before it had the
+     server state (stale write-back), or its session ended, it never re-authenticated, `runConnect` waited on `onSynced`
+     forever and the RootRuntime change queue stalled. Pre-existing (reproduced on `c6bf35b` and `47199ba` =
+     0.6.0-beta.3). Fix: `sessionAwareness: true` (address `nodeId\0sid`; the 4.9.0 server supports it, admission routes
+     are released on connection close). Red test in `syncDocs.test.ts` (50 ms inbound-latency shared socket); four
+     tests that probed `providerMap` by the bare id now match `provider.configuration.name` (three had become checks that
+     could not fail). CPU-limited live `sync.test.ts`: 0 of 120 runs failed after the fix vs 2 of 40 for the pre-fix control at
+     the same load. Evidence: test matrix §1 "CI hang H1"; traces, instrumentation patch and loop scripts in
+     `.claude/spool/h1/`. Next: owner approval to merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
+     delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
      offline … later committer" notice. Deferred: partial group placement if a companion start fails after the lead
      is accepted. Owner ruling S1 (2026-12-10): 3R-2 ships as two betas.

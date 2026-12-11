@@ -5,6 +5,21 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+CI hang H1 / 0.7.0-beta.2 (2026-12-12): live `sync.test.ts` tests timed out at 30 s with no `waitFor` message
+(offline merge, p95, retried create, sign-out). Every document provider was addressed by the bare note id on the
+engine's shared document socket. When a note synced again right after a one-shot sync released its provider, the
+server's late replies to the released provider (its update acknowledgement, and the Close that Hocuspocus answers a
+provider's Close with) reached the new provider: either it counted itself synced before it had the server's state
+(a stale write-back), or its session ended and it never authenticated again, so the connect waited forever and the
+root's change queue stalled behind it. Pre-existing: reproduced on `c6bf35b` and on `47199ba` (0.6.0-beta.3). Each
+provider now has its own address (`sessionAwareness`, supported by the 4.9.0 server since milestone 2A).
+
+| H1 check | Result |
+|---|---|
+| Mutation: `createProvider` without `sessionAwareness` | `syncDocs.test.ts` "a note synced again right after its release ignores the released provider's late replies on the shared socket" fails 3 of 3 (writes the stale `hello`; the shared socket delays inbound frames by 50 ms) |
+| Live `sync.test.ts`, every container at `--cpus 0.5`, five loops in parallel | Fixed tree: 0 failed of 120 full-suite runs. Pre-fix control (`78fceed`) at the same load: 2 of 40 runs failed (three tests, each a 30 s timeout); with the instrumented tree 2 of 14 runs failed, `c6bf35b` 1 of 8, `47199ba` 2 of 55 runs of the offline-merge test alone |
+| Traces (instrumented, `.claude/spool/h1/`) | All four timed-out tests across three failing runs show the new provider receiving a Close and never `onSynced` |
+
 Milestone 3R-2a Y3 / 0.7.0-beta.2 (2026-12-11): typing that reached an editor snapshot before Obsidian saved it
 became the disk baseline while the file lagged; the split's nested root then diffed the stale file against it and
 deleted the typing on every device (live nesting e2e, ~3/10 runs with every container at `--cpus 0.5`, pre-existing
