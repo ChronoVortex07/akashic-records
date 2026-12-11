@@ -5,6 +5,31 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a fix wave 2 (2026-12-11): group answers include trashed companions without announcing hidden access;
+the adoption journal decides which store survives parent loss; a durable `restorePending` marker recovers missing
+files after failure or a crash; resolved adoptions release routing and replay deferred changes. Real `adoptSubtree`
+checkpoint interruptions cover copying, copied, forgotten and active phases, with Yjs identity and relay delivery
+assertions. The old mocked-success survivor regression is replaced by real interrupted-adoption coverage.
+Focused gates: backend **117 passed** and plugin **239 passed** (`2919-…`, `2926-…`). Full gates and bundle size are
+recorded in `.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/fixwave2-report.md`.
+Final `scripts/check.sh` passed (`2927-scripts-check-sh.log`): backend **2,474**, plugin **1,957 / 64 skipped**,
+all six live suites including nesting **9/9**, log privacy and compose safety. Bundle: **715,017 B**.
+The bundle guard remains the previously shipped 800,000 B owner ruling (2026-12-10); this wave does not raise it.
+
+| 3R-2a fix wave 2 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Answer skips trashed companions (pre-fix code) | `test_answer_includes_a_trashed_companion_and_restores_it_answered` (accept, decline) | 2 failed: companion remains `waiting`, preventing restored access/re-invitation (`2898-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Answer ignores a group member's recipient | `test_group_answer_keeps_lead_visibility_and_recipient_gates[different recipient]` | 1 failed: did not raise `NotVisible`; restored (`2914-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Answer ignores the lead's trashed ancestor | `test_group_answer_keeps_lead_visibility_and_recipient_gates[lead trashed]` | 1 failed: did not raise `NotVisible`; restored (`2915-scripts-test-backend-sh-tests-test-sync-.log`) |
+| Clear the survivor even after the copied marker | `parent Leave preserves the authoritative survivor…` (copied, forgotten, active, missing folder) | 4 failed: `base` instead of `base only in the survivor`; restored (`2910-scripts-plugin-sh-filter-akashic-records.log`); original RED also lost the Yjs edit (`2902-…`) |
+| Omit `restorePending` from the placement write | `a failed survivor restore…` (restart, startRoot, entry failure); `a crash after the survivor record write…` | 4 failed: durable marker missing; restored (`2911-scripts-plugin-sh-filter-akashic-records.log`); original RED (`2901-…`) |
+| Clear the marker despite a per-entry restore failure | `a failed survivor restore stays pending and retries on entry failure` | 1 failed: marker cleared on failure; restored (`2916-scripts-plugin-sh-filter-akashic-records.log`) |
+| Reconcile a copied missing note before restoring its durable text (pre-fix startup ordering) | `parent Leave preserves the authoritative survivor at forgotten (missing: true)…` | 1 failed: ` only in the survivor` lost the original `base` text (`2906-scripts-plugin-sh-filter-akashic-records.log`); restoration now precedes reconciliation |
+| Retry a failed startup using its stopped runtime (pre-fix retry path) | `a failed survivor restore stays pending and retries on startup retry` | 1 failed: `Sync engine is not running` (`2917-scripts-plugin-sh-filter-akashic-records.log`); marked failed starts are restarted |
+| Resume ignores the pending restore (pre-fix resume path) | `a failed survivor restore stays pending and retries on resume` | 1 failed: restored note absent (`2925-scripts-plugin-sh-filter-akashic-records.log`); resume now honors the same marker |
+| Keep the survivor in `adoptingRoots` | `parent Leave resolves a real adoption…` (imported, copied, forgotten) | 3 failed: no rename sent; restored (`2912-scripts-plugin-sh-filter-akashic-records.log`) |
+| Omit deferred replay after re-placement | `parent Leave replays changes deferred during survivor startup…` (imported, copied) | 2 failed: no deferred rename sent; restored (`2913-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a final fix wave (2026-12-11): a `root.mounted` row whose mount has left the root (deleted, or moved
 into a newer nested root) is served and parsed with `node: null`; a group invitation stays answerable when a
 companion root is trashed; invitations honour the client revision and the trashed chain; companion links are

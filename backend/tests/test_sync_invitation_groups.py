@@ -358,7 +358,7 @@ def test_accept_answers_the_group_atomically(invitation_group_case, monkeypatch)
 
 
 @pytest.mark.parametrize("answer", ["accept", "decline"])
-def test_a_trashed_companion_leaves_the_group_answerable(split_case, answer):
+def test_answer_includes_a_trashed_companion_and_restores_it_answered(split_case, answer):
     c = split_case
     note = c.split(node=NOTE_ID, new=SPLIT_NOTE, intent=secrets.token_hex(16))
     image = c.split(node=B, new=SPLIT_IMAGE, intent=secrets.token_hex(16))
@@ -375,6 +375,8 @@ def test_a_trashed_companion_leaves_the_group_answerable(split_case, answer):
     assert c.rows("SELECT deleted_at IS NOT NULL FROM vaults WHERE id = ?", (SPLIT_IMAGE,)) == [(1,)]
     invitation, = shares.my_invitations(c.base.other_id)
     assert (invitation.vault_id, invitation.companions) == (SPLIT_NOTE, [])
+    events_before = c.rows("SELECT * FROM account_feed_events WHERE root_id = ?", (SPLIT_IMAGE,))
+    kicks_before = c.rows("SELECT * FROM kick_outbox")
 
     if answer == "accept":
         assert shares.accept(c.base.other_id, recipient_session, invitation.id).id == SPLIT_NOTE
@@ -383,15 +385,68 @@ def test_a_trashed_companion_leaves_the_group_answerable(split_case, answer):
 
     statuses = {"accept": "active", "decline": "declined"}
     assert c.rows("SELECT vault_id, status FROM vault_shares ORDER BY vault_id") == sorted(
-        [(SPLIT_NOTE, statuses[answer]), (SPLIT_IMAGE, "waiting")],
+        [(SPLIT_NOTE, statuses[answer]), (SPLIT_IMAGE, statuses[answer])],
     )
+    assert c.rows("SELECT id FROM vault_shares WHERE group_id = ? AND status = 'waiting'", (invitation.id,)) == []
+    assert c.rows("SELECT * FROM account_feed_events WHERE root_id = ?", (SPLIT_IMAGE,)) == events_before
+    assert c.rows("SELECT * FROM kick_outbox") == kicks_before
+    assert SPLIT_IMAGE not in {root.id for root in c.app.root_service.list_roots(c.base.other_id, 7)}
     assert shares.my_invitations(c.base.other_id) == []
-    # The trashed member waits with its root and comes back with the delete's batch.
+    # The same batch restores an already answered member, without an orphan invitation.
     assert c.op("restore", image_mount).status == "ok"
     assert c.rows("SELECT deleted_at, trash_batch FROM vaults WHERE id = ?", (SPLIT_IMAGE,)) == [(None, None)]
     assert c.rows("SELECT status, user_id FROM vault_shares WHERE vault_id = ?", (SPLIT_IMAGE,)) == [
-        ("waiting", None),
+        (statuses[answer], c.base.other_id),
     ]
+    roots = {root.id: root for root in c.app.root_service.list_roots(c.base.other_id, 7)}
+    if answer == "accept":
+        assert roots[SPLIT_IMAGE].role == VaultRole.EDITOR
+    else:
+        assert SPLIT_IMAGE not in roots
+        shares.invite(c.base.owner_id, c.session, SPLIT_IMAGE, email, "editor")
+        reinvitation, = shares.my_invitations(c.base.other_id)
+        assert reinvitation.vault_id == SPLIT_IMAGE
+
+
+def test_accept_trashed_companion_preserves_a_higher_active_grant(invitation_group_case):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    active_id = make_share(case.database, IMAGE, ANA, "manager")
+    case.roots.trash_root(OWNER, SESSION, IMAGE)
+    events = case.rows("SELECT * FROM account_feed_events WHERE root_id = ?", (IMAGE,))
+    kicks = case.rows("SELECT * FROM kick_outbox")
+    notifications = list(case.notifier.account)
+
+    case.shares.accept(ANA, SESSION, invitation.id)
+
+    assert case.rows("SELECT id FROM vault_shares WHERE group_id = ? AND status = 'waiting'", (invitation.id,)) == []
+    assert case.rows("SELECT * FROM account_feed_events WHERE root_id = ?", (IMAGE,)) == events
+    assert case.rows("SELECT * FROM kick_outbox") == kicks
+    # Only the visible lead's new access is notified; the companion waits for restore.
+    added = case.notifier.account[len(notifications):]
+    assert len(added) == 1
+    assert case.rows("SELECT id, role FROM vault_shares WHERE vault_id = ? AND status = 'active'", (IMAGE,)) == [(active_id, "manager")]
+    case.roots.restore_root(OWNER, SESSION, IMAGE)
+    assert {root.id: root.role for root in case.roots.list_roots(ANA, 7)}[IMAGE] == VaultRole.MANAGER
+
+
+@pytest.mark.parametrize("invalid", ["lead trashed", "different recipient"])
+def test_group_answer_keeps_lead_visibility_and_recipient_gates(invitation_group_case, invalid):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    (companion_id,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (IMAGE,))
+    if invalid == "lead trashed":
+        case.roots.trash_root(OWNER, SESSION, OUTER)
+    else:
+        with case.database.connect() as conn:
+            conn.execute("UPDATE vault_shares SET email = 'ben@example.com' WHERE vault_id = ?", (IMAGE,))
+    invitation_id = companion_id if invalid == "lead trashed" else case.shares.my_invitations(ANA)[0].id
+
+    with pytest.raises(NotVisible):
+        case.shares.decline(ANA, SESSION, invitation_id)
+
+    assert case.rows("SELECT vault_id, status FROM vault_shares ORDER BY vault_id") == [(LEAD, "waiting"), (IMAGE, "waiting")]
 
 
 def test_accept_preserves_a_higher_active_direct_grant(invitation_group_case):

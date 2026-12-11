@@ -43,12 +43,7 @@ export async function adoptSubtree(adoption: Adoption, host: AdoptionHost): Prom
     await registry.markAdoptionCopied(adoption.rootId);
     await step('copied');
   }
-  const source = await nested.adoptionSource();
-  if (source === null) throw new Error('Copied adoption is missing its destination');
-  await parent.forgetNodes(source.nodeIds);
-  await step('forgotten');
-  await registry.adoptSubtreeRows(adoption, source);
-  await step('registry');
+  await finishCopiedAdoption(adoption, host);
   await host.clearMount();
   const active = { ...host.record, state: 'active' as const };
   delete active.adoptionNeeded;
@@ -58,4 +53,15 @@ export async function adoptSubtree(adoption: Adoption, host: AdoptionHost): Prom
   await step('started');
   await registry.completeAdoption(adoption.rootId);
   await step('completed');
+}
+
+/** Complete the durable hand-over even when the parent runtime can no longer run. */
+export async function finishCopiedAdoption(adoption: Adoption,
+  host: Pick<AdoptionHost, 'registry' | 'parent' | 'nested' | 'checkpoint'>): Promise<void> {
+  const source = await host.nested.adoptionSource();
+  if (source === null) throw new Error('Copied adoption is missing its destination');
+  await host.parent.forgetNodes(source.nodeIds);
+  await host.checkpoint?.('forgotten');
+  await host.registry.adoptSubtreeRows(adoption, source);
+  await host.checkpoint?.('registry');
 }

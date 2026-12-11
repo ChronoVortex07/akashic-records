@@ -6,7 +6,7 @@ import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
 import type { VaultAdapter } from './adapter';
-import { adoptSubtree, type AdoptionStep } from './adoption';
+import { adoptSubtree, finishCopiedAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
@@ -217,7 +217,13 @@ export class SyncEngine {
     this.checkActive();
     this.records.clear();
     for (const record of records) this.records.set(record.rootId, record);
-    for (const adoption of await this.registry.pendingAdoptions()) this.adoptingRoots.add(adoption.rootId);
+    for (const adoption of await this.registry.pendingAdoptions()) {
+      const record = this.records.get(adoption.rootId);
+      // Re-placement committed after the data steps, but shutdown may have interrupted journal removal.
+      if (record !== undefined && record.mount === undefined && !record.adoptionNeeded) {
+        await this.registry.completeAdoption(adoption.rootId);
+      } else this.adoptingRoots.add(adoption.rootId);
+    }
     await this.refreshIndex();
     this.checkActive();
     this.ensureVaultListener();
@@ -426,12 +432,23 @@ export class SyncEngine {
         await this.queuePlacement(async () => {
           const preferred = `Shared with me/${surviving.ownerName} · ${surviving.name}`;
           const path = await selectPlacement(this, preferred, preferred, child.rootId);
-          if (child.adoptionNeeded === true) {
-            // Not handed over yet: the subtree stays the parent's (its rescue runs on it) and the survivor binds
-            // fresh at its new placement from the complete server copy.
+          const pending = (await this.registry.pendingAdoptions()).find((row) => row.rootId === child.rootId);
+          const adopting = child.adoptionNeeded === true || pending !== undefined;
+          if (pending?.step === 'copied') {
+            // The journal's copied marker makes the nested store authoritative, even before activation.
+            const parent = this.records.get(pending.fromRootId);
+            if (parent === undefined) throw new Error('Adoption parent record is missing');
+            const source = await this.openStore(parent.storeName);
+            try {
+              const nested = await this.openStore(child.storeName);
+              try { await finishCopiedAdoption(pending, { registry: this.registry, parent: source, nested }); }
+              finally { nested.close(); }
+            } finally { source.close(); }
+          }
+          if (adopting && pending?.step !== 'copied') {
+            // Before the copied marker the parent still owns the subtree and rescues it during cleanup.
             const store = await this.openStore(child.storeName);
             try { await store.clear(); } finally { store.close(); }
-            await this.registry.completeAdoption(child.rootId);
           } else if (await this.adapter.stat(child.path) !== null) {
             this.receipts.record(child.path, path);
             await this.adapter.rename(child.path, path);
@@ -443,15 +460,16 @@ export class SyncEngine {
           const updated = { ...child, path, name: surviving.name, role: surviving.role, ownerName: surviving.ownerName };
           delete updated.mount;
           delete updated.adoptionNeeded;
+          if (restore) updated.restorePending = true;
           await this.updateRootRecord(updated);
+          this.adoptingRoots.delete(child.rootId);
+          this.editorBindingToken = {};
+          // Keep the copied journal until the new record no longer requests adoption.
+          if (adopting) await this.registry.completeAdoption(child.rootId);
         });
         const updated = this.records.get(child.rootId)!;
-        if (!this.held.has(child.rootId)) await this.startRoot(updated);
-        if (restore) {
-          const folder = updated.kind === 'folder' ? updated.path : parentPath(updated.path);
-          if (folder !== '') await this.adapter.createFolder(folder);
-          await this.runtime(child.rootId)?.restoreDeletedRoot((error) => this.recordHostError(error));
-        }
+        await this.startRoot(updated);
+        void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
         if (child.role !== surviving.role) await this.runtime(child.rootId)?.checkAccess('feed');
       } catch (error: unknown) { this.recordHostError(error); }
     }
@@ -499,6 +517,9 @@ export class SyncEngine {
         throw new Error('Root placement is occupied');
       }
       this.checkActive();
+      if (held.record.restorePending && !held.runtime.canHandleChanges()) {
+        await this.startPreparedRoot({ held, binding: await this.bindingFor(held.record, held.store) });
+      } else await this.restorePendingRoot(held);
       return;
     }
     this.idleState = 'off';
@@ -1075,7 +1096,10 @@ export class SyncEngine {
     this.docSocket = null;
     this.docSocketUrl = null;
     staleDocSocket?.disconnect();
-    await Promise.allSettled([...this.held.values()].map(({ runtime }) => runtime.onResume()));
+    await Promise.allSettled([...this.held.values()].map(async (held) => {
+      if (held.record.restorePending) await this.startRoot(held.record);
+      await held.runtime.onResume();
+    }));
     staleDocSocket?.destroy();
   }
 
@@ -1212,8 +1236,28 @@ export class SyncEngine {
     this.checkActive();
     // Removal/sign-out can retire a root while its identity request is pending.
     if (this.held.get(held.record.rootId) !== held) return;
-    await held.runtime.start(binding, this.lifecycle.signal);
+    await held.runtime.start(binding, this.lifecycle.signal, held.record.restorePending);
     this.checkActive();
+    await this.restorePendingRoot(held);
+  }
+
+  private async restorePendingRoot(held: HeldRoot): Promise<void> {
+    if (!held.record.restorePending) return;
+    const folder = held.record.kind === 'folder' ? held.record.path : parentPath(held.record.path);
+    if (folder !== '' && !await this.adapter.pathExists(folder)) await this.adapter.createFolder(folder);
+    let failure: Error | undefined;
+    await held.runtime.restoreDeletedRoot((error) => {
+      failure ??= error instanceof Error ? error : new Error('Root restore failed');
+    });
+    if (failure !== undefined) throw failure;
+    this.checkActive();
+    await this.queuePlacement(async () => {
+      const current = this.records.get(held.record.rootId);
+      if (current === undefined) return;
+      const restored = { ...current };
+      delete restored.restorePending;
+      await this.updateRootRecord(restored);
+    });
   }
 
   private async prepareRootRecord(

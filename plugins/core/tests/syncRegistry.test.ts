@@ -149,6 +149,19 @@ async function putRawRoot(idb: IDBFactory, record: RootRecord): Promise<void> {
 }
 
 describe('sync registry', () => {
+  it('persists a pending root restore across registry reopen and validates its marker', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    await registry.putRoot({ ...root, restorePending: true });
+    registry.close();
+    const reopened = await openRegistry(INSTALL_ID, idb);
+    expect(await reopened.roots()).toEqual([{ ...root, restorePending: true }]);
+    await expect(reopened.putRoot({ ...root, restorePending: false } as unknown as RootRecord)).rejects.toThrow('Invalid root registry record');
+    await reopened.putRoot(root);
+    expect(await reopened.roots()).toEqual([root]);
+    reopened.close();
+  });
+
   it.each([false, true])('include retains its vault reservation until completion (scoped=%s)', async (scoped) => {
     const idb = new IDBFactory();
     const scope = scoped ? { serviceUrl: binding.serviceUrl, userId: binding.userId } : undefined;

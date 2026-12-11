@@ -108,6 +108,132 @@ describe('split adoption', () => {
     zeroTransfers(f); doc.destroy();
   });
 
+  it.each([
+    { step: 'copied', missing: false }, { step: 'forgotten', missing: false },
+    { step: 'active', missing: false }, { step: 'forgotten', missing: true },
+  ])('parent Leave preserves the authoritative survivor at $step (missing: $missing) and sends its unsynced data', async ({ step, missing }) => {
+    const f = await fixture();
+    f.checkpoint = async (current) => { if (current === step) throw new Error(`interrupted:${step}`); };
+    await expect(f.split()).rejects.toThrow(`interrupted:${step}`);
+    expect(await f.registry.pendingAdoptions()).toEqual([expect.objectContaining({ rootId: N, step: 'copied' })]);
+    const nested = await f.nested();
+    const edit = new Y.Doc(); Y.applyUpdate(edit, f.base);
+    edit.getText('content').insert(4, ' only in the survivor');
+    await nested.appendUpdate(NOTE, Y.encodeStateAsUpdate(edit));
+    await f.vault.createFolder('A/Shared/New');
+    await nested.mutate({ putNodes: [local(CREATE, 'New', 'folder', null)], enqueueOps: [
+      { op_id: CREATE_OP, node_id: CREATE, type: 'create', kind: 'folder', parent_id: null, name: 'New' },
+    ] });
+    await f.registry.setDownloadMode(R, FILE, 'available-offline');
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'editor', ownerName: 'Owner', parent: null, leadRootId: null }];
+    const sourceBefore = (await f.parent.nodes()).map(({ id }) => id);
+    expect(sourceBefore.includes(NOTE)).toBe(step === 'copied');
+    if (missing) {
+      vi.mocked(f.api.downloadRange).mockResolvedValue(new TextEncoder().encode('asset'));
+      await f.vault.trash('A');
+    }
+
+    await f.engine.stopRoot(R, 'left');
+    expect(f.engine.status().aggregate.lastError ?? null).toBeNull();
+    await f.engine.rootsSettled();
+
+    expect(f.engine.rootRecord(N)).toMatchObject({ path: 'Shared with me/Owner · Shared' });
+    expect(f.engine.rootRecord(N)!.adoptionNeeded).toBeUndefined();
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    const saved = new Y.Doc(); for (const update of await nested.updates(NOTE)) Y.applyUpdate(saved, update);
+    expect(saved.getText('content').toString()).toBe('base only in the survivor');
+    expect(Y.encodeStateVector(saved)).toEqual(Y.encodeStateVector(edit));
+    expect(await f.registry.downloadMode(N, FILE)).toBe('available-offline');
+    expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([N, [expect.objectContaining({ op_id: CREATE_OP, node_id: CREATE })]]);
+    const attached = await f.engine.attach(NOTE, 'live');
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base only in the survivor'));
+    expect(attached.getText('content').toString()).toBe('base only in the survivor');
+    expect(await f.vault.pathExists('Shared with me/Owner · Shared/Note.md')).toBe(true);
+    edit.destroy(); saved.destroy();
+  });
+
+  it('parent Leave clears a copying adoption and binds the survivor fresh', async () => {
+    const f = await fixture();
+    f.checkpoint = async (step) => { if (step === 'imported') throw new Error('interrupted:imported'); };
+    await expect(f.split()).rejects.toThrow('interrupted:imported');
+    expect(await f.registry.pendingAdoptions()).toEqual([expect.objectContaining({ rootId: N, step: 'copying' })]);
+    const nested = await f.nested();
+    await nested.mutate({ putNodes: [local(LOCAL, 'Partial', 'folder', null)] });
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'editor', ownerName: 'Owner', parent: null, leadRootId: null }];
+
+    await f.engine.stopRoot(R, 'left');
+    await f.engine.rootsSettled();
+
+    expect(f.engine.rootRecord(N)).toMatchObject({ path: 'Shared with me/Owner · Shared' });
+    expect(f.engine.rootRecord(N)!.adoptionNeeded).toBeUndefined();
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    expect((await nested.nodes()).map(({ id }) => id)).not.toContain(LOCAL);
+    expect(await f.vault.readText('Shared with me/Owner · Shared/Note.md')).toBe('base');
+    expect(f.vault.calls.filter((call) => call.method === 'rename' && call.from === 'A/Shared')).toEqual([]);
+  });
+
+  it.each(['imported', 'copied', 'forgotten'] as const)('parent Leave resolves a real adoption at %s and routes survivor edits without restart', async (step) => {
+    const f = await fixture();
+    f.checkpoint = async (current) => { if (current === step) throw new Error(`interrupted:${step}`); };
+    await expect(f.split()).rejects.toThrow(`interrupted:${step}`);
+    expect(await f.registry.pendingAdoptions()).toHaveLength(1);
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'editor', ownerName: 'Owner', parent: null, leadRootId: null }];
+
+    await f.engine.stopRoot(R, 'left');
+    await f.engine.rootsSettled();
+    const path = 'Shared with me/Owner · Shared';
+    await f.vault.rename(`${path}/Note.md`, `${path}/After.md`);
+    f.vault.emit({ type: 'rename', kind: 'file', oldPath: `${path}/Note.md`, path: `${path}/After.md` });
+
+    await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
+      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'After.md' })],
+    ]));
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+  });
+
+  it.each(['imported', 'copied'] as const)('parent Leave replays changes deferred during survivor startup after %s', async (step) => {
+    const f = await fixture();
+    f.checkpoint = async (current) => { if (current === step) throw new Error(`interrupted:${step}`); };
+    await expect(f.split()).rejects.toThrow(`interrupted:${step}`);
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'editor', ownerName: 'Owner', parent: null, leadRootId: null }];
+    const original = f.engine.startRoot.bind(f.engine);
+    vi.spyOn(f.engine, 'startRoot').mockImplementation(async (record) => {
+      await original(record);
+      if (record.rootId !== N) return;
+      const path = `${record.path}/Deferred.md`;
+      await f.vault.rename(`${record.path}/Note.md`, path);
+      await f.registry.deferVaultChanges([{ type: 'rename', kind: 'file', oldPath: `${record.path}/Note.md`, path }]);
+    });
+
+    await f.engine.stopRoot(R, 'left');
+
+    await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
+      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'Deferred.md' })],
+    ]));
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+  });
+
+  it('restart retires the adoption journal left after the survivor record committed', async () => {
+    const f = await fixture();
+    f.checkpoint = async (step) => { if (step === 'forgotten') throw new Error('interrupted'); };
+    await expect(f.split()).rejects.toThrow('interrupted');
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'editor', ownerName: 'Owner', parent: null, leadRootId: null }];
+    vi.spyOn(f.registry, 'completeAdoption').mockRejectedValueOnce(new Error('interrupted journal removal'));
+    await f.engine.stopRoot(R, 'left');
+    await f.engine.stop();
+    expect(await f.registry.pendingAdoptions()).toEqual([expect.objectContaining({ rootId: N, step: 'copied' })]);
+    expect((await f.registry.roots()).find(({ rootId }) => rootId === N)).toMatchObject({ path: 'Shared with me/Owner · Shared' });
+
+    f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    const path = 'Shared with me/Owner · Shared';
+    await f.vault.rename(`${path}/Note.md`, `${path}/After.md`);
+    f.vault.emit({ type: 'rename', kind: 'file', oldPath: `${path}/Note.md`, path: `${path}/After.md` });
+    await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
+      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'After.md' })],
+    ]));
+  });
+
   it.each([false, true])('open editor reattaches to the nested root (disk save: %s)', async (save) => {
     const f = await fixture();
     const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'base', extensions: [

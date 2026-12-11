@@ -405,8 +405,8 @@ rules. Standalone to mounted and mounted to standalone are placement moves on di
 or cleanup touches that area. A parent relist after a split must never classify the moved subtree as deleted; a
 device never deletes files because a subtree left a root's tree. Losing the parent while keeping a direct grant
 re-places the nested root under `Shared with me` with its files and unsynced edits intact; when its mount folder
-went with a deleted parent top, its tracked copy is restored at the new placement, and a nested root still waiting
-for adoption binds fresh there while the parent's own cleanup takes the subtree. Each nested root is re-placed on
+went with a deleted parent top, its tracked copy is restored at the new placement, and a nested root whose adoption
+has not reached the copied marker binds fresh there while the parent's own cleanup takes the subtree. Each nested root is re-placed on
 its own, so one failure never stops the parent from finishing its loss. Accepting an invitation to a nested root
 whose parent is held mounts it at its mount node; it is never placed. A sharing-loss notice
 follows rule D2: a mounted root's loss never announces "stopped sharing" while its parent is still visible (it is a
@@ -418,6 +418,7 @@ that resumes at every step after a crash, so no file is owned by neither root an
 Queued operations on handed-over nodes land once in the nested root via the `moved` status. Adoption takes the
 parent's binding as the engine resolves it, so it also works when the parent was started from its registry record
 with no stored binding.
+On parent loss, the adoption journal's copied marker preserves the nested store and finishes the data hand-over; missing files carry `restorePending` in the same placement write, retry on startup or `startRoot`, and clear it only after successful restoration.
 
 **Deleting over mounts.** A delete whose subtree holds mounts needs manager or owner on every nested root it reaches;
 otherwise the op answers `nested_root` and the plugin undoes the delete locally with one notice, naming the item that
@@ -433,8 +434,9 @@ extension) while the root and its node take the requested name. A restored versi
 one invitation, accepted or declined atomically. The note's embedded Akashic files in roots with the same owner
 where the sharer is manager or better become *companions*: file roots split from the embeds and linked to the note's
 root (`companions`). A file's companion link is first-wins: a file
-embedded in two shared notes keeps the first note as its lead. A group answer covers the members whose roots are
-visible; a member whose root is trashed stays waiting and comes back with its trash batch. An invitation under a
+embedded in two shared notes keeps the first note as its lead.
+A group answer requires a live, visible lead and answers every waiting member, including trashed companions, at the invited role without lowering an active grant; trashed chains emit no access notifications, kicks or feed events until restoration.
+An invitation under a
 trashed ancestor is not listed or answerable. Recipient collision rules: an owner recipient makes the call a no-op; a waiting invitation on the
 lead has companions join its group; an active direct grant on the lead grants companions directly at the lead's role;
 otherwise a new group; companions the person already holds at that role or higher, or has waiting, are skipped. The

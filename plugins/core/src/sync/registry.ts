@@ -49,6 +49,8 @@ export interface RootRecord {
   mount?: { parentRootId: string; mountNodeId: string };
   /** Task 7 adopts the parent's durable subtree before this runtime may start. */
   adoptionNeeded?: true;
+  /** Re-placement must restore the tracked files before this obligation can be cleared. */
+  restorePending?: true;
   pendingPlacement?: PendingPlacement;
 }
 
@@ -945,6 +947,7 @@ function isRootRecord(value: unknown): value is RootRecord {
     (value.state === 'active' || value.state === 'setting-up' || value.state === 'leaving') &&
     (value.mount === undefined || isObject(value.mount) && isId(value.mount.parentRootId) && isId(value.mount.mountNodeId)) &&
     (value.adoptionNeeded === undefined || value.adoptionNeeded === true) &&
+    (value.restorePending === undefined || value.restorePending === true) &&
     (value.pendingPlacement === undefined || isPendingPlacement(value.pendingPlacement));
 }
 

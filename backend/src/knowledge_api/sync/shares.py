@@ -42,14 +42,6 @@ _INVITATIONS = """SELECT s.*, v.name AS vault_name, v.kind AS vault_kind,
                   WHERE recipient.id = ? AND recipient.status = 'active'
                     AND v.deleted_at IS NULL
                     AND s.status = 'waiting' AND s.expires_at > ?"""
-# The same visibility without the recipient join: the members a group answer must cover.
-_GROUP_MEMBERS = """SELECT s.vault_id
-                    FROM vault_shares AS s
-                    JOIN vaults AS v ON v.id = s.vault_id
-                    JOIN users AS owner ON owner.id = v.owner_id
-                    JOIN users AS inviter ON inviter.id = s.invited_by
-                    WHERE s.group_id = ? AND v.deleted_at IS NULL
-                      AND s.status = 'waiting' AND s.expires_at > ?"""
 
 
 def _chain_live(conn: sqlite3.Connection, vault_id: str) -> bool:
@@ -733,28 +725,19 @@ class ShareService:
                 rows = [row]
                 lead = row
             else:
-                rows = [
-                    member for member in conn.execute(
-                        _INVITATIONS
-                        + " AND s.group_id = ? ORDER BY CASE WHEN s.id = ? THEN 0 ELSE 1 END, s.vault_id",
-                        (user_id, now, row["group_id"], row["group_id"]),
-                    ).fetchall()
-                    if _chain_live(conn, member["vault_id"])
-                ]
-                # A trashed member stays waiting and comes back with its trash batch.
-                members = [
-                    member for member in conn.execute(
-                        _GROUP_MEMBERS, (row["group_id"], now),
-                    ).fetchall()
-                    if _chain_live(conn, member["vault_id"])
-                ]
-                if len(rows) != len(members):
+                lead = conn.execute(
+                    _INVITATIONS + " AND s.id = ?", (user_id, now, row["group_id"]),
+                ).fetchone()
+                if lead is None or not _chain_live(conn, lead["vault_id"]):
                     raise NotVisible()
-                lead = next(
-                    (member for member in rows if member["id"] == row["group_id"]),
-                    None,
-                )
-                if lead is None:
+                # Answer every waiting member, including trashed chains: the batch restores it already
+                # answered. The access diff stays silent for those chains until they become visible.
+                rows = conn.execute(
+                    """SELECT * FROM vault_shares WHERE group_id = ? AND status = 'waiting'
+                       ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, vault_id""",
+                    (row["group_id"], row["group_id"]),
+                ).fetchall()
+                if any(member["email"] != lead["email"] for member in rows):
                     raise NotVisible()
             root_ids = [member["vault_id"] for member in rows]
             before = capture_access(conn, root_ids)

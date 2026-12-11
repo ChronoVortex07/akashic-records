@@ -270,7 +270,7 @@ export class RootRuntime {
     this.binding = { ...this.binding, vaultName: name, ownerName };
   }
 
-  start(binding: Binding, signal: AbortSignal): Promise<void> {
+  start(binding: Binding, signal: AbortSignal, restorePending = false): Promise<void> {
     this.followLifecycle(signal);
     if (this.binding?.vaultId !== binding.vaultId || this.binding.userId !== binding.userId
       || this.binding.serviceUrl !== binding.serviceUrl) this.pendingDownloads.clear();
@@ -280,7 +280,7 @@ export class RootRuntime {
     this.beginAttachmentsReady(generation);
     this.acceptingWork = false;
     this.quiesceComponents();
-    return this.enqueueLifecycle(() => this.startNow(binding, generation)).then(() => undefined);
+    return this.enqueueLifecycle(() => this.startNow(binding, generation, undefined, restorePending)).then(() => undefined);
   }
 
   /** Applies an initial non-destructive plan before making the binding durable and starting live sync. */
@@ -978,6 +978,7 @@ export class RootRuntime {
       beforeApply?: () => Promise<void>;
       beforeCommit?: () => Promise<void>;
     },
+    restorePending = false,
   ): Promise<InitialBindResult> {
     this.lifecycleSignal?.throwIfAborted();
     let committed = initial === undefined;
@@ -1353,6 +1354,13 @@ export class RootRuntime {
       this.files = files;
       await this.startupStep(refreshStorage());
       if (generation !== this.generation) return { committed, connected: false };
+      if (restorePending) {
+        // Restore the durable copy before a relist can create empty notes and consume hand-over baselines.
+        for (const node of cachedNodes.values()) {
+          if (node.parentId !== null && cachedNodes.has(node.parentId)) continue;
+          await this.startupStep(roleGate.restoreDeletedSubtree(node));
+        }
+      }
       await this.startupStep(tree.start());
       if (generation !== this.generation) return { committed, connected: false };
       treeReady = true;
