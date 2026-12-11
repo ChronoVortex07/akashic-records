@@ -335,8 +335,15 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      `docs/release-notes/0.7.0-beta.2.md`, final-review fixes `27c700e`): the note record's `fileBehind` lists the hashes
      of the file's own text and older editor snapshots; reading one is never an edit; catch-up clears it. codex-astra's
      final review found 2 Critical + 4 Important in the first version (all reproduced, all fixed RED→GREEN in one pass).
-     Gate green (backend 2,474, plugin 2,015, e2e); CPU-limited nesting 30/30 before the review fixes. **Next:** owner
-     approval to merge + push + `scripts/release.sh --beta 0.7.0-beta.2`, then N1–N10 on beta.2, then plan 3R-2b. Known one-off live flakes, each failed once
+     Gate green (backend 2,474, plugin 2,015, e2e); CPU-limited nesting 30/30 before the review fixes. **Merged + pushed
+     2026-12-12 (main `3505327`)**; beta.2 publishing approved by the owner (and deleting the 0.7.0-beta.1 draft) but
+     **ON HOLD: CI hang H1** — live `sync.test.ts` tests time out at 30 s with no `waitFor` message (2 of 3 CI e2e runs
+     since Z1/N1c; locally ~3–5% of runs with every container at `--cpus 0.5`, harness `.claude/spool/h1/sync-loop.sh`).
+     Traced (`.claude/spool/h1/`): a RootRuntime feed `onEvents` task in the serial change queue (`tree.applyRemotePage`
+     → `notifyNodes` → `reconcileOpenNotes` → `refreshStatus`) stalls for one device while the other's identical task
+     takes 1 ms; earlier dumps show the same stall as `startNow`'s `feed.catchUp()` (and once inside `applyBinding`).
+     Next: trace inside that task; check whether H1 predates today's waves (loop on `c6bf35b` and `47199ba`); fix
+     red-first; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`, delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
      offline … later committer" notice. Deferred: partial group placement if a companion start fails after the lead
      is accepted. Owner ruling S1 (2026-12-10): 3R-2 ships as two betas.
