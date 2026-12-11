@@ -1465,7 +1465,8 @@ function sameNode(left: LocalNode, right: LocalNode): boolean {
     && left.mtime === right.mtime
     && left.size === right.size
     && sameBytes(left.diskBaseline, right.diskBaseline)
-    && sameBytes(left.handoverBaseline, right.handoverBaseline);
+    && sameBytes(left.handoverBaseline, right.handoverBaseline)
+    && left.fileBehindSha256 === right.fileBehindSha256;
 }
 
 function sameBytes(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {

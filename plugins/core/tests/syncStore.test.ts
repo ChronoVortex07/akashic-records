@@ -540,6 +540,66 @@ describe('LocalStore', () => {
     expect(await store.fileStates()).toEqual([fileState]);
   });
 
+  it('keeps a DocManager file-behind marker across a tree-owned node write (rename)', async () => {
+    const store = await openLocalStore('akashic-records-sync:file-behind-rename', new IDBFactory());
+    const marked: LocalNode = { ...node, fileBehindSha256: 'a'.repeat(64) };
+    const renamed: LocalNode = { ...node, name: 'renamed.md', path: 'renamed.md' };
+    await store.mutate({ putNodes: [marked] });
+
+    await store.mutate({ putTreeNodes: [renamed] });
+
+    expect(await store.nodes()).toEqual([{ ...renamed, fileBehindSha256: 'a'.repeat(64) }]);
+  });
+
+  it('a tree-owned write never sets the file-behind marker', async () => {
+    const store = await openLocalStore('akashic-records-sync:file-behind-tree', new IDBFactory());
+
+    await store.mutate({ putTreeNodes: [{ ...node, fileBehindSha256: 'b'.repeat(64) }] });
+
+    const [stored] = await store.nodes();
+    expect(stored).toEqual(node);
+    expect(stored).not.toHaveProperty('fileBehindSha256');
+  });
+
+  it('rejects a non-string file-behind marker', async () => {
+    const idb = new IDBFactory();
+    const name = 'akashic-records-sync:file-behind-corrupt';
+    const store = await openLocalStore(name, idb);
+    await store.mutate({ putNodes: [node] });
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(name);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const transaction = database.transaction('nodes', 'readwrite');
+    transaction.objectStore('nodes').put({ ...node, fileBehindSha256: 5 });
+    await new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
+    database.close();
+
+    await expect(store.nodes()).rejects.toMatchObject({ name: 'LocalStoreError', kind: 'corrupt' });
+  });
+
+  it('exportSubtree carries the file-behind marker into the destination', async () => {
+    const idb = new IDBFactory();
+    const source = await openLocalStore('akashic-records-sync:file-behind-source', idb);
+    const destination = await openLocalStore('akashic-records-sync:file-behind-destination', idb);
+    const folder: LocalNode = { ...node, id: '21212121212121212121212121212121', name: 'Shared', kind: 'folder', path: 'Shared' };
+    const note: LocalNode = {
+      ...node, parentId: folder.id, path: 'Shared/note.md', fileBehindSha256: 'c'.repeat(64),
+      diskBaseline: new Uint8Array([4, 5, 6]),
+    };
+    await source.mutate({ putNodes: [folder, note] });
+
+    await destination.importSubtree(await source.exportSubtree(folder.id, 'folder'));
+
+    const imported = (await destination.nodes()).find((entry) => entry.id === note.id);
+    expect(imported?.fileBehindSha256).toBe('c'.repeat(64));
+  });
+
   it.each(['fileCreatedLocally', 'fileContentChanged', 'fileRemoved'] as const)(
     'round trips the %s pending file hook',
     async (kind) => {

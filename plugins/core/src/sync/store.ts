@@ -68,6 +68,11 @@ export interface LocalNode {
   diskBaseline?: Uint8Array;
   /** Detached editor state, retained until its next disk save or write-back. */
   handoverBaseline?: Uint8Array;
+  /**
+   * SHA-256 (hex) of the note file's actual text while `diskBaseline`/`syncedSha256` describe newer editor text
+   * that the file has not received yet. Absent when the file matches.
+   */
+  fileBehindSha256?: string;
 }
 
 export interface LocalIncoming {
@@ -683,6 +688,9 @@ class IndexedDbLocalStore implements LocalStore {
         if (isObject(current) && current.handoverBaseline instanceof Uint8Array) {
           next.handoverBaseline = current.handoverBaseline;
         }
+        if (isObject(current) && typeof current.fileBehindSha256 === 'string') {
+          next.fileBehindSha256 = current.fileBehindSha256;
+        }
         nodes.put(withNewestFileContent(next, isLocalNode(current) ? current : undefined));
       };
     }
@@ -913,6 +921,7 @@ function treeOwnedNode(node: LocalNode): LocalNode {
   const next = { ...node };
   delete next.diskBaseline;
   delete next.handoverBaseline;
+  delete next.fileBehindSha256;
   return next;
 }
 
@@ -961,7 +970,8 @@ function isLocalNode(value: unknown): value is LocalNode {
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array) &&
-    (value.handoverBaseline === undefined || value.handoverBaseline instanceof Uint8Array);
+    (value.handoverBaseline === undefined || value.handoverBaseline instanceof Uint8Array) &&
+    (value.fileBehindSha256 === undefined || typeof value.fileBehindSha256 === 'string');
 }
 
 function isLocalIncoming(value: unknown): value is LocalIncoming {
