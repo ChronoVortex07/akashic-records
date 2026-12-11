@@ -284,8 +284,8 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      callbacks (`beforeApply` / `beforeCommit`) against `applyBinding` is untested by construction. Sol's round-3 wiring
      moved the emptiness check after apply, which would have refused every real bind of a non-empty shared vault; it was
      caught only by reading the engine. A regression now simulates apply's writes between the callbacks.
-   - **0e. 3R-2a "sharing part of an Akashic folder" — IMPLEMENTATION COMPLETE on `akashic-3r2a` (2026-12-10); NOT
-     pushed, deployed or published.** All 13 tasks done and reviewed (server nesting/split/inheritance, contracts,
+   - **0e. 3R-2a "sharing part of an Akashic folder" — MERGED + PUSHED + DEPLOYED 2026-12-11 (main `241d650`, prod
+     `241d65094eb8` schema 9, BRAT `0.7.0-beta.1`); device check N1–N10 PENDING.** All 13 tasks done and reviewed (server nesting/split/inheritance, contracts,
      mounted roots, adoption, delete rules, Share UI, embed groups, explorer invitations, live nesting e2e, docs).
      Design ADR-019, test matrix §13 (schema-9 checks + device rows N1–N10), runbook "Milestone 3R-2a schema-9 roll",
      release notes `docs/release-notes/0.7.0-beta.1.md`. The git-ignored SDD ledger
@@ -308,9 +308,16 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      placement committing during routing's wait leaves the entry unrouted. **Known edge, PARKED (falling severity):**
      Z2 — a user delete during unfinished DocManager startup can fail a read at the current placement and poison a
      later refused-delete restore (local-only; `fixwave5-report.md`). The adoption-test 23≠16 failure first seen in
-     wave 2 was Y1. Ledger `progress.md` holds every ruling. **Next:** the owner-approved
-     merge, push, schema-9 roll, `scripts/release.sh --beta 0.7.0-beta.1` and the device check N1–N10 (Android + iPad,
-     owner + a second account; run N9 before upgrading the 0.6 device). Known one-off live flakes, each failed once
+     wave 2 was Y1. Ledger `progress.md` holds every ruling. Also parked: Z1b — moves that rename on disk BEFORE telling the engine (`TreeSync.applyMount` mount-path refresh,
+     an Obsidian-originated ancestor rename) register placement publication too late, so Z1's startup-read gap remains
+     on those paths (local absence only; codex-sol `z1-review.md`). CI watch: the first CI run of `241d650` hung once in
+     live `sync.test.ts` 'signing device B out mid-edit…' (30 s, no waitFor message); re-run green, 0/23 local runs
+     with step markers; no branch change on that path (relay + auth unchanged) — unexplained. **Owner approved merge +
+     push + roll + beta (2026-12-11).** Roll: stopped 12:19:07Z → healthy 12:20:08Z; archive
+     `/srv/dev/archives/akashic-records-pre-3r2a-20261211` (previous tags `cb5fceda7dc6`); proof all zero; §13
+     deployment rows recorded (`9ee7863`). Ledger archived `/srv/dev/archives/akashic-records-3r2a-sdd-ledger-20261211.md`
+     (workspace kept until the device check passes). **Next:** owner device check N1–N10 (Android + iPad, owner + a
+     second account; run N9 on the 0.6.0-beta.3 device BEFORE upgrading it); then plan 3R-2b (moves). Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
      offline … later committer" notice. Deferred: partial group placement if a companion start fails after the lead
      is accepted. Owner ruling S1 (2026-12-10): 3R-2 ships as two betas.
