@@ -316,8 +316,20 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      push + roll + beta (2026-12-11).** Roll: stopped 12:19:07Z → healthy 12:20:08Z; archive
      `/srv/dev/archives/akashic-records-pre-3r2a-20261211` (previous tags `cb5fceda7dc6`); proof all zero; §13
      deployment rows recorded (`9ee7863`). Ledger archived `/srv/dev/archives/akashic-records-3r2a-sdd-ledger-20261211.md`
-     (workspace kept until the device check passes). **Next:** owner device check N1–N10 (Android + iPad, owner + a
-     second account; run N9 on the 0.6.0-beta.3 device BEFORE upgrading it); then plan 3R-2b (moves). Known one-off live flakes, each failed once
+     (workspace kept until the device check passes). **POST-RELEASE DATA-LOSS FINDING (Y3, 2026-12-11) — device check
+     ON HOLD:** CI then failed live nesting 'typing on B across the split lands in the nested root'; reproduced with
+     every e2e container at `--cpus 0.5` (HEAD 3/10, pre-session `c6bf35b` 2/10 → pre-existing 3R-2a defect, in the
+     published 0.7.0-beta.1). Root cause (traced, `.claude/spool/y3/`): typing between the editor's attach and its
+     first bind ingest puts unsaved text in the bind snapshot; `bindOnce` → `engine.ingestDisk(nodeId, snapshot)`
+     treats the editor snapshot as DISK text and `persistIngestBaseline` makes it the disk baseline while the file
+     still lacks it (Obsidian has not saved). The split's nested root imports that baseline, `finishOnce`
+     aligns (clearing the handover) and `performWriteBack` diffs the stale file against it → the typed text is
+     DELETED, durably and through the relay (shared loss). 0.6.0-beta.3 has the same snapshot-as-disk bookkeeping but
+     no handover/split path (0.6 refuses split roots), so devices should stay on 0.6.0-beta.3. The fix needs a design
+     (a stale-file read vs an editor-ahead baseline, without duplicating the text when Obsidian later saves —
+     `mergeHandoverText`'s 'saved insertion including further typing' rule is the relevant mechanism). Repro harness:
+     `.claude/spool/y3/nest-loop.sh` (NEST_RUNS, NEST_CPUS). **Next:** owner decision on the published beta, then the
+     Y3 design + fix → 0.7.0-beta.2 (plugin-only; the schema-9 server stays), then N1–N10, then plan 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
      offline … later committer" notice. Deferred: partial group placement if a companion start fails after the lead
      is accepted. Owner ruling S1 (2026-12-10): 3R-2 ships as two betas.
