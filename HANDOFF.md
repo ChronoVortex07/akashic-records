@@ -328,8 +328,15 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      no handover/split path (0.6 refuses split roots), so devices should stay on 0.6.0-beta.3. The fix needs a design
      (a stale-file read vs an editor-ahead baseline, without duplicating the text when Obsidian later saves —
      `mergeHandoverText`'s 'saved insertion including further typing' rule is the relevant mechanism). Repro harness:
-     `.claude/spool/y3/nest-loop.sh` (NEST_RUNS, NEST_CPUS). **Next:** owner decision on the published beta, then the
-     Y3 design + fix → 0.7.0-beta.2 (plugin-only; the schema-9 server stays), then N1–N10, then plan 3R-2b. Known one-off live flakes, each failed once
+     `.claude/spool/y3/nest-loop.sh` (NEST_RUNS, NEST_CPUS). **Owner: 0.7.0-beta.1 release turned back into a DRAFT
+     (BRAT lists 0.6.0-beta.3); design approach 2 approved** (`docs/superpowers/specs/2026-12-11-y3-file-behind-design.md`,
+     plan `docs/superpowers/plans/2026-12-11-y3-file-behind.md`, native execution). **Y3 FIX BUILT on local branch
+     `y3-file-behind`** (T1 `7527f96` store marker, T2 `e99cde5` DocManager rule, T3 `10b45db` split regression + docs +
+     `docs/release-notes/0.7.0-beta.2.md`, final-review fixes `27c700e`): the note record's `fileBehind` lists the hashes
+     of the file's own text and older editor snapshots; reading one is never an edit; catch-up clears it. codex-astra's
+     final review found 2 Critical + 4 Important in the first version (all reproduced, all fixed RED→GREEN in one pass).
+     Gate green (backend 2,474, plugin 2,015, e2e); CPU-limited nesting 30/30 before the review fixes. **Next:** owner
+     approval to merge + push + `scripts/release.sh --beta 0.7.0-beta.2`, then N1–N10 on beta.2, then plan 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
      offline … later committer" notice. Deferred: partial group placement if a companion start fails after the lead
      is accepted. Owner ruling S1 (2026-12-10): 3R-2 ships as two betas.
