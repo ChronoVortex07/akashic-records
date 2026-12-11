@@ -120,6 +120,15 @@ export class RoleGate {
           return created;
         } catch (error) { this.forget(receipt); throw error; }
       },
+      createTextFile: async (path, text) => {
+        const receipt: Receipt = { path, type: 'write', text, hash: sha256Bytes(new TextEncoder().encode(text)) };
+        this.remember(receipt);
+        try {
+          const created = await raw.createTextFile(path, text);
+          if (!created) this.forget(receipt);
+          return created;
+        } catch (error) { this.forget(receipt); throw error; }
+      },
       createFolder: async (path) => {
         if (await raw.pathExists(path)) await raw.createFolder(path);
         else await this.record({ path, type: 'folder' }, () => raw.createFolder(path));

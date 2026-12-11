@@ -5,6 +5,24 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a fix wave 3 (2026-12-11): note restoration creates the durable text in its creation write;
+re-placement ensures a stopped survivor runs; the placement transaction rebases deferred events, retaining
+undeliverable entries. X1's RED confirmed an empty-out update reached both the real test relay and its persisted
+Yjs store, not just disk. Every isolated mutation below was killed and restored.
+Focused coverage: **328 passed** (`2949-scripts-plugin-sh-filter-akashic-records.log`). Plugin, live e2e and
+the final combined gate passed (`2950-scripts-plugin-sh-check.log`, `2951-scripts-e2e-sh.log`,
+`2952-scripts-check-sh.log`): backend **2,474**, plugin **1,968 / 64 skipped**, nesting **9/9**.
+Bundle **715,860 B**, below the unchanged, previously authorized **800,000 B** guard.
+
+| 3R-2a fix wave 3 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| X1: restore creates an empty note before filling it | `partial survivor restore retries its unfinished note write without emptying the relay`; `restore creates durable text before a failed follow-up write` (editor open/closed) | 3 failed; disk and relay/store empty, expected durable text (`2944-scripts-plugin-sh-filter-akashic-records.log`); original RED `2936-…` |
+| X2: ensure-running still requires `restorePending` (pre-fix code) | `stopped copied survivor resumes after parent Leave and sends its preserved edit once` | 1 failed; `canHandleChanges()` false (`2939-scripts-plugin-sh-filter-akashic-records.log`) |
+| X3: omit deferred destination `path` rebase | `deferred survivor rename follows parent Leave placement` (rename/restore); `placement rebases every deferred path in the same durable transaction` | 3 failed; old destination retained, rename not delivered (`2945-scripts-plugin-sh-filter-akashic-records.log`) |
+| X3: omit deferred rename `oldPath` rebase | same three cases | 3 failed; old source retained, rename not delivered (`2946-scripts-plugin-sh-filter-akashic-records.log`) |
+| X3: acknowledge a missing destination without delivery | missing-folder placement and unaddressable deferred survivor | 2 failed; journal incorrectly empty (`2947-scripts-plugin-sh-filter-akashic-records.log`) |
+| X3: acknowledge an existing destination with no routable root | `keeps an unaddressable deferred survivor change (destination exists: true)` | 1 failed; journal incorrectly empty (`2948-scripts-plugin-sh-filter-akashic-records.log`) |
+
 Milestone 3R-2a fix wave 2 (2026-12-11): group answers include trashed companions without announcing hidden access;
 the adoption journal decides which store survives parent loss; a durable `restorePending` marker recovers missing
 files after failure or a crash; resolved adoptions release routing and replay deferred changes. Real `adoptSubtree`

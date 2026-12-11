@@ -39,6 +39,25 @@ afterEach(async () => {
 });
 
 describe('DocManager', () => {
+  it.each([false, true])('restore creates durable text before a failed follow-up write (editor open: %s)', async (open) => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    await store.appendUpdate(NOTE_ID, server.kapi.documents.get(NOTE_ID)!);
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+    manager.isOpenInEditor = () => open;
+    await vault.trash('Note.md');
+    vi.spyOn(vault, 'processText').mockRejectedValueOnce(new Error('write interrupted'));
+
+    await expect(manager.restoreSynced(NOTE_ID)).rejects.toThrow('write interrupted');
+
+    expect(await vault.readText('Note.md')).toBe('hello');
+    expect(vault.calls.filter((call) => call.method === 'createEmptyFile')).toEqual([]);
+    await manager.restoreSynced(NOTE_ID);
+    expect(await vault.readText('Note.md')).toBe('hello');
+  });
+
   async function viewerFixture() {
     const server = await serverWith([[NOTE_ID, 'shared']]);
     const store = await makeStore();

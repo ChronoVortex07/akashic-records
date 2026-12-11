@@ -14,6 +14,32 @@ const makeAdapter = (configDir = '.obsidian') => {
 };
 
 describe('ObsidianVaultAdapter', () => {
+  it('creates restored text in the creation write and never overwrites an occupied path', async () => {
+    const { adapter, vault } = makeAdapter();
+    const create = vi.spyOn(vault, 'create');
+    await expect(adapter.createTextFile('Parent/Note.md', 'durable')).resolves.toBe(true);
+    expect(create).toHaveBeenCalledExactlyOnceWith('Parent/Note.md', 'durable');
+    await expect(adapter.createTextFile('Parent/Note.md', 'replacement')).resolves.toBe(false);
+    expect(await adapter.readText('Parent/Note.md')).toBe('durable');
+    Object.assign(vault.adapter, { exists: async (path: string) => path === 'Hidden.md' });
+    await expect(adapter.createTextFile('Hidden.md', 'replacement')).resolves.toBe(false);
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a racing creator and propagates failed text creation', async () => {
+    const { adapter, vault } = makeAdapter();
+    const original = vault.create.bind(vault);
+    vi.spyOn(vault, 'create').mockImplementationOnce(async (path) => {
+      await original(path, 'racing edit');
+      throw new Error('occupied');
+    });
+    await expect(adapter.createTextFile('Note.md', 'durable')).resolves.toBe(false);
+    expect(await adapter.readText('Note.md')).toBe('racing edit');
+    vi.spyOn(vault, 'create').mockRejectedValueOnce(new Error('write failed'));
+    await expect(adapter.createTextFile('Missing.md', 'durable')).rejects.toThrow('write failed');
+    expect(await adapter.pathExists('Missing.md')).toBe(false);
+  });
+
   it('passes full-span production binary buffers by identity and isolates partial views', async () => {
     const { adapter, vault } = makeAdapter();
     const create = vi.spyOn(vault, 'createBinary');

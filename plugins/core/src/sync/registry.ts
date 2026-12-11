@@ -500,8 +500,9 @@ class IndexedDbRegistry implements Registry {
     const roots = transaction.objectStore(ROOTS);
     const items = transaction.objectStore(LOCAL_ITEMS);
     const meta = transaction.objectStore(META);
-    const [storedRoots, storedItems, storedPaths] = await Promise.all([
+    const [storedRoots, storedItems, storedPaths, storedChanges] = await Promise.all([
       requestResult(roots.getAll()), requestResult(items.getAll()), requestResult(meta.get(LOCAL_PATHS)),
+      requestResult(meta.get(DEFERRED_VAULT_CHANGES)),
     ]);
     if (!Array.isArray(storedRoots) || !storedRoots.every(isRootRecord) ||
       !Array.isArray(storedItems) || !storedItems.every(isLocalItemRecord)) {
@@ -538,6 +539,12 @@ class IndexedDbRegistry implements Registry {
       }
     }
     for (const record of after.values()) roots.put(record);
+    // Deferred events belong to the placement: publish their new addresses with the root record.
+    const changes = ((storedChanges as MetaRecord | undefined)?.value ?? []) as DeferredVaultChange[];
+    meta.put({ key: DEFERRED_VAULT_CHANGES, value: changes.map(({ id, change }) => ({ id, change: {
+      ...change, path: rebasePath(change.path, from, to),
+      ...(change.type === 'rename' ? { oldPath: rebasePath(change.oldPath, from, to) } : {}),
+    } })) });
     if (this.vaultDatabase === this.database) {
       meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
       const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);

@@ -90,14 +90,22 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     await this.app.vault.createBinary(path, buffer);
   }
 
+  async createTextFile(path: string, text: string): Promise<boolean> {
+    return this.createFileExclusive(path, () => this.app.vault.create(path, text));
+  }
+
   async createEmptyFile(path: string): Promise<boolean> {
+    return this.createFileExclusive(path, () => this.app.vault.createBinary(path, new ArrayBuffer(0)));
+  }
+
+  private async createFileExclusive(path: string, create: () => Promise<TFile>): Promise<boolean> {
     checkedSegments(path);
     if (this.app.vault.getAbstractFileByPath(path) !== null || await this.app.vault.adapter.exists(path)) {
       return false;
     }
     await this.ensureParentFolders(path);
     try {
-      await this.app.vault.createBinary(path, new ArrayBuffer(0));
+      await create();
       return true;
     } catch (error) {
       if (await this.app.vault.adapter.exists(path)) return false;

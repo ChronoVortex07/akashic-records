@@ -552,7 +552,7 @@ describe('SyncEngine multi-root core', () => {
     const next = retry === 'restart' || retry === 'startup retry' ? engineFixture(f) : f;
     if (retry === 'startup retry') {
       await f.engine.stop();
-      vi.spyOn(f.vault, 'createEmptyFile').mockRejectedValueOnce(new Error('write failed'));
+      vi.spyOn(f.vault, 'createTextFile').mockRejectedValueOnce(new Error('write failed'));
       await expect(next.engine.startAll()).rejects.toThrow('write failed');
       expect(next.engine.rootRecord(ROOT_B)).toMatchObject({ restorePending: true });
       await next.engine.startRoot(next.engine.rootRecord(ROOT_B)!);

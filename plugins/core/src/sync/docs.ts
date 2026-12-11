@@ -655,9 +655,10 @@ export class DocManager implements DocHooks {
           await this.ingestHandover(state, await this.adapter.readText(startedNode.path));
         }
         if ((restoring || this.roleGate?.role() === 'viewer') && !await this.adapter.pathExists(startedNode.path)) {
-          // Exclusive creation prevents a racing new file from being overwritten.
-          await this.adapter.createEmptyFile(startedNode.path);
-          rescued = '';
+          // A crash before processText must leave durable text, never an empty restore residue.
+          // Exclusive creation leaves a racing file for the existing rescue/editor-safe write path.
+          const text = state.document.getText(TEXT_KEY).toJSON();
+          if (await this.adapter.createTextFile(startedNode.path, text)) rescued = text;
         }
         await this.adapter.processText(startedNode.path, (current) => {
           if (editorOwnsDisk()) {

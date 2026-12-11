@@ -73,6 +73,10 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.adapter.createEmptyFile(this.requiredVaultPath(path));
   }
 
+  createTextFile(path: string, text: string): Promise<boolean> {
+    return this.adapter.createTextFile(this.requiredVaultPath(path), text);
+  }
+
   deleteFile(path: string): Promise<void> {
     const vaultPath = this.requiredVaultPath(path);
     return this.pluginDelete(vaultPath, () => this.adapter.deleteFile(vaultPath));

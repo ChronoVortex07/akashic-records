@@ -517,7 +517,7 @@ export class SyncEngine {
         throw new Error('Root placement is occupied');
       }
       this.checkActive();
-      if (held.record.restorePending && !held.runtime.canHandleChanges()) {
+      if (!held.runtime.canHandleChanges()) {
         await this.startPreparedRoot({ held, binding: await this.bindingFor(held.record, held.store) });
       } else await this.restorePendingRoot(held);
       return;
@@ -882,6 +882,8 @@ export class SyncEngine {
 
   /** F7: publish a new routing index only after the entire boundary move commits. */
   private async rebaseBoundaries(from: string, to: string, updated?: RootRecord): Promise<void> {
+    // A replay snapshot taken before this transaction no longer has current addresses.
+    this.replayGeneration++;
     await this.registry.rebasePaths(from, to, updated);
     for (const record of await this.registry.roots()) {
       this.records.set(record.rootId, record);
@@ -1720,6 +1722,7 @@ export class SyncEngine {
   }
 
   private async replayDeferredChanges(): Promise<void> {
+    if (this.placementPending > 0) await this.placementTail;
     const generation = this.replayGeneration;
     const pendingChanges = await this.registry.deferredVaultChanges();
     for (const [offset, pending] of pendingChanges.entries()) {
@@ -1735,13 +1738,15 @@ export class SyncEngine {
         }
       }
       if (change.type !== 'delete' && !await this.adapter.pathExists(change.path)) {
-        await this.registry.completeVaultChange(pending.id);
+        // A missing destination cannot prove delivery; retain the obligation for a later replay.
         continue;
       }
       // Failed root startup must not acknowledge its journal entries as local.
       if (generation !== this.replayGeneration) return;
       const resolved = this.index.resolve(change.path);
-      if (resolved !== null && !this.held.get(resolved.rootId)?.runtime.canHandleChanges()) continue;
+      const source = change.type === 'rename' ? this.index.resolve(change.oldPath) : null;
+      const recipients = [resolved, source].filter((entry) => entry !== null);
+      if (recipients.length === 0 || recipients.some((entry) => !this.held.get(entry.rootId)?.runtime.canHandleChanges())) continue;
       await this.routeVaultChange(change, true);
       if (generation !== this.replayGeneration) return;
       await this.registry.completeVaultChange(pending.id);

@@ -33,6 +33,155 @@ afterEach(async () => {
 });
 
 describe('split adoption', () => {
+  it.each([false, true])('deferred survivor rename follows parent Leave placement (missing: %s)', async (missing) => {
+    const f = await fixture();
+    f.checkpoint = async (step) => {
+      if (step !== 'copied') return;
+      await f.vault.rename('A/Shared/Note.md', 'A/Shared/Deferred.md');
+      f.vault.emit({ type: 'rename', kind: 'file', oldPath: 'A/Shared/Note.md', path: 'A/Shared/Deferred.md' });
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toHaveLength(1));
+      throw new Error('interrupted copied');
+    };
+    await expect(f.split()).rejects.toThrow('interrupted copied');
+    const [pending] = await f.registry.deferredVaultChanges();
+    const path = 'Shared with me/Owner · Shared';
+    const start = f.engine.startRoot.bind(f.engine);
+    vi.spyOn(f.engine, 'startRoot').mockImplementation(async (record) => {
+      if (record.rootId === N) {
+        // The placement transaction must address both ends before startup or replay.
+        expect.soft(await f.registry.deferredVaultChanges()).toEqual([{ ...pending,
+          change: { type: 'rename', kind: 'file', oldPath: `${path}/Note.md`, path: `${path}/Deferred.md` } }]);
+      }
+      await start(record);
+    });
+    if (missing) {
+      vi.mocked(f.api.downloadRange).mockResolvedValue(new TextEncoder().encode('asset'));
+      await f.vault.trash('A');
+    }
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null }];
+    await f.engine.stopRoot(R, 'left'); await f.engine.rootsSettled();
+    expect(f.engine.runtime(N)!.canHandleChanges()).toBe(true);
+    if (missing) {
+      // Restore has the tracked source's bytes, but no evidence that the destination exists.
+      // Keep the re-addressed rename until it can be replayed, rather than sending it without its file.
+      await f.engine.stop();
+      expect(await f.registry.deferredVaultChanges()).toEqual([{ ...pending,
+        change: { type: 'rename', kind: 'file', oldPath: `${path}/Note.md`, path: `${path}/Deferred.md` } }]);
+      expect(await f.vault.readText(`${path}/Note.md`)).toBe('base');
+      expect(f.api.applyOps).not.toHaveBeenCalled();
+      await f.vault.rename(`${path}/Note.md`, `${path}/Deferred.md`);
+      f.checkpoint = undefined; f.engine = f.makeEngine();
+      await f.engine.startAll(); await f.engine.rootsSettled();
+    }
+    await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
+      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'Deferred.md' })],
+    ]));
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    expect(await f.vault.readText(`${path}/Deferred.md`)).toBe('base');
+    expect(await f.vault.pathExists(`${path}/Note.md`)).toBe(false);
+  });
+
+  it.each([false, true])('keeps an unaddressable deferred survivor change (destination exists: %s)', async (existsOnDisk) => {
+    const f = await fixture();
+    f.checkpoint = async (step) => { if (step === 'copied') throw new Error('interrupted copied'); };
+    await expect(f.split()).rejects.toThrow('interrupted copied');
+    // Neither path belongs to a known placement: replay has no safe recipient.
+    const change = { type: 'rename' as const, kind: 'file' as const, oldPath: 'Unknown/Note.md', path: 'Unknown/Deferred.md' };
+    if (existsOnDisk) await f.vault.writeText(change.path, 'local');
+    await f.registry.deferVaultChanges([change]);
+    const pending = await f.registry.deferredVaultChanges();
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null }];
+    const replayed = deferred<void>();
+    const exists = f.vault.pathExists.bind(f.vault);
+    vi.spyOn(f.vault, 'pathExists').mockImplementation(async (path) => {
+      if (path === change.path) replayed.resolve();
+      return exists(path);
+    });
+    await f.engine.stopRoot(R, 'left'); await f.engine.rootsSettled();
+    await replayed.promise;
+    // Wait for a subsequent registry transaction, including a possible erroneous acknowledgement.
+    await f.engine.stop();
+    expect(await f.registry.deferredVaultChanges()).toEqual(pending);
+    expect(f.api.applyOps).not.toHaveBeenCalled();
+  });
+
+  it('stopped copied survivor resumes after parent Leave and sends its preserved edit once', async () => {
+    const f = await fixture();
+    const edit = new Y.Doc(); Y.applyUpdate(edit, f.base);
+    edit.getText('content').insert(4, ' preserved');
+    f.checkpoint = async (step) => {
+      if (step !== 'active') return;
+      const nested = await f.nested();
+      await nested.appendUpdate(NOTE, Y.encodeStateAsUpdate(edit));
+      await f.vault.createFolder('A/Shared/New');
+      await nested.mutate({ putNodes: [local(CREATE, 'New', 'folder', null)], enqueueOps: [
+        { op_id: CREATE_OP, node_id: CREATE, type: 'create', kind: 'folder', parent_id: null, name: 'New' },
+      ] });
+      vi.mocked(f.api.getTree).mockRejectedValueOnce(new SyncApiError('network', 'Offline'));
+    };
+    await expect(f.split()).rejects.toThrow('Offline');
+    expect((await f.registry.pendingAdoptions())[0]?.step).toBe('copied');
+    const runtime = f.engine.runtime(N)!;
+    expect(runtime.canHandleChanges()).toBe(false);
+    expect(await f.vault.pathExists('A/Shared')).toBe(true);
+    const entered = deferred<void>(), resume = deferred<void>();
+    const originalStart = runtime.start.bind(runtime);
+    const start = vi.spyOn(runtime, 'start').mockImplementation(async (...args) => {
+      entered.resolve(); await resume.promise;
+      await originalStart(...args);
+    });
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null }];
+
+    const leaving = f.engine.stopRoot(R, 'left');
+    await entered.promise;
+    const alsoStarting = [f.engine.startRoot(f.engine.rootRecord(N)!), f.engine.startRoot(f.engine.rootRecord(N)!)];
+    resume.resolve();
+    await leaving;
+    await Promise.all(alsoStarting);
+    expect(f.engine.rootRecord(N)).toMatchObject({ path: 'Shared with me/Owner · Shared' });
+    expect(await f.registry.pendingAdoptions()).toEqual([]);
+    expect(f.engine.rootRecord(N)!.restorePending).toBeUndefined();
+    expect(runtime.canHandleChanges()).toBe(true);
+    // Calls arriving while startup is blocked must not double-start the survivor.
+    expect(start).toHaveBeenCalledOnce();
+    expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([N, [expect.objectContaining({ op_id: CREATE_OP })]]);
+    await f.engine.attach(NOTE, 'live');
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base preserved'));
+    edit.destroy();
+  });
+
+  it('partial survivor restore retries its unfinished note write without emptying the relay', async () => {
+    const f = await fixture();
+    f.checkpoint = async (step) => { if (step === 'forgotten') throw new Error('interrupted forgotten'); };
+    await expect(f.split()).rejects.toThrow('interrupted forgotten');
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null }];
+    vi.mocked(f.api.downloadRange).mockResolvedValue(new TextEncoder().encode('asset'));
+    await f.vault.trash('A');
+    vi.spyOn(f.vault, 'processText').mockRejectedValueOnce(new Error('write failed after create'));
+    await f.engine.stopRoot(R, 'left');
+    const path = 'Shared with me/Owner · Shared/Note.md';
+    expect(f.engine.rootRecord(N)).toMatchObject({ restorePending: true });
+    // Even at the interrupted boundary, creation must have written the durable text.
+    expect.soft(await f.vault.readText(path)).toBe('base');
+    await f.engine.stop();
+    f.checkpoint = undefined;
+    f.engine = f.makeEngine();
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect.soft(await f.vault.readText(path)).toBe('base');
+    expect(f.engine.rootRecord(N)).not.toHaveProperty('restorePending');
+    const attached = await f.engine.attach(NOTE, 'live');
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe(attached.getText('content').toString()));
+    expect.soft(f.server.liveText(NOTE)).toBe('base');
+    await f.server.flush(NOTE);
+    expect.soft(f.server.kapi.text(NOTE)).toBe('base');
+    expect(f.server.kapi.stores.length).toBeGreaterThan(0);
+    for (const stored of f.server.kapi.stores) {
+      const received = new Y.Doc(); Y.applyUpdate(received, stored.state);
+      expect.soft(received.getText('content').toString()).not.toBe('');
+      received.destroy();
+    }
+  });
+
   it.each(['folder', 'file'] as const)('adoption hands over with zero transfers (%s)', async (kind) => {
     const f = await fixture(kind);
     const before = await disk(f.vault);

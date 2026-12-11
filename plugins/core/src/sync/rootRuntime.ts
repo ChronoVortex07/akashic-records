@@ -1949,6 +1949,7 @@ class RoutedRootAdapter implements VaultAdapter {
   writeText(path: string, text: string): Promise<void> { return this.delegate.writeText(path, text); }
   writeBinary(path: string, data: Uint8Array): Promise<void> { return this.delegate.writeBinary(path, data); }
   createEmptyFile(path: string): Promise<boolean> { return this.delegate.createEmptyFile(path); }
+  createTextFile(path: string, text: string): Promise<boolean> { return this.delegate.createTextFile(path, text); }
   deleteFile(path: string): Promise<void> { return this.delegate.deleteFile(path); }
   processText(path: string, fn: (current: string) => string): Promise<void> {
     return this.delegate.processText(path, fn);

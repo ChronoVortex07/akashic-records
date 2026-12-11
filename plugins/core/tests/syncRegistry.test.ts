@@ -494,3 +494,32 @@ it('P2b F11r preserves repeated arrivals separated by a rename', async () => {
   expect((await registry.deferredVaultChanges()).map(({ change }) => change)).toEqual([first, rename, first]);
   registry.close();
 });
+
+it('placement rebases every deferred path in the same durable transaction', async () => {
+  const idb = new IDBFactory();
+  const registry = await openRegistry(INSTALL_ID, idb);
+  const root: RootRecord = { rootId: ROOT_ID, name: 'Shared', kind: 'folder', role: 'editor', ownerName: '',
+    storeName: 'nested', path: 'A/Shared', state: 'active' };
+  await registry.putRoot(root);
+  await registry.deferVaultChanges([
+    { type: 'rename', kind: 'file', oldPath: 'a/shared/Old.md', path: 'A/Shared/New.md' },
+    { type: 'rename', kind: 'file', oldPath: 'A/Shared/New.md', path: 'Outside/New.md' },
+    { type: 'create', kind: 'file', path: 'A/Shared/Deep/New.md' },
+    { type: 'modify', kind: 'file', path: 'A/Sharedness/Unrelated.md' },
+    { type: 'delete', kind: 'file', path: 'A/Shared/Deleted.md' },
+  ], true);
+  const ids = (await registry.deferredVaultChanges()).map(({ id }) => id);
+  await registry.rebasePaths(root.path, 'New', { ...root, path: 'New', restorePending: true });
+  registry.close();
+  const reopened = await openRegistry(INSTALL_ID, idb);
+  expect(await reopened.roots()).toEqual([{ ...root, path: 'New', restorePending: true }]);
+  expect((await reopened.deferredVaultChanges()).map(({ id }) => id)).toEqual(ids);
+  expect((await reopened.deferredVaultChanges()).map(({ change }) => change)).toEqual([
+    { type: 'rename', kind: 'file', oldPath: 'New/Old.md', path: 'New/New.md' },
+    { type: 'rename', kind: 'file', oldPath: 'New/New.md', path: 'Outside/New.md' },
+    { type: 'create', kind: 'file', path: 'New/Deep/New.md' },
+    { type: 'modify', kind: 'file', path: 'A/Sharedness/Unrelated.md' },
+    { type: 'delete', kind: 'file', path: 'New/Deleted.md' },
+  ]);
+  reopened.close();
+});

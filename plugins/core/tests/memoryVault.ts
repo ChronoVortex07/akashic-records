@@ -14,6 +14,7 @@ export type MemoryVaultCall =
   | { method: 'writeText'; path: string; text: string }
   | { method: 'writeBinary'; path: string; data: Uint8Array }
   | { method: 'createEmptyFile'; path: string }
+  | { method: 'createTextFile'; path: string; text: string }
   | { method: 'deleteFile'; path: string }
   | { method: 'processText'; path: string }
   | { method: 'createFolder'; path: string }
@@ -153,6 +154,15 @@ export class MemoryVault implements VaultAdapter {
       size: 0,
       binary: new Uint8Array(),
     });
+    this.emit({ type: 'create', path, kind: 'file' });
+    return true;
+  }
+
+  async createTextFile(path: string, text: string): Promise<boolean> {
+    this.calls.push({ method: 'createTextFile', path, text });
+    if (this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path)) return false;
+    this.addParents(path);
+    this.entries.set(path, { path, kind: 'file', mtime: this.nextMtime++, size: byteLength(text), text });
     this.emit({ type: 'create', path, kind: 'file' });
     return true;
   }

@@ -419,6 +419,7 @@ Queued operations on handed-over nodes land once in the nested root via the `mov
 parent's binding as the engine resolves it, so it also works when the parent was started from its registry record
 with no stored binding.
 On parent loss, the adoption journal's copied marker preserves the nested store and finishes the data hand-over; missing files carry `restorePending` in the same placement write, retry on startup or `startRoot`, and clear it only after successful restoration.
+Restoring a missing note exclusively creates it with its durable text in the same write, through the vault adapter; a crash must never leave an intermediate empty note that reconciliation can send as a shared edit.
 
 **Deleting over mounts.** A delete whose subtree holds mounts needs manager or owner on every nested root it reaches;
 otherwise the op answers `nested_root` and the plugin undoes the delete locally with one notice, naming the item that
