@@ -74,6 +74,8 @@ interface ManagedDoc {
   networkDocument: Y.Doc;
   diskDocument: Y.Doc;
   handoverBaseline: Uint8Array | undefined;
+  /** The file's actual text while the disk baseline describes newer editor text (`fileBehindSha256`). */
+  fileBehindText: string | undefined;
   needsServerDiskBaseline: boolean;
   provider: HocuspocusProvider | null;
   lifecycleTail: Promise<void>;
@@ -515,8 +517,16 @@ export class DocManager implements DocHooks {
       const text = snapshot ?? await this.adapter.readText(currentNode.path);
       const hash = snapshotHash ?? await sha256(text);
       if (currentNode.syncedSha256 === hash) return;
+      // The file has not caught up with text already held here: it carries no edit. Unless the editor still owns
+      // the file, write-back brings it level (and clears the marker).
+      if (this.isStaleFile(state, text)) {
+        if (snapshot === undefined) await this.performWriteBack(state);
+        return;
+      }
+      // An editor snapshot is not the file: record what the file actually holds alongside the baseline.
+      const fileText = snapshot === undefined ? text : await this.readFileOrNull(currentNode.path);
       if (await this.preserveViewerText(state, currentNode, text)) return;
-      if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash)) return;
+      if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash, fileText)) return;
       if (this.isRevoked(nodeId)) {
         if (!await this.refreshRevocation(nodeId)) {
           await this.ingestHandover(state, text);
@@ -543,7 +553,7 @@ export class DocManager implements DocHooks {
         await this.ingestHandover(state, text);
         this.applyDiskText(state, text);
         await this.awaitDurable(state);
-        await this.persistIngestBaseline(state);
+        await this.persistIngestBaseline(state, text, fileText);
         if (!recoveredRevocation) await this.waitUntilSettled(state);
         await this.performWriteBack(state);
         complete = true;
@@ -565,6 +575,7 @@ export class DocManager implements DocHooks {
     node: LocalNode,
     text: string,
     hash: string,
+    fileText: string | null,
   ): Promise<boolean> {
     while (state.document.getText(TEXT_KEY).toJSON() === text) {
       const sequence = state.nextUpdateSequence;
@@ -575,6 +586,7 @@ export class DocManager implements DocHooks {
       const stats = await this.adapter.stat(node.path);
       const latest = await this.note(node.id);
       if (stats === null || latest === null || !sameNode(node, latest)) return false;
+      const fileBehindSha256 = await fileBehindFor(text, fileText);
       await this.store.mutate({
         putNodes: [{
           ...latest,
@@ -583,8 +595,10 @@ export class DocManager implements DocHooks {
           size: stats.size,
           diskBaseline: diskState,
           handoverBaseline: undefined,
+          fileBehindSha256,
         }],
       });
+      state.fileBehindText = fileBehindSha256 === undefined ? undefined : fileText!;
       this.resetDiskDocument(state, diskState);
       state.needsServerDiskBaseline = false;
       return true;
@@ -676,12 +690,13 @@ export class DocManager implements DocHooks {
           if (restoring || this.roleGate?.role() === 'viewer') {
             if (current !== rescued && current !== state.diskDocument.getText(TEXT_KEY).toJSON()
               && current !== state.document.getText(TEXT_KEY).toJSON()
+              && !this.isStaleFile(state, current)
               && !this.roleGate?.isOwnText(startedNode.path, current)) {
               // processText is synchronous: keep the racing text on disk until its rescue is durable.
               preserve = current;
               return current;
             }
-          } else this.applyDiskText(state, current);
+          } else if (!this.isStaleFile(state, current)) this.applyDiskText(state, current);
           const output = state.document.getText(TEXT_KEY).toJSON();
           writes.push({ output, state: Y.encodeStateAsUpdate(state.document) });
           return output;
@@ -720,8 +735,10 @@ export class DocManager implements DocHooks {
           size: stats.size,
           diskBaseline: written.state,
           handoverBaseline: undefined,
+          fileBehindSha256: undefined,
         }],
       });
+      state.fileBehindText = undefined;
       return;
     }
   }
@@ -763,6 +780,7 @@ export class DocManager implements DocHooks {
     for (const update of storedUpdates) Y.applyUpdate(document, update);
     const networkDocument = cloneDocument(document);
     const node = await this.note(nodeId);
+    const fileBehindText = node === null ? undefined : await this.loadFileBehind(node);
     const diskDocument = node?.diskBaseline === undefined ? cloneDocument(document) : new Y.Doc();
     if (node?.diskBaseline !== undefined) Y.applyUpdate(diskDocument, node.diskBaseline);
     if (node?.diskBaseline === undefined && initialDiskText !== undefined) {
@@ -774,6 +792,7 @@ export class DocManager implements DocHooks {
       networkDocument,
       diskDocument,
       handoverBaseline: node?.handoverBaseline,
+      fileBehindText,
       needsServerDiskBaseline: initialDiskText === undefined && storedUpdates.length === 0,
       provider: null,
       lifecycleTail: Promise.resolve(),
@@ -1235,6 +1254,8 @@ export class DocManager implements DocHooks {
 
   private async ingestHandover(state: ManagedDoc, text: string): Promise<void> {
     if (state.handoverBaseline === undefined) return;
+    // A stale file is not a save of the handed-over editor text; the handover waits for one.
+    if (this.isStaleFile(state, text)) return;
     await this.awaitDurable(state);
     const node = await this.note(state.nodeId);
     if (node === null) return;
@@ -1247,7 +1268,9 @@ export class DocManager implements DocHooks {
       // A crash must observe either the unconsumed handover or both its merged
       // update and the newly acknowledged disk text, never a stale merge base.
       await this.store.mutate({
-        putNodes: [{ ...node, diskBaseline: Y.encodeStateAsUpdate(baseline), handoverBaseline: undefined }],
+        putNodes: [{
+          ...node, diskBaseline: Y.encodeStateAsUpdate(baseline), handoverBaseline: undefined, fileBehindSha256: undefined,
+        }],
         appendUpdates: [{ nodeId: state.nodeId, update }],
       });
       Y.applyUpdate(state.document, update, REMOTE_RELAY);
@@ -1256,11 +1279,30 @@ export class DocManager implements DocHooks {
       state.diskDocument = baseline;
       baseline = undefined;
       state.handoverBaseline = undefined;
+      state.fileBehindText = undefined;
       this.ingestedHandovers.set(state.nodeId, Y.encodeStateAsUpdate(state.document));
     } finally {
       baseline?.destroy();
       merged.destroy();
     }
+  }
+
+  /** The one check every consumer of file text makes before treating it as an edit. */
+  private isStaleFile(state: ManagedDoc, text: string): boolean {
+    return state.fileBehindText !== undefined && text === state.fileBehindText;
+  }
+
+  private async readFileOrNull(path: string): Promise<string | null> {
+    return await this.adapter.pathExists(path) ? this.adapter.readText(path) : null;
+  }
+
+  /** A marker survives a restart only while the file still holds the text it names. */
+  private async loadFileBehind(node: LocalNode): Promise<string | undefined> {
+    if (node.fileBehindSha256 === undefined) return undefined;
+    const current = await this.readFileOrNull(node.path);
+    if (current !== null && await sha256(current) === node.fileBehindSha256) return current;
+    await this.store.mutate({ putNodes: [{ ...node, fileBehindSha256: undefined }] });
+    return undefined;
   }
 
   private applyDiskText(state: ManagedDoc, text: string): void {
@@ -1289,9 +1331,10 @@ export class DocManager implements DocHooks {
     if (node !== null) await this.store.mutate({ putNodes: [{ ...node, diskBaseline: baseline, handoverBaseline: undefined }] });
   }
 
-  private async persistIngestBaseline(state: ManagedDoc): Promise<void> {
+  private async persistIngestBaseline(state: ManagedDoc, ingested: string, fileText: string | null): Promise<void> {
     const node = await this.note(state.nodeId);
     if (node === null) return;
+    const fileBehindSha256 = await fileBehindFor(ingested, fileText);
     // Keep the file metadata dirty until write-back succeeds, so a restart
     // retries that write using the updated baseline without re-ingesting it.
     await this.store.mutate({
@@ -1299,8 +1342,10 @@ export class DocManager implements DocHooks {
         ...node,
         diskBaseline: Y.encodeStateAsUpdate(state.diskDocument),
         handoverBaseline: undefined,
+        fileBehindSha256,
       }],
     });
+    state.fileBehindText = fileBehindSha256 === undefined ? undefined : fileText!;
   }
 
   private resetDiskDocument(
@@ -1476,6 +1521,11 @@ function sameBytes(left: Uint8Array | undefined, right: Uint8Array | undefined):
 
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error('Document synchronization failed');
+}
+
+/** The file's hash when an ingest moved the baseline to text the file does not hold. */
+async function fileBehindFor(ingested: string, fileText: string | null): Promise<string | undefined> {
+  return fileText !== null && fileText !== ingested ? sha256(fileText) : undefined;
 }
 
 async function sha256(text: string): Promise<string> {

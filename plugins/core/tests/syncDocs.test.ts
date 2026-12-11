@@ -12,6 +12,7 @@ import type { CheckAccess } from '../src/sync/access';
 import { DocManager } from '../src/sync/docs';
 import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
 import { PassCache, type PassApi } from '../src/sync/passes';
+import { sha256Bytes } from '../src/sync/hash';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
 
@@ -1151,6 +1152,135 @@ describe('DocManager', () => {
 
     expect(manager.ydoc(NOTE_ID)).toBeNull();
     expect(destroy).toHaveBeenCalledOnce();
+  });
+});
+
+describe('DocManager when the file is behind the editor (Y3)', () => {
+  const fileHash = (text: string) => sha256Bytes(new TextEncoder().encode(text));
+  const markerOf = async (store: LocalStore) => (await store.nodes()).find((node) => node.id === NOTE_ID)?.fileBehindSha256;
+
+  /** An editor-owned note whose snapshot ran the disk baseline ahead of the unsaved file. */
+  async function aheadOfFile(initial = 'base') {
+    const server = await serverWith([[NOTE_ID, initial]]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': initial });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const fixture = makeManager(server, store, vault, [NOTE_ID]);
+    const document = await fixture.manager.attach(NOTE_ID, 'live');
+    fixture.manager.isOpenInEditor = () => true;
+    await fixture.manager.ingestDisk(NOTE_ID, `${initial} typed`);
+    return { server, store, vault, document, ...fixture };
+  }
+
+  it('an editor snapshot ahead of the file never reads the stale file as a deletion', async () => {
+    const f = await aheadOfFile();
+    await f.manager.ingestDisk(NOTE_ID, 'base typed');
+    expect(await f.vault.readText('Note.md')).toBe('base');
+    expect(await markerOf(f.store)).toBe(await fileHash('base'));
+
+    f.manager.isOpenInEditor = () => false;
+    await f.manager.ingestDisk(NOTE_ID);
+
+    expect(f.document.getText('content').toString()).toBe('base typed');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'base typed', 'the relay lost the editor text');
+    expect(await f.vault.readText('Note.md')).toBe('base typed');
+    expect(await markerOf(f.store)).toBeUndefined();
+  });
+
+  it("the editor's save after a stale reconcile adds nothing twice", async () => {
+    const f = await aheadOfFile();
+    f.manager.isOpenInEditor = () => false;
+    await f.manager.ingestDisk(NOTE_ID);
+
+    await f.vault.writeText('Note.md', 'base typed more');
+    await f.manager.ingestDisk(NOTE_ID);
+
+    expect(f.document.getText('content').toString()).toBe('base typed more');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'base typed more', 'the save did not reach the relay once');
+  });
+
+  it('write-back against the stale file keeps the editor text', async () => {
+    const f = await aheadOfFile();
+    f.manager.isOpenInEditor = () => false;
+
+    await f.manager.writeBack(NOTE_ID);
+
+    expect(f.document.getText('content').toString()).toBe('base typed');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'base typed', 'the relay lost the editor text');
+    expect(await f.vault.readText('Note.md')).toBe('base typed');
+    expect(await markerOf(f.store)).toBeUndefined();
+  });
+
+  it('restart with the marker keeps the editor text', async () => {
+    const f = await aheadOfFile();
+    await f.manager.dispose();
+    expect(await f.vault.readText('Note.md')).toBe('base');
+    expect(await markerOf(f.store)).toBe(await fileHash('base'));
+
+    const second = makeManager(f.server, f.store, f.vault, [NOTE_ID]);
+    const document = await second.manager.attach(NOTE_ID, 'live');
+    expect(document.getText('content').toString()).toBe('base typed');
+    second.manager.isOpenInEditor = () => true;
+    await second.manager.ingestDisk(NOTE_ID, 'base');
+
+    expect(document.getText('content').toString()).toBe('base typed');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'base typed', 'the relay lost the editor text');
+    await second.manager.dispose();
+  });
+
+  it('a real outside edit clears the marker and merges as today', async () => {
+    const f = await aheadOfFile();
+    f.manager.isOpenInEditor = () => false;
+    await f.vault.writeText('Note.md', 'base edited');
+
+    await f.manager.ingestDisk(NOTE_ID);
+
+    expect(await markerOf(f.store)).toBeUndefined();
+    // The accepted trade-off: unsaved editor text is lost to an outside edit of the stale file.
+    expect(f.document.getText('content').toString()).toBe('base edited');
+  });
+
+  it("a viewer's stale read makes no rescue copy", async () => {
+    const server = await serverWith([[NOTE_ID, 'base']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'base' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const nodes = new Map((await store.nodes()).map((node) => [node.id, node]));
+    const gate = new RoleGate({ adapter: vault, store, notice: () => undefined,
+      clock: { now: () => 0 }, tree: { trackedNodes: () => nodes, restore: async () => undefined } });
+    await gate.initialize({ serviceUrl: server.url, vaultId: 'a'.repeat(32), userId: 'b'.repeat(32),
+      vaultName: 'Shared', boundAt: 0, role: 'editor' });
+    const { manager } = makeManager(server, store, vault, [NOTE_ID], 300, undefined, gate);
+    const document = await manager.attach(NOTE_ID, 'live');
+    manager.isOpenInEditor = () => true;
+    await manager.ingestDisk(NOTE_ID, 'base typed');
+    expect(await markerOf(store)).toBe(await fileHash('base'));
+
+    gate.setRole('viewer');
+    manager.isOpenInEditor = () => false;
+    await manager.ingestDisk(NOTE_ID);
+
+    const copies = (await vault.list()).filter((entry) => entry.kind === 'file' &&
+      gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
+    expect(copies).toHaveLength(0);
+    expect(document.getText('content').toString()).toBe('base typed');
+  });
+
+  it('a handover is never merged against the stale file', async () => {
+    const f = await aheadOfFile();
+    const handover = Y.encodeStateAsUpdate(f.document);
+    const node = (await f.store.nodes()).find((entry) => entry.id === NOTE_ID)!;
+    await f.store.mutate({ putNodes: [{ ...node, handoverBaseline: handover }] });
+    await f.manager.dispose();
+    expect(await f.vault.readText('Note.md')).toBe('base');
+
+    const destination = makeManager(f.server, f.store, f.vault, [NOTE_ID]);
+    await destination.manager.writeBack(NOTE_ID);
+
+    expect(await persistedText(f.store, NOTE_ID)).toBe('base typed');
+    expect(await f.vault.readText('Note.md')).toBe('base typed');
+    expect(await markerOf(f.store)).toBeUndefined();
+    await destination.manager.dispose();
   });
 });
 
