@@ -18,6 +18,8 @@ export class PlacedRootAdapter implements VaultAdapter {
     private readonly rootSource: RootRecord | (() => RootRecord),
     private readonly placementsSource: PlacementIndex | (() => PlacementIndex),
     private readonly deleteReceipts?: PluginDeleteReceipts,
+    private readonly placementSettled?: () => Promise<void>,
+    private readonly placementVersion: () => unknown = () => this.root(),
   ) {}
 
   get configDir(): string {
@@ -27,6 +29,10 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   async list(): Promise<LocalEntry[]> {
+    return this.readPlacement(() => this.listNow(), () => true);
+  }
+
+  private async listNow(): Promise<LocalEntry[]> {
     const entries = await this.adapter.list();
     return entries.flatMap((entry) => {
       const rel = this.visibleRel(entry.path);
@@ -36,11 +42,17 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   async pathExists(path: string): Promise<boolean> {
-    const vaultPath = this.visibleVaultPath(path);
-    return vaultPath === null ? false : this.adapter.pathExists(vaultPath);
+    return this.readPlacement(() => {
+      const vaultPath = this.visibleVaultPath(path);
+      return vaultPath === null ? Promise.resolve(false) : this.adapter.pathExists(vaultPath);
+    }, (exists) => !exists);
   }
 
   async listPath(path: string): Promise<LocalDirectoryListing> {
+    return this.readPlacement(() => this.listPathNow(path), () => true);
+  }
+
+  private async listPathNow(path: string): Promise<LocalDirectoryListing> {
     const root = this.root();
     if (root.kind === 'file') {
       if (path !== '') return { files: [], folders: [] };
@@ -54,11 +66,11 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   readText(path: string): Promise<string> {
-    return this.adapter.readText(this.requiredVaultPath(path));
+    return this.readPlacement(() => this.adapter.readText(this.requiredVaultPath(path)));
   }
 
   readBinary(path: string): Promise<Uint8Array> {
-    return this.adapter.readBinary(this.requiredVaultPath(path));
+    return this.readPlacement(() => this.adapter.readBinary(this.requiredVaultPath(path)));
   }
 
   writeText(path: string, text: string): Promise<void> {
@@ -128,8 +140,34 @@ export class PlacedRootAdapter implements VaultAdapter {
   }
 
   async stat(path: string): Promise<{ mtime: number; size: number } | null> {
-    const vaultPath = this.visibleVaultPath(path);
-    return vaultPath === null ? null : this.adapter.stat(vaultPath);
+    return this.readPlacement(() => {
+      const vaultPath = this.visibleVaultPath(path);
+      return vaultPath === null ? Promise.resolve(null) : this.adapter.stat(vaultPath);
+    }, (stats) => stats === null);
+  }
+
+  /** A rename can finish before its new index is published. Absence in that interval is not a deletion. */
+  private async readPlacement<T>(read: () => Promise<T>, reconsider: (value: T) => boolean = () => false): Promise<T> {
+    const before = this.placementVersion(), beforePath = this.root().path;
+    let result: { value: T } | { error: unknown };
+    try {
+      result = { value: await read() };
+    } catch (error) {
+      result = { error };
+    }
+    if ('value' in result && !reconsider(result.value)) return result.value;
+    // Publication failures are not read misses and must propagate without a retry.
+    await this.placementSettled?.();
+    if (before === this.placementVersion() && beforePath === this.root().path) {
+      if ('error' in result) throw result.error;
+      return result.value;
+    }
+    // Re-resolve through the live index, exactly once; never replace a failed read with empty content.
+    const retryPlacement = this.placementVersion(), retryPath = this.root().path;
+    const value = await read();
+    await this.placementSettled?.();
+    if (retryPlacement !== this.placementVersion() || retryPath !== this.root().path) throw new Error('Root placement changed during read');
+    return value;
   }
 
   onChange(cb: (change: LocalChange) => void): () => void {

@@ -800,18 +800,65 @@ describe('SyncEngine multi-root core', () => {
     expect(f.engine.status().aggregate).toMatchObject({ state: 'error', lastError: 'Sync engine is not running' });
   });
 
-  it('a nested restore continues past an entry that fails', async () => {
+  it.each(['startup first', 'move first'] as const)('a nested restore continues past an entry that fails (%s)', async (order) => {
     const f = await containerFixture('editor');
+    const renamed = deferred<void>(), readOldPlacement = deferred<void>();
+    const statHeld = deferred<void>(), mounted = deferred<void>();
+    const mount = f.engine.mountRoot.bind(f.engine);
+    vi.spyOn(f.engine, 'mountRoot').mockImplementation(async (root) => {
+      // Establish the first half of the ordering before the engine begins a placement transaction.
+      if (root.id === ROOT_B && order === 'startup first') await statHeld.promise;
+      await mount(root);
+      if (root.id === ROOT_B) mounted.resolve();
+    });
+    const stat = f.vault.stat.bind(f.vault), rename = f.vault.rename.bind(f.vault), read = f.vault.readText.bind(f.vault);
+    let held = false, oldReadFailed = false;
+    vi.spyOn(f.vault, 'stat').mockImplementation(async (path) => {
+      const result = await stat(path);
+      if (order === 'startup first' && path === 'B/Note.md' && !held && result !== null) {
+        held = true; statHeld.resolve(); await renamed.promise;
+      }
+      return result;
+    });
+    vi.spyOn(f.vault, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (order === 'startup first' && from === 'B') { renamed.resolve(); await readOldPlacement.promise; }
+    });
+    vi.spyOn(f.vault, 'readText').mockImplementation(async (path) => {
+      try { return await read(path); }
+      catch (error) {
+        if (path === 'B/Note.md') oldReadFailed = true;
+        throw error;
+      }
+      finally { if (path === 'B/Note.md' && held) readOldPlacement.resolve(); }
+    });
+    if (order === 'move first') {
+      const start = RootRuntime.prototype.start;
+      vi.spyOn(RootRuntime.prototype, 'start').mockImplementation(async function (this: RootRuntime, ...args) {
+        if (args[0].vaultId === ROOT_B) await mounted.promise;
+        return start.apply(this, args);
+      });
+    }
     const clean = 'clean nested note';
     f.nodes.get(ROOT_B)!.push(nodeView(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean)));
     const seeded = await openLocalStore('store-b', f.idb);
     await seeded.mutate({ putNodes: [localNode(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean), clean.length)] });
     const synced = new Y.Doc(); synced.getText('content').insert(0, clean);
     await seeded.appendUpdate(NOTE_CLEAN, Y.encodeStateAsUpdate(synced)); synced.destroy();
+    const updatesBefore = await seeded.updates(NOTE_B);
     seeded.close();
     await f.vault.writeText('B/Clean.md', clean);
     refuseParentDeletes(f);
     await f.engine.startAll(); await f.engine.rootsSettled();
+    // Startup must leave the durable copy intact and send no tree operation for the moved root.
+    // Attachment readiness does not join DocManager startup. Finish that phase before the separate user delete.
+    await Promise.all([ROOT_A, ROOT_B].map((rootId) =>
+      (f.engine.runtime(rootId) as unknown as { docs: { startup: Promise<void> } }).docs.startup));
+    expect(held).toBe(order === 'startup first');
+    expect(oldReadFailed).toBe(order === 'startup first');
+    expect(await f.vault.readText('A/Container/Shared/Note.md')).toBe('bravo');
+    expect(vi.mocked(f.api.applyOps).mock.calls.filter(([rootId]) => rootId === ROOT_B)).toEqual([]);
+    expect(await f.engine.runtime(ROOT_B)!.store.updates(NOTE_B)).toEqual(updatesBefore);
     f.engine.setRootActions(actionFixture(f, async () => null).actions);
     const restoreSynced = DocManager.prototype.restoreSynced;
     let failed: string | null = null;
@@ -828,7 +875,7 @@ describe('SyncEngine multi-root core', () => {
     emitDeletes(f.vault, ['A/Container']);
     f.clock.advance(250);
     await vi.waitFor(() => expect(Notice.messages.length).toBe(noticeCount + 1));
-    await parentSettled(f);
+    await parentTree(f.engine).flush();
 
     expect(failed).not.toBeNull();
     if (failed === NOTE_B) expect(await f.vault.readText('A/Container/Shared/Clean.md')).toBe(clean);

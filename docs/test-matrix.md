@@ -5,6 +5,19 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a fix wave 5 (2026-12-11): Z1's startup read used the still-published old placement after
+the directory had moved. Placed reads now wait for the affected root's move publication and re-resolve once;
+inventories also re-read, and read/publication failures never become empty content or transient absence.
+Placement versions detect a move away and back without confusing metadata updates with another move.
+The original probe reproduced on `2fa05ef`; both startup-first and move-first orderings use promise barriers.
+Focused validation: **346 passed**; **10/10** final full-package repetitions pass (1,989 tests each), with
+zero failures of either startup/placement ordering. Complete gate, bundle and separate startup/delete concern evidence is recorded in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/fixwave5-report.md`.
+
+| 3R-2a fix wave 5 mutation | Failing regression | Result and evidence (`.claude/spool/fixwave5/`) |
+|---|---|---|
+| Z1: bypass the placed adapter's wait for engine placement publication, retaining live resolution and retry | `a nested restore continues past an entry that fails (startup first)` | 1 failed: original old-placement startup rejection; reverse ordering passes (`mutation-final-barriers.log`, read-only Docker overlay). Earlier version also lost the final restored note (`mutation-validated.log`). Original HEAD RED: `red-probe.log`. |
+
 Milestone 3R-2a fix wave 4 (2026-12-11): Y1's deferred modify captured disk text before startup's merged write,
 then consumed it against the newer baseline. Vault-event and startup reads now join the document lifecycle.
 The same 23-versus-16 vector failure reproduced at `c6bf35b` (full-package run 4), so it predates waves 2–3.

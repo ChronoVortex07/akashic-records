@@ -9,6 +9,7 @@ import { classify, isAlwaysLocal } from '../src/sync/paths';
 import type { RootRecord } from '../src/sync/registry';
 import { trashSyncedEntries } from '../src/sync/tree';
 import { MemoryVault } from './memoryVault';
+import { deferred } from './helpers';
 
 const FIRST = '11111111111111111111111111111111';
 const SECOND = '22222222222222222222222222222222';
@@ -40,7 +41,7 @@ describe('placement index', () => {
     const index = new PlacementIndex([parent, nested], new Map(), '.obsidian');
     const adapter = new PlacedRootAdapter(vault, parent, index);
     expect(await adapter.list()).toEqual([]);
-    expect(() => adapter.readText('Shared.md')).toThrow('Path is outside this root');
+    await expect(adapter.readText('Shared.md')).rejects.toThrow('Path is outside this root');
     expect(() => adapter.writeText('Shared.md', 'wrong owner')).toThrow('Path is outside this root');
     await adapter.trash('Shared.md');
     expect(await vault.readText('A/Shared.md')).toBe('private bytes');
@@ -155,6 +156,112 @@ describe('placement index', () => {
 });
 
 describe('placed root adapter', () => {
+  it.each(['readText', 'readBinary', 'stat', 'pathExists', 'listPath', 'list'] as const)(
+    'Z1 re-resolves %s once after a placement publication', async (method) => {
+      let record = root(FIRST, 'Before');
+      const vault = new MemoryVault({ 'Before/Note.md': 'kept' });
+      const published = deferred<void>(), attempted = deferred<void>();
+      const adapter = new PlacedRootAdapter(vault, () => record,
+        () => new PlacementIndex([record], new Map(), '.obsidian'), undefined, () => published.promise);
+      await vault.rename('Before', 'After');
+      const original = vault[method].bind(vault);
+      const access = vi.spyOn(vault, method).mockImplementation((async (path?: string) => {
+        try { return await original(path!); }
+        finally { attempted.resolve(); }
+      }) as typeof original);
+      const reading = (method === 'list' ? adapter.list() : method === 'listPath' ? adapter.listPath('')
+        : adapter[method]('Note.md')).then((value) => ({ value }), (error: unknown) => ({ error }));
+      await attempted.promise;
+      record = { ...record, path: 'After' };
+      published.resolve();
+      const expected = {
+        readText: 'kept', readBinary: new TextEncoder().encode('kept'), stat: { mtime: expect.any(Number), size: 4 },
+        pathExists: true, listPath: { files: ['Note.md'], folders: [] },
+        list: [{ path: 'Note.md', kind: 'file', mtime: expect.any(Number), size: 4 }],
+      };
+      expect(await reading).toEqual({ value: expected[method] });
+      expect(access).toHaveBeenCalledTimes(2);
+      access.mockRestore();
+    });
+
+  it('Z1 preserves a read error when placement did not change', async () => {
+    const record = root(FIRST, 'Work');
+    const vault = new MemoryVault();
+    const read = vi.spyOn(vault, 'readText');
+    const adapter = new PlacedRootAdapter(vault, record, new PlacementIndex([record], new Map(), '.obsidian'));
+    await expect(adapter.readText('Missing.md')).rejects.toThrow('Expected a file');
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('Z1 propagates a missing read after its one placement retry', async () => {
+    let record = root(FIRST, 'Before');
+    const vault = new MemoryVault();
+    const read = vi.spyOn(vault, 'readText');
+    const adapter = new PlacedRootAdapter(vault, () => record,
+      () => new PlacementIndex([record], new Map(), '.obsidian'), undefined,
+      async () => { record = { ...record, path: 'After' }; });
+    await expect(adapter.readText('Missing.md')).rejects.toThrow('Expected a file');
+    expect(read.mock.calls).toEqual([['Before/Missing.md'], ['After/Missing.md']]);
+  });
+
+  it('Z1 rejects absence if placement moves again during the retry', async () => {
+    let record = root(FIRST, 'Before');
+    const vault = new MemoryVault();
+    const stat = vi.spyOn(vault, 'stat');
+    const adapter = new PlacedRootAdapter(vault, () => record,
+      () => new PlacementIndex([record], new Map(), '.obsidian'), undefined,
+      async () => { record = { ...record, path: record.path === 'Before' ? 'After' : 'Again' }; });
+    await expect(adapter.stat('Note.md')).rejects.toThrow('Root placement changed during read');
+    expect(stat.mock.calls).toEqual([['Before/Note.md'], ['After/Note.md']]);
+  });
+
+  it('Z1 re-resolves a missed read even when placement moves back to its original path', async () => {
+    let record = root(FIRST, 'Before');
+    const vault = new MemoryVault({ 'Before/Note.md': 'kept' });
+    await vault.rename('Before', 'Away');
+    const stat = vi.spyOn(vault, 'stat');
+    const adapter = new PlacedRootAdapter(vault, () => record,
+      () => new PlacementIndex([record], new Map(), '.obsidian'), undefined, async () => {
+        if (await vault.pathExists('Away')) {
+          await vault.rename('Away', 'Before');
+          record = { ...record };
+        }
+      });
+    await expect(adapter.stat('Note.md')).resolves.toMatchObject({ size: 4 });
+    expect(stat).toHaveBeenCalledTimes(2);
+  });
+
+  it('Z1 propagates publication failure instead of returning a transient absence', async () => {
+    let record = root(FIRST, 'Before');
+    const vault = new MemoryVault();
+    const stat = vi.spyOn(vault, 'stat');
+    let waiting = true;
+    const adapter = new PlacedRootAdapter(vault, () => record,
+      () => new PlacementIndex([record], new Map(), '.obsidian'), undefined, async () => {
+        if (waiting) {
+          waiting = false;
+          record = { ...record, path: 'After' };
+          throw new Error('publication failed');
+        }
+      });
+    await expect(adapter.stat('Note.md')).rejects.toThrow('publication failed');
+    expect(stat).toHaveBeenCalledTimes(1);
+  });
+
+  it('Z1 does not confuse metadata publication with another placement move during retry', async () => {
+    let record = root(FIRST, 'Before'), version = 0;
+    const vault = new MemoryVault({ 'After/Note.md': 'kept' });
+    const adapter = new PlacedRootAdapter(vault, () => record,
+      () => new PlacementIndex([record], new Map(), '.obsidian'), undefined, async () => {
+        if (version === 0) { record = { ...record, path: 'After' }; version++; }
+        else record = { ...record, ownerName: 'Updated' };
+      }, () => version);
+    await expect(adapter.readText('Note.md')).resolves.toBe('kept');
+    expect(vault.calls.filter(({ method }) => method === 'readText')).toEqual([
+      { method: 'readText', path: 'Before/Note.md' }, { method: 'readText', path: 'After/Note.md' },
+    ]);
+  });
+
   it.each(['Make local', 'child placement'] as const)('P2a F6 cleanup preserves physically nonempty folders containing %s', async (boundary) => {
     const records = [root(FIRST, 'Work')];
     if (boundary === 'child placement') records.push(root(SECOND, 'Work/Projects/Private'));

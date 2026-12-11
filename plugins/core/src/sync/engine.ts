@@ -153,6 +153,8 @@ export class SyncEngine {
   private changeTail: Promise<void> = Promise.resolve();
   private placementTail: Promise<void> = Promise.resolve();
   private placementPending = 0;
+  private readonly placementChanges = new Map<string, Promise<void>>();
+  private readonly placementVersions = new Map<string, number>();
   private readonly pendingChanges: Parameters<typeof routeChange>[0][] = [];
   private routingChanges = false;
   private deleteQuietPromise: Promise<void> | null = null;
@@ -429,7 +431,7 @@ export class SyncEngine {
           continue;
         }
         let restore = false;
-        await this.queuePlacement(async () => {
+        await this.queuePlacement(() => this.withPlacementChange(child.path, async () => {
           const preferred = `Shared with me/${surviving.ownerName} · ${surviving.name}`;
           const path = await selectPlacement(this, preferred, preferred, child.rootId);
           const pending = (await this.registry.pendingAdoptions()).find((row) => row.rootId === child.rootId);
@@ -466,7 +468,7 @@ export class SyncEngine {
           this.editorBindingToken = {};
           // Keep the copied journal until the new record no longer requests adoption.
           if (adopting) await this.registry.completeAdoption(child.rootId);
-        });
+        }));
         const updated = this.records.get(child.rootId)!;
         await this.startRoot(updated);
         void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
@@ -888,6 +890,13 @@ export class SyncEngine {
 
   /** F7: publish a new routing index only after the entire boundary move commits. */
   private async rebaseBoundaries(from: string, to: string, updated?: RootRecord): Promise<void> {
+    await this.withPlacementChange(from, () => this.rebaseBoundariesNow(from, to, updated));
+  }
+
+  private async rebaseBoundariesNow(from: string, to: string, updated?: RootRecord): Promise<void> {
+    for (const root of this.records.values()) {
+      if (pathContains(from, root.path)) this.placementVersions.set(root.rootId, (this.placementVersions.get(root.rootId) ?? 0) + 1);
+    }
     // A replay snapshot taken before this transaction no longer has current addresses.
     this.replayGeneration++;
     await this.registry.rebasePaths(from, to, updated);
@@ -911,6 +920,24 @@ export class SyncEngine {
     return result;
   }
 
+  /** Covers the disk rename through index publication, including every root carried by an ancestor move. */
+  private withPlacementChange<T>(from: string, task: () => Promise<T>): Promise<T> {
+    const roots = [...this.records.values()].filter((root) => pathContains(from, root.path))
+      .map((root) => [root.rootId, this.placementChanges.get(root.rootId)] as const);
+    const changing = Promise.resolve().then(task);
+    const settled = changing.then(() => undefined);
+    // The caller owns the failure; readers joining this publication still receive the rejection.
+    void settled.catch(() => undefined);
+    for (const [rootId] of roots) this.placementChanges.set(rootId, settled);
+    return changing.finally(() => {
+      for (const [rootId, previous] of roots) {
+        if (this.placementChanges.get(rootId) !== settled) continue;
+        if (previous === undefined) this.placementChanges.delete(rootId);
+        else this.placementChanges.set(rootId, previous);
+      }
+    });
+  }
+
   async moveRootLocally(rootId: string, to: string): Promise<boolean> {
     return this.queuePlacement(() => this.moveRootLocallyNow(rootId, to));
   }
@@ -927,9 +954,11 @@ export class SyncEngine {
     // A folder placed at vault top has no disk entry that can be renamed. Keep its
     // current local placement instead of flattening or collecting unrelated files.
     if (record.kind === 'folder' && (record.path === '' || to === '')) return false;
-    this.receipts.record(record.path, to);
-    await this.adapter.rename(record.path, to);
-    await this.updatePlacementNow(rootId, to);
+    await this.withPlacementChange(record.path, async () => {
+      this.receipts.record(record.path, to);
+      await this.adapter.rename(record.path, to);
+      await this.updatePlacementNow(rootId, to);
+    });
     return true;
   }
 
@@ -944,6 +973,11 @@ export class SyncEngine {
   private async updateRootFromAccountNow(root: RootInfo): Promise<void> {
     const record = this.records.get(root.id);
     if (record === undefined) return;
+    await this.withPlacementChange(record.path, () => this.updateAccountPlacement(record, root));
+    if (record.role !== root.role) await this.held.get(root.id)?.runtime.checkAccess('feed');
+  }
+
+  private async updateAccountPlacement(record: RootRecord, root: RootInfo): Promise<void> {
     let path = record.path;
     if (record.mount === undefined && record.path !== '' && nameKey(fileName(record.path)) === nameKey(record.name)
       && nameKey(record.name) !== nameKey(root.name)) {
@@ -955,7 +989,6 @@ export class SyncEngine {
         path = target;
       }
     }
-    const roleChanged = record.role !== root.role;
     await this.updateRootRecord({
       ...record,
       path,
@@ -964,7 +997,6 @@ export class SyncEngine {
       role: root.role,
       ownerName: root.ownerName,
     });
-    if (roleChanged) await this.held.get(root.id)?.runtime.checkAccess('feed');
   }
 
   rootForPath(vaultPath: string): RootRuntime | null {
@@ -1324,6 +1356,8 @@ export class SyncEngine {
         () => this.records.get(record.rootId) ?? record,
         () => this.index,
         this.pluginDeletes,
+        () => this.placementChanges.get(record.rootId) ?? Promise.resolve(),
+        () => this.placementVersions.get(record.rootId),
       ),
       ...(record.kind === 'file' ? { rescue: {
         adapter: this.adapter,
