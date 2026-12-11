@@ -314,6 +314,29 @@ describe('split adoption', () => {
     }
   });
 
+  it('typing ahead of the unsaved file survives the split hand-over', async () => {
+    const f = await fixture();
+    const path = 'A/Shared/Note.md';
+    // An editor holds the note and its snapshot carries typing Obsidian has not saved yet.
+    await f.engine.attach(NOTE, 'live');
+    await f.engine.ingestDisk(NOTE, 'base typed');
+    expect(await f.vault.readText(path)).toBe('base');
+
+    await f.split(); await f.engine.rootsSettled();
+    // The nested root reconciles the note with no editor attached (a one-shot attach aligns and writes back).
+    await f.engine.attach(NOTE, 'once');
+    await vi.waitFor(async () => expect(await f.vault.readText(path)).toBe('base typed'));
+
+    const nested = await f.engine.attach(NOTE, 'live');
+    await vi.waitFor(() => expect(nested.getText('content').toString()).toBe('base typed'));
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base typed'));
+    // Obsidian's later save of the same text plus more is applied once.
+    await f.vault.writeText(path, 'base typed more');
+    f.vault.emit({ type: 'modify', path, kind: 'file' });
+    await vi.waitFor(() => expect(nested.getText('content').toString()).toBe('base typed more'));
+    await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base typed more'));
+  });
+
   it.each(['folder', 'file'] as const)('adoption hands over with zero transfers (%s)', async (kind) => {
     const f = await fixture(kind);
     const before = await disk(f.vault);
