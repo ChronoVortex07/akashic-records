@@ -993,3 +993,72 @@ async function assertAdopted(f: Awaited<ReturnType<typeof fixture>>) {
   expect(await f.parent.updates(NOTE)).toEqual([]);
   expect((await nested.getBinding())?.vaultId).toBe(N);
 }
+
+it('a deferred ancestor rename drains without replaying unchanged boundaries', async () => {
+  const f = await fixture();
+  await replayDeferred(f.engine);
+  expect(await f.engine.moveRootLocally(R, 'Parent/A')).toBe(true);
+  await replayDeferred(f.engine);
+  await f.vault.rename('Parent', 'Moved');
+  await f.registry.deferVaultChanges([{ type: 'rename', kind: 'folder', oldPath: 'Parent', path: 'Moved' }]);
+  const samePathRebases: Array<[string, string]> = [];
+  const rebase = f.registry.rebasePaths.bind(f.registry);
+  vi.spyOn(f.registry, 'rebasePaths').mockImplementation(async (from, to, updated) => {
+    if (from === to) {
+      samePathRebases.push([from, to]);
+      // Bound a faulty replay loop so a regression fails instead of hanging.
+      if (samePathRebases.length === 3) await f.engine.retire();
+    }
+    await rebase(from, to, updated);
+  });
+  await replayDeferred(f.engine);
+  await vi.waitFor(async () => expect(samePathRebases.length === 3 ||
+    (await f.registry.deferredVaultChanges()).length === 0).toBe(true));
+  expect(samePathRebases).toEqual([]);
+  expect(await f.registry.deferredVaultChanges()).toEqual([]);
+  expect(f.engine.rootRecord(R)!.path).toBe('Moved/A');
+});
+
+it('overlapping replay triggers deliver a deferred change once', async () => {
+  const f = await fixture();
+  await replayDeferred(f.engine);
+  await f.vault.rename('A/Shared/Note.md', 'A/Shared/Renamed.md');
+  await f.registry.deferVaultChanges([{ type: 'rename', kind: 'file', oldPath: 'A/Shared/Note.md', path: 'A/Shared/Renamed.md' }]);
+  const routed: string[] = [];
+  const route = (f.engine as unknown as { routeVaultChange(change: { path: string }, replay: boolean, generation?: number): Promise<boolean> });
+  const original = route.routeVaultChange.bind(f.engine);
+  vi.spyOn(route, 'routeVaultChange').mockImplementation(async (change, replay, generation) => {
+    if (replay) routed.push(change.path);
+    return original(change, replay, generation);
+  });
+  await Promise.all([replayDeferred(f.engine), replayDeferred(f.engine), replayDeferred(f.engine)]);
+  expect(routed).toEqual(['A/Shared/Renamed.md']);
+  expect(await f.registry.deferredVaultChanges()).toEqual([]);
+});
+
+it('a placement committed while replay routing waits leaves the entry for a fresh pass', async () => {
+  const f = await fixture();
+  await replayDeferred(f.engine);
+  await f.vault.writeText('A/Shared/Note.md', 'edited');
+  await f.registry.deferVaultChanges([{ type: 'modify', kind: 'file', path: 'A/Shared/Note.md' }]);
+  // The move is queued after the pass's own placement wait and existence check, before routing classifies the change.
+  const exists = f.vault.pathExists.bind(f.vault);
+  let moving: Promise<boolean> | undefined;
+  vi.spyOn(f.vault, 'pathExists').mockImplementation(async (path) => {
+    const result = await exists(path);
+    if (path === 'A/Shared/Note.md' && moving === undefined) moving = f.engine.moveRootLocally(R, 'Moved');
+    return result;
+  });
+  const routed: Array<[string, boolean]> = [];
+  const route = (f.engine as unknown as { routeVaultChange(change: { path: string }, replay: boolean, generation?: number): Promise<boolean> });
+  const original = route.routeVaultChange.bind(f.engine);
+  vi.spyOn(route, 'routeVaultChange').mockImplementation(async (change, replay, generation) => {
+    const result = await original(change, replay, generation);
+    if (replay) routed.push([change.path, result]);
+    return result;
+  });
+  await replayDeferred(f.engine);
+  expect(await moving).toBe(true);
+  await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+  expect(routed).toEqual([['A/Shared/Note.md', false], ['Moved/Shared/Note.md', true]]);
+});

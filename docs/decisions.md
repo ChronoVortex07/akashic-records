@@ -422,6 +422,7 @@ On parent loss, the adoption journal's copied marker preserves the nested store 
 Restoring a missing note exclusively creates it with its durable text in the same write, through the vault adapter; a crash must never leave an intermediate empty note that reconciliation can send as a shared edit.
 Vault-event and restart ingestion read the note's disk text inside its document lifecycle queue, so an earlier merged write-back and its baseline update finish before that text is consumed.
 Startup and runtime disk reads resolve through the live placement; a failed or absent read overlapping a placement move waits for index publication and re-resolves once (inventories also re-read), preserving errors instead of interpreting a moved path as deletion or empty content.
+Deferred-change replay is single-flight (a trigger during a pass asks for one more pass over a fresh snapshot); a change routed under the pass's generation is acknowledged by id even when its own boundary move rebases the journal, while a placement that commits during routing's wait leaves the entry unrouted for the next pass.
 
 **Deleting over mounts.** A delete whose subtree holds mounts needs manager or owner on every nested root it reaches;
 otherwise the op answers `nested_root` and the plugin undoes the delete locally with one notice, naming the item that

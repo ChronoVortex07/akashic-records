@@ -5,6 +5,16 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a N1c (2026-12-11): fix wave 4's replay trigger after boundary rebases looped forever on a deferred
+ancestor rename (the route rebased its own entry to `Moved → Moved`, bumped the generation and refused the ack), and
+overlapping triggers routed one entry three times. Replay is single-flight; a routed entry is acknowledged by id unless
+the engine is stopping; a placement committing while routing waits returns the entry unrouted for a fresh pass.
+
+| 3R-2a N1c mutation | Failing regression | Result |
+|---|---|---|
+| Engine before N1c (`bbdaada`) | `a deferred ancestor rename drains without replaying unchanged boundaries`; `overlapping replay triggers deliver a deferred change once` | 2 failed: three `Moved → Moved` rebases; the rename routed 3 times. |
+| Remove routing's generation check after its placement wait | `a placement committed while replay routing waits leaves the entry for a fresh pass` | 1 failed: the stale path was routed as local-only and acknowledged (`[['A/Shared/Note.md', true]]`); the modify never reached the moved root. |
+
 Milestone 3R-2a fix wave 5 (2026-12-11): Z1's startup read used the still-published old placement after
 the directory had moved. Placed reads now wait for the affected root's move publication and re-resolve once;
 inventories also re-read, and read/publication failures never become empty content or transient absence.

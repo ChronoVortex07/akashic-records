@@ -291,7 +291,24 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      release notes `docs/release-notes/0.7.0-beta.1.md`. The git-ignored SDD ledger
      `.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/progress.md` holds every ruling and the deferred minors.
      Last full gate: backend 2,460, plugin 1,922 (64 skipped), live e2e 9/9 with nesting; bundle 712,245 B under the
-     owner-approved 800 KB guard. **Next:** final whole-branch review (and its fix wave), then the owner-approved
+     owner-approved 800 KB guard. **Wrap-up 2026-12-11:** final whole-branch review (two Opus areas) → final fix wave
+     `c6bf35b` (+ owner ruling: the note-header Share shares only that note) → codex-astra re-reviews drove fix waves
+     2 (`599d186`: group answers cover trashed companions; a copied hand-over keeps the survivor's store; durable
+     `restorePending` on re-placement; survivors leave `adoptingRoots`), 3 (`10343ab`: a restored note is created
+     WITH its text — the empty residue was confirmed to reach the relay, i.e. shared loss; re-placed survivors always
+     start; `registry.rebasePaths` re-addresses deferred changes) and N1 (`0f1ce2b`: a deferred change whose
+     destination is gone is dropped again — retention replayed stale renames onto unrelated files). Fix wave 4
+     (`2fa05ef`) fixed Y1 — a PRE-EXISTING production race (reproduced on `c6bf35b`): a deferred modify read the
+     disk text before DocManager startup's merged write-back and applied it stale (` remote` deleted, then re-inserted
+     by a new client) — rule: ingestion reads inside the document lifecycle queue; plus N1b (drops wait for
+     failed-restore roots and serialize with placements). Fix wave 5 (`bbdaada`) fixed Z1 — a pre-existing
+     startup-vs-placement race (local absence only, nothing sent): placed reads wait for a move's publication and
+     re-resolve once. N1c (controller, codex-sol reviewed): wave 4's replay trigger looped forever on a deferred
+     ancestor rename and overlapping triggers routed one entry 3x → single-flight replay, ack-after-route, and a
+     placement committing during routing's wait leaves the entry unrouted. **Known edge, PARKED (falling severity):**
+     Z2 — a user delete during unfinished DocManager startup can fail a read at the current placement and poison a
+     later refused-delete restore (local-only; `fixwave5-report.md`). The adoption-test 23≠16 failure first seen in
+     wave 2 was Y1. Ledger `progress.md` holds every ruling. **Next:** the owner-approved
      merge, push, schema-9 roll, `scripts/release.sh --beta 0.7.0-beta.1` and the device check N1–N10 (Android + iPad,
      owner + a second account; run N9 before upgrading the 0.6 device). Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both

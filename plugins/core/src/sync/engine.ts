@@ -136,6 +136,8 @@ export class SyncEngine {
   private arrivalSequence = 0;
   private readonly routingArrivals = new Set<Parameters<typeof routeChange>[0]>();
   private replayGeneration = 0;
+  private replayFlight: Promise<void> | null = null;
+  private replayAgain = false;
   private readonly held = new Map<string, HeldRoot>();
   private readonly records = new Map<string, RootRecord>();
   private readonly fileNodes = new Map<string, { id: string; path: string }>();
@@ -1704,15 +1706,19 @@ export class SyncEngine {
     this.emitStatus();
   }
 
-  private async routeVaultChange(change: Parameters<typeof routeChange>[0], waitForWork = false): Promise<void> {
+  /** With `replayGeneration`, returns false without routing when a placement committed while this call waited:
+   * the change's addresses predate that move, so the replay must take a fresh snapshot instead. */
+  private async routeVaultChange(change: Parameters<typeof routeChange>[0], waitForWork = false,
+    replayGeneration?: number): Promise<boolean> {
     if (this.placementPending > 0) await this.placementTail;
+    if (replayGeneration !== undefined && replayGeneration !== this.replayGeneration) return false;
     if (this.adoptingChange(change)) {
       await this.registry.deferVaultChanges([change], true);
-      return;
+      return true;
     }
     if (change.type === 'rename' && this.receipts.consume(change.oldPath, change.path)) {
       if (change.kind === 'folder') this.receipts.suppressDescendants(change.oldPath, change.path);
-      return;
+      return true;
     }
     const routes = routeChange(change, this.index, this.receipts);
     if (change.type === 'rename' && this.index.hasBoundariesWithin(change.oldPath) &&
@@ -1753,6 +1759,7 @@ export class SyncEngine {
         if (outcome === 'left') await this.stopRootNow(routed.rootId, 'left');
       }
     }
+    return true;
   }
 
   private trackRoutedWork(work: Promise<void>, change: Parameters<typeof routeChange>[0]): void {
@@ -1763,7 +1770,25 @@ export class SyncEngine {
     });
   }
 
-  private async replayDeferredChanges(): Promise<void> {
+  /** Single flight: a trigger during a pass asks for one more pass over a fresh snapshot, never a parallel one. */
+  private replayDeferredChanges(): Promise<void> {
+    if (this.replayFlight !== null) {
+      this.replayAgain = true;
+      return this.replayFlight.then(() => undefined, () => undefined);
+    }
+    const flight = (async () => {
+      try {
+        do {
+          this.replayAgain = false;
+          await this.replayDeferredPass();
+        } while (this.replayAgain && !this.lifecycle.signal.aborted);
+      } finally { this.replayFlight = null; }
+    })();
+    this.replayFlight = flight;
+    return flight;
+  }
+
+  private async replayDeferredPass(): Promise<void> {
     if (this.placementPending > 0) await this.placementTail;
     // A placement may finish while stop is preserving arrivals for the next engine.
     if (this.lifecycle.signal.aborted) return;
@@ -1775,10 +1800,21 @@ export class SyncEngine {
       return [resolved, source].some((entry) => entry !== null &&
         (this.records.get(entry.rootId)?.restorePending || !this.held.get(entry.rootId)?.runtime.canHandleChanges()));
     };
+    // A changed generation makes the rest of this snapshot stale: end the pass and take a fresh one.
+    const stale = (): boolean => {
+      if (generation === this.replayGeneration) return false;
+      this.replayAgain = true;
+      return true;
+    };
     for (const [offset, pending] of pendingChanges.entries()) {
-      if (generation !== this.replayGeneration) return;
+      if (stale()) return;
       let change = pending.change;
       if (this.adoptingChange(change)) continue;
+      // A journal rebase can turn an already-applied rename into one whose ends match: nothing to deliver.
+      if (change.type === 'rename' && change.oldPath === change.path) {
+        await this.registry.completeVaultChange(pending.id);
+        continue;
+      }
       for (const later of pendingChanges.slice(offset + 1)) {
         if (later.change.type !== 'rename') continue;
         const from = later.change.oldPath.split('/');
@@ -1804,11 +1840,18 @@ export class SyncEngine {
         continue;
       }
       // Failed root startup must not acknowledge its journal entries as local.
-      if (generation !== this.replayGeneration) return;
+      if (stale()) return;
       if (waitsForRecipient(change)) continue;
-      await this.routeVaultChange(change, true);
-      if (generation !== this.replayGeneration) return;
+      // A placement that committed while routing waited leaves the entry for a fresh snapshot (it was not routed).
+      if (!await this.routeVaultChange(change, true, generation)) {
+        this.replayAgain = true;
+        return;
+      }
+      // Routed means delivered, even when the route's own boundary move rebased this entry or bumped the generation.
+      // Only a stopping engine leaves it: its delivery may not have become durable.
+      if (this.lifecycle.signal.aborted) return;
       await this.registry.completeVaultChange(pending.id);
+      if (stale()) return;
     }
   }
 
