@@ -69,10 +69,11 @@ export interface LocalNode {
   /** Detached editor state, retained until its next disk save or write-back. */
   handoverBaseline?: Uint8Array;
   /**
-   * SHA-256 (hex) of the note file's actual text while `diskBaseline`/`syncedSha256` describe newer editor text
-   * that the file has not received yet. Absent when the file matches.
+   * SHA-256s (hex) of texts the note file may still hold while `diskBaseline` describes newer editor text it has
+   * not received yet: the file's own text when the baseline ran ahead, then each older editor snapshot the baseline
+   * moved past. Absent when the file matches the baseline.
    */
-  fileBehindSha256?: string;
+  fileBehind?: string[];
 }
 
 export interface LocalIncoming {
@@ -204,6 +205,8 @@ export interface TreeMutation {
   appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array }>;
   /** TreeSync-owned fields; the stored DocManager-owned disk baseline is preserved atomically. */
   putTreeNodes?: readonly LocalNode[];
+  /** Drop a node's file-behind marker on the stored record, only while it still holds `expected`. */
+  clearFileBehind?: ReadonlyArray<{ nodeId: string; expected: readonly string[] }>;
   deleteNodeIds?: readonly string[];
   enqueueOps?: readonly QueuedOp[];
   dequeueOpIds?: readonly string[];
@@ -688,10 +691,21 @@ class IndexedDbLocalStore implements LocalStore {
         if (isObject(current) && current.handoverBaseline instanceof Uint8Array) {
           next.handoverBaseline = current.handoverBaseline;
         }
-        if (isObject(current) && typeof current.fileBehindSha256 === 'string') {
-          next.fileBehindSha256 = current.fileBehindSha256;
+        if (isObject(current) && Array.isArray(current.fileBehind)) {
+          next.fileBehind = current.fileBehind as string[];
         }
         nodes.put(withNewestFileContent(next, isLocalNode(current) ? current : undefined));
+      };
+    }
+    for (const { nodeId, expected } of mutation.clearFileBehind ?? []) {
+      const currentRequest = nodes.get(nodeId);
+      currentRequest.onsuccess = () => {
+        const current: unknown = currentRequest.result;
+        if (!isLocalNode(current) || current.fileBehind === undefined) return;
+        if (current.fileBehind.join(',') !== expected.join(',')) return;
+        const next = { ...current };
+        delete next.fileBehind;
+        nodes.put(next);
       };
     }
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
@@ -921,7 +935,7 @@ function treeOwnedNode(node: LocalNode): LocalNode {
   const next = { ...node };
   delete next.diskBaseline;
   delete next.handoverBaseline;
-  delete next.fileBehindSha256;
+  delete next.fileBehind;
   return next;
 }
 
@@ -971,7 +985,8 @@ function isLocalNode(value: unknown): value is LocalNode {
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array) &&
     (value.handoverBaseline === undefined || value.handoverBaseline instanceof Uint8Array) &&
-    (value.fileBehindSha256 === undefined || typeof value.fileBehindSha256 === 'string');
+    (value.fileBehind === undefined
+      || Array.isArray(value.fileBehind) && value.fileBehind.every((hash) => typeof hash === 'string'));
 }
 
 function isLocalIncoming(value: unknown): value is LocalIncoming {

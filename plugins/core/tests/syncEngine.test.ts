@@ -3321,3 +3321,21 @@ function advanceDeleteWindow(fixture: Pick<Fixture, 'clock'>): void {
   if (!(fixture.clock instanceof FakeClock)) throw new Error('Delete-window test requires a manual clock');
   fixture.clock.advance(250);
 }
+
+it('a real downgrade does not rescue the known stale file (Y3)', async () => {
+  const f = await makeFixture({ openPaths: ['Note.md'] });
+  await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+  await f.engine.attach(NOTE_ID, 'live');
+  await f.engine.ingestDisk(NOTE_ID, 'hello typed');
+  await f.engine.ingestDisk(NOTE_ID, 'hello typed');
+  await waitFor(() => f.server.liveText(NOTE_ID) === 'hello typed', 'typing did not reach server');
+  expect((await f.store.nodes())[0]!.fileBehind).toBeDefined();
+  f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+  await f.engine.accessMonitor!.check('kick');
+  await f.engine.accessSettled;
+  const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
+    && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
+  const texts = await Promise.all(copies.map((entry) => f.vault.readText(entry.path)));
+  expect(texts).not.toContain('hello');
+  expect(await f.vault.readText('Note.md')).toBe('hello typed');
+});

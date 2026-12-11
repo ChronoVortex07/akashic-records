@@ -900,6 +900,12 @@ export class RootRuntime {
     return count;
   }
 
+  /** A note file matching its last synced text, or a text the plugin knows the file is behind on, holds no own edit. */
+  private async noteFileUnchanged(path: string, node: LocalNode): Promise<boolean> {
+    const hash = await sha256Bytes(await this.adapter.readBinary(path));
+    return hash === node.syncedSha256 || node.fileBehind?.includes(hash) === true;
+  }
+
   private async rescueAccessEditsInner(
     gate: RoleGate,
     snapshots: Map<string, string>,
@@ -936,7 +942,7 @@ export class RootRuntime {
         && (node.kind === 'file'
           ? file?.status === 'synced' && file.sha256 === node.syncedSha256
             && file.mtime === entry.mtime && file.size === entry.size
-          : await sha256Bytes(await this.adapter.readBinary(entry.path)) === node.syncedSha256);
+          : await this.noteFileUnchanged(entry.path, node));
       if (!unchanged) {
         await gate.preserve(entry.path);
       }

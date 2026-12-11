@@ -332,7 +332,10 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.startAll(); await f.engine.rootsSettled();
     expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'A/Shared', adoptionNeeded: true });
     expect(f.engine.runtime(ROOT_B)).toBeNull();
-    expect((await f.engine.runtime(ROOT_A)!.store.nodes()).find(({ id }) => id === NOTE_B)).toEqual(child);
+    // The record stays for adoption; DocManager's own disk baseline follows the text it applied (Y3: revoked exits
+    // persist the baseline like every other ingest).
+    expect((await f.engine.runtime(ROOT_A)!.store.nodes()).find(({ id }) => id === NOTE_B))
+      .toEqual({ ...child, diskBaseline: expect.any(Uint8Array), handoverBaseline: undefined, fileBehind: undefined });
     expect(await f.vault.readText('A/Shared/Note.md')).toBe('draft');
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });

@@ -8,12 +8,17 @@ after someone has performed it on that device. Never record tokens in this file 
 Milestone 3R-2a Y3 / 0.7.0-beta.2 (2026-12-11): typing that reached an editor snapshot before Obsidian saved it
 became the disk baseline while the file lagged; the split's nested root then diffed the stale file against it and
 deleted the typing on every device (live nesting e2e, ~3/10 runs with every container at `--cpus 0.5`, pre-existing
-since the hand-over shipped). The local note record now carries `fileBehindSha256`; a read of that stale file is never
-an edit; write-back or any different read clears it.
+since the hand-over shipped). The local note record now carries `fileBehind` (hashes of the file's own text and of older editor snapshots);
+a read of one of those is never an edit; a read equal to the baseline, write-back or any different read clears it.
+The final review (codex-astra) reproduced six gaps in the first version (an autosave of an older snapshot, revoked
+exits, catch-up through the fast path, the creation hook, a rename lost to marker validation, the access-loss rescue);
+each is now a permanent regression.
 
 | 3R-2a Y3 mutation | Failing regression | Result |
 |---|---|---|
 | `isStaleFile` always false | `syncDocs.test.ts` "DocManager when the file is behind the editor (Y3)" | 5 of 7 red (stale reconcile deletes `typed`; write-back; restart; viewer rescue copy; handover merged against the stale file); the two guard tests (save adds nothing twice, outside edit merges as today) stay green |
+| Remember only the file's own text, not older snapshots | "an earlier Obsidian save racing a second ingest keeps the newer typing" | 1 failed: the autosave of the older snapshot deleted ` more` |
+| No catch-up clear when the file equals the baseline | "saving the acknowledged snapshot clears the marker"; "a genuine revert after the snapshot was saved is ingested" | 2 failed: the marker stayed and the revert was discarded as stale |
 | `docs.ts` before Y3 (`7527f96`) | `syncAdoption.test.ts` "typing ahead of the unsaved file survives the split hand-over" | 1 failed: the nested root's one-shot write-back left `base` (the typing deleted) |
 
 Milestone 3R-2a N1c (2026-12-11): fix wave 4's replay trigger after boundary rebases looped forever on a deferred

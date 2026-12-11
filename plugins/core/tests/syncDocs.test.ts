@@ -1157,7 +1157,7 @@ describe('DocManager', () => {
 
 describe('DocManager when the file is behind the editor (Y3)', () => {
   const fileHash = (text: string) => sha256Bytes(new TextEncoder().encode(text));
-  const markerOf = async (store: LocalStore) => (await store.nodes()).find((node) => node.id === NOTE_ID)?.fileBehindSha256;
+  const markerOf = async (store: LocalStore) => (await store.nodes()).find((node) => node.id === NOTE_ID)?.fileBehind;
 
   /** An editor-owned note whose snapshot ran the disk baseline ahead of the unsaved file. */
   async function aheadOfFile(initial = 'base') {
@@ -1176,7 +1176,7 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
     const f = await aheadOfFile();
     await f.manager.ingestDisk(NOTE_ID, 'base typed');
     expect(await f.vault.readText('Note.md')).toBe('base');
-    expect(await markerOf(f.store)).toBe(await fileHash('base'));
+    expect(await markerOf(f.store)).toEqual([await fileHash('base')]);
 
     f.manager.isOpenInEditor = () => false;
     await f.manager.ingestDisk(NOTE_ID);
@@ -1215,7 +1215,7 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
     const f = await aheadOfFile();
     await f.manager.dispose();
     expect(await f.vault.readText('Note.md')).toBe('base');
-    expect(await markerOf(f.store)).toBe(await fileHash('base'));
+    expect(await markerOf(f.store)).toEqual([await fileHash('base')]);
 
     const second = makeManager(f.server, f.store, f.vault, [NOTE_ID]);
     const document = await second.manager.attach(NOTE_ID, 'live');
@@ -1254,7 +1254,7 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
     const document = await manager.attach(NOTE_ID, 'live');
     manager.isOpenInEditor = () => true;
     await manager.ingestDisk(NOTE_ID, 'base typed');
-    expect(await markerOf(store)).toBe(await fileHash('base'));
+    expect(await markerOf(store)).toEqual([await fileHash('base')]);
 
     gate.setRole('viewer');
     manager.isOpenInEditor = () => false;
@@ -1264,6 +1264,149 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
       gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
     expect(copies).toHaveLength(0);
     expect(document.getText('content').toString()).toBe('base typed');
+  });
+
+  it('an earlier Obsidian save racing a second ingest keeps the newer typing', async () => {
+    const f = await aheadOfFile();
+    const append = f.store.appendUpdate.bind(f.store);
+    vi.spyOn(f.store, 'appendUpdate').mockImplementationOnce(async (id, update) => {
+      await f.vault.writeText('Note.md', 'base typed');
+      await append(id, update);
+    });
+    await f.manager.ingestDisk(NOTE_ID, 'base typed more');
+    await f.manager.ingestDisk(NOTE_ID);
+    expect(f.document.getText('content').toString()).toBe('base typed more');
+  });
+
+  it('saving the acknowledged snapshot clears the marker', async () => {
+    const f = await aheadOfFile();
+    await f.manager.ingestDisk(NOTE_ID, 'base typed');
+    await f.vault.writeText('Note.md', 'base typed');
+    await f.manager.ingestDisk(NOTE_ID);
+    expect(await markerOf(f.store)).toBeUndefined();
+  });
+
+  it('a genuine revert after the snapshot was saved is ingested', async () => {
+    const f = await aheadOfFile();
+    await f.manager.ingestDisk(NOTE_ID, 'base typed');
+    await f.vault.writeText('Note.md', 'base typed');
+    await f.manager.ingestDisk(NOTE_ID);
+    f.manager.isOpenInEditor = () => false;
+    await f.vault.writeText('Note.md', 'base');
+    await f.manager.ingestDisk(NOTE_ID);
+    expect(f.document.getText('content').toString()).toBe('base');
+    expect(await f.vault.readText('Note.md')).toBe('base');
+  });
+
+  it('marker validation keeps a concurrent rename', async () => {
+    const f = await aheadOfFile();
+    await f.manager.dispose();
+    await f.vault.writeText('Note.md', 'base typed');
+    const stats = await f.vault.stat('Note.md');
+    const node = (await f.store.nodes())[0]!;
+    await f.store.mutate({ putNodes: [{ ...node, ...stats! }] });
+    const readText = f.vault.readText.bind(f.vault);
+    let reads = 0;
+    vi.spyOn(f.vault, 'readText').mockImplementation(async (path) => {
+      const text = await readText(path);
+      // loadAttachmentState reads first; marker validation reads second.
+      if (++reads === 2) {
+        await f.vault.rename('Note.md', 'Renamed.md');
+        await f.store.mutate({ putTreeNodes: [{ ...node, ...stats!, name: 'Renamed.md', path: 'Renamed.md' }] });
+      }
+      return text;
+    });
+    const next = makeManager(f.server, f.store, f.vault, [NOTE_ID]);
+    await next.manager.attach(NOTE_ID, 'live');
+    expect((await f.store.nodes())[0]!.path).toBe('Renamed.md');
+    await next.manager.dispose();
+  });
+
+  it('typing survives detach and state unload before write-back', async () => {
+    const f = await aheadOfFile();
+    f.manager.isOpenInEditor = () => false;
+    f.manager.detach(NOTE_ID);
+    await waitFor(() => f.manager.ydoc(NOTE_ID) === null, 'state did not unload');
+    await f.manager.writeBack(NOTE_ID);
+    expect(await f.vault.readText('Note.md')).toBe('base typed');
+    expect(await persistedText(f.store, NOTE_ID)).toBe('base typed');
+  });
+
+  it('a newer save arriving at the stale write-back is kept', async () => {
+    const f = await aheadOfFile();
+    f.manager.isOpenInEditor = () => false;
+    const process = f.vault.processText.bind(f.vault);
+    vi.spyOn(f.vault, 'processText').mockImplementationOnce(async (path, fn) => {
+      await f.vault.writeText(path, 'base typed more');
+      await process(path, fn);
+    });
+    await f.manager.ingestDisk(NOTE_ID);
+    expect(f.document.getText('content').toString()).toBe('base typed more');
+    expect(await f.vault.readText('Note.md')).toBe('base typed more');
+  });
+
+  it('the stale write-back yields when an editor takes the file at the callback', async () => {
+    const f = await aheadOfFile();
+    f.manager.isOpenInEditor = () => false;
+    const process = f.vault.processText.bind(f.vault);
+    vi.spyOn(f.vault, 'processText').mockImplementationOnce(async (path, fn) => {
+      f.manager.isOpenInEditor = () => true;
+      await process(path, fn);
+    });
+    await f.manager.ingestDisk(NOTE_ID);
+    expect(await f.vault.readText('Note.md')).toBe('base');
+    expect(await markerOf(f.store)).toBeDefined();
+  });
+
+  it('a completed file write whose node write failed recovers without duplicating remote text', async () => {
+    const f = await aheadOfFile();
+    await f.server.replaceText(NOTE_ID, 'base typed remote');
+    await waitFor(() => f.document.getText('content').toString() === 'base typed remote', 'remote text missing');
+    f.manager.isOpenInEditor = () => false;
+    vi.spyOn(f.store, 'mutate').mockRejectedValueOnce(new Error('interrupted node write'));
+    await expect(f.manager.writeBack(NOTE_ID)).rejects.toThrow('interrupted node write');
+    expect(await f.vault.readText('Note.md')).toBe('base typed remote');
+    expect(await markerOf(f.store)).toBeDefined();
+    await f.manager.dispose();
+    const next = makeManager(f.server, f.store, f.vault, [NOTE_ID]);
+    const doc = await next.manager.attach(NOTE_ID, 'live');
+    await next.manager.ingestDisk(NOTE_ID, 'base typed remote');
+    expect(doc.getText('content').toString()).toBe('base typed remote');
+    expect(await markerOf(f.store)).toBeUndefined();
+    await next.manager.dispose();
+  });
+
+  it('a creation hook never ingests the stale file into an empty marked document', async () => {
+    const server = await serverWith([[NOTE_ID, '']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'base' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+    manager.isOpenInEditor = () => true;
+    const doc = await manager.attach(NOTE_ID, 'live');
+    await manager.ingestDisk(NOTE_ID, '');
+    expect(await markerOf(store)).toBeDefined();
+    expect(await store.updates(NOTE_ID)).toHaveLength(0);
+    await manager.noteCreatedLocally(NOTE_ID);
+    expect(doc.getText('content').toString()).toBe('');
+  });
+
+  it('after revocation an editor snapshot still protects the stale file', async () => {
+    const server = await serverWith([[NOTE_ID, 'base']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'base' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
+    const doc = await manager.attach(NOTE_ID, 'live');
+    manager.isOpenInEditor = () => true;
+    await server.kick('node', NOTE_ID);
+    await waitFor(() => manager.getNoteState(NOTE_ID)?.kind === 'revoked', 'revocation not delivered');
+    vi.mocked(api.issuePasses).mockResolvedValue({ passes: [] });
+    await manager.ingestDisk(NOTE_ID, 'base typed');
+    expect(doc.getText('content').toString()).toBe('base typed');
+    expect(await markerOf(store)).toBeDefined();
+    await manager.ingestDisk(NOTE_ID);
+    expect(doc.getText('content').toString()).toBe('base typed');
   });
 
   it('a handover is never merged against the stale file', async () => {

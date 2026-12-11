@@ -51,6 +51,9 @@ because Obsidian saves the open note anyway.
 
 ## Design
 
+- **Shipped revision (final review, 2026-12-11):** the marker is a list, `fileBehind`: the hashes of the file's own
+  text and of every older editor snapshot the baseline moved past, because Obsidian can autosave any of them. A read
+  equal to the baseline clears it, through a transactional store clear. The original single-hash wording follows.
 - **The marker.** The local note node gets an optional durable field, `fileBehindSha256`: the SHA-256 of what
   the file actually holds while the disk baseline / `syncedSha256` describe newer text. The DocManager state
   also keeps that file text in memory (`fileBehindText`), because the write-back check runs inside the
