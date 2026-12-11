@@ -348,7 +348,18 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      tests that probed `providerMap` by the bare id now match `provider.configuration.name` (three had become checks that
      could not fail). CPU-limited live `sync.test.ts`: 0 of 120 runs failed after the fix vs 2 of 40 for the pre-fix control at
      the same load. Evidence: test matrix §1 "CI hang H1"; traces, instrumentation patch and loop scripts in
-     `.claude/spool/h1/`. Next: owner approval to merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
+     `.claude/spool/h1/`. Independent review (Opus subagent; Codex 5h was at 93%): fix correct, also closes a kick →
+     'unchanged' → new-provider variant; regression test fails 6/6 without the fix. **Follow-ups (not in beta.2):**
+     H1-F1 (server, Important): a released provider whose server route is already gone (refused auth, kick, or CLOSE
+     frames queued during a reconnect backoff and flushed after) leaves a pending Hocuspocus document per session
+     address; at `maxPendingDocuments` (100) the server resets that socket (4205) — every live note on it reconnects
+     and re-syncs, no hang, no loss. Before the fix the orphan was keyed per note. Fix shape: in
+     `installAdmissionCancellation` drop non-Auth frames to a session address whose route was released (short tombstone).
+     Needs a server roll. H1-F2: a server-initiated per-document CLOSE without an akashic-close signal still leaves
+     `runConnect`/`renew` waiting (only shutdown, malformed frames or a 4408 during renewal reach it) — minimal handler:
+     provider `onClose` while the shared socket is Connected and `state.provider === provider` rejects the sync waiters
+     so `renewalFailed` backoff takes over. H1-F3 (note): `claimAdmission` matches node + token, not the exact address.
+     Next: owner approval to merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
      delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
      offline … later committer" notice. Deferred: partial group placement if a companion start fails after the lead
