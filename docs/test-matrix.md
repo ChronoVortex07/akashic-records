@@ -5,6 +5,31 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+Milestone 3R-2a fix wave 4 (2026-12-11): Y1's deferred modify captured disk text before startup's merged write,
+then consumed it against the newer baseline. Vault-event and startup reads now join the document lifecycle.
+The same 23-versus-16 vector failure reproduced at `c6bf35b` (full-package run 4), so it predates waves 2–3.
+N1b waits for both recipients and pending restores before considering absence; drops re-read their journal entry
+and re-check generation/absence inside the placement queue. Every committed boundary move and successful
+`startRoot` retry triggers replay; a retired engine leaves its journal for its successor.
+Validation: 330 focused tests; 256 loaded adoption-file runs with zero failures; ten wholly green package
+repetitions (an eleventh passed adoption but exposed a separately reproduced older startup/placement race).
+Plugin, live e2e and combined gates pass; bundle 716,588 B under the unchanged 800,000 B guard.
+Full gates, loaded-run totals and bundle measurement are recorded in
+`.superpowers/sdd/2026-12-10-3r2a-share-part-of-a-folder/fixwave4-report.md`.
+Numbered spool names below identify observed runs; top-level retention later pruned them. The report preserves
+their commands/results and links retained evidence, including a fresh instrumented `c6bf35b` reproduction.
+
+| 3R-2a fix wave 4 mutation | Failing regression | Result and evidence (`.claude/spool/`) |
+|---|---|---|
+| Y1: capture the modify's disk text before joining the document lifecycle | `merges disk and durable edits ... replay before write-back: true` (imported, copied) | 2 failed, vector total 23 instead of 16; deterministic promise ordering, no timer (`2968-…` RED; isolated mutation `2975-scripts-plugin-sh-filter-akashic-records.log`) |
+| N1b: drop before checking recipient readiness/pending restoration (pre-fix code) | `deferred changes wait for a failed survivor restore` (startup, ready runtime, rename source) | 3 failed, journal prematurely empty (`2971-scripts-plugin-sh-filter-akashic-records.log`) |
+| N1b: ignore `restorePending` while retaining runtime readiness checks | same regression (ready runtime, rename source) | 2 failed; startup variant still passes (`2976-scripts-plugin-sh-filter-akashic-records.log`) |
+| N1b: execute the drop outside `queuePlacement`, retaining its other checks | `a deferred drop waits for a queued survivor placement ...` | 1 failed; journal lost before rebase and rename never delivered (`2977-scripts-plugin-sh-filter-akashic-records.log`) |
+| N1b: omit the queued destination-absence recheck | `a deferred drop rechecks absence ...` | 1 failed; returned file's entry acknowledged instead of retained for next replay (`2980-scripts-plugin-sh-filter-akashic-records.log`) |
+| N1b: omit replay after boundary rebase | `a local placement move triggers deferred replay ...` | 1 failed; no rename delivered (`2972-…` RED; isolated mutation `2978-scripts-plugin-sh-filter-akashic-records.log`) |
+| N1b: omit replay after successful root startup/restore retry | `deferred changes wait for a failed survivor restore` (all three cases) | 3 failed; retained entries never drain after recovery (`2981-scripts-plugin-sh-filter-akashic-records.log`) |
+| N1b: allow new placement-triggered replay on a retired engine | existing `P2a F7 rebases descendant placements and exclusions ... ordinary ancestor moves` | 1 failed; excluded file incorrectly announced (`2979-scripts-plugin-sh-filter-akashic-records.log`); guard restored |
+
 Milestone 3R-2a fix wave 3 (2026-12-11): note restoration creates the durable text in its creation write;
 re-placement ensures a stopped survivor runs; the placement transaction rebases deferred events, retaining
 undeliverable entries. X1's RED confirmed an empty-out update reached both the real test relay and its persisted

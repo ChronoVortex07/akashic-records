@@ -1415,7 +1415,7 @@ export class RootRuntime {
           let treeChanged = false;
           if (change.type === 'modify') {
             const nodeId = await this.noteIdAtPath(change.path);
-            if (nodeId !== null) await activeDocs.ingestDisk(nodeId, await adapter.readText(change.path));
+            if (nodeId !== null) await activeDocs.ingestDisk(nodeId);
             else if (trackedFile !== undefined) await activeFiles.localChanged(trackedFile.id);
             else {
               await activeTree.onLocalChange(change);

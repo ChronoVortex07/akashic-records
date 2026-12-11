@@ -243,11 +243,12 @@ export class DocManager implements DocHooks {
     return { failures, pendingUpdates };
   }
 
-  async ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void> {
+  /** Omit text for a vault event: its file is read only after earlier document work has finished. */
+  async ingestDisk(nodeId: string, text?: string, baseline?: Y.Doc): Promise<void> {
     this.ensureActive();
     await this.startup;
     this.ensureActive();
-    if (baseline !== undefined) {
+    if (baseline !== undefined && text !== undefined) {
       const node = await this.note(nodeId);
       if (node === null) return;
       const state = await this.state(nodeId);
@@ -494,19 +495,26 @@ export class DocManager implements DocHooks {
       if (node.kind !== 'note') continue;
       const stats = await this.adapter.stat(node.path);
       if (stats === null || stats.mtime === node.mtime && stats.size === node.size) continue;
-      await this.ingestDiskAfterStartup(node.id, await this.adapter.readText(node.path));
+      await this.ingestDiskAfterStartup(node.id);
     }
   }
 
-  private async ingestDiskAfterStartup(nodeId: string, text: string): Promise<void> {
-    const hash = await sha256(text);
+  private async ingestDiskAfterStartup(nodeId: string, snapshot?: string): Promise<void> {
+    const snapshotHash = snapshot === undefined ? undefined : await sha256(snapshot);
     const node = await this.note(nodeId);
-    if (node === null || node.syncedSha256 === hash) return;
+    if (node === null) return;
+    // Avoid loading an unchanged note. This preliminary read is never used to mutate a document.
+    if (node.syncedSha256 === (snapshotHash ?? await sha256(await this.adapter.readText(node.path)))) return;
     const state = await this.state(nodeId);
     await this.enqueueLifecycle(state, async () => {
       let recoveredRevocation = false;
       const currentNode = await this.note(nodeId);
-      if (currentNode === null || currentNode.syncedSha256 === hash) return;
+      if (currentNode === null) return;
+      // Read and consume disk text under the same lifecycle as write-back and its baseline update.
+      // A value captured before startup or queued work may describe the file before our own merged write.
+      const text = snapshot ?? await this.adapter.readText(currentNode.path);
+      const hash = snapshotHash ?? await sha256(text);
+      if (currentNode.syncedSha256 === hash) return;
       if (await this.preserveViewerText(state, currentNode, text)) return;
       if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash)) return;
       if (this.isRevoked(nodeId)) {

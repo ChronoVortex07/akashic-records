@@ -9,6 +9,7 @@ import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import { SyncApiError } from '../src/sync/api';
+import { DocManager } from '../src/sync/docs';
 import { syncEditorExtension } from '../src/sync/editor';
 import { sha256Bytes } from '../src/sync/hash';
 import { openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
@@ -33,6 +34,133 @@ afterEach(async () => {
 });
 
 describe('split adoption', () => {
+  it('a deferred drop rechecks absence and leaves a returned destination for the next replay', async () => {
+    const f = await fixture();
+    await replayDeferred(f.engine);
+    const path = 'A/Shared/Note.md';
+    await f.vault.trash(path);
+    await f.registry.deferVaultChanges([{ type: 'modify', kind: 'file', path }]);
+    const pending = await f.registry.deferredVaultChanges();
+    const exists = f.vault.pathExists.bind(f.vault);
+    let returning = true;
+    vi.spyOn(f.vault, 'pathExists').mockImplementation(async (file) => {
+      const present = await exists(file);
+      if (file === path && returning) {
+        returning = false;
+        await f.vault.writeText(path, 'base');
+      }
+      return present;
+    });
+    await replayDeferred(f.engine);
+    expect(await f.registry.deferredVaultChanges()).toEqual(pending);
+    await replayDeferred(f.engine);
+    expect(await f.registry.deferredVaultChanges()).toEqual([]);
+    expect(await f.vault.readText(path)).toBe('base');
+  });
+
+  it('a local placement move triggers deferred replay at the committed boundary', async () => {
+    const f = await fixture();
+    await replayDeferred(f.engine);
+    const change = { type: 'rename' as const, kind: 'file' as const,
+      oldPath: 'A/Shared/Note.md', path: 'A/Shared/Deferred.md' };
+    await f.vault.rename(change.oldPath, change.path);
+    await f.registry.deferVaultChanges([change]);
+    expect(await f.engine.moveRootLocally(R, 'Moved')).toBe(true);
+    await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
+      R, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'Deferred.md' })],
+    ]));
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    expect(await f.vault.readText('Moved/Shared/Deferred.md')).toBe('base');
+  });
+
+  it.each(['startup', 'ready runtime', 'rename source'] as const)('deferred changes wait for a failed survivor restore (%s)', async (failure) => {
+    const f = await fixture();
+    await f.split(); await f.engine.rootsSettled();
+    vi.spyOn(f.engine.runtime(N)!, 'restoreDeletedRoot').mockRejectedValueOnce(new Error('restore failed'));
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null }];
+    vi.mocked(f.api.downloadRange).mockResolvedValue(new TextEncoder().encode('asset'));
+    await f.vault.trash('A');
+    await f.engine.stopRoot(R, 'left');
+    const path = 'Shared with me/Owner · Shared/Note.md';
+    expect(f.engine.rootRecord(N)).toMatchObject({ restorePending: true });
+    expect(f.engine.runtime(N)!.canHandleChanges()).toBe(true);
+    expect(await f.vault.pathExists(path)).toBe(false);
+    await f.registry.deferVaultChanges([failure === 'rename source'
+      ? { type: 'rename', kind: 'file', oldPath: path, path: 'Unknown/Gone.md' }
+      : { type: 'modify', kind: 'file', path }]);
+    const pending = await f.registry.deferredVaultChanges();
+    if (failure === 'startup') {
+      await f.engine.stop(); f.engine = f.makeEngine();
+      const create = vi.spyOn(f.vault, 'createTextFile').mockRejectedValue(new Error('startup restore failed'));
+      await expect(f.engine.startAll()).rejects.toThrow('startup restore failed');
+      await replayDeferred(f.engine);
+      create.mockRestore();
+      expect(f.engine.runtime(N)!.canHandleChanges()).toBe(false);
+    } else await replayDeferred(f.engine);
+    expect.soft(await f.registry.deferredVaultChanges()).toEqual(pending);
+    expect(f.engine.rootRecord(N)).toMatchObject({ restorePending: true });
+    await f.engine.startRoot(f.engine.rootRecord(N)!); await f.engine.rootsSettled();
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    expect(await f.vault.readText(path)).toBe('base');
+    expect(f.engine.rootRecord(N)).not.toHaveProperty('restorePending');
+    expect(vi.mocked(f.api.applyOps).mock.calls.flatMap(([, ops]) => ops))
+      .not.toContainEqual(expect.objectContaining({ type: 'rename', node_id: NOTE }));
+  });
+
+  it('a deferred drop waits for a queued survivor placement to rebase its destination', async () => {
+    const f = await fixture();
+    await f.split(); await f.engine.rootsSettled(); await replayDeferred(f.engine);
+    const change = { type: 'rename' as const, kind: 'file' as const,
+      oldPath: 'A/Shared/Note.md', path: 'A/Shared/Deferred.md' };
+    await f.vault.rename(change.oldPath, change.path);
+    await f.registry.deferVaultChanges([change]);
+    const pending = await f.registry.deferredVaultChanges();
+    const reading = deferred<void>(), checkMissing = deferred<void>(), moved = deferred<void>();
+    const finishPlacement = deferred<void>(), dropAttempted = deferred<void>();
+    const exists = f.vault.pathExists.bind(f.vault);
+    let holdRead = true, dropping = false;
+    vi.spyOn(f.vault, 'pathExists').mockImplementation(async (path) => {
+      if (path === change.path && holdRead) {
+        holdRead = false; reading.resolve(); await checkMissing.promise;
+        dropping = true;
+      }
+      return exists(path);
+    });
+    const rename = f.vault.rename.bind(f.vault);
+    vi.spyOn(f.vault, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (from === 'A/Shared') { moved.resolve(); await finishPlacement.promise; }
+    });
+    // Observe either the old premature acknowledgement or the fixed queue admission, without a timer.
+    const placements = f.engine as unknown as { queuePlacement(task: () => Promise<unknown>): Promise<unknown> };
+    const queue = placements.queuePlacement.bind(placements);
+    vi.spyOn(placements, 'queuePlacement').mockImplementation((task) => {
+      const work = queue(task);
+      if (dropping) dropAttempted.resolve();
+      return work;
+    });
+    const complete = f.registry.completeVaultChange.bind(f.registry);
+    vi.spyOn(f.registry, 'completeVaultChange').mockImplementation(async (id) => {
+      await complete(id);
+      if (id === pending[0]!.id && dropping) dropAttempted.resolve();
+    });
+    const replaying = replayDeferred(f.engine);
+    await reading.promise;
+    f.api.listRoots = async () => [{ id: N, name: 'Shared', kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null }];
+    const leaving = f.engine.stopRoot(R, 'left');
+    try {
+      await moved.promise; checkMissing.resolve(); await dropAttempted.promise;
+      expect.soft(await f.registry.deferredVaultChanges()).toEqual(pending);
+    } finally { dropping = false; finishPlacement.resolve(); }
+    await leaving; await replaying; await f.engine.rootsSettled();
+    await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls.flatMap(([, ops]) => ops))
+      .toContainEqual(expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'Deferred.md' })));
+    expect(vi.mocked(f.api.applyOps).mock.calls.flatMap(([, ops]) => ops)
+      .filter((op) => op.type === 'rename' && op.node_id === NOTE)).toHaveLength(1);
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
+    expect(await f.vault.readText('Shared with me/Owner · Shared/Deferred.md')).toBe('base');
+  });
+
   it.each([false, true])('deferred survivor rename follows parent Leave placement (missing: %s)', async (missing) => {
     const f = await fixture();
     f.checkpoint = async (step) => {
@@ -467,9 +595,13 @@ describe('split adoption', () => {
   });
 
   it.each([
-    { step: 'imported', savedEditor: false }, { step: 'copied', savedEditor: false },
-    { step: 'imported', savedEditor: true }, { step: 'copied', savedEditor: true },
-  ])('merges disk and durable edits on adoption restart at $step (saved editor: $savedEditor)', async ({ step, savedEditor }) => {
+    { step: 'imported', savedEditor: false, replayBeforeWriteBack: false },
+    { step: 'copied', savedEditor: false, replayBeforeWriteBack: false },
+    { step: 'imported', savedEditor: true, replayBeforeWriteBack: false },
+    { step: 'copied', savedEditor: true, replayBeforeWriteBack: false },
+    { step: 'imported', savedEditor: false, replayBeforeWriteBack: true },
+    { step: 'copied', savedEditor: false, replayBeforeWriteBack: true },
+  ])('merges disk and durable edits on adoption restart at $step (saved editor: $savedEditor, replay before write-back: $replayBeforeWriteBack)', async ({ step, savedEditor, replayBeforeWriteBack }) => {
     const f = await fixture('folder', 'abc');
     const path = 'A/Shared/Note.md';
     const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'abc', extensions: [
@@ -494,6 +626,21 @@ describe('split adoption', () => {
     };
     await expect(f.split()).rejects.toThrow(`crash:${step}`);
     view.destroy(); await f.engine.stop(); f.checkpoint = undefined;
+    if (replayBeforeWriteBack) {
+      // Hold startup's merged write until the deferred modify has entered ingestion.
+      // Reading disk before joining the document lifecycle captures the stale file here.
+      const replayEntered = deferred<void>();
+      const process = f.vault.processText.bind(f.vault);
+      vi.spyOn(f.vault, 'processText').mockImplementation(async (file, update) => {
+        if (file === path) await replayEntered.promise;
+        await process(file, update);
+      });
+      const ingest = DocManager.prototype.ingestDisk;
+      vi.spyOn(DocManager.prototype, 'ingestDisk').mockImplementation(function (this: DocManager, ...args) {
+        if (args[0] === NOTE) replayEntered.resolve();
+        return ingest.apply(this, args);
+      });
+    }
     f.engine = f.makeEngine(); await f.engine.startAll(); await f.engine.rootsSettled();
     await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
     const attached = await f.engine.attach(NOTE, 'live');
@@ -822,6 +969,9 @@ async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base', st
   return f;
 }
 function tree(engine: SyncEngine): TreeSync { return (engine.runtime(R) as unknown as { tree: TreeSync }).tree; }
+function replayDeferred(engine: SyncEngine): Promise<void> {
+  return (engine as unknown as { replayDeferredChanges(): Promise<void> }).replayDeferredChanges();
+}
 function local(id: string, path: string, kind: LocalNode['kind'], parentId: string | null): LocalNode {
   return { id, path, name: path.split('/').at(-1)!, kind, parentId, revision: 1, mtime: 1, size: 4, syncedSha256: null };
 }

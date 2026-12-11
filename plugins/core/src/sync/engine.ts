@@ -401,7 +401,7 @@ export class SyncEngine {
     const record = this.records.get(rootId);
     const path = this.mountedPath(rootId);
     if (record !== undefined && path !== null && record.path !== path) {
-      await this.queuePlacement(() => this.updatePlacement(rootId, path));
+      await this.updatePlacement(rootId, path);
     }
   }
 
@@ -504,8 +504,10 @@ export class SyncEngine {
     const previous = this.rootStarts.get(record.rootId) ?? Promise.resolve();
     const starting = previous.catch(() => undefined).then(() => this.startRootNow(record));
     this.rootStarts.set(record.rootId, starting);
-    try { await starting; }
-    finally { if (this.rootStarts.get(record.rootId) === starting) this.rootStarts.delete(record.rootId); }
+    try {
+      await starting;
+      void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
+    } finally { if (this.rootStarts.get(record.rootId) === starting) this.rootStarts.delete(record.rootId); }
   }
 
   private async startRootNow(record: RootRecord): Promise<void> {
@@ -826,7 +828,11 @@ export class SyncEngine {
     }
   }
 
-  async updatePlacement(rootId: string, to: string, name?: string): Promise<void> {
+  updatePlacement(rootId: string, to: string, name?: string): Promise<void> {
+    return this.queuePlacement(() => this.updatePlacementNow(rootId, to, name));
+  }
+
+  private async updatePlacementNow(rootId: string, to: string, name?: string): Promise<void> {
     const record = this.records.get(rootId);
     if (record === undefined) throw new Error('Root is not held on this device');
     const updated = { ...record, path: to, ...(name === undefined ? {} : { name }) };
@@ -894,6 +900,8 @@ export class SyncEngine {
       }
     }
     await this.refreshIndex();
+    // Every boundary move can invalidate a running replay's snapshot, including local/account moves.
+    void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
   }
 
   private queuePlacement<T>(task: () => Promise<T>): Promise<T> {
@@ -912,7 +920,7 @@ export class SyncEngine {
     if (record === undefined) return false;
     if (record.mount !== undefined && this.mountedPath(rootId) !== to) return false;
     if (pathKey(record.path) === pathKey(to)) {
-      if (record.path !== to) await this.updatePlacement(rootId, to);
+      if (record.path !== to) await this.updatePlacementNow(rootId, to);
       return true;
     }
     if (!await this.placementAvailable(to, rootId)) return false;
@@ -921,7 +929,7 @@ export class SyncEngine {
     if (record.kind === 'folder' && (record.path === '' || to === '')) return false;
     this.receipts.record(record.path, to);
     await this.adapter.rename(record.path, to);
-    await this.updatePlacement(rootId, to);
+    await this.updatePlacementNow(rootId, to);
     return true;
   }
 
@@ -1723,8 +1731,16 @@ export class SyncEngine {
 
   private async replayDeferredChanges(): Promise<void> {
     if (this.placementPending > 0) await this.placementTail;
+    // A placement may finish while stop is preserving arrivals for the next engine.
+    if (this.lifecycle.signal.aborted) return;
     const generation = this.replayGeneration;
     const pendingChanges = await this.registry.deferredVaultChanges();
+    const waitsForRecipient = (change: Parameters<typeof routeChange>[0]): boolean => {
+      const resolved = this.index.resolve(change.path);
+      const source = change.type === 'rename' ? this.index.resolve(change.oldPath) : null;
+      return [resolved, source].some((entry) => entry !== null &&
+        (this.records.get(entry.rootId)?.restorePending || !this.held.get(entry.rootId)?.runtime.canHandleChanges()));
+    };
     for (const [offset, pending] of pendingChanges.entries()) {
       if (generation !== this.replayGeneration) return;
       let change = pending.change;
@@ -1737,20 +1753,25 @@ export class SyncEngine {
           change = { ...change, path: [later.change.path, ...parts.slice(from.length)].join('/') };
         }
       }
-      // Boundary moves re-address the journal in their own transaction (registry.rebasePaths), so a destination
-      // still missing here is gone: drop the change. Keeping it would replay it later against whatever unrelated
-      // content reuses the path.
+      // A failed restore can leave the destination absent even when its runtime is already accepting changes.
+      if (waitsForRecipient(change)) continue;
+      // Placement owns both disk moves and journal rebasing. An absence observed outside that queue can be
+      // the old address of a move whose registry transaction has not committed yet.
       if (change.type !== 'delete' && !await this.adapter.pathExists(change.path)) {
-        if (generation !== this.replayGeneration) return;
-        await this.registry.completeVaultChange(pending.id);
+        const dropped = await this.queuePlacement(async () => {
+          const current = (await this.registry.deferredVaultChanges()).find((entry) => entry.id === pending.id);
+          if (generation !== this.replayGeneration || current === undefined || current.change.type === 'delete'
+            || this.adoptingChange(current.change) || waitsForRecipient(current.change)) return false;
+          if (await this.adapter.pathExists(current.change.path) || generation !== this.replayGeneration) return false;
+          await this.registry.completeVaultChange(current.id);
+          return true;
+        });
+        if (!dropped) return;
         continue;
       }
       // Failed root startup must not acknowledge its journal entries as local.
       if (generation !== this.replayGeneration) return;
-      const resolved = this.index.resolve(change.path);
-      const source = change.type === 'rename' ? this.index.resolve(change.oldPath) : null;
-      // Wait while a recipient root cannot take the change; a change no root holds routes as local-only.
-      if ([resolved, source].some((entry) => entry !== null && !this.held.get(entry.rootId)?.runtime.canHandleChanges())) continue;
+      if (waitsForRecipient(change)) continue;
       await this.routeVaultChange(change, true);
       if (generation !== this.replayGeneration) return;
       await this.registry.completeVaultChange(pending.id);
