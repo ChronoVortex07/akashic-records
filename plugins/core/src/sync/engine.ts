@@ -1737,16 +1737,20 @@ export class SyncEngine {
           change = { ...change, path: [later.change.path, ...parts.slice(from.length)].join('/') };
         }
       }
+      // Boundary moves re-address the journal in their own transaction (registry.rebasePaths), so a destination
+      // still missing here is gone: drop the change. Keeping it would replay it later against whatever unrelated
+      // content reuses the path.
       if (change.type !== 'delete' && !await this.adapter.pathExists(change.path)) {
-        // A missing destination cannot prove delivery; retain the obligation for a later replay.
+        if (generation !== this.replayGeneration) return;
+        await this.registry.completeVaultChange(pending.id);
         continue;
       }
       // Failed root startup must not acknowledge its journal entries as local.
       if (generation !== this.replayGeneration) return;
       const resolved = this.index.resolve(change.path);
       const source = change.type === 'rename' ? this.index.resolve(change.oldPath) : null;
-      const recipients = [resolved, source].filter((entry) => entry !== null);
-      if (recipients.length === 0 || recipients.some((entry) => !this.held.get(entry.rootId)?.runtime.canHandleChanges())) continue;
+      // Wait while a recipient root cannot take the change; a change no root holds routes as local-only.
+      if ([resolved, source].some((entry) => entry !== null && !this.held.get(entry.rootId)?.runtime.canHandleChanges())) continue;
       await this.routeVaultChange(change, true);
       if (generation !== this.replayGeneration) return;
       await this.registry.completeVaultChange(pending.id);

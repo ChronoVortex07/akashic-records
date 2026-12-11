@@ -62,16 +62,19 @@ describe('split adoption', () => {
     await f.engine.stopRoot(R, 'left'); await f.engine.rootsSettled();
     expect(f.engine.runtime(N)!.canHandleChanges()).toBe(true);
     if (missing) {
-      // Restore has the tracked source's bytes, but no evidence that the destination exists.
-      // Keep the re-addressed rename until it can be replayed, rather than sending it without its file.
-      await f.engine.stop();
-      expect(await f.registry.deferredVaultChanges()).toEqual([{ ...pending,
-        change: { type: 'rename', kind: 'file', oldPath: `${path}/Note.md`, path: `${path}/Deferred.md` } }]);
+      // Restore brings back the tracked source; the re-addressed rename's destination never existed there, so the
+      // rename is dropped (the note keeps its old name) instead of waiting for unrelated content at that path.
+      await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
       expect(await f.vault.readText(`${path}/Note.md`)).toBe('base');
-      expect(f.api.applyOps).not.toHaveBeenCalled();
-      await f.vault.rename(`${path}/Note.md`, `${path}/Deferred.md`);
+      // N1: a later, unrelated file at the old destination is never taken for the note.
+      await f.vault.writeText(`${path}/Deferred.md`, 'unrelated');
+      await f.engine.stop();
       f.checkpoint = undefined; f.engine = f.makeEngine();
       await f.engine.startAll(); await f.engine.rootsSettled();
+      expect(await f.vault.readText(`${path}/Note.md`)).toBe('base');
+      expect(vi.mocked(f.api.applyOps).mock.calls.flatMap(([, ops]) => ops))
+        .not.toContainEqual(expect.objectContaining({ type: 'rename', node_id: NOTE }));
+      return;
     }
     await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
       N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'Deferred.md' })],
@@ -81,7 +84,7 @@ describe('split adoption', () => {
     expect(await f.vault.pathExists(`${path}/Note.md`)).toBe(false);
   });
 
-  it.each([false, true])('keeps an unaddressable deferred survivor change (destination exists: %s)', async (existsOnDisk) => {
+  it.each([false, true])('acknowledges an unaddressable deferred survivor change without sending it (destination exists: %s)', async (existsOnDisk) => {
     const f = await fixture();
     f.checkpoint = async (step) => { if (step === 'copied') throw new Error('interrupted copied'); };
     await expect(f.split()).rejects.toThrow('interrupted copied');
@@ -99,9 +102,10 @@ describe('split adoption', () => {
     });
     await f.engine.stopRoot(R, 'left'); await f.engine.rootsSettled();
     await replayed.promise;
-    // Wait for a subsequent registry transaction, including a possible erroneous acknowledgement.
+    expect(pending).toHaveLength(1);
+    // Outside every root the change is local-only (or its destination is gone): acknowledged, never replayed later.
+    await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
     await f.engine.stop();
-    expect(await f.registry.deferredVaultChanges()).toEqual(pending);
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });
 
