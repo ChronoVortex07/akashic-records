@@ -985,6 +985,9 @@ export class DocManager implements DocHooks {
     let provider!: HocuspocusProvider;
     provider = new HocuspocusProvider({
       name: state.nodeId,
+      // Every provider has its own address on the shared socket: replies to a released provider
+      // for this note (an update acknowledgement, the answer to its Close) must never reach its successor.
+      sessionAwareness: true,
       document: state.networkDocument,
       websocketProvider: this.sharedSocket(),
       token: async () => {

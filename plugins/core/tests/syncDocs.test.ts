@@ -224,6 +224,31 @@ describe('DocManager', () => {
     expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello after restore');
   });
 
+  it('a note synced again right after its release ignores the released provider\'s late replies on the shared socket', async () => {
+    // H1: replies to a released provider (its update acknowledgement, the answer to its Close) arrive after the
+    // next provider for the same note has attached to the shared socket. They must not reach that provider.
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': '' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const socket = latencySocket(server.url, 50);
+    const { manager } = makeManager(server, store, vault, [NOTE_ID], 300, undefined, undefined, undefined, socket);
+
+    await manager.noteChangedRemotely([NOTE_ID]);
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(socket.configuration.providerMap.size).toBe(0);
+    await server.replaceText(NOTE_ID, 'hello again');
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      manager.noteChangedRemotely([NOTE_ID]).then(() => 'synced'),
+      new Promise<string>((resolve) => { timer = setTimeout(() => resolve('hung'), 3_000); }),
+    ]).finally(() => clearTimeout(timer));
+
+    expect(outcome).toBe('synced');
+    expect(await vault.readText('Note.md')).toBe('hello again');
+  });
+
   it('a locally created note initializes its Yjs history exactly once', async () => {
     const server = await serverWith([[NOTE_ID, '']]);
     const store = await makeStore();
@@ -839,7 +864,7 @@ describe('DocManager', () => {
 
     expect(vi.mocked(api.issuePasses)).toHaveBeenCalledTimes(callsAfterKick);
     expect(document.getText('content').toString()).toBe('hello');
-    expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
+    expect(hasProviderFor(sockets[0]!, NOTE_ID)).toBe(false);
     expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
   });
 
@@ -1064,7 +1089,7 @@ describe('DocManager', () => {
     expect(await persistedText(store, NOTE_ID)).toBe('hello local');
     expect(manager.ydoc(NOTE_ID)).toBeNull();
     expect(manager.getNoteState(NOTE_ID)).toBeNull();
-    expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
+    expect(hasProviderFor(sockets[0]!, NOTE_ID)).toBe(false);
   });
 
   it('releases documents and listeners after detach persistence completes', async () => {
@@ -1080,7 +1105,7 @@ describe('DocManager', () => {
     manager.detach(NOTE_ID);
     await waitFor(() => manager.ydoc(NOTE_ID) === null, 'detached state was not released');
 
-    expect(sockets[0]!.configuration.providerMap.has(NOTE_ID)).toBe(false);
+    expect(hasProviderFor(sockets[0]!, NOTE_ID)).toBe(false);
     expect(manager.getNoteState(NOTE_ID)).toBeNull();
   });
 
@@ -1496,6 +1521,7 @@ function makeManager(
   onProviderAttached?: (provider: HocuspocusProvider) => void,
   roleGate?: RoleGate,
   checkAccess?: CheckAccess,
+  sharedSocket?: HocuspocusProviderWebsocket,
 ): ManagerFixture {
   const sockets: HocuspocusProviderWebsocket[] = [];
   const api: PassApi = {
@@ -1525,6 +1551,7 @@ function makeManager(
     store,
     adapter: roleGate?.adapter ?? adapter,
     syncUrl: server.url,
+    ...(sharedSocket === undefined ? {} : { socket: () => sharedSocket }),
     createSocket: (url) => {
       const socket = new HocuspocusProviderWebsocket({
         url,
@@ -1554,6 +1581,54 @@ function makeManager(
   });
   attached.push({ manager, nodeIds });
   return { manager, sockets, api };
+}
+
+/** A long-lived document socket (as the engine shares one) whose inbound frames arrive after a network delay, in order. */
+function latencySocket(url: string, latencyMs: number): HocuspocusProviderWebsocket {
+  class LatencyWebSocket extends WebSocket {
+    private readonly delayed = new Map<EventListenerOrEventListenerObject, EventListener>();
+
+    override addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ): void {
+      if (type !== 'message' || typeof listener !== 'function') {
+        super.addEventListener(type, listener, options);
+        return;
+      }
+      const delayed: EventListener = (event) => { setTimeout(() => listener.call(this, event), latencyMs); };
+      this.delayed.set(listener, delayed);
+      super.addEventListener(type, delayed, options);
+    }
+
+    override removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | EventListenerOptions,
+    ): void {
+      const delayed = type === 'message' ? this.delayed.get(listener) : undefined;
+      if (delayed !== undefined) this.delayed.delete(listener);
+      super.removeEventListener(type, delayed ?? listener, options);
+    }
+  }
+  const socket = new HocuspocusProviderWebsocket({
+    url,
+    WebSocketPolyfill: LatencyWebSocket,
+    delay: 10,
+    minDelay: 10,
+    maxDelay: 20,
+    jitter: false,
+    maxAttempts: 3,
+  });
+  runningSockets.push(socket);
+  return socket;
+}
+
+
+/** Provider addresses carry a per-session suffix; match a note by the provider's document name. */
+function hasProviderFor(socket: HocuspocusProviderWebsocket, nodeId: string): boolean {
+  return [...socket.configuration.providerMap.values()].some((provider) => provider.configuration.name === nodeId);
 }
 
 async function openRaw(

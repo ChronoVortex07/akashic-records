@@ -2850,7 +2850,7 @@ describe('SyncEngine lifecycle', () => {
 
     const starting = fixture.start(binding(fixture.server));
     await waitFor(
-      () => blockedSocket?.configuration.providerMap.has(NOTE_ID) === true,
+      () => blockedSocket !== null && hasProviderFor(blockedSocket, NOTE_ID),
       'startup document synchronization did not block',
     );
     const stopping = fixture.engine.stop();
@@ -3299,6 +3299,12 @@ async function persistedText(store: LocalStore, nodeId: string): Promise<string>
   const text = document.getText('content').toString();
   document.destroy();
   return text;
+}
+
+
+/** Provider addresses carry a per-session suffix; match a note by the provider's document name. */
+function hasProviderFor(socket: HocuspocusProviderWebsocket, nodeId: string): boolean {
+  return [...socket.configuration.providerMap.values()].some((provider) => provider.configuration.name === nodeId);
 }
 
 async function waitFor(check: () => boolean, message: string, timeout = 4_000): Promise<void> {
