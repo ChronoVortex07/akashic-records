@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 
 import type { DocManager } from '../src/sync/docs';
-import { NoteReplayQueue } from '../src/sync/noteReplay';
 import type { LocalStore, TreeMutation } from '../src/sync/store';
 import { FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -28,6 +27,7 @@ interface Row {
   afterClose?: boolean;
   editAfterFault?: boolean;
   undoPrefix?: boolean;
+  overlap?: { disk: string; remote: string; expected: string[]; tracked?: 'received' | 'upload' };
 }
 type Mode = 'retry' | 'restart';
 type Fault = 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'initial receipt' | 'ingest baseline' | `F1 ${string}`;
@@ -48,6 +48,23 @@ const rows: Row[] = [
   ...sources.map((row) => ({ ...row, name: 'S6 rename during ' + row.name, rename: true })),
   { name: 'S7 reset with checkpoint held', source: 'held' },
   { name: 'S8 already-applied deletion', source: 'deletion' },
+];
+
+// Both clients insert at the same base position. Yjs orders the two
+// insertions by client ID, so allow either order but require both in full.
+const overlaps: Row[] = [
+  { name: 'S3/S5 independent X in Xhello survives [X]hello!', source: 'legacy',
+    overlap: { disk: 'Xhello', remote: '[X]hello!', expected: ['X[X]hello!', '[X]Xhello!'] } },
+  { name: 'S3/S5 independent longer disk insertion contains the relay insertion', source: 'legacy',
+    overlap: { disk: 'he[XY]llo', remote: 'heXYllo!', expected: ['he[XY]XYllo!', 'heXY[XY]llo!'] } },
+  { name: 'S3/S5 independent identical insertions both survive', source: 'legacy',
+    overlap: { disk: 'heXYllo', remote: 'heXYllo!', expected: ['heXYXYllo!'] } },
+  { name: 'S3/S5 independent disk insertion overlaps an already cached relay edit', source: 'legacy',
+    overlap: { disk: 'hello!?', remote: '[X]hello!', expected: ['[X]hello!!?', '[X]hello!?!'] } },
+  { name: 'S2/S5 independent edit overlaps a tracked received insertion without an upload', source: 'disk',
+    overlap: { tracked: 'received', disk: 'hello!?', remote: '[X]hello!', expected: ['[X]hello!!?', '[X]hello!?!'] } },
+  { name: 'S2/S5 tracked editor suffix is shared but the incoming prefix is independent', source: 'disk',
+    overlap: { tracked: 'upload', disk: 'Xhello!?', remote: '[X]hello!', expected: ['X[X]hello!?', '[X]Xhello!?'] } },
 ];
 
 // Inapplicable cells, including the S5/S6 variants:
@@ -82,9 +99,23 @@ function cellName(row: Row, fault: Fault): string {
   return row.name + ' × ' + fault + ' × R';
 }
 
-async function setup(source: Source) {
-  if (source === 'legacy' || source === 'held') {
-    const f = await mixedLegacyNote();
+async function setup({ source, overlap }: Row) {
+  if (source === 'legacy' || source === 'held' || overlap) {
+    const f = await mixedLegacyNote(overlap ? '!' : undefined);
+    if (overlap) {
+      // The relay knows the cached ! by identity. A separate client edits
+      // that document while the independent disk edit is still offline.
+      await f.vault.writeText(path, overlap.disk);
+      f.server.kapi.documents.set(id, f.diskState);
+      await f.server.replaceText(id, overlap.remote);
+      expect(await persistedText(f.store, id)).toBe('hello!');
+      const node = (await f.store.nodes())[0]!;
+      expect(node.noteUploadsTracked).toBeUndefined();
+      if (overlap.tracked) {
+        await f.store.mutate({ putNodes: [{ ...node, noteUploadsTracked: true }] });
+        if (overlap.tracked === 'upload') await f.store.appendUpdate(id, f.diskState, 'a'.repeat(32));
+      }
+    }
     if (source === 'held') {
       await f.store.mutate({
         putNodes: [{ ...(await f.store.nodes())[0]!, syncedSha256: await hash(local),
@@ -126,25 +157,25 @@ function traceStore(store: LocalStore, intercept: (key: string, args: unknown[])
 
 async function exercise(row: Row, mode: Mode, fault?: Fault) {
   const { source, prefix, rename } = row;
-  const { store, vault, server } = await setup(source);
+  const { store, vault, server } = await setup(row);
   if (row.cachedDownload) await store.appendUpdate(id, server.kapi.documents.get(id)!);
   const original = (await store.nodes())[0]!;
   const hook = { nodeId: id, kind: 'noteChangedRemotely' as const };
   if (row.afterStartup) await store.mutate({ deleteNodeIds: [id], deletePendingHooks: [hook] });
-  const live = source === 'editor' || source === 'deletion' || source === 'another edit';
+  const startsLive = source === 'editor' || source === 'deletion' || source === 'another edit';
   const initial = source === 'incoming' ? 'hello' : source === 'deletion' ? 'remote hell'
     : prefix || source === 'held' || source === 'another edit' ? merged : local;
   const closeEditor = row.afterClose;
   let editorOpen = source === 'editor';
   let lastSave: string | undefined;
   const result = closeEditor ? 'closed ' + initial : initial;
-  let expectedTexts = [result];
+  let expectedTexts = row.overlap?.expected ?? [result];
   const finalPath = rename ? moved : path;
   const clock = new FakeClock();
   const trace: Fault[] = [];
   const pending: string[] = [];
   const uploads: string[] = [];
-  let armed = !live && !row.afterStartup;
+  let armed = !startsLive && !row.afterStartup;
   let injected = false;
   let renamed = false;
   let reset: DocManager | undefined;
@@ -153,10 +184,14 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
   let manager!: DocManager;
   let editorRemote = prefix && source === 'editor';
   let holdingAck = false;
-  const replay = vi.spyOn(NoteReplayQueue.prototype, 'enqueue');
   const outstanding: boolean[] = [];
   function checkReconciliation() {
-    if (!live && source !== 'incoming') outstanding.push(replay.mock.calls.at(-1)?.[0].reconcileDisk === true);
+    // A remote hook can bypass the replay queue. Inspect the current
+    // manager's note at the failure boundary, before any hook redelivery.
+    if (manager.isOpenInEditor(id)) return;
+    const work = manager['notes'].get(id);
+    if (closeEditor) expect(work?.live).toBeUndefined();
+    outstanding.push(work?.reconcileDisk === true);
   }
   const rejected = new Error('injected ' + fault);
   function fail(point: Fault) {
@@ -215,7 +250,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     fail(point);
     if (key === 'acknowledgeNote') fail('F3');
     if (mutation?.putNoteReceipts) {
-      if (!injected && fault === 'initial receipt') await vault.rename(path, moved);
+      if (!injected && fault === 'initial receipt' && rename) await vault.rename(path, moved);
       fail('initial receipt');
       if (written && mutation.putNoteReceipts.some((receipt) => receipt.syncedSha256 !== undefined)) fail('F5');
     }
@@ -266,11 +301,11 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     await notifySave();
     expect(await vault.readText(finalPath)).toBe(visible);
   }
-  if (prefix && !live) await server.replaceText(id, remote);
+  if (prefix && !startsLive) await server.replaceText(id, remote);
   const first = start();
   try {
     let hookFailed = false;
-    if (live) {
+    if (startsLive) {
       const doc = await first.attach(id, 'live');
       if (source !== 'editor') {
         const incoming = source === 'deletion' && !row.raceDeletion ? 'remote hell' : remote;
@@ -297,6 +332,8 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
           await store.mutate({ putPendingHooks: [hook] });
           // A failed detach compact leaves the remote hook queued for recovery.
           hookFailed = injected || !await attempt(first.noteChangedRemotely([id]));
+          // Check the failed write before hook redelivery can repair it.
+          if (hookFailed && (fault === 'F4' || fault === 'F5')) checkReconciliation();
         }
       } else if (source === 'deletion') {
         await vault.writeText(path, 'hell');
@@ -318,7 +355,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
       // Join the constructor's first flight without advancing any retry timer.
       await attempt(first.retryPendingNotes());
     }
-    if (fault === 'initial receipt') {
+    if (fault === 'initial receipt' && rename) {
       // Give replay one full attempt at the old missing path before TreeSync catches up.
       await first.retryPendingNotes();
       await moveTree();
@@ -338,6 +375,14 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
       const editPath = renamed ? moved : path;
       const current = await vault.readText(editPath);
       const beforeEdit = (await store.nodes())[0]!;
+      if (fault === 'initial receipt') {
+        expect(current).toBe(local);
+        expect(beforeEdit.syncedSha256).toBe(await hash('hello'));
+        expect(await store.noteUploads()).toEqual([]);
+        expect(beforeEdit.unreceiptedWrite).toEqual({ legacySave: Y.mergeUpdates(await store.updates(id)) });
+        // A tree refresh must keep the proof that this exact save was seen.
+        await store.mutate({ putTreeNodes: [original] });
+      }
       if (source === 'incoming') {
         expect(pending).toEqual([]);
         expect(uploads).toEqual([]);
@@ -381,7 +426,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     await waitFor(async () => {
       if (reset === manager && !resumed) {
         resumed = true;
-        await attempt(manager.resume(live && !closeEditor ? [id] : []));
+        await attempt(manager.resume(startsLive && !closeEditor ? [id] : []));
       }
       if (clock.timers.size) clock.advance(60_000);
       // TreeSync retains a rejected download hook and re-delivers it.
@@ -396,7 +441,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
       // A legacy receipt can already have the target hash in that gap.
       const current = (await store.nodes())[0];
       settled = !hookFailed && manager.pendingNoteIds().size === 0 && manager.getStatusSummary().pendingUpdates === 0
-        && !clock.timers.size && (live && !closeEditor && manager === first || manager.ydoc(id) === null)
+        && !clock.timers.size && (startsLive && !closeEditor && manager === first || manager.ydoc(id) === null)
         && !current?.unreceiptedWrite && hashes.includes(current?.syncedSha256 ?? '') && (!rename || renamed);
       return settled;
     }, 'unsettled', 1500).catch((error: unknown) => {
@@ -406,7 +451,10 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     if (source === 'held') expect(reset).toBeDefined();
     // Only a remote change guarantees a stale closed file. Purely local
     // saves can finish by acknowledging already matching bytes on retry.
-    if (!live && (prefix || source === 'held')) expect(outstanding.length).toBeGreaterThan(0);
+    if (closeEditor || row.overlap || prefix && source !== 'editor'
+      || ['incoming', 'held', 'deletion', 'another edit'].includes(source)) {
+      expect(outstanding.length, 'stale closed note had no reconciliation observation').toBeGreaterThan(0);
+    }
     expect(outstanding).not.toContain(false);
     const node = (await store.nodes())[0]!;
     expect(node.unreceiptedWrite).toBeUndefined();
@@ -429,11 +477,33 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     if (source === 'incoming' && !row.editAfterFault || source === 'deletion' && !row.raceDeletion) expect(uploads).toEqual([]);
     return [...trace];
   } finally {
-    replay.mockRestore();
     await manager.dispose();
     await server.stop();
   }
 }
+
+it('S1/S5 editor ownership alone does not make a received insertion part of an independent file edit', async () => {
+  const { store, vault, server } = await setup({ name: 'open', source: 'editor' });
+  const { manager } = makeManager(server, store, vault, [id]);
+  manager.isOpenInEditor = () => true;
+  const doc = await manager.attach(id, 'live');
+  await server.replaceText(id, 'hello!');
+  await waitFor(() => doc.getText('content').toString() === 'hello!', 'missing received insertion');
+  expect(await store.noteUploads()).toEqual([]);
+  expect(await vault.readText(path)).toBe('hello');
+  await vault.writeText(path, 'hello!?');
+  await manager.ingestDisk(id);
+  const visible = doc.getText('content').toString();
+  expect(['hello!!?', 'hello!?!']).toContain(visible);
+  expect(await vault.readText(path)).toBe('hello!?');
+  await vault.writeText(path, visible);
+  await manager.ingestDisk(id);
+  expect(await vault.readText(path)).toBe(visible);
+  expect(await persistedText(store, id)).toBe(visible);
+  expect((await server.flush(id)).text).toBe(visible);
+  expect(manager.pendingNoteIds().size).toBe(0);
+  expect(await store.noteUploads()).toEqual([]);
+});
 
 describe.each(['retry', 'restart'] as const)('DocManager fault matrix / %s', (mode) => {
   function sweep(row: Row) {
@@ -464,6 +534,12 @@ describe.each(['retry', 'restart'] as const)('DocManager fault matrix / %s', (mo
     }
     if (['disk', 'legacy', 'incoming'].includes(row.source)) sweep({ ...row, editAfterFault: true });
   }
+  for (const row of overlaps) {
+    it(row.name, async () => { await exercise(row, mode); });
+  }
+  sweep(overlaps[0]!);
+  it('S3×F1×R an observed legacy save survives rejection of its first receipt and another edit', () =>
+    exercise({ name: 'observed', source: 'legacy', editAfterFault: true }, mode, 'initial receipt'));
 
   // The same restart bytes as S2/S5×F4×R ("hello local!"). Here the user
   // actually saw the remote prefix on disk and deliberately removed it.

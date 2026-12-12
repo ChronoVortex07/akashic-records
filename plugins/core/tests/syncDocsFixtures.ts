@@ -177,10 +177,10 @@ export function delay(milliseconds: number): Promise<void> {
 
 export const hash = (text: string) => sha256Bytes(new TextEncoder().encode(text));
 
-export async function mixedLegacyNote() {
+export async function mixedLegacyNote(suffix = ' local') {
   const server = await serverWith([[NOTE_ID, 'hello']]);
   const store = await makeStore();
-  const vault = new MemoryVault({ 'Note.md': 'hello local' });
+  const vault = new MemoryVault({ 'Note.md': 'hello' + suffix });
   await putNote(store, vault, NOTE_ID, 'Note.md');
   const base = server.kapi.documents.get(NOTE_ID)!;
   const syncedSha256 = await hash('hello');
@@ -188,7 +188,7 @@ export async function mixedLegacyNote() {
   const mixed = new Y.Doc();
   Y.applyUpdate(mixed, base);
   const before = Y.encodeStateVector(mixed);
-  mixed.getText('content').insert(5, ' local');
+  mixed.getText('content').insert(5, suffix);
   await store.appendUpdate(NOTE_ID, base);
   await store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(mixed, before));
   const diskState = Y.encodeStateAsUpdate(mixed);

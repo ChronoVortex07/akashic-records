@@ -66,8 +66,8 @@ export interface LocalNode {
   size: number;
   /** Exact Yjs state corresponding to the last disk ingest/write-back. Absent on legacy rows. */
   diskBaseline?: Uint8Array;
-  /** Exact output of a successful vault write whose receipt could not be committed. */
-  unreceiptedWrite?: Uint8Array;
+  /** A completed write-back, or an observed legacy save still needing its first upload generation. */
+  unreceiptedWrite?: Uint8Array | { legacySave: Uint8Array };
   /** From this baseline onward every unacknowledged local append carries an upload ID. */
   noteUploadsTracked?: true;
   /** Detached editor state, retained until its next disk save or write-back. */
@@ -221,7 +221,7 @@ export interface TreeMutation {
     nodeId: string;
     syncedSha256?: string;
     diskBaseline?: Uint8Array;
-    unreceiptedWrite?: Uint8Array;
+    unreceiptedWrite?: LocalNode['unreceiptedWrite'];
     handoverBaseline?: Uint8Array;
     noteUploadsTracked?: true;
     fileBehind?: string[];
@@ -727,7 +727,7 @@ class IndexedDbLocalStore implements LocalStore {
         if (isObject(current) && current.diskBaseline instanceof Uint8Array) {
           next.diskBaseline = current.diskBaseline;
         }
-        if (isObject(current) && current.unreceiptedWrite instanceof Uint8Array) {
+        if (isObject(current) && isUnreceiptedWrite(current.unreceiptedWrite)) {
           next.unreceiptedWrite = current.unreceiptedWrite;
         }
         if (isObject(current) && current.noteUploadsTracked === true) next.noteUploadsTracked = true;
@@ -1054,6 +1054,10 @@ function queueAppend(transaction: IDBTransaction, { record, upload }: PreparedAp
   if (upload !== undefined) transaction.objectStore(META).put(upload);
 }
 
+function isUnreceiptedWrite(value: unknown): value is NonNullable<LocalNode['unreceiptedWrite']> {
+  return value instanceof Uint8Array || isObject(value) && value.legacySave instanceof Uint8Array;
+}
+
 function treeOwnedNode(node: LocalNode): LocalNode {
   const next = { ...node };
   delete next.diskBaseline;
@@ -1109,7 +1113,7 @@ function isLocalNode(value: unknown): value is LocalNode {
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array) &&
-    (value.unreceiptedWrite === undefined || value.unreceiptedWrite instanceof Uint8Array) &&
+    (value.unreceiptedWrite === undefined || isUnreceiptedWrite(value.unreceiptedWrite)) &&
     (value.noteUploadsTracked === undefined || value.noteUploadsTracked === true) &&
     (value.handoverBaseline === undefined || value.handoverBaseline instanceof Uint8Array) &&
     (value.fileBehind === undefined
