@@ -156,12 +156,18 @@ export interface ContentThumbnailRecord {
 export interface Transfer {
   intentId?: string;
   acknowledgedSeq?: number;
+  quotaBlocked?: true;
   nodeId: string;
   uploadId: string | null;
   sha256: string;
   size: number;
   baseVersionId: string | null;
   queuedAt: number;
+}
+
+export interface NoteUpload {
+  nodeId: string;
+  uploadId: string;
 }
 
 export type BindingJournalAction = 'folder' | 'server' | 'local' | 'differ' | 'remote';
@@ -201,8 +207,8 @@ export interface BindingJournalEntry {
 
 export interface TreeMutation {
   putNodes?: readonly LocalNode[];
-  /** Commit document ingestion and its disk baseline in the same transaction. */
-  appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array }>;
+  /** Commit ingestion, its disk baseline and any local upload generation together. */
+  appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array; uploadId?: string }>;
   /** TreeSync-owned fields; the stored DocManager-owned disk baseline is preserved atomically. */
   putTreeNodes?: readonly LocalNode[];
   /** Drop a node's file-behind marker on the stored record, only while it still holds `expected`. */
@@ -261,7 +267,10 @@ export interface LocalStore {
   setFilesReconciledAt(at: number): Promise<void>;
   cursor(): Promise<number>;
   mutate(mutation: TreeMutation): Promise<void>;
-  appendUpdate(nodeId: string, update: Uint8Array): Promise<void>;
+  /** Only local changes supply an upload id. Received updates leave it untouched. */
+  appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string): Promise<void>;
+  noteUploads(): Promise<NoteUpload[]>;
+  acknowledgeNote(nodeId: string, uploadId: string): Promise<boolean>;
   updates(nodeId: string): Promise<Uint8Array[]>;
   compact(nodeId: string, state: Uint8Array): Promise<void>;
   deleteDoc(nodeId: string): Promise<void>;
@@ -282,6 +291,7 @@ export interface SubtreeExport extends SubtreeIdentity {
   pendingHooks: PendingHook[];
   bindingJournal: BindingJournalEntry[];
   updates: Array<{ node_id: string; update: Uint8Array }>;
+  noteUploads: NoteUpload[];
   fileStates: FileState[];
   contentThumbnails: ContentThumbnailRecord[];
   transfers: Transfer[];
@@ -289,6 +299,7 @@ export interface SubtreeExport extends SubtreeIdentity {
 
 const DATABASE_VERSION = 8;
 const META = 'meta';
+const NOTE_UPLOAD_PREFIX = 'noteUpload:';
 const NODES = 'nodes';
 const QUEUE = 'queue';
 const DEFERRED = 'deferred';
@@ -390,6 +401,7 @@ class IndexedDbLocalStore implements LocalStore {
         ...(row.node === undefined ? {} : { node: rebaseView(row.node) }),
       })),
       updates: (await Promise.all([...ids].map(async (id) => (await this.updates(id)).map((update) => ({ node_id: id, update }))))).flat(),
+      noteUploads: (await this.noteUploads()).filter((row) => ids.has(row.nodeId)),
       fileStates: (await this.fileStates()).filter((row) => ids.has(row.nodeId)).map((row) => ({ ...row,
         ...(row.placeholderPath === undefined ? {} : { placeholderPath: relative(row.placeholderPath) }),
         ...(row.placeholderHistory === undefined ? {} : { placeholderHistory: row.placeholderHistory.map(relative) }),
@@ -400,6 +412,7 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   async importSubtree(data: SubtreeExport): Promise<void> {
+    const uploads = data.noteUploads.map(({ nodeId, uploadId }) => noteUploadRecord(nodeId, uploadId));
     // This destination has never run. The copying journal remains authoritative
     // across every await, including an interrupted clear or metadata write.
     await this.clear();
@@ -407,6 +420,7 @@ class IndexedDbLocalStore implements LocalStore {
       putPendingHooks: data.pendingHooks, putBindingJournal: data.bindingJournal, cursor: 0 });
     const transaction = this.database.transaction([META, UPDATES, FILE_STATES, CONTENT_THUMBNAILS, TRANSFERS], 'readwrite');
     for (const row of data.updates) transaction.objectStore(UPDATES).add(row);
+    for (const row of uploads) transaction.objectStore(META).put(row);
     for (const row of data.fileStates) transaction.objectStore(FILE_STATES).put(row);
     for (const row of data.contentThumbnails) transaction.objectStore(CONTENT_THUMBNAILS).put(row);
     for (const row of data.transfers) transaction.objectStore(TRANSFERS).put(row);
@@ -430,7 +444,8 @@ class IndexedDbLocalStore implements LocalStore {
   async forgetNodes(nodeIds: readonly string[]): Promise<void> {
     const ids = new Set(nodeIds);
     const names = [NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES, FILE_STATES, CONTENT_THUMBNAILS, TRANSFERS];
-    const transaction = this.database.transaction(names, 'readwrite');
+    const transaction = this.database.transaction([META, ...names], 'readwrite');
+    for (const id of ids) transaction.objectStore(META).delete(NOTE_UPLOAD_PREFIX + id);
     for (const name of names) {
       const request = transaction.objectStore(name).openCursor();
       request.onsuccess = () => {
@@ -665,6 +680,11 @@ class IndexedDbLocalStore implements LocalStore {
     if (mutation.cursor !== undefined && !isCursor(mutation.cursor)) {
       throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
     }
+    // Validate the whole batch before issuing any writes that could commit on their own.
+    const uploads: MetaRecord[] = [];
+    for (const { nodeId, uploadId } of mutation.appendUpdates ?? []) {
+      if (uploadId !== undefined) uploads.push(noteUploadRecord(nodeId, uploadId));
+    }
     const transaction = this.database.transaction(
       [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES],
       'readwrite',
@@ -680,6 +700,7 @@ class IndexedDbLocalStore implements LocalStore {
     for (const update of mutation.appendUpdates ?? []) {
       transaction.objectStore(UPDATES).add({ node_id: update.nodeId, update: update.update.slice() } satisfies UpdateRecord);
     }
+    for (const upload of uploads) transaction.objectStore(META).put(upload);
     for (const node of mutation.putTreeNodes ?? []) {
       const currentRequest = nodes.get(node.id);
       currentRequest.onsuccess = () => {
@@ -737,10 +758,42 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
-  async appendUpdate(nodeId: string, update: Uint8Array): Promise<void> {
-    const transaction = this.database.transaction(UPDATES, 'readwrite');
+  async appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string): Promise<void> {
+    const upload = uploadId === undefined ? undefined : noteUploadRecord(nodeId, uploadId);
+    const transaction = this.database.transaction(upload === undefined ? UPDATES : [UPDATES, META], 'readwrite');
     transaction.objectStore(UPDATES).add({ node_id: nodeId, update: update.slice() } satisfies UpdateRecord);
+    if (upload !== undefined) transaction.objectStore(META).put(upload);
     await transactionDone(transaction);
+  }
+
+  async noteUploads(): Promise<NoteUpload[]> {
+    const transaction = this.database.transaction(META, 'readonly');
+    const stored = await requestResult(transaction.objectStore(META).getAll());
+    await transactionDone(transaction);
+    if (!Array.isArray(stored)) throw invalidStoredValue('metadata');
+    const uploads: NoteUpload[] = [];
+    for (const row of stored) {
+      if (!isObject(row) || typeof row.key !== 'string') throw invalidStoredValue('metadata');
+      if (!row.key.startsWith(NOTE_UPLOAD_PREFIX)) continue;
+      const nodeId = row.key.slice(NOTE_UPLOAD_PREFIX.length);
+      if (!isId(nodeId) || !isId(row.value)) throw invalidStoredValue('note uploads');
+      uploads.push({ nodeId, uploadId: row.value });
+    }
+    return uploads;
+  }
+
+  async acknowledgeNote(nodeId: string, uploadId: string): Promise<boolean> {
+    const { key } = noteUploadRecord(nodeId, uploadId);
+    const transaction = this.database.transaction(META, 'readwrite');
+    const meta = transaction.objectStore(META);
+    const stored = await requestResult(meta.get(key));
+    if (stored !== undefined && (!isObject(stored) || stored.key !== key || !isId(stored.value))) {
+      throw invalidStoredValue('note uploads');
+    }
+    const matched = stored?.value === uploadId;
+    if (matched) meta.delete(key);
+    await transactionDone(transaction);
+    return matched;
   }
 
   async updates(nodeId: string): Promise<Uint8Array[]> {
@@ -760,8 +813,9 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   async deleteDoc(nodeId: string): Promise<void> {
-    const transaction = this.database.transaction(UPDATES, 'readwrite');
+    const transaction = this.database.transaction([UPDATES, META], 'readwrite');
     replaceUpdates(transaction.objectStore(UPDATES), nodeId, null);
+    transaction.objectStore(META).delete(NOTE_UPLOAD_PREFIX + nodeId);
     await transactionDone(transaction);
   }
 
@@ -931,6 +985,17 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && ID_PATTERN.test(value);
+}
+
+function noteUploadRecord(nodeId: string, uploadId: string): MetaRecord {
+  if (!isId(nodeId) || !isId(uploadId)) {
+    throw new LocalStoreError('invalid_argument', 'Invalid note or upload id');
+  }
+  return { key: NOTE_UPLOAD_PREFIX + nodeId, value: uploadId };
+}
+
 function treeOwnedNode(node: LocalNode): LocalNode {
   const next = { ...node };
   delete next.diskBaseline;
@@ -1066,6 +1131,7 @@ function contentThumbnailKey(nodeId: string, sha256: string): string {
 
 function isTransfer(value: unknown): value is Transfer {
   return isObject(value) &&
+    (value.quotaBlocked === undefined || value.quotaBlocked === true) &&
     (value.intentId === undefined || typeof value.intentId === 'string' && /^[0-9a-f]{32}$/.test(value.intentId)) &&
     (value.acknowledgedSeq === undefined || isContentSeq(value.acknowledgedSeq)) &&
     typeof value.nodeId === 'string' &&

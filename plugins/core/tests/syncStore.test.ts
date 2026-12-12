@@ -1,3 +1,4 @@
+import { newId } from '@akashic-records/sync-shared';
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
 
@@ -110,7 +111,7 @@ describe('LocalStore', () => {
     store.close();
   });
 
-  it('keeps optional intent and sequence fields across a v8 reopen while reading older rows', async () => {
+  it('keeps optional intent, sequence and quota fields across a v8 reopen while reading older rows', async () => {
     const idb = new IDBFactory();
     const name = 'file-contract-v6';
     const store = await openLocalStore(name, idb);
@@ -118,7 +119,7 @@ describe('LocalStore', () => {
     await store.putTransfer(transfer);
     expect(await store.fileStates()).toEqual([fileState]);
     expect(await store.transfers()).toEqual([transfer]);
-    const updated = { ...transfer, intentId: 'a'.repeat(32), acknowledgedSeq: 7 };
+    const updated: Transfer = { ...transfer, intentId: 'a'.repeat(32), acknowledgedSeq: 7, quotaBlocked: true };
     await store.putTransfer(updated);
     await store.putFileState({ ...fileState, seq: 7 });
     store.close();
@@ -132,6 +133,13 @@ describe('LocalStore', () => {
     });
     expect(raw.version).toBe(8);
     raw.close();
+  });
+
+  it.each([false, 'true'])('rejects an invalid stored quota marker (%s)', async (quotaBlocked) => {
+    const store = await openLocalStore('invalid-quota-marker', new IDBFactory());
+    await store.putTransfer({ ...transfer, quotaBlocked } as Transfer);
+    await expect(store.transfers()).rejects.toMatchObject({ kind: 'corrupt' });
+    store.close();
   });
 
   it('upgrades v6 to v8 without losing records and rewrites not-downloaded file states', async () => {
@@ -188,6 +196,7 @@ describe('LocalStore', () => {
     expect(await store.pendingHooks()).toEqual([hook]);
     expect(await store.bindingJournal()).toEqual([bindingJournal]);
     expect(await store.updates(node.id)).toEqual([new Uint8Array([1, 2, 3])]);
+    expect(await store.noteUploads()).toEqual([]);
     expect(await store.fileStates()).toEqual([{ ...fileState, status: 'placeholder-pending' }]);
     expect(await store.transfers()).toEqual([transfer]);
   });
@@ -297,6 +306,7 @@ describe('LocalStore', () => {
 
     await expect(store.mutate({
       putNodes: [node],
+      appendUpdates: [{ nodeId: node.id, update: new Uint8Array([1]), uploadId: newId() }],
       enqueueOps: [op, op],
       putPendingHooks: [hook],
       putBindingJournal: [bindingJournal],
@@ -304,6 +314,8 @@ describe('LocalStore', () => {
     })).rejects.toBeDefined();
 
     expect(await store.nodes()).toEqual([]);
+    expect(await store.updates(node.id)).toEqual([]);
+    expect(await store.noteUploads()).toEqual([]);
     expect(await store.queued()).toEqual([]);
     expect(await store.pendingHooks()).toEqual([]);
     expect(await store.bindingJournal()).toEqual([]);
@@ -334,6 +346,7 @@ describe('LocalStore', () => {
     expect(await store.cursor()).toBe(7);
     expect(await store.bindingJournal()).toEqual([bindingJournal]);
     expect(await store.updates(node.id)).toEqual([new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])]);
+    expect(await store.noteUploads()).toEqual([]);
 
     await store.setBinding(null);
     await store.setPendingBinding(null);
@@ -551,6 +564,32 @@ describe('LocalStore', () => {
     expect(await store.nodes()).toEqual([{ ...renamed, fileBehind: ['a'.repeat(64)] }]);
   });
 
+  it('tree rename and restart preserve upload ownership', async () => {
+    const idb = new IDBFactory();
+    const name = 'note-upload-rename';
+    const store = await openLocalStore(name, idb);
+    const uploadId = newId();
+    const update = new Uint8Array([1, 2]);
+    const baselines = {
+      syncedSha256: 'a'.repeat(64), diskBaseline: update, handoverBaseline: new Uint8Array([3]),
+      fileBehind: ['b'.repeat(64)],
+    };
+    const renamed = { ...node, name: 'renamed.md', path: 'renamed.md', syncedSha256: baselines.syncedSha256 };
+    await store.mutate({
+      putNodes: [{ ...node, ...baselines }],
+      appendUpdates: [{ nodeId: node.id, update, uploadId }],
+    });
+    await store.mutate({ putTreeNodes: [renamed] });
+    store.close();
+
+    const reopened = await openLocalStore(name, idb);
+    expect(await reopened.updates(node.id)).toEqual([update]);
+    expect(await reopened.noteUploads()).toEqual([{ nodeId: node.id, uploadId }]);
+    expect(await reopened.acknowledgeNote(node.id, uploadId)).toBe(true);
+    expect(await reopened.nodes()).toEqual([{ ...renamed, ...baselines }]);
+    reopened.close();
+  });
+
   it('a tree-owned write never sets the file-behind marker', async () => {
     const store = await openLocalStore('akashic-records-sync:file-behind-tree', new IDBFactory());
 
@@ -600,6 +639,37 @@ describe('LocalStore', () => {
     expect(imported?.fileBehind).toEqual(['c'.repeat(64)]);
   });
 
+  it('adoption moves pending notes and quota parks', async () => {
+    const idb = new IDBFactory();
+    const source = await openLocalStore('note-upload-source', idb);
+    const destination = await openLocalStore('note-upload-destination', idb);
+    const folder: LocalNode = { ...node, id: newId(), name: 'Shared', kind: 'folder', path: 'Shared' };
+    const note = { ...node, parentId: folder.id, path: 'Shared/note.md' };
+    const file: LocalNode = { ...note, id: transfer.nodeId, kind: 'file', name: 'a.png', path: 'Shared/a.png' };
+    const outside = { ...node, id: newId() };
+    const pending = { nodeId: note.id, uploadId: newId() };
+    const other = { nodeId: outside.id, uploadId: newId() };
+    const parked: Transfer = { ...transfer, quotaBlocked: true };
+    await source.mutate({ putNodes: [folder, note, file, outside] });
+    await source.appendUpdate(note.id, new Uint8Array([1]), pending.uploadId);
+    await source.appendUpdate(outside.id, new Uint8Array([2]), other.uploadId);
+    await source.putTransfer(parked);
+
+    const data = await source.exportSubtree(folder.id, 'folder');
+    expect(data.noteUploads).toEqual([pending]);
+    await destination.importSubtree(data);
+    expect(await destination.noteUploads()).toEqual([pending]);
+    expect(await destination.updates(note.id)).toEqual([new Uint8Array([1])]);
+    expect(await destination.updates(outside.id)).toEqual([]);
+    expect(await destination.transfers()).toEqual([parked]);
+
+    await source.forgetNodes(data.nodeIds);
+    expect(await source.noteUploads()).toEqual([other]);
+    expect(await source.transfers()).toEqual([]);
+    source.close();
+    destination.close();
+  });
+
   it.each(['fileCreatedLocally', 'fileContentChanged', 'fileRemoved'] as const)(
     'round trips the %s pending file hook',
     async (kind) => {
@@ -631,6 +701,106 @@ describe('LocalStore', () => {
     expect(await store.updates(node.id)).toEqual([new Uint8Array([9, 8, 7])]);
   });
 
+  it('an old acknowledgement cannot clear the next local update', async () => {
+    const store = await openLocalStore('note-upload-stale-ack', new IDBFactory());
+    const id = node.id;
+    const a = newId();
+    const b = newId();
+    await store.appendUpdate(id, new Uint8Array([1]), a);
+    await store.appendUpdate(id, new Uint8Array([2]), b);
+    expect(await store.acknowledgeNote(id, a)).toBe(false);
+    expect(await store.noteUploads()).toEqual([{ nodeId: id, uploadId: b }]);
+    expect(await store.acknowledgeNote(id, b)).toBe(true);
+    expect(await store.noteUploads()).toEqual([]);
+    expect(await store.acknowledgeNote(id, b)).toBe(false);
+    store.close();
+  });
+
+  it('only one concurrent acknowledgement can claim a generation', async () => {
+    const store = await openLocalStore('note-upload-ack-race', new IDBFactory());
+    const uploadId = newId();
+    await store.appendUpdate(node.id, new Uint8Array([1]), uploadId);
+    const results = await Promise.all([
+      store.acknowledgeNote(node.id, uploadId),
+      store.acknowledgeNote(node.id, uploadId),
+    ]);
+    expect(results).toEqual([true, false]);
+    store.close();
+  });
+
+  it('a remote append and compaction keep an outstanding local generation', async () => {
+    const store = await openLocalStore('note-upload-compact', new IDBFactory());
+    const id = node.id;
+    const b = newId();
+    const receivedUpdate = new Uint8Array([2]);
+    const merged = new Uint8Array([1, 2]);
+    await store.appendUpdate(id, new Uint8Array([1]), b);
+    await store.appendUpdate(id, receivedUpdate);
+    expect(await store.noteUploads()).toEqual([{ nodeId: id, uploadId: b }]);
+    await store.compact(id, merged);
+    expect(await store.noteUploads()).toEqual([{ nodeId: id, uploadId: b }]);
+    expect(await store.acknowledgeNote(id, b)).toBe(true);
+    expect(await store.noteUploads()).toEqual([]);
+    expect(await store.updates(id)).toEqual([merged]);
+    store.close();
+  });
+
+  it('forgetting a document forgets its upload generation', async () => {
+    const store = await openLocalStore('note-upload-delete', new IDBFactory());
+    await store.appendUpdate(node.id, new Uint8Array([1]), newId());
+    await store.deleteDoc(node.id);
+    expect(await store.updates(node.id)).toEqual([]);
+    expect(await store.noteUploads()).toEqual([]);
+    store.close();
+  });
+
+  it('rejects invalid note and upload ids before writing any part of a mutation', async () => {
+    const store = await openLocalStore('note-upload-invalid', new IDBFactory());
+    const update = new Uint8Array([1]);
+    await expect(store.appendUpdate('bad', update, newId())).rejects.toMatchObject({ kind: 'invalid_argument' });
+    await expect(store.appendUpdate(node.id, update, 'bad')).rejects.toMatchObject({ kind: 'invalid_argument' });
+    await expect(store.acknowledgeNote(node.id, 'bad')).rejects.toMatchObject({ kind: 'invalid_argument' });
+    await expect(store.mutate({
+      putNodes: [node],
+      appendUpdates: [
+        { nodeId: node.id, update, uploadId: newId() },
+        { nodeId: node.id, update, uploadId: 'bad' },
+      ],
+    })).rejects.toMatchObject({ kind: 'invalid_argument' });
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.updates(node.id)).toEqual([]);
+    expect(await store.noteUploads()).toEqual([]);
+    store.close();
+  });
+
+  it.each([
+    { nodeId: 'bad', value: node.id },
+    { nodeId: node.id, value: 'bad' },
+    { nodeId: node.id, value: 123 },
+  ])('rejects malformed note upload metadata for $nodeId with value $value', async ({ nodeId, value }) => {
+    const idb = new IDBFactory();
+    const name = 'note-upload-corrupt';
+    const store = await openLocalStore(name, idb);
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(name);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const transaction = database.transaction('meta', 'readwrite');
+    transaction.objectStore('meta').put({ key: `noteUpload:${nodeId}`, value });
+    await new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error);
+    });
+    database.close();
+
+    await expect(store.noteUploads()).rejects.toMatchObject({ kind: 'corrupt' });
+    if (nodeId === node.id) {
+      await expect(store.acknowledgeNote(nodeId, newId())).rejects.toMatchObject({ kind: 'corrupt' });
+    }
+    store.close();
+  });
+
   it('clear empties every store and resets the cursor', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000004', new IDBFactory());
     await store.setBinding(binding);
@@ -641,7 +811,7 @@ describe('LocalStore', () => {
       putBindingJournal: [bindingJournal],
       cursor: 42,
     });
-    await store.appendUpdate(node.id, new Uint8Array([1]));
+    await store.appendUpdate(node.id, new Uint8Array([1]), newId());
 
     await store.clear();
 
@@ -652,6 +822,7 @@ describe('LocalStore', () => {
     expect(await store.bindingJournal()).toEqual([]);
     expect(await store.cursor()).toBe(0);
     expect(await store.updates(node.id)).toEqual([]);
+    expect(await store.noteUploads()).toEqual([]);
   });
 
   it('isolates databases with different full per-install names', async () => {

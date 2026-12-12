@@ -590,15 +590,15 @@ describe('DocManager', () => {
     const appendGate = new Promise<void>((resolve) => { releaseAppend = resolve; });
     const started = new Promise<void>((resolve) => { appendStarted = resolve; });
     let appendCount = 0;
-    const store = storeWithAppend(durable, async (nodeId, update) => {
+    const store = storeWithAppend(durable, async (...args) => {
       appendCount += 1;
       if (appendCount === 1) {
-        await durable.appendUpdate(nodeId, update);
+        await durable.appendUpdate(...args);
         return;
       }
       appendStarted();
       await appendGate;
-      await durable.appendUpdate(nodeId, update);
+      await durable.appendUpdate(...args);
     });
     let provider: HocuspocusProvider | null = null;
     const { manager } = makeManager(
@@ -633,10 +633,10 @@ describe('DocManager', () => {
     const vault = new MemoryVault({ 'Note.md': 'hello' });
     await putNote(durable, vault, NOTE_ID, 'Note.md');
     let attempts = 0;
-    const store = storeWithAppend(durable, async (nodeId, update) => {
+    const store = storeWithAppend(durable, async (...args) => {
       attempts += 1;
       if (attempts === 1) throw new Error('IndexedDB append failed');
-      await durable.appendUpdate(nodeId, update);
+      await durable.appendUpdate(...args);
     });
     const { manager } = makeManager(server, store, vault, [NOTE_ID]);
 
@@ -660,10 +660,10 @@ describe('DocManager', () => {
     const vault = new MemoryVault({ 'Note.md': 'hello' });
     await putNote(durable, vault, NOTE_ID, 'Note.md');
     let attempts = 0;
-    const store = storeWithAppend(durable, async (nodeId, update) => {
+    const store = storeWithAppend(durable, async (...args) => {
       attempts += 1;
       if (attempts === 1) throw new Error('IndexedDB append failed');
-      await durable.appendUpdate(nodeId, update);
+      await durable.appendUpdate(...args);
     });
     const { manager } = makeManager(server, store, vault, [NOTE_ID]);
 
@@ -1294,9 +1294,9 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
   it('an earlier Obsidian save racing a second ingest keeps the newer typing', async () => {
     const f = await aheadOfFile();
     const append = f.store.appendUpdate.bind(f.store);
-    vi.spyOn(f.store, 'appendUpdate').mockImplementationOnce(async (id, update) => {
+    vi.spyOn(f.store, 'appendUpdate').mockImplementationOnce(async (...args) => {
       await f.vault.writeText('Note.md', 'base typed');
-      await append(id, update);
+      await append(...args);
     });
     await f.manager.ingestDisk(NOTE_ID, 'base typed more');
     await f.manager.ingestDisk(NOTE_ID);
@@ -1710,7 +1710,9 @@ function storeWithOverrides(
     setFilesReconciledAt: (at) => store.setFilesReconciledAt(at),
     cursor: () => store.cursor(),
     mutate: (mutation) => store.mutate(mutation),
-    appendUpdate: overrides.appendUpdate ?? ((nodeId, update) => store.appendUpdate(nodeId, update)),
+    appendUpdate: overrides.appendUpdate ?? ((...args) => store.appendUpdate(...args)),
+    noteUploads: () => store.noteUploads(),
+    acknowledgeNote: (nodeId, uploadId) => store.acknowledgeNote(nodeId, uploadId),
     updates: overrides.updates ?? ((nodeId) => store.updates(nodeId)),
     compact: overrides.compact ?? ((nodeId, state) => store.compact(nodeId, state)),
     deleteDoc: (nodeId) => store.deleteDoc(nodeId),
