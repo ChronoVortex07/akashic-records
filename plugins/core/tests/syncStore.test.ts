@@ -322,6 +322,46 @@ describe('LocalStore', () => {
     expect(await store.cursor()).toBe(0);
   });
 
+  it('preserves the node, updates and generation when a later update buffer is detached', async () => {
+    const store = await openLocalStore('note-upload-detached', new IDBFactory());
+    const original = new Uint8Array([1]);
+    const pending = { nodeId: node.id, uploadId: newId() };
+    await store.mutate({ putNodes: [node], appendUpdates: [{ ...pending, update: original }] });
+    const detached = new Uint8Array([3]);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+
+    await expect(store.mutate({
+      putNodes: [{ ...node, revision: 2 }],
+      appendUpdates: [
+        { nodeId: node.id, update: new Uint8Array([2]), uploadId: newId() },
+        { nodeId: node.id, update: detached, uploadId: newId() },
+      ],
+    })).rejects.toThrow(TypeError);
+
+    expect({
+      nodes: await store.nodes(),
+      updates: await store.updates(node.id),
+      uploads: await store.noteUploads(),
+    }).toEqual({ nodes: [node], updates: [original], uploads: [pending] });
+    store.close();
+  });
+
+  it('aborts queued writes when a later request throws synchronously', async () => {
+    const store = await openLocalStore('note-upload-scheduling-error', new IDBFactory());
+    const uncloneable = { ...hook, callback: () => node.id };
+
+    await expect(store.mutate({
+      putNodes: [node],
+      appendUpdates: [{ nodeId: node.id, update: new Uint8Array([1]), uploadId: newId() }],
+      putPendingHooks: [uncloneable],
+    })).rejects.toMatchObject({ name: 'DataCloneError' });
+
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.updates(node.id)).toEqual([]);
+    expect(await store.noteUploads()).toEqual([]);
+    store.close();
+  });
+
   it('round trips binding, nodes, queued operations, cursor and document updates', async () => {
     const store = await openLocalStore('akashic-records-sync:0000000000000001', new IDBFactory());
 
@@ -769,6 +809,30 @@ describe('LocalStore', () => {
     })).rejects.toMatchObject({ kind: 'invalid_argument' });
     expect(await store.nodes()).toEqual([]);
     expect(await store.updates(node.id)).toEqual([]);
+    expect(await store.noteUploads()).toEqual([]);
+    store.close();
+  });
+
+  it('rejects an unmarked append with an invalid node id without writing an update', async () => {
+    const store = await openLocalStore('unmarked-invalid', new IDBFactory());
+    await expect(store.appendUpdate('bad', new Uint8Array([1]))).rejects.toMatchObject({ kind: 'invalid_argument' });
+    expect(await store.updates('bad')).toEqual([]);
+    expect(await store.noteUploads()).toEqual([]);
+    store.close();
+  });
+
+  it('rejects the whole batch if an unmarked append has an invalid node id', async () => {
+    const store = await openLocalStore('unmarked-invalid-batch', new IDBFactory());
+    await expect(store.mutate({
+      putNodes: [node],
+      appendUpdates: [
+        { nodeId: node.id, update: new Uint8Array([1]), uploadId: newId() },
+        { nodeId: 'bad', update: new Uint8Array([2]) },
+      ],
+    })).rejects.toMatchObject({ kind: 'invalid_argument' });
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.updates(node.id)).toEqual([]);
+    expect(await store.updates('bad')).toEqual([]);
     expect(await store.noteUploads()).toEqual([]);
     store.close();
   });

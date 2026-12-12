@@ -339,6 +339,11 @@ interface UpdateRecord {
   update: Uint8Array;
 }
 
+interface PreparedAppend {
+  record: UpdateRecord;
+  upload: MetaRecord | undefined;
+}
+
 type PendingHookRecord = PendingHook & { sequence?: number };
 
 export async function openLocalStore(name: string, idb: IDBFactory): Promise<LocalStore> {
@@ -680,15 +685,15 @@ class IndexedDbLocalStore implements LocalStore {
     if (mutation.cursor !== undefined && !isCursor(mutation.cursor)) {
       throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
     }
-    // Validate the whole batch before issuing any writes that could commit on their own.
-    const uploads: MetaRecord[] = [];
-    for (const { nodeId, uploadId } of mutation.appendUpdates ?? []) {
-      if (uploadId !== undefined) uploads.push(noteUploadRecord(nodeId, uploadId));
-    }
-    const transaction = this.database.transaction(
+    const appends = (mutation.appendUpdates ?? []).map(({ nodeId, update, uploadId }) =>
+      prepareAppend(nodeId, update, uploadId));
+    await this.write(
       [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES],
-      'readwrite',
+      (transaction) => this.queueMutation(transaction, mutation, appends),
     );
+  }
+
+  private queueMutation(transaction: IDBTransaction, mutation: TreeMutation, appends: PreparedAppend[]): void {
     const nodes = transaction.objectStore(NODES);
     const queue = transaction.objectStore(QUEUE);
     const deferred = transaction.objectStore(DEFERRED);
@@ -697,10 +702,7 @@ class IndexedDbLocalStore implements LocalStore {
     const bindingJournal = transaction.objectStore(BINDING_JOURNAL);
 
     for (const node of mutation.putNodes ?? []) nodes.put(node);
-    for (const update of mutation.appendUpdates ?? []) {
-      transaction.objectStore(UPDATES).add({ node_id: update.nodeId, update: update.update.slice() } satisfies UpdateRecord);
-    }
-    for (const upload of uploads) transaction.objectStore(META).put(upload);
+    for (const append of appends) queueAppend(transaction, append);
     for (const node of mutation.putTreeNodes ?? []) {
       const currentRequest = nodes.get(node.id);
       currentRequest.onsuccess = () => {
@@ -755,14 +757,23 @@ class IndexedDbLocalStore implements LocalStore {
         value: mutation.cursor,
       } satisfies MetaRecord);
     }
-    await transactionDone(transaction);
   }
 
   async appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string): Promise<void> {
-    const upload = uploadId === undefined ? undefined : noteUploadRecord(nodeId, uploadId);
-    const transaction = this.database.transaction(upload === undefined ? UPDATES : [UPDATES, META], 'readwrite');
-    transaction.objectStore(UPDATES).add({ node_id: nodeId, update: update.slice() } satisfies UpdateRecord);
-    if (upload !== undefined) transaction.objectStore(META).put(upload);
+    const append = prepareAppend(nodeId, update, uploadId);
+    const stores = append.upload === undefined ? [UPDATES] : [UPDATES, META];
+    await this.write(stores, (transaction) => queueAppend(transaction, append));
+  }
+
+  private async write(stores: string[], schedule: (transaction: IDBTransaction) => void): Promise<void> {
+    const transaction = this.database.transaction(stores, 'readwrite');
+    try {
+      schedule(transaction);
+    } catch (error) {
+      // A synchronous exception leaves previously queued requests eligible to commit.
+      transaction.abort();
+      throw error;
+    }
     await transactionDone(transaction);
   }
 
@@ -994,6 +1005,18 @@ function noteUploadRecord(nodeId: string, uploadId: string): MetaRecord {
     throw new LocalStoreError('invalid_argument', 'Invalid note or upload id');
   }
   return { key: NOTE_UPLOAD_PREFIX + nodeId, value: uploadId };
+}
+
+function prepareAppend(nodeId: string, update: Uint8Array, uploadId?: string): PreparedAppend {
+  let upload: MetaRecord | undefined;
+  if (uploadId !== undefined) upload = noteUploadRecord(nodeId, uploadId);
+  else if (!isId(nodeId)) throw new LocalStoreError('invalid_argument', 'Invalid note id');
+  return { record: { node_id: nodeId, update: update.slice() }, upload };
+}
+
+function queueAppend(transaction: IDBTransaction, { record, upload }: PreparedAppend): void {
+  transaction.objectStore(UPDATES).add(record);
+  if (upload !== undefined) transaction.objectStore(META).put(upload);
 }
 
 function treeOwnedNode(node: LocalNode): LocalNode {
