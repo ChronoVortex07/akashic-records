@@ -538,7 +538,7 @@ export class LinkedFiles {
       if (!unchanged() || !items.every((item) => item.grantFrom.every((id) => leads.has(id)))) return;
       const count = items.length === 1 ? '1 file' : `${items.length} files`;
       const choice = await this.host.prompt({
-        message: `Share ${count} with the people who have ${noteBasename(note.name)}?`,
+        message: `Share ${count} with the people who have ${noteBasename(source.path)}?`,
         paths: items.map((item) => item.path),
         actions: [{ id: 'share', label: 'Share' }, { id: 'skip', label: 'Not now' }],
       });

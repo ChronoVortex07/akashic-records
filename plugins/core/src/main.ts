@@ -160,7 +160,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private activeShareRootId: string | null = null;
   private linkedFiles: LinkedFiles | null = null;
   private readonly vaultAdapter = new ObsidianVaultAdapter(this.app);
-  private readonly embedIndexes = new EmbedIndexes(this.app);
+  private readonly embedIndexes = new EmbedIndexes(this.app, (path) => this.syncEngine?.shareableNodeId(path, 'note') ?? null);
   private bindingInFlight = false;
   private syncBinding: Binding | null = null;
   private pendingSyncBinding: Binding | null = null;

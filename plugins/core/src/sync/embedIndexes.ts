@@ -9,7 +9,11 @@ interface EmbedIndex {
   path: string;
   links: ReadonlySet<string>;
   digest?: Promise<string | null>;
-  restored?: readonly EmbedCache[];
+  restored?: {
+    embeds: readonly EmbedCache[];
+    nodeId: string | null;
+    renamed: boolean;
+  };
 }
 
 /** Obsidian decides what is an embed. For an untouched restored note we
@@ -20,7 +24,7 @@ export async function verifiedLinks(index: EmbedIndex, data: string): Promise<Re
     return hash === await index.digest ? index.links : new Set();
   }
   const links = new Set<string>();
-  for (const { link, original, position } of index.restored ?? []) {
+  for (const { link, original, position } of index.restored?.embeds ?? []) {
     const start = position?.start?.offset;
     const end = position?.end?.offset;
     if (!original || !Number.isInteger(start) || start < 0 || end !== start + original.length) continue;
@@ -36,7 +40,7 @@ export class EmbedIndexes {
   private resolved = false;
   private pending?: { note: TFile; finish(index?: EmbedIndex): void };
 
-  constructor(private readonly app: App) {}
+  constructor(private readonly app: App, private readonly noteId: (path: string) => string | null) {}
 
   touch(file: TAbstractFile, created = false): void {
     if (!(file instanceof TFile)) return;
@@ -46,12 +50,18 @@ export class EmbedIndexes {
     this.touched.add(file);
   }
 
-  /** Only a live index can be verified by digest across a rename. */
+  /** Obsidian keeps the TFile on rename and need not emit changed. A closed
+   * note may still have its restored metadata listed under the old path. */
   rename(file: TAbstractFile, oldPath: string): void {
     if (!(file instanceof TFile)) return;
-    const index = this.indexes.get(file);
-    if (index?.path === oldPath && !index.restored) index.path = file.path;
-    else this.touch(file);
+    const index = this.indexes.get(file) ?? (file.extension.toLowerCase() === 'md' && this.restore(file, oldPath));
+    if (!index || index.path !== oldPath) return this.touch(file);
+    if (index.restored) {
+      index.restored.nodeId ??= this.noteId(oldPath);
+      if (!index.restored.nodeId || this.app.vault.getAbstractFileByPath(file.path) !== file) return this.touch(file);
+      index.restored.renamed = true;
+    }
+    index.path = file.path;
   }
 
   changed(file: TFile, data: string, cache: CachedMetadata): ReadonlySet<string> {
@@ -73,19 +83,26 @@ export class EmbedIndexes {
 
   get(note: TFile): EmbedIndex | undefined {
     const index = this.indexes.get(note);
-    if (index) return index;
+    if (!index) return this.restore(note, note.path);
+    // The sync tree can publish the new path after the vault rename event.
+    if (index.restored?.renamed && this.noteId(note.path) !== index.restored.nodeId) return;
+    return index;
+  }
+
+  private restore(note: TFile, path: string): EmbedIndex | undefined {
     if (this.touched.has(note)) return;
     // A late enable can miss resolved. The public per-source map also excludes
     // notes still awaiting their startup re-index when another batch resolves.
     const { metadataCache, workspace } = this.app;
     if (!this.resolved && !workspace.layoutReady) return;
-    if (!Object.hasOwn(metadataCache.resolvedLinks, note.path)) return;
+    if (!Object.hasOwn(metadataCache.resolvedLinks, path) && !Object.hasOwn(metadataCache.resolvedLinks, note.path)) return;
     const cache = metadataCache.getFileCache(note);
     if (!cache) return;
     const embeds = cache.embeds ?? [];
-    const restored = { path: note.path, links: new Set(embeds.map(({ link }) => link)), restored: embeds };
-    this.indexes.set(note, restored);
-    return restored;
+    const restored = { embeds, nodeId: this.noteId(path), renamed: false };
+    const index = { path, links: new Set(embeds.map(({ link }) => link)), restored };
+    this.indexes.set(note, index);
+    return index;
   }
 
   /** Only one Share dialog can be open. Closing it also releases the pending read. */

@@ -3175,6 +3175,13 @@ describe('plugin account wiring', () => {
       }
       return { app, access, records, people, split, grant, open, modal, buttons, update, settle, note, files, identities, submit, ready,
         clock, unresolved, uploading, resolved, committed, transition, indexed, change, fire,
+        renameNote: async (path: string) => {
+          const old = note.path;
+          const id = node(old);
+          await app.vault.rename(note, path);
+          app.vault.trigger('rename', note, old);
+          identities.set(path, id);
+        },
         menuShare: () => {
           const menu = new Menu() as unknown as FakeMenu;
           harness.workspaceHandlers.get('file-menu')!(menu, note);
@@ -3187,7 +3194,7 @@ describe('plugin account wiring', () => {
         resizeInMirror: () => change({ from: '![[b.jpg'.length, insert: '|200' }, true, true),
         expectPrompt: (...paths: string[]) => {
           const count = paths.length === 1 ? '1 file' : `${paths.length} files`;
-          expect(modal().titleEl.textContent).toBe(`Share ${count} with the people who have UntitledFFEF?`);
+          expect(modal().titleEl.textContent).toBe(`Share ${count} with the people who have Notes/UntitledFFEF?`);
           const list = (modal().contentEl as unknown as FakeEl).find('akashic-linked-paths');
           expect(list?.children.map((row) => row.textContent)).toEqual(paths);
         } };
@@ -3203,6 +3210,15 @@ describe('plugin account wiring', () => {
       await f.ready();
       const content = f.modal().contentEl as unknown as FakeEl;
       expect(content.find('akashic-share-embeds-title')?.textContent).toBe('Also share 2 images it uses');
+    });
+
+    it.each(['Work', 'Home'])('identifies Notes/%s/Status in the linked-file prompt', async (dir) => {
+      const f = await linkedFixture(true);
+      await f.app.vault.createFolder(`Notes/${dir}`);
+      await f.renameNote(`Notes/${dir}/Status.md`);
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.modal().titleEl.textContent).toBe(`Share 1 file with the people who have Notes/${dir}/Status?`);
     });
 
     it.each([
@@ -3343,20 +3359,73 @@ describe('plugin account wiring', () => {
       expect(!!row).toBe(mode === 'match');
     });
 
-    it.each([true, false])('waits for a new index after a restored note is renamed (attached = %s)', async (attached) => {
+    it.each([true, false])('immediately resolves restored embeds from the renamed note (attached = %s)', async (attached) => {
       const f = await linkedFixture(true, false, ['b.jpg'], 'normal', attached);
+      await f.app.vault.createFolder('Notes/New');
+      await f.app.vault.createFolder('Media/New');
+      const image = await f.app.vault.createBinary('Media/New/b.jpg', new Uint8Array([1]).buffer);
+      f.files.push(image);
+      f.committedBytes.set(image.path, 1);
+      const path = 'Notes/New/Renamed.md';
+      vi.spyOn(plugin.app.metadataCache, 'getFirstLinkpathDest').mockImplementation((_link, source) =>
+        source === path ? image : f.files[1]!);
+      await f.renameNote(path);
+      plugin.openShareNote(folder, path);
+      await flush();
+      expect(f.app.vault.read).toHaveBeenCalledWith(f.note);
+      await f.ready();
+      const row = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds-file');
+      expect(row?.textContent).toBe(image.path);
+      expect(f.grant).not.toHaveBeenCalled();
+    });
+
+    it('recognizes the restored node when the sync tree moves before the vault event', async () => {
+      const f = await linkedFixture(true, false, ['b.jpg']);
       const old = f.note.path;
       await f.app.vault.rename(f.note, 'Notes/Renamed.md');
       f.identities.set(f.note.path, 'node:' + old);
+      f.identities.set(old, null);
       f.app.vault.trigger('rename', f.note, old);
+      plugin.openShareNote(folder, f.note.path);
+      await flush();
+      expect(f.app.vault.read).toHaveBeenCalledWith(f.note);
+      await f.ready();
+      expect((f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds-file')?.textContent).toBe('Media/b.jpg');
+    });
+
+    it('rechecks each restored embed offset on disk after a rename', async () => {
+      const f = await linkedFixture(true, false, ['b.jpg', 'c.pdf'], 'normal', false);
+      vi.spyOn(plugin.app.metadataCache, 'getFileCache').mockReturnValue({
+        embeds: [cachedEmbed('b.jpg', 0, 0), cachedEmbed('c.pdf', 1, '![[b.jpg]]\n'.length + 1)],
+      });
+      await f.renameNote('Notes/Renamed.md');
+      plugin.openShareNote(folder, f.note.path);
+      await flush();
+      expect(f.app.vault.read).toHaveBeenCalledWith(f.note);
+      await f.ready();
+      const list = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds')!;
+      expect(list.find('akashic-share-embeds-title')?.textContent).toBe('Also share 1 image it uses');
+      expect(list.find('akashic-share-embeds-file')?.textContent).toBe('Media/b.jpg');
+    });
+
+    it.each(['edit before', 'edit after', 'different node'])('waits for changed on a restored rename with %s', async (mode) => {
+      const f = await linkedFixture(true, false, ['b.jpg'], 'normal', mode !== 'edit before');
+      const edit = () => {
+        f.update(['c.pdf'], false, false);
+        f.app.vault.trigger('modify', f.note);
+      };
+      if (mode === 'edit before') edit();
+      await f.renameNote('Notes/Renamed.md');
+      if (mode === 'edit after') edit();
+      if (mode === 'different node') f.identities.set(f.note.path, 'replacement');
       f.resolved();
       plugin.openShareNote(folder, f.note.path);
       await flush();
       expect(f.app.vault.read).not.toHaveBeenCalled();
-      f.indexed(['b.jpg']);
+      f.indexed([mode === 'different node' ? 'b.jpg' : 'c.pdf']);
       await f.ready();
       const row = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds-file');
-      expect(row?.textContent).toBe('Media/b.jpg');
+      expect(row?.textContent).toBe(mode === 'different node' ? 'Media/b.jpg' : 'Media/c.pdf');
     });
 
     it('keeps the verified index and edit baseline when a note is renamed without re-indexing', async () => {
