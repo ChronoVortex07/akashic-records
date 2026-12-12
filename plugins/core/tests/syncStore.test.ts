@@ -604,6 +604,25 @@ describe('LocalStore', () => {
     expect(await store.nodes()).toEqual([{ ...renamed, fileBehind: ['a'.repeat(64)] }]);
   });
 
+  it('applies a note receipt to the current row without undoing a rename or removal', async () => {
+    const store = await openLocalStore('note-receipt-rename', new IDBFactory());
+    const renamed = { ...node, name: 'new.md', path: 'new.md', revision: 2 };
+    const baseline = {
+      syncedSha256: 'a'.repeat(64), diskBaseline: new Uint8Array([1, 2]), noteUploadsTracked: true as const,
+      fileBehind: ['b'.repeat(64)],
+    };
+    const receipt = {
+      nodeId: node.id, ...baseline, file: { path: node.path, revision: node.revision, mtime: 456, size: 11 },
+    };
+    await store.mutate({ putTreeNodes: [renamed] });
+    await store.mutate({ putNoteReceipts: [receipt] });
+    expect(await store.nodes()).toEqual([{ ...renamed, ...baseline }]);
+
+    await store.mutate({ deleteNodeIds: [node.id] });
+    await store.mutate({ putNoteReceipts: [receipt] });
+    expect(await store.nodes()).toEqual([]);
+  });
+
   it('tree rename and restart preserve upload ownership', async () => {
     const idb = new IDBFactory();
     const name = 'note-upload-rename';

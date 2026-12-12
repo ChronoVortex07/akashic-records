@@ -213,6 +213,15 @@ export interface TreeMutation {
   appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array; uploadId?: string }>;
   /** TreeSync-owned fields; the stored DocManager-owned disk baseline is preserved atomically. */
   putTreeNodes?: readonly LocalNode[];
+  /** Record a note baseline on the current row, even if its path changed during acknowledgement. */
+  putNoteReceipts?: ReadonlyArray<{
+    nodeId: string;
+    syncedSha256: string;
+    diskBaseline: Uint8Array;
+    noteUploadsTracked: true | undefined;
+    fileBehind: string[] | undefined;
+    file?: Pick<LocalNode, 'path' | 'revision' | 'mtime' | 'size'>;
+  }>;
   /** Drop a node's file-behind marker on the stored record, only while it still holds `expected`. */
   clearFileBehind?: ReadonlyArray<{ nodeId: string; expected: readonly string[] }>;
   deleteNodeIds?: readonly string[];
@@ -721,6 +730,19 @@ class IndexedDbLocalStore implements LocalStore {
           next.fileBehind = current.fileBehind as string[];
         }
         nodes.put(withNewestFileContent(next, isLocalNode(current) ? current : undefined));
+      };
+    }
+    for (const { nodeId, file, ...receipt } of mutation.putNoteReceipts ?? []) {
+      const currentRequest = nodes.get(nodeId);
+      currentRequest.onsuccess = () => {
+        const current: unknown = currentRequest.result;
+        if (!isLocalNode(current) || current.kind !== 'note') return;
+        const next = { ...current, ...receipt, handoverBaseline: undefined };
+        if (file && file.path === current.path && file.revision === current.revision) {
+          next.mtime = file.mtime;
+          next.size = file.size;
+        }
+        nodes.put(next);
       };
     }
     for (const { nodeId, expected } of mutation.clearFileBehind ?? []) {

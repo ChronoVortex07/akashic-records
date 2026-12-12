@@ -638,9 +638,11 @@ export class DocManager implements DocHooks {
     if (node.syncedSha256 === null && node.diskBaseline && stats.mtime === node.mtime && stats.size === node.size
       && cachedText([node.diskBaseline]) === text) return;
     // Once local uploads are tracked, a matching cache with no generation
-    // can only be received or acknowledged text. Legacy logs lack that proof.
+    // can only be received or acknowledged text. A tree rename may carry an
+    // older hash, but preserves the exact baseline. Both still need write-back.
     if (viewer || work.upload?.closedText === text
-      || node.noteUploadsTracked && updates.length > 0 && cachedText(updates) === text) {
+      || node.noteUploadsTracked && (node.diskBaseline && cachedText([node.diskBaseline]) === text
+        || updates.length > 0 && cachedText(updates) === text)) {
       work.reconcileDisk = true;
     } else {
       work.disk = { text, snapshot: false };
@@ -777,8 +779,10 @@ export class DocManager implements DocHooks {
       if (await this.preserveViewerText(state, currentNode, text)) return;
       if (!state.needsServerDiskBaseline
         && await this.acknowledgeMatchingDisk(state, currentNode, text, hash, fileText, previousBaseline)) return;
-      state.work.disk = { text, snapshot: snapshot !== undefined };
-      this.onStatusChange();
+      if (!currentNode.noteUploadsTracked || text !== previousBaseline) {
+        state.work.disk = { text, snapshot: snapshot !== undefined };
+        this.onStatusChange();
+      }
       const ingest = async () => {
         await this.ingestHandover(state, text);
         this.applyDiskText(state, text);
@@ -839,29 +843,22 @@ export class DocManager implements DocHooks {
       if (sequence !== state.nextUpdateSequence) continue;
       if (state.document.getText(TEXT_KEY).toJSON() !== text) return false;
       const diskState = Y.encodeStateAsUpdate(state.document);
+      const legacy = state.work.exchange && !node.noteUploadsTracked && !!state.work.disk;
       const recordReceipt = async () => {
         const stats = await this.adapter.stat(node.path);
         const latest = await this.note(node.id);
-        if (stats === null || latest === null || !sameNode(node, latest)) return false;
+        if (latest === null) return false;
+        const sameFile = stats !== null && sameNode(node, latest);
+        // A legacy acknowledgement covers the submitted identities even if
+        // the path moved. Only take file metadata from a validated path.
+        if (!sameFile && !legacy) return false;
         const fileBehind = await this.nextFileBehind(state, latest, text, fileText, previousBaseline);
-        await this.store.mutate({
-          putNodes: [{
-            ...latest,
-            syncedSha256: hash,
-            mtime: stats.mtime,
-            size: stats.size,
-            diskBaseline: diskState,
-            noteUploadsTracked: state.work.exchange ? latest.noteUploadsTracked : true,
-            handoverBaseline: undefined,
-            fileBehind,
-          }],
-        });
+        await this.persistDiskReceipt(state, latest, hash, diskState, fileBehind, sameFile ? stats : null);
         this.resetDiskDocument(state, diskState);
         state.needsServerDiskBaseline = false;
         this.clearDiskChange(node.id);
-        return true;
+        return sameFile;
       };
-      const legacy = state.work.exchange && !node.noteUploadsTracked && !!state.work.disk;
       if (!legacy) return recordReceipt();
 
       // Already inside the lifecycle queue. Use the same cancellable one-shot
@@ -869,12 +866,16 @@ export class DocManager implements DocHooks {
       await this.finishOnce(state, {
         acknowledgeDisk: async () => {
           if (state.work.exchange || state.work.revoked) throw new Error('Legacy document exchange did not complete');
-          const recorded = await recordReceipt();
-          if (recorded && state.nextUpdateSequence === sequence) return;
-          // Write-back resolves the current path by id. Diff any newer file
-          // text against the identities we sent, even if a remote edit arrived.
-          if (!recorded) this.resetDiskDocument(state, diskState);
-          await this.performWriteBack(state);
+          if (await recordReceipt() && state.nextUpdateSequence === sequence) return;
+          try {
+            await this.performWriteBack(state);
+          } catch (error) {
+            // Recheck disk before replay. The write may have succeeded and
+            // only its receipt failed, leaving the merged text on disk.
+            state.work.reconcileDisk = true;
+            state.work.exchange = true;
+            throw error;
+          }
         },
       });
       return true;
@@ -1010,22 +1011,28 @@ export class DocManager implements DocHooks {
       const latest = await this.note(state.nodeId);
       if (latest === null) return;
       if (!sameNode(startedNode, latest)) continue;
-      await this.store.mutate({
-        putNodes: [{
-          ...latest,
-          syncedSha256: hash,
-          mtime: stats.mtime,
-          size: stats.size,
-          diskBaseline: written.state,
-          noteUploadsTracked: state.work.exchange ? latest.noteUploadsTracked : true,
-          handoverBaseline: undefined,
-          fileBehind: undefined,
-        }],
-      });
+      await this.persistDiskReceipt(state, latest, hash, written.state, undefined, stats);
       state.fileBehindTexts.clear();
       this.clearDiskChange(state.nodeId);
       return;
     }
+  }
+
+  private persistDiskReceipt(
+    state: ManagedDoc,
+    node: LocalNode,
+    syncedSha256: string,
+    diskBaseline: Uint8Array,
+    fileBehind: string[] | undefined,
+    stats: Pick<LocalNode, 'mtime' | 'size'> | null,
+  ): Promise<void> {
+    return this.store.mutate({
+      putNoteReceipts: [{
+        nodeId: node.id, syncedSha256, diskBaseline, fileBehind,
+        noteUploadsTracked: state.work.exchange ? node.noteUploadsTracked : true,
+        file: stats ? { path: node.path, revision: node.revision, ...stats } : undefined,
+      }],
+    });
   }
 
   private stateForAttachment(nodeId: string): Promise<ManagedDoc> {

@@ -190,6 +190,76 @@ describe('local note uploads', () => {
     expect(manager.ydoc(NOTE_ID)).toBeNull();
   });
 
+  async function moveBeforeLegacyAck() {
+    const note = await mixedLegacyNote();
+    const { server, store, vault } = note;
+    let ack!: ReturnType<typeof holdAcks>;
+    const { manager } = makeManager(server, store, vault, [NOTE_ID], 300, (provider) => {
+      ack ??= holdAcks(provider);
+    });
+    await waitFor(() => ack?.replies.mock.calls.length === 1, 'missing legacy acknowledgement');
+    const merged = 'remote hello local';
+    await server.replaceText(NOTE_ID, merged);
+    await waitFor(() => manager.ydoc(NOTE_ID)?.getText('content').toString() === merged, 'missing remote edit');
+
+    // The vault has moved the file, but TreeSync still points write-back at the missing path.
+    const original = (await store.nodes())[0]!;
+    await vault.rename('Note.md', 'Renamed.md');
+    ack.replies.mockRestore();
+    return { ...note, manager, merged, original, release: ack.release };
+  }
+
+  it.each(['retry', 'restart'])('retries a delayed tree rename during legacy acknowledgement (%s)', async (mode) => {
+    const { server, store, vault, diskState, manager, merged, original, release } = await moveBeforeLegacyAck();
+    release();
+    await manager.retryPendingNotes();
+    expect(vault.calls).toContainEqual({ method: 'processText', path: 'Note.md' });
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(await persistedText(store, NOTE_ID)).toBe(merged);
+    expect(await vault.readText('Renamed.md')).toBe('hello local');
+
+    const receipt = (await store.nodes())[0]!;
+    if (mode === 'restart') await manager.dispose();
+    // TreeSync may have read its row before the receipt was saved.
+    const node = mode === 'restart' ? original : receipt;
+    await store.mutate({ putTreeNodes: [{ ...node, name: 'Renamed.md', path: 'Renamed.md', revision: 2 }] });
+    const observed: string[] = [];
+    const next = mode === 'restart' ? makeManager(server, store, vault, [NOTE_ID], 300, undefined, undefined,
+      undefined, undefined, () => observed.push(...next.pendingNoteIds())).manager : manager;
+    await next.retryPendingNotes();
+    expect(await persistedText(store, NOTE_ID)).toBe(merged);
+    expect(await vault.readText('Renamed.md')).toBe(merged);
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe(merged);
+    expect(receipt).toMatchObject({ diskBaseline: diskState, syncedSha256: await hash('hello local') });
+    expect((await store.nodes())[0]).toMatchObject({ path: 'Renamed.md', revision: 2, syncedSha256: await hash(merged) });
+    expect(observed).toEqual([]);
+    expect(next.pendingNoteIds().size).toBe(0);
+    expect(next.ydoc(NOTE_ID)).toBeNull();
+  });
+
+  it.each([false, true])('keeps a racing tree rename during legacy acknowledgement (receipt failure: %s)', async (failReceipt) => {
+    const { store, vault, diskState, manager, merged, original, release } = await moveBeforeLegacyAck();
+    const mutate = store.mutate.bind(store);
+    const writes = vi.spyOn(store, 'mutate').mockImplementationOnce(async (receipt) => {
+      await mutate({ putTreeNodes: [{ ...original, name: 'Renamed.md', path: 'Renamed.md', revision: 2 }] });
+      await mutate(receipt);
+    });
+    if (failReceipt) writes.mockRejectedValueOnce(new Error('write-back receipt failed'));
+    release();
+    await manager.retryPendingNotes();
+    expect((await store.nodes())[0]).toMatchObject({ path: 'Renamed.md', revision: 2 });
+    expect(vault.calls).toContainEqual({ method: 'processText', path: 'Renamed.md' });
+    expect(await vault.readText('Renamed.md')).toBe(merged);
+    if (failReceipt) {
+      expect((await store.nodes())[0]!.diskBaseline).toEqual(diskState);
+      expect(manager.ydoc(NOTE_ID)).toBeNull();
+      await manager.retryPendingNotes();
+    }
+    expect(await persistedText(store, NOTE_ID)).toBe(merged);
+    expect(await vault.readText('Renamed.md')).toBe(merged);
+    expect((await store.nodes())[0]!.syncedSha256).toBe(await hash(merged));
+  });
+
   it('frees a replay slot on revocation during legacy acknowledgement without a relay reply', async () => {
     const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
     const queued = '5'.repeat(32);
