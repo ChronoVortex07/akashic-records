@@ -450,6 +450,10 @@ export class RootRuntime {
     return this.acceptingWork ? this.tree?.committedFileId(path) ?? null : null;
   }
 
+  committedFileVersion(nodeId: string): string | null {
+    return this.acceptingWork ? this.files?.committedVersion(nodeId) ?? null : null;
+  }
+
   async fileContentCommitted(nodeId: string): Promise<boolean> {
     return this.acceptingWork && await this.files?.contentCommitted(nodeId) === true;
   }

@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS, effectiveMobileDownloadBytes, type CoreSettings } fro
 import { AkashicSettingTab, type SettingRow } from '../src/ui/SettingsTab';
 import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
-const ROW_NAMES = ['Service URL', 'Account', 'Device name', 'Share linked files automatically'];
+const ROW_NAMES = ['Service URL', 'Account', 'Device name'];
 
 function setup(initialSession: SessionState = { kind: 'signed_out' }) {
   const listeners = new Set<() => void>();
@@ -69,7 +69,7 @@ describe('settings tab', () => {
     expect(effectiveMobileDownloadBytes(null, 80 * 1_048_576, 64 * 1_048_576)).toBe(64 * 1_048_576);
   });
 
-  it('lists the four settings without helper text', () => {
+  it('lists the three settings without helper text', () => {
     const { tab } = setup();
     const definitions = tab.getSettingDefinitions();
 
@@ -90,18 +90,7 @@ describe('settings tab', () => {
       { name: 'Service URL', desc: '', controls: [['FakeText', 'https://api.example.test']] },
       { name: 'Account', desc: 'Not signed in', controls: [['FakeButton', 'Sign in']] },
       { name: 'Device name', desc: '', controls: [['FakeText', 'iPad']] },
-      { name: 'Share linked files automatically', desc: '', controls: [['FakeToggle', false]] },
     ]);
-  });
-
-  it('reads automatic sharing at render time and lets the user turn it off', async () => {
-    const { tab, plugin } = setup();
-    const definitions = tab.getSettingDefinitions();
-    plugin.settings.shareLinkedFilesAutomatically = true;
-    const toggle = renderDeclaratively(definitions).settings[3]?.controls[0];
-    expect(toggle).toMatchObject({ value: true });
-    await (toggle as { handler(value: boolean): Promise<void> }).handler(false);
-    expect(plugin.updateSettings).toHaveBeenCalledExactlyOnceWith({ shareLinkedFilesAutomatically: false });
   });
 
   it('reads settings when a row renders, not when definitions are indexed', () => {

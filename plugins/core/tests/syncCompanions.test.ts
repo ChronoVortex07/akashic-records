@@ -43,7 +43,7 @@ function rootRecord(rootId: string, path: string, over: Partial<RootRecord> = {}
 function file(path: string): TFile {
   const name = path.slice(path.lastIndexOf('/') + 1);
   const dot = name.lastIndexOf('.');
-  return { path, name, basename: name.slice(0, dot), extension: name.slice(dot + 1) } as unknown as TFile;
+  return { path, name, stat: { mtime: 1, size: 1 }, basename: name.slice(0, dot), extension: name.slice(dot + 1) } as unknown as TFile;
 }
 
 /** A fake engine: roots are matched by path prefix. */
@@ -54,6 +54,7 @@ function fakeEngine(records: RootRecord[]): CompanionEngine {
     userId: ME,
     shareableNodeId: (path) => `node:${path}`,
     committedFileId: (path) => `node:${path}`,
+    committedFileVersion: () => 'version',
     rootForPath: (path) => { const record = held(path); return record === null ? null : { rootId: record.rootId }; },
     rootRecord: (rootId) => records.find((record) => record.rootId === rootId) ?? null,
   };
@@ -136,6 +137,18 @@ describe('embedded companions', () => {
     expect(sent.companions?.map(({ name }) => name)).toEqual(['a.png']);
   });
 
+  it('shows even files current readers have and lets a new invitation omit each one', async () => {
+    const opened = await openModal([candidate('old.png', true, true), candidate('new.png', true)], {
+      people: [{ userId: GRANTEE, displayName: 'Sam', role: 'editor', email: null, inherited: false }],
+    });
+    expect(boxes(opened.modal).map((box) => box.checked)).toEqual([true, true, true]);
+    const old = boxes(opened.modal)[1]!;
+    old.checked = false;
+    old.click();
+    await invite(opened.modal, 'lee@example.com');
+    expect(opened.shareItem.mock.calls[0]![1].companions?.map((file) => file.name)).toEqual(['new.png']);
+  });
+
   it('new embeds are offered next time and granted to current people only', async () => {
     (Notice as unknown as { messages: string[] }).messages.length = 0;
     const shown = [candidate('old.png', true, true), candidate('new.png', true, false)];
@@ -144,7 +157,7 @@ describe('embedded companions', () => {
       people: [{ userId: GRANTEE, displayName: 'Sam', role: 'editor', email: 's@example.com', inherited: false }],
       grant,
     });
-    expect(rowText(opened.modal)).toBe('Also share 1 new file it uses');
+    expect(rowText(opened.modal)).toBe('Also share 2 images it uses');
     descendants(opened.modal.contentEl as unknown as FakeEl)
       .find((element) => element.tagName === 'button' && element.textContent === 'Done')!.click();
     await flush();
@@ -169,8 +182,8 @@ describe('embedded companions', () => {
       candidate('a.png', true),
       { ...candidate('b.png', true), rootId: IMG, rel: '' },
     ]);
-    expect(fx.api.splitRoot).toHaveBeenCalledExactlyOnceWith(FOLDER, 'node:Notes/a.png', expect.any(String), expect.any(String));
-    expect(fx.api.grantCompanions).toHaveBeenCalledExactlyOnceWith(LEAD, ids);
+    expect(fx.api.splitRoot).toHaveBeenCalledExactlyOnceWith(FOLDER, 'node:Notes/a.png', expect.any(String), expect.any(String), expect.any(Object));
+    expect(fx.api.grantCompanions).toHaveBeenCalledExactlyOnceWith(LEAD, ids, expect.any(Object));
     expect(ids).toHaveLength(2);
     expect(ids[1]).toBe(IMG);
   });
@@ -185,7 +198,7 @@ describe('embedded companions', () => {
       ] },
     );
     const split = (await fx.api.splitRoot.mock.results[0]!.value as RootInfo).id;
-    expect(fx.api.invite).toHaveBeenCalledExactlyOnceWith(LEAD, 'sam@example.com', 'editor', [split, IMG]);
+    expect(fx.api.invite).toHaveBeenCalledExactlyOnceWith(LEAD, 'sam@example.com', 'editor', [split, IMG], expect.any(Object));
   });
 });
 
@@ -269,7 +282,7 @@ describe('recipient group folder', () => {
 
 function candidate(name: string, isImage: boolean, shared = false): CompanionCandidate {
   const path = 'Shared with me/Alex · Plan.md';
-  return { path: `Notes/${name}`, rootId: FOLDER, rel: name, name, isImage, shared, kind: 'file',
+  return { path: `Notes/${name}`, rootId: FOLDER, rel: name, name, isImage, shared, kind: 'file', current: () => true,
     nodeId: `node:Notes/${name}`, source: { path, nodeId: `node:${path}`, rootId: LEAD, rel: '' },
     grantFrom: shared ? [] : [LEAD] };
 }

@@ -675,18 +675,22 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (this.disposed) throw new Error('File synchronization was disposed');
   }
 
+  /** Available synchronously so another file's hash or a token wait cannot hide a changed version. */
+  committedVersion(nodeId: string): string | null {
+    const node = this.node(nodeId);
+    const state = this.states.get(nodeId);
+    return node && !this.disposed && !this.uploads.has(nodeId) && !this.uploadFailures.has(nodeId) &&
+      this.quotaBlocked?.nodeId !== nodeId && state?.status === 'synced' &&
+      state.versionId === node.contentVersionId && state.sha256 === node.syncedSha256 ? state.versionId : null;
+  }
+
   /** A previous version can remain current on the server throughout a failed replacement. */
   async contentCommitted(nodeId: string): Promise<boolean> {
     await this.load();
     const node = this.node(nodeId);
-    if (!node) return false;
-    const current = () => {
-      const state = this.states.get(nodeId);
-      return !this.disposed && this.node(nodeId) === node && !this.uploads.has(nodeId) &&
-        !this.uploadFailures.has(nodeId) && this.quotaBlocked?.nodeId !== nodeId &&
-        state?.status === 'synced' && state.versionId === node.contentVersionId && state.sha256 === node.syncedSha256;
-    };
-    return current() && await this.localBytesCommitted(node, true) && current();
+    const version = this.committedVersion(nodeId);
+    return !!node && version !== null && await this.localBytesCommitted(node, true) &&
+      this.node(nodeId) === node && this.committedVersion(nodeId) === version;
   }
 
   private async localBytesCommitted(node: LocalNode, sharing = false): Promise<boolean> {

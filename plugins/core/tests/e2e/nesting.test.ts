@@ -928,7 +928,7 @@ async function diskUnder(vault: MemoryVault, folder: string): Promise<Array<[str
     [path, [...await vault.readBinary(path)]] as [string, number[]]));
 }
 
-interface FakeFile { path: string; name: string; basename: string; extension: string }
+interface FakeFile { path: string; name: string; basename: string; extension: string; stat: { mtime: number; size: number } }
 
 /**
  * A metadata-cache stand-in over a vault snapshot: embeds parsed from note text, and Obsidian's
@@ -940,7 +940,8 @@ async function metadataCacheFor(vault: MemoryVault) {
   for (const path of await filesIn(vault)) {
     const name = path.slice(path.lastIndexOf('/') + 1);
     const dot = name.lastIndexOf('.');
-    files.set(path, { path, name, basename: dot <= 0 ? name : name.slice(0, dot), extension: dot <= 0 ? '' : name.slice(dot + 1) });
+    files.set(path, { path, name, stat: (await vault.stat(path))!,
+      basename: dot <= 0 ? name : name.slice(0, dot), extension: dot <= 0 ? '' : name.slice(dot + 1) });
     if (name.endsWith('.md')) {
       embeds.set(path, [...(await vault.readText(path)).matchAll(/!\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]/g)]
         .map((match) => ({ link: match[1]! })));

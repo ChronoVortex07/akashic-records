@@ -115,6 +115,12 @@ export class SyncApiError extends Error {
   }
 }
 
+/** Local only. Recheck the entire selection after each token wait, up to the transport call. */
+export interface ShareGuard {
+  verify(): Promise<void>;
+  check(): void;
+}
+
 class DeadlineExceeded extends Error {}
 
 export class SyncApi {
@@ -151,20 +157,20 @@ export class SyncApi {
     return this.request(`/v2/roots/${segment(id)}`, 'PATCH', { name }, parseRootInfo);
   }
 
-  splitRoot(rootId: string, nodeId: string, newRootId: string, intentId: string): Promise<RootInfo> {
+  splitRoot(rootId: string, nodeId: string, newRootId: string, intentId: string, guard?: ShareGuard): Promise<RootInfo> {
     return this.request(
       `/v2/roots/${segment(rootId)}/split`,
       'POST',
       { node_id: nodeId, new_root_id: newRootId, intent_id: intentId },
-      parseRootInfo,
+      parseRootInfo, this.timeoutMs, guard,
     );
   }
 
-  grantCompanions(leadRootId: string, rootIds: readonly string[]): Promise<void> {
+  grantCompanions(leadRootId: string, rootIds: readonly string[], guard?: ShareGuard): Promise<void> {
     return this.requestNoContentWithBody(
       `/v2/roots/${segment(leadRootId)}/companions`,
       'POST',
-      { root_ids: [...rootIds] },
+      { root_ids: [...rootIds] }, guard,
     );
   }
 
@@ -210,12 +216,13 @@ export class SyncApi {
     email: string,
     role: ShareRole,
     withRoots: readonly string[] = [],
+    guard?: ShareGuard,
   ): Promise<InviteResponse> {
     return this.request(
       `/v2/vaults/${segment(vaultId)}/invitations`,
       'POST',
       { email, role, with_roots: [...withRoots] },
-      parseInviteResponse,
+      parseInviteResponse, this.timeoutMs, guard,
     );
   }
 
@@ -464,6 +471,7 @@ export class SyncApi {
     body: object | undefined,
     parser: (value: unknown) => Parsed<T>,
     timeoutMs = this.timeoutMs,
+    guard?: ShareGuard,
   ): Promise<T> {
     return this.requestWithOptions(
       path,
@@ -473,7 +481,7 @@ export class SyncApi {
           body: JSON.stringify(body),
           headers: { 'Content-Type': 'application/json' },
         }),
-        timeoutMs,
+        timeoutMs, guard,
       },
       parser,
     );
@@ -488,11 +496,12 @@ export class SyncApi {
     path: string,
     method: HttpRequest['method'],
     body: object,
+    guard?: ShareGuard,
   ): Promise<void> {
     const response = await this.authenticatedResponse(path, method, {
       body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json' },
-      timeoutMs: this.timeoutMs,
+      timeoutMs: this.timeoutMs, guard,
     });
     if (response.status !== 204) throw responseError(response);
   }
@@ -525,7 +534,16 @@ export class SyncApi {
     }
     if (!current() || token === null) throw apiError('auth');
 
-    let response = await this.send(path, method, options, token);
+    const send = async (bearer: string) => {
+      if (options.guard) {
+        await options.guard.verify();
+        if (!current()) throw apiError('auth');
+        // No await between the final revision/identity checks and transport.
+        options.guard.check();
+      }
+      return this.send(path, method, options, bearer);
+    };
+    let response = await send(token);
     if (response.status === 401) {
       if (!current()) throw apiError('auth');
       try {
@@ -534,7 +552,7 @@ export class SyncApi {
         throw apiError(current() && error instanceof NetworkError ? 'network' : 'auth');
       }
       if (!current() || token === null) throw apiError('auth');
-      response = await this.send(path, method, options, token);
+      response = await send(token);
     }
     return response;
   }
@@ -570,6 +588,7 @@ export class SyncApi {
 }
 
 interface RequestOptions {
+  guard?: ShareGuard;
   body?: string | ArrayBuffer;
   headers?: Record<string, string>;
   accept?: string;

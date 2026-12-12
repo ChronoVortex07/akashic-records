@@ -36,7 +36,7 @@ import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
 import { InvitationActions } from './sync/invitationActions';
 import { InvitationPoller } from './sync/invitations';
-import { LinkedFiles } from './sync/linkedFiles';
+import { LinkedFiles, matchesNoteText } from './sync/linkedFiles';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
 import { RootActionModal, RootActions, createRootActionPrompt, type ShareTarget } from './sync/rootActions';
 import { RootActionCoordinator } from './sync/rootActionCoordinator';
@@ -718,10 +718,17 @@ export default class AkashicRecordsPlugin extends Plugin {
         const note = this.app.vault.getAbstractFileByPath(path);
         if (!(note instanceof TFile)) return [];
         const api = this.createSyncApi();
+        const { mtime } = note.stat;
+        const data = await this.app.vault.read(note);
+        const text = data.replace(/\r\n/g, '\n');
         return embeddedCompanions(this.app.metadataCache, note, engine, async (id) => {
           if (!this.rootContextCurrent(target.rootId, generation)) throw new Error('Akashic account changed');
           return (await api.people(id)).people;
-        });
+        }, (source, embed) => this.rootContextCurrent(target.rootId, generation) &&
+          this.app.vault.getAbstractFileByPath(path) === note && note.stat.mtime === mtime &&
+          (!embed.position || data.startsWith(embed.original, embed.position.start.offset) ||
+            text.startsWith(embed.original, embed.position.start.offset)) &&
+          matchesNoteText(this.app, engine, note, source.nodeId, text));
       },
       grant: async (leadRootId, items) => {
         await this.requireMenuActions(target.rootId, generation).shareCompanions(leadRootId, items);
@@ -1834,8 +1841,6 @@ export default class AkashicRecordsPlugin extends Plugin {
     const linkedFiles = new LinkedFiles({
       app: this.app, api, engine, actions,
       current: (rootId) => this.rootContextCurrent(rootId, generation),
-      automatic: () => this.settings.shareLinkedFilesAutomatically,
-      enable: () => this.updateSettings({ shareLinkedFilesAutomatically: true }),
       prompt: (request) => new Promise((resolve) => {
         const modal = new RootActionModal(this.app, request, resolve);
         modal.modalEl.addClass('akashic-linked-files');
@@ -1996,15 +2001,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       }
       this.accountSync = accountSync;
       engine.readAccountStorage();
-      let offline = hub.status === 'offline';
+      // A 4401 refresh replaces the socket through connecting, without going offline.
+      let reconnect = hub.status === 'connected' || hub.status === 'offline';
       this.offFeedStatus = hub.onStatus((status) => {
-        if (status === 'offline') offline = true;
-        if (status === 'connected' && offline) {
-          offline = false;
+        if (status === 'connected' && reconnect) {
           engine.readAccountStorage();
           this.linkedFiles?.reconnect();
           void this.checkInvitations().catch(() => undefined);
         }
+        if (status === 'connected' || status === 'offline') reconnect = true;
       });
     }
     const firstRootSelection = (await this.syncRegistry.roots()).length === 0;

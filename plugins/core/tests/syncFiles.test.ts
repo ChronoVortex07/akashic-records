@@ -2756,6 +2756,7 @@ describe('FileManager', () => {
     await f.baseline('private');
     await f.manager.start();
     expect(await f.manager.contentCommitted(FILE)).toBe(true);
+    expect(f.manager.committedVersion(FILE)).toBe(VERSION);
     // Even before the vault event, the same-length replacement mismatches the committed hash.
     await f.vault.writeBinary('asset.bin', bytes('partial'));
     expect(await f.manager.contentCommitted(FILE)).toBe(false);
@@ -2766,11 +2767,13 @@ describe('FileManager', () => {
     expect(f.manager.status().quotaBlocked?.nodeId).toBe(FILE);
     expect(f.nodes.get(FILE)?.contentVersionId).toBe(VERSION);
     expect(await f.manager.contentCommitted(FILE)).toBe(false);
+    expect(f.manager.committedVersion(FILE)).toBeNull();
     f.api.info.used_bytes = 0;
     f.api.startUpload.mockImplementation(start);
     await f.manager.refreshStorage();
     expect(f.nodes.get(FILE)?.syncedSha256).toBe(await sha256Bytes(bytes('partial')));
     expect(await f.manager.contentCommitted(FILE)).toBe(true);
+    expect(f.manager.committedVersion(FILE)).toBe(f.nodes.get(FILE)?.contentVersionId);
   });
 
   it('quota refusal parks uploads, notices once and resumes when room appears', async () => {

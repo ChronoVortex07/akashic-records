@@ -1,4 +1,4 @@
-import type { MetadataCache, TFile } from 'obsidian';
+import type { EmbedCache, MetadataCache, TFile } from 'obsidian';
 
 import type { Person } from './contract';
 import type { RootRecord } from './registry';
@@ -15,6 +15,8 @@ export interface CompanionFile extends CompanionNode {
   name: string;
   kind: 'file';
   isImage: boolean;
+  /** Synchronous check of the revision and destination captured for this offer. */
+  current(): boolean;
 }
 
 /** A committed file and the note whose people verified the common owner. */
@@ -37,6 +39,7 @@ export interface CompanionEngine {
   rootRecord(rootId: string): RootRecord | null;
   shareableNodeId(path: string, kind: 'note' | 'file'): string | null;
   committedFileId(path: string): string | null;
+  committedFileVersion(path: string, nodeId: string): string | null;
 }
 
 type PeopleOf = (rootId: string) => Promise<Person[]>;
@@ -73,8 +76,12 @@ export function companionFile(engine: CompanionEngine, file: TFile): CompanionFi
   const root = sharingRoot(engine, path);
   const nodeId = root && engine.committedFileId(path);
   if (!root || !nodeId) return null;
+  const version = engine.committedFileVersion(path, nodeId);
+  const { mtime, size } = file.stat;
   return { path, rootId: root.rootId, rel: relativePath(root, path), nodeId, name, kind: 'file',
-    isImage: IMAGE_EXTENSIONS.has(file.extension.toLowerCase()) };
+    isImage: IMAGE_EXTENSIONS.has(file.extension.toLowerCase()),
+    current: () => file.path === path && file.stat.mtime === mtime && file.stat.size === size &&
+      version !== null && engine.committedFileVersion(path, nodeId) === version };
 }
 
 /** The Share dialog captures the exact committed files it will offer, in embed order. */
@@ -83,6 +90,7 @@ export async function embeddedCompanions(
   note: TFile,
   engine: CompanionEngine,
   peopleOf: PeopleOf,
+  noteCurrent: (source: CompanionNode, embed: EmbedCache) => boolean = () => true,
 ): Promise<CompanionCandidate[]> {
   const source = companionNote(engine, note.path);
   if (!source) return [];
@@ -92,7 +100,12 @@ export async function embeddedCompanions(
     if (!linkpath) continue;
     const file = cache.getFirstLinkpathDest(linkpath, note.path);
     const item = file && companionFile(engine, file);
-    if (item) found.set(item.nodeId, item);
+    if (item) found.set(item.nodeId, {
+      ...item,
+      current: () => item.current() && noteCurrent(source, embed) &&
+        cache.getFileCache(note)?.embeds?.some(({ link }) => link.split('#')[0] === linkpath) === true &&
+        cache.getFirstLinkpathDest(linkpath, note.path) === file,
+    });
   }
   return companionAccess(engine, source, [...found.values()], peopleOf);
 }

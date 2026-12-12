@@ -200,15 +200,6 @@ export class ShareModal extends Modal {
     });
   }
 
-  /** Files the people who already have the note are still missing (the note has direct people). */
-  private laterMode(): boolean {
-    return this.rel === '' && (this.view?.people ?? []).some((person) => person.role !== 'owner' && !person.inherited);
-  }
-
-  private offeredEmbeds(): CompanionCandidate[] {
-    return this.laterMode() ? this.candidates.filter((candidate) => !candidate.shared) : this.candidates;
-  }
-
   /** A folder item's people can receive missing files too, without splitting the note. */
   private laterEmbeds(): CompanionCandidate[] {
     if (!this.view?.people.some((person) => person.role !== 'owner')) return [];
@@ -216,16 +207,16 @@ export class ShareModal extends Modal {
   }
 
   private renderEmbeds(generation: number): void {
-    const offered = this.offeredEmbeds();
+    // New invitees can receive any of these files, including ones current readers already have.
+    const offered = this.candidates;
     if (offered.length === 0) return;
-    const later = this.laterMode();
     const wrap = this.contentEl.createDiv({ cls: 'akashic-share-embeds' });
     const master = wrap.createEl('label', { cls: 'akashic-share-embeds-row' });
     const all = master.createEl('input');
     all.type = 'checkbox';
     all.checked = offered.every((candidate) => !this.excluded.has(candidate.path));
     all.disabled = this.busy;
-    master.createSpan({ cls: 'akashic-share-embeds-title', text: embedsTitle(offered, later) });
+    master.createSpan({ cls: 'akashic-share-embeds-title', text: embedsTitle(offered) });
     all.addEventListener('click', () => {
       if (!this.current(generation) || this.busy || this.view === null) return;
       for (const candidate of offered) {
@@ -481,9 +472,8 @@ export class ShareModal extends Modal {
 
 const NO_COMPANIONS: CompanionSource = { list: async () => [], grant: async () => undefined };
 
-function embedsTitle(offered: readonly CompanionCandidate[], later: boolean): string {
+function embedsTitle(offered: readonly CompanionCandidate[]): string {
   const count = offered.length;
-  if (later) return `Also share ${count} new ${count === 1 ? 'file' : 'files'} it uses`;
   const noun = offered.every((candidate) => candidate.isImage) ? 'image' : 'file';
   return `Also share ${count} ${count === 1 ? noun : `${noun}s`} it uses`;
 }

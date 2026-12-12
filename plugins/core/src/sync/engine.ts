@@ -1241,6 +1241,10 @@ export class SyncEngine {
     return resolved === null ? null : this.runtime(resolved.rootId)?.committedFileId(resolved.rel) ?? null;
   }
 
+  committedFileVersion(path: string, nodeId: string): string | null {
+    return this.rootForPath(path)?.committedFileVersion(nodeId) ?? null;
+  }
+
   async fileContentCommitted(path: string, nodeId: string): Promise<boolean> {
     const runtime = this.rootForPath(path);
     return runtime !== null && this.committedFileId(path) === nodeId &&

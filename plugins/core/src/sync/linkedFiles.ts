@@ -18,8 +18,6 @@ interface LinkedFilesHost {
   api: SyncApi;
   actions: RootActions;
   current: (rootId: string) => boolean;
-  automatic: () => boolean;
-  enable: () => Promise<void>;
   prompt: RootActionPrompt;
 }
 
@@ -32,16 +30,12 @@ interface Destination {
 
 interface Link {
   target: Destination | null;
-  silent: boolean;
-}
-
-interface Ready {
-  item: CompanionFile;
-  mtime: number;
-  size: number;
+  expires?: number;
+  splitRootId?: string;
 }
 
 interface Note {
+  edited: boolean;
   source: CompanionNode;
   last: Set<string>;
   paths: Set<string>;
@@ -62,6 +56,7 @@ interface Batch {
 
 const LOOKUP_RETRY_MS = [1_000, 2_000, 4_000];
 const MAX_BATCH_WAIT_MS = 5_000;
+const RESOLUTION_WINDOW_MS = 30_000;
 
 function linkpaths(cache: CachedMetadata): Set<string> {
   const paths = new Set<string>();
@@ -76,7 +71,6 @@ function linkpaths(cache: CachedMetadata): Set<string> {
 export class LinkedFiles {
   private readonly clock = defaultClock();
   private readonly notes = new WeakMap<TFile, Note>();
-  private readonly mixed = new WeakSet<TFile>();
   private readonly handled = new Map<string, Set<string>>();
   private readonly batches = new Map<TFile, Batch>();
   private queue = Promise.resolve();
@@ -95,22 +89,14 @@ export class LinkedFiles {
       return this.state(note, source) ?? this.seed(note, source, metadataCache.getFileCache(note));
     };
     stateForEdit();
-    // Observe the whole document, including changes made before the tree is
-    // ready. Only a fresh index closes the window. Y.applyUpdate is nonlocal
-    // and a peer cannot supply this device's binding object over the wire.
-    const local = (tr: Y.Transaction) => tr.local && tr.origin instanceof YSyncConfig;
-    doc.on('update', (_update, _origin, _doc, transaction) => {
-      if (this.stopped || local(transaction)) return;
-      this.mixed.add(note);
-      const state = this.notes.get(note);
-      if (state) for (const link of state.pending.values()) link.silent = false;
-    });
     const text = doc.getText(TEXT_KEY);
     text.observe((event, transaction) => {
       if (this.stopped) return;
       this.cancel(note);
       const state = stateForEdit();
-      if (!state || !local(transaction)) return;
+      // Only a fresh index closes the edit window. A peer cannot supply our local binding.
+      if (!state || !transaction.local || !(transaction.origin instanceof YSyncConfig)) return;
+      state.edited = true;
       // Freeze identities before indexing can race a rename or new namesake.
       // These hints can only veto a target. They never add a candidate.
       for (const { insert } of event.delta) {
@@ -136,8 +122,8 @@ export class LinkedFiles {
       state.source.path === source.path ? state : null;
   }
 
-  private seed(note: TFile, source: CompanionNode, cache: CachedMetadata | null): Note | null {
-    if (!cache && note.stat.size !== 0) return null;
+  private seed(note: TFile, source: CompanionNode, cache: CachedMetadata | null): Note {
+    // With no baseline, ask about uncertain additions only if this device edits before indexing.
     this.cancel(note);
     const paths = linkpaths(cache ?? {});
     const last = new Set<string>();
@@ -145,7 +131,7 @@ export class LinkedFiles {
       const id = this.pin(source, path)?.nodeId;
       if (id) last.add(id);
     }
-    const state: Note = { source, last, paths, pending: new Map(), pins: new Map() };
+    const state: Note = { source, edited: false, last, paths, pending: new Map(), pins: new Map() };
     this.notes.set(note, state);
     return state;
   }
@@ -158,32 +144,19 @@ export class LinkedFiles {
     const mtime = note.stat.mtime;
     const doc = this.host.engine.ydoc(source.nodeId);
     if (doc) {
-      if (this.matchesText(note, source, text)) this.evaluate(note, source, cache, text, mtime, true);
+      if (matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, cache, text, mtime);
       return;
     }
     // No live document. Read the file itself, since an older metadata event
     // can arrive with the TFile's already-updated mtime.
     void this.host.app.vault.read(note).then((disk) => {
       if (data === disk && note.stat.mtime === mtime && this.current(note, source) &&
-        this.matchesText(note, source, text)) this.evaluate(note, source, cache, text, mtime, false);
+        matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, cache, text, mtime);
     }).catch(() => undefined);
   }
 
-  private matchesText(note: TFile, source: CompanionNode, text: string): boolean {
-    const doc = this.host.engine.ydoc(source.nodeId);
-    if (doc && doc.getText(TEXT_KEY).toJSON() !== text) return false;
-    let matches = true;
-    this.host.app.workspace.iterateAllLeaves(({ view }) => {
-      if (view instanceof MarkdownView && view.file === note && view.getMode() === 'source' &&
-        view.editor.getValue().replace(/\r\n/g, '\n') !== text) matches = false;
-    });
-    return matches;
-  }
-
-  private evaluate(note: TFile, source: CompanionNode, cache: CachedMetadata, text: string, mtime: number, live: boolean): void {
+  private evaluate(note: TFile, source: CompanionNode, cache: CachedMetadata, text: string, mtime: number): void {
     const state = this.state(note, source);
-    const mixed = this.mixed.has(note);
-    this.mixed.delete(note);
     if (!state) {
       this.seed(note, source, cache);
       return;
@@ -199,15 +172,14 @@ export class LinkedFiles {
       if (id) last.add(id);
       const existing = state.pending.get(path) ?? (id && byId.get(id));
       if (existing) {
-        if (mixed || !id || !live && previous?.text !== text) existing.silent = false;
         pending.set(path, existing);
         continue;
       }
       // A previously indexed link changing its resolution isn't a new embed.
-      if (state.paths.has(path) || id && state.last.has(id)) continue;
-      const pin = state.pins.get(path);
-      pending.set(path, { target: pin ?? target, silent: live && !mixed && !!id && pin?.nodeId === id });
+      if (!state.edited || state.paths.has(path) || id && state.last.has(id)) continue;
+      pending.set(path, { target: state.pins.get(path) ?? target });
     }
+    state.edited = false;
     state.pins.clear();
     state.paths = paths;
     state.last = last;
@@ -221,7 +193,8 @@ export class LinkedFiles {
     for (const [note, batch] of this.batches) {
       if (batch.failures) continue;
       if (batch.running) batch.wake = true;
-      else if (batch.batchUntil !== undefined || batch.timer === null) this.schedule(note, batch, 0);
+      else if (batch.batchUntil !== undefined || batch.timer === null ||
+        [...batch.state.pending.values()].some((link) => link.expires !== undefined)) this.schedule(note, batch, 0);
     }
   }
 
@@ -263,6 +236,10 @@ export class LinkedFiles {
           if (this.batches.get(note) === batch) {
             if (!batch.state.pending.size || !this.current(note, batch.state.source)) this.cancel(note);
             else if (batch.wake && !batch.failures) this.schedule(note, batch, 0);
+            else if (!batch.failures && batch.timer === null) {
+              const expiry = Math.min(...[...batch.state.pending.values()].map((link) => link.expires ?? Infinity));
+              if (Number.isFinite(expiry)) this.schedule(note, batch, Math.max(0, expiry - this.clock.monotonic()));
+            }
             batch.wake = false;
           }
         }
@@ -291,45 +268,53 @@ export class LinkedFiles {
     return { file, path: file.path, rootId: root.rootId, nodeId: engine.shareableNodeId(file.path, 'file') };
   }
 
-  private async attachment(state: Note, path: string, link: Link): Promise<Ready | 'waiting' | 'untracked' | null> {
+  private async attachment(state: Note, path: string, link: Link): Promise<CompanionFile | 'waiting' | 'unresolved' | null> {
     const { engine } = this.host;
     const file = this.resolve(state.source, path);
-    if (!file) return link.target ? null : 'waiting';
+    if (!file) return link.target ? null : 'unresolved';
     const target = link.target ??= this.pin(state.source, path);
-    if (!target || file !== target.file || file.path !== target.path ||
-      sharingRoot(engine, target.path)?.rootId !== target.rootId) return null;
+    if (!target || file !== target.file || file.path !== target.path) return null;
+    const root = sharingRoot(engine, target.path);
+    if (!root) return link.splitRootId ? 'waiting' : null;
+    if (root.rootId !== target.rootId &&
+      (root.rootId !== link.splitRootId || root.mount?.parentRootId !== target.rootId)) return null;
     const badge = engine.badgeFor(target.path)?.badge;
     if (badge === 'too-large' || badge === 'not-synced') return null;
     const id = engine.shareableNodeId(target.path, 'file');
+    if (!id && link.splitRootId) return 'waiting';
     if (target.nodeId && target.nodeId !== id) return null;
     target.nodeId ??= id;
-    if (!target.nodeId) return 'untracked';
+    if (!target.nodeId) return 'unresolved';
     state.last.add(target.nodeId);
     const item = companionFile(engine, file);
     if (!item) return 'waiting';
     if (item.nodeId !== target.nodeId) return null;
-    const { mtime, size } = file.stat;
-    return await engine.fileContentCommitted(item.path, item.nodeId) ? { item, mtime, size } : 'waiting';
+    return await engine.fileContentCommitted(item.path, item.nodeId) && item.current() ? item : 'waiting';
   }
 
   private async offer(note: TFile, batch: Batch): Promise<void> {
-    const { state, text, mtime } = batch;
+    const { state, text } = batch;
     const { source, pending } = state;
-    const { engine, api, actions } = this.host;
-    const fresh = () => this.batches.get(note) === batch && this.current(note, source) &&
-      note.stat.mtime === mtime && this.matchesText(note, source, text);
-    if (!fresh() || (await this.host.app.vault.read(note)).replace(/\r\n/g, '\n') !== text || !fresh()) return;
-
+    const { engine, api, actions, app } = this.host;
+    const fresh = (index: Batch) => this.batches.get(note) === index && index.state === state &&
+      this.current(note, source) && note.stat.mtime === index.mtime &&
+      matchesNoteText(app, engine, note, source.nodeId, index.text);
     const handled = this.handled.get(source.nodeId) ?? new Set<string>();
-    const ready = new Map<string, Ready & { link: Link; path: string }>();
+    const ready = new Map<string, { item: CompanionFile; link: Link; path: string }>();
     let waiting = false;
     for (const [path, link] of pending) {
       const result = await this.attachment(state, path, link);
       if (this.batches.get(note) !== batch) return;
+      if (result === 'unresolved') {
+        link.expires ??= this.clock.monotonic() + RESOLUTION_WINDOW_MS;
+        if (this.clock.monotonic() >= link.expires) pending.delete(path);
+        else waiting = true;
+        continue;
+      }
+      delete link.expires;
       if (result === 'waiting') waiting = true;
-      else if (result === 'untracked') continue;
-      else if (!result || handled.has(result.item.nodeId)) pending.delete(path);
-      else ready.set(result.item.nodeId, { ...result, link, path });
+      else if (!result || handled.has(result.nodeId)) pending.delete(path);
+      else ready.set(result.nodeId, { item: result, link, path });
     }
     if (!ready.size) return;
     if (waiting) {
@@ -340,60 +325,84 @@ export class LinkedFiles {
         return;
       }
     }
+    if (!fresh(batch) || (await app.vault.read(note)).replace(/\r\n/g, '\n') !== text || !fresh(batch)) return;
     const files = [...ready.values()].map(({ item }) => item);
     const marked = await companionAccess(engine, source, files, async (id) => {
-      if (!fresh()) throw new Error('Akashic account changed');
+      if (!fresh(batch)) throw new Error('Akashic account changed');
       return (await api.people(id)).people;
     }).catch((error: unknown) => {
-      if (!fresh()) return null;
+      if (!fresh(batch)) return null;
       if (error instanceof SyncApiError && !['network', 'unavailable', 'rate_limited'].includes(error.kind)) return [];
       const delay = LOOKUP_RETRY_MS[batch.failures++];
       if (delay !== undefined) this.schedule(note, batch, delay);
       return null;
     });
-    if (!marked || !fresh()) return;
+    if (!marked || !fresh(batch)) return;
     batch.failures = 0;
     const items = marked.filter((item) => !item.shared);
-    const active = () => fresh() && items.every(({ nodeId, path }) => {
-      const entry = ready.get(nodeId)!;
-      const file = this.resolve(source, entry.path);
-      if (!file || file !== entry.link.target?.file || file.path !== path) return false;
-      // The first file can change while hashing the last one. Check the entire
-      // batch synchronously at each split and grant boundary.
-      if (file.stat.mtime !== entry.mtime || file.stat.size !== entry.size) throw new UncommittedFileError();
-      return true;
-    });
-    const valid = () => {
-      const leads = companionLeads(engine, source.rootId);
-      return active() && items.every((item) => item.grantFrom.every((id) => leads.has(id)) && matchesNode(engine, item, 'file'));
+    // Keep ownership in pending until the user responds. A newer index may carry the
+    // same links forward, but cannot substitute a different destination for this offer.
+    const active = () => {
+      const latest = this.batches.get(note);
+      return !!latest && fresh(latest) && items.every((item) => {
+        const entry = ready.get(item.nodeId)!;
+        const file = this.resolve(source, entry.path);
+        if (state.pending.get(entry.path) !== entry.link || !file ||
+          file !== entry.link.target?.file || file.path !== item.path) return false;
+        if (!item.current()) throw new UncommittedFileError();
+        return true;
+      });
     };
-    // A prompt already owns these entries. A concurrent index may retain the
-    // waiting subset, but must not queue the same prompt a second time.
-    for (const [path, link] of pending) if (link.target?.nodeId && ready.has(link.target.nodeId)) pending.delete(path);
+    const release = (ids: Set<string>) => {
+      for (const [path, link] of state.pending) {
+        const id = link.target?.nodeId;
+        if (id && ids.has(id) && pending.get(path) === link) state.pending.delete(path);
+      }
+    };
+    const offered = new Set(items.map((item) => item.nodeId));
+    release(new Set([...ready.keys()].filter((id) => !offered.has(id))));
+    if (!items.length) return;
     try {
-      if (!items.length || !valid()) return;
+      const leads = companionLeads(engine, source.rootId);
+      if (!active() || !items.every((item) => item.grantFrom.every((id) => leads.has(id)) &&
+        matchesNode(engine, item, 'file'))) return;
       const noun = items.every((item) => item.isImage) ? 'images' : 'files';
       const subject = items.length === 1 ? items[0]!.name : `${items.length} ${noun}`;
-      const silent = this.host.automatic() && items.every(({ nodeId }) => ready.get(nodeId)!.link.silent);
-      const choice = silent ? 'share' : await this.host.prompt({
+      const choice = await this.host.prompt({
         message: `Share ${subject} with the people who have ${noteBasename(note.name)}?`,
-        actions: [
-          { id: 'share', label: 'Share' }, { id: 'always', label: 'Always' }, { id: 'skip', label: 'Not now' },
-        ],
+        actions: [{ id: 'share', label: 'Share' }, { id: 'skip', label: 'Not now' }],
       });
-      if (choice === 'share' || choice === 'always') {
-        if (!valid()) return;
+      if (choice === 'share') {
+        if (!active()) return; // A new index owns any surviving subset.
         await actions.shareCompanions(source.rootId, items, active);
-      } else if (choice !== 'skip') return;
-      for (const item of items) handled.add(item.nodeId);
+      }
+      release(offered);
+      if (choice !== 'share' && choice !== 'skip') return;
+      for (const id of offered) handled.add(id);
       this.handled.set(source.nodeId, handled);
-      if (choice === 'always' && this.current(note, source)) await this.host.enable();
     } catch (error) {
       if (error instanceof UncommittedFileError) {
-        if (fresh()) for (const { path, link } of ready.values()) pending.set(path, link);
+        for (const item of items) {
+          const split = actions.companionSplit(item);
+          if (split) ready.get(item.nodeId)!.link.splitRootId = split;
+        }
+        if (this.batches.get(note) === batch) this.schedule(note, batch);
         return;
       }
+      if (this.batches.get(note) === batch) release(offered);
       throw error;
     }
   }
+}
+
+/** A save can be older than both the shared document and the active editor. */
+export function matchesNoteText(app: App, engine: SyncEngine, note: TFile, nodeId: string, text: string): boolean {
+  const doc = engine.ydoc(nodeId);
+  if (doc && doc.getText(TEXT_KEY).toJSON() !== text) return false;
+  let matches = true;
+  app.workspace.iterateAllLeaves(({ view }) => {
+    if (view instanceof MarkdownView && view.file === note && view.getMode() === 'source' &&
+      view.editor.getValue().replace(/\r\n/g, '\n') !== text) matches = false;
+  });
+  return matches;
 }

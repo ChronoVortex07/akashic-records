@@ -2,7 +2,7 @@ import { nameKey, newId } from '@akashic-records/sync-shared';
 import { Modal, Notice, Setting, type App } from 'obsidian';
 
 import { defaultClock, type Clock } from '../client/connection';
-import { SyncApiError } from './api';
+import { SyncApiError, type ShareGuard } from './api';
 import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, ShareRole } from './contract';
 import type { InitialBindResult } from './engine';
@@ -55,9 +55,9 @@ export interface RootActionsApi {
   myInvitations(): Promise<InvitationsResponse>;
   listRoots(): Promise<RootInfo[]>;
   listPlacements(): Promise<Placement[]>;
-  splitRoot(rootId: string, nodeId: string, newRootId: string, intentId: string): Promise<RootInfo>;
-  invite(rootId: string, email: string, role: ShareRole, withRoots?: readonly string[]): Promise<InviteResponse>;
-  grantCompanions(leadRootId: string, rootIds: readonly string[]): Promise<void>;
+  splitRoot(rootId: string, nodeId: string, newRootId: string, intentId: string, guard?: ShareGuard): Promise<RootInfo>;
+  invite(rootId: string, email: string, role: ShareRole, withRoots?: readonly string[], guard?: ShareGuard): Promise<InviteResponse>;
+  grantCompanions(leadRootId: string, rootIds: readonly string[], guard?: ShareGuard): Promise<void>;
 }
 
 /** The item a Share dialog was opened on; `rel === ''` is a root top. */
@@ -81,6 +81,10 @@ interface SplitIntent {
   newRootId: string;
   intentId: string;
   completedRootId?: string;
+}
+
+function splitKey(target: Pick<ShareTarget, 'rootId' | 'rel'>, nodeId?: string): string {
+  return JSON.stringify([target.rootId, pathKey(target.rel), nodeId]);
 }
 
 interface PinnedSplit {
@@ -254,15 +258,23 @@ export class RootActions {
     for (const item of items) {
       if (item.source.rootId !== source?.rootId || item.source.rel !== source.rel ||
         item.source.nodeId !== source.nodeId) throw new Error('The shared note changed');
-      this.requireNode(item, 'file');
     }
-    const split = await this.splitFor(target, source && { node: source, kind: 'note' });
-    this.checkActive();
-    const companions = await this.companionRoots(items);
-    await this.requireCommitted(items);
-    this.checkActive();
-    await this.api.invite(split.rootId, invite.email, invite.role, [
-      ...invite.withRoots, ...companions.map(({ rootId }) => rootId)]);
+    const check = () => {
+      this.checkActive();
+      if (source) this.verifiedRoot(target, source, 'note');
+      this.checkFiles(items);
+    };
+    const split = await this.splitFor(target, source && { node: source, kind: 'note', checkSource: check });
+    const companions = await this.companionRoots(items, check);
+    const roots = [...invite.withRoots, ...companions.map(({ rootId }) => rootId)];
+    if (items.length) {
+      const guard = await this.shareGuard(items, check);
+      guard.check();
+      await this.api.invite(split.rootId, invite.email, invite.role, roots, guard);
+    } else {
+      check();
+      await this.api.invite(split.rootId, invite.email, invite.role, roots);
+    }
     this.splitIntents.delete(split.key);
     for (const { key } of companions) this.splitIntents.delete(key);
     return split.rootId;
@@ -280,8 +292,9 @@ export class RootActions {
         if (source.rootId !== leadRootId || !grantFrom.length || !grantFrom.every((id) => leads.has(id))) {
           throw new Error('The shared note changed');
         }
-        this.requireNode(source, 'note');
+        if (!matchesNode(this.engine, source, 'note')) throw new Error('The shared note changed');
       }
+      this.checkFiles(companions);
     };
     const roots = await this.companionRoots(companions, checkSource);
     const groups = new Map<string, Set<string>>();
@@ -293,26 +306,49 @@ export class RootActions {
       }
     }
     for (const [id, group] of groups) {
-      await this.requireCommitted(companions);
-      checkSource();
-      await this.api.grantCompanions(id, [...group]);
+      const guard = await this.shareGuard(companions, checkSource);
+      guard.check();
+      await this.api.grantCompanions(id, [...group], guard);
     }
     for (const { key } of roots) this.splitIntents.delete(key);
     return roots.map(({ rootId }) => rootId);
   }
 
-  private requireNode(expected: CompanionNode, kind: 'note' | 'file'): void {
-    if (!matchesNode(this.engine, expected, kind)) throw new Error('The shared item changed');
+  private async shareGuard(files: readonly CompanionNode[], check: () => void): Promise<ShareGuard> {
+    const verify = async () => {
+      check();
+      for (const { path, nodeId } of files) {
+        this.checkActive();
+        if (!await this.engine.fileContentCommitted(path, nodeId)) throw new UncommittedFileError();
+      }
+    };
+    await verify();
+    return { verify, check };
   }
 
-  private async requireCommitted(files: readonly CompanionNode[]): Promise<void> {
-    for (const { path, nodeId } of files) {
-      this.checkActive();
-      if (!await this.engine.fileContentCommitted(path, nodeId)) throw new UncommittedFileError();
+  private checkFiles(files: readonly CompanionCandidate[]): void {
+    for (const file of files) {
+      if (!file.current()) throw new UncommittedFileError();
+      this.verifiedRoot(file, file, 'file');
     }
-    if (files.some(({ path, nodeId }) => this.engine.committedFileId(path) !== nodeId)) {
+  }
+
+  /** Accept a mounted node only at the exact root requested by this operation. */
+  private verifiedRoot(target: Pick<ShareTarget, 'rootId' | 'rel'>, node: CompanionNode, kind: 'note' | 'file'): string {
+    const intent = this.splitIntents.get(splitKey(target, node.nodeId));
+    const mounted = intent?.completedRootId ?? intent?.newRootId;
+    if (mounted && this.engine.rootRecord(mounted)?.mount?.parentRootId === target.rootId &&
+      matchesNode(this.engine, { ...node, rootId: mounted, rel: '' }, kind)) return mounted;
+    if (node.rootId !== target.rootId || node.rel !== target.rel || !matchesNode(this.engine, node, kind)) {
+      if (kind === 'file' && mounted && !this.engine.committedFileId(node.path)) throw new UncommittedFileError();
       throw new Error('The shared item changed');
     }
+    return node.rootId;
+  }
+
+  /** A completed split can be between placement and adoption when the final byte check runs. */
+  companionSplit(file: CompanionNode): string | undefined {
+    return this.splitIntents.get(splitKey(file, file.nodeId))?.completedRootId;
   }
 
   private async companionRoots(companions: readonly CompanionCandidate[], checkSource?: () => void) {
@@ -334,30 +370,16 @@ export class RootActions {
   }
 
   private async splitFor(target: ShareTarget, pin?: PinnedSplit): Promise<{ rootId: string; key: string }> {
+    const key = splitKey(target, pin?.node.nodeId);
+    let intent = this.splitIntents.get(key);
     const verify = () => {
       this.checkActive();
-      if (pin) {
-        pin.checkSource?.();
-        this.requireNode(pin.node, pin.kind);
-      }
+      pin?.checkSource?.();
+      return pin ? this.verifiedRoot(target, pin.node, pin.kind) : target.rootId;
     };
-    // A replacement must never inherit a previous file's retry intent.
-    const key = JSON.stringify([target.rootId, pathKey(target.rel), pin?.node.nodeId]);
-    let intent = this.splitIntents.get(key);
-    // The feed can confirm our split even if we lost its HTTP response.
-    if (pin?.kind === 'note' && (pin.node.rootId !== target.rootId || pin.node.rel !== target.rel)) {
-      const { rootId, rel } = pin.node;
-      if (rel !== '' || intent?.nodeId !== pin.node.nodeId || (intent.completedRootId ?? intent.newRootId) !== rootId ||
-        this.engine.rootRecord(rootId)?.mount?.parentRootId !== target.rootId) {
-        throw new Error('The shared note changed');
-      }
-      verify();
-      return { rootId, key };
-    }
-    if (target.rel === '') {
-      verify();
-      return { rootId: target.rootId, key };
-    }
+    // The modal can reload either side of the feed mounting a split whose response was lost.
+    const rootId = verify();
+    if (target.rel === '' || rootId !== target.rootId) return { rootId, key };
     const root = this.requiredRoot(target.rootId);
     if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
     if (intent === undefined) {
@@ -372,8 +394,8 @@ export class RootActions {
       intent.completedRootId = (await this.splitWithRetry(target, intent, verify, pin)).id;
       return { rootId: intent.completedRootId, key };
     } catch (error) {
-      // Only a transient failure may have reached the server: keep the intent so the retry replays it.
-      if (!(error instanceof SyncApiError) || !TRANSIENT_SPLIT_FAILURES.has(error.kind)) this.splitIntents.delete(key);
+      // Local validation cannot disprove an earlier successful split.
+      if (error instanceof SyncApiError && !TRANSIENT_SPLIT_FAILURES.has(error.kind)) this.splitIntents.delete(key);
       throw error;
     }
   }
@@ -383,9 +405,10 @@ export class RootActions {
     let delay = 1_000;
     for (;;) {
       try {
-        if (pin?.kind === 'file') {
-          verify();
-          await this.requireCommitted([pin.node]);
+        if (pin) {
+          const guard = await this.shareGuard(pin.kind === 'file' ? [pin.node] : [], verify);
+          guard.check();
+          return await this.api.splitRoot(target.rootId, intent.nodeId, intent.newRootId, intent.intentId, guard);
         }
         verify();
         return await this.api.splitRoot(target.rootId, intent.nodeId, intent.newRootId, intent.intentId);
