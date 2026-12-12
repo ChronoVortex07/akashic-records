@@ -9,15 +9,18 @@ import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import { SyncApiError } from '../src/sync/api';
+import { embeddedCompanions } from '../src/sync/companions';
 import { DocManager } from '../src/sync/docs';
 import { syncEditorExtension } from '../src/sync/editor';
 import { sha256Bytes } from '../src/sync/hash';
 import { openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
+import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
+import { RootActions, type RootActionsApi } from '../src/sync/rootActions';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
 import type { NodeView, TreeOp } from '../src/sync/contract';
 import type { RootInfo } from '../src/sync/rootsContract';
 import type { TreeSync } from '../src/sync/tree';
-import { deferred } from './helpers';
+import { deferred, flush } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const R = '1'.repeat(32), N = '2'.repeat(32), M = '3'.repeat(32), NOTE = '4'.repeat(32);
@@ -345,6 +348,85 @@ describe('split adoption', () => {
     expect(await disk(f.vault)).toEqual(before);
     zeroTransfers(f);
     expect(f.api.applyOps).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['note', 'unchanged'], ['image', 'unchanged'], ['image', 'during hash'],
+    ['note', 'replacement note'], ['note', 'changed bytes'],
+  ])('sharing a note with its image waits for the in-flight %s mount (%s)', async (which, change) => {
+    const f = await fixture('folder', '![[image.png]]', 'bound', 'image.png');
+    const note = { path: 'A/Shared/Note.md' };
+    const image = { path: 'A/Shared/image.png', name: 'image.png', extension: 'png', stat: await f.vault.stat('A/Shared/image.png') };
+    const companions = await embeddedCompanions({
+      getFileCache: () => ({ embeds: [{ link: image.name }] }), getFirstLinkpathDest: () => image,
+    } as never, note as never, f.engine, async () => [
+      { userId: USER, displayName: 'Owner', email: null, inherited: false, role: 'owner' },
+    ]);
+    expect(companions.map((file) => file.nodeId)).toEqual([FILE]);
+
+    const roots = new Map<string, RootInfo>();
+    const mounting = deferred<void>(), resume = deferred<void>();
+    let adoption: Promise<void> | undefined;
+    const invite = vi.fn(async () => ({}));
+    const splitRoot = vi.fn(async (parent: string, nodeId: string, id: string) => {
+      const node = f.nodes.get(parent)!.find((n) => n.id === nodeId)!;
+      const root: RootInfo = { id, name: node.name, kind: 'file', role: 'owner', ownerName: '',
+        parent: { rootId: parent, mountNodeId: nodeId === NOTE ? 'd'.repeat(32) : 'e'.repeat(32) }, leadRootId: null };
+      roots.set(nodeId, root);
+      f.nodes.set(id, [{ ...node, parent_id: null }]);
+      if (nodeId === FILE) {
+        // Pause the parent feed after it hides the original id but before the child has a record.
+        const moved = roots.get(which === 'note' ? NOTE : FILE)!;
+        const mount = { ...f.nodes.get(moved.id)![0]!, id: moved.parent!.mountNodeId, parent_id: M,
+          content: null, mount: { rootId: moved.id, kind: moved.kind } };
+        f.api.listRoots = async () => [...roots.values()];
+        const pending = f.registry.pendingAdoptions.bind(f.registry);
+        vi.spyOn(f.registry, 'pendingAdoptions').mockImplementationOnce(async () => {
+          mounting.resolve();
+          await resume.promise;
+          return pending();
+        });
+        const publish = () => tree(f.engine).applyRemote([{ seq: 1, kind: 'root.mounted', node_id: mount.id, node: mount }]);
+        if (change === 'during hash') {
+          const read = f.vault.readBinary.bind(f.vault);
+          vi.spyOn(f.vault, 'readBinary').mockImplementationOnce(async (path) => {
+            const bytes = await read(path);
+            adoption = publish();
+            await adoption;
+            return bytes;
+          });
+        } else {
+          adoption = publish();
+          await mounting.promise;
+        }
+      }
+      return root;
+    });
+    const actions = new RootActions({ engine: f.engine, registry: f.registry, coordinator: new RootActionCoordinator(),
+      prompt: async () => null, api: { splitRoot, invite } as unknown as RootActionsApi });
+    const sharing = actions.shareItem({ rootId: R, rel: 'Shared/Note.md', name: 'Note', kind: 'file' },
+      { email: 'sam@example.test', role: 'viewer', withRoots: [], companions });
+    try {
+      await Promise.race([mounting.promise, sharing]);
+      await flush();
+      expect(invite).not.toHaveBeenCalled();
+      if (change === 'replacement note') vi.spyOn(f.engine, 'shareableNodeId').mockReturnValue('replacement');
+      // Same length, without a vault event or a change to the metadata cache.
+      if (change === 'changed bytes') await f.vault.writeText(image.path, 'other');
+    } finally {
+      resume.resolve();
+      await adoption;
+    }
+    expect(splitRoot.mock.calls.map(([, id]) => id)).toEqual([NOTE, FILE]);
+    if (change === 'replacement note' || change === 'changed bytes') {
+      await expect(sharing).rejects.toThrow(change === 'replacement note'
+        ? 'The shared item changed' : 'The linked file has not finished syncing');
+      expect(invite).not.toHaveBeenCalled();
+      return;
+    }
+    expect(await sharing).toBe(roots.get(NOTE)!.id);
+    expect(invite).toHaveBeenCalledExactlyOnceWith(roots.get(NOTE)!.id, 'sam@example.test', 'viewer',
+      [roots.get(FILE)!.id], expect.any(Object));
   });
 
   it.each(['folder', 'file'] as const)('a parent started from its registry record hands over with zero transfers (%s)', async (kind) => {
@@ -920,19 +1002,20 @@ async function crashAndResume(kind: 'folder' | 'file', step: typeof steps[number
 /** 'record': started the way AccountSync starts a root it receives, from its registry record with nothing bound locally. */
 type ParentStart = 'bound' | 'record';
 
-async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base', start: ParentStart = 'bound') {
+async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base', start: ParentStart = 'bound', assetName = 'asset.bin') {
   const idb = new IDBFactory(), registry = await openRegistry('adoption', idb); registries.push(registry);
   const parent = await openLocalStore('parent', idb); stores.push(parent);
   const server = await startTestServer(); servers.push(server);
   const doc = new Y.Doc(); doc.getText('content').insert(0, baseText);
   const base = Y.encodeStateAsUpdate(doc); doc.destroy(); server.kapi.documents.set(NOTE, base);
   const path = kind === 'folder' ? 'Shared/Note.md' : 'Note.md';
-  const vault = new MemoryVault({ [`A/${path}`]: baseText, ...(kind === 'folder' ? { 'A/Shared/asset.bin': 'asset' } : {}) });
+  const asset = `Shared/${assetName}`;
+  const vault = new MemoryVault({ [`A/${path}`]: baseText, ...(kind === 'folder' ? { [`A/${asset}`]: 'asset' } : {}) });
   const hash = await sha256Bytes(new TextEncoder().encode(baseText));
   const assetHash = await sha256Bytes(new TextEncoder().encode('asset'));
   const note = { ...local(NOTE, path, 'note', kind === 'folder' ? M : null), syncedSha256: hash, diskBaseline: base };
-  const file = { ...local(FILE, 'Shared/asset.bin', 'file', M), syncedSha256: assetHash,
-    contentVersionId: VERSION, contentSeq: 1, contentSize: 5, contentThumbnail: false, ...(await vault.stat('A/Shared/asset.bin')) };
+  const file = { ...local(FILE, asset, 'file', M), syncedSha256: assetHash,
+    contentVersionId: VERSION, contentSeq: 1, contentSize: 5, contentThumbnail: false, ...(await vault.stat(`A/${asset}`)) };
   const initial = kind === 'folder' ? [local(M, 'Shared', 'folder', null), note, file] : [note];
   await parent.mutate({ putNodes: initial }); await parent.appendUpdate(NOTE, base);
   if (kind === 'folder') await parent.putFileState({ nodeId: FILE, versionId: VERSION, sha256: assetHash,

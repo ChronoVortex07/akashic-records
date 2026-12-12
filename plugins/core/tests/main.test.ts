@@ -627,7 +627,7 @@ describe('plugin account wiring', () => {
     });
     const engine: RootActionEngine = {
       userId: USER.id, rootForPath: () => null, shareableNodeId: () => null, committedFileId: () => null,
-      committedFileVersion: () => null, fileContentCommitted: async () => false,
+      committedFileVersion: () => null, fileContentCommitted: async () => false, pendingMount: () => undefined,
       prepareLocalSubtree: vi.fn(),
       commitLocalSubtree: vi.fn(),
       mountRoot: vi.fn(),

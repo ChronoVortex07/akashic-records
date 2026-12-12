@@ -17,6 +17,7 @@ import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordin
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
 export interface RootActionEngine extends CompanionEngine {
+  pendingMount(rootId: string): Promise<void> | undefined;
   fileContentCommitted(path: string, nodeId: string): Promise<boolean>;
   createRootRecord(root: RootInfo, path: string, state?: RootState): RootRecord;
   placementAvailable(path: string, rootId?: string): Promise<boolean>;
@@ -87,10 +88,15 @@ function splitKey(target: Pick<ShareTarget, 'rootId' | 'rel'>, nodeId?: string):
   return JSON.stringify([target.rootId, pathKey(target.rel), nodeId]);
 }
 
+interface ShareSelection {
+  splitKeys: readonly string[];
+  check: () => void;
+}
+
 interface PinnedSplit {
   node: CompanionNode;
   kind: 'note' | 'file';
-  checkSource?: () => void;
+  selection: ShareSelection;
 }
 
 /** A split that stayed busy past the cap; its notice has already been shown. */
@@ -264,14 +270,18 @@ export class RootActions {
       if (source) this.verifiedRoot(target, source, 'note');
       this.checkFiles(items);
     };
-    const split = await this.splitFor(target, source && { node: source, kind: 'note', checkSource: check });
-    const companions = await this.companionRoots(items, check);
+    const splitKeys = items.map((item) => splitKey(item, item.nodeId));
+    if (source) splitKeys.push(splitKey(target, source.nodeId));
+    const selection = { splitKeys, check };
+    const split = await this.splitFor(target, source && { node: source, kind: 'note', selection });
+    const companions = await this.companionRoots(items, selection);
     const roots = [...invite.withRoots, ...companions.map(({ rootId }) => rootId)];
     if (items.length) {
-      const guard = await this.shareGuard(items, check);
+      const guard = await this.shareGuard(items, selection);
       guard.check();
       await this.api.invite(split.rootId, invite.email, invite.role, roots, guard);
     } else {
+      if (source) await this.waitForMounts(selection);
       check();
       await this.api.invite(split.rootId, invite.email, invite.role, roots);
     }
@@ -296,7 +306,8 @@ export class RootActions {
       }
       this.checkFiles(companions);
     };
-    const roots = await this.companionRoots(companions, checkSource);
+    const selection = { splitKeys: companions.map((item) => splitKey(item, item.nodeId)), check: checkSource };
+    const roots = await this.companionRoots(companions, selection);
     const groups = new Map<string, Set<string>>();
     for (const { rootId, grantFrom } of roots) {
       for (const id of grantFrom) {
@@ -306,7 +317,7 @@ export class RootActions {
       }
     }
     for (const [id, group] of groups) {
-      const guard = await this.shareGuard(companions, checkSource);
+      const guard = await this.shareGuard(companions, selection);
       guard.check();
       await this.api.grantCompanions(id, [...group], guard);
     }
@@ -314,16 +325,48 @@ export class RootActions {
     return roots.map(({ rootId }) => rootId);
   }
 
-  private async shareGuard(files: readonly CompanionNode[], check: () => void): Promise<ShareGuard> {
-    const verify = async () => {
-      check();
-      for (const { path, nodeId } of files) {
+  /** Only join work already underway for this selection's exact split intents. */
+  private pendingMount(selection: ShareSelection): Promise<void> | undefined {
+    this.checkActive();
+    for (const key of selection.splitKeys) {
+      const intent = this.splitIntents.get(key);
+      if (!intent) continue;
+      const pending = this.engine.pendingMount(intent.completedRootId ?? intent.newRootId);
+      if (pending) return pending;
+    }
+    return undefined;
+  }
+
+  private async waitForMounts(selection: ShareSelection): Promise<void> {
+    for (;;) {
+      const pending = this.pendingMount(selection);
+      if (!pending) return;
+      await pending;
+    }
+  }
+
+  private async shareGuard(files: readonly CompanionNode[], selection: ShareSelection): Promise<ShareGuard> {
+    const verify = async (): Promise<void> => {
+      await this.waitForMounts(selection);
+      selection.check();
+      for (const file of files) {
         this.checkActive();
-        if (!await this.engine.fileContentCommitted(path, nodeId)) throw new UncommittedFileError();
+        const { path, nodeId } = file;
+        const before = this.engine.rootForPath(path)?.rootId;
+        const committed = await this.engine.fileContentCommitted(path, nodeId);
+        // A handover can invalidate the runtime doing the hash. Restart the entire check
+        // so earlier files are also checked against their original revisions after the wait.
+        if (!committed) {
+          const mounted = this.companionSplit(file);
+          if (mounted && before !== mounted &&
+            (this.engine.pendingMount(mounted) || this.engine.rootForPath(path)?.rootId === mounted)) return verify();
+          throw new UncommittedFileError();
+        }
+        if (this.pendingMount(selection)) return verify();
       }
     };
     await verify();
-    return { verify, check };
+    return { verify, check: selection.check };
   }
 
   private checkFiles(files: readonly CompanionCandidate[]): void {
@@ -351,10 +394,10 @@ export class RootActions {
     return this.splitIntents.get(splitKey(file, file.nodeId))?.completedRootId;
   }
 
-  private async companionRoots(companions: readonly CompanionCandidate[], checkSource?: () => void) {
+  private async companionRoots(companions: readonly CompanionCandidate[], selection: ShareSelection) {
     const roots: Array<{ rootId: string; key: string; grantFrom: string[] }> = [];
     for (const companion of companions) {
-      const split = await this.splitFor(companion, { node: companion, kind: 'file', checkSource });
+      const split = await this.splitFor(companion, { node: companion, kind: 'file', selection });
       this.checkActive();
       roots.push({ ...split, grantFrom: companion.grantFrom });
     }
@@ -371,17 +414,18 @@ export class RootActions {
 
   private async splitFor(target: ShareTarget, pin?: PinnedSplit): Promise<{ rootId: string; key: string }> {
     const key = splitKey(target, pin?.node.nodeId);
-    let intent = this.splitIntents.get(key);
     const verify = () => {
       this.checkActive();
-      pin?.checkSource?.();
+      pin?.selection.check();
       return pin ? this.verifiedRoot(target, pin.node, pin.kind) : target.rootId;
     };
     // The modal can reload either side of the feed mounting a split whose response was lost.
+    if (pin) await this.waitForMounts(pin.selection);
     const rootId = verify();
     if (target.rel === '' || rootId !== target.rootId) return { rootId, key };
     const root = this.requiredRoot(target.rootId);
     if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
+    let intent = this.splitIntents.get(key);
     if (intent === undefined) {
       const path = root.path === '' ? target.rel : `${root.path}/${target.rel}`;
       const nodeId = pin ? pin.node.nodeId : await this.engine.nodeIdForPath(path);
@@ -406,7 +450,7 @@ export class RootActions {
     for (;;) {
       try {
         if (pin) {
-          const guard = await this.shareGuard(pin.kind === 'file' ? [pin.node] : [], verify);
+          const guard = await this.shareGuard(pin.kind === 'file' ? [pin.node] : [], { ...pin.selection, check: verify });
           guard.check();
           return await this.api.splitRoot(target.rootId, intent.nodeId, intent.newRootId, intent.intentId, guard);
         }

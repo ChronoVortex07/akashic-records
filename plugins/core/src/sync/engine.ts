@@ -175,6 +175,7 @@ export class SyncEngine {
   private readonly rootStarts = new Map<string, Promise<void>>();
   private readonly mountPaths = new Map<string, string>();
   private readonly mountFlights = new Map<string, Promise<void>>();
+  private readonly mountDiscoveries = new Map<string, Promise<void>>();
   private readonly adoptingRoots = new Set<string>();
   private readonly lossFlights = new Map<string, Promise<boolean>>();
 
@@ -289,6 +290,19 @@ export class SyncEngine {
     return this.isMobile ? 'notes-downloaded' : 'available-offline';
   }
 
+  /** Both the parent boundary and the account placement can hide a node before its child runtime starts. */
+  pendingMount(rootId: string): Promise<void> | undefined {
+    return this.mountDiscoveries.get(rootId) ?? this.mountFlights.get(rootId);
+  }
+
+  private trackMountDiscovery(rootId: string, discovery: Promise<void>): Promise<void> {
+    const work = discovery.finally(() => {
+      if (this.mountDiscoveries.get(rootId) === work) this.mountDiscoveries.delete(rootId);
+    });
+    this.mountDiscoveries.set(rootId, work);
+    return work;
+  }
+
   /** Idempotent discovery shared by account events and parent tree snapshots. */
   mountRoot(root: RootInfo): Promise<void> {
     const current = this.mountFlights.get(root.id);
@@ -396,8 +410,11 @@ export class SyncEngine {
       this.editorBindingToken = {};
       this.emitStatus();
       void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
-    } else if (record.adoptionNeeded) this.held.get(parent.rootId)?.runtime.discoverMount(root.id);
-    else if (!this.held.has(root.id)) await this.startRoot(record);
+    } else if (record.adoptionNeeded) {
+      // Discovery queues a parent tree update which will itself call mountRoot.
+      const discovery = this.runtime(parent.rootId)?.discoverMount(root.id);
+      if (discovery) void this.trackMountDiscovery(root.id, discovery).catch(() => undefined);
+    } else if (!this.held.has(root.id)) await this.startRoot(record);
     if (previousRole !== undefined && previousRole !== root.role) await this.runtime(root.id)?.checkAccess('feed');
   }
 
@@ -1386,7 +1403,8 @@ export class SyncEngine {
           return [change.type === 'rename' ? { ...change, oldPath: source.rel,
             path: this.index.resolve(change.path)?.rel ?? change.path } : { ...change, path: source.rel }];
         }),
-        onMounted: (nodeId, rootId, kind) => this.onMounted(record.rootId, nodeId, rootId, kind),
+        onMounted: (nodeId, rootId, kind) =>
+          this.trackMountDiscovery(rootId, this.onMounted(record.rootId, nodeId, rootId, kind)),
         mountPathChanged: (rootId) => this.refreshMountedPath(rootId),
         prepareNestedDeleteUndo: (path) => this.prepareNestedDeleteUndo(record.rootId, path),
         restoreMountedDelete: (rootIds) => this.restoreMountedDelete(rootIds),

@@ -345,6 +345,7 @@ function actions(options: { invitation?: unknown; roots?: RootInfo[]; taken?: st
   const taken = new Set(options.taken ?? []);
   const engine = {
     ...fakeEngine([...held.values()].reverse()),
+    pendingMount: () => undefined,
     fileContentCommitted: async () => true,
     rootRecord: (id: string) => held.get(id) ?? null,
     createRootRecord: (root: RootInfo, path: string) => rootRecord(root.id, path, {

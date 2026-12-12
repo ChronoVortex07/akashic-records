@@ -665,8 +665,8 @@ export class RootRuntime {
     await Promise.all([this.docs?.handOver(nodeIds), this.files?.handOver(nodeIds), this.thumbnails?.handOver(nodeIds)]);
   }
 
-  discoverMount(rootId: string): void {
-    void this.queueChange(async () => { await this.tree?.discoverMovedRoot(rootId); }).catch(() => undefined);
+  discoverMount(rootId: string): Promise<void> {
+    return this.queueChange(async () => { await this.tree?.discoverMovedRoot(rootId); });
   }
 
   async prepareLocalSubtree(path: string): Promise<void> {
