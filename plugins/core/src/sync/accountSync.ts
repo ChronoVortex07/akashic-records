@@ -261,11 +261,12 @@ export class AccountSync {
   private groupPath(root: RootInfo): string | null {
     if (root.leadRootId === null) return null;
     const lead = this.engine.rootRecord(root.leadRootId);
-    if (lead === null || lead.mount !== undefined) return null;
+    if (lead === null) return null;
     const slash = lead.path.lastIndexOf('/');
     const folder = slash < 0 ? '' : lead.path.slice(0, slash);
-    // Only a folder below Shared with me is a group folder; a lone shared note has none yet.
-    if (!folder.startsWith(`${SHARED_WITH_ME}/`)) {
+    // A mount's containing folder is itself synced. Put the independent file in
+    // the note's group instead, keeping its basename available to wiki embeds.
+    if (lead.mount !== undefined || !folder.startsWith(`${SHARED_WITH_ME}/`)) {
       return lead.role === 'owner' || lead.ownerName !== root.ownerName ? null
         : `${SHARED_WITH_ME}/${groupFolderName(root.ownerName, noteBasename(lead.name))}/${root.name}`;
     }

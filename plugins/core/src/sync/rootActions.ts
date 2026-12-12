@@ -8,7 +8,7 @@ import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, Sha
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
 import {
-  companionLeads, groupFolderName, matchesNode, noteBasename,
+  companionLeads, companionNote, groupFolderName, matchesNode, noteBasename,
   type CompanionCandidate, type CompanionEngine, type CompanionNode,
 } from './companions';
 import { pathKey } from './paths';
@@ -79,6 +79,7 @@ interface SplitIntent {
   nodeId: string;
   newRootId: string;
   intentId: string;
+  completedRootId?: string;
 }
 
 interface PinnedSplit {
@@ -239,10 +240,15 @@ export class RootActions {
   async shareItem(target: ShareTarget, invite: ShareInvite): Promise<string> {
     this.checkActive();
     const items = invite.companions ?? [];
-    const source = items[0]?.source;
+    // The lead's split intent must survive ticking or unticking the last file on retry.
+    let source = items[0]?.source;
+    if (!source && target.kind === 'file' && target.rel.toLowerCase().endsWith('.md')) {
+      const { path } = this.requiredRoot(target.rootId);
+      source = companionNote(this.engine, path ? `${path}/${target.rel}` : target.rel) ?? undefined;
+    }
     for (const item of items) {
-      if (item.source.rootId !== target.rootId || item.source.rel !== target.rel ||
-        item.source.nodeId !== source?.nodeId) throw new Error('The shared note changed');
+      if (item.source.rootId !== source?.rootId || item.source.rel !== source.rel ||
+        item.source.nodeId !== source.nodeId) throw new Error('The shared note changed');
       this.requireNode(item, 'file');
     }
     const split = await this.splitFor(target, source && { node: source, kind: 'note' });
@@ -320,13 +326,24 @@ export class RootActions {
     };
     // A replacement must never inherit a previous file's retry intent.
     const key = JSON.stringify([target.rootId, pathKey(target.rel), pin?.node.nodeId]);
+    let intent = this.splitIntents.get(key);
+    // The feed can mount the note before a failed invitation reloads its candidates.
+    // Accept a changed target only for our completed split of this exact node.
+    if (pin?.kind === 'note' && (pin.node.rootId !== target.rootId || pin.node.rel !== target.rel)) {
+      const { rootId, rel } = pin.node;
+      if (rel !== '' || intent?.completedRootId !== rootId ||
+        this.engine.rootRecord(rootId)?.mount?.parentRootId !== target.rootId) {
+        throw new Error('The shared note changed');
+      }
+      verify();
+      return { rootId, key };
+    }
     if (target.rel === '') {
       verify();
       return { rootId: target.rootId, key };
     }
     const root = this.requiredRoot(target.rootId);
     if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
-    let intent = this.splitIntents.get(key);
     if (intent === undefined) {
       const path = root.path === '' ? target.rel : `${root.path}/${target.rel}`;
       const nodeId = pin ? pin.node.nodeId : await this.engine.nodeIdForPath(path);
@@ -336,7 +353,8 @@ export class RootActions {
       this.splitIntents.set(key, intent);
     }
     try {
-      return { rootId: (await this.splitWithRetry(target, intent, verify)).id, key };
+      intent.completedRootId = (await this.splitWithRetry(target, intent, verify)).id;
+      return { rootId: intent.completedRootId, key };
     } catch (error) {
       // Only a transient failure may have reached the server: keep the intent so the retry replays it.
       if (!(error instanceof SyncApiError) || !TRANSIENT_SPLIT_FAILURES.has(error.kind)) this.splitIntents.delete(key);

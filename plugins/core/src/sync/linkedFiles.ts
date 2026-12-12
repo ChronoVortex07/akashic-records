@@ -2,7 +2,7 @@ import type { ChangeDesc, Text } from '@codemirror/state';
 import { Notice, type App, type CachedMetadata, type TFile } from 'obsidian';
 
 import { defaultClock } from '../client/connection';
-import type { SyncApi } from './api';
+import { SyncApiError, type SyncApi } from './api';
 import {
   companionAccess, companionFile, companionLeads, companionNote, isAttachment, matchesNode, noteBasename, sharingRoot,
   type CompanionFile, type CompanionNode,
@@ -29,13 +29,16 @@ interface Destination {
 }
 
 interface LocalEmbed {
+  view: object;
   source: CompanionNode;
   original: string;
   linkpath: string;
   from: number;
+  /** Only keep a local snapshot for an identity known at the local transaction. */
+  authored: Text | null;
   indexed: boolean;
   destination: Destination | null;
-  /** Only an identity known at the local transaction can authorize a silent grant. */
+  /** False until we have positive syntax evidence in the authored document. */
   silent: boolean;
 }
 
@@ -43,8 +46,13 @@ interface Pending {
   source: CompanionNode;
   links: Set<LocalEmbed>;
   resolved: boolean;
+  failures: number;
+  batchUntil?: number;
   timer: unknown;
 }
+
+const LOOKUP_RETRY_MS = [1_000, 2_000, 4_000];
+const MAX_BATCH_WAIT_MS = 5_000;
 
 /** Recognize direct wiki and Markdown embeds. Obsidian must confirm the same occurrence and target. */
 function* embeds(text: string) {
@@ -59,6 +67,24 @@ function* embeds(text: string) {
   }
 }
 
+/** Without an index for the authored snapshot, recognize only an unambiguous
+ * document of standalone wiki embeds. Any other Markdown context needs consent. */
+function standaloneEmbeds(doc: Text): boolean {
+  for (const line of doc.iterLines()) {
+    if (line && !/^!\[\[[\p{L}\p{N}_. /-]+(?:\|[\p{L}\p{N}_. -]*)?\]\]$/u.test(line)) return false;
+  }
+  return true;
+}
+
+/** Compare the complete target, including its fragment, ignoring only display text. */
+function presentationChange(original: string, next: string): boolean {
+  const wiki = /^!\[\[([^\]|\n]+)(?:\|[^\]\n]*)?\]\]$/;
+  const markdown = /^!\[[^\]\n]*\]\((<[^>\n]+>|[^\s()]+)\)$/;
+  const pattern = wiki.test(original) ? wiki : markdown;
+  const target = pattern.exec(original)?.[1];
+  return target !== undefined && target === pattern.exec(next)?.[1];
+}
+
 /** One account generation. Only local edits can offer a file or authorize a silent grant. */
 export class LinkedFiles {
   private readonly clock = defaultClock();
@@ -69,27 +95,67 @@ export class LinkedFiles {
 
   constructor(private readonly host: LinkedFilesHost) {}
 
-  /** Both kinds of transaction can move or destroy a local occurrence. Only edited() can create one. */
-  remap(note: TFile, after: Text, changes: ChangeDesc): void {
+  closed(note: TFile, view: object): void {
     const edits = this.edits.get(note);
     if (!edits) return;
-    for (const edit of edits) {
-      const end = edit.from + edit.original.length;
-      let replaced = false;
-      changes.iterChangedRanges((from, to) => {
-        if (from < end && to > edit.from) replaced = true;
-      });
-      if (end > changes.length || replaced) {
-        edits.delete(edit);
-        continue;
-      }
-      edit.from = changes.mapPos(edit.from, 1);
-      if (after.sliceString(edit.from, changes.mapPos(end, -1)) !== edit.original) edits.delete(edit);
+    for (const edit of edits) if (edit.view === view) edits.delete(edit);
+    const pending = this.pending.get(note);
+    if (!pending) return;
+    for (const edit of pending.links) if (edit.view === view) pending.links.delete(edit);
+    if (!pending.links.size) {
+      this.clock.clearTimeout(pending.timer);
+      this.pending.delete(note);
     }
   }
 
-  edited(note: TFile, before: Text, after: Text, changes: ChangeDesc, boundId: string): void {
-    this.remap(note, after, changes);
+  /** Both kinds of transaction can move or destroy a local occurrence. Only edited() can create one. */
+  remap(note: TFile, after: Text, changes: ChangeDesc, view: object, beforeLocal?: Text): void {
+    const edits = this.edits.get(note);
+    if (!edits) return;
+    for (const edit of edits) {
+      if (edit.view !== view) continue;
+      const end = edit.from + edit.original.length;
+      if (end > changes.length) {
+        edits.delete(edit);
+        continue;
+      }
+      let start = changes.mapPos(edit.from, 1);
+      let finish = changes.mapPos(end, -1);
+      let replaced = false;
+      changes.iterChangedRanges((from, to, nextFrom, nextTo) => {
+        if (from >= end || to <= edit.from) return;
+        replaced = true;
+        // A command may replace a whole line. Trim its unchanged surroundings
+        // before comparing the two presentations of this occurrence.
+        if (!beforeLocal || from > edit.from || to < end) return;
+        const left = nextFrom + (edit.from - from);
+        const right = nextTo - (to - end);
+        if (left < right && beforeLocal.sliceString(from, edit.from) === after.sliceString(nextFrom, left) &&
+          beforeLocal.sliceString(end, to) === after.sliceString(right, nextTo)) {
+          start = left;
+          finish = right;
+        }
+      });
+      const next = after.sliceString(start, finish);
+      if (replaced ? !beforeLocal || !presentationChange(edit.original, next) : next !== edit.original) {
+        edits.delete(edit);
+        continue;
+      }
+      edit.from = start;
+      edit.original = next;
+      if (edit.authored) {
+        if (beforeLocal) edit.authored = after;
+        else {
+          // A later index cannot attest to the syntax *before* a remote edit.
+          edit.silent = standaloneEmbeds(edit.authored);
+          edit.authored = null;
+        }
+      }
+    }
+  }
+
+  edited(note: TFile, before: Text, after: Text, changes: ChangeDesc, boundId: string, view: object): void {
+    this.remap(note, after, changes, view, before);
     if (note.extension.toLowerCase() !== 'md') return;
     // Examine just the edited lines while typing. Consult the old targets only for a potential addition.
     const additions = new Map<string, { original: string; linkpath: string; from: number }>();
@@ -109,7 +175,8 @@ export class LinkedFiles {
       const file = this.resolve(source, embed.linkpath);
       const destination = file && this.pin(file, source);
       if (file && !destination) continue;
-      edits.add({ ...embed, source, indexed: false, destination, silent: !!destination?.nodeId });
+      edits.add({ ...embed, view, source, authored: destination?.nodeId ? after : null,
+        indexed: false, destination, silent: false });
     }
     this.edits.set(note, edits);
   }
@@ -138,6 +205,8 @@ export class LinkedFiles {
       if (embed?.original !== edit.original || embed.link.split('#')[0] !== edit.linkpath) {
         edits.delete(edit);
       } else if (!edit.indexed) {
+        if (edit.authored) edit.silent = edit.authored.toString() === text;
+        edit.authored = null;
         edit.indexed = true;
         links.add(edit);
       }
@@ -149,14 +218,29 @@ export class LinkedFiles {
       this.clock.clearTimeout(pending.timer);
       if (pending.source.nodeId === source.nodeId) for (const link of pending.links) links.add(link);
     }
-    this.schedule(note, { source, links, resolved: false, timer: null });
+    this.schedule(note, { source, links, resolved: false, failures: 0, timer: null,
+      batchUntil: pending?.source.nodeId === source.nodeId ? pending.batchUntil : undefined });
   }
 
   /** Resolution and upload can finish in either order. Only retry notes still waiting for them. */
   retry(resolved = false): void {
     for (const [note, pending] of this.pending) {
       if (resolved) pending.resolved = true;
-      if (pending.timer === null) this.schedule(note, pending);
+      if (pending.failures) continue;
+      if (pending.batchUntil !== undefined) {
+        // An upload or resolution can finish ahead of the batch deadline.
+        this.clock.clearTimeout(pending.timer);
+        this.schedule(note, { ...pending }, 0);
+      } else if (pending.timer === null) this.schedule(note, pending);
+    }
+  }
+
+  /** Only a reconnect restarts exhausted lookup retries, not every node notification. */
+  reconnect(): void {
+    for (const [note, pending] of this.pending) {
+      if (!pending.failures) continue;
+      this.clock.clearTimeout(pending.timer);
+      this.schedule(note, { ...pending, failures: 0 });
     }
   }
 
@@ -165,7 +249,7 @@ export class LinkedFiles {
     this.pending.clear();
   }
 
-  private schedule(note: TFile, pending: Pending): void {
+  private schedule(note: TFile, pending: Pending, delay = 350): void {
     this.pending.set(note, pending);
     pending.timer = this.clock.setTimeout(() => {
       // Serialize prompts, including the resulting splits, across notes.
@@ -173,15 +257,15 @@ export class LinkedFiles {
         if (this.pending.get(note) !== pending) return;
         this.pending.delete(note);
         return this.offer(note, pending).finally(() => {
-          if (this.pending.get(note) === pending) return; // Still waiting for an upload or resolution.
-          for (const edit of pending.links) this.edits.get(note)?.delete(edit);
+          const remaining = this.pending.get(note)?.links;
+          for (const edit of pending.links) if (!remaining?.has(edit)) this.edits.get(note)?.delete(edit);
         });
       }).catch((error: unknown) => {
         if (this.current(note, pending.source) && !(error instanceof SplitBusyError)) {
           new Notice('Could not share linked files.');
         }
       });
-    }, 350);
+    }, delay);
   }
 
   private current(note: TFile, source: CompanionNode): boolean {
@@ -204,7 +288,7 @@ export class LinkedFiles {
   }
 
   /** A missing identity can be filled once for a prompted offer. An existing identity can only be lost. */
-  private attachment(edit: LocalEmbed, resolved: boolean): CompanionFile | 'waiting' | null {
+  private attachment(edit: LocalEmbed, resolved: boolean): CompanionFile | 'waiting' | 'untracked' | null {
     const { engine } = this.host;
     const file = this.resolve(edit.source, edit.linkpath);
     if (!file) return !edit.destination && !resolved ? 'waiting' : null;
@@ -216,6 +300,7 @@ export class LinkedFiles {
     const id = engine.shareableNodeId(target.path, 'file');
     if (target.nodeId && target.nodeId !== id) return null;
     target.nodeId ??= id;
+    if (!target.nodeId) return 'untracked';
     const item = companionFile(engine, file);
     if (!item) return 'waiting';
     return item.nodeId === target.nodeId ? item : null;
@@ -227,24 +312,51 @@ export class LinkedFiles {
     const { engine, api, actions } = this.host;
     const handled = this.handled.get(source.nodeId) ?? new Set<string>();
     const ready = new Map<string, { item: CompanionFile; edit: LocalEmbed }>();
-    let waiting = false;
+    const deferred = new Set<LocalEmbed>();
+    let batching = false;
     for (const edit of links) {
       const item = this.edits.get(note)?.has(edit) ? this.attachment(edit, pending.resolved) : null;
-      if (item === 'waiting') waiting = true;
-      else if (!item || handled.has(item.nodeId)) {
+      if (item === 'waiting' || item === 'untracked') {
+        deferred.add(edit);
+        if (item === 'waiting') batching = true;
+      } else if (!item || handled.has(item.nodeId)) {
         links.delete(edit);
         this.edits.get(note)?.delete(edit);
       } else ready.set(item.nodeId, { item, edit });
     }
-    if (waiting) {
-      pending.timer = null;
-      this.pending.set(note, pending);
-      return;
+    // Keep a paste together during normal resolution and upload. A rescue
+    // file without an id cannot hold up the batch, nor can a stalled upload
+    // hold it indefinitely. Both can still be offered if later committed.
+    if (batching && ready.size) {
+      const now = this.clock.monotonic();
+      const batchUntil = pending.batchUntil ?? now + MAX_BATCH_WAIT_MS;
+      if (now < batchUntil) {
+        this.schedule(note, { ...pending, batchUntil, failures: 0 }, batchUntil - now);
+        return;
+      }
     }
+    if (deferred.size) this.pending.set(note, { source, links: deferred, resolved: pending.resolved, failures: 0, timer: null });
+    if (!ready.size) return;
     const marked = await companionAccess(engine, source, [...ready.values()].map(({ item }) => item), async (id) => {
       if (!this.current(note, source)) throw new Error('Akashic account changed');
       return (await api.people(id)).people;
-    }).catch(() => []);
+    }).catch((error: unknown) => {
+      if (!this.current(note, source)) return [];
+      if (error instanceof SyncApiError && !['network', 'unavailable', 'rate_limited'].includes(error.kind)) return [];
+      const newer = this.pending.get(note);
+      if (newer && newer.links !== deferred) {
+        // A new local edit has its own batch. Don't overwrite it with the retry.
+        if (newer.source.nodeId === source.nodeId) for (const link of links) newer.links.add(link);
+        return [];
+      }
+      // Node notifications for the deferred subset must respect the same backoff.
+      if (newer) this.clock.clearTimeout(newer.timer);
+      const retry = { ...pending, resolved: newer?.resolved ?? pending.resolved, failures: pending.failures + 1, timer: null };
+      const delay = LOOKUP_RETRY_MS[pending.failures];
+      if (delay === undefined) this.pending.set(note, retry);
+      else this.schedule(note, retry, delay);
+      return [];
+    });
     const items = marked.filter((item) => !item.shared);
     const active = (): boolean => this.current(note, source) && items.every(({ nodeId, path }) => {
       const { edit } = ready.get(nodeId)!;

@@ -312,7 +312,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync,
       (...args) => this.linkedFiles?.edited(...args),
-      (...args) => this.linkedFiles?.remap(...args)));
+      (...args) => this.linkedFiles?.remap(...args),
+      (...args) => this.linkedFiles?.closed(...args)));
     this.registerEvent(this.app.metadataCache.on('changed', (file, data, cache) =>
       this.linkedFiles?.changed(file, data, cache)));
     this.registerEvent(this.app.metadataCache.on('resolved', () => this.linkedFiles?.retry(true)));
@@ -1322,6 +1323,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private async resumeSync(): Promise<void> {
+    this.linkedFiles?.reconnect();
     void this.checkInvitations().catch(() => undefined);
     const engine = this.syncEngine;
     if (engine === null) return;
@@ -2000,6 +2002,7 @@ export default class AkashicRecordsPlugin extends Plugin {
         if (status === 'connected' && offline) {
           offline = false;
           engine.readAccountStorage();
+          this.linkedFiles?.reconnect();
           void this.checkInvitations().catch(() => undefined);
         }
       });

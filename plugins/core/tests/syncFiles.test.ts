@@ -1955,6 +1955,11 @@ describe('FileManager', () => {
       const lateWrites: string[] = [];
       let disposed = false;
       const dispose = () => { f.manager.dispose(); disposed = true; };
+      // The root's upload-readiness listener must also be inert after disposal.
+      f.afterCommit.mockImplementation(() => {
+        if (disposed) lateWrites.push('afterCommit');
+        return undefined;
+      });
       // Complete an operation already in flight, then dispose before its caller resumes.
       // Sweep every observed boundary, including rejected operations and repeated writes.
       const observe = <Args extends unknown[], Result>(name: string, call: (...args: Args) => Promise<Result>, writes = false) =>
@@ -2017,8 +2022,10 @@ describe('FileManager', () => {
     };
     const uninterrupted = await exercise(Infinity);
     expect(uninterrupted.length).toBeGreaterThan(0);
+    // Each boundary repeats a full IndexedDB setup and transfer. Allow the
+    // entire sweep to finish even with concurrent workers sharing half a CPU.
     for (let boundary = 0; boundary <= uninterrupted.length; boundary++) await exercise(boundary);
-  });
+  }, 20_000);
 
   it('cancelling a start that never reached the server cannot recommit abandoned owner-held bytes', async () => {
     const f = await fixture({ local: 'A' });

@@ -37,6 +37,21 @@ describe('AccountSync', () => {
     }));
   });
 
+  it('keeps the basename when an inherited recipient holds the lead as a mounted note', async () => {
+    const lead = { ...root('Plan.md', SECOND, 'editor'), kind: 'file' as const };
+    const image = { ...root('photo.png', FIRST, 'editor'), kind: 'file' as const, leadRootId: SECOND };
+    const parent = record(root('Folder', '5'.repeat(32), 'editor'), 'Shared with me/Alex · Folder');
+    const mounted = { ...record(lead, `${parent.path}/Plan.md`),
+      mount: { parentRootId: parent.rootId, mountNodeId: '3'.repeat(32) } };
+    const fixture = setup([parent, mounted], [
+      { seq: 1, kind: 'root.added', rootId: FIRST, root: image, placement: null },
+    ]);
+    await fixture.sync.catchUp();
+    expect(fixture.engine.startRoot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      rootId: FIRST, path: 'Shared with me/Alex · Plan/photo.png',
+    }));
+  });
+
   it('a companion of a lone shared note gets the note group folder name', async () => {
     const LEAD = '5'.repeat(32);
     const lead = { ...root('Plan.md', LEAD, 'editor'), kind: 'file' as const };

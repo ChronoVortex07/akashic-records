@@ -44,6 +44,30 @@ afterEach(async () => {
 });
 
 describe('syncEditorExtension', () => {
+  it('distinguishes the editing view from the Yjs mirror of the same note', async () => {
+    const f = fakeEditorEngine('');
+    const file = { path: 'Note.md' };
+    const local = vi.fn();
+    const remote = vi.fn();
+    const extensions = [editorInfoField.init(() => ({ file }) as never), syncEditorExtension(f.engine, local, remote)];
+    const views = [0, 1].map(() => new EditorView({ parent: document.body, extensions }));
+    try {
+      await waitFor(() => f.engine.ingestDisk.mock.calls.length === 2, 'editors were not bound');
+      views[0]!.dispatch({ changes: { from: 0, insert: '![[photo.png]]' } });
+      views[1]!.dispatch({ changes: { from: 0, insert: 'x' } });
+      expect(local).toHaveBeenCalledTimes(2);
+      expect(remote).toHaveBeenCalledTimes(2);
+      const [first, second] = local.mock.calls.map((call) => call[5]);
+      expect(first).toBeDefined();
+      expect(second).not.toBe(first);
+      expect(remote.mock.calls[0]![3]).toBe(second);
+      expect(remote.mock.calls[1]![3]).toBe(first);
+    } finally {
+      for (const view of views) view.destroy();
+      f.awareness.destroy();
+    }
+  });
+
   it('reports transactions individually when one editor update mixes remote and local embeds', async () => {
     const f = fakeEditorEngine('start');
     const local = vi.fn();

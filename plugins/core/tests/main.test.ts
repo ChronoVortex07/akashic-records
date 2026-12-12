@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ChangeSet, Text } from '@codemirror/state';
+import { ChangeSet, Text, type ChangeSpec } from '@codemirror/state';
 import { IDBFactory } from 'fake-indexeddb';
+import { Window } from 'happy-dom';
 import { MarkdownView, Menu, Modal, Notice, requestUrl, Vault } from 'obsidian';
 import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
 import AkashicRecordsPlugin, {
@@ -16,6 +17,7 @@ import * as editor from '../src/sync/editor';
 import type { Person } from '../src/sync/contract';
 import { SyncApi, SyncApiError } from '../src/sync/api';
 import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
+import { InvitationPoller } from '../src/sync/invitations';
 import type { WebSocketLike } from '../src/sync/feed';
 import type { BindingPlan } from '../src/sync/binding';
 import { FileManager, type FilesApi } from '../src/sync/files';
@@ -125,6 +127,14 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  function captureEvents(plugin: AkashicRecordsPlugin) {
+    const events = new Map<string, (event: Event) => unknown>();
+    vi.spyOn(plugin, 'registerDomEvent').mockImplementation((
+      _target: EventTarget, name: string, callback: (event: Event) => unknown,
+    ) => { events.set(name, callback); });
+    return (name: string) => events.get(name)!(new Event(name));
+  }
+
   async function withoutRoots(doc?: Document) {
     const { plugin, app, secrets, layoutReadyCallbacks } = setup();
     if (doc !== undefined) app.workspace.containerEl.doc = doc;
@@ -138,25 +148,25 @@ describe('plugin account wiring', () => {
       used_bytes: 0, quota_bytes: 10 * 1024 ** 3, max_file_bytes: 1000, piece_bytes: 4, mobile_download_bytes: 20,
     });
     const invitations = vi.spyOn(SyncApi.prototype, 'myInvitations').mockResolvedValue({ invitations: [] });
+    // Triggering the poll is synchronous. Await its actual completion (including
+    // clearing the in-flight request) before moving the manual clock again.
+    const polls = vi.spyOn(InvitationPoller.prototype, 'checkNow');
+    const finishPoll = () => polls.mock.results.at(-1)!.value;
     vi.spyOn(SyncApi.prototype, 'getAccessToken').mockResolvedValue('token');
     vi.spyOn(SyncApi.prototype, 'getAccountFeed').mockResolvedValue({ events: [], cursor: 0, reset: false });
     vi.spyOn(SyncApi.prototype, 'listRoots').mockResolvedValue([]);
-    const events = new Map<string, (event: Event) => unknown>();
-    vi.spyOn(plugin, 'registerDomEvent').mockImplementation((
-      _target: EventTarget, name: string, callback: (event: Event) => unknown,
-    ) => { events.set(name, callback); });
+    const fire = captureEvents(plugin);
     await plugin.onload();
     layoutReadyCallbacks[0]!();
-    await flush();
+    await finishPoll();
     expect(plugin.uiState.roots).toEqual([]);
     expect(invitations).toHaveBeenCalledOnce();
     invitations.mockClear();
-    const fire = (name: string) => events.get(name)!(new Event(name));
     const visibility = (visibilityState: DocumentVisibilityState) => {
       Object.assign(app.workspace.containerEl.doc, { visibilityState });
       fire('visibilitychange');
     };
-    return { plugin, app, clock, invitations, storage, fire, visibility };
+    return { plugin, app, clock, invitations, storage, fire, visibility, finishPoll };
   }
 
   it('checks invitations on panel open and already-open panel reveal with zero roots', async () => {
@@ -175,7 +185,6 @@ describe('plugin account wiring', () => {
   });
 
   it('keeps minute polling for visible Shared with me when a panel tab is hidden', async () => {
-    const { Window } = await import('happy-dom');
     const browser = new Window();
     const doc = browser.document as unknown as Document;
     const visibility = new Map<HTMLElement, (shown: boolean) => void>();
@@ -194,22 +203,23 @@ describe('plugin account wiring', () => {
     const title = folder.appendChild(doc.createElement('div'));
     title.className = 'nav-folder-title';
     title.dataset.path = 'Shared with me';
-    const { plugin, clock, invitations } = await withoutRoots(doc);
+    const { plugin, clock, invitations, finishPoll } = await withoutRoots(doc);
     const panel = new AkashicPanel({} as WorkspaceLeaf, plugin);
     Object.assign(panel.contentEl, { ownerDocument: doc });
     try {
       await panel.onOpen();
-      await flush();
+      await finishPoll();
+      expect(invitations).toHaveBeenCalledOnce();
       invitations.mockClear();
-      visibility.get(panel.contentEl)?.(false);
+      visibility.get(panel.contentEl)!(false);
       clock.advance(60_000);
-      await flush();
+      await finishPoll();
       expect(invitations).toHaveBeenCalledOnce();
-      visibility.get(folder)?.(false);
+      visibility.get(folder)!(false);
       clock.advance(60_000);
       expect(invitations).toHaveBeenCalledOnce();
-      visibility.get(panel.contentEl)?.(true);
-      await flush();
+      visibility.get(panel.contentEl)!(true);
+      await finishPoll();
       expect(invitations).toHaveBeenCalledTimes(2);
     } finally {
       await panel.onClose();
@@ -219,27 +229,29 @@ describe('plugin account wiring', () => {
   });
 
   it('polls invitations every minute only while a panel is visible', async () => {
-    const { plugin, clock, invitations, visibility } = await withoutRoots();
+    const { plugin, clock, invitations, visibility, finishPoll } = await withoutRoots();
     const panel = new AkashicPanel({} as WorkspaceLeaf, plugin);
     try {
       await panel.onOpen();
-      await flush();
+      await finishPoll();
+      expect(invitations).toHaveBeenCalledOnce();
       invitations.mockClear();
       clock.advance(59_999);
       expect(invitations).not.toHaveBeenCalled();
       clock.advance(1);
-      await flush();
+      await finishPoll();
       expect(invitations).toHaveBeenCalledOnce();
       visibility('hidden');
       clock.advance(60_000);
       expect(invitations).toHaveBeenCalledOnce();
       visibility('visible');
-      await flush();
+      await finishPoll();
       expect(invitations).toHaveBeenCalledTimes(2);
       await panel.onClose();
       clock.advance(899_999);
       expect(invitations).toHaveBeenCalledTimes(2);
       clock.advance(1);
+      await finishPoll();
       expect(invitations).toHaveBeenCalledTimes(3);
     } finally { plugin.onunload(); }
   });
@@ -685,7 +697,6 @@ describe('plugin account wiring', () => {
   });
 
   it.each(['navigation', 'tab close'])('an offline opened placeholder shows its cached preview and releases it on %s', async (action) => {
-    const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     await plugin.onload();
     const browser = new Window();
@@ -750,7 +761,6 @@ describe('plugin account wiring', () => {
   });
 
   it.each(['png', 'mp4', 'pdf'])('N6 opening a transferring %s placeholder restores its native viewer', async (extension) => {
-    const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     await plugin.onload();
     const browser = new Window();
@@ -784,7 +794,6 @@ describe('plugin account wiring', () => {
   });
 
   it.each(['png', 'mp4', 'pdf'])('opening a %s placeholder preserves and reloads the native viewer', async (extension) => {
-    const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     await plugin.onload();
     const browser = new Window();
@@ -863,7 +872,6 @@ describe('plugin account wiring', () => {
   });
 
   it('opening a placeholder offline shows the card and retries in the same leaf on reconnect', async () => {
-    const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     let online = () => undefined;
     vi.spyOn(plugin, 'registerDomEvent').mockImplementation((
@@ -915,7 +923,6 @@ describe('plugin account wiring', () => {
   });
 
   it('open view of an incoming file waits, then opens the real file', async () => {
-    const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     await plugin.onload();
     const file = { path: 'manual.pdf', name: 'manual.pdf', stat: { size: 0 } };
@@ -966,7 +973,6 @@ describe('plugin account wiring', () => {
   });
 
   it('real FileManager automatic incoming download reloads the native viewer without a committed placeholder entry', async () => {
-    const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     await plugin.onload();
     const browser = new Window();
@@ -1030,7 +1036,6 @@ describe('plugin account wiring', () => {
   });
 
   it('open view of an incoming file that disappears', async () => {
-    const { Window } = await import('happy-dom');
     const { app, plugin, workspaceHandlers, setActiveFile } = setup();
     await plugin.onload();
     const file = { path: 'manual.pdf', name: 'manual.pdf', stat: { size: 0 } };
@@ -3010,6 +3015,7 @@ describe('plugin account wiring', () => {
         getFirstLinkpathDest: (link: string) => unresolved.has(link) ? null : files.find((f) => f.name === link) ?? null,
       };
       Object.assign(app, { metadataCache: cache });
+      const fire = captureEvents(plugin);
       await plugin.onload();
       const signedIn = { kind: 'signed_in' as const, user: { ...USER, role: 'member' as const },
         deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop' };
@@ -3050,29 +3056,36 @@ describe('plugin account wiring', () => {
       const modal = () => open.mock.contexts.at(-1)! as Modal;
       const buttons = () => (modal().contentEl as unknown as FakeEl).settings[0]!.controls as
         Array<{ label: string; handler(): void }>;
-      function indexed(links: string[]) {
-        embeds = links.map((link, i) => ({ link, original: doc.line(i + 1).text,
-          position: { start: { offset: doc.line(i + 1).from } } }));
+      const view = {};
+      const mirror = {};
+      function indexed(links: string[], prefix = 0) {
+        embeds = links.map((link, i) => ({ link, original: doc.line(i + 1).text.slice(prefix),
+          position: { start: { offset: doc.line(i + 1).from + prefix } } }));
         handlers.get('changed')?.(note, doc.toString(), cache.getFileCache());
+      }
+      function change(spec: ChangeSpec, local = true, mirrored = false) {
+        const changes = ChangeSet.of(spec, doc.length);
+        const after = changes.apply(doc);
+        if (mirrored) extension.mock.calls[0]![2]!(note, after, changes, mirror);
+        if (local) extension.mock.calls[0]![1]!(note, doc, after, changes, `node:${note.path}`, view);
+        else extension.mock.calls[0]![2]!(note, after, changes, view);
+        doc = after;
       }
       function update(next: string[], local = true, index = true, literals = next.map((link) => `![[${link}]]`)) {
         const after = Text.of(literals.concat(''));
         const old = doc.toString();
         const text = after.toString();
-        const changes = ChangeSet.of(text.endsWith(old) ? { from: 0, insert: text.slice(0, text.length - old.length) }
+        change(text.endsWith(old) ? { from: 0, insert: text.slice(0, text.length - old.length) }
           : text.startsWith(old) ? { from: old.length, insert: text.slice(old.length) }
           : old.startsWith(text) ? { from: text.length, to: old.length }
-          : { from: 0, to: old.length, insert: text }, old.length);
-        if (local) extension.mock.calls[0]?.[1]?.(note, doc, after, changes, `node:${note.path}`);
-        else extension.mock.calls[0]?.[2]?.(note, after, changes);
-        doc = after;
+          : { from: 0, to: old.length, insert: text }, local);
         if (index) indexed(next);
       }
-      const settle = async () => { clock.advance(500); await flush(); };
+      const settle = async (ms = 500) => { clock.advance(ms); await flush(); };
       const resolved = () => handlers.get('resolved')?.();
       const committed = () => { for (const [notify] of nodes.mock.calls) notify(); };
       return { app, access, records, people, split, grant, open, modal, buttons, update, settle, note, files, identities,
-        unresolved, uploading, resolved, committed, transition, indexed,
+        unresolved, uploading, resolved, committed, transition, indexed, change, fire,
         title: () => (modal().titleEl as unknown as FakeEl).textContent };
     }
 
@@ -3153,6 +3166,52 @@ describe('plugin account wiring', () => {
       expect(f.grant).not.toHaveBeenCalled();
     });
 
+    it.each(['companion', 'invite', 'replaced note', 'unticked file'])('checks the mounted note on retry after %s', async (failure) => {
+      const f = await linkedFixture(true);
+      f.update(['b.jpg'], false);
+      const invite = vi.spyOn(SyncApi.prototype, 'invite').mockResolvedValue({} as never);
+      const split = f.split.getMockImplementation()!;
+      f.split.mockImplementationOnce(async (...args) => {
+        const root = await split(...args);
+        f.records.unshift({ ...f.records[0]!, rootId: root.id, kind: 'file', name: f.note.name, path: f.note.path,
+          mount: { parentRootId: folder, mountNodeId: 'mount' } });
+        return root;
+      });
+      const offline = new SyncApiError('network', 'offline');
+      if (failure === 'companion') f.split.mockRejectedValueOnce(offline);
+      else invite.mockImplementationOnce(async () => {
+        if (failure === 'replaced note') f.identities.set(f.note.path, 'replacement');
+        throw offline;
+      });
+      plugin.openShareNote(folder, f.note.path);
+      await flush();
+      const send = async () => {
+        const content = f.modal().contentEl as unknown as FakeEl;
+        const email = content.find('akashic-share-email')!;
+        email.value = 'other@example.com';
+        email.input();
+        content.find('mod-cta akashic-share-invite-button')!.click();
+        await flush();
+      };
+      await send();
+      const nested = f.split.mock.calls[0]![2];
+      expect(invite).toHaveBeenCalledTimes(failure === 'companion' ? 0 : 1);
+      if (failure === 'unticked file') {
+        const row = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds-file')!;
+        Object.assign(row.children[0]!, { checked: false });
+        row.children[0]!.click();
+      }
+      await send();
+      if (failure === 'replaced note') {
+        expect(invite).toHaveBeenCalledOnce();
+        return;
+      }
+      expect(invite).toHaveBeenCalledTimes(failure === 'companion' ? 1 : 2);
+      expect(invite).toHaveBeenLastCalledWith(nested, 'other@example.com', 'editor',
+        failure === 'unticked file' ? [] : [f.split.mock.calls[1]![2]]);
+      expect(f.split.mock.calls.filter(([, node]) => node === `node:${f.note.path}`)).toHaveLength(1);
+    });
+
     it.each(['Done', 'Invite'])('Share %s refuses a different node at a ticked path', async (action) => {
       const f = await linkedFixture();
       const invite = vi.spyOn(SyncApi.prototype, 'invite').mockResolvedValue({} as never);
@@ -3173,6 +3232,91 @@ describe('plugin account wiring', () => {
       expect(f.split).not.toHaveBeenCalled();
       expect(f.grant).not.toHaveBeenCalled();
       expect(invite).not.toHaveBeenCalled();
+    });
+
+    it.each(['`', '%%', '$', '<!--', '    '])(
+      'cannot silently authorize a literal after a collaborator removes %s before the first save', async (prefix) => {
+        const f = await linkedFixture();
+        await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+        const suffix = prefix === '<!--' ? '-->' : prefix.trim();
+        const literal = '![[b.jpg]]';
+        f.change({ from: 0, insert: prefix + literal + suffix });
+        const end = prefix.length + literal.length;
+        f.change([{ from: 0, to: prefix.length }, { from: end, to: end + suffix.length }], false);
+        f.indexed(['b.jpg']);
+        await f.settle();
+        expect(f.split).not.toHaveBeenCalled();
+        expect(f.grant).not.toHaveBeenCalled();
+      });
+
+    it('maps a local occurrence only once when a second editor mirrors the same changes', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.change({ from: 0, insert: '![[b.jpg]]' }, true, true);
+      f.change({ from: 0, insert: 'x' }, true, true);
+      f.indexed(['b.jpg'], 1);
+      await f.settle();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
+      expect(f.grant).toHaveBeenCalledOnce();
+    });
+
+    it.each(['200', 'Preview'])('keeps a pending embed when its display changes to %s', async (alias) => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['b.jpg'], true, false);
+      f.change({ from: '![[b.jpg'.length, insert: `|${alias}` });
+      f.indexed(['b.jpg']);
+      await f.settle();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
+      expect(f.grant).toHaveBeenCalledOnce();
+    });
+
+    it('does not repin a replacement when the user edits the size', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['b.jpg'], true, false);
+      f.identities.set('Media/b.jpg', 'replacement');
+      f.change({ from: '![[b.jpg'.length, insert: '|200' });
+      f.indexed(['b.jpg']);
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.split).not.toHaveBeenCalled();
+    });
+
+    it('keeps the pending occurrence when a local command rewrites the line to add an alias', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['b.jpg'], true, false);
+      f.update(['b.jpg'], true, true, ['![[b.jpg|Preview]]']);
+      await f.settle();
+      expect(f.grant).toHaveBeenCalledOnce();
+    });
+
+    it('cannot regain silent authorization by resizing a literal after a remote markup change', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.change({ from: 0, insert: '```\n![[b.jpg]]' });
+      f.change({ from: 0, to: 4 }, false);
+      f.change({ from: '![[b.jpg'.length, insert: '|200' });
+      f.indexed(['b.jpg']);
+      await f.settle();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.open).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the original prompt requirement when editing Markdown alt text during upload', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.identities.set('Media/b.jpg', null);
+      f.update(['b.jpg'], true, true, ['![old](b.jpg)']);
+      await f.settle();
+      f.identities.clear();
+      f.change({ from: 2, to: 5, insert: 'new' });
+      f.indexed(['b.jpg']);
+      f.committed();
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.grant).not.toHaveBeenCalled();
     });
 
     it('attributes only the local embed when a collaborator adds another before indexing', async () => {
@@ -3385,6 +3529,77 @@ describe('plugin account wiring', () => {
       await f.settle();
       expect(f.split).not.toHaveBeenCalled();
       expect(f.grant).not.toHaveBeenCalled();
+    });
+
+    it('retries an offline people lookup without a second edit and rechecks the pinned node', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.people.mockRejectedValueOnce(new SyncApiError('network', 'offline'));
+      f.update(['b.jpg', 'c.pdf']);
+      await f.settle();
+      expect(f.grant).not.toHaveBeenCalled();
+      f.identities.set('Media/c.pdf', 'replacement');
+      f.resolved();
+      await f.settle();
+      await f.settle();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
+      expect(f.grant).toHaveBeenCalledOnce();
+    });
+
+    it('bounds people retries until reconnect even with repeated node notifications', async () => {
+      const f = await linkedFixture();
+      vi.spyOn(SyncEngine.prototype, 'onResume').mockResolvedValue();
+      vi.spyOn(SyncApi.prototype, 'myInvitations').mockResolvedValue({ invitations: [] });
+      const people = f.people.getMockImplementation()!;
+      f.identities.set('Media/c.pdf', null);
+      f.people.mockImplementation(async () => {
+        f.committed(); // A deferred file wakes up while the access check is in flight.
+        throw new SyncApiError('network', 'offline');
+      });
+      f.update(['b.jpg', 'c.pdf']);
+      for (const ms of [500, 1_000, 2_000, 4_000]) await f.settle(ms);
+      f.resolved();
+      f.committed();
+      await f.settle(60_000);
+      expect(f.people).toHaveBeenCalledTimes(4);
+      expect(f.open).not.toHaveBeenCalled();
+      f.people.mockImplementation(people);
+      f.fire('online');
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe('Share b.jpg with the people who have UntitledFFEF?');
+    });
+
+    it('never lets a permanently untracked file block a ready attachment in the note', async () => {
+      const f = await linkedFixture();
+      f.identities.set('Media/c.pdf', null);
+      f.update(['c.pdf']);
+      await f.settle();
+      f.update(['c.pdf', 'b.jpg']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe('Share b.jpg with the people who have UntitledFFEF?');
+      f.buttons()[0]!.handler();
+      await f.settle();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
+    });
+
+    it('releases ready files after a bounded batch wait and offers a stalled upload once committed', async () => {
+      const f = await linkedFixture();
+      f.uploading.add('Media/c.pdf');
+      f.update(['b.jpg', 'c.pdf']);
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      await f.settle(5_000);
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe('Share b.jpg with the people who have UntitledFFEF?');
+      f.buttons()[0]!.handler();
+      await f.settle();
+      f.uploading.clear();
+      f.committed();
+      await f.settle();
+      expect(f.open).toHaveBeenCalledTimes(2);
+      expect(f.title()).toBe('Share c.pdf with the people who have UntitledFFEF?');
     });
 
     it('drops a late people response without querying files under the next account', async () => {
@@ -3601,7 +3816,6 @@ describe('plugin account wiring', () => {
       ['Research', FOLDER_ROOT, ''],
       ['Research/Nested', NESTED_ROOT, ''],
     ] as const)('hover Share targets the folder at %s', async (path, rootId, rel) => {
-      const { Window } = await import('happy-dom');
       const browser = new Window();
       const doc = browser.document as unknown as Document;
       const container = doc.createElement('div');

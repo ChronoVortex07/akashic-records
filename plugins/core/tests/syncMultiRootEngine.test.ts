@@ -2165,6 +2165,32 @@ describe('SyncEngine multi-root core', () => {
     expect(storage).toHaveBeenCalledTimes(2);
   });
 
+  it('a quota refresh that completes after root disposal cannot notify its listeners', async () => {
+    const fixture = await twoRootFixture();
+    await fixture.engine.startAll();
+    await fixture.engine.rootsSettled();
+    const runtime = fixture.engine.runtime(ROOT_A)!;
+    const { files, storageReader } = runtime as unknown as {
+      files: { deps: FileManagerDeps };
+      storageReader: { read(): Promise<StorageInfo> };
+    };
+    const refresh = deferred<StorageInfo>();
+    const storage = vi.spyOn(fixture.api, 'storage').mockReturnValueOnce(refresh.promise);
+    const refusal = new SyncApiError('quota_exceeded', 'full');
+    vi.mocked(fixture.api.commitUpload).mockRejectedValueOnce(refusal);
+    await expect(files.deps.api.commitUpload(UPLOAD_A)).rejects.toBe(refusal);
+    expect(storage).toHaveBeenCalledOnce();
+    const read = storageReader.read(); // Join the in-flight refresh before stopping.
+    const listener = vi.fn();
+    runtime.subscribe(listener);
+    await runtime.stop();
+    listener.mockClear();
+    refresh.resolve({ used_bytes: 100, quota_bytes: 100,
+      max_file_bytes: 50, piece_bytes: 4, mobile_download_bytes: 20 });
+    await read;
+    expect(listener).not.toHaveBeenCalled();
+  });
+
   it('surfaces an initial attachment reconcile failure in root status', async () => {
     vi.spyOn(FileManager.prototype, 'start').mockImplementation(function (this: FileManager) {
       const error = new Error('attachment reconcile failed');

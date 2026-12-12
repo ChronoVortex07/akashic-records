@@ -33,8 +33,9 @@ export interface EditorSyncEngine {
 /** Binds Obsidian source editors to their note document without replacing the whole editor value. */
 export function syncEditorExtension(
   engine: EditorSyncEngine,
-  onLocalEdit?: (file: TFile, before: Text, after: Text, changes: ChangeDesc, nodeId: string) => void,
-  onRemoteEdit?: (file: TFile, after: Text, changes: ChangeDesc) => void,
+  onLocalEdit?: (file: TFile, before: Text, after: Text, changes: ChangeDesc, nodeId: string, view: object) => void,
+  onRemoteEdit?: (file: TFile, after: Text, changes: ChangeDesc, view: object) => void,
+  onClose?: (file: TFile, view: object) => void,
 ): Extension {
   const collaboration = new Compartment();
   const permission = new Compartment();
@@ -55,6 +56,9 @@ export function syncEditorExtension(
     return [transaction, { effects: collaboration.reconfigure([]) }];
   }));
   const plugin = ViewPlugin.fromClass(class {
+    // A Yjs update is mirrored to every other leaf. Keep a position space per
+    // view without retaining the editor or its DOM in pending offers.
+    private readonly viewId = {};
     private path: string | null;
     private nodeId: string | null = null;
     private sessionId: string | null = null;
@@ -99,20 +103,24 @@ export function syncEditorExtension(
           if (!file || !transaction.docChanged) continue;
           if (this.nodeId === null || transaction.annotation(ySyncAnnotation) !== undefined ||
             transaction.annotation(alignment) || transaction.annotation(Transaction.remote)) {
-            onRemoteEdit?.(file, transaction.newDoc, transaction.changes);
+            onRemoteEdit?.(file, transaction.newDoc, transaction.changes, this.viewId);
           } else {
-            onLocalEdit?.(file, transaction.startState.doc, transaction.newDoc, transaction.changes, this.nodeId);
+            onLocalEdit?.(file, transaction.startState.doc, transaction.newDoc, transaction.changes, this.nodeId, this.viewId);
           }
         }
         return;
       }
       // The transaction filter has already removed yCollab before this update can reach it.
+      const previous = update.startState.field(editorInfoField, false)?.file;
+      if (previous) onClose?.(previous, this.viewId);
       this.release(false);
       this.path = path;
       this.requestBind();
     }
 
     destroy(): void {
+      const file = this.view.state.field(editorInfoField, false)?.file;
+      if (file) onClose?.(file, this.viewId);
       this.destroyed = true;
       this.unsubscribe();
       this.unsubscribeAwareness();
