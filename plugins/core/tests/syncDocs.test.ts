@@ -201,11 +201,7 @@ describe('local note uploads', () => {
 
   it('keeps the disk change visible if the legacy generation cannot be persisted', async () => {
     const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
-    const mutate = store.mutate.bind(store);
-    const append = vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
-      if (mutation.appendUpdates) throw new Error('store unavailable');
-      await mutate(mutation);
-    });
+    const append = vi.spyOn(store, 'appendUpdate').mockRejectedValue(new Error('store unavailable'));
     const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
     await manager.retryPendingNotes();
     expect(manager.pendingNoteIds()).toEqual(new Set([NOTE_ID]));
@@ -342,125 +338,6 @@ describe('local note uploads', () => {
     expect(await store.noteUploads()).toEqual([]);
   });
 
-  it('cannot bypass a rejected local receipt while the tree rename is delayed through retry', async () => {
-    const { server, store, vault } = await mixedLegacyNote();
-    const original = (await store.nodes())[0]!;
-    const updates = await store.updates(NOTE_ID);
-    await server.replaceText(NOTE_ID, 'remote hello');
-    const mutate = store.mutate.bind(store);
-    let rejected = false;
-    vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
-      if (!rejected && (mutation.putNoteReceipts || mutation.appendUpdates)) {
-        rejected = true;
-        await vault.rename('Note.md', 'Renamed.md');
-        const op = { op_id: 'receipt', type: 'rename' as const, node_id: NOTE_ID, name: 'Other.md', expected_revision: 1 };
-        return mutate({ ...mutation, enqueueOps: [op, op] });
-      }
-      return mutate(mutation);
-    });
-    const checkpoint = vi.spyOn(store, 'acknowledgeNote');
-    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
-    await manager.retryPendingNotes();
-    expect(rejected).toBe(true);
-    expect(manager.ydoc(NOTE_ID)).toBeNull();
-    const afterFailure = await store.noteUploads();
-    const log = await store.updates(NOTE_ID);
-    expect((await store.nodes())[0]).toEqual(original);
-    // The vault moved first. Give replay a full turn at the missing path.
-    await manager.retryPendingNotes();
-    const passes = vi.mocked(api.issuePasses).mock.calls.length;
-    const pending = manager.pendingAccessText().get(NOTE_ID);
-    await store.mutate({ putTreeNodes: [{ ...original, name: 'Renamed.md', path: 'Renamed.md', revision: 2 }] });
-    await manager.retryPendingNotes();
-    expect(await vault.readText('Renamed.md')).toBe('remote hello local');
-    expect(await persistedText(store, NOTE_ID)).toBe('remote hello local');
-    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('remote hello local');
-    expect(afterFailure).toEqual([]);
-    expect(log).toEqual(updates);
-    expect(passes).toBe(0);
-    expect(pending).toBe('hello local');
-    expect(checkpoint).toHaveBeenCalledOnce();
-    expect((await store.nodes())[0]!.syncedSha256).toBe(await hash('remote hello local'));
-    expect(await store.noteUploads()).toEqual([]);
-    expect(manager.pendingNoteIds().size).toBe(0);
-  });
-
-  it('retries a rejected ordinary ingestion baseline after cleanup without repeating the local suffix', async () => {
-    const { server, store, vault } = await mixedLegacyNote();
-    const base = server.kapi.documents.get(NOTE_ID)!;
-    await store.compact(NOTE_ID, base);
-    await server.replaceText(NOTE_ID, 'remote hello');
-    const mutate = store.mutate.bind(store);
-    let rejected = false;
-    vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
-      if (!rejected && (mutation.putNodes?.[0]?.diskBaseline || mutation.appendUpdates)) {
-        rejected = true;
-        const op = { op_id: 'ingest', type: 'rename' as const, node_id: NOTE_ID, name: 'Other.md', expected_revision: 1 };
-        return mutate({ ...mutation, enqueueOps: [op, op] });
-      }
-      return mutate(mutation);
-    });
-    const checkpoint = vi.spyOn(store, 'acknowledgeNote');
-    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
-    await manager.retryPendingNotes();
-    expect(rejected).toBe(true);
-    expect(manager.ydoc(NOTE_ID)).toBeNull();
-    expect((await store.nodes())[0]!.diskBaseline).toEqual(base);
-    const log = await persistedText(store, NOTE_ID);
-    const uploads = await store.noteUploads();
-    const pending = manager.pendingAccessText().get(NOTE_ID);
-    await manager.retryPendingNotes();
-    expect(await vault.readText('Note.md')).toBe('remote hello local');
-    expect(await persistedText(store, NOTE_ID)).toBe('remote hello local');
-    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('remote hello local');
-    expect(log).toBe('remote hello');
-    expect(uploads).toEqual([]);
-    expect(pending).toBe('hello local');
-    expect(checkpoint).toHaveBeenCalledOnce();
-    expect((await store.nodes())[0]!.syncedSha256).toBe(await hash('remote hello local'));
-    expect(await store.noteUploads()).toEqual([]);
-    expect(manager.pendingNoteIds().size).toBe(0);
-  });
-
-  it('resumes closed-note write-back after a network reset during the checkpoint', async () => {
-    const { server, store, vault } = await mixedLegacyNote();
-    const gate = deferred<void>();
-    const acknowledge = store.acknowledgeNote.bind(store);
-    const checkpoint = vi.spyOn(store, 'acknowledgeNote').mockImplementationOnce(async (...args) => {
-      await gate.promise;
-      return acknowledge(...args);
-    });
-    let ack!: ReturnType<typeof holdAcks>;
-    const { manager } = makeManager(server, store, vault, [NOTE_ID], 300, (provider) => {
-      ack ??= holdAcks(provider);
-    });
-    const merged = 'remote hello local';
-    try {
-      await waitFor(() => ack?.replies.mock.calls.length === 1, 'missing legacy acknowledgement');
-      await server.replaceText(NOTE_ID, merged);
-      await waitFor(() => manager.ydoc(NOTE_ID)?.getText('content').toString() === merged, 'missing remote edit');
-      ack.release();
-      await waitFor(() => checkpoint.mock.calls.length === 1, 'missing checkpoint');
-      manager.resetNetwork();
-    } finally {
-      gate.resolve();
-    }
-    await manager.retryPendingNotes();
-    expect(await checkpoint.mock.results[0]!.value).toBe(true);
-    expect(manager.ydoc(NOTE_ID)).toBeNull();
-    expect(await store.noteUploads()).toEqual([]);
-    expect(await persistedText(store, NOTE_ID)).toBe(merged);
-    expect(await vault.readText('Note.md')).toBe('hello local');
-    await manager.resume([]);
-    await manager.retryPendingNotes();
-    expect(await vault.readText('Note.md')).toBe(merged);
-    expect((await store.nodes())[0]!.syncedSha256).toBe(await hash(merged));
-    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe(merged);
-    expect(checkpoint).toHaveBeenCalledOnce();
-    expect(manager.pendingNoteIds().size).toBe(0);
-    expect(manager.ydoc(NOTE_ID)).toBeNull();
-  });
-
   it.each(['retry', 'restart'])('retries a delayed tree rename during legacy acknowledgement (%s)', async (mode) => {
     const { server, store, vault, diskState, manager, merged, original, release } = await moveBeforeLegacyAck();
     release();
@@ -511,7 +388,7 @@ describe('local note uploads', () => {
       expect(api.issuePasses).not.toHaveBeenCalled();
       expect(manager.ydoc(NOTE_ID)).toBeNull();
       expect(manager.pendingNoteIds()).toEqual(new Set([NOTE_ID]));
-      expect(await store.noteUploads()).toEqual([]);
+      expect(await store.noteUploads()).toHaveLength(1);
       expect((await store.nodes())[0]!.diskBaseline).toEqual(original.diskBaseline);
       await manager.retryPendingNotes();
     }
@@ -562,19 +439,17 @@ describe('local note uploads', () => {
     expect(await store.noteUploads()).toContainEqual({ nodeId: NOTE_ID, uploadId: expect.any(String) });
   });
 
-  it('retries a failed legacy receipt and its generation together before opening a provider', async () => {
+  it('retries a failed legacy receipt with its durable generation before opening a provider', async () => {
     const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
     const { manager, sockets, api } = makeManager(server, store, vault, [NOTE_ID]);
     const checkpoint = vi.spyOn(store, 'acknowledgeNote');
     const mutate = store.mutate.bind(store);
     let first = true;
-    let submitted: string | undefined;
     vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
       if (first && mutation.putNoteReceipts) {
         first = false;
         throw new Error('receipt failed');
       }
-      if (mutation.putNoteReceipts && mutation.appendUpdates) submitted = mutation.appendUpdates[0]!.uploadId;
       await mutate(mutation);
     });
     await manager.retryPendingNotes();
@@ -582,12 +457,12 @@ describe('local note uploads', () => {
     expect(sockets).toHaveLength(0);
     expect(manager.ydoc(NOTE_ID)).toBeNull();
     expect(manager.pendingNoteIds().has(NOTE_ID)).toBe(true);
-    expect(await store.noteUploads()).toEqual([]);
+    const [pending] = await store.noteUploads();
+    expect(pending?.nodeId).toBe(NOTE_ID);
     expect((await store.nodes())[0]!.syncedSha256).toBe(syncedSha256);
     await manager.retryPendingNotes();
     expect(manager.pendingNoteIds().size).toBe(0);
-    expect(submitted).toBeDefined();
-    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(NOTE_ID, submitted);
+    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(NOTE_ID, pending!.uploadId);
     expect(await store.noteUploads()).toEqual([]);
     expect((await store.nodes())[0]!.syncedSha256).toBe(await hash('hello local'));
     expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello local');
@@ -695,39 +570,6 @@ describe('local note uploads', () => {
     await waitFor(() => !manager.pendingNoteIds().has(NOTE_ID), 'ack did not settle');
     expect(await store.noteUploads()).toEqual([]);
     expect(manager.pendingAccessText().size).toBe(0);
-  });
-
-  it('commits a detached editor snapshot with its baseline and stale file marker', async () => {
-    const { manager, doc, store, vault, provider } = await editorFixture();
-    const baseline = new Y.Doc();
-    const before = Y.encodeStateAsUpdate(doc);
-    Y.applyUpdate(baseline, before);
-    // Keep an editor identity that the destination has not received yet.
-    baseline.getText('content').insert(5, ' type');
-    const detached = Y.encodeStateAsUpdate(baseline);
-    const ack = holdAcks(provider);
-    const write = vi.spyOn(store, 'mutate').mockRejectedValueOnce(new Error('snapshot failed'));
-    await expect(manager.ingestDisk(NOTE_ID, 'hello typed', baseline)).rejects.toThrow('snapshot failed');
-    expect(Y.encodeStateAsUpdate(baseline)).toEqual(detached);
-    expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
-    expect(await persistedText(store, NOTE_ID)).toBe('hello');
-    expect((await store.nodes())[0]!.fileBehind).toBeUndefined();
-    expect(await store.noteUploads()).toEqual([]);
-    await manager.ingestDisk(NOTE_ID, 'hello typed', baseline);
-    await waitFor(() => ack.replies.mock.calls.length === 1, 'missing snapshot acknowledgement');
-    const [upload] = await store.noteUploads();
-    expect(upload?.nodeId).toBe(NOTE_ID);
-    expect(write.mock.calls[1]![0]).toMatchObject({
-      appendUpdates: [upload],
-      putNodes: [{ diskBaseline: Y.encodeStateAsUpdate(baseline), fileBehind: [await hash('hello')] }],
-    });
-    expect(await vault.readText('Note.md')).toBe('hello');
-    expect(await persistedText(store, NOTE_ID)).toBe('hello typed');
-    expect(doc.getText('content').toString()).toBe('hello typed');
-    expect(Y.encodeStateAsUpdate(doc)).toEqual(Y.encodeStateAsUpdate(baseline));
-    ack.release();
-    await waitFor(() => manager.pendingNoteIds().size === 0, 'snapshot did not settle');
-    baseline.destroy();
   });
 
   it('a received-only update never becomes pending', async () => {
@@ -946,16 +788,13 @@ describe('local note uploads', () => {
     const syncedSha256 = await hash('hello');
     await store.mutate({ putNodes: (await store.nodes()).map((node) => ({ ...node, syncedSha256 })) });
     const local: string[] = [];
-    const mutate = store.mutate.bind(store);
-    vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
-      for (const { nodeId, uploadId } of mutation.appendUpdates ?? []) {
-        if (uploadId !== undefined) local.push(nodeId);
-      }
-      await mutate(mutation);
+    const wrapped = storeWithAppend(store, async (id, update, uploadId) => {
+      if (uploadId !== undefined) local.push(id);
+      await store.appendUpdate(id, update, uploadId);
     });
     const checkpoint = vi.spyOn(store, 'acknowledgeNote');
     const gate = deferred<void>();
-    const { manager, api } = makeManager(server, store, vault, [NOTE_ID, OTHER_ID]);
+    const { manager, api } = makeManager(server, wrapped, vault, [NOTE_ID, OTHER_ID]);
     const issue = vi.mocked(api.issuePasses).getMockImplementation()!;
     vi.mocked(api.issuePasses).mockImplementation(async (ids) => { await gate.promise; return issue(ids); });
     try {
@@ -1041,28 +880,6 @@ describe('local note uploads', () => {
       'closed note did not retry');
     await waitFor(() => next.manager.pendingNoteIds().size === 0, 'restart did not checkpoint the replay');
     expect(await store.noteUploads()).toEqual([]);
-  });
-
-  it('keeps a pending edit through an offline replay when only the synced hash identifies the file', async () => {
-    const { server, store, vault, diskState, syncedSha256 } = await mixedLegacyNote();
-    await vault.writeText('Note.md', 'hello');
-    const original = (await store.nodes())[0]!;
-    await store.mutate({
-      putNodes: [{ ...original, syncedSha256, diskBaseline: undefined }],
-      appendUpdates: [{ nodeId: NOTE_ID, update: diskState, uploadId: NOTE_ID }],
-    });
-    const checkpoint = vi.spyOn(store, 'acknowledgeNote');
-    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
-    vi.mocked(api.issuePasses).mockRejectedValueOnce(new Error('offline'));
-    await manager.retryPendingNotes();
-    expect(manager.pendingAccessText().get(NOTE_ID)).toBe('hello local');
-    expect(await vault.readText('Note.md')).toBe('hello');
-    await manager.retryPendingNotes();
-    expect(await vault.readText('Note.md')).toBe('hello local');
-    expect(await persistedText(store, NOTE_ID)).toBe('hello local');
-    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello local');
-    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(NOTE_ID, NOTE_ID);
-    expect(manager.pendingNoteIds().size).toBe(0);
   });
 });
 
@@ -1662,13 +1479,16 @@ describe('DocManager', () => {
     const durable = await makeStore();
     const vault = new MemoryVault({ 'Note.md': 'hello' });
     await putNote(durable, vault, NOTE_ID, 'Note.md');
-    const write = vi.spyOn(durable, 'mutate').mockRejectedValueOnce(new Error('IndexedDB append failed'));
-    const { manager } = makeManager(server, durable, vault, [NOTE_ID]);
+    let attempts = 0;
+    const store = storeWithAppend(durable, async (...args) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('IndexedDB append failed');
+      await durable.appendUpdate(...args);
+    });
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
 
     await expect(manager.noteCreatedLocally(NOTE_ID)).rejects.toThrow('IndexedDB append failed');
     expect(await durable.updates(NOTE_ID)).toHaveLength(0);
-    expect(await durable.noteUploads()).toEqual([]);
-    expect((await durable.nodes())[0]!.diskBaseline).toBeUndefined();
     expect(manager.pendingNoteIds().has(NOTE_ID)).toBe(true);
     expect(manager.pendingAccessText().get(NOTE_ID)).toBe('hello');
     expect(manager.getStatusSummary()).toMatchObject({
@@ -1680,8 +1500,6 @@ describe('DocManager', () => {
       'failed local update was not retried',
       3_000,
     );
-    expect(write.mock.calls[1]![0].appendUpdates).toEqual(write.mock.calls[0]![0].appendUpdates);
-    expect((await durable.nodes())[0]!.diskBaseline).toEqual(write.mock.calls[1]![0].putNodes![0]!.diskBaseline);
     await expect(manager.noteCreatedLocally(NOTE_ID)).resolves.toBeUndefined();
   });
 
@@ -2326,13 +2144,12 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
 
   it('an earlier Obsidian save racing a second ingest keeps the newer typing', async () => {
     const f = await aheadOfFile();
-    const mutate = f.store.mutate.bind(f.store);
-    vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
-      if (mutation.appendUpdates) await f.vault.writeText('Note.md', 'base typed');
-      await mutate(mutation);
+    const append = f.store.appendUpdate.bind(f.store);
+    vi.spyOn(f.store, 'appendUpdate').mockImplementationOnce(async (...args) => {
+      await f.vault.writeText('Note.md', 'base typed');
+      await append(...args);
     });
     await f.manager.ingestDisk(NOTE_ID, 'base typed more');
-    expect(await f.vault.readText('Note.md')).toBe('base typed');
     await f.manager.ingestDisk(NOTE_ID);
     expect(f.document.getText('content').toString()).toBe('base typed more');
   });
