@@ -78,7 +78,7 @@ interface DocSocketRecord {
   socket: WebSocket;
   openedAt: number;
   closedAt?: number;
-  /** Per-document close signals (Hocuspocus CLOSE or the relay's akashic-close) by document name. */
+  /** Per-document close signals (Hocuspocus CLOSE or the relay's akashic-close) by node id. */
   documentClosedAt: Map<string, number[]>;
 }
 
@@ -711,14 +711,14 @@ function observedSocket(record: FeedSocketRecord): WebSocketLike {
   return observed;
 }
 
-/** Hocuspocus frames start with the document name and the message type; 7 is CLOSE, 5 a stateless message. */
+/** Hocuspocus frames start with nodeId or nodeId\0sessionId, then the message type (7 CLOSE, 5 stateless). */
 function recordDocumentClose(record: DocSocketRecord, bytes: Uint8Array, at: number): void {
   try {
     const reader = { bytes, offset: 0 };
-    const name = readVarString(reader);
+    const nodeId = readVarString(reader).split('\0', 1)[0]!;
     const type = readVarUint(reader);
     const closing = type === 7 || (type === 5 && readVarString(reader).includes('"akashic-close"'));
-    if (closing) record.documentClosedAt.set(name, [...record.documentClosedAt.get(name) ?? [], at]);
+    if (closing) record.documentClosedAt.set(nodeId, [...record.documentClosedAt.get(nodeId) ?? [], at]);
   } catch {
     // Frames this decoder does not understand are not close signals.
   }
