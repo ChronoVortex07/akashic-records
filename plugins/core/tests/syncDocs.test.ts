@@ -3,47 +3,23 @@ import {
   HocuspocusProviderWebsocket,
   type HocuspocusProviderConfiguration,
 } from '@hocuspocus/provider';
-import { startTestServer, type TestServer } from '@akashic-records/sync-server/testing';
-import { IDBFactory } from 'fake-indexeddb';
+import type { TestServer } from '@akashic-records/sync-server/testing';
 import * as Y from 'yjs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { CheckAccess } from '../src/sync/access';
-import { DocManager, type DocManagerDeps } from '../src/sync/docs';
 import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
 import { PassCache, type PassApi } from '../src/sync/passes';
 import { sha256Bytes } from '../src/sync/hash';
-import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
+import type { LocalStore } from '../src/sync/store';
 import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
-
-const NOTE_ID = '10101010101010101010101010101010';
-const OTHER_ID = '20202020202020202020202020202020';
-
-interface ManagerFixture {
-  manager: DocManager;
-  sockets: HocuspocusProviderWebsocket[];
-  api: PassApi;
-}
-
-const runningServers: TestServer[] = [];
-const runningSockets: HocuspocusProviderWebsocket[] = [];
-const attached: Array<{ manager: DocManager; nodeIds: string[] }> = [];
-let databaseSequence = 0;
-
-afterEach(async () => {
-  for (const entry of attached.splice(0)) {
-    for (const nodeId of entry.nodeIds) entry.manager.detach(nodeId);
-    await entry.manager.dispose();
-  }
-  for (const socket of runningSockets.splice(0)) socket.destroy();
-  for (const server of runningServers.splice(0)) await server.stop();
-  vi.restoreAllMocks();
-});
+import {
+  delay, encodedText, hash, makeManager, makeStore, mixedLegacyNote, NOTE_ID, OTHER_ID, persistedText,
+  putNote, runningSockets, serverWith, waitFor,
+} from './syncDocsFixtures';
 
 describe('local note uploads', () => {
-  const hash = (text: string) => sha256Bytes(new TextEncoder().encode(text));
-
   async function editorFixture() {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();
@@ -117,25 +93,6 @@ describe('local note uploads', () => {
     expect(await store.noteUploads()).toHaveLength(1);
   });
 
-  async function mixedLegacyNote() {
-    const server = await serverWith([[NOTE_ID, 'hello']]);
-    const store = await makeStore();
-    const vault = new MemoryVault({ 'Note.md': 'hello local' });
-    await putNote(store, vault, NOTE_ID, 'Note.md');
-    const base = server.kapi.documents.get(NOTE_ID)!;
-    const syncedSha256 = await hash('hello');
-    await store.mutate({ putNodes: [{ ...(await store.nodes())[0]!, syncedSha256, diskBaseline: base }] });
-    const mixed = new Y.Doc();
-    Y.applyUpdate(mixed, base);
-    const before = Y.encodeStateVector(mixed);
-    mixed.getText('content').insert(5, ' local');
-    await store.appendUpdate(NOTE_ID, base);
-    await store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(mixed, before));
-    const diskState = Y.encodeStateAsUpdate(mixed);
-    mixed.destroy();
-    return { server, store, vault, syncedSha256, diskState };
-  }
-
   it('keeps a disk difference matching a mixed legacy log pending until relay acknowledgement', async () => {
     const { server, store, vault, diskState } = await mixedLegacyNote();
     const gate = deferred<void>();
@@ -201,7 +158,7 @@ describe('local note uploads', () => {
 
   it('keeps the disk change visible if the legacy generation cannot be persisted', async () => {
     const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
-    const append = vi.spyOn(store, 'appendUpdate').mockRejectedValue(new Error('store unavailable'));
+    const append = vi.spyOn(store, 'mutate').mockRejectedValue(new Error('store unavailable'));
     const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
     await manager.retryPendingNotes();
     expect(manager.pendingNoteIds()).toEqual(new Set([NOTE_ID]));
@@ -388,7 +345,7 @@ describe('local note uploads', () => {
       expect(api.issuePasses).not.toHaveBeenCalled();
       expect(manager.ydoc(NOTE_ID)).toBeNull();
       expect(manager.pendingNoteIds()).toEqual(new Set([NOTE_ID]));
-      expect(await store.noteUploads()).toHaveLength(1);
+      expect(await store.noteUploads()).toEqual([]);
       expect((await store.nodes())[0]!.diskBaseline).toEqual(original.diskBaseline);
       await manager.retryPendingNotes();
     }
@@ -439,15 +396,17 @@ describe('local note uploads', () => {
     expect(await store.noteUploads()).toContainEqual({ nodeId: NOTE_ID, uploadId: expect.any(String) });
   });
 
-  it('retries a failed legacy receipt with its durable generation before opening a provider', async () => {
+  it('retries a failed legacy receipt and its generation together before opening a provider', async () => {
     const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
     const { manager, sockets, api } = makeManager(server, store, vault, [NOTE_ID]);
     const checkpoint = vi.spyOn(store, 'acknowledgeNote');
     const mutate = store.mutate.bind(store);
-    let first = true;
+    let submitted: string | undefined;
     vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
-      if (first && mutation.putNoteReceipts) {
-        first = false;
+      if (mutation.putNoteReceipts && mutation.appendUpdates) {
+        const first = submitted === undefined;
+        submitted = mutation.appendUpdates[0]!.uploadId;
+        if (!first) return mutate(mutation);
         throw new Error('receipt failed');
       }
       await mutate(mutation);
@@ -457,12 +416,12 @@ describe('local note uploads', () => {
     expect(sockets).toHaveLength(0);
     expect(manager.ydoc(NOTE_ID)).toBeNull();
     expect(manager.pendingNoteIds().has(NOTE_ID)).toBe(true);
-    const [pending] = await store.noteUploads();
-    expect(pending?.nodeId).toBe(NOTE_ID);
+    expect(submitted).toBeDefined();
+    expect(await store.noteUploads()).toEqual([]);
     expect((await store.nodes())[0]!.syncedSha256).toBe(syncedSha256);
     await manager.retryPendingNotes();
     expect(manager.pendingNoteIds().size).toBe(0);
-    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(NOTE_ID, pending!.uploadId);
+    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(NOTE_ID, submitted);
     expect(await store.noteUploads()).toEqual([]);
     expect((await store.nodes())[0]!.syncedSha256).toBe(await hash('hello local'));
     expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello local');
@@ -787,14 +746,10 @@ describe('local note uploads', () => {
     await putNote(store, vault, OTHER_ID, 'Other.md');
     const syncedSha256 = await hash('hello');
     await store.mutate({ putNodes: (await store.nodes()).map((node) => ({ ...node, syncedSha256 })) });
-    const local: string[] = [];
-    const wrapped = storeWithAppend(store, async (id, update, uploadId) => {
-      if (uploadId !== undefined) local.push(id);
-      await store.appendUpdate(id, update, uploadId);
-    });
+    const transactions = vi.spyOn(store, 'mutate');
     const checkpoint = vi.spyOn(store, 'acknowledgeNote');
     const gate = deferred<void>();
-    const { manager, api } = makeManager(server, wrapped, vault, [NOTE_ID, OTHER_ID]);
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID, OTHER_ID]);
     const issue = vi.mocked(api.issuePasses).getMockImplementation()!;
     vi.mocked(api.issuePasses).mockImplementation(async (ids) => { await gate.promise; return issue(ids); });
     try {
@@ -805,7 +760,8 @@ describe('local note uploads', () => {
       gate.resolve();
     }
     await waitFor(() => manager.pendingNoteIds().size === 0, 'offline edits did not settle');
-    expect(local.sort()).toEqual([NOTE_ID, OTHER_ID]);
+    const local = transactions.mock.calls.flatMap(([mutation]) => mutation.appendUpdates ?? []);
+    expect(local.filter((entry) => entry.uploadId).map((entry) => entry.nodeId).sort()).toEqual([NOTE_ID, OTHER_ID]);
     expect(checkpoint).toHaveBeenCalledTimes(2);
     expect(await persistedText(store, NOTE_ID)).toBe('other');
     expect(await persistedText(store, OTHER_ID)).toBe('other');
@@ -2330,113 +2286,6 @@ describe('PassCache', () => {
   });
 });
 
-async function serverWith(entries: ReadonlyArray<readonly [string, string]>): Promise<TestServer> {
-  const server = await startTestServer();
-  runningServers.push(server);
-  for (const [nodeId, text] of entries) server.kapi.documents.set(nodeId, encodedText(text));
-  return server;
-}
-
-async function makeStore(): Promise<LocalStore> {
-  return openLocalStore(`sync-docs-${databaseSequence++}`, new IDBFactory());
-}
-
-async function putNote(
-  store: LocalStore,
-  vault: MemoryVault,
-  id: string,
-  path: string,
-): Promise<void> {
-  const stats = await vault.stat(path);
-  if (stats === null) throw new Error(`missing fixture note ${path}`);
-  const node: LocalNode = {
-    id,
-    parentId: null,
-    name: path,
-    kind: 'note',
-    revision: 1,
-    path,
-    syncedSha256: null,
-    mtime: stats.mtime,
-    size: stats.size,
-  };
-  await store.mutate({ putNodes: [node] });
-}
-
-function makeManager(
-  server: TestServer,
-  store: LocalStore,
-  adapter: MemoryVault,
-  nodeIds: string[],
-  lifetimeSeconds = 300,
-  onProviderAttached?: (provider: HocuspocusProvider) => void,
-  roleGate?: RoleGate,
-  checkAccess?: CheckAccess,
-  sharedSocket?: HocuspocusProviderWebsocket,
-  onStatusChange?: () => void,
-  retryScheduler?: DocManagerDeps['retryScheduler'],
-): ManagerFixture {
-  const sockets: HocuspocusProviderWebsocket[] = [];
-  const api: PassApi = {
-    issuePasses: vi.fn(async (requested: string[]) => {
-      const now = Math.floor(Date.now() / 1_000);
-      return {
-        passes: requested.map((nodeId) => ({
-          node_id: nodeId,
-          pass: server.keys.mintPass({
-            sub: 'b'.repeat(32),
-            sid: 'c'.repeat(32),
-            doc: nodeId,
-            mode: 'edit',
-            iat: now,
-            exp: now + lifetimeSeconds,
-          }),
-          mode: 'edit' as const,
-          expires_in: lifetimeSeconds,
-        })),
-      };
-    }),
-  };
-  const manager = new DocManager({
-    onStatusChange,
-    ...(checkAccess === undefined ? {} : { checkAccess }),
-    ...(roleGate === undefined ? {} : { roleGate }),
-    api,
-    store,
-    adapter: roleGate?.adapter ?? adapter,
-    syncUrl: server.url,
-    ...(sharedSocket === undefined ? {} : { socket: () => sharedSocket }),
-    createSocket: (url) => {
-      const socket = new HocuspocusProviderWebsocket({
-        url,
-        WebSocketPolyfill: WebSocket,
-        delay: 10,
-        minDelay: 10,
-        maxDelay: 20,
-        jitter: false,
-        maxAttempts: 3,
-      });
-      if (onProviderAttached !== undefined) {
-        const attachProvider = socket.attach.bind(socket);
-        socket.attach = (provider) => {
-          onProviderAttached(provider);
-          attachProvider(provider);
-        };
-      }
-      sockets.push(socket);
-      runningSockets.push(socket);
-      return socket;
-    },
-    now: () => Date.now() / 1_000,
-    retryScheduler: retryScheduler ?? {
-      set: (callback, delayMs) => setTimeout(callback, delayMs),
-      clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
-    },
-  });
-  attached.push({ manager, nodeIds });
-  return { manager, sockets, api };
-}
-
 /** A long-lived document socket (as the engine shares one) whose inbound frames arrive after a network delay, in order. */
 function latencySocket(url: string, latencyMs: number): HocuspocusProviderWebsocket {
   class LatencyWebSocket extends WebSocket {
@@ -2572,36 +2421,4 @@ function storeWithOverrides(
     deleteDoc: (nodeId) => store.deleteDoc(nodeId),
     clear: () => store.clear(),
   };
-}
-
-function encodedText(text: string): Uint8Array {
-  const document = new Y.Doc();
-  if (text !== '') document.getText('content').insert(0, text);
-  const state = Y.encodeStateAsUpdate(document);
-  document.destroy();
-  return state;
-}
-
-async function persistedText(store: LocalStore, nodeId: string): Promise<string> {
-  const document = new Y.Doc();
-  for (const update of await store.updates(nodeId)) Y.applyUpdate(document, update);
-  const text = document.getText('content').toString();
-  document.destroy();
-  return text;
-}
-
-async function waitFor(
-  check: () => boolean | Promise<boolean>,
-  message: string,
-  timeout = 4_000,
-): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!await check()) {
-    if (Date.now() >= deadline) throw new Error(message);
-    await delay(10);
-  }
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

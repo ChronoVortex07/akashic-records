@@ -26,6 +26,10 @@ export class NoteWork {
   upload?: { uploadId: string; closedText?: string };
   disk?: { text: string; snapshot: boolean };
   inventoryError?: Error;
+  /** A pending download owns the empty file until its first successful save. */
+  placeholder = false;
+  /** The file write completed. Keep its exact identities through receipt failures and unloads. */
+  written?: { output: string; state: Uint8Array };
   reconcileDisk = false;
   exchange = false;
   checkpoint?: Promise<void>;
@@ -37,7 +41,7 @@ export class NoteWork {
   constructor(readonly id: string) {}
 
   get needsReplay(): boolean {
-    return !this.live && (!!this.upload || this.exchange);
+    return !this.live && (!!this.upload || this.exchange || this.placeholder && this.reconcileDisk);
   }
 
   get needsRetry(): boolean {

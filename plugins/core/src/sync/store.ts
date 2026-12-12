@@ -213,13 +213,15 @@ export interface TreeMutation {
   appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array; uploadId?: string }>;
   /** TreeSync-owned fields; the stored DocManager-owned disk baseline is preserved atomically. */
   putTreeNodes?: readonly LocalNode[];
-  /** Record a note baseline on the current row, even if its path changed during acknowledgement. */
+  /** Patch document-owned fields on the current row. Only a completed save
+   * supplies a hash and file stats. A new disk baseline consumes handover. */
   putNoteReceipts?: ReadonlyArray<{
     nodeId: string;
-    syncedSha256: string;
-    diskBaseline: Uint8Array;
-    noteUploadsTracked: true | undefined;
-    fileBehind: string[] | undefined;
+    syncedSha256?: string;
+    diskBaseline?: Uint8Array;
+    handoverBaseline?: Uint8Array;
+    noteUploadsTracked?: true;
+    fileBehind?: string[];
     file?: Pick<LocalNode, 'path' | 'revision' | 'mtime' | 'size'>;
   }>;
   /** Drop a node's file-behind marker on the stored record, only while it still holds `expected`. */
@@ -737,7 +739,8 @@ class IndexedDbLocalStore implements LocalStore {
       currentRequest.onsuccess = () => {
         const current: unknown = currentRequest.result;
         if (!isLocalNode(current) || current.kind !== 'note') return;
-        const next = { ...current, ...receipt, handoverBaseline: undefined };
+        const next = { ...current, ...receipt };
+        if (receipt.diskBaseline !== undefined) delete next.handoverBaseline;
         if (file && file.path === current.path && file.revision === current.revision) {
           next.mtime = file.mtime;
           next.size = file.size;
