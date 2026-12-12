@@ -404,6 +404,17 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      into `.claude/spool/beta3/`. Then: fresh full-diff astra review until clean → gate → merge/push → CI → `scripts/release.sh
      --beta 0.7.0-beta.3` → owner resumes N1–N10 (account 2 holds `templates` as editor with nothing on disk; beta.3
      startup should start it — verify a tree GET for ec933f2f in the API log).
+     **beta.3 review rounds (astra GPT-6.3, reviews in `.claude/spool/beta3/astra-review-b3*.out`):** linked files did not
+     converge with the silent mode (P1s 3→1→3→4) → owner ruling: PROMPT-ONLY in beta.3. Rounds 5–7 then mined the
+     pre-existing sharing surface. **BETA.4 BACKLOG (pre-existing in 0.7.0-beta.2 unless noted):** (1) SERVER-SIDE grant
+     precondition — split/invite/companion grants carry the expected node id + content version (and path), the server
+     refuses a mismatch; closes the client→server file-swap window and r7 #1 (queued rename binds a replacement note to the
+     old id during bulk changes); then bring back **Always** + "Share linked files automatically" with PER-ACCOUNT consent
+     and a verified metadata baseline; (2) r7 #3 account-feed pagination can cross an account switch (bind AccountSync /
+     account-scoped API instances to their generation, invalidate synchronously in setSyncState); (3) r7 P3s #6–#10
+     (fail-safe lost/duplicate prompts: source rename, resolution gap, duplicate prompt after commit, metadata during a
+     plugin write, direct-file dialog after a completed replacement); (4) S-R1 per-node startup isolation; (5) make
+     MemoryVault strict for missing directories (it hid the accepted-folder ENOENT); (6) H1-F1 server fix.
      Then: merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
      delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
