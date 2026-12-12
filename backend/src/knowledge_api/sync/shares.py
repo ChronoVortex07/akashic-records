@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -54,6 +54,23 @@ def _inherited_role(conn: sqlite3.Connection, vault_id: str, user_id: str) -> Va
     if row is None or row["parent_root_id"] is None:
         return None
     return policy.vault_role(conn, user_id, row["parent_root_id"])
+
+
+def _still_inherits(conn: sqlite3.Connection, vault_id: str, lead: sqlite3.Row) -> bool:
+    if _inherited_role(conn, vault_id, lead["user_id"]) is None:
+        return False
+    # The parent chain is visible, but the ending share may itself supply
+    # that access. Check for another grant without changing the snapshot.
+    ancestors = [row["id"] for row in policy.root_chain(conn, vault_id)[1:]]
+    if lead["vault_id"] not in ancestors:
+        return True
+    placeholders = ", ".join("?" for _ in ancestors)
+    return conn.execute(
+        f"""SELECT 1 FROM vault_shares
+            WHERE user_id = ? AND status = 'active' AND id <> ?
+              AND vault_id IN ({placeholders}) LIMIT 1""",
+        (lead["user_id"], lead["id"], *ancestors),
+    ).fetchone() is not None
 
 
 def _role_inherited() -> ApiError:
@@ -171,8 +188,9 @@ class ShareService:
     @staticmethod
     def _uncovered_companions(
         conn: sqlite3.Connection, lead_share_id: str,
+        *, ending_share_ids: Collection[str] = (),
     ) -> list[sqlite3.Row]:
-        """List direct companion grants losing their last supplier if this share ends."""
+        """List direct grants losing their last supplier, excluding shares already set to end."""
         candidates = conn.execute(
             """SELECT member.*
                FROM vault_shares AS lead
@@ -187,7 +205,7 @@ class ShareService:
         uncovered = []
         for member in candidates:
             others = conn.execute(
-                """SELECT s.vault_id FROM companion_coverage AS c
+                """SELECT s.id, s.vault_id FROM companion_coverage AS c
                    JOIN vault_shares AS s ON s.id = c.lead_share_id
                    WHERE c.companion_root_id = ? AND s.id <> ?
                      AND s.user_id = ? AND s.status = 'active'""",
@@ -197,6 +215,7 @@ class ShareService:
             if not any(
                 policy.vault_role(conn, member["user_id"], other["vault_id"]) is not None
                 for other in others
+                if other["id"] not in ending_share_ids
             ):
                 uncovered.append(member)
         return uncovered
@@ -675,6 +694,23 @@ class ShareService:
         self._account_events.publish_many(notifications)
         return result
 
+    @staticmethod
+    def _ending_rows(conn: sqlite3.Connection, lead: sqlite3.Row) -> list[sqlite3.Row]:
+        # A companion can itself supply another file. Follow each ending share's
+        # direct edges once, while every share still has its original status.
+        ending = {lead["id"]: lead}
+        pending = [lead["id"]]
+        while pending:
+            members = ShareService._uncovered_companions(
+                conn, pending.pop(), ending_share_ids=ending.keys(),
+            )
+            for member in members:
+                if member["id"] in ending or _still_inherits(conn, member["vault_id"], lead):
+                    continue
+                ending[member["id"]] = member
+                pending.append(member["id"])
+        return list(ending.values())
+
     def _end_membership(self, actor_id: str, session_id: str, vault_id: str,
                         user_id: str, status: Literal["removed", "left"]) -> None:
         now = format_utc(self._clock.now())
@@ -687,11 +723,17 @@ class ShareService:
                 if _inherited_role(conn, vault_id, user_id) is not None:
                     raise _role_inherited()
                 raise NotVisible()
-            before = capture_access(conn, [vault_id])
-            conn.execute("UPDATE vault_shares SET status = ?, updated_at = ? WHERE id = ?", (status, now, row["id"]))
-            self._audit_change(conn, status, actor_id, session_id, row)
+            rows = self._ending_rows(conn, row)
+            root_ids = [member["vault_id"] for member in rows]
+            before = capture_access(conn, root_ids)
+            for member in rows:
+                conn.execute(
+                    "UPDATE vault_shares SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, now, member["id"]),
+                )
+                self._audit_change(conn, status, actor_id, session_id, member)
             notifications = apply_access_change(
-                conn, before, capture_access(conn, [vault_id]), now, self._account_events,
+                conn, before, capture_access(conn, root_ids), now, self._account_events,
             )
         self._account_events.publish_many(notifications)
 

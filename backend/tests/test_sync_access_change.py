@@ -123,6 +123,56 @@ def test_removal_from_the_parent_keeps_a_direct_nested_grant(access_case, operat
     assert case.events(OWNER) == []
 
 
+@pytest.mark.parametrize("other_grant", [None, ROOT, DEEP], ids=["none", "above", "below"])
+def test_companion_inheritance_excludes_the_ending_grant(access_case, monkeypatch, other_grant):
+    import knowledge_api.sync.shares as shares_module
+    from knowledge_api.sync.access_change import apply_access_change, capture_access
+
+    case = access_case
+    image = "13" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=image, name="Image.png", kind="file")
+    with case.db.connect() as conn:
+        conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (DEEP, image))
+    if other_grant:
+        make_share(case.db, other_grant, MEMBER, "viewer")
+    case.shares.invite(OWNER, SESSION, NESTED, "member@example.com", "editor", [image])
+    invitation, = case.shares.my_invitations(MEMBER)
+    case.shares.accept(MEMBER, SESSION, invitation.id)
+    cursor = case.feed.page(MEMBER, 0).cursor
+    kick_count = len(case.kicks())
+    captures = []
+    changes = []
+
+    def capture(conn, root_ids):
+        captures.append(tuple(root_ids))
+        return capture_access(conn, captures[-1])
+
+    def apply(conn, before, after, now, account_events):
+        changes.append((before, after))
+        return apply_access_change(conn, before, after, now, account_events)
+
+    monkeypatch.setattr(shares_module, "capture_access", capture)
+    monkeypatch.setattr(shares_module, "apply_access_change", apply)
+    case.shares.remove(OWNER, SESSION, NESTED, MEMBER)
+
+    # The nested image also appears through descendant expansion. Diff its final role only once.
+    affected = (NESTED,) if other_grant else (NESTED, image)
+    assert captures == [affected, affected]
+    assert len(changes) == 1
+    with case.db.connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM vault_shares WHERE vault_id = ? AND user_id = ?", (image, MEMBER),
+        ).fetchone()[0] == ("active" if other_grant else "removed")
+    expected = [
+        ("root.updated" if other_grant == ROOT else "root.removed", NESTED),
+        ("root.updated" if other_grant else "root.removed", DEEP),
+    ]
+    if not other_grant:
+        expected.append(("root.removed", image))
+    assert [(e.kind, e.root_id) for e in case.feed.page(MEMBER, cursor).events] == expected
+    assert case.kicks()[kick_count:] == [("user_root", f"{MEMBER}:{root}") for _, root in expected]
+
+
 def test_trash_of_parent_removes_nested_for_everyone_and_restore_readds_them(access_case):
     case = access_case
     make_share(case.db, ROOT, MEMBER, "editor")

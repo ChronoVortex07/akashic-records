@@ -505,6 +505,130 @@ def test_accept_answers_the_group_atomically(invitation_group_case, monkeypatch)
     assert roots[IMAGE].parent is None
 
 
+@pytest.mark.parametrize("status", ["removed", "left"])
+def test_ending_a_note_ends_its_group_companions_atomically(invitation_group_case, status):
+    case = invitation_group_case
+    case.invite()
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+    share_ids = [row[0] for row in case.rows("SELECT id FROM vault_shares WHERE user_id=?", (ANA,))]
+    cursor = case.feed.page(ANA, 0).cursor
+    (audit_seq,), = case.rows("SELECT max(seq) FROM audit_events")
+    (kick_id,), = case.rows("SELECT coalesce(max(id), 0) FROM kick_outbox")
+    published = len(case.notifier.account)
+
+    if status == "removed":
+        case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    else:
+        case.shares.leave(ANA, SESSION, LEAD)
+
+    assert case.rows(
+        "SELECT vault_id, status FROM vault_shares WHERE user_id=? ORDER BY vault_id", (ANA,)
+    ) == sorted([(LEAD, status), (IMAGE, status), (ATTACHMENT, status)])
+    audited_share_ids = [row[0] for row in case.rows(
+        """SELECT target_id FROM audit_events WHERE seq > ? AND action = ?
+           AND actor_user_id = ? AND device_session_id = ? ORDER BY seq""",
+        (audit_seq, f"share.{status}", OWNER if status == "removed" else ANA, SESSION),
+    )]
+    kicked_targets = [row[0] for row in case.rows(
+        "SELECT target_id FROM kick_outbox WHERE id > ? AND kind = 'user_root'", (kick_id,),
+    )]
+    events = case.feed.page(ANA, cursor).events
+    removed_root_ids = [event.root_id for event in events if event.kind == "root.removed"]
+    assert sorted(audited_share_ids) == sorted(share_ids)
+    assert sorted(kicked_targets) == sorted(f"{ANA}:{root}" for root in (LEAD, IMAGE, ATTACHMENT))
+    assert sorted(removed_root_ids) == sorted([LEAD, IMAGE, ATTACHMENT])
+    assert case.roots.list_roots(ANA, 7) == []
+    assert case.notifier.account[published:] == [(ANA, event.seq) for event in events]
+
+
+def test_removing_an_image_does_not_remove_its_lead_or_siblings(invitation_group_case):
+    case = invitation_group_case
+    case.invite()
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+    cursor = case.feed.page(ANA, 0).cursor
+
+    case.shares.remove(OWNER, SESSION, IMAGE, ANA)
+
+    assert case.rows(
+        "SELECT vault_id, status FROM vault_shares WHERE user_id=? ORDER BY vault_id", (ANA,)
+    ) == [(LEAD, "active"), (IMAGE, "removed"), (ATTACHMENT, "active")]
+    assert [(e.kind, e.root_id) for e in case.feed.page(ANA, cursor).events] == [
+        ("root.removed", IMAGE),
+    ]
+    assert case.rows("SELECT target_id FROM kick_outbox") == [(f"{ANA}:{IMAGE}",)]
+
+
+def test_ending_a_note_preserves_companions_covered_by_a_separate_folder(invitation_group_case):
+    case = invitation_group_case
+    with case.database.connect() as conn:
+        conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (OUTER, IMAGE))
+    make_share(case.database, OUTER, ANA, "viewer")
+    make_share(case.database, LEAD, ANA, "editor")
+    case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE, ATTACHMENT])
+    cursor = case.feed.page(ANA, 0).cursor
+
+    case.shares.leave(ANA, SESSION, LEAD)
+
+    assert case.rows(
+        "SELECT vault_id, status FROM vault_shares WHERE user_id=? ORDER BY vault_id", (ANA,)
+    ) == [(OUTER, "active"), (LEAD, "left"), (IMAGE, "active"), (ATTACHMENT, "left")]
+    assert [(e.kind, e.root_id) for e in case.feed.page(ANA, cursor).events] == [
+        ("root.updated", LEAD), ("root.removed", ATTACHMENT),
+    ]
+
+
+@pytest.mark.parametrize("also_from_lead", [False, True])
+def test_an_ending_companion_cannot_keep_its_own_attachment_active(invitation_group_case, also_from_lead):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE, ATTACHMENT] if also_from_lead else [IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    cursor = case.feed.page(ANA, 0).cursor
+
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+
+    assert case.roots.list_roots(ANA, 7) == []
+    assert [(e.kind, e.root_id) for e in case.feed.page(ANA, cursor).events] == [
+        ("root.removed", root) for root in (LEAD, IMAGE, ATTACHMENT)
+    ]
+    assert case.rows("SELECT count(*) FROM audit_events WHERE action = 'share.removed'") == [(3,)]
+
+
+def test_companion_audit_failure_rolls_back_the_whole_group(invitation_group_case, monkeypatch):
+    case = invitation_group_case
+    case.invite()
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+
+    def snapshot():
+        return {
+            table: case.rows(f"SELECT * FROM {table} ORDER BY rowid")
+            for table in (
+                "vault_shares", "audit_events", "kick_outbox", "account_feed_events", "account_feed_state",
+            )
+        }
+
+    before, published = snapshot(), list(case.notifier.account)
+    real_audit_change = case.shares._audit_change
+    audited = []
+
+    def fail_on_second(conn, action, actor_id, session_id, share):
+        real_audit_change(conn, action, actor_id, session_id, share)
+        audited.append(share["vault_id"])
+        if len(audited) == 2:
+            raise RuntimeError("injected companion audit failure")
+
+    monkeypatch.setattr(case.shares, "_audit_change", fail_on_second)
+    with pytest.raises(RuntimeError, match="injected companion audit failure"):
+        case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert audited == [LEAD, IMAGE]
+    assert snapshot() == before
+    assert case.notifier.account == published
+
+
 @pytest.mark.parametrize("answer", ["accept", "decline"])
 def test_answer_includes_a_trashed_companion_and_restores_it_answered(split_case, answer):
     c = split_case
@@ -637,6 +761,12 @@ def test_accept_collision_retains_the_effective_lead_id(invitation_group_case, g
     if grouped:
         assert case.uncovered(other.id) == []
 
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.rows(
+        "SELECT status FROM vault_shares WHERE user_id = ? AND vault_id = ?", (ANA, IMAGE),
+    ) == [("removed",)]
+    assert case.rows("SELECT status FROM vault_shares WHERE id = ?", (independent_id,)) == [("active",)]
+
 
 def test_accepting_a_standalone_file_keeps_it_independent_when_the_note_is_removed(
     invitation_group_case,
@@ -690,6 +820,10 @@ def test_accepting_a_standalone_file_preserves_its_existing_companion(invitation
     ]
     assert case.uncovered(survivor) == [ATTACHMENT]
     assert case.uncovered(note.id) == []
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert {root.id for root in case.roots.list_roots(ANA, 7)} == {IMAGE, ATTACHMENT}
+    case.shares.remove(OWNER, SESSION, IMAGE, ANA)
+    assert case.roots.list_roots(ANA, 7) == []
 
 
 def test_accepting_a_colliding_companion_does_not_make_it_independent(invitation_group_case):
@@ -707,6 +841,8 @@ def test_accepting_a_colliding_companion_does_not_make_it_independent(invitation
     assert case.uncovered(other) == []
     case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
     assert case.uncovered(invitation.id) == [IMAGE]
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roots.list_roots(ANA, 7) == []
 
 
 @pytest.mark.parametrize("first", [LEAD, IMAGE], ids=["lead-first", "member-first"])
@@ -870,6 +1006,104 @@ def test_same_recipient_second_lead_records_coverage_when_the_image_is_already_h
     assert case.uncovered(second_id) == []
     case.shares.remove(OWNER, SESSION, LEAD, ANA)
     assert case.uncovered(second_id) == [IMAGE]
+
+
+@pytest.mark.parametrize("original_first", [True, False])
+def test_second_note_keeps_the_image_until_the_last_covering_grant_ends(
+    invitation_group_case, original_first,
+):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+    second = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
+    case.shares.invite(OWNER, SESSION, second, "ana@example.com", "editor", [IMAGE])
+    other, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, other.id)
+    first, last = (LEAD, second) if original_first else (second, LEAD)
+    (image_share,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (IMAGE,))
+    cursor = case.feed.page(ANA, 0).cursor
+
+    def image_changes():
+        kicks = case.rows("SELECT id FROM kick_outbox WHERE target_id = ?", (f"{ANA}:{IMAGE}",))
+        audits = case.rows(
+            "SELECT seq FROM audit_events WHERE action = 'share.removed' AND target_id = ?", (image_share,),
+        )
+        events = [e.kind for e in case.feed.page(ANA, cursor).events if e.root_id == IMAGE]
+        return len(kicks), len(audits), events
+
+    case.shares.remove(OWNER, SESSION, first, ANA)
+    assert case.rows("SELECT status FROM vault_shares WHERE id = ?", (image_share,)) == [("active",)]
+    assert image_changes() == (0, 0, [])
+    roots = {root.id: root for root in case.roots.list_roots(ANA, 7)}
+    assert roots[IMAGE].lead_root_id == last
+
+    case.shares.remove(OWNER, SESSION, last, ANA)
+    assert case.rows("SELECT status FROM vault_shares WHERE id = ?", (image_share,)) == [("removed",)]
+    assert image_changes() == (1, 1, ["root.removed"])
+    assert case.roots.list_roots(ANA, 7) == []
+
+
+@pytest.mark.parametrize("status", ["waiting", "declined", "expired"])
+def test_ending_a_note_ignores_inactive_suppliers_and_unrelated_grants(invitation_group_case, status):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+    case.invite(recipient="ben@example.com", with_roots=[IMAGE])
+    ben, = case.shares.my_invitations(BEN)
+    case.shares.accept(BEN, SESSION, ben.id)
+    second = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
+    case.shares.invite(OWNER, SESSION, second, "ana@example.com", "editor", [ATTACHMENT])
+    other, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, other.id)
+    make_share(case.database, FOREIGN, ANA, "viewer")
+    case.shares.invite(OWNER, SESSION, OUTER, "ana@example.com", "editor", [IMAGE])
+    pending, = case.shares.my_invitations(ANA)
+    if status == "declined":
+        case.shares.decline(ANA, SESSION, pending.id)
+    elif status == "expired":
+        case.clock.advance(30 * 24 * 60 * 60)
+        assert case.shares.expire(case.clock.now()) == 1
+
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+
+    assert case.rows("SELECT status FROM vault_shares WHERE id = ?", (pending.id,)) == [(status,)]
+    assert case.rows(
+        "SELECT vault_id, status FROM vault_shares WHERE user_id=? AND vault_id=?", (ANA, IMAGE),
+    ) == [(IMAGE, "removed")]
+    assert {root.id for root in case.roots.list_roots(ANA, 7)} == {second, ATTACHMENT, FOREIGN}
+    assert {root.id for root in case.roots.list_roots(BEN, 7)} == {LEAD, IMAGE}
+
+
+def test_recipient_projection_uses_a_visible_covering_lead(invitation_group_case):
+    case = invitation_group_case
+    case.invite(recipient="ben@example.com", with_roots=[IMAGE])
+    ben, = case.shares.my_invitations(BEN)
+    case.shares.accept(BEN, SESSION, ben.id)
+    second = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
+    case.shares.invite(OWNER, SESSION, second, "ana@example.com", "editor", [IMAGE])
+    ana, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, ana.id)
+
+    def projected_lead(user_id):
+        return next(root.lead_root_id for root in case.roots.list_roots(user_id, 7) if root.id == IMAGE)
+
+    assert projected_lead(BEN) == LEAD
+    assert projected_lead(ANA) == second
+    # Even if Ana later accepts Ben's lead, prefer her original supplier while it covers the image.
+    case.invite(with_roots=[IMAGE])
+    later, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, later.id)
+    assert projected_lead(ANA) == second
+    case.roots.trash_root(OWNER, SESSION, second)
+    assert projected_lead(ANA) == LEAD
+    case.roots.trash_root(OWNER, SESSION, OUTER)
+    assert projected_lead(ANA) is None
+    assert projected_lead(BEN) is None
 
 
 def test_waiting_declined_and_other_recipient_coverage_is_not_active(invitation_group_case):

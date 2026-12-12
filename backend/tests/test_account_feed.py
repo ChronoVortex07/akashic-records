@@ -321,6 +321,27 @@ def test_remove_and_leave_emit_root_removed_only_for_the_affected_user(
     )
 
 
+def test_feed_reprojects_a_companion_using_only_currently_visible_suppliers(account_case: AccountCase) -> None:
+    case = account_case
+    image = "23" * 16
+    case.roots.create_root(OWNER_ID, SESSION_ID, root_id=image, name="Image.png", kind="file")
+    case.roots.create_root(OWNER_ID, SESSION_ID, root_id=TOP_LEVEL_ID, name="Second.md", kind="file")
+    for lead in (ROOT_ID, TOP_LEVEL_ID):
+        make_share(case.database, lead, MEMBER_ID, "editor")
+        case.shares.grant_companions(OWNER_ID, SESSION_ID, lead, [image])
+
+    def image_lead():
+        event, = [e for e in case.feed.page(MEMBER_ID, 0).events if e.root_id == image]
+        assert event.kind == "root.added"
+        return event.root.lead_root_id
+
+    assert image_lead() == ROOT_ID
+    case.roots.trash_root(OWNER_ID, SESSION_ID, ROOT_ID)
+    assert image_lead() == TOP_LEVEL_ID
+    case.roots.trash_root(OWNER_ID, SESSION_ID, TOP_LEVEL_ID)
+    assert image_lead() is None
+
+
 def test_rename_and_restore_emit_updates_for_every_visible_user(
     account_case: AccountCase,
 ) -> None:
