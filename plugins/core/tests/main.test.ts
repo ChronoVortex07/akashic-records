@@ -1287,6 +1287,7 @@ describe('plugin account wiring', () => {
       state: 'live',
       queued: 0,
       notSynced: [],
+      notUploaded: 0,
       pendingDocumentUpdates: 0,
       documentFailures: [],
       files: {
@@ -2533,6 +2534,7 @@ describe('plugin account wiring', () => {
       state: 'error' as const,
       queued: 0,
       notSynced: [],
+      notUploaded: 0,
       pendingDocumentUpdates: 0,
       documentFailures: [],
       files: {
@@ -2576,6 +2578,7 @@ describe('plugin account wiring', () => {
       state: 'error' as const,
       queued: 0,
       notSynced: [],
+      notUploaded: 0,
       pendingDocumentUpdates: 0,
       documentFailures: [],
       files: {
@@ -5158,7 +5161,7 @@ describe('plugin account wiring', () => {
     const NESTED_ROOT = 'e'.repeat(32);
     const IMAGE_EMBEDS = 'Also share 1 image it uses';
     const liveStatus = {
-      state: 'live' as const, queued: 0, notSynced: [], pendingDocumentUpdates: 0, documentFailures: [],
+      state: 'live' as const, queued: 0, notSynced: [], notUploaded: 0, pendingDocumentUpdates: 0, documentFailures: [],
       files: { transfer: null, queued: 0, placeholders: [], incoming: [], tooLarge: [], storage: null,
         quotaBlocked: null, maxFileBytes: 268_435_456 },
       filesSummary: null, lastError: null,

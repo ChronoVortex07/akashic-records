@@ -70,6 +70,7 @@ export interface TreeSyncHost {
 
 interface TreeSyncDeps {
   host?: TreeSyncHost;
+  onQueueChange?: () => void;
   checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   api: TreeApi;
@@ -96,6 +97,7 @@ type AwaitCheckpoint = (completed: string) => void;
 /** Reconciles vault paths with one durable tree-state mutation boundary. */
 export class TreeSync {
   private readonly host?: TreeSyncHost;
+  private readonly onQueueChange?: () => void;
   private readonly announcedMounts = new Set<string>();
   private readonly checkAccess?: CheckAccess;
   private readonly roleGate: RoleGate | undefined;
@@ -128,6 +130,7 @@ export class TreeSync {
 
   constructor(deps: TreeSyncDeps) {
     this.host = deps.host;
+    this.onQueueChange = deps.onQueueChange;
     this.checkAccess = deps.checkAccess;
     this.roleGate = deps.roleGate;
     this.api = deps.api;
@@ -747,6 +750,8 @@ export class TreeSync {
         continue;
       }
       const batch = queued.slice(0, MAX_BATCH);
+      // Publish the optimistic placement while the server answer is still outstanding.
+      this.onQueueChange?.();
       let response: ApplyOpsResponse;
       try {
         response = await this.api.applyOps(this.vaultId, batch.map(wireOperation));
@@ -772,6 +777,7 @@ export class TreeSync {
         madeProgress = await this.handleResult(operation, result, afterAwait) || madeProgress;
       }
       if (!madeProgress) return;
+      this.onQueueChange?.();
     }
   }
 

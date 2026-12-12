@@ -1507,6 +1507,7 @@ function liveStatus(): SyncStatus {
     state: 'live',
     queued: 0,
     notSynced: [],
+    notUploaded: 0,
     pendingDocumentUpdates: 0,
     documentFailures: [],
     files: {

@@ -2356,6 +2356,7 @@ describe('FileManager', () => {
     f.recordCommitted.mockRejectedValueOnce(networkError());
     await changed(f.manager, FILE);
     const original = f.api.committed[0]!;
+    expect(await f.store.transfers()).toMatchObject([{ acknowledgedSeq: original.result.node.content!.seq }]);
     f.manager.dispose();
     const other = await f.api.startUpload(VAULT, { ...original.request, intent_id: 'b'.repeat(32),
       sha256: await sha256Bytes(bytes('B')) });
@@ -2819,6 +2820,42 @@ describe('FileManager', () => {
     expect(f.manager.committedVersion(FILE)).toBe(f.nodes.get(FILE)?.contentVersionId);
   });
 
+  it('quota survives restart and clears when the upload succeeds', async () => {
+    const f = await fixture({ local: 'new' });
+    const start = f.api.startUpload.getMockImplementation()!;
+    f.api.startUpload.mockRejectedValue(quotaError());
+    await changed(f.manager, FILE);
+    expect(await f.store.transfers()).toMatchObject([{ nodeId: FILE, quotaBlocked: true }]);
+    f.manager.dispose();
+    const restarted = f.makeManager();
+    expect((await restarted.hydrateStatus()).quotaBlocked).toEqual({ nodeId: FILE, path: 'asset.bin', owner: 'you' });
+    f.api.startUpload.mockImplementation(start).mockClear();
+    await restarted.start();
+    f.clock.advance(899_999);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    f.clock.advance(1);
+    await waitFor(() => f.api.committed.length === 1);
+    await idle(restarted);
+    expect(restarted.status().quotaBlocked).toBeNull();
+    expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('cancelling a parked upload retires the quota timer and durable park', async () => {
+    const f = await fixture({ local: 'new' });
+    f.api.startUpload.mockRejectedValue(quotaError());
+    await changed(f.manager, FILE);
+    f.nodes.delete(FILE);
+    await f.manager.fileRemoved(FILE);
+    await idle(f.manager);
+    expect(f.manager.status().quotaBlocked).toBeNull();
+    expect(await f.store.transfers()).toEqual([]);
+    expect(f.api.cancelUploadIntent).toHaveBeenCalledOnce();
+    f.api.startUpload.mockClear();
+    f.clock.advance(900_000);
+    await idle(f.manager);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
   it('quota refusal parks uploads, notices once and resumes when room appears', async () => {
     const f = await fixture({ local: 'new' });
     const start = f.api.startUpload.getMockImplementation()!;
@@ -2898,6 +2935,13 @@ describe('FileManager', () => {
     await idle(f.manager);
     expect(await f.store.fileStates()).toEqual([]);
     expect(await f.store.transfers()).toEqual([]);
+  });
+
+  it('a local modification checks the bytes even when size and mtime match the receipt', async () => {
+    const f = await fixture({ local: 'new', remote: 'old' });
+    await f.baseline('old');
+    await changed(f.manager, FILE);
+    expect(f.api.committed[0]?.data).toEqual(bytes('new'));
   });
 
   it('startup re-hashes only files whose mtime or size changed', async () => {

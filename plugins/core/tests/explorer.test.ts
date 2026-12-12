@@ -542,6 +542,7 @@ describe('SyncEngine.badgeFor', () => {
       state: 'error',
       queued: 1,
       notSynced: ['invalid?.pdf', 'huge.pdf'],
+      notUploaded: 0,
       pendingDocumentUpdates: 0,
       documentFailures: [{
         nodeId: '1'.repeat(32), path: 'Note.md', kind: 'revoked', error: 'Document access was revoked',
@@ -568,7 +569,7 @@ describe('SyncEngine.badgeFor', () => {
       clock: { now(): number };
       tree: null;
     }, {
-      status, incomingProgress: new Map(), clock: { now: () => 0 }, tree: null,
+      status, pendingPaths: new Set(), incomingProgress: new Map(), clock: { now: () => 0 }, tree: null,
     });
     const rootId = 'f'.repeat(32);
     const engine = Object.create(SyncEngine.prototype) as SyncEngine;

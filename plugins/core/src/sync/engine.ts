@@ -1400,6 +1400,20 @@ export class SyncEngine {
     const hub = this.ensureHub(this.serviceUrl ?? binding.serviceUrl);
     let held!: HeldRoot;
     const runtime = new RootRuntime({
+      arrivingChanges: () => {
+        // Include events in the delete quiet window and pending admissions. A status
+        // read must never consume the live router's move-back receipts.
+        const receipts = new MoveBackReceipts();
+        return [...this.arrivals.keys()].flatMap((change) => routeChange(change, this.index, receipts))
+          .flatMap((route) => (route.type === 'root' || route.type === 'into') && route.rootId === record.rootId
+            ? [route.change] : []);
+      },
+      owns: (path) => {
+        try {
+          const vaultPath = this.index.toVault(record.rootId, path);
+          return this.index.resolve(vaultPath)?.rootId === record.rootId;
+        } catch { return false; }
+      },
       treeHost: {
         pendingLocalChanges: async () => (await this.registry.deferredVaultChanges()).flatMap(({ change }) => {
           const source = this.index.resolve(change.type === 'rename' ? change.oldPath : change.path);
@@ -2017,6 +2031,7 @@ function aggregateStatus(statuses: SyncStatus[]): SyncStatus {
   return {
     state,
     queued: statuses.reduce((total, status) => total + status.queued, 0),
+    notUploaded: statuses.reduce((total, status) => total + status.notUploaded, 0),
     notSynced: statuses.flatMap((status) => status.notSynced).sort(),
     pendingDocumentUpdates: statuses.reduce((total, status) => total + status.pendingDocumentUpdates, 0),
     documentFailures: statuses.flatMap((status) => status.documentFailures),
@@ -2041,6 +2056,7 @@ function emptySyncStatus(): SyncStatus {
   return {
     state: 'off',
     queued: 0,
+    notUploaded: 0,
     notSynced: [],
     pendingDocumentUpdates: 0,
     documentFailures: [],

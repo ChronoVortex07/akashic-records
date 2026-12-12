@@ -46,6 +46,54 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('one badge wins and restarts preserve its meaning', async () => {
+    const f = await makeFixture();
+    expect(f.engine.getStatus().notUploaded).toBe(0);
+    await putFile(f.store, f.vault);
+    const update = new Y.Doc();
+    update.getText('content').insert(0, 'local');
+    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(update), 'a'.repeat(32));
+    update.destroy();
+    await f.store.putTransfer({ nodeId: FILE_ID, sha256: await sha256('local attachment'),
+      uploadId: null, queuedAt: 1, size: 16, baseVersionId: null });
+    await f.store.mutate({ putUnsyncable: [
+      { nodeId: 'b'.repeat(32), path: 'big.bin', reason: 'too-large', kind: 'file' },
+      { nodeId: 'c'.repeat(32), path: 'bad.pdf', reason: 'invalid_name', kind: 'file' },
+    ] });
+    f.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await f.start(binding(f.server)).catch(() => undefined);
+      expect(f.engine.getStatus().state).toBe('offline');
+      expect(f.engine.status().roots.get(VAULT_ID)?.notUploaded).toBe(2);
+      expect(f.engine.getStatus().notUploaded).toBe(2);
+      expect(f.engine.badgeFor('Note.md')).toEqual({ badge: 'not-uploaded', detail: 'Not uploaded' });
+      expect(f.engine.badgeFor('scan.pdf')).toEqual({ badge: 'not-uploaded', detail: 'Not uploaded' });
+      expect(f.engine.badgeFor('big.bin')).toEqual({ badge: 'too-large', detail: 'Too large to sync' });
+      expect(f.engine.badgeFor('bad.pdf')).toEqual({ badge: 'not-synced', detail: 'Not synced' });
+      expect(await runtimeOf(f.engine).uploadSnapshot()).toMatchObject({ blocked: 2, discardCount: 3 });
+    }
+    await f.store.acknowledgeNote(NOTE_ID, 'a'.repeat(32));
+    await f.store.putTransfer({ ...(await f.store.transfers())[0]!, acknowledgedSeq: 1 });
+    await f.start(binding(f.server)).catch(() => undefined);
+    expect(f.engine.badgeFor('Note.md')).toBeNull();
+    expect(f.engine.badgeFor('scan.pdf')).toBeNull();
+    expect(f.engine.getStatus().notUploaded).toBe(0);
+  });
+
+  it('a deletion counts once while awaiting routing and while queued without a visible file', async () => {
+    const fixture = await makeFixture({ applyOps: async () => { throw new SyncApiError('network', 'offline'); } });
+    await fixture.start(binding(fixture.server));
+    const runtime = runtimeOf(fixture.engine);
+    await fixture.vault.deleteFile('Note.md');
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: NOTE_ID, path: 'Note.md', state: 'pending' }], notUploaded: 1, discardCount: 1,
+    });
+    advanceDeleteWindow(fixture);
+    await waitFor(() => fixture.engine.getStatus().queued === 1, 'delete was not queued');
+    expect(fixture.engine.getStatus().notUploaded).toBe(1);
+    expect((await runtime.uploadSnapshot()).discardCount).toBe(1);
+  });
+
   it('a revoked root rechecks roles without spending the signed-out allowance', async () => {
     const f = await makeFixture();
     await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
@@ -1534,6 +1582,7 @@ describe('SyncEngine lifecycle', () => {
       detail: 'Uploading from Android phone — 40%',
       progress: 0.4,
     });
+    expect(fixture.engine.getStatus().notUploaded).toBe(0);
   });
 
   it('unknown incoming device name says another device', async () => {
@@ -2180,6 +2229,28 @@ describe('SyncEngine lifecycle', () => {
     expect(await fixture.vault.readText('Note.md')).toBe('hello');
   });
 
+  it('retries a pending same-stat edit found by the cold disk inventory', async () => {
+    const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('old'), size: 3 };
+    const startUpload = vi.fn<SyncEngineApi['startUpload']>(async () => { throw new SyncApiError('network', 'offline'); });
+    const fixture = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      startUpload,
+    });
+    await fixture.vault.writeBinary('scan.pdf', new TextEncoder().encode('new'));
+    const stat = (await fixture.vault.stat('scan.pdf'))!;
+    await fixture.store.mutate({ putNodes: [{
+      id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
+      path: 'scan.pdf', syncedSha256: content.sha256, contentVersionId: content.version_id,
+      contentSeq: content.seq, contentSize: content.size, ...stat,
+    }] });
+    await fixture.store.putFileState({ nodeId: FILE_ID, versionId: content.version_id, sha256: content.sha256,
+      ...stat, status: 'synced', pinned: false });
+    await fixture.start(binding(fixture.server));
+    await runtimeOf(fixture.engine).attachmentsReady();
+    expect(fixture.engine.badgeFor('scan.pdf')).toEqual({ badge: 'not-uploaded', detail: 'Not uploaded' });
+    expect(startUpload.mock.calls[0]?.[1].sha256).toBe(await sha256('new'));
+  });
+
   it('moves a waiting-for-storage badge with a real attachment rename', async () => {
     const fixture = await makeFixture({
       getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
@@ -2219,6 +2290,9 @@ describe('SyncEngine lifecycle', () => {
       'quota badge did not follow the attachment rename',
     );
     expect(fixture.engine.badgeFor('scan.pdf')).toBeNull();
+    expect((await runtimeOf(fixture.engine).uploadSnapshot()).entries).toMatchObject([
+      { nodeId: FILE_ID, path: 'renamed.pdf', state: 'quota' },
+    ]);
   });
 
   it('refreshes storage after an attachment commit', async () => {
@@ -2367,6 +2441,7 @@ describe('SyncEngine lifecycle', () => {
     try {
       await acknowledged.promise;
       await waitFor(() => announced.length === 1, 'first file was not announced');
+      await waitFor(() => fixture.engine.badgeFor('first.bin')?.badge === 'not-uploaded', 'queued create was hidden');
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(fixture.api.putPiece).not.toHaveBeenCalled();
       releaseAck.resolve();
@@ -2397,6 +2472,13 @@ describe('SyncEngine lifecycle', () => {
     try {
       await fixture.start(binding(fixture.server));
       await waitFor(() => vi.mocked(fixture.api.putPiece).mock.calls.length === 1, 'attachment did not send');
+      await waitFor(() => fixture.engine.badgeFor('scan.pdf')?.badge === 'transferring', 'upload progress missing');
+      expect(fixture.engine.badgeFor('scan.pdf')).toEqual({
+        badge: 'transferring', detail: 'Uploading — 0%', progress: 0,
+      });
+      expect(await runtimeOf(fixture.engine).uploadSnapshot()).toMatchObject({
+        notUploaded: 0, progressing: 1, blocked: 0, discardCount: 1,
+      });
       const files = (runtimeOf(fixture.engine) as unknown as { files: { deps: FileManagerDeps } }).files;
       expect(files.deps.afterAnnounce).toBeTypeOf('function');
       await waitFor(() => {
@@ -2921,6 +3003,8 @@ describe('SyncEngine lifecycle', () => {
       'queued edit was not durable',
     );
     expect(fixture.server.liveText(NOTE_ID)).toBe('hello');
+    await waitFor(() => fixture.engine.getStatus().notUploaded === 1, 'queued note status missing');
+    expect(fixture.engine.badgeFor('Note.md')).toEqual({ badge: 'not-uploaded', detail: 'Not uploaded' });
 
     await fixture.engine.onResume();
 
@@ -2928,6 +3012,8 @@ describe('SyncEngine lifecycle', () => {
     expect(fixture.docSockets).toHaveLength(2);
     expect(fixture.feedSockets[0]?.closes).toEqual([{ code: 1000, reason: 'resumed' }]);
     await waitFor(() => fixture.server.liveText(NOTE_ID) === 'hello queued', 'queued edit was not resumed');
+    await waitFor(() => fixture.engine.badgeFor('Note.md') === null, 'acknowledged note remained pending');
+    expect(fixture.engine.getStatus().notUploaded).toBe(0);
     expect(fixture.server.liveText(NOTE_ID)).toBe('hello queued');
     expect(fixture.engine.getStatus().state).toBe('live');
   });
@@ -2957,6 +3043,7 @@ describe('SyncEngine lifecycle', () => {
 
     expect(fixture.engine.getStatus()).toMatchObject({
       state: 'error',
+      notUploaded: 1,
       pendingDocumentUpdates: 1,
       lastError: '1 note need attention',
       documentFailures: [{
@@ -2966,6 +3053,7 @@ describe('SyncEngine lifecycle', () => {
         error: 'IndexedDB append failed',
       }],
     });
+    expect(fixture.engine.badgeFor('Note.md')?.badge).toBe('needs-attention');
     failAppend = false;
     await waitFor(() => fixture.engine.getStatus().state === 'live', 'document status did not recover', 4_000);
     expect(fixture.engine.getStatus().pendingDocumentUpdates).toBe(0);

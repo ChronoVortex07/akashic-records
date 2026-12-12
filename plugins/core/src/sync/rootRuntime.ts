@@ -30,6 +30,7 @@ import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
 import { RoleGate, type RescueNamespace } from './roleGate';
 import { TreeSync, ownedTreeNodes, trashSyncedEntries, type TreeApi, type TreeSyncHost } from './tree';
+import { collectUploads, uploadRows, type UploadHashes, type UploadSnapshot } from './uploadStatus';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
 const DEFAULT_PIECE_BYTES = 4_194_304;
@@ -43,7 +44,7 @@ export interface EngineFilesStatus extends FilesStatus {
 }
 
 export type FileSyncBadge = 'not-downloaded' | 'transferring' | 'waiting-for-storage' | 'too-large'
-  | 'not-synced' | 'needs-attention' | 'arriving';
+  | 'not-synced' | 'needs-attention' | 'arriving' | 'not-uploaded';
 
 export interface FileSyncBadgeState {
   badge: FileSyncBadge;
@@ -54,6 +55,7 @@ export interface FileSyncBadgeState {
 export interface SyncStatus {
   state: 'off' | 'starting' | 'live' | 'offline' | 'signed-out' | 'error';
   queued: number;
+  notUploaded: number;
   notSynced: string[];
   pendingDocumentUpdates: number;
   documentFailures: Array<{
@@ -86,6 +88,8 @@ export interface OpenNotesSource {
 }
 
 export interface RootRuntimeDeps {
+  owns: (path: string) => boolean;
+  arrivingChanges: () => LocalChange[];
   onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
@@ -128,6 +132,13 @@ interface AttachmentsReadyState {
 
 /** Composes one root's tree, feed, document, role and transfer lifecycles. */
 export class RootRuntime {
+  private readonly owns: RootRuntimeDeps['owns'];
+  private readonly arrivingChanges: RootRuntimeDeps['arrivingChanges'];
+  private readonly hashes: UploadHashes = new Map();
+  private pendingPaths = new Set<string>();
+  private stoppedPendingNotes: ReadonlySet<string> = new Set();
+  private refreshing: Promise<void> | null = null;
+  private requestedRefresh?: { state?: SyncStatus['state']; lastError?: string };
   private readonly onNoteDocument: RootRuntimeDeps['onNoteDocument'];
   private readonly treeHost?: TreeSyncHost;
   private readonly downloadMode?: (chain: string[]) => Promise<DownloadMode>;
@@ -170,6 +181,7 @@ export class RootRuntime {
   private status: SyncStatus = {
     state: 'off',
     queued: 0,
+    notUploaded: 0,
     notSynced: [],
     pendingDocumentUpdates: 0,
     documentFailures: [],
@@ -223,6 +235,8 @@ export class RootRuntime {
   private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: RootRuntimeDeps) {
+    this.owns = deps.owns;
+    this.arrivingChanges = deps.arrivingChanges;
     this.onNoteDocument = deps.onNoteDocument;
     this.treeHost = deps.treeHost;
     this.downloadMode = deps.downloadMode;
@@ -396,7 +410,7 @@ export class RootRuntime {
   /** Receives one already-classified root-relative event from the engine's sole vault listener. */
   handleChange(change: LocalChange): Promise<void> {
     this.adapter.emit(change);
-    return this.routedChange?.(change) ?? Promise.resolve();
+    return this.routedChange?.(change) ?? this.refreshStatus();
   }
 
   /** The engine already consumed the vault-path receipt; retire inner receipts too. */
@@ -464,6 +478,21 @@ export class RootRuntime {
 
   get rootId(): string { return this.binding?.vaultId ?? ''; }
 
+  /** Leave and access loss need a fresh inventory even after the producers have stopped. */
+  uploadSnapshot(): Promise<UploadSnapshot> {
+    return this.collectCurrentUploads(this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus());
+  }
+
+  private async collectCurrentUploads(files: FilesStatus, rows?: Awaited<ReturnType<typeof uploadRows>>): Promise<UploadSnapshot> {
+    const deferred = await this.treeHost?.pendingLocalChanges?.() ?? [];
+    return collectUploads({
+      store: this.store, adapter: this.adapter, files, changes: [...deferred, ...this.arrivingChanges()],
+      owns: (path) => this.owns(path) && !this.roleGate?.isRescuePath(path),
+      pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
+      byteBudget: this.byteBudget, maxFileBytes: this.maxFileBytes, hashes: this.hashes,
+    }, rows);
+  }
+
   getStatus(): SyncStatus {
     return {
       ...this.status,
@@ -525,6 +554,7 @@ export class RootRuntime {
     if (this.status.files.placeholders.some((file) => file.path === path)) {
       return { badge: 'not-downloaded', detail: 'Not downloaded' };
     }
+    if (this.pendingPaths.has(path)) return { badge: 'not-uploaded', detail: 'Not uploaded' };
     return null;
   }
 
@@ -1017,9 +1047,12 @@ export class RootRuntime {
     this.storageError = null;
     this.filesStartState = null;
     this.filesPreparationError = null;
+    this.stoppedPendingNotes = new Set();
+    this.hashes.clear();
     this.setStatus({
       state: 'starting',
       queued: 0,
+      notUploaded: 0,
       notSynced: [],
       pendingDocumentUpdates: 0,
       documentFailures: [],
@@ -1264,6 +1297,11 @@ export class RootRuntime {
           this.api.downloadRange(nodeId, versionId, start, end),
       };
       files = new FileManager({
+        knownDiskHash: (path, stat) => {
+          const cached = this.hashes.get(path);
+          return cached && cached.revision === this.adapter.fileRevision(path) &&
+            cached.size === stat.size && cached.mtime === stat.mtime ? cached.hash : undefined;
+        },
         pendingLocalChanges: () => this.treeHost?.pendingLocalChanges?.() ?? Promise.resolve([]),
         onMoved: (rootId) => {
           void this.queueChange(async () => { await tree.discoverMovedRoot(rootId); }).catch(() => undefined);
@@ -1375,6 +1413,9 @@ export class RootRuntime {
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       tree = new TreeSync({
         host: this.treeHost,
+        onQueueChange: () => {
+          if (generation === this.generation) void this.refreshStatus().catch(() => undefined);
+        },
         ...checkAccess,
         roleGate,
         api: this.api,
@@ -1704,6 +1745,7 @@ export class RootRuntime {
       this.localFilesStatus = null;
     }
     // dispose() marks the manager first and synchronously rejects network waits.
+    if (this.docs) this.stoppedPendingNotes = this.docs.pendingNoteIds();
     void this.docs?.dispose();
   }
 
@@ -1864,12 +1906,27 @@ export class RootRuntime {
     void this.refreshStatus(state).catch(() => undefined);
   }
 
-  private async refreshStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
-    const [queued, unsyncable, nodes] = await Promise.all([
-      this.store.queued(),
-      this.store.unsyncable(),
-      this.store.nodes(),
-    ]);
+  /** A burst of progress/receipt events needs one trailing read, never overlapping inventories. */
+  private refreshStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
+    this.requestedRefresh = { state: state ?? this.requestedRefresh?.state, lastError: lastError ?? this.requestedRefresh?.lastError };
+    this.refreshing ??= this.runRefresh();
+    return this.refreshing;
+  }
+
+  private async runRefresh(): Promise<void> {
+    try {
+      while (this.requestedRefresh) {
+        const { state, lastError } = this.requestedRefresh;
+        this.requestedRefresh = undefined;
+        await this.readStatus(state, lastError);
+      }
+    } finally { this.refreshing = null; }
+  }
+
+  private async readStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
+    const generation = this.generation;
+    const rows = await uploadRows(this.store);
+    const { queued, unsyncable, nodes } = rows;
     const paths = new Map(nodes.map((node) => [node.id, node.path]));
     const documents = this.docs?.getStatusSummary() ?? { failures: [], pendingUpdates: 0 };
     const documentFailures = documents.failures.map((failure) => ({
@@ -1885,20 +1942,25 @@ export class RootRuntime {
     const requestedState = state ?? this.status.state;
     const initializationFailed = startError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
     const managerFiles = this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus();
-    const tooLarge = new Set(managerFiles.tooLarge);
-    for (const record of unsyncable) {
-      if (record.reason === 'too-large') tooLarge.add(record.path);
+    const uploads = this.binding === null ? null : await this.collectCurrentUploads(managerFiles, rows);
+    if (generation !== this.generation) return;
+    const pendingPaths = new Set<string>();
+    const tooLarge = new Set<string>();
+    for (const entry of uploads?.entries ?? []) {
+      if (entry.state === 'too-large') tooLarge.add(entry.path);
+      if (entry.state === 'pending') pendingPaths.add(entry.path);
     }
     this.setStatus({
       state: documentFailures.length > 0 || initializationFailed ? 'error' : requestedState,
       queued: queued.length,
+      notUploaded: uploads?.notUploaded ?? 0,
       notSynced: unsyncable.map((record) => record.path).sort(),
       pendingDocumentUpdates: documents.pendingUpdates,
       documentFailures,
       files: { ...managerFiles, tooLarge: [...tooLarge].sort(), maxFileBytes: this.maxFileBytes },
       filesSummary: this.filesSummary,
       ...(statusError === undefined ? {} : { lastError: statusError }),
-    });
+    }, pendingPaths);
   }
 
   private transportState(): SyncStatus['state'] {
@@ -1910,10 +1972,13 @@ export class RootRuntime {
       : this.status.state;
   }
 
-  private setStatus(status: SyncStatus): void {
+  private setStatus(status: SyncStatus, pendingPaths = new Set<string>()): void {
     this.trackIncomingProgress(status.files.incoming);
     const same = this.status.state === status.state
       && this.status.queued === status.queued
+      && this.status.notUploaded === status.notUploaded
+      && this.pendingPaths.size === pendingPaths.size
+      && [...pendingPaths].every((path) => this.pendingPaths.has(path))
       && this.status.lastError === status.lastError
       && this.status.pendingDocumentUpdates === status.pendingDocumentUpdates
       && this.status.filesSummary === status.filesSummary
@@ -1927,6 +1992,7 @@ export class RootRuntime {
           && failure.kind === next.kind && failure.error === next.error;
       });
     if (same) return;
+    this.pendingPaths = pendingPaths;
     this.status = status;
     for (const listener of this.listeners) listener();
   }

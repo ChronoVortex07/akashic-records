@@ -68,6 +68,8 @@ export interface FileManagerDeps {
   checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   byteBudget: ByteBudget;
+  /** The root inventory may already have disproved a matching mtime and size at startup. */
+  knownDiskHash?: (path: string, stat: { mtime: number; size: number }) => string | undefined;
   transferLane?: TransferLane;
   /** Live create admission only; bounded here because remote removal can await us. */
   localCreatesPending?: () => Promise<void> | null;
@@ -505,6 +507,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     for (const id of nodeIds) {
       this.states.delete(id);
       this.uploads.delete(id);
+      if (this.quotaBlocked?.nodeId === id) this.clearQuotaPark();
     }
   }
 
@@ -596,7 +599,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       }
       await this.reconcile(hook.nodeId, hook.kind === 'remote');
       // A deferred reconciliation must not partially apply the local hook.
-      if (hook.kind === 'local') this.unparkQuota();
+      if (hook.kind === 'local') await this.unparkQuota();
     }
   }
 
@@ -872,12 +875,18 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       }
       if (state.status === 'too-large') tooLarge.add(node.path);
     }
+    const active = this.activeJob;
+    const acknowledged = active?.direction === 'up' && this.uploads.get(active.nodeId)?.acknowledgedSeq !== undefined;
+    const transfer = acknowledged || this.progress === null ? null : { ...this.progress };
+    if (transfer && active) transfer.path = this.node(active.nodeId)?.path ?? transfer.path;
+    const quotaBlocked = this.quotaBlocked === null ? null : { ...this.quotaBlocked };
+    if (quotaBlocked?.nodeId) quotaBlocked.path = this.node(quotaBlocked.nodeId)?.path ?? quotaBlocked.path;
     return {
-      transfer: this.progress === null ? null : { ...this.progress },
+      transfer,
       queued: this.jobs.filter((job) => job !== this.activeJob).length,
       placeholders, incoming, tooLarge: [...tooLarge],
       storage: this.storageInfo === null ? null : { ...this.storageInfo },
-      quotaBlocked: this.quotaBlocked === null ? null : { ...this.quotaBlocked },
+      quotaBlocked,
     };
   }
 
@@ -887,7 +896,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       if (this.disposed) return;
       this.storageInfo = { usedBytes: info.used_bytes, quotaBytes: info.quota_bytes };
       this.serverMaxBytes = info.max_file_bytes;
-      if (info.used_bytes < info.quota_bytes) this.unparkQuota();
+      if (info.used_bytes < info.quota_bytes) await this.unparkQuota();
       this.deps.onStatus();
       if (this.started) await this.drain();
     });
@@ -975,6 +984,15 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     for (const transfer of transfers) {
       this.uploads.set(transfer.nodeId, transfer);
       this.queuedAt = Math.max(this.queuedAt, transfer.queuedAt);
+      if (transfer.quotaBlocked && transfer.acknowledgedSeq === undefined) {
+        const node = this.node(transfer.nodeId);
+        if (node) {
+          const binding = await this.deps.store.getBinding();
+          const owner = binding?.role && binding.role !== 'owner' ? binding.ownerName ?? 'the owner' : 'you';
+          this.quotaBlocked = { nodeId: node.id, path: node.path, owner };
+          this.scheduleQuotaRetry();
+        }
+      }
       this.addJob(transfer.nodeId, 'up');
     }
     this.loaded = true;
@@ -1090,8 +1108,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         if (remote) await this.queueDownloadInternal(node);
         return;
       }
-    } else if ((state.versionId !== null || state.status === 'too-large') && sameStat(stat, state)) {
-      if (remote) await this.queueDownloadInternal(node);
+    } else if (remote && (state.versionId !== null || state.status === 'too-large') && sameStat(stat, state)
+        && (this.deps.knownDiskHash?.(node.path, stat) ?? state.sha256) === state.sha256) {
+      await this.queueDownloadInternal(node);
       return;
     }
     if (stat.size > this.maxBytes()) {
@@ -1348,6 +1367,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (transfer && !acknowledged) await this.cancelTransfer(transfer);
     await this.mutate(() => this.deps.store.deleteTransfer(nodeId));
     this.uploads.delete(nodeId);
+    if (this.quotaBlocked?.nodeId === nodeId) this.clearQuotaPark();
     this.uploadFailures.delete(nodeId);
     this.removeJobs(nodeId, 'up');
     // Remote hooks may have run while this transfer owned the path. An abandoned upload
@@ -1524,6 +1544,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   private async executeJob(job: Job, signal: TransferSignal): Promise<void> {
     if (this.disposed || this.retryTimer !== null || this.handedOver.has(job.nodeId)) return;
+    if (job.direction === 'up' && this.quotaBlocked !== null) return;
     await this.waitForLocalCreates();
     signal.throwIfAborted();
     const node = this.node(job.nodeId);
@@ -1562,7 +1583,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       let failLane = false;
       try {
         if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'quota_exceeded') {
-          this.parkQuota(node, error);
+          await this.parkQuota(node, error);
         } else if (job.direction === 'up' && error instanceof SyncApiError && error.kind === 'file_too_large') {
           if (error.details && 'maxFileBytes' in error.details) this.serverMaxBytes = error.details.maxFileBytes;
           const stat = await this.deps.adapter.stat(node.path);
@@ -1795,13 +1816,15 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     const transfer = this.uploads.get(nodeId);
     if (transfer) {
       const checkpoint = { ...transfer, acknowledgedSeq: content.seq };
+      delete checkpoint.quotaBlocked;
       await this.mutate(() => this.deps.store.putTransfer(checkpoint));
       this.uploads.set(nodeId, checkpoint);
+      this.progress = null;
+      this.deps.onStatus();
     }
     await this.mutate(() => this.deps.recordCommitted(nodeId, content));
     await this.recordSynced(nodeId, content, disk);
     await this.deleteUpload(nodeId, false, true);
-    this.unparkQuota();
     this.afterCommit(nodeId, content.sha256, disk.path);
     this.quotaNotified = false;
     if (result.replaced !== null) this.deps.onNotice({
@@ -2015,22 +2038,46 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     this.deps.onStartState?.(this.startState);
   }
 
-  private parkQuota(node: LocalNode, error: SyncApiError): void {
+  private async parkQuota(node: LocalNode, error: SyncApiError): Promise<void> {
     const details = error.details;
     if (!details || !('owner' in details)) throw invalidResponse();
+    const transfer = this.uploads.get(node.id);
+    if (!transfer || transfer.acknowledgedSeq !== undefined) return;
+    const parked = { ...transfer, quotaBlocked: true as const };
+    await this.mutate(() => this.deps.store.putTransfer(parked));
+    this.uploads.set(node.id, parked);
     this.quotaBlocked = { nodeId: node.id, path: node.path, owner: details.owner };
     this.storageInfo = { usedBytes: details.usedBytes, quotaBytes: details.quotaBytes };
     if (!this.quotaNotified) {
       this.quotaNotified = true;
       this.deps.onNotice({ kind: 'quota', path: node.path, ...details });
     }
-    if (this.quotaTimer === null) this.quotaTimer = this.deps.clock.setTimeout(() => {
+    this.scheduleQuotaRetry();
+  }
+
+  private scheduleQuotaRetry(): void {
+    if (this.quotaTimer === null && !this.disposed) this.quotaTimer = this.deps.clock.setTimeout(() => {
       this.quotaTimer = null;
-      void this.run(async () => { this.unparkQuota(); if (this.started) await this.drain(); }).catch(() => this.scheduleRetry());
+      void this.run(async () => { await this.unparkQuota(); if (this.started) await this.drain(); })
+        .catch(() => this.scheduleQuotaRetry());
     }, QUOTA_RETRY_MS);
   }
 
-  private unparkQuota(): void {
+  private async unparkQuota(): Promise<void> {
+    const nodeId = this.quotaBlocked?.nodeId;
+    if (nodeId === undefined) return;
+    const transfer = this.uploads.get(nodeId);
+    if (transfer?.quotaBlocked) {
+      const ready = { ...transfer };
+      delete ready.quotaBlocked;
+      await this.mutate(() => this.deps.store.putTransfer(ready));
+      this.uploads.set(nodeId, ready);
+    }
+    this.clearQuotaPark();
+    this.deps.onStatus();
+  }
+
+  private clearQuotaPark(): void {
     this.quotaBlocked = null;
     this.clearQuotaTimer();
   }
