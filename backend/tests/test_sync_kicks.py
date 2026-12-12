@@ -4,6 +4,7 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -175,6 +176,9 @@ class FakeSyncClient:
 
     def flush(self, node_id: str) -> str:
         raise AssertionError("flush was not expected")
+
+    def flush_dirty(self, node_ids: Sequence[str], *, timeout: float) -> None:
+        raise AssertionError("flush_dirty was not expected")
 
 
 @dataclass
@@ -662,6 +666,8 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
     client.kick("user_vault", f"{USER_ID}:{VAULT_ID}")
     assert client.flush(NODE_ID) == "previous value"
     assert client.replace_text(NODE_ID, "replacement", user_id=USER_ID, session_id=SESSION_ID) == "previous value"
+    observed["response_json"] = {}
+    assert client.flush_dirty((NODE_ID, "04" * 16), timeout=1.75) is None
 
     kwargs = observed["client_kwargs"]
     assert kwargs["timeout"] == 3.0
@@ -683,14 +689,29 @@ def test_unix_sync_client_uses_expected_internal_requests_and_wraps_failures(
             f"/documents/{NODE_ID}/replace-text",
             {"json": {"text": "replacement", "user_id": USER_ID, "session_id": SESSION_ID}},
         ),
+        (
+            "/documents/flush-dirty",
+            {"json": {"node_ids": [NODE_ID, "04" * 16]}, "timeout": 1.75},
+        ),
     ]
 
     observed["fail"] = True
     with pytest.raises(SyncUnavailable) as failure:
         client.kick("session", SESSION_ID)
     assert "request body" not in str(failure.value)
+    with pytest.raises(SyncUnavailable):
+        client.flush_dirty([NODE_ID], timeout=1.0)
 
     observed["fail"] = False
+    for invalid in (None, [], {"extra": True}, ValueError("not JSON")):
+        observed["response_json"] = invalid
+        with pytest.raises(SyncUnavailable):
+            client.flush_dirty([NODE_ID], timeout=1.0)
+    observed["response_json"] = {}
+    Response.status_code = 202
+    with pytest.raises(SyncUnavailable):
+        client.flush_dirty([NODE_ID], timeout=1.0)
+    Response.status_code = 200
     for invalid in (
         None,
         {},

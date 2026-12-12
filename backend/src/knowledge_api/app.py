@@ -409,16 +409,17 @@ def create_app(
             account_events,
         )
         pass_service = PassService(database, pass_issuer)
+        app_sync_client = (
+            sync_client
+            if sync_client is not None
+            else UnixSyncClient(settings.sync_socket, internal_secret)
+        )
         share_service = ShareService(
             database,
             audit_log,
             app_clock,
             account_events,
-        )
-        app_sync_client = (
-            sync_client
-            if sync_client is not None
-            else UnixSyncClient(settings.sync_socket, internal_secret)
+            sync_client=app_sync_client,
         )
         from .internal_api import build_internal_app
 

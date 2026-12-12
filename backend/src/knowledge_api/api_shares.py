@@ -27,6 +27,7 @@ from .schemas import (
     SetRoleRequest,
 )
 from .sync.policy import NotVisible
+from .sync.sync_client import SyncUnavailable
 
 _INVITE = TypeAdapter(InviteRequest)
 _SET_ROLE = TypeAdapter(SetRoleRequest)
@@ -63,6 +64,8 @@ def build_shares_router(settings: Settings, require_api_version: Callable[[Reque
             return getattr(service, method)(*principal, *args)
         except NotVisible:
             raise _not_found() from None
+        except SyncUnavailable:
+            raise ApiError(503, ErrorCode.SYNC_UNAVAILABLE, "Sync service is temporarily unavailable") from None
 
     @router.get("/vaults/{vault_id}/people", response_model=PeopleView, dependencies=authenticated)
     def people(vault_id: str, request: Request) -> PeopleView:

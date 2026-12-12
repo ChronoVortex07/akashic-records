@@ -6,18 +6,22 @@ from datetime import timedelta
 
 import pytest
 
+import knowledge_api.sync.shares as shares_module
 from knowledge_api.accounts.models import UserStatus
 from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
 from knowledge_api.sync.blobs import LocalBlobStore
 from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.maintenance import run_maintenance
+from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.policy import NotVisible, VaultRole
 from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.shares import INVITATION_TTL, ShareService
+from knowledge_api.sync.sync_client import SyncUnavailable
 from knowledge_api.sync.tree import TreeService
 from tests.conftest import make_share
 from tests.test_accounts import identity, insert_identity, insert_user
+from tests.test_api_sync import FakeSyncClient
 
 OWNER = "01" * 16
 FRIEND = "02" * 16
@@ -32,7 +36,7 @@ def sharing(database, clock):
         insert_user(database, clock, user_id, email=f"{name.lower()}@example.com", display_name=name)
     tree = TreeService(database, AuditLog(database, clock), clock, FeedNotifier())
     tree.create_vault(OWNER, SESSION, VAULT, "Personal")
-    return ShareService(database, AuditLog(database, clock), clock)
+    return ShareService(database, AuditLog(database, clock), clock, sync_client=FakeSyncClient())
 
 
 def invite(sharing, email="friend@example.com", role="editor"):
@@ -279,6 +283,45 @@ def test_people_uses_effective_role_without_duplicates(sharing, database, clock,
     assert (member.role, member.inherited) == (expected_role, inherited)
     owner, = [p for p in people if p.user_id == OWNER]
     assert owner.role == "owner" and owner.inherited is False
+
+
+@pytest.fixture
+def shared_note(sharing, database, clock):
+    share = make_share(database, VAULT, FRIEND, "editor")
+    audit = AuditLog(database, clock)
+    tree = TreeService(database, audit, clock, FeedNotifier())
+    note = "32" * 16
+    result, = tree.apply_ops(OWNER, SESSION, VAULT, [TreeOp("31" * 16, "create", note, name="Note.md", kind="note")])
+    assert result.status == "ok"
+    return share, note
+
+
+def test_leave_with_notes_requires_a_sync_client(shared_note, database, clock):
+    share, note = shared_note
+    service = ShareService(database, AuditLog(database, clock), clock)
+    with database.connect() as conn:
+        assert service._leave_scope(conn, FRIEND, VAULT) == (share, (VAULT,), (note,))
+    with pytest.raises(SyncUnavailable):
+        service.leave(FRIEND, SESSION, VAULT)
+    with database.connect() as conn:
+        assert conn.execute("SELECT status FROM vault_shares").fetchone()[0] == "active"
+
+
+def test_leave_limits_the_final_writer_wait_to_the_remaining_deadline(shared_note, database, clock, monkeypatch):
+    _, note = shared_note
+    elapsed = 0.0
+    monkeypatch.setattr(shares_module, "monotonic", lambda: elapsed)
+    with database.connect() as writer:
+        def race(ids, timeout):
+            nonlocal elapsed
+            assert ids == (note,)
+            writer.execute("BEGIN IMMEDIATE")
+            elapsed = 2.99
+
+        sync = FakeSyncClient(on_flush_dirty=race)
+        with pytest.raises(SyncUnavailable):
+            ShareService(database, AuditLog(database, clock), clock, sync_client=sync).leave(FRIEND, SESSION, VAULT)
+        assert writer.execute("SELECT status FROM vault_shares").fetchone()[0] == "active"
 
 
 def test_role_change_remove_and_leave_queue_user_root_kick(sharing, database):

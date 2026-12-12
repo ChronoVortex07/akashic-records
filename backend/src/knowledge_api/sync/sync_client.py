@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -26,6 +27,8 @@ class SyncClient(Protocol):
     ) -> None: ...
 
     def flush(self, node_id: str) -> str: ...
+
+    def flush_dirty(self, node_ids: Sequence[str], *, timeout: float) -> None: ...
 
     def replace_text(self, node_id: str, text: str, *, user_id: str, session_id: str) -> str: ...
 
@@ -91,10 +94,20 @@ class UnixSyncClient:
         except Exception as exc:
             raise SyncUnavailable("sync service unavailable") from exc
 
+    def flush_dirty(self, node_ids: Sequence[str], *, timeout: float) -> None:
+        try:
+            response = self._post(
+                "/documents/flush-dirty", {"node_ids": list(node_ids)}, timeout=timeout,
+            )
+            if response.status_code != 200 or response.json() != {}:
+                raise ValueError("invalid flush-dirty response")
+        except Exception as exc:
+            raise SyncUnavailable("sync service unavailable") from exc
+
     def _post(
         self,
         path: str,
-        body: dict[str, str] | None,
+        body: dict[str, object] | None,
         *,
         timeout: float | None = None,
     ) -> httpx2.Response:

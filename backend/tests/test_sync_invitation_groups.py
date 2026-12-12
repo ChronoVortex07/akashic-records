@@ -15,7 +15,7 @@ from tests.conftest import FakeClock, make_share
 from tests.test_account_feed import CommitCheckingNotifier
 from tests.test_accounts import insert_user
 from tests.test_api_shares import share_api
-from tests.test_api_sync import NOTE_ID
+from tests.test_api_sync import FakeSyncClient, NOTE_ID
 from tests.test_api_v2 import _auth, _error
 from tests.test_sync_split import B, N, split_case, sync_case
 
@@ -94,7 +94,7 @@ def invitation_group_case(database, clock) -> InvitationGroupCase:
     notifier = CommitCheckingNotifier(database)
     account_events = AccountFeedCoordinator(feed, notifier)
     roots = RootService(database, clock, account_events)
-    shares = ShareService(database, AuditLog(database, clock), clock, account_events)
+    shares = ShareService(database, AuditLog(database, clock), clock, account_events, sync_client=FakeSyncClient())
     for root_id, name, kind, owner_id in (
         (OUTER, "Projects", "folder", OWNER),
         (LEAD, "Note.md", "file", OWNER),

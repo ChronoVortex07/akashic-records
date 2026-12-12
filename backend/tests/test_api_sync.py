@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import threading
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -78,6 +79,9 @@ class FakeSyncClient:
     failure: Exception | None = None
     flush_failure: Exception | None = None
     flush_calls: list[str] = field(default_factory=list)
+    flush_dirty_calls: list[tuple[tuple[str, ...], float]] = field(default_factory=list)
+    flush_dirty_failure: Exception | None = None
+    on_flush_dirty: Callable[[tuple[str, ...], float], None] | None = None
     calls: list[tuple[str, str]] = field(default_factory=list)
     on_replace: Callable[[str, str], None] | None = None
     failure_after_replace: Exception | None = None
@@ -106,6 +110,14 @@ class FakeSyncClient:
         if self.flush_failure is not None:
             raise self.flush_failure
         return self.flushed_text
+
+    def flush_dirty(self, node_ids: Sequence[str], *, timeout: float) -> None:
+        ids = tuple(node_ids)
+        self.flush_dirty_calls.append((ids, timeout))
+        if self.on_flush_dirty is not None:
+            self.on_flush_dirty(ids, timeout)
+        if self.flush_dirty_failure is not None:
+            raise self.flush_dirty_failure
 
 
 @dataclass

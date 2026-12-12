@@ -6,6 +6,8 @@ import secrets
 import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from itertools import batched
+from time import monotonic
 from typing import Literal
 
 from knowledge_api.accounts.email import normalize_email
@@ -16,7 +18,7 @@ from knowledge_api.errors import ApiError, ErrorCode
 
 from . import policy
 from .access_change import apply_access_change, capture_access
-from .account_feed import AccountFeedCoordinator
+from .account_feed import AccountFeedCoordinator, AccountFeedNotification
 from .models import (
     CompanionView,
     Invitation,
@@ -26,8 +28,11 @@ from .models import (
     Vault,
 )
 from .policy import NotVisible, Permission, VaultRole
+from .sync_client import SyncClient, SyncUnavailable
 
 INVITATION_TTL = timedelta(days=30)
+_LEAVE_TIMEOUT = 3.0
+_FLUSH_BATCH_SIZE = 1024
 
 # Both listing and answering use the same primary-email and active-account gate.
 _INVITATIONS = """SELECT s.*, v.name AS vault_name, v.kind AS vault_kind,
@@ -58,6 +63,13 @@ def _inherited_role(conn: sqlite3.Connection, vault_id: str, user_id: str) -> Va
 
 def _role_inherited() -> ApiError:
     return ApiError(409, ErrorCode.ROLE_INHERITED, "Access from a folder above")
+
+
+def _leave_remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise SyncUnavailable()
+    return remaining
 
 
 def people_rows(conn: sqlite3.Connection, vault_id: str) -> list[dict]:
@@ -94,11 +106,14 @@ class ShareService:
         audit: AuditLog,
         clock: Clock,
         account_events: AccountFeedCoordinator | None = None,
+        *,
+        sync_client: SyncClient | None = None,
     ) -> None:
         self._db = db
         self._audit = audit
         self._clock = clock
         self._account_events = account_events or AccountFeedCoordinator()
+        self._sync_client = sync_client
 
     @staticmethod
     def _role(role: str) -> VaultRole:
@@ -725,37 +740,110 @@ class ShareService:
         # Inheritance affects the final role, never the lifetime of a direct grant.
         return [lead, *ShareService._uncovered_companions(conn, lead["id"], cascade=True)]
 
-    def _end_membership(self, actor_id: str, session_id: str, vault_id: str,
-                        user_id: str, status: Literal["removed", "left"]) -> None:
+    @classmethod
+    def _require_ending_rows(cls, conn: sqlite3.Connection, vault_id: str, user_id: str) -> list[sqlite3.Row]:
+        row = cls._member(conn, vault_id, user_id)
+        if row is None:
+            if _inherited_role(conn, vault_id, user_id) is not None:
+                raise _role_inherited()
+            raise NotVisible()
+        return cls._ending_rows(conn, row)
+
+    @classmethod
+    def _leave_scope(
+        cls, conn: sqlite3.Connection, user_id: str, vault_id: str,
+        *, ending_rows: list[sqlite3.Row] | None = None,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+        policy.require(conn, user_id, vault_id, Permission.READ)
+        rows = cls._require_ending_rows(conn, vault_id, user_id)
+        if ending_rows is not None:
+            # Reuse this exact cascade for identity checks and the final mutation.
+            ending_rows.extend(rows)
+        roots = {row["vault_id"] for row in rows}
+        for root in tuple(roots):
+            roots.update(policy.descendant_roots(conn, root))
+        root_ids = tuple(sorted(roots))
+        notes = []
+        for batch in batched(root_ids, 500):
+            placeholders = ", ".join("?" for _ in batch)
+            notes.extend(row["id"] for row in conn.execute(
+                f"""SELECT id FROM nodes WHERE vault_id IN ({placeholders})
+                    AND kind = 'note' AND deleted_at IS NULL AND mount_root_id IS NULL""",
+                batch,
+            ))
+        return rows[0]["id"], root_ids, tuple(sorted(notes))
+
+    def _flush_leave_notes(self, note_ids: tuple[str, ...], deadline: float) -> None:
+        if not note_ids:
+            return
+        client = self._sync_client
+        if client is None:
+            raise SyncUnavailable()
+
+        if len(note_ids) > _FLUSH_BATCH_SIZE:
+            for batch in batched(note_ids, _FLUSH_BATCH_SIZE):
+                client.flush_dirty(batch, timeout=_leave_remaining(deadline))
+        # Only the relay can see an edit to an earlier batch while a later
+        # one was storing. Its last dirty check must cover all notes together.
+        client.flush_dirty(note_ids, timeout=_leave_remaining(deadline))
+
+    def _end_membership(
+        self, conn: sqlite3.Connection, actor_id: str, session_id: str,
+        rows: Sequence[sqlite3.Row], status: Literal["removed", "left"],
+    ) -> list[AccountFeedNotification]:
         now = format_utc(self._clock.now())
-        notifications: list[tuple[str, int]] = []
-        with self._db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            policy.require(conn, actor_id, vault_id, Permission.READ if status == "left" else Permission.SHARE)
-            row = self._member(conn, vault_id, user_id)
-            if row is None:
-                if _inherited_role(conn, vault_id, user_id) is not None:
-                    raise _role_inherited()
-                raise NotVisible()
-            rows = self._ending_rows(conn, row)
-            root_ids = [member["vault_id"] for member in rows]
-            before = capture_access(conn, root_ids)
-            for member in rows:
-                conn.execute(
-                    "UPDATE vault_shares SET status = ?, updated_at = ? WHERE id = ?",
-                    (status, now, member["id"]),
-                )
-                self._audit_change(conn, status, actor_id, session_id, member)
-            notifications = apply_access_change(
-                conn, before, capture_access(conn, root_ids), now, self._account_events,
+        root_ids = [member["vault_id"] for member in rows]
+        before = capture_access(conn, root_ids)
+        for member in rows:
+            conn.execute(
+                "UPDATE vault_shares SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, member["id"]),
             )
-        self._account_events.publish_many(notifications)
+            self._audit_change(conn, status, actor_id, session_id, member)
+        return apply_access_change(
+            conn, before, capture_access(conn, root_ids), now, self._account_events,
+        )
 
     def remove(self, actor_id: str, session_id: str, vault_id: str, user_id: str) -> None:
-        self._end_membership(actor_id, session_id, vault_id, user_id, "removed")
+        with self._db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            policy.require(conn, actor_id, vault_id, Permission.SHARE)
+            rows = self._require_ending_rows(conn, vault_id, user_id)
+            notifications = self._end_membership(conn, actor_id, session_id, rows, "removed")
+        self._account_events.publish_many(notifications)
 
     def leave(self, user_id: str, session_id: str, vault_id: str) -> None:
-        self._end_membership(user_id, session_id, vault_id, user_id, "left")
+        def identities(rows: Sequence[sqlite3.Row]) -> tuple[tuple[str, str], ...]:
+            return tuple((row["vault_id"], row["id"]) for row in rows)
+
+        deadline = monotonic() + _LEAVE_TIMEOUT
+        initial: list[sqlite3.Row] = []
+        with self._db.connect() as conn:
+            conn.execute("BEGIN")
+            scope = self._leave_scope(conn, user_id, vault_id, ending_rows=initial)
+
+        # The relay calls DocumentService.store, which needs its own SQLite writer.
+        _, _, note_ids = scope
+        self._flush_leave_notes(note_ids, deadline)
+
+        current: list[sqlite3.Row] = []
+        with self._db.connect() as conn:
+            # SQLite's default writer wait alone exceeds the entire Leave budget.
+            wait_ms = int(_leave_remaining(deadline) * 1000)
+            conn.execute(f"PRAGMA busy_timeout = {wait_ms}")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    raise SyncUnavailable() from exc
+                raise
+            checked = self._leave_scope(conn, user_id, vault_id, ending_rows=current)
+            if checked != scope or identities(current) != identities(initial):
+                raise SyncUnavailable()
+            _leave_remaining(deadline)
+            notifications = self._end_membership(conn, user_id, session_id, current, "left")
+            _leave_remaining(deadline)
+        self._account_events.publish_many(notifications)
 
     def people(self, user_id: str, vault_id: str) -> PeopleView:
         with self._db.connect() as conn:

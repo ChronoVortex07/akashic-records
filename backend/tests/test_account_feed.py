@@ -17,6 +17,7 @@ from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.shares import ShareService
 from tests.conftest import FakeClock, make_share
 from tests.test_accounts import insert_user
+from tests.test_api_sync import FakeSyncClient
 
 
 OWNER_ID = "01" * 16
@@ -79,6 +80,7 @@ def account_case(database: Database, clock: FakeClock) -> AccountCase:
         AuditLog(database, clock),
         clock,
         account_events,
+        sync_client=FakeSyncClient(),
     )
     roots.create_root(
         OWNER_ID,

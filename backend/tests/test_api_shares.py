@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 
+import knowledge_api.sync.shares as shares_module
 from knowledge_api.accounts.models import UserStatus
 from knowledge_api.app import create_app
 from knowledge_api.db import Database
+from knowledge_api.sync.models import TreeOp
+from knowledge_api.sync.sync_client import SyncUnavailable, UnixSyncClient
 from tests.conftest import make_share
 from tests.test_accounts import insert_user
 from tests.test_api_sync import FakeSyncClient, _sync_settings
 from tests.test_api_v2 import _auth, _error, _exchange
+from tests.test_sync_nesting import nest
 from tests.test_sync_shares import FRIEND, OTHER, OWNER, VAULT
 
 
@@ -116,6 +122,238 @@ def test_people_role_remove_leave_withdraw_and_decline_routes(share_api):
         else:
             result = client.delete(f"/v2/vaults/{VAULT}/invitations/{invitation_id}", headers=owner)
         assert (result.status_code, result.content) == (204, b"")
+
+
+def _notes(app, session, root, *ids):
+    results = app.tree_service.apply_ops(OWNER, session, root, [
+        TreeOp(node, "create", node, name=f"{node}.md", kind="note") for node in ids
+    ])
+    assert all(result.status == "ok" for result in results)
+
+
+def _leave_state(app):
+    with app.database.connect() as conn:
+        return {
+            table: list(map(tuple, conn.execute(f"SELECT * FROM {table} ORDER BY rowid")))
+            for table in (
+                "vault_shares", "audit_events", "account_feed_events", "account_feed_state", "kick_outbox",
+                "vaults", "nodes", "companion_coverage",
+            )
+        }
+
+
+def test_leave_flushes_live_nested_notes_before_membership_and_kicks(share_api):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    nested, unrelated = "11" * 16, "12" * 16
+    root_note, nested_note, tombstone, mount, attachment, other = (f"{n:02x}" * 16 for n in range(32, 38))
+    for root in (nested, unrelated):
+        app.root_service.create_root(OWNER, session, root_id=root, name=f"{root}.md", kind="file")
+    _notes(app, session, VAULT, tombstone, mount, root_note)
+    _notes(app, session, nested, nested_note)
+    _notes(app, session, unrelated, other)
+    results = app.tree_service.apply_ops(OWNER, session, VAULT, [
+        TreeOp(attachment, "create", attachment, name="image.png", kind="file"),
+        TreeOp("30" * 16, "delete", tombstone),
+    ])
+    assert [r.status for r in results] == ["ok", "ok"]
+    with app.database.connect() as conn:
+        nest(conn, VAULT, nested, mount)
+    share = make_share(app.database, VAULT, FRIEND, "editor")
+    before = _leave_state(app)
+
+    def during_store(flushed_ids, timeout):
+        assert set(flushed_ids) == {root_note, nested_note}
+        assert 0 < timeout <= 3.0
+        # DocumentService.store needs its own writer while the request waits.
+        with app.database.connect() as conn:
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("BEGIN IMMEDIATE")
+            assert conn.execute("SELECT status FROM vault_shares WHERE id = ?", (share,)).fetchone()[0] == "active"
+        assert _leave_state(app) == before
+
+    app.sync_client.on_flush_dirty = during_store
+    response = client.post(f"/v2/vaults/{VAULT}/leave", headers=_auth(pairs[FRIEND].access_token))
+    assert response.status_code == 204
+    assert response.content == b""
+    (flushed_ids, _), = app.sync_client.flush_dirty_calls
+    assert flushed_ids == (root_note, nested_note)
+    assert app.sync_client.flush_calls == []
+    with app.database.connect() as conn:
+        membership_status = conn.execute("SELECT status FROM vault_shares WHERE id = ?", (share,)).fetchone()[0]
+        assert membership_status == "left"
+        assert {r[0] for r in conn.execute("SELECT target_id FROM kick_outbox WHERE kind = 'user_root'")} == {
+            f"{FRIEND}:{VAULT}", f"{FRIEND}:{nested}",
+        }
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "timeout", "malformed"])
+def test_leave_store_failure_keeps_membership_and_all_companions(share_api, monkeypatch, tmp_path, failure):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    companion, second = "11" * 16, "12" * 16
+    notes = ("20" * 16, "21" * 16, "22" * 16)
+    make_share(app.database, VAULT, FRIEND, "editor")
+    for root in (companion, second):
+        app.root_service.create_root(OWNER, session, root_id=root, name=f"{root}.md", kind="file")
+    for root, note in zip((VAULT, companion, second), notes):
+        _notes(app, session, root, note)
+    app.share_service.grant_companions(OWNER, session, VAULT, [companion])
+    app.share_service.grant_companions(OWNER, session, companion, [second])
+    before = _leave_state(app)
+    assert len(before["vault_shares"]) == 3
+    published = []
+    monkeypatch.setattr(app.feed_notifier, "publish_account", lambda *args: published.append(args))
+    if failure == "unavailable":
+        app.sync_client.flush_dirty_failure = SyncUnavailable()
+    else:
+        unix = UnixSyncClient(tmp_path / "sync.sock", b"x" * 32)
+
+        def post(path, **kwargs):
+            if failure == "timeout":
+                raise TimeoutError()
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"stored": False})
+
+        monkeypatch.setattr(unix._client, "post", post)
+        app.sync_client.on_flush_dirty = lambda ids, timeout: unix.flush_dirty(ids, timeout=timeout)
+
+    response = client.post(f"/v2/vaults/{VAULT}/leave", headers=_auth(pairs[FRIEND].access_token))
+    error = _error(response, 503, "sync_unavailable")
+    assert error["message"] == "Sync service is temporarily unavailable"
+    assert [ids for ids, _ in app.sync_client.flush_dirty_calls] == [notes]
+    after = _leave_state(app)
+    assert after == before
+    assert published == []
+
+
+@pytest.mark.parametrize("change", ["regrant", "nested_note", "nested_root", "companion_regrant", "lost_access"])
+def test_leave_rechecks_membership_after_the_store_callback(share_api, change):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    nested, companion = "11" * 16, "12" * 16
+    app.root_service.create_root(OWNER, session, root_id=nested, name="Nested", kind="folder")
+    app.root_service.create_root(OWNER, session, root_id=companion, name="File.md", kind="file")
+    _notes(app, session, VAULT, "20" * 16)
+    with app.database.connect() as conn:
+        conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (VAULT, nested))
+    lead = make_share(app.database, VAULT, FRIEND, "editor")
+    if change == "companion_regrant":
+        app.share_service.grant_companions(OWNER, session, VAULT, [companion])
+    changed_state = None
+
+    def race(ids, timeout):
+        nonlocal changed_state
+        if change == "nested_note":
+            _notes(app, session, nested, "21" * 16)
+        elif change == "nested_root":
+            with app.database.connect() as conn:
+                conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (VAULT, companion))
+        else:
+            target = companion if change == "companion_regrant" else VAULT
+            with app.database.connect() as conn:
+                conn.execute("UPDATE vault_shares SET status = 'removed' WHERE vault_id = ?", (target,))
+            if change == "regrant":
+                assert make_share(app.database, VAULT, FRIEND, "editor") != lead
+            elif change == "companion_regrant":
+                app.share_service.grant_companions(OWNER, session, VAULT, [companion])
+        changed_state = _leave_state(app)
+
+    app.sync_client.on_flush_dirty = race
+    response = client.post(f"/v2/vaults/{VAULT}/leave", headers=_auth(pairs[FRIEND].access_token))
+    if change == "lost_access":
+        _error(response, 404, "not_found")
+    else:
+        _error(response, 503, "sync_unavailable")
+    assert _leave_state(app) == changed_state
+
+
+@pytest.mark.parametrize("actor", [OWNER, OTHER], ids=["owner", "manager"])
+def test_remove_owner_and_inherited_leave_do_not_flush(share_api, actor):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    nested = "11" * 16
+    app.root_service.create_root(OWNER, session, root_id=nested, name="Nested", kind="folder")
+    _notes(app, session, nested, "20" * 16)
+    with app.database.connect() as conn:
+        conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (VAULT, nested))
+    make_share(app.database, VAULT, FRIEND, "editor")
+    for user in (OWNER, OTHER):
+        _error(client.post(f"/v2/vaults/{VAULT}/leave", headers=_auth(pairs[user].access_token)), 404, "not_found")
+    friend = _auth(pairs[FRIEND].access_token)
+    _error(client.post(f"/v2/vaults/{nested}/leave", headers=friend), 409, "role_inherited")
+    if actor == OTHER:
+        make_share(app.database, VAULT, OTHER, "manager")
+    response = client.delete(f"/v2/vaults/{VAULT}/people/{FRIEND}", headers=_auth(pairs[actor].access_token))
+    assert response.status_code == 204
+    make_share(app.database, nested, FRIEND, "viewer")
+    with app.database.connect() as conn:
+        conn.execute("UPDATE nodes SET deleted_at = created_at WHERE vault_id = ?", (nested,))
+    assert client.post(f"/v2/vaults/{nested}/leave", headers=friend).status_code == 204
+    assert app.sync_client.flush_dirty_calls == []
+
+
+@pytest.mark.parametrize("outcome", ["stored", "batch_failure", "final_failure", "deadline", "late_reply"])
+def test_leave_rechecks_earlier_batches_with_one_total_deadline(share_api, monkeypatch, outcome):
+    app, client, _, pairs = share_api
+    ids = tuple(f"{n:032x}" for n in range(1, 1026))
+    _notes(app, pairs[OWNER].device_session_id, VAULT, *reversed(ids))
+    make_share(app.database, VAULT, FRIEND, "editor")
+    before = _leave_state(app)
+    elapsed = 0.0
+    monkeypatch.setattr(shares_module, "monotonic", lambda: elapsed)
+    dirty = set(ids)
+
+    def store(batch, timeout):
+        nonlocal elapsed
+        assert timeout == 3.0 - elapsed > 0
+        elapsed += 0.75
+        call = len(app.sync_client.flush_dirty_calls)
+        if call == 2:
+            dirty.add(ids[0])  # A new deletion on the relay while storing the later batch.
+            if outcome == "batch_failure":
+                raise SyncUnavailable()
+            if outcome == "deadline":
+                elapsed = 3.0
+        if call == 3:
+            if outcome == "final_failure" and ids[0] in batch:
+                raise SyncUnavailable()
+            if outcome == "late_reply":
+                elapsed = 3.0
+        dirty.difference_update(batch)
+
+    app.sync_client.on_flush_dirty = store
+    response = client.post(f"/v2/vaults/{VAULT}/leave", headers=_auth(pairs[FRIEND].access_token))
+    if outcome == "stored":
+        assert response.status_code == 204
+        assert not dirty
+    else:
+        _error(response, 503, "sync_unavailable")
+        assert _leave_state(app) == before
+    batches = [ids[:1024], ids[1024:]]
+    if outcome not in ("batch_failure", "deadline"):
+        batches.append(ids)
+    assert [batch for batch, _ in app.sync_client.flush_dirty_calls] == batches
+
+
+def test_leave_rolls_back_if_the_deadline_expires_before_commit(share_api, monkeypatch):
+    app, client, _, pairs = share_api
+    _notes(app, pairs[OWNER].device_session_id, VAULT, "20" * 16)
+    make_share(app.database, VAULT, FRIEND, "editor")
+    before = _leave_state(app)
+    elapsed = 0.0
+    monkeypatch.setattr(shares_module, "monotonic", lambda: elapsed)
+    apply = shares_module.apply_access_change
+
+    def slow_change(*args):
+        nonlocal elapsed
+        notifications = apply(*args)
+        elapsed = 3.0
+        return notifications
+
+    monkeypatch.setattr(shares_module, "apply_access_change", slow_change)
+    response = client.post(f"/v2/vaults/{VAULT}/leave", headers=_auth(pairs[FRIEND].access_token))
+    _error(response, 503, "sync_unavailable")
+    assert _leave_state(app) == before
 
 
 ROUTES = [

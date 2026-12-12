@@ -17,6 +17,7 @@ from tests.conftest import FakeClock, make_share
 from tests.test_account_feed import CommitCheckingNotifier
 from tests.test_accounts import insert_user
 from tests.test_api_shares import share_api
+from tests.test_api_sync import FakeSyncClient
 from tests.test_api_v2 import _auth, _error
 from tests.test_sync_nesting import nest, _stable_error
 
@@ -53,7 +54,7 @@ def access_case(database, clock):
     feed = AccountFeed(database, clock)
     coordinator = AccountFeedCoordinator(feed, notifier)
     roots = RootService(database, clock, coordinator)
-    shares = ShareService(database, AuditLog(database, clock), clock, coordinator)
+    shares = ShareService(database, AuditLog(database, clock), clock, coordinator, sync_client=FakeSyncClient())
     tree = TreeService(database, AuditLog(database, clock), clock, notifier)
     for root, name in ((ROOT, "Private parent"), (NESTED, "Nested"), (DEEP, "Deep")):
         roots.create_root(OWNER, SESSION, root_id=root, name=name, kind="folder")
