@@ -794,6 +794,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       stopSyncing: (rootId, generation) => this.stopSyncingFromMenu(rootId, generation),
       makeLocal: (rootId, rel, generation) => this.makeLocalFromMenu(rootId, rel, generation),
       includeLocal: (rootId, rel, generation) => this.includeLocalFromMenu(rootId, rel, generation),
+      shareNodeId: (file, target) => {
+        const primary = this.syncEngine && pinShareTarget(this.syncEngine, target);
+        return primary && this.app.vault.getAbstractFileByPath(primary.path) === file ? primary.nodeId : null;
+      },
       share: (target, generation) => this.openShareTarget(target, generation),
       history: (rootId, nodeId, mode, generation) =>
         this.openHistoryModal(rootId, nodeId, mode, generation),

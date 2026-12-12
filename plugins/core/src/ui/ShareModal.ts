@@ -255,7 +255,7 @@ export class ShareModal extends Modal {
       box.type = 'checkbox';
       box.checked = !this.excluded.has(candidate.path);
       box.disabled = this.busy;
-      row.createSpan({ text: candidate.path });
+      row.createEl('bdi', { cls: 'akashic-attachment-path', text: candidate.path });
       box.addEventListener('click', () => {
         if (!this.current(generation) || this.busy || this.view === null) return;
         if (box.checked) this.excluded.delete(candidate.path);

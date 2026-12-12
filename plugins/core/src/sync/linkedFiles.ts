@@ -71,12 +71,6 @@ const RETRY_MS = [1_000, 2_000, 4_000];
 const MAX_BATCH_WAIT_MS = 5_000;
 const RESOLUTION_WINDOW_MS = 30_000;
 
-function subject(files: readonly CompanionFile[]): string {
-  const names = files.map((file) => file.path);
-  if (names.length <= 2) return names.join(' and ');
-  return names.slice(0, -1).join(', ') + ', and ' + names.at(-1)!;
-}
-
 function linkpaths(links: Iterable<string> = []): Set<string> {
   const paths = new Set<string>();
   for (const link of links) {
@@ -542,8 +536,10 @@ export class LinkedFiles {
       const leads = companionLeads(engine, source.rootId);
       const unchanged = () => active() && items.every((item) => matchesNode(engine, item, 'file'));
       if (!unchanged() || !items.every((item) => item.grantFrom.every((id) => leads.has(id)))) return;
+      const count = items.length === 1 ? '1 file' : `${items.length} files`;
       const choice = await this.host.prompt({
-        message: `Share ${subject(items)} with the people who have ${noteBasename(note.name)}?`,
+        message: `Share ${count} with the people who have ${noteBasename(note.name)}?`,
+        paths: items.map((item) => item.path),
         actions: [{ id: 'share', label: 'Share' }, { id: 'skip', label: 'Not now' }],
       });
       if (choice === 'share') {

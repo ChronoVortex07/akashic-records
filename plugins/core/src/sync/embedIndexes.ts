@@ -12,29 +12,19 @@ interface EmbedIndex {
   restored?: readonly EmbedCache[];
 }
 
-/** A restored cache has no source digest. Only accept literal embeds we can
- * corroborate on disk, outside ambiguous Markdown contexts. Never infer new
- * links from text. A changed event supplies the full digest for complex notes. */
+/** Obsidian decides what is an embed. For an untouched restored note we
+ * have no digest, so verify each cached occurrence at its exact offsets. */
 export async function verifiedLinks(index: EmbedIndex, data: string): Promise<ReadonlySet<string>> {
   if (index.digest) {
     const hash = await sha256Bytes(new TextEncoder().encode(data));
     return hash === await index.digest ? index.links : new Set();
   }
   const links = new Set<string>();
-  const text = data.replace(/\r\n/g, '\n');
-  // Skip a complete YAML header. If a code, comment, math or HTML region
-  // could contain the literal, wait for Obsidian's next parsed revision.
-  const header = /^\uFEFF?---[ \t]*\n(?:[^\n]*\n)*?---[ \t]*\n/.exec(text);
-  const start = header?.[0].length ?? 0;
-  const ambiguous = text.slice(start).search(/^\uFEFF?---[ \t]*\n|`|~~~|%%|\$|<[a-z!?/]/i);
-  for (const embed of index.restored ?? []) {
-    const original = embed.original ?? `![[${embed.link}]]`;
-    const offset = embed.position?.start.offset ?? text.indexOf(original);
-    if (offset < start || ambiguous >= 0 && start + ambiguous < offset) continue;
-    if (!/^!\[(?:\[|[^\]\n]*\]\()/.test(original) || !text.startsWith(original, offset)) continue;
-    const prefix = text.slice(text.lastIndexOf('\n', offset - 1) + 1, offset);
-    if (/^(?: {4}| *\t)|\\$/.test(prefix)) continue;
-    links.add(embed.link);
+  for (const { link, original, position } of index.restored ?? []) {
+    const start = position?.start?.offset;
+    const end = position?.end?.offset;
+    if (!original || !Number.isInteger(start) || start < 0 || end !== start + original.length) continue;
+    if (data.startsWith(original, start)) links.add(link);
   }
   return links;
 }
@@ -56,12 +46,12 @@ export class EmbedIndexes {
     this.touched.add(file);
   }
 
-  /** Obsidian keeps the TFile and does not re-index an ordinary rename. */
+  /** Only a live index can be verified by digest across a rename. */
   rename(file: TAbstractFile, oldPath: string): void {
     if (!(file instanceof TFile)) return;
     const index = this.indexes.get(file);
-    if (index?.path === oldPath) index.path = file.path;
-    else if (index) this.touch(file);
+    if (index?.path === oldPath && !index.restored) index.path = file.path;
+    else this.touch(file);
   }
 
   changed(file: TFile, data: string, cache: CachedMetadata): ReadonlySet<string> {
@@ -92,7 +82,8 @@ export class EmbedIndexes {
     if (!Object.hasOwn(metadataCache.resolvedLinks, note.path)) return;
     const cache = metadataCache.getFileCache(note);
     if (!cache) return;
-    const restored = { path: note.path, links: new Set(cache.embeds?.map(({ link }) => link)), restored: cache.embeds };
+    const embeds = cache.embeds ?? [];
+    const restored = { path: note.path, links: new Set(embeds.map(({ link }) => link)), restored: embeds };
     this.indexes.set(note, restored);
     return restored;
   }

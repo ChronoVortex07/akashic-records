@@ -149,8 +149,15 @@ body:not(.is-phone) .modal.akashic-linked-files {
 .akashic-linked-files .modal-title {
   white-space: normal;
   overflow-wrap: anywhere;
+}
+.akashic-linked-files .modal-title,
+.akashic-linked-paths {
   max-height: 50vh;
   overflow-y: auto;
+}
+.akashic-attachment-path {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
 }
 .akashic-linked-files .setting-item-control {
   flex-wrap: wrap;
@@ -198,7 +205,6 @@ body:not(.is-phone) .modal.akashic-share-modal {
 .akashic-share-embeds-file {
   padding-left: var(--size-4-6);
   color: var(--text-muted);
-  overflow-wrap: anywhere;
 }
 .akashic-share-email {
   width: 100%;

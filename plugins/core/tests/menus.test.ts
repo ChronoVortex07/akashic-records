@@ -58,6 +58,7 @@ function host(context: MenuRootContext | null): AkashicMenuHost {
     stopSyncing: vi.fn(async () => undefined),
     makeLocal: vi.fn(async () => undefined),
     includeLocal: vi.fn(async () => undefined),
+    shareNodeId: () => 'b'.repeat(32),
     share: vi.fn(),
     history: vi.fn(),
     showTransfers: vi.fn(),
@@ -256,7 +257,8 @@ describe('Akashic context menus', () => {
   it('local Share makes the item Akashic before opening sharing', async () => {
     const menu = new TestMenu();
     const menuHost = host(null);
-    addAkashicFileMenu(menu as never, folder('Daily'), menuHost);
+    const daily = await new Vault().createFolder('Daily');
+    addAkashicFileMenu(menu as never, daily, menuHost);
 
     menu.click('Share…');
     await flush();
@@ -265,6 +267,20 @@ describe('Akashic context menus', () => {
     expect(menuHost.share).toHaveBeenCalledExactlyOnceWith(
       { rootId: ROOT, rel: '', name: 'Daily', kind: 'folder' }, 3,
     );
+  });
+
+  it('local Share ignores a replacement at the original path', async () => {
+    const vault = new Vault();
+    const daily = await vault.create('Daily.md', '');
+    const menu = new TestMenu();
+    const menuHost = host(null);
+    addAkashicFileMenu(menu as never, daily, menuHost);
+    await vault.delete(daily);
+    await vault.create('Daily.md', '');
+    menu.click('Share…');
+    await flush();
+    expect(menuHost.makeAkashic).not.toHaveBeenCalled();
+    expect(menuHost.share).not.toHaveBeenCalled();
   });
 
   it('always-local and Make-local items do not get root actions', () => {

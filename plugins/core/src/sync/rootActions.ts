@@ -166,6 +166,7 @@ export interface RootActionChoice {
 
 export interface RootActionPromptRequest {
   message: string;
+  paths?: readonly string[];
   actions: RootActionChoice[];
 }
 
@@ -930,6 +931,12 @@ export class RootActionModal extends Modal {
   override onOpen(): void {
     this.setTitle(this.request.message);
     this.contentEl.empty();
+    if (this.request.paths?.length) {
+      const list = this.contentEl.createEl('ol', { cls: 'akashic-linked-paths' });
+      for (const path of this.request.paths) {
+        list.createEl('li').createEl('bdi', { cls: 'akashic-attachment-path', text: path });
+      }
+    }
     const controls = new Setting(this.contentEl);
     for (const action of this.request.actions) {
       controls.addButton((button) => {
