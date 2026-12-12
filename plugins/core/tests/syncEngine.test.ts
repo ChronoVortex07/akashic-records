@@ -744,9 +744,9 @@ describe('SyncEngine lifecycle', () => {
     let failAppend = false;
     const f = await makeFixture({ wrapStore: (durable) => new Proxy(durable, {
       get(target, property, receiver) {
-        if (property === 'appendUpdate') return async (id: string, update: Uint8Array) => {
+        if (property === 'appendUpdate') return async (...args: Parameters<LocalStore['appendUpdate']>) => {
           if (failAppend) throw new Error('append failed');
-          await durable.appendUpdate(id, update);
+          await durable.appendUpdate(...args);
         };
         const value: unknown = Reflect.get(target, property, receiver);
         return typeof value === 'function' ? value.bind(target) : value;
@@ -2938,9 +2938,9 @@ describe('SyncEngine lifecycle', () => {
     const fixture = await makeFixture({
       wrapStore: (durable) => new Proxy(durable, {
         get(target, property, receiver) {
-          if (property === 'appendUpdate') return async (nodeId: string, update: Uint8Array) => {
+          if (property === 'appendUpdate') return async (...args: Parameters<LocalStore['appendUpdate']>) => {
             if (failAppend) throw new Error('IndexedDB append failed');
-            await durable.appendUpdate(nodeId, update);
+            await durable.appendUpdate(...args);
           };
           const value: unknown = Reflect.get(target, property, receiver);
           return typeof value === 'function' ? value.bind(target) : value;

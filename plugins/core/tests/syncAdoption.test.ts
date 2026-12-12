@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
-import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { startTestServer, type TestServer } from '@akashic-records/sync-server/testing';
 import { IDBFactory } from 'fake-indexeddb';
 import { editorInfoField } from 'obsidian';
@@ -315,6 +315,39 @@ describe('split adoption', () => {
       expect.soft(received.getText('content').toString()).not.toBe('');
       received.destroy();
     }
+  });
+
+  it('an unacknowledged editor update follows the split without counting the stale file twice', async () => {
+    const f = await fixture();
+    const source = f.parent;
+    const doc = await f.engine.attach(NOTE, 'live');
+    const release = HocuspocusProvider.prototype.decrementUnsyncedChanges;
+    const held: HocuspocusProvider[] = [];
+    vi.spyOn(HocuspocusProvider.prototype, 'decrementUnsyncedChanges').mockImplementation(function (this: HocuspocusProvider) {
+      held.push(this);
+    });
+    doc.getText('content').insert(4, ' typed');
+    await f.engine.ingestDisk(NOTE, 'base typed');
+    expect(await f.vault.readText('A/Shared/Note.md')).toBe('base');
+    const before = await source.noteUploads();
+    expect(before).toHaveLength(1);
+    await f.split(); await f.engine.rootsSettled();
+    await f.engine.attach(NOTE, 'live');
+    const nested = await f.nested();
+    const runtime = f.engine.runtime(N)!;
+    const { docs } = runtime as unknown as { docs: DocManager };
+    await vi.waitFor(() => expect(held.some((p) => p.awareness === docs.awareness(NOTE))).toBe(true));
+    expect(await source.noteUploads()).toEqual([]);
+    expect(await nested.noteUploads()).toHaveLength(1);
+    expect(await nested.noteUploads()).toEqual(before);
+    expect(docs.pendingNoteIds()).toEqual(new Set([NOTE]));
+    expect(f.engine.runtime(N)!.ydoc(NOTE)!.getText('content').toString()).toBe('base typed');
+    for (const provider of held) {
+      if (provider.awareness === docs.awareness(NOTE)) release.call(provider);
+    }
+    await vi.waitFor(() => expect(docs.pendingNoteIds().size).toBe(0));
+    expect(await nested.noteUploads()).toEqual([]);
+    expect(f.server.liveText(NOTE)).toBe('base typed');
   });
 
   it('typing ahead of the unsaved file survives the split hand-over', async () => {
@@ -995,7 +1028,11 @@ async function crashAndResume(kind: 'folder' | 'file', step: typeof steps[number
   const updates = await nested.updates(NOTE);
   expect(new Set(updates.map((u) => [...u].join(','))).size).toBe(updates.length);
   expect(await f.registry.pendingAdoptions()).toEqual([]);
-  expect(await f.vault.readText(kind === 'folder' ? 'A/Shared/Note.md' : 'A/Note.md')).toBe('base');
+  // First online reconciliation now replays the cache without waiting for an editor.
+  await vi.waitFor(async () => {
+    expect(await f.vault.readText(kind === 'folder' ? 'A/Shared/Note.md' : 'A/Note.md')).toBe('base offline');
+    expect(f.server.liveText(NOTE) ?? f.server.kapi.text(NOTE)).toBe('base offline');
+  });
   zeroTransfers(f); doc.destroy(); restored.destroy();
 }
 
