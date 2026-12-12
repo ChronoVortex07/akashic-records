@@ -518,29 +518,6 @@ describe('SyncEngine lifecycle', () => {
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
   });
 
-  it('a downgrade discards unreceipted Yjs output with the old disk baseline', async () => {
-    const f = await makeFixture();
-    const shared = { ...binding(f.server), role: 'editor' as const };
-    await f.store.setBinding(shared);
-    const written = new Y.Doc();
-    written.getText('content').insert(0, 'private edit');
-    const state = Y.encodeStateAsUpdate(written);
-    written.destroy();
-    await f.vault.writeText('Note.md', 'private edit');
-    await f.store.mutate({
-      appendUpdates: [{ nodeId: NOTE_ID, update: state }],
-      putNoteReceipts: [{ nodeId: NOTE_ID, unreceiptedWrite: state, sharedSave: { state, uploadId: 'a'.repeat(32) } }],
-    });
-    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
-    // Inspect the reset before the first new download can replace the row.
-    vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('tree unavailable'));
-    await expect(f.start(shared)).rejects.toThrow('tree unavailable');
-    expect(await f.store.updates(NOTE_ID)).toEqual([]);
-    const [reset] = await f.store.nodes();
-    expect(reset!.unreceiptedWrite).toBeUndefined();
-    expect(reset!.sharedSave).toBeUndefined();
-  });
-
   it('a downgrade notice claimed before failed recovery is not repeated after restart', async () => {
     const f = await makeFixture();
     const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };

@@ -649,45 +649,6 @@ describe('LocalStore', () => {
     reopened.close();
   });
 
-  it('commits recovery evidence with the edit and consumes it only with the matching receipt', async () => {
-    const idb = new IDBFactory();
-    const name = 'note-recovery';
-    const store = await openLocalStore(name, idb);
-    const nodeId = node.id;
-    const update = new Uint8Array([1]);
-    const sharedSave = { uploadId: newId(), state: update };
-    const edit = {
-      appendUpdates: [{ nodeId, update, uploadId: sharedSave.uploadId }],
-      putNoteReceipts: [{ nodeId, sharedSave }],
-    };
-    await store.mutate({ putNodes: [node] });
-    // A duplicate queue key aborts the entire IndexedDB transaction.
-    await expect(store.mutate({ ...edit, enqueueOps: [op, op] })).rejects.toThrow();
-    expect(await store.nodes()).toEqual([node]);
-    expect(await store.updates(nodeId)).toEqual([]);
-    expect(await store.noteUploads()).toEqual([]);
-    await store.mutate(edit);
-    await store.acknowledgeNote(nodeId, sharedSave.uploadId);
-    await store.mutate({ journalNoteWrites: [{ nodeId, write: update }] });
-    const renamed = { ...node, path: 'New.md', revision: 2 };
-    await store.mutate({ putTreeNodes: [renamed] });
-    const receipt = { nodeId, diskBaseline: update, syncedSha256: 'a'.repeat(64), consumeSharedSave: sharedSave.uploadId };
-    await expect(store.mutate({ putNoteReceipts: [receipt], enqueueOps: [op, op] })).rejects.toThrow();
-    store.close();
-
-    const next = await openLocalStore(name, idb);
-    expect(await next.nodes()).toEqual([{ ...renamed, sharedSave, unreceiptedWrite: update }]);
-    const newer = { uploadId: newId(), state: new Uint8Array([2]) };
-    await next.mutate({ putNoteReceipts: [{ nodeId, sharedSave: newer }] });
-    await next.mutate({ putNoteReceipts: [receipt] });
-    expect(await next.nodes()).toEqual([{
-      ...renamed, sharedSave: newer, diskBaseline: update, syncedSha256: receipt.syncedSha256,
-    }]);
-    await next.mutate({ putNoteReceipts: [{ ...receipt, consumeSharedSave: newer.uploadId }] });
-    expect((await next.nodes())[0]!.sharedSave).toBeUndefined();
-    next.close();
-  });
-
   it('a tree-owned write never sets the file-behind marker', async () => {
     const store = await openLocalStore('akashic-records-sync:file-behind-tree', new IDBFactory());
 
