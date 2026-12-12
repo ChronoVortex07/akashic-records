@@ -386,7 +386,7 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      startup is not ingested by startup. Evidence, specs, both reviews, both attempt reports: `.claude/spool/startup-race/`.
      Under `--cpus 0.5` the full plugin suite shows contention-only failures that also fail on BASE (e.g. "grantee top
      deletion Leave" 1/6 on `2ffd937`).
-     **0.7.0-beta.3 IN PROGRESS (local branch `beta3-n1-fixes`, not pushed) — owner N1 findings on beta.2 + rulings
+     **0.7.0-beta.3 MERGED to main 2026-12-12 (was branch `beta3-n1-fixes`; final gate green at `24673f8`; round-8 full review 0 P1 and no grant-affecting finding; scoped round-9 review clean at P1/P2 for its commit) — owner N1 findings on beta.2 + rulings
      2026-12-12; owner: ship ALL of it together; S-R1 → beta.4.** Commits: `f675906` hover Share targets the hovered folder
      (was always the root, since 3R-1) + invitations checked on panel open/reveal, real `Shared with me` expand, foreground,
      reconnect, 60 s while visible (ruling: device-side; ADR-018 keeps invitations out of the account feed) + a refresh button
@@ -415,7 +415,9 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      (fail-safe lost/duplicate prompts: source rename, resolution gap, duplicate prompt after commit, metadata during a
      plugin write, direct-file dialog after a completed replacement) and r8 P3s (restored embed turned into code by
      offset-preserving fences — path stays visible; second invite after a split in the same dialog; an unrelated open prompt
-     expiring a ready attachment; reconnect joining a doomed invitation check); (4) S-R1 per-node startup isolation; (5) make
+     expiring a ready attachment; reconnect joining a doomed invitation check) and r9 (rename of a restored note before its
+     restored index loads, with the tree publishing the new path before the vault rename → image missing from Share until
+     re-index; fail-safe); (4) S-R1 per-node startup isolation; (5) make
      MemoryVault strict for missing directories (it hid the accepted-folder ENOENT); (6) H1-F1 server fix.
      Then: merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
      delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
