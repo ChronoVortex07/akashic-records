@@ -612,7 +612,7 @@ describe('LocalStore', () => {
     const update = new Uint8Array([1, 2]);
     const baselines = {
       syncedSha256: 'a'.repeat(64), diskBaseline: update, handoverBaseline: new Uint8Array([3]),
-      fileBehind: ['b'.repeat(64)],
+      fileBehind: ['b'.repeat(64)], noteUploadsTracked: true as const,
     };
     const renamed = { ...node, name: 'renamed.md', path: 'renamed.md', syncedSha256: baselines.syncedSha256 };
     await store.mutate({
@@ -633,11 +633,12 @@ describe('LocalStore', () => {
   it('a tree-owned write never sets the file-behind marker', async () => {
     const store = await openLocalStore('akashic-records-sync:file-behind-tree', new IDBFactory());
 
-    await store.mutate({ putTreeNodes: [{ ...node, fileBehind: ['b'.repeat(64)] }] });
+    await store.mutate({ putTreeNodes: [{ ...node, fileBehind: ['b'.repeat(64)], noteUploadsTracked: true }] });
 
     const [stored] = await store.nodes();
     expect(stored).toEqual(node);
     expect(stored).not.toHaveProperty('fileBehind');
+    expect(stored).not.toHaveProperty('noteUploadsTracked');
   });
 
   it('rejects a non-string file-behind marker', async () => {

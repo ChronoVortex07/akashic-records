@@ -9,12 +9,12 @@ import * as Y from 'yjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CheckAccess } from '../src/sync/access';
-import { DocManager } from '../src/sync/docs';
+import { DocManager, type DocManagerDeps } from '../src/sync/docs';
 import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
 import { PassCache, type PassApi } from '../src/sync/passes';
 import { sha256Bytes } from '../src/sync/hash';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
-import { deferred } from './helpers';
+import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const NOTE_ID = '10101010101010101010101010101010';
@@ -65,6 +65,190 @@ describe('local note uploads', () => {
     const replies = vi.spyOn(provider, 'decrementUnsyncedChanges').mockImplementation(() => undefined);
     return { release, replies };
   }
+
+  function manualRetries() {
+    const clock = new FakeClock();
+    return {
+      scheduler: { set: clock.setTimeout, clear: clock.clearTimeout },
+      fire: () => clock.advance(1_000),
+    };
+  }
+
+  it('defers document replay during a queued create and uploads after server creation', async () => {
+    const server = await serverWith([]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'created offline' });
+    const retries = manualRetries();
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID], 300, undefined, undefined,
+      undefined, undefined, undefined, retries.scheduler);
+    const issue = vi.mocked(api.issuePasses).getMockImplementation()!;
+    vi.mocked(api.issuePasses).mockImplementation((ids) => issue(ids.filter((id) => server.kapi.documents.has(id))));
+    await manager.retryPendingNotes();
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const opId = 'a'.repeat(32);
+    await store.mutate({ enqueueOps: [{
+      type: 'create', op_id: opId, node_id: NOTE_ID, parent_id: null, name: 'Note.md', kind: 'note',
+    }] });
+    await manager.noteCreatedLocally(NOTE_ID);
+    retries.fire();
+    await manager.retryPendingNotes();
+    await expect(manager.upload(NOTE_ID)).rejects.toThrow('creation is still queued');
+    expect(api.issuePasses).not.toHaveBeenCalled();
+    expect(manager.pendingNoteIds().has(NOTE_ID)).toBe(true);
+    expect(await store.noteUploads()).toHaveLength(1);
+
+    server.kapi.documents.set(NOTE_ID, encodedText(''));
+    await store.mutate({ dequeueOpIds: [opId], putPendingHooks: [{ nodeId: NOTE_ID, kind: 'upload' }] });
+    await manager.upload(NOTE_ID);
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('created offline');
+    expect(await store.noteUploads()).toEqual([]);
+    expect(manager.pendingNoteIds().size).toBe(0);
+  });
+
+  it('rejects an upload hook when the relay pass is omitted', async () => {
+    const server = await serverWith([]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'created offline' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
+    vi.mocked(api.issuePasses).mockResolvedValue({ passes: [] });
+    await manager.noteCreatedLocally(NOTE_ID);
+    await expect(manager.upload(NOTE_ID)).rejects.toThrow('upload did not complete');
+    expect(await store.noteUploads()).toHaveLength(1);
+  });
+
+  it('keeps a disk difference matching a mixed legacy log pending until relay acknowledgement', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello local' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const base = server.kapi.documents.get(NOTE_ID)!;
+    const syncedSha256 = await hash('hello');
+    await store.mutate({ putNodes: [{ ...(await store.nodes())[0]!, syncedSha256, diskBaseline: base }] });
+    const mixed = new Y.Doc();
+    Y.applyUpdate(mixed, base);
+    const before = Y.encodeStateVector(mixed);
+    mixed.getText('content').insert(5, ' local');
+    await store.appendUpdate(NOTE_ID, base);
+    await store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(mixed, before));
+    mixed.destroy();
+    const gate = deferred<void>();
+    let ack!: ReturnType<typeof holdAcks>;
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID], 300, (provider) => {
+      ack = holdAcks(provider);
+    });
+    const issue = vi.mocked(api.issuePasses).getMockImplementation()!;
+    vi.mocked(api.issuePasses).mockImplementation(async (ids) => { await gate.promise; return issue(ids); });
+    try {
+      await waitFor(() => vi.mocked(api.issuePasses).mock.calls.length > 0, 'missing legacy exchange');
+      expect(manager.pendingNoteIds()).toEqual(new Set([NOTE_ID]));
+      expect(manager.pendingAccessText().get(NOTE_ID)).toBe('hello local');
+      expect((await store.nodes())[0]!.syncedSha256).toBe(syncedSha256);
+    } finally {
+      gate.resolve();
+    }
+    await waitFor(() => ack?.replies.mock.calls.length === 1, 'missing legacy acknowledgement');
+    expect(manager.pendingNoteIds().has(NOTE_ID)).toBe(true);
+    expect((await store.nodes())[0]!.syncedSha256).toBe(syncedSha256);
+    ack.release();
+    await waitFor(() => manager.pendingNoteIds().size === 0, 'legacy change did not settle');
+    expect((await store.nodes())[0]!.syncedSha256).toBe(await hash('hello local'));
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello local');
+    expect(await persistedText(store, NOTE_ID)).toBe('hello local');
+    await manager.dispose();
+    const next = makeManager(server, store, vault, [NOTE_ID]);
+    await next.manager.retryPendingNotes();
+    expect(next.api.issuePasses).not.toHaveBeenCalled();
+  });
+
+  it('recovers a pending upload after the first live attachment fails without a detach or reopen', async () => {
+    const server = await serverWith([[NOTE_ID, '']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'offline' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    await store.appendUpdate(NOTE_ID, encodedText('offline'), 'a'.repeat(32));
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
+    vi.mocked(api.issuePasses).mockRejectedValueOnce(new Error('offline'));
+    await expect(manager.attach(NOTE_ID, 'live')).rejects.toThrow('offline');
+    expect(manager.pendingNoteIds().has(NOTE_ID)).toBe(true);
+    await waitFor(() => manager.pendingNoteIds().size === 0, 'failed live attachment suppressed retry');
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('offline');
+    expect(await store.noteUploads()).toEqual([]);
+    await waitFor(() => manager.ydoc(NOTE_ID) === null, 'failed live attachment retained ownership');
+  });
+
+  it('isolates an inventory read failure and retries that note after the file becomes readable', async () => {
+    const server = await serverWith([[NOTE_ID, ''], [OTHER_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello', 'Other.md': 'other' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    await putNote(store, vault, OTHER_ID, 'Other.md');
+    const syncedSha256 = await hash('hello');
+    await store.mutate({ putNodes: (await store.nodes()).map((node) => ({ ...node, syncedSha256 })) });
+    await store.appendUpdate(NOTE_ID, encodedText('hello'));
+    const read = vault.readText.bind(vault);
+    const failure = vi.spyOn(vault, 'readText').mockImplementation(async (path) => {
+      if (path === 'Note.md') throw new Error('file busy');
+      return read(path);
+    });
+    const { manager } = makeManager(server, store, vault, [NOTE_ID, OTHER_ID]);
+    const other = await manager.attach(OTHER_ID, 'live');
+    expect(other.getText('content').toString()).toBe('other');
+    expect(server.liveText(OTHER_ID)).toBe('other');
+    expect(manager.getStatusSummary().failures).toEqual([
+      { nodeId: NOTE_ID, kind: 'persistence', error: 'file busy' },
+    ]);
+    failure.mockRestore();
+    await waitFor(() => (server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)) === 'hello',
+      'inventory did not recover');
+    expect(manager.getStatusSummary().failures).toEqual([]);
+  });
+
+  it('replays a closed durable upload after deletion of the placement top without recreating it', async () => {
+    const server = await serverWith([[NOTE_ID, '']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Shared/Note.md': 'offline' });
+    await putNote(store, vault, NOTE_ID, 'Shared/Note.md');
+    await store.appendUpdate(NOTE_ID, encodedText('offline'), 'a'.repeat(32));
+    await vault.trash('Shared');
+    const { manager } = makeManager(server, store, vault, [NOTE_ID]);
+    await manager.retryPendingNotes();
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('offline');
+    expect(manager.pendingNoteIds().size).toBe(0);
+    expect(await store.noteUploads()).toEqual([]);
+    expect(await vault.list()).toEqual([]);
+    expect(vault.calls.some(({ method }) => method === 'processText' || method.startsWith('create'))).toBe(false);
+  });
+
+  it('bounds concurrent pass requests when backoff timers fire together', async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => String(index + 1).repeat(32));
+    const server = await serverWith(ids.map((id) => [id, ''] as const));
+    const store = await makeStore();
+    const vault = new MemoryVault(Object.fromEntries(ids.map((id) => [id + '.md', id])));
+    for (const id of ids) {
+      await putNote(store, vault, id, id + '.md');
+      await store.appendUpdate(id, encodedText(id), id);
+    }
+    const retries = manualRetries();
+    const { manager, api } = makeManager(server, store, vault, ids, 300, undefined, undefined,
+      undefined, undefined, undefined, retries.scheduler);
+    const issue = vi.mocked(api.issuePasses).getMockImplementation()!;
+    vi.mocked(api.issuePasses).mockRejectedValue(new Error('offline'));
+    await manager.retryPendingNotes();
+    expect(manager.pendingNoteIds().size).toBe(ids.length);
+    let concurrent = 0;
+    let peak = 0;
+    vi.mocked(api.issuePasses).mockImplementation(async (batch) => {
+      peak = Math.max(peak, ++concurrent);
+      await delay(50);
+      concurrent--;
+      return issue(batch);
+    });
+    retries.fire();
+    await waitFor(() => manager.pendingNoteIds().size === 0, 'scheduled retries did not finish');
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(await store.noteUploads()).toEqual([]);
+  });
 
   it('an editor update stays pending after local persistence until the relay acknowledges it', async () => {
     const { manager, store, doc, provider } = await editorFixture();
@@ -363,6 +547,13 @@ describe('local note uploads', () => {
     await waitFor(() => manager.pendingNoteIds().size === 0, 'disk change did not settle');
     expect(observed).not.toContain(OTHER_ID);
     if (kind !== 'changed') expect(observed).not.toContain(NOTE_ID);
+    if (kind === 'matching') {
+      await manager.retryPendingNotes();
+      await manager.dispose();
+      const next = makeManager(server, store, vault, [NOTE_ID, OTHER_ID]);
+      await next.manager.retryPendingNotes();
+      expect(next.api.issuePasses).not.toHaveBeenCalled();
+    }
   });
 
   it('reopening neither the note nor its editor is required for pending work to retry', async () => {
@@ -1876,6 +2067,7 @@ function makeManager(
   checkAccess?: CheckAccess,
   sharedSocket?: HocuspocusProviderWebsocket,
   onStatusChange?: () => void,
+  retryScheduler?: DocManagerDeps['retryScheduler'],
 ): ManagerFixture {
   const sockets: HocuspocusProviderWebsocket[] = [];
   const api: PassApi = {
@@ -1929,7 +2121,7 @@ function makeManager(
       return socket;
     },
     now: () => Date.now() / 1_000,
-    retryScheduler: {
+    retryScheduler: retryScheduler ?? {
       set: (callback, delayMs) => setTimeout(callback, delayMs),
       clear: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
     },

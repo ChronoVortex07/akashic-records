@@ -686,10 +686,8 @@ describe('SyncEngine multi-root core', () => {
     vi.stubGlobal('window', { setTimeout, clearTimeout });
     const f = await nestedFixture(true, 'editor');
     const cached = await openLocalStore('store-b', f.idb);
-    const synced = new Y.Doc();
-    synced.getText('content').insert(0, 'bravo');
-    await cached.appendUpdate(NOTE_B, Y.encodeStateAsUpdate(synced));
-    synced.destroy(); cached.close();
+    await seedSyncedNote(cached, NOTE_B, 'bravo');
+    cached.close();
     vi.mocked(f.api.applyOps).mockImplementation(async (rootId, operations) => ({
       results: operations.map((operation) => ({
         op_id: operation.op_id,
@@ -885,8 +883,7 @@ describe('SyncEngine multi-root core', () => {
     f.nodes.get(ROOT_B)!.push(nodeView(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean)));
     const seeded = await openLocalStore('store-b', f.idb);
     await seeded.mutate({ putNodes: [localNode(NOTE_CLEAN, 'Clean.md', 'note', await hash(clean), clean.length)] });
-    const synced = new Y.Doc(); synced.getText('content').insert(0, clean);
-    await seeded.appendUpdate(NOTE_CLEAN, Y.encodeStateAsUpdate(synced)); synced.destroy();
+    await seedSyncedNote(seeded, NOTE_CLEAN, clean);
     const updatesBefore = await seeded.updates(NOTE_B);
     seeded.close();
     await f.vault.writeText('B/Clean.md', clean);
@@ -3099,6 +3096,19 @@ async function nestedFixture(standalone: boolean, role: RootRecord['role'] = 'ow
   return { ...f, parent, nested, outer, mount, standalone: standalone ? records.find(({ rootId }) => rootId === ROOT_B)! : null };
 }
 
+/** The restore fixtures have a confirmed server copy and no document pass issuer. */
+async function seedSyncedNote(store: LocalStore, nodeId: string, text: string): Promise<void> {
+  const node = (await store.nodes()).find((entry) => entry.id === nodeId)!;
+  const synced = new Y.Doc();
+  synced.getText('content').insert(0, text);
+  const update = Y.encodeStateAsUpdate(synced);
+  synced.destroy();
+  await store.mutate({
+    putNodes: [{ ...node, diskBaseline: update, noteUploadsTracked: true }],
+    appendUpdates: [{ nodeId, update }],
+  });
+}
+
 /** R (holding the mount `Shared` of N) placed at `{folder}/A`, optionally inside a whole-vault root W. */
 async function placedNestedFixture(folder: string, role: RootRecord['role'], wholeVault = false) {
   vi.stubGlobal('window', { setTimeout, clearTimeout });
@@ -3109,10 +3119,8 @@ async function placedNestedFixture(folder: string, role: RootRecord['role'], who
     await f.vault.rename('A', top);
   }
   const cached = await openLocalStore('store-b', f.idb);
-  const synced = new Y.Doc();
-  synced.getText('content').insert(0, 'bravo');
-  await cached.appendUpdate(NOTE_B, Y.encodeStateAsUpdate(synced));
-  synced.destroy(); cached.close();
+  await seedSyncedNote(cached, NOTE_B, 'bravo');
+  cached.close();
   if (wholeVault) {
     await f.registry.putRoot({ rootId: ROOT_W, name: 'Vault', kind: 'folder', role: 'owner', ownerName: 'Owner',
       storeName: 'store-w', path: '', state: 'active' });
@@ -3144,10 +3152,8 @@ async function containerFixture(role: RootRecord['role'] = 'owner') {
   for (const [name, id, text] of [['store-a', NOTE_OWN, own], ['store-b', NOTE_B, 'bravo']] as const) {
     // The server copy a refused delete restores from.
     const cached = await openLocalStore(name, f.idb);
-    const synced = new Y.Doc();
-    synced.getText('content').insert(0, text);
-    await cached.appendUpdate(id, Y.encodeStateAsUpdate(synced));
-    synced.destroy(); cached.close();
+    await seedSyncedNote(cached, id, text);
+    cached.close();
   }
   await f.vault.writeText('A/Container/Own.md', own);
   f.vault.calls.length = 0;

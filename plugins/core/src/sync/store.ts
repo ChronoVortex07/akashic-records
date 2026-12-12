@@ -66,6 +66,8 @@ export interface LocalNode {
   size: number;
   /** Exact Yjs state corresponding to the last disk ingest/write-back. Absent on legacy rows. */
   diskBaseline?: Uint8Array;
+  /** From this baseline onward every unacknowledged local append carries an upload ID. */
+  noteUploadsTracked?: true;
   /** Detached editor state, retained until its next disk save or write-back. */
   handoverBaseline?: Uint8Array;
   /**
@@ -711,6 +713,7 @@ class IndexedDbLocalStore implements LocalStore {
         if (isObject(current) && current.diskBaseline instanceof Uint8Array) {
           next.diskBaseline = current.diskBaseline;
         }
+        if (isObject(current) && current.noteUploadsTracked === true) next.noteUploadsTracked = true;
         if (isObject(current) && current.handoverBaseline instanceof Uint8Array) {
           next.handoverBaseline = current.handoverBaseline;
         }
@@ -1022,6 +1025,7 @@ function queueAppend(transaction: IDBTransaction, { record, upload }: PreparedAp
 function treeOwnedNode(node: LocalNode): LocalNode {
   const next = { ...node };
   delete next.diskBaseline;
+  delete next.noteUploadsTracked;
   delete next.handoverBaseline;
   delete next.fileBehind;
   return next;
@@ -1072,6 +1076,7 @@ function isLocalNode(value: unknown): value is LocalNode {
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array) &&
+    (value.noteUploadsTracked === undefined || value.noteUploadsTracked === true) &&
     (value.handoverBaseline === undefined || value.handoverBaseline instanceof Uint8Array) &&
     (value.fileBehind === undefined
       || Array.isArray(value.fileBehind) && value.fileBehind.every((hash) => typeof hash === 'string'));

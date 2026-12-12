@@ -10,6 +10,9 @@ import diff from 'fast-diff';
 import * as Y from 'yjs';
 
 import type { VaultAdapter } from './adapter';
+import {
+  defaultRetryScheduler, INITIAL_RETRY_MS, MAX_RETRY_MS, NoteReplayQueue, NoteWork, type RetryScheduler, type RetryTimer,
+} from './noteReplay';
 import { PassCache, type PassApi } from './passes';
 import type { LocalNode, LocalStore } from './store';
 import { ownedTreeNodes, type DocHooks } from './tree';
@@ -17,9 +20,6 @@ import type { RoleGate } from './roleGate';
 
 const LOCAL_RELAY = Symbol('akashic-local-relay');
 const REMOTE_RELAY = Symbol('akashic-remote-relay');
-const INITIAL_RETRY_MS = 1_000;
-const MAX_RETRY_MS = 60_000;
-type RetryTimer = number | object;
 
 interface CloseSignal {
   type: 'akashic-close';
@@ -71,6 +71,7 @@ export interface DocumentStatusSummary {
 
 interface ManagedDoc {
   nodeId: string;
+  work: NoteWork;
   document: Y.Doc;
   networkDocument: Y.Doc;
   diskDocument: Y.Doc;
@@ -120,10 +121,7 @@ export interface DocManagerDeps {
   onStatusChange?: () => void;
   /** A note's provider (and so its Awareness) was replaced; open editors must rebind to it. */
   onAwarenessChange?: (nodeId: string) => void;
-  retryScheduler?: {
-    set(callback: () => void, delay: number): RetryTimer;
-    clear(timer: RetryTimer): void;
-  };
+  retryScheduler?: RetryScheduler;
 }
 
 /** Owns local Yjs state and multiplexes live documents over one provider socket. */
@@ -141,23 +139,13 @@ export class DocManager implements DocHooks {
   private readonly sharedSocketSource: (() => HocuspocusProviderWebsocket) | null;
   private readonly ownsSocket: boolean;
   private readonly passes: PassCache;
-  private readonly retryScheduler: NonNullable<DocManagerDeps['retryScheduler']>;
+  private readonly retryScheduler: RetryScheduler;
   private readonly onStatusChange: () => void;
   private readonly onAwarenessChange: (nodeId: string) => void;
   private readonly states = new Map<string, ManagedDoc>();
-  private readonly ingestedHandovers = new Map<string, Uint8Array>();
   private readonly loading = new Map<string, Promise<ManagedDoc>>();
-  private readonly liveRequests = new Set<string>();
-  private readonly revokedNodeIds = new Set<string>();
-  private readonly retired = new Set<string>();
-  private readonly uploads = new Map<string, { uploadId: string; closedText?: string }>();
-  private readonly diskChanges = new Map<string, { text: string; snapshot: boolean }>();
-  private readonly legacy = new Set<string>();
-  private readonly checkpoints = new Map<string, Promise<void>>();
-  private readonly failedCheckpoints = new Map<string, string>();
-  private readonly retries = new Map<string, Promise<void>>();
-  private readonly retryTimers = new Map<string, RetryTimer>();
-  private readonly retryDelays = new Map<string, number>();
+  private readonly notes = new Map<string, NoteWork>();
+  private readonly replay: NoteReplayQueue;
   private networkPaused = false;
   private readonly startup: Promise<void>;
   private socket: HocuspocusProviderWebsocket | null;
@@ -181,29 +169,46 @@ export class DocManager implements DocHooks {
     this.passes = new PassCache(deps.api, deps.now);
     this.onStatusChange = deps.onStatusChange ?? (() => undefined);
     this.onAwarenessChange = deps.onAwarenessChange ?? (() => undefined);
-    this.retryScheduler = deps.retryScheduler ?? {
-      set: (callback, delay) => window.setTimeout(callback, delay),
-      clear: (timer) => { if (typeof timer === 'number') window.clearTimeout(timer); },
-    };
+    this.retryScheduler = deps.retryScheduler ?? defaultRetryScheduler();
+    this.replay = new NoteReplayQueue(this.retryScheduler,
+      (work) => this.canRetry(work) && work.needsRetry, (work) => this.retryNote(work));
     this.startup = Promise.resolve().then(() => this.reconcileStartup());
     void this.retryPendingNotes().catch(() => undefined);
   }
 
+  private workFor(id: string): NoteWork {
+    let work = this.notes.get(id);
+    if (!work) {
+      work = new NoteWork(id);
+      this.notes.set(id, work);
+    }
+    return work;
+  }
+
   async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
     this.ensureActive();
-    if (mode === 'live') {
-      this.liveRequests.add(nodeId);
-      // Promote a closed-note replay even if its upload is still awaiting acknowledgement.
-      const loaded = this.states.get(nodeId);
-      if (loaded?.replaying) this.resolveSettledWaiters(loaded);
+    const work = this.workFor(nodeId);
+    if (mode === 'once') {
+      await this.ready(nodeId);
+      this.ensureActive();
+      const state = await this.stateForAttachment(nodeId);
+      this.ensureActive();
+      await this.runOnce(state, true);
+      if (state.replaying) await work.retry;
+      return state.document;
     }
-    await this.ready(nodeId);
-    this.ensureActive();
-    const state = await this.stateForAttachment(nodeId);
-    this.ensureActive();
-    if (mode === 'live') {
+    // A failed attempt may release only its own claim, even across detach/reattach.
+    const claim = work.live ??= { attaching: 0, attached: false };
+    claim.attaching++;
+    const loaded = this.states.get(nodeId);
+    if (loaded?.replaying) this.resolveSettledWaiters(loaded);
+    try {
+      await this.ready(nodeId);
+      this.ensureActive();
+      const state = await this.stateForAttachment(nodeId);
+      this.ensureActive();
       await this.enqueueLifecycle(state, async () => {
-        if (!this.liveRequests.has(nodeId)) {
+        if (work.live !== claim) {
           state.releaseRequested = true;
           await this.releaseState(state);
           return;
@@ -216,16 +221,23 @@ export class DocManager implements DocHooks {
         await this.alignDiskBaseline(state);
         this.setStatus(state, 'live');
       });
+      claim.attached = true;
       return state.document;
+    } finally {
+      claim.attaching--;
+      if (work.live === claim && !claim.attached && !claim.attaching) {
+        work.live = undefined;
+        this.replay.schedule(work);
+      }
     }
-
-    await this.runOnce(state, true);
-    if (state.replaying) await this.retries.get(nodeId);
-    return state.document;
   }
 
   detach(nodeId: string): void {
-    this.liveRequests.delete(nodeId);
+    const work = this.notes.get(nodeId);
+    if (work) {
+      work.live = undefined;
+      this.replay.schedule(work);
+    }
     const loaded = this.states.get(nodeId);
     const pending = loaded === undefined ? this.loading.get(nodeId) : Promise.resolve(loaded);
     if (pending === undefined) return;
@@ -255,6 +267,9 @@ export class DocManager implements DocHooks {
 
   getStatusSummary(): DocumentStatusSummary {
     const failures: DocumentFailure[] = [];
+    for (const work of this.notes.values()) {
+      if (work.inventoryError) failures.push({ nodeId: work.id, kind: 'persistence', error: work.inventoryError.message });
+    }
     let pendingUpdates = 0;
     for (const state of this.states.values()) {
       pendingUpdates += state.pendingUpdates.length;
@@ -272,7 +287,8 @@ export class DocManager implements DocHooks {
   }
 
   pendingNoteIds(): ReadonlySet<string> {
-    const ids = new Set([...this.uploads.keys(), ...this.diskChanges.keys()]);
+    const ids = new Set<string>();
+    for (const work of this.notes.values()) if (work.upload || work.disk) ids.add(work.id);
     for (const [id, state] of this.states) {
       if (state.pendingUpdates.some((update) => update.uploadId !== undefined)) ids.add(id);
     }
@@ -283,9 +299,10 @@ export class DocManager implements DocHooks {
     const texts = new Map<string, string>();
     for (const id of this.pendingNoteIds()) {
       const state = this.states.get(id);
-      const disk = this.diskChanges.get(id);
+      const work = this.notes.get(id)!;
+      const disk = work.disk;
       const text = disk && !state?.pendingUpdates.some((update) => update.uploadId !== undefined)
-        ? disk.text : state?.document.getText(TEXT_KEY).toJSON() ?? this.uploads.get(id)?.closedText;
+        ? disk.text : state?.document.getText(TEXT_KEY).toJSON() ?? work.upload?.closedText;
       if (text !== undefined) texts.set(id, text);
     }
     return texts;
@@ -303,10 +320,10 @@ export class DocManager implements DocHooks {
       await this.enqueueLifecycle(state, async () => {
         if (await this.preserveViewerText(state, node, text)) return;
         // Startup may have ingested a save while this editor was detached.
-        const ingested = this.ingestedHandovers.get(nodeId);
+        const ingested = state.work.ingestedHandover;
         if (ingested !== undefined) {
           Y.applyUpdate(baseline, ingested);
-          this.ingestedHandovers.delete(nodeId);
+          state.work.ingestedHandover = undefined;
         }
         // The editor snapshot already contains its pre-handover edits. Diff
         // against their Yjs identities, not the older on-disk baseline.
@@ -319,7 +336,7 @@ export class DocManager implements DocHooks {
     try {
       await this.ingestDiskAfterStartup(nodeId, text);
     } finally {
-      this.scheduleRetry(nodeId);
+      this.replay.schedule(this.workFor(nodeId));
     }
   }
 
@@ -381,11 +398,12 @@ export class DocManager implements DocHooks {
       await this.ready(nodeId);
       const node = await this.note(nodeId);
       if (node === null || await this.adapter.stat(node.path) === null) return;
-      this.retired.delete(nodeId);
+      const work = this.workFor(nodeId);
+      work.retired = false;
       if (this.isRevoked(nodeId)) {
         const grants = await this.passes.refresh([nodeId]);
         if (!grants.has(nodeId)) throw new Error('Document access has not been restored');
-        this.revokedNodeIds.delete(nodeId);
+        work.revoked = false;
         const state = this.states.get(nodeId);
         if (state !== undefined && state.status.kind === 'revoked') this.setStatus(state, 'inactive');
       }
@@ -400,17 +418,29 @@ export class DocManager implements DocHooks {
   }
 
   async upload(nodeId: string): Promise<void> {
+    await this.startup;
     const node = await this.note(nodeId);
-    if (node === null || await this.adapter.stat(node.path) === null) return;
-    await this.attach(nodeId, 'once');
+    const work = this.workFor(nodeId);
+    if (node === null) return;
+    if (await this.adapter.stat(node.path) === null) {
+      if (!work.upload) return;
+      await this.replay.enqueue(work);
+    } else await this.attach(nodeId, 'once');
+    // TreeSync deletes the hook on success. A refused or interrupted one-shot
+    // must leave the hook in place even when attach returned the local document.
+    this.ensureActive();
+    if (work.revoked || work.retired || this.networkPaused || work.upload || work.disk) {
+      throw new Error('Document upload did not complete');
+    }
   }
 
   /** Synchronously cancels stale network waits. Durable update persistence keeps running. */
-  resetNetwork(nodeIds: Iterable<string> = this.liveRequests): void {
+  resetNetwork(nodeIds?: Iterable<string>): void {
     this.networkPaused = true;
     this.cancelRetries();
     const error = new Error('Document transport was reset');
-    for (const nodeId of nodeIds) this.passes.invalidate(nodeId);
+    const requested = nodeIds ?? [...this.notes.values()].filter((work) => work.live).map((work) => work.id);
+    for (const nodeId of requested) this.passes.invalidate(nodeId);
     for (const state of this.states.values()) {
       this.cancelRenewal(state);
       this.rejectSyncWaiters(state, error);
@@ -428,16 +458,17 @@ export class DocManager implements DocHooks {
     await this.startup;
     this.networkPaused = false;
     void this.retryPendingNotes().catch(() => undefined);
-    const requested = [...new Set(nodeIds)];
+    const creates = new Set((await this.store.queued()).filter((op) => op.type === 'create').map((op) => op.node_id));
+    const requested = [...new Set(nodeIds)].filter((id) => !creates.has(id));
     const grants = await this.passes.refresh(requested);
     await Promise.all(requested.map(async (nodeId) => {
       if (!grants.has(nodeId)) {
         const loaded = this.states.get(nodeId);
         if (loaded !== undefined) this.revokeState(loaded);
-        else this.revokedNodeIds.add(nodeId);
+        else this.workFor(nodeId).revoked = true;
         return;
       }
-      this.revokedNodeIds.delete(nodeId);
+      this.workFor(nodeId).revoked = false;
       const state = await this.stateForAttachment(nodeId);
       await this.enqueueLifecycle(state, async () => {
         this.setStatus(state, 'connecting');
@@ -454,10 +485,10 @@ export class DocManager implements DocHooks {
     this.retire(nodeId);
     await this.startup;
     this.ensureActive();
-    this.liveRequests.delete(nodeId);
-    this.ingestedHandovers.delete(nodeId);
+    const work = this.workFor(nodeId);
+    work.live = undefined;
     await this.loading.get(nodeId);
-    await this.checkpoints.get(nodeId);
+    await work.checkpoint;
     const state = this.states.get(nodeId);
     if (state === undefined) {
       await this.store.deleteDoc(nodeId);
@@ -484,7 +515,7 @@ export class DocManager implements DocHooks {
     // identities even when the last acknowledged disk value predates the typing.
     const baselines = new Map(nodeIds.flatMap((id) => {
       const state = this.states.get(id);
-      return state && this.liveRequests.has(id) ? [[id, Y.encodeStateAsUpdate(state.document)] as const] : [];
+      return state?.work.live ? [[id, Y.encodeStateAsUpdate(state.document)] as const] : [];
     }));
     await this.startup;
     for (const nodeId of nodeIds) {
@@ -493,9 +524,10 @@ export class DocManager implements DocHooks {
         const node = (await this.store.nodes()).find((node) => node.id === nodeId);
         if (node !== undefined) await this.store.mutate({ putNodes: [{ ...node, handoverBaseline: baseline }] });
       }
-      this.liveRequests.delete(nodeId);
+      const work = this.workFor(nodeId);
+      work.live = undefined;
       await this.loading.get(nodeId);
-      await this.checkpoints.get(nodeId);
+      await work.checkpoint;
       const state = this.states.get(nodeId);
       if (state !== undefined) {
         state.releaseRequested = true;
@@ -523,7 +555,7 @@ export class DocManager implements DocHooks {
   }
 
   private async teardown(): Promise<void> {
-    this.liveRequests.clear();
+    for (const work of this.notes.values()) work.live = undefined;
     try {
       this.prepareStatesForDisposal();
       await this.startup.catch(() => undefined);
@@ -536,9 +568,9 @@ export class DocManager implements DocHooks {
         return this.enqueueLifecycle(state, () => this.releaseState(state, true));
       });
       await Promise.allSettled(releases);
-      await Promise.all(this.checkpoints.values());
+      await Promise.all([...this.notes.values()].flatMap((work) => work.checkpoint ? [work.checkpoint] : []));
     } finally {
-      this.ingestedHandovers.clear();
+      for (const work of this.notes.values()) work.ingestedHandover = undefined;
       try {
         this.prepareStatesForDisposal();
         for (const state of [...this.states.values()]) this.unloadState(state);
@@ -564,138 +596,132 @@ export class DocManager implements DocHooks {
     const uploads = new Map((await this.store.noteUploads()).map(({ nodeId, uploadId }) => [nodeId, uploadId]));
     const incoming = new Set((await this.store.pendingHooks())
       .filter((hook) => hook.kind === 'noteChangedRemotely').map((hook) => hook.nodeId));
-    const viewer = this.roleGate?.role() === 'viewer';
-    const reconcile: string[] = [];
-    // Finish the whole inventory before any note waits on the transport. Metadata alone
-    // misses same-size edits and a log alone says nothing about who wrote it.
+    // Complete the inventory before any pass wait. An unreadable note retains
+    // its own diagnostic and retry without rejecting every other note's startup.
     for (const node of nodes) {
-      const id = node.id;
       if (this.disposed) return;
-      if (this.retired.has(id)) continue;
-      const uploadId = uploads.get(id);
-      const updates = viewer ? [] : await this.store.updates(id);
-      if (!viewer && uploadId !== undefined) {
-        this.uploads.set(id, { uploadId, closedText: cachedText(updates) });
-      } else if (updates.length > 0) {
-        this.legacy.add(id);
-      }
-      const stats = await this.adapter.stat(node.path);
-      if (stats === null || this.retired.has(id)) continue;
-      // A fresh placeholder or create with no known baseline belongs to its tree hook.
-      if (node.syncedSha256 === null && node.diskBaseline === undefined
-        && stats.mtime === node.mtime && stats.size === node.size) continue;
-      let text: string;
+      const work = this.workFor(node.id);
+      if (work.retired) continue;
+      const uploadId = uploads.get(node.id);
+      if (uploadId && this.roleGate?.role() !== 'viewer') work.upload = { uploadId };
       try {
-        text = await this.adapter.readText(node.path);
+        await this.inventory(work, node, incoming.has(node.id));
       } catch (error) {
-        if (!await this.adapter.pathExists(node.path)) continue;
-        throw error;
+        work.inventoryError = asError(error);
       }
-      const hash = await sha256(text);
-      if (node.syncedSha256 === hash || node.fileBehind?.includes(hash)) continue;
-      if (incoming.has(id) && (node.diskBaseline ? cachedText([node.diskBaseline]) === text : text === '')) continue;
-      if (node.syncedSha256 === null && node.diskBaseline && stats.mtime === node.mtime && stats.size === node.size
-        && cachedText([node.diskBaseline]) === text) continue;
-      // A write-back may have reached the file before its receipt. Repair that
-      // baseline without briefly labelling the received text as a local edit.
-      const matchesCache = updates.length > 0 && (this.uploads.get(id)?.closedText ?? cachedText(updates)) === text;
-      if (viewer || matchesCache) reconcile.push(id);
-      else this.diskChanges.set(id, { text, snapshot: false });
     }
-    if (this.uploads.size || this.diskChanges.size) this.onStatusChange();
-    for (const id of reconcile) await this.ingestDiskAfterStartup(id);
+    if ([...this.notes.values()].some((work) => work.upload || work.disk || work.inventoryError)) this.onStatusChange();
+  }
+
+  private async inventory(work: NoteWork, node: LocalNode, incoming: boolean): Promise<void> {
+    const viewer = this.roleGate?.role() === 'viewer';
+    const updates = viewer ? [] : await this.store.updates(node.id);
+    if (work.upload) work.upload.closedText = cachedText(updates);
+    // Only an exact, tracked baseline proves the cached log has already had
+    // its first online exchange. A changed log still needs reconciliation.
+    work.exchange = !work.upload && updates.length > 0 && (!node.noteUploadsTracked
+      || !!node.fileBehind || !sameBytes(node.diskBaseline, updates.length === 1 ? updates[0] : Y.mergeUpdates(updates)));
+    const stats = await this.adapter.stat(node.path);
+    if (!stats || work.retired) return;
+    if (node.syncedSha256 === null && node.diskBaseline === undefined
+      && stats.mtime === node.mtime && stats.size === node.size) return;
+    let text: string;
+    try {
+      text = await this.adapter.readText(node.path);
+    } catch (error) {
+      if (!await this.adapter.pathExists(node.path)) return;
+      throw error;
+    }
+    const hash = await sha256(text);
+    if (node.syncedSha256 === hash || node.fileBehind?.includes(hash)) return;
+    if (incoming && (node.diskBaseline ? cachedText([node.diskBaseline]) === text : text === '')) return;
+    if (node.syncedSha256 === null && node.diskBaseline && stats.mtime === node.mtime && stats.size === node.size
+      && cachedText([node.diskBaseline]) === text) return;
+    // Once local uploads are tracked, a matching cache with no generation
+    // can only be received or acknowledged text. Legacy logs lack that proof.
+    if (viewer || work.upload?.closedText === text
+      || node.noteUploadsTracked && updates.length > 0 && cachedText(updates) === text) {
+      work.reconcileDisk = true;
+    } else {
+      work.disk = { text, snapshot: false };
+    }
   }
 
   private async ready(nodeId: string): Promise<void> {
     await this.startup;
-    if (this.diskChanges.has(nodeId)) await this.retryNote(nodeId);
+    const work = this.notes.get(nodeId);
+    if (work && (work.disk || work.reconcileDisk || work.inventoryError)) await this.replay.enqueue(work);
   }
 
-  /** Replays closed notes in bounded batches. A live provider owns its own exchanges. */
   async retryPendingNotes(): Promise<void> {
     await this.startup;
-    const ids = new Set([...this.pendingNoteIds(), ...this.legacy]).values();
-    const worker = async () => {
-      for (const id of ids) {
-        if (this.disposed || this.networkPaused) return;
-        await this.retryNote(id).catch(() => undefined);
+    const jobs: Promise<void>[] = [];
+    for (const work of this.notes.values()) {
+      if (work.retry || work.needsRetry) jobs.push(this.replay.enqueue(work));
+    }
+    await Promise.allSettled(jobs);
+  }
+
+  private canRetry(work: NoteWork): boolean {
+    return !this.disposed && !this.networkPaused && !work.retired && !work.revoked
+      && (this.roleGate?.role() !== 'viewer' || !!work.inventoryError || work.reconcileDisk);
+  }
+
+  private async retryNote(work: NoteWork): Promise<void> {
+    const id = work.id;
+    if (work.inventoryError) {
+      try {
+        const node = await this.note(id);
+        if (node) {
+          const incoming = (await this.store.pendingHooks()).some((hook) =>
+            hook.kind === 'noteChangedRemotely' && hook.nodeId === id);
+          await this.inventory(work, node, incoming);
+        }
+        work.inventoryError = undefined;
+      } catch (error) {
+        work.inventoryError = asError(error);
+        throw error;
+      } finally {
+        this.onStatusChange();
       }
-    };
-    await Promise.all(Array.from({ length: 4 }, worker));
-  }
-
-  private canRetry(id: string): boolean {
-    return !this.disposed && !this.networkPaused && !this.retired.has(id) && !this.isRevoked(id)
-      && this.roleGate?.role() !== 'viewer';
-  }
-
-  private retryNote(id: string): Promise<void> {
-    const current = this.retries.get(id);
-    if (current) return current;
-    if (!this.canRetry(id)) return Promise.resolve();
-    this.cancelRetry(id);
-    const job = this.retryNoteNow(id).finally(() => {
-      this.retries.delete(id);
-      this.scheduleRetry(id);
-    });
-    this.retries.set(id, job);
-    return job;
-  }
-
-  private async retryNoteNow(id: string): Promise<void> {
-    const failed = this.failedCheckpoints.get(id);
-    if (failed !== undefined) await this.checkpoint(id, failed);
-    if (!this.canRetry(id)) return;
-    const disk = this.diskChanges.get(id);
-    if (disk !== undefined) await this.ingestDiskAfterStartup(id, disk.snapshot ? disk.text : undefined);
-    if (this.liveRequests.has(id) || this.failedCheckpoints.has(id)
-      || !this.uploads.has(id) && !this.legacy.has(id)) return;
+    }
+    if (work.failedCheckpoint) await this.checkpoint(work, work.failedCheckpoint);
+    if (!this.canRetry(work) || !work.needsRetry || await this.queuedCreate(id)) return;
     const node = await this.note(id);
-    if (!node || await this.adapter.stat(node.path) === null || !this.canRetry(id)) return;
-    const state = await this.stateForAttachment(id);
-    if (!this.canRetry(id) || this.liveRequests.has(id)) return;
-    // Keep the provider alive for its reply without blocking a tree hook or an
-    // editor attaching to the same lifecycle during adoption.
+    if (!node) return;
+    const missing = await this.adapter.stat(node.path) === null;
+    if (!this.canRetry(work)) return;
+    if (work.disk?.snapshot || !missing && (work.disk || work.reconcileDisk)) {
+      await this.ingestDiskAfterStartup(id, work.disk?.snapshot ? work.disk.text : undefined);
+      work.reconcileDisk = false;
+    }
+    if (!work.needsReplay || work.failedCheckpoint || !this.canRetry(work) || missing && !work.upload) return;
+    const state = missing ? await this.state(id) : await this.stateForAttachment(id);
+    if (!this.canRetry(work) || !work.needsReplay) return;
+    // Leave can follow deletion of the placement. Replay the durable document
+    // without taking the missing file as an empty edit or writing it back.
     state.replaying = true;
     try {
-      await this.runOnce(state, false);
-      if (!this.liveRequests.has(id)) await this.waitUntilSettled(state);
+      await this.runOnce(state, false, !missing);
+      if (!work.live) await this.waitUntilSettled(state);
     } finally {
       state.replaying = false;
-      if (!this.liveRequests.has(id)) await this.enqueueLifecycle(state, () => this.releaseState(state));
+      if (!work.live) await this.enqueueLifecycle(state, () => this.releaseState(state));
     }
   }
 
-  private scheduleRetry(id: string): void {
-    if (!this.canRetry(id) || this.retries.has(id)) return;
-    if (!this.failedCheckpoints.has(id) && !this.diskChanges.has(id)
-      && (this.liveRequests.has(id) || !this.uploads.has(id) && !this.legacy.has(id))) {
-      this.cancelRetry(id);
-      this.retryDelays.delete(id);
-      return;
-    }
-    if (this.retryTimers.has(id)) return;
-    const delay = this.retryDelays.get(id) ?? INITIAL_RETRY_MS;
-    this.retryDelays.set(id, Math.min(MAX_RETRY_MS, delay * 2));
-    this.retryTimers.set(id, this.retryScheduler.set(() => {
-      this.retryTimers.delete(id);
-      void this.retryNote(id).catch(() => undefined);
-    }, delay));
-  }
-
-  private cancelRetry(id: string): void {
-    const timer = this.retryTimers.get(id);
-    if (timer !== undefined) this.retryScheduler.clear(timer);
-    this.retryTimers.delete(id);
+  private async queuedCreate(id: string): Promise<boolean> {
+    return (await this.store.queued()).some((op) => op.type === 'create' && op.node_id === id);
   }
 
   private cancelRetries(): void {
-    for (const id of this.retryTimers.keys()) this.cancelRetry(id);
+    for (const work of this.notes.values()) this.replay.cancelTimer(work);
   }
 
   private retire(id: string): void {
-    this.retired.add(id);
-    this.cancelRetry(id);
+    const work = this.workFor(id);
+    work.retired = true;
+    this.replay.cancelTimer(work);
     const state = this.states.get(id);
     if (state) {
       this.rejectSyncWaiters(state, new Error('Document ownership changed'));
@@ -704,11 +730,10 @@ export class DocManager implements DocHooks {
   }
 
   private forgetPending(id: string): void {
-    this.uploads.delete(id);
-    this.diskChanges.delete(id);
-    this.failedCheckpoints.delete(id);
-    this.legacy.delete(id);
-    this.retryDelays.delete(id);
+    // Keep the retirement fence for late callbacks and queued jobs.
+    const work = new NoteWork(id);
+    work.retired = true;
+    this.notes.set(id, work);
     this.onStatusChange();
   }
 
@@ -755,7 +780,7 @@ export class DocManager implements DocHooks {
         this.clearDiskChange(nodeId);
         return;
       }
-      this.diskChanges.set(nodeId, { text, snapshot: snapshot !== undefined });
+      state.work.disk = { text, snapshot: snapshot !== undefined };
       this.onStatusChange();
       const ingest = async () => {
         await this.ingestHandover(state, text);
@@ -780,23 +805,26 @@ export class DocManager implements DocHooks {
         await this.alignDiskBaseline(state);
         await ingest();
         if (!recoveredRevocation) await this.waitUntilSettled(state);
-        if (this.disposed || this.networkPaused || this.retired.has(nodeId)) return;
+        if (this.disposed || this.networkPaused || state.work.retired) return;
         await this.performWriteBack(state);
         complete = true;
       } finally {
         state.onceActive = false;
       }
-      if (complete && !this.liveRequests.has(nodeId)) {
+      if (complete && !state.work.live) {
         state.releaseRequested = true;
         await this.releaseState(state);
-      } else if (this.liveRequests.has(nodeId)) {
+      } else if (state.work.live) {
         this.setStatus(state, 'live');
       }
     });
   }
 
   private clearDiskChange(id: string): void {
-    if (this.diskChanges.delete(id)) this.onStatusChange();
+    const work = this.notes.get(id);
+    if (!work?.disk) return;
+    work.disk = undefined;
+    this.onStatusChange();
   }
 
   /** Records an Obsidian save of the already-live editor value without creating a second Yjs edit. */
@@ -814,6 +842,16 @@ export class DocManager implements DocHooks {
       if (sequence !== state.nextUpdateSequence) continue;
       if (state.document.getText(TEXT_KEY).toJSON() !== text) return false;
       const diskState = Y.encodeStateAsUpdate(state.document);
+      // A legacy cache can contain unsent edits with exactly these Yjs identities.
+      // Resend them once, retaining the old disk receipt until the relay replies.
+      const legacy = state.work.exchange && !node.noteUploadsTracked && !!state.work.disk;
+      if (legacy) {
+        this.setStatus(state, 'connecting');
+        await this.connect(state);
+        await this.waitUntilSettled(state);
+        this.ensureTransport(state);
+        if (state.work.exchange || state.work.revoked) throw new Error('Legacy document exchange did not complete');
+      }
       const stats = await this.adapter.stat(node.path);
       const latest = await this.note(node.id);
       if (stats === null || latest === null || !sameNode(node, latest)) return false;
@@ -825,20 +863,25 @@ export class DocManager implements DocHooks {
           mtime: stats.mtime,
           size: stats.size,
           diskBaseline: diskState,
+          noteUploadsTracked: state.work.exchange ? latest.noteUploadsTracked : true,
           handoverBaseline: undefined,
           fileBehind,
         }],
       });
       this.resetDiskDocument(state, diskState);
       state.needsServerDiskBaseline = false;
+      if (legacy) {
+        if (state.nextUpdateSequence !== sequence) await this.performWriteBack(state);
+        if (!state.work.live) await this.releaseState(state);
+      }
       return true;
     }
     return false;
   }
 
-  private async runOnce(state: ManagedDoc, waitForSettlement: boolean): Promise<void> {
+  private async runOnce(state: ManagedDoc, waitForSettlement: boolean, writeBack = true): Promise<void> {
     if (state.once === null) {
-      const once = this.enqueueLifecycle(state, () => this.finishOnce(state, waitForSettlement));
+      const once = this.enqueueLifecycle(state, () => this.finishOnce(state, waitForSettlement, writeBack));
       state.once = once;
       void once.then(
         () => { if (state.once === once) state.once = null; },
@@ -848,7 +891,7 @@ export class DocManager implements DocHooks {
     await state.once;
   }
 
-  private async finishOnce(state: ManagedDoc, waitForSettlement: boolean): Promise<void> {
+  private async finishOnce(state: ManagedDoc, waitForSettlement: boolean, writeBack: boolean): Promise<void> {
     state.onceActive = true;
     let complete = false;
     try {
@@ -857,15 +900,15 @@ export class DocManager implements DocHooks {
       await this.connect(state);
       if (this.isRevoked(state.nodeId)) return;
       await this.awaitDurable(state);
-      await this.alignDiskBaseline(state);
-      this.setStatus(state, this.liveRequests.has(state.nodeId) ? 'live' : 'once');
+      if (writeBack) await this.alignDiskBaseline(state);
+      this.setStatus(state, state.work.live ? 'live' : 'once');
       if (waitForSettlement) await this.waitUntilSettled(state);
-      if (this.disposed || this.networkPaused || this.retired.has(state.nodeId)) return;
-      await this.performWriteBack(state);
+      if (this.disposed || this.networkPaused || state.work.retired) return;
+      if (writeBack) await this.performWriteBack(state);
       complete = true;
     } finally {
       state.onceActive = false;
-      if (!this.liveRequests.has(state.nodeId)) {
+      if (!state.work.live) {
         state.releaseRequested = true;
         await this.releaseState(state);
       } else if (complete && !this.isRevoked(state.nodeId)) {
@@ -966,6 +1009,7 @@ export class DocManager implements DocHooks {
           mtime: stats.mtime,
           size: stats.size,
           diskBaseline: written.state,
+          noteUploadsTracked: state.work.exchange ? latest.noteUploadsTracked : true,
           handoverBaseline: undefined,
           fileBehind: undefined,
         }],
@@ -998,7 +1042,7 @@ export class DocManager implements DocHooks {
   }
 
   private state(nodeId: string, initialDiskText?: string): Promise<ManagedDoc> {
-    if (this.retired.has(nodeId)) return Promise.reject(new Error('Document ownership changed'));
+    if (this.notes.get(nodeId)?.retired) return Promise.reject(new Error('Document ownership changed'));
     const existing = this.states.get(nodeId);
     if (existing !== undefined) return Promise.resolve(existing);
     const pending = this.loading.get(nodeId);
@@ -1022,6 +1066,7 @@ export class DocManager implements DocHooks {
     }
     const state: ManagedDoc = {
       nodeId,
+      work: this.workFor(nodeId),
       document,
       networkDocument,
       diskDocument,
@@ -1108,9 +1153,9 @@ export class DocManager implements DocHooks {
       }
       state.pendingUpdates.shift();
       if (pending.uploadId !== undefined) {
-        this.uploads.set(state.nodeId, { uploadId: pending.uploadId });
+        state.work.upload = { uploadId: pending.uploadId };
         Y.applyUpdate(state.networkDocument, pending.update, LOCAL_RELAY);
-        this.scheduleRetry(state.nodeId);
+        this.replay.schedule(state.work);
       } else {
         Y.applyUpdate(state.document, pending.update, REMOTE_RELAY);
       }
@@ -1165,7 +1210,7 @@ export class DocManager implements DocHooks {
 
   private ensureTransport(state: ManagedDoc): void {
     this.ensureActive();
-    if (this.networkPaused || this.retired.has(state.nodeId)) throw new Error('Document transport was reset');
+    if (this.networkPaused || state.work.retired) throw new Error('Document transport was reset');
   }
 
   private async runConnect(state: ManagedDoc): Promise<void> {
@@ -1175,6 +1220,8 @@ export class DocManager implements DocHooks {
       void this.sharedSocket().connect();
       return;
     }
+    if (await this.queuedCreate(state.nodeId)) throw new Error('Document creation is still queued');
+    this.ensureTransport(state);
     // The pass request can outlive this manager. Retiring a closed-note replay
     // must free its lifecycle even if the transport never answers.
     const cancelled = new Promise<never>((_, reject) => { state.cancelPassWait = reject; });
@@ -1245,13 +1292,13 @@ export class DocManager implements DocHooks {
         // submissions. Only persisted local updates have reached networkDocument.
         if (number > 0) {
           exchanging = true;
-          submitted = this.uploads.get(state.nodeId)?.uploadId;
+          submitted = state.work.upload?.uploadId;
           return;
         }
         if (number !== 0 || !exchanging) return;
         exchanging = false;
-        this.legacy.delete(state.nodeId);
-        if (submitted !== undefined) void this.checkpoint(state.nodeId, submitted);
+        state.work.exchange = false;
+        if (submitted !== undefined) void this.checkpoint(state.work, submitted);
         this.resolveSettledWaiters(state);
       },
     });
@@ -1259,24 +1306,24 @@ export class DocManager implements DocHooks {
   }
 
   /** Serialize the generations captured at relay callbacks, including retries after an IDB failure. */
-  private checkpoint(id: string, uploadId: string): Promise<void> {
-    const previous = this.checkpoints.get(id) ?? Promise.resolve();
+  private checkpoint(work: NoteWork, uploadId: string): Promise<void> {
+    const previous = work.checkpoint ?? Promise.resolve();
     const write = previous.then(async () => {
-      if (this.uploads.get(id)?.uploadId !== uploadId) return;
+      if (work.upload?.uploadId !== uploadId) return;
       try {
-        if (await this.store.acknowledgeNote(id, uploadId) && this.uploads.get(id)?.uploadId === uploadId) {
-          this.uploads.delete(id);
+        if (await this.store.acknowledgeNote(work.id, uploadId) && work.upload?.uploadId === uploadId) {
+          work.upload = undefined;
           this.onStatusChange();
         }
       } catch {
-        if (this.uploads.get(id)?.uploadId === uploadId) this.failedCheckpoints.set(id, uploadId);
+        if (work.upload?.uploadId === uploadId) work.failedCheckpoint = uploadId;
       }
     }).finally(() => {
-      if (this.checkpoints.get(id) === write) this.checkpoints.delete(id);
-      if (this.failedCheckpoints.get(id) !== this.uploads.get(id)?.uploadId) this.failedCheckpoints.delete(id);
-      this.scheduleRetry(id);
+      if (work.checkpoint === write) work.checkpoint = undefined;
+      if (work.failedCheckpoint !== work.upload?.uploadId) work.failedCheckpoint = undefined;
+      this.replay.schedule(work);
     });
-    this.checkpoints.set(id, write);
+    work.checkpoint = write;
     return write;
   }
 
@@ -1333,7 +1380,7 @@ export class DocManager implements DocHooks {
       }).catch((error: unknown) => this.renewalFailed(state, asError(error)));
       return;
     }
-    this.revokedNodeIds.add(state.nodeId);
+    state.work.revoked = true;
     this.setStatus(state, 'revoked', new Error('Document access was revoked'));
     this.cancelRenewal(state);
     if (state.onceActive) {
@@ -1407,7 +1454,7 @@ export class DocManager implements DocHooks {
       return;
     }
     state.renewalRetryMs = INITIAL_RETRY_MS;
-    this.setStatus(state, this.liveRequests.has(state.nodeId) ? 'live' : 'once');
+    this.setStatus(state, state.work.live ? 'live' : 'once');
   }
 
   private renewalFailed(state: ManagedDoc, error: Error): void {
@@ -1453,7 +1500,7 @@ export class DocManager implements DocHooks {
     await this.awaitDurable(state);
     const provider = state.provider;
     if (provider?.hasUnsyncedChanges) await new Promise<void>((resolve) => state.settledWaiters.add(resolve));
-    await this.checkpoints.get(state.nodeId);
+    await state.work.checkpoint;
     if (state.provider !== null && state.provider !== provider) await this.waitUntilSettled(state);
     await this.awaitDurable(state);
   }
@@ -1476,8 +1523,8 @@ export class DocManager implements DocHooks {
   private async releaseState(state: ManagedDoc, force = false): Promise<void> {
     if (this.states.get(state.nodeId) !== state) return;
     if (!force && (
-      this.liveRequests.has(state.nodeId)
-      || this.retired.has(state.nodeId)
+      state.work.live
+      || state.work.retired
       || state.onceActive
       || state.replaying
       || state.lifecycleQueued > 1
@@ -1490,7 +1537,7 @@ export class DocManager implements DocHooks {
     // contain a newer hand-over update than the one it loaded.
     if (state.nextUpdateSequence > 0) await this.compactStable(state);
     if (!force && (
-      this.liveRequests.has(state.nodeId)
+      state.work.live
       || state.onceActive
       || state.replaying
       || state.lifecycleQueued > 1
@@ -1509,7 +1556,7 @@ export class DocManager implements DocHooks {
 
   private unloadState(state: ManagedDoc): void {
     if (this.states.get(state.nodeId) !== state) return;
-    const pending = this.uploads.get(state.nodeId);
+    const pending = state.work.upload;
     if (pending) pending.closedText = state.document.getText(TEXT_KEY).toJSON();
     this.cancelStateTimers(state);
     state.document.off('update', state.onDocumentUpdate);
@@ -1518,7 +1565,7 @@ export class DocManager implements DocHooks {
     state.networkDocument.destroy();
     state.diskDocument.destroy();
     this.states.delete(state.nodeId);
-    this.scheduleRetry(state.nodeId);
+    this.replay.schedule(state.work);
   }
 
   private cancelStateTimers(state: ManagedDoc): void {
@@ -1581,19 +1628,19 @@ export class DocManager implements DocHooks {
         }],
         appendUpdates: [{ nodeId: state.nodeId, update, uploadId }],
       });
-      if (uploadId !== undefined) this.uploads.set(state.nodeId, { uploadId });
+      if (uploadId !== undefined) state.work.upload = { uploadId };
       Y.applyUpdate(state.document, update, REMOTE_RELAY);
       Y.applyUpdate(state.networkDocument, update, LOCAL_RELAY);
       if (uploadId !== undefined) {
         this.onStatusChange();
-        this.scheduleRetry(state.nodeId);
+        this.replay.schedule(state.work);
       }
       state.diskDocument.destroy();
       state.diskDocument = baseline;
       baseline = undefined;
       state.handoverBaseline = undefined;
       state.fileBehindTexts.clear();
-      this.ingestedHandovers.set(state.nodeId, Y.encodeStateAsUpdate(state.document));
+      state.work.ingestedHandover = Y.encodeStateAsUpdate(state.document);
     } finally {
       baseline?.destroy();
       merged.destroy();
@@ -1678,7 +1725,10 @@ export class DocManager implements DocHooks {
     this.resetDiskDocument(state, baseline);
     state.needsServerDiskBaseline = false;
     const node = await this.note(state.nodeId);
-    if (node !== null) await this.store.mutate({ putNodes: [{ ...node, diskBaseline: baseline, handoverBaseline: undefined }] });
+    if (node !== null) await this.store.mutate({
+      putNodes: [{ ...node, diskBaseline: baseline, handoverBaseline: undefined,
+        noteUploadsTracked: state.work.exchange ? node.noteUploadsTracked : true }],
+    });
   }
 
   private async persistIngestBaseline(
@@ -1716,7 +1766,7 @@ export class DocManager implements DocHooks {
     if (state.status.kind !== 'persistence_retry') return;
     if (this.isRevoked(state.nodeId)) {
       this.setStatus(state, 'revoked', new Error('Document access was revoked'));
-    } else if (this.liveRequests.has(state.nodeId) && state.provider !== null) this.setStatus(state, 'live');
+    } else if (state.work.live && state.provider !== null) this.setStatus(state, 'live');
     else if (state.onceActive && state.provider !== null) this.setStatus(state, 'once');
     else this.setStatus(state, 'inactive');
   }
@@ -1727,20 +1777,20 @@ export class DocManager implements DocHooks {
   }
 
   private isRevoked(nodeId: string): boolean {
-    return this.revokedNodeIds.has(nodeId);
+    return this.notes.get(nodeId)?.revoked === true;
   }
 
   private async refreshRevocation(nodeId: string): Promise<boolean> {
     const grants = await this.passes.refresh([nodeId]);
     if (!grants.has(nodeId)) return false;
-    this.revokedNodeIds.delete(nodeId);
+    this.workFor(nodeId).revoked = false;
     const state = this.states.get(nodeId);
     if (state !== undefined && state.status.kind === 'revoked') this.setStatus(state, 'inactive');
     return true;
   }
 
   private revokeState(state: ManagedDoc): void {
-    this.revokedNodeIds.add(state.nodeId);
+    state.work.revoked = true;
     state.releaseRequested = false;
     this.cancelRenewal(state);
     this.rejectSyncWaiters(state, new Error('Document access was revoked'));
