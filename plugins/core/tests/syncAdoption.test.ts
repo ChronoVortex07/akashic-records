@@ -653,13 +653,20 @@ describe('split adoption', () => {
     ]));
   });
 
+  // A background replay can own a provider before the editor binds. The
+  // editor installs its local identity together with the CodeMirror binding.
+  async function waitForEditorBinding(engine: SyncEngine) {
+    await vi.waitFor(() => expect(engine.awareness(NOTE)?.getLocalState()?.user).toBeDefined());
+  }
+
   it.each([false, true])('open editor reattaches to the nested root (disk save: %s)', async (save) => {
     const f = await fixture();
     const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'base', extensions: [
       editorInfoField.init(() => ({ file: { path: 'A/Shared/Note.md' } } as never)), syncEditorExtension(f.engine),
     ] }) });
-    await vi.waitFor(() => expect(f.engine.awareness(NOTE)).not.toBeNull());
+    await waitForEditorBinding(f.engine);
     view.dispatch({ changes: { from: 4, insert: ' before' } });
+    expect(f.engine.runtime(R)!.ydoc(NOTE)!.getText('content').toString()).toBe('base before');
     const paused = deferred<void>(), resume = deferred<void>();
     f.checkpoint = async (step) => { if (step === 'imported') { paused.resolve(); await resume.promise; } };
     const splitting = f.split(); await paused.promise;
@@ -671,6 +678,7 @@ describe('split adoption', () => {
     }
     resume.resolve(); await splitting;
     await vi.waitFor(() => expect(f.engine.runtime(N)!.ydoc(NOTE)?.getText('content').toString()).toBe('base before during'));
+    await waitForEditorBinding(f.engine);
     view.dispatch({ changes: { from: view.state.doc.length, insert: ' after' } });
     await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base before during after'));
     expect(f.engine.runtime(R)!.ydoc(NOTE)).toBeNull();
@@ -694,8 +702,9 @@ describe('split adoption', () => {
     const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'base', extensions: [
       editorInfoField.init(() => ({ file: { path } } as never)), syncEditorExtension(f.engine),
     ] }) });
-    await vi.waitFor(() => expect(f.engine.awareness(NOTE)).not.toBeNull());
+    await waitForEditorBinding(f.engine);
     view.dispatch({ changes: { from: 4, insert: ' before' } });
+    expect(f.engine.runtime(R)!.ydoc(NOTE)!.getText('content').toString()).toBe('base before');
     const before = Y.encodeStateAsUpdate(f.engine.runtime(R)!.ydoc(NOTE)!);
     const beforeVector = Y.decodeStateVector(Y.encodeStateVector(f.engine.runtime(R)!.ydoc(NOTE)!));
     f.checkpoint = async (current) => {
@@ -745,7 +754,7 @@ describe('split adoption', () => {
     const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: 'abc', extensions: [
       editorInfoField.init(() => ({ file: { path } } as never)), syncEditorExtension(f.engine),
     ] }) });
-    await vi.waitFor(() => expect(f.engine.awareness(NOTE)).not.toBeNull());
+    await waitForEditorBinding(f.engine);
     await f.server.replaceText(NOTE, 'abc remote');
     await vi.waitFor(() => expect(view.state.doc.toString()).toBe('abc remote'));
     expect(await f.vault.readText(path)).toBe('abc');

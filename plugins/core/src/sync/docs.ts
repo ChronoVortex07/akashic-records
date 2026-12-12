@@ -644,9 +644,19 @@ export class DocManager implements DocHooks {
       || node.noteUploadsTracked && (node.diskBaseline && cachedText([node.diskBaseline]) === text
         || updates.length > 0 && cachedText(updates) === text)) {
       work.reconcileDisk = true;
-    } else {
-      work.disk = { text, snapshot: false };
+      return;
     }
+    work.disk = { text, snapshot: false };
+    if (node.noteUploadsTracked || work.upload || !updates.length || cachedText(updates) !== text) return;
+    // A legacy log already contains this edit. Append an empty Yjs update to
+    // tag its existing identities before a matching save advances the baseline.
+    // Keep the pre-ingest difference visible until the transaction succeeds.
+    const uploadId = newId();
+    await this.store.appendUpdate(node.id, Y.mergeUpdates([]), uploadId);
+    work.upload = { uploadId, closedText: text };
+    work.disk = undefined;
+    work.exchange = false;
+    work.reconcileDisk = true;
   }
 
   private async ready(nodeId: string): Promise<void> {
@@ -693,22 +703,37 @@ export class DocManager implements DocHooks {
     if (!node) return;
     const missing = await this.adapter.stat(node.path) === null;
     if (!this.canRetry(work)) return;
-    if (work.disk?.snapshot || !missing && (work.disk || work.reconcileDisk)) {
-      await this.ingestDiskAfterStartup(id, work.disk?.snapshot ? work.disk.text : undefined);
-      work.reconcileDisk = false;
-    }
-    if (!work.needsReplay || work.failedCheckpoint || !this.canRetry(work) || missing && !work.upload) return;
-    const state = missing ? await this.state(id) : await this.stateForAttachment(id);
-    if (!this.canRetry(work) || !work.needsReplay) return;
-    // Leave can follow deletion of the placement. Replay the durable document
-    // without taking the missing file as an empty edit or writing it back.
-    state.replaying = true;
     try {
-      await this.runOnce(state, false, !missing);
+      if (work.disk?.snapshot || !missing && (work.disk || work.reconcileDisk)) {
+        // Ingestion can hand off to a generation that settles before its
+        // write-back. Keep the disk job until the whole operation succeeds.
+        work.reconcileDisk = true;
+        await this.ingestDiskAfterStartup(id, work.disk?.snapshot ? work.disk.text : undefined);
+        work.reconcileDisk = false;
+      }
+      if (!work.needsReplay || work.failedCheckpoint || !this.canRetry(work) || missing && !work.upload) return;
+      // Leave can follow deletion of the placement. Replay the durable document
+      // without taking the missing file as an empty edit or writing it back.
+      const state = missing ? await this.state(id) : await this.stateForAttachment(id);
+      if (!this.canRetry(work) || !work.needsReplay) return;
+      state.replaying = true;
+      await this.runOnce(state, false, false);
+      // Keep the lifecycle free for live attachments while the relay settles.
+      // Include edits received during that wait in the closed note's write-back.
       if (!work.live) await this.waitUntilSettled(state);
+      if (!missing) await this.enqueueLifecycle(state, async () => {
+        if (!this.canRetry(work) || !state.provider) return;
+        work.reconcileDisk = true;
+        await this.alignDiskBaseline(state);
+        await this.performWriteBack(state);
+        work.reconcileDisk = false;
+      });
     } finally {
-      state.replaying = false;
-      if (!work.live) await this.enqueueLifecycle(state, () => this.releaseState(state));
+      const state = this.states.get(id);
+      if (state) {
+        state.replaying = false;
+        if (!work.live) await this.enqueueLifecycle(state, () => this.releaseState(state));
+      }
     }
   }
 
@@ -745,7 +770,9 @@ export class DocManager implements DocHooks {
     if (node === null) return;
     // Avoid loading an unchanged note. This preliminary read is never used to mutate a document. A marked note
     // still needs the lifecycle: a file that caught up must clear its marker.
-    if (node.fileBehind === undefined
+    const work = this.workFor(nodeId);
+    const reconciling = work.reconcileDisk && !work.disk;
+    if (!reconciling && node.fileBehind === undefined
       && node.syncedSha256 === (snapshotHash ?? await sha256(await this.adapter.readText(node.path)))) {
       this.clearDiskChange(nodeId);
       return;
@@ -772,13 +799,19 @@ export class DocManager implements DocHooks {
         this.clearDiskChange(nodeId);
         // The file caught up with the baseline: nothing is behind any more.
         if (currentNode.fileBehind !== undefined && text === previousBaseline) await this.clearFileBehind(state, currentNode);
+        // A previous write can fail after the upload was acknowledged. The
+        // unchanged file still needs the received edits from the durable log.
+        if (reconciling && !state.needsServerDiskBaseline) await this.performWriteBack(state);
         return;
       }
       // An editor snapshot is not the file: record what the file actually holds alongside the baseline.
       const fileText = snapshot === undefined ? text : await this.readFileOrNull(currentNode.path);
       if (await this.preserveViewerText(state, currentNode, text)) return;
-      if (!state.needsServerDiskBaseline
-        && await this.acknowledgeMatchingDisk(state, currentNode, text, hash, fileText, previousBaseline)) return;
+      if (!state.needsServerDiskBaseline) {
+        if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash, fileText, previousBaseline)) return;
+        // Ingestion persists the baseline before write-back can update the hash.
+        if (reconciling && text === previousBaseline) return this.performWriteBack(state);
+      }
       if (!currentNode.noteUploadsTracked || text !== previousBaseline) {
         state.work.disk = { text, snapshot: snapshot !== undefined };
         this.onStatusChange();
@@ -843,41 +876,14 @@ export class DocManager implements DocHooks {
       if (sequence !== state.nextUpdateSequence) continue;
       if (state.document.getText(TEXT_KEY).toJSON() !== text) return false;
       const diskState = Y.encodeStateAsUpdate(state.document);
-      const legacy = state.work.exchange && !node.noteUploadsTracked && !!state.work.disk;
-      const recordReceipt = async () => {
-        const stats = await this.adapter.stat(node.path);
-        const latest = await this.note(node.id);
-        if (latest === null) return false;
-        const sameFile = stats !== null && sameNode(node, latest);
-        // A legacy acknowledgement covers the submitted identities even if
-        // the path moved. Only take file metadata from a validated path.
-        if (!sameFile && !legacy) return false;
-        const fileBehind = await this.nextFileBehind(state, latest, text, fileText, previousBaseline);
-        await this.persistDiskReceipt(state, latest, hash, diskState, fileBehind, sameFile ? stats : null);
-        this.resetDiskDocument(state, diskState);
-        state.needsServerDiskBaseline = false;
-        this.clearDiskChange(node.id);
-        return sameFile;
-      };
-      if (!legacy) return recordReceipt();
-
-      // Already inside the lifecycle queue. Use the same cancellable one-shot
-      // as runOnce, deferring the disk receipt until the legacy cache settles.
-      await this.finishOnce(state, {
-        acknowledgeDisk: async () => {
-          if (state.work.exchange || state.work.revoked) throw new Error('Legacy document exchange did not complete');
-          if (await recordReceipt() && state.nextUpdateSequence === sequence) return;
-          try {
-            await this.performWriteBack(state);
-          } catch (error) {
-            // Recheck disk before replay. The write may have succeeded and
-            // only its receipt failed, leaving the merged text on disk.
-            state.work.reconcileDisk = true;
-            state.work.exchange = true;
-            throw error;
-          }
-        },
-      });
+      const stats = await this.adapter.stat(node.path);
+      const fileBehind = await this.nextFileBehind(state, node, text, fileText, previousBaseline);
+      // This receipt is local bookkeeping. The store validates the path and
+      // revision before applying stats, even if the file moved during the save.
+      await this.persistDiskReceipt(state, node, hash, diskState, fileBehind, stats);
+      this.resetDiskDocument(state, diskState);
+      state.needsServerDiskBaseline = false;
+      this.clearDiskChange(node.id);
       return true;
     }
     return false;
@@ -885,7 +891,7 @@ export class DocManager implements DocHooks {
 
   private async runOnce(state: ManagedDoc, waitForSettlement: boolean, writeBack = true): Promise<void> {
     if (state.once === null) {
-      const once = this.enqueueLifecycle(state, () => this.finishOnce(state, { waitForSettlement, writeBack }));
+      const once = this.enqueueLifecycle(state, () => this.finishOnce(state, waitForSettlement, writeBack));
       state.once = once;
       void once.then(
         () => { if (state.once === once) state.once = null; },
@@ -895,10 +901,7 @@ export class DocManager implements DocHooks {
     await state.once;
   }
 
-  private async finishOnce(
-    state: ManagedDoc,
-    options: { waitForSettlement: boolean; writeBack: boolean } | { acknowledgeDisk: () => Promise<void> },
-  ): Promise<void> {
+  private async finishOnce(state: ManagedDoc, waitForSettlement: boolean, writeBack: boolean): Promise<void> {
     state.onceActive = true;
     let complete = false;
     try {
@@ -907,13 +910,11 @@ export class DocManager implements DocHooks {
       await this.connect(state);
       if (this.isRevoked(state.nodeId)) return;
       await this.awaitDurable(state);
-      const writeBack = 'writeBack' in options && options.writeBack;
       if (writeBack) await this.alignDiskBaseline(state);
       this.setStatus(state, state.work.live ? 'live' : 'once');
-      if ('acknowledgeDisk' in options || options.waitForSettlement) await this.waitUntilSettled(state);
+      if (waitForSettlement) await this.waitUntilSettled(state);
       if (this.disposed || this.networkPaused || state.work.retired) return;
-      if ('acknowledgeDisk' in options) await options.acknowledgeDisk();
-      else if (writeBack) await this.performWriteBack(state);
+      if (writeBack) await this.performWriteBack(state);
       complete = true;
     } finally {
       state.onceActive = false;
