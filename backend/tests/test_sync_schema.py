@@ -128,13 +128,14 @@ SYNC_COLUMNS = {
         "intent_id", "user_id", "root_id", "node_id", "new_root_id", "created_at",
     ],
     "companions": ["root_id", "lead_root_id", "created_at"],
+    "companion_coverage": ["lead_share_id", "companion_root_id"],
 }
 
 
 def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "sync.db")
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as connection:
         tables = {
             row[0]
@@ -152,7 +153,7 @@ def test_migrate_from_empty_creates_sync_schema(tmp_path: Path) -> None:
 
     assert SYNC_COLUMNS.keys() <= tables
     assert columns == SYNC_COLUMNS
-    assert [row[0] for row in versions] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert [row[0] for row in versions] == list(range(1, 11))
 
 
 def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) -> None:
@@ -181,7 +182,7 @@ def test_migrate_from_schema_one_preserves_users_and_sessions(tmp_path: Path) ->
         _insert_user(connection)
         _insert_session(connection)
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as connection:
         user = connection.execute(
             "select id, display_name from users where id = 'user-1'"
@@ -229,7 +230,7 @@ def test_migrate_from_schema_two_preserves_feed_and_adds_durable_state(
             (NOW,),
         )
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as connection:
         event = connection.execute(
             """SELECT vault_id, seq, node_id, kind
@@ -291,7 +292,7 @@ def test_migration_0004_from_schema_3_keeps_versions(tmp_path: Path) -> None:
             ),
         )
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as connection:
         rows = connection.execute(
             """SELECT id, kind, reason, sha256, size, content_seq
@@ -354,7 +355,7 @@ def test_migration_0005_from_schema_4(tmp_path: Path) -> None:
             (NOW, "a" * 64),
         )
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as connection:
         columns = [
             row[1] for row in connection.execute("PRAGMA table_info(thumbnails)")
@@ -375,7 +376,7 @@ def test_migration_0005_from_schema_4(tmp_path: Path) -> None:
         ("node_id", "nodes", "id", "CASCADE"),
         ("sha256", "blobs", "sha256", "NO ACTION"),
     }
-    assert applied == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert applied == list(range(1, 11))
 
 
 def test_migration_0006_from_schema_5(tmp_path: Path) -> None:
@@ -458,7 +459,7 @@ def test_migration_0006_from_schema_5(tmp_path: Path) -> None:
                )"""
         ).fetchone()[0]
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as connection:
         rows = connection.execute(
             """SELECT node_id, content_sha256, sha256, size, created_at
@@ -514,8 +515,8 @@ def test_migration_0007_from_schema_6(tmp_path: Path, keep_rows: bool) -> None:
             "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_kick'"
         ))
 
-    assert database.migrate() == 9
-    assert database.migrate() == 9
+    assert database.migrate() == 10
+    assert database.migrate() == 10
     with database.connect() as conn:
         assert [tuple(row) for row in conn.execute("SELECT * FROM kick_outbox ORDER BY id")] == before
         assert dict(conn.execute(
@@ -650,7 +651,7 @@ def test_migration_0008_from_schema_7(tmp_path: Path) -> None:
         )]
         before_sequence = dict(conn.execute("SELECT name, seq FROM sqlite_sequence"))
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as conn:
         assert [tuple(row) for row in conn.execute(
             "SELECT id, owner_id, name, created_at, updated_at FROM vaults ORDER BY id"
@@ -771,7 +772,7 @@ def test_migration_0009_from_schema_8(tmp_path: Path) -> None:
         }
         before_sequence = dict(conn.execute("SELECT name, seq FROM sqlite_sequence"))
 
-    assert database.migrate() == 9
+    assert database.migrate() == 10
     with database.connect() as conn:
         for table, rows in before.items():
             assert [
@@ -819,6 +820,116 @@ def test_migration_0009_from_schema_8(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
+    database = Database(tmp_path / "sync.db")
+    accepted_lead, waiting_lead = "accepted", "waiting"
+    image, attachment = "image", "attachment"
+    ana, ben = "ana@example.com", "ben@example.com"
+
+    def feed_state(conn):
+        return {
+            table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in (
+                "vault_feed_state", "feed_events", "account_feed_state",
+                "account_feed_events", "vaults", "companions",
+            )
+        }
+
+    with database.connect() as conn:
+        conn.execute(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        for version, path in Database._migrations():
+            if version > 9:
+                break
+            conn.executescript(f"BEGIN IMMEDIATE;\n{path.read_text(encoding='utf-8')}")
+            conn.execute("INSERT INTO schema_version VALUES (?, ?)", (version, NOW))
+        _insert_user(conn)
+        conn.executemany(
+            """INSERT INTO users
+               (id, email, display_name, role, status, quota_bytes, created_at, updated_at)
+               VALUES (?, ?, ?, 'member', 'active', 1048576, ?, ?)""",
+            [("ana", ana, "Ana", NOW, NOW), ("ben", ben, "Ben", NOW, NOW)],
+        )
+        conn.executemany(
+            """INSERT INTO vaults(id, owner_id, name, kind, min_client_revision, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 7, ?, ?)""",
+            [
+                (root, "ben" if root == "foreign" else "user-1", root,
+                 "folder" if root == "folder" else "file", NOW, NOW)
+                for root in ("note", image, attachment, "direct", "legacy", "foreign", "folder")
+            ],
+        )
+        conn.executemany(
+            """INSERT INTO vault_shares
+               (id, group_id, vault_id, status, user_id, email, role, invited_by,
+                created_at, updated_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'viewer', 'user-1', ?, ?, '2027-12-03T00:00:00Z')""",
+            [
+                (*share, NOW, NOW)
+                for share in (
+                    (accepted_lead, accepted_lead, "note", "active", "ana", ana),
+                    ("accepted-image", accepted_lead, image, "active", "ana", ana),
+                    (waiting_lead, waiting_lead, "note", "waiting", None, ben),
+                    ("waiting-file", waiting_lead, attachment, "waiting", None, ben),
+                    ("direct", "direct", "direct", "active", "ana", ana),
+                    ("legacy", None, "legacy", "active", "ana", ana),
+                    # A shared group id alone cannot establish coverage.
+                    ("other-user", accepted_lead, attachment, "active", "ben", ana),
+                    ("other-email", waiting_lead, image, "waiting", None, ana),
+                    ("other-owner", accepted_lead, "foreign", "active", "ana", ana),
+                    ("folder", accepted_lead, "folder", "active", "ana", ana),
+                    ("removed", accepted_lead, attachment, "removed", "ana", ana),
+                    ("mixed", accepted_lead, attachment, "waiting", None, ana),
+                    ("declined", "declined", "note", "declined", "ana", ana),
+                    ("declined-file", "declined", image, "declined", "ana", ana),
+                )
+            ],
+        )
+        conn.execute("INSERT INTO companions VALUES ('direct', 'note', ?)", (NOW,))
+        conn.execute(
+            "UPDATE vault_feed_state SET sequence = 7, prune_watermark = 2 WHERE vault_id = 'note'"
+        )
+        conn.execute("INSERT INTO feed_events VALUES ('note', 7, 'node', 'node.upsert', ?)", (NOW,))
+        conn.execute("INSERT INTO account_feed_state VALUES ('ana', 9, 3)")
+        conn.execute(
+            "INSERT INTO account_feed_events VALUES ('ana', 9, 'root.added', 'note', ?, 1)", (NOW,)
+        )
+        before_shares = conn.execute("SELECT * FROM vault_shares ORDER BY id").fetchall()
+        before_feed_state = feed_state(conn)
+
+    assert database.migrate() == 10
+    assert database.migrate() == 10
+    with database.connect() as conn:
+        coverage = {tuple(row) for row in conn.execute("SELECT * FROM companion_coverage")}
+        after_shares = conn.execute("SELECT * FROM vault_shares ORDER BY id").fetchall()
+        after_feed_state = feed_state(conn)
+        assert coverage == {(accepted_lead, image), (waiting_lead, attachment)}
+        assert before_shares == after_shares
+        assert before_feed_state == after_feed_state
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert {
+            (row["from"], row["table"], row["to"], row["on_delete"])
+            for row in conn.execute("PRAGMA foreign_key_list(companion_coverage)")
+        } == {
+            ("lead_share_id", "vault_shares", "id", "CASCADE"),
+            ("companion_root_id", "vaults", "id", "CASCADE"),
+        }
+        assert [
+            (row["name"], row["pk"], row["notnull"])
+            for row in conn.execute("PRAGMA table_info(companion_coverage)")
+        ] == [("lead_share_id", 1, 1), ("companion_root_id", 2, 1)]
+        assert [
+            row["name"] for row in conn.execute("PRAGMA index_info(companion_coverage_root)")
+        ] == ["companion_root_id", "lead_share_id"]
+        conn.execute("DELETE FROM vault_shares WHERE id = ?", (accepted_lead,))
+        assert [tuple(row) for row in conn.execute("SELECT * FROM companion_coverage")] == [
+            (waiting_lead, attachment)
+        ]
+        conn.execute("DELETE FROM vaults WHERE id = ?", (attachment,))
+        assert conn.execute("SELECT * FROM companion_coverage").fetchall() == []
+
+
 def test_shares_constraints_and_vault_cascade(database: Database) -> None:
     with database.connect() as conn:
         _insert_user(conn)
@@ -857,7 +968,7 @@ def test_shares_constraints_and_vault_cascade(database: Database) -> None:
 
 def test_incoming_upload_selection_uses_partial_activity_index(tmp_path: Path) -> None:
     database = Database(tmp_path / "sync.db")
-    assert database.migrate() == 9
+    assert database.migrate() == 10
 
     with database.connect() as connection:
         plan = connection.execute(

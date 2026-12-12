@@ -155,6 +155,32 @@ class ShareService:
             )
 
     @staticmethod
+    def _record_coverage(
+        conn: sqlite3.Connection,
+        lead_share_id: str,
+        root_ids: Sequence[str],
+    ) -> None:
+        for root_id in root_ids:
+            conn.execute(
+                """INSERT INTO companion_coverage(lead_share_id, companion_root_id)
+                   VALUES (?, ?)
+                   ON CONFLICT(lead_share_id, companion_root_id) DO NOTHING""",
+                (lead_share_id, root_id),
+            )
+
+    @staticmethod
+    def _ensure_group(
+        conn: sqlite3.Connection,
+        lead_share_id: str,
+        group_id: str | None,
+    ) -> str:
+        if group_id is not None:
+            return group_id
+        # A legacy lead starts its own group. Other ungrouped grants stay independent.
+        conn.execute("UPDATE vault_shares SET group_id = id WHERE id = ?", (lead_share_id,))
+        return lead_share_id
+
+    @staticmethod
     def _expire_waiting(
         conn: sqlite3.Connection,
         vault_id: str,
@@ -194,7 +220,7 @@ class ShareService:
                    WHERE vault_id = ? AND email = ? AND status = 'waiting'
                    LIMIT 1
                ), active AS (
-                   SELECT s.user_id, s.role
+                   SELECT s.id, s.group_id, s.user_id, s.role
                    FROM vault_shares AS s
                    JOIN users AS u ON u.id = s.user_id
                    WHERE s.vault_id = ? AND u.email = ?
@@ -211,6 +237,8 @@ class ShareService:
                       (SELECT group_id FROM waiting) AS waiting_group_id,
                       (SELECT role FROM waiting) AS waiting_role,
                       (SELECT expires_at FROM waiting) AS waiting_expires_at,
+                      (SELECT id FROM active) AS active_id,
+                      (SELECT group_id FROM active) AS active_group_id,
                       (SELECT user_id FROM active) AS active_user_id,
                       (SELECT role FROM active) AS active_role""",
             (
@@ -314,20 +342,19 @@ class ShareService:
                 state = self._recipient_state(conn, vault_id, normalized)
                 if not state["is_owner"]:
                     if state["waiting_id"] is not None:
-                        group_id = state["waiting_group_id"] or state["waiting_id"]
+                        lead_share_id = state["waiting_id"]
+                        group_id = self._ensure_group(conn, lead_share_id, state["waiting_group_id"])
                         group_role = VaultRole(state["waiting_role"])
                         group_expires_at = state["waiting_expires_at"]
-                        if state["waiting_group_id"] is None:
-                            conn.execute(
-                                "UPDATE vault_shares SET group_id = ? WHERE id = ?",
-                                (group_id, state["waiting_id"]),
-                            )
                         mode = "waiting"
-                    elif state["active_user_id"] is not None:
+                    elif state["active_id"] is not None:
+                        lead_share_id = state["active_id"]
+                        group_id = state["active_group_id"]
                         group_role = VaultRole(state["active_role"])
                         group_expires_at = expires_at
                         mode = "active"
                     else:
+                        lead_share_id = group_id
                         group_role = granted_role
                         group_expires_at = expires_at
                         mode = "new"
@@ -347,6 +374,8 @@ class ShareService:
                     )
                     recipient_key = recipient_id or ""
                     companion_ids = [root["id"] for root in companions]
+                    # The selection still counts when another grant already supplies access.
+                    self._record_coverage(conn, lead_share_id, companion_ids)
                     before = (
                         capture_access(conn, companion_ids)
                         if mode == "active"
@@ -373,12 +402,13 @@ class ShareService:
                             continue
                         if mode == "active":
                             if companion_state["active_id"] is None:
+                                group_id = self._ensure_group(conn, lead_share_id, group_id)
                                 conn.execute(
                                     """INSERT INTO vault_shares
                                        (id, vault_id, user_id, email, role,
                                         status, invited_by, created_at,
-                                        updated_at, expires_at)
-                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
+                                        updated_at, expires_at, group_id)
+                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
                                     (
                                         secrets.token_hex(16),
                                         root_id,
@@ -389,6 +419,7 @@ class ShareService:
                                         now,
                                         now,
                                         expires_at,
+                                        group_id,
                                     ),
                                 )
                             else:
@@ -457,7 +488,7 @@ class ShareService:
             before = capture_access(conn, companion_ids)
             self._link_companions(conn, lead_root_id, companions, now)
             grantees = conn.execute(
-                """SELECT s.user_id, s.email, s.role
+                """SELECT s.id, s.group_id, s.user_id, s.email, s.role
                    FROM vault_shares AS s
                    WHERE s.vault_id = ? AND s.status = 'active'
                      AND s.user_id IS NOT NULL
@@ -466,6 +497,8 @@ class ShareService:
             ).fetchall()
             for grantee in grantees:
                 role = VaultRole(grantee["role"])
+                group_id = grantee["group_id"]
+                self._record_coverage(conn, grantee["id"], companion_ids)
                 for root_id in companion_ids:
                     existing = conn.execute(
                         """SELECT id, role FROM vault_shares
@@ -484,11 +517,12 @@ class ShareService:
                     ):
                         continue
                     if existing is None:
+                        group_id = self._ensure_group(conn, grantee["id"], group_id)
                         conn.execute(
                             """INSERT INTO vault_shares
                                (id, vault_id, user_id, email, role, status,
-                                invited_by, created_at, updated_at, expires_at)
-                               VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
+                                invited_by, created_at, updated_at, expires_at, group_id)
+                               VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
                             (
                                 secrets.token_hex(16),
                                 root_id,
@@ -499,6 +533,7 @@ class ShareService:
                                 now,
                                 now,
                                 format_utc(now_value + INVITATION_TTL),
+                                group_id,
                             ),
                         )
                     else:
@@ -712,6 +747,18 @@ class ShareService:
                 ))
             return invitations
 
+    @staticmethod
+    def _merge_coverage(
+        conn: sqlite3.Connection, waiting_id: str, active_id: str,
+    ) -> None:
+        # Both grants may already cover the same root. Keep the union on the survivor.
+        conn.execute(
+            """UPDATE OR IGNORE companion_coverage SET lead_share_id = ?
+               WHERE lead_share_id = ?""",
+            (active_id, waiting_id),
+        )
+        conn.execute("DELETE FROM companion_coverage WHERE lead_share_id = ?", (waiting_id,))
+
     def _answer(self, user_id: str, session_id: str, invitation_id: str,
                 status: Literal["active", "declined"]) -> Vault | None:
         now = format_utc(self._clock.now())
@@ -741,17 +788,27 @@ class ShareService:
                     raise NotVisible()
             root_ids = [member["vault_id"] for member in rows]
             before = capture_access(conn, root_ids)
+            # The lead is answered first. Only newly activated members take its
+            # effective group; an existing direct companion keeps its own origin.
+            effective_lead_id = lead["id"]
+            group_id = lead["group_id"]
             for member in rows:
                 if status == "active":
                     active = conn.execute(
-                        """SELECT id, role FROM vault_shares
+                        """SELECT id, role, group_id FROM vault_shares
                            WHERE vault_id = ? AND user_id = ?
                              AND status = 'active' AND id <> ?""",
                         (member["vault_id"], user_id, member["id"]),
                     ).fetchone()
                     if active is None:
                         member_status = "active"
+                        if effective_lead_id != lead["id"]:
+                            group_id = self._ensure_group(conn, effective_lead_id, group_id)
                     else:
+                        self._merge_coverage(conn, member["id"], active["id"])
+                        if member["id"] == lead["id"]:
+                            effective_lead_id = active["id"]
+                            group_id = active["group_id"]
                         active_role = VaultRole(active["role"])
                         invited_role = VaultRole(member["role"])
                         if (
@@ -768,9 +825,10 @@ class ShareService:
                     member_status = status
                 conn.execute(
                     """UPDATE vault_shares
-                       SET user_id = ?, status = ?, updated_at = ?
+                       SET user_id = ?, status = ?, updated_at = ?, group_id = ?
                        WHERE id = ?""",
-                    (user_id, member_status, now, member["id"]),
+                    (user_id, member_status, now,
+                     group_id if member_status == "active" else member["group_id"], member["id"]),
                 )
                 self._audit_change(
                     conn,

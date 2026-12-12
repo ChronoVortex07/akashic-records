@@ -444,14 +444,14 @@ def test_equal_queries_for_an_unknown_email_with_companions(
     captured = []
     for email in ("unknown@example.com", "friend@example.com"):
         queries.clear()
-        sharing.invite(
+        assert sharing.invite(
             OWNER,
             SESSION,
             VAULT,
             email,
             "editor",
             [companion],
-        )
+        ) is None
         captured.append(list(queries))
 
     assert captured[0] == captured[1]
@@ -462,6 +462,12 @@ def test_equal_queries_for_an_unknown_email_with_companions(
         assert conn.execute(
             "SELECT lead_root_id FROM companions WHERE root_id = ?", (companion,)
         ).fetchone()[0] == VAULT
+        assert conn.execute(
+            """SELECT count(*) FROM companion_coverage AS c
+               JOIN vault_shares AS s ON s.id = c.lead_share_id
+               WHERE s.vault_id = ? AND s.status = 'waiting' AND c.companion_root_id = ?""",
+            (VAULT, companion),
+        ).fetchone()[0] == 2
 
 
 @pytest.mark.parametrize("status", ["waiting", "declined", "withdrawn", "expired", "removed", "left"])

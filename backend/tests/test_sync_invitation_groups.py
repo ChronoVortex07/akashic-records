@@ -198,6 +198,9 @@ def test_companions_join_an_existing_waiting_lead_invitation(
         (IMAGE, "viewer", lead_id),
         (ATTACHMENT, "viewer", lead_id),
     ]
+    assert case.rows("SELECT * FROM companion_coverage ORDER BY companion_root_id") == [
+        (lead_id, IMAGE), (lead_id, ATTACHMENT),
+    ]
 
     case.shares.accept(ANA, SESSION, invitation.id)
     assert case.rows(
@@ -209,29 +212,30 @@ def test_companions_join_an_existing_waiting_lead_invitation(
     ]
 
 
+@pytest.mark.parametrize("operation", ["invite", "grant_companions"])
 def test_active_lead_grantee_receives_direct_companion_grants(
-    invitation_group_case,
+    invitation_group_case, operation,
 ):
     case = invitation_group_case
-    make_share(case.database, LEAD, ANA, "viewer")
+    lead_id = make_share(case.database, LEAD, ANA, "viewer")
 
-    case.shares.invite(
-        OWNER,
-        SESSION,
-        LEAD,
-        "ana@example.com",
-        "manager",
-        [IMAGE, ATTACHMENT],
-    )
+    if operation == "invite":
+        case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [IMAGE, ATTACHMENT])
+    else:
+        case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE, ATTACHMENT])
 
+    # A legacy lead starts its own group for new grants. Other null groups stay independent.
     assert case.rows(
         """SELECT vault_id, role, status, group_id FROM vault_shares
            WHERE user_id = ? ORDER BY vault_id""",
         (ANA,),
     ) == [
-        (LEAD, "viewer", "active", None),
-        (IMAGE, "viewer", "active", None),
-        (ATTACHMENT, "viewer", "active", None),
+        (LEAD, "viewer", "active", lead_id),
+        (IMAGE, "viewer", "active", lead_id),
+        (ATTACHMENT, "viewer", "active", lead_id),
+    ]
+    assert case.rows("SELECT * FROM companion_coverage ORDER BY companion_root_id") == [
+        (lead_id, IMAGE), (lead_id, ATTACHMENT),
     ]
     assert case.rows(
         "SELECT count(*) FROM vault_shares WHERE status = 'waiting'"
@@ -252,7 +256,7 @@ def test_invite_skips_a_companion_already_held_at_the_lead_role(
     invitation_group_case,
 ):
     case = invitation_group_case
-    make_share(case.database, LEAD, ANA, "editor")
+    lead_id = make_share(case.database, LEAD, ANA, "editor")
     existing_id = make_share(case.database, IMAGE, ANA, "manager")
     before = case.rows(
         "SELECT id, vault_id, user_id, role, status FROM vault_shares ORDER BY vault_id"
@@ -268,6 +272,7 @@ def test_invite_skips_a_companion_already_held_at_the_lead_role(
         (IMAGE,),
     ) == [(existing_id, "manager")]
     assert case.rows("SELECT * FROM companions") == []
+    assert case.rows("SELECT * FROM companion_coverage") == [(lead_id, IMAGE)]
     assert case.rows("SELECT * FROM account_feed_events") == []
 
 
@@ -304,6 +309,59 @@ def test_invite_skips_a_companion_with_an_existing_waiting_invitation(
     assert case.rows(
         "SELECT root_id, lead_root_id FROM companions ORDER BY root_id"
     ) == [(ATTACHMENT, LEAD)]
+
+
+@pytest.mark.parametrize("operation", ["invite", "grant_companions"])
+def test_active_companion_grant_records_its_lead_without_relabelling_an_independent_grant(
+    invitation_group_case, operation,
+):
+    case = invitation_group_case
+    case.invite(with_roots=[])
+    lead, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, lead.id)
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "manager")
+    direct, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, direct.id)
+
+    for _ in range(2):
+        if operation == "invite":
+            case.invite()
+        else:
+            case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE, ATTACHMENT])
+
+    assert case.rows("SELECT * FROM companion_coverage ORDER BY companion_root_id") == [
+        (lead.id, IMAGE), (lead.id, ATTACHMENT),
+    ]
+    assert case.rows(
+        "SELECT id, role, group_id FROM vault_shares WHERE vault_id = ?", (IMAGE,),
+    ) == [(direct.id, "manager", direct.id)]
+    assert case.rows(
+        "SELECT role, group_id FROM vault_shares WHERE vault_id = ?", (ATTACHMENT,),
+    ) == [("editor", lead.id)]
+
+
+@pytest.mark.parametrize("mode", ["waiting", "active", "grant_companions"])
+def test_a_group_member_used_as_a_lead_records_its_own_selection(invitation_group_case, mode):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    (image_share,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (IMAGE,))
+    if mode != "waiting":
+        case.shares.accept(ANA, SESSION, invitation.id)
+
+    if mode == "grant_companions":
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    else:
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    if mode == "waiting":
+        case.shares.accept(ANA, SESSION, invitation.id)
+
+    assert case.rows("SELECT * FROM companion_coverage ORDER BY companion_root_id") == [
+        (invitation.id, IMAGE), (image_share, ATTACHMENT),
+    ]
+    assert case.rows(
+        "SELECT group_id FROM vault_shares WHERE vault_id = ? AND status = 'active'", (ATTACHMENT,),
+    ) == [(invitation.id,)]
 
 
 def test_accept_answers_the_group_atomically(invitation_group_case, monkeypatch):
@@ -449,6 +507,50 @@ def test_group_answer_keeps_lead_visibility_and_recipient_gates(invitation_group
     assert case.rows("SELECT vault_id, status FROM vault_shares ORDER BY vault_id") == [(LEAD, "waiting"), (IMAGE, "waiting")]
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_accept_collision_retains_the_effective_lead_id(invitation_group_case, grouped):
+    case = invitation_group_case
+    case.invite()
+    invitation, = case.shares.my_invitations(ANA)
+    if grouped:
+        # Another invitation grants the lead as a companion while its own invite waits.
+        second = "15" * 16
+        case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
+        case.shares.invite(OWNER, SESSION, second, "ana@example.com", "viewer")
+        other, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == second]
+        case.shares.accept(ANA, SESSION, other.id)
+        case.shares.grant_companions(OWNER, SESSION, second, [LEAD])
+        (effective_id,), = case.rows(
+            "SELECT id FROM vault_shares WHERE vault_id = ? AND status = 'active'", (LEAD,),
+        )
+        origin = other.id
+    else:
+        effective_id = make_share(case.database, LEAD, ANA, "viewer")
+        origin = effective_id
+    independent_id = make_share(case.database, ATTACHMENT, ANA, "viewer")
+    # The survivor already covers one selection. Accept must merge without duplicating it.
+    case.shares.grant_companions(OWNER, SESSION, LEAD, [ATTACHMENT])
+    assert case.rows(
+        "SELECT companion_root_id FROM companion_coverage WHERE lead_share_id = ?", (effective_id,),
+    ) == [(ATTACHMENT,)]
+
+    case.shares.accept(ANA, SESSION, invitation.id)
+
+    assert case.rows(
+        """SELECT * FROM companion_coverage WHERE companion_root_id IN (?, ?)
+           ORDER BY companion_root_id""", (IMAGE, ATTACHMENT),
+    ) == [(effective_id, IMAGE), (effective_id, ATTACHMENT)]
+    assert case.rows(
+        """SELECT vault_id, group_id FROM vault_shares
+           WHERE user_id = ? AND status = 'active' AND vault_id IN (?, ?) ORDER BY vault_id""",
+        (ANA, LEAD, IMAGE),
+    ) == [(LEAD, origin), (IMAGE, origin)]
+    assert case.rows(
+        "SELECT id, group_id FROM vault_shares WHERE vault_id = ? AND status = 'active'",
+        (ATTACHMENT,),
+    ) == [(independent_id, None)]
+
+
 def test_accept_preserves_a_higher_active_direct_grant(invitation_group_case):
     case = invitation_group_case
     case.shares.invite(
@@ -552,6 +654,53 @@ def test_a_companion_keeps_its_first_lead(invitation_group_case):
     case.shares.accept(ANA, SESSION, invitation.id)
     roots = {root.id: root for root in case.roots.list_roots(ANA, 7)}
     assert roots[IMAGE].lead_root_id == LEAD
+
+
+def test_same_recipient_second_lead_records_coverage_when_the_image_is_already_held(
+    invitation_group_case,
+):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    first_id = case.shares.my_invitations(ANA)[0].id
+    case.shares.accept(ANA, SESSION, first_id)
+    second_lead = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=second_lead, name="Second.md", kind="file")
+    case.shares.invite(OWNER, SESSION, second_lead, "ana@example.com", "editor", [IMAGE])
+    second_id = case.shares.my_invitations(ANA)[0].id
+    case.shares.accept(ANA, SESSION, second_id)
+
+    assert case.rows(
+        "SELECT lead_share_id FROM companion_coverage WHERE companion_root_id=? ORDER BY 1",
+        (IMAGE,),
+    ) == sorted([(first_id,), (second_id,)])
+    assert case.rows(
+        "SELECT count(*) FROM vault_shares WHERE user_id=? AND vault_id=? AND status='active'",
+        (ANA, IMAGE),
+    ) == [(1,)]
+    assert case.rows("SELECT lead_root_id FROM companions WHERE root_id=?", (IMAGE,)) == [(LEAD,)]
+    assert case.rows(
+        "SELECT group_id FROM vault_shares WHERE vault_id=? AND user_id=?", (IMAGE, ANA),
+    ) == [(first_id,)]
+
+
+def test_waiting_declined_and_other_recipient_coverage_is_not_active(invitation_group_case):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    case.invite(recipient="ben@example.com", with_roots=[IMAGE])
+    ben, = case.shares.my_invitations(BEN)
+    case.shares.accept(BEN, SESSION, ben.id)
+
+    active = """SELECT lead_share_id FROM companion_coverage AS c
+                JOIN vault_shares AS s ON s.id = c.lead_share_id
+                WHERE c.companion_root_id = ? AND s.status = 'active' AND s.user_id = ?"""
+    assert case.rows("SELECT * FROM companion_coverage ORDER BY lead_share_id") == sorted([
+        (invitation.id, IMAGE), (ben.id, IMAGE),
+    ])
+    assert case.rows(active, (IMAGE, ANA)) == []
+    case.shares.decline(ANA, SESSION, invitation.id)
+    assert case.rows(active, (IMAGE, ANA)) == []
+    assert case.rows(active, (IMAGE, BEN)) == [(ben.id,)]
 
 
 def test_old_clients_do_not_list_invitations_to_nested_roots(invitation_group_case):
