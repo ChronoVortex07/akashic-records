@@ -153,6 +153,14 @@ export class TreeSync {
 
   trackedPath(nodeId: string): string | null { return this.localNodes.get(nodeId)?.path ?? null; }
 
+  /** A locally created file has an id before its first upload has committed. */
+  committedFileId(path: string): string | null {
+    const id = this.index.byPath(path);
+    const node = id === null ? undefined : this.localNodes.get(id);
+    return node?.kind === 'file' && node.mount == null && node.contentVersionId != null && !this.belowMount(path, node.id)
+      ? node.id : null;
+  }
+
   /** Called after the handed-over rows and their ownership markers are gone from storage. */
   adoptionCleared(mount: LocalNode): void {
     for (const id of this.localNodes.get(mount.id)?.mountRetainedNodeIds ?? []) this.deleteNode(id);

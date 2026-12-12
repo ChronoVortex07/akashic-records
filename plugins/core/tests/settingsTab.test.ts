@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS, effectiveMobileDownloadBytes, type CoreSettings } fro
 import { AkashicSettingTab, type SettingRow } from '../src/ui/SettingsTab';
 import { FakeEl, Setting, type FakeControl } from './stubs/obsidian';
 
-const ROW_NAMES = ['Service URL', 'Account', 'Device name'];
+const ROW_NAMES = ['Service URL', 'Account', 'Device name', 'Share linked files automatically'];
 
 function setup(initialSession: SessionState = { kind: 'signed_out' }) {
   const listeners = new Set<() => void>();
@@ -69,7 +69,7 @@ describe('settings tab', () => {
     expect(effectiveMobileDownloadBytes(null, 80 * 1_048_576, 64 * 1_048_576)).toBe(64 * 1_048_576);
   });
 
-  it('settings have only sign-in, server and device rows', () => {
+  it('lists the four settings without helper text', () => {
     const { tab } = setup();
     const definitions = tab.getSettingDefinitions();
 
@@ -81,7 +81,7 @@ describe('settings tab', () => {
     expect(imperative.map((setting) => setting.nameEl.text)).toEqual(ROW_NAMES);
   });
 
-  it('builds the same three rows through display() and the definitions', () => {
+  it('builds the same rows through display() and the definitions', () => {
     const imperative = summary(renderImperatively(setup().tab));
     const declarative = summary(renderDeclaratively(setup().tab.getSettingDefinitions()).settings);
 
@@ -90,7 +90,18 @@ describe('settings tab', () => {
       { name: 'Service URL', desc: '', controls: [['FakeText', 'https://api.example.test']] },
       { name: 'Account', desc: 'Not signed in', controls: [['FakeButton', 'Sign in']] },
       { name: 'Device name', desc: '', controls: [['FakeText', 'iPad']] },
+      { name: 'Share linked files automatically', desc: '', controls: [['FakeToggle', false]] },
     ]);
+  });
+
+  it('reads automatic sharing at render time and lets the user turn it off', async () => {
+    const { tab, plugin } = setup();
+    const definitions = tab.getSettingDefinitions();
+    plugin.settings.shareLinkedFilesAutomatically = true;
+    const toggle = renderDeclaratively(definitions).settings[3]?.controls[0];
+    expect(toggle).toMatchObject({ value: true });
+    await (toggle as { handler(value: boolean): Promise<void> }).handler(false);
+    expect(plugin.updateSettings).toHaveBeenCalledExactlyOnceWith({ shareLinkedFilesAutomatically: false });
   });
 
   it('reads settings when a row renders, not when definitions are indexed', () => {

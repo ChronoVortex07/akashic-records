@@ -727,6 +727,7 @@ export class Plugin {
     public app: Record<string, unknown>,
     public manifest: Record<string, unknown>,
   ) {
+    this.app.metadataCache ??= { on: () => ({}) };
     const workspace = this.app.workspace;
     if (workspace !== null && typeof workspace === 'object' && !('getLeavesOfType' in workspace)) {
       (workspace as { getLeavesOfType: () => unknown[] }).getLeavesOfType = () => [];

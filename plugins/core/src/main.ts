@@ -22,7 +22,7 @@ import { SyncApi, SyncApiError } from './sync/api';
 import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
 import {
-  embeddedCompanions, markShared, noteBasename, type CompanionCandidate, type CompanionSource,
+  companionAccess, embeddedCompanions, grantCompanions, noteBasename, type CompanionSource,
 } from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
@@ -36,8 +36,9 @@ import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
 import { InvitationActions } from './sync/invitationActions';
 import { InvitationPoller } from './sync/invitations';
+import { LinkedFiles } from './sync/linkedFiles';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
-import { RootActions, createRootActionPrompt, type ShareTarget } from './sync/rootActions';
+import { RootActionModal, RootActions, createRootActionPrompt, type ShareTarget } from './sync/rootActions';
 import { RootActionCoordinator } from './sync/rootActionCoordinator';
 import type { RootInfo, RootKind } from './sync/rootsContract';
 import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
@@ -156,6 +157,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private readonly restoredRootsAwaitingAdd = new Map<string, number>();
   private activeShareModal: ShareModal | null = null;
   private activeShareRootId: string | null = null;
+  private linkedFiles: LinkedFiles | null = null;
   private bindingInFlight = false;
   private syncBinding: Binding | null = null;
   private pendingSyncBinding: Binding | null = null;
@@ -308,7 +310,11 @@ export default class AkashicRecordsPlugin extends Plugin {
         if (!leaves.has(leaf) || !this.leafStillShows(leaf, owned.file)) this.clearPlaceholderOpenView(leaf);
       }
     }));
-    this.registerEditorExtension(syncEditorExtension(this.editorSync));
+    this.registerEditorExtension(syncEditorExtension(this.editorSync,
+      (file, before, after) => this.linkedFiles?.edited(file, before, after)));
+    this.registerEvent(this.app.metadataCache.on('changed', (file, data, cache) =>
+      this.linkedFiles?.changed(file, data, cache)));
+    this.registerEvent(this.app.metadataCache.on('resolved', () => this.linkedFiles?.retry(true)));
     await this.setSyncState(this.sessions.getState());
     if (this.disposed) return;
     this.app.workspace.onLayoutReady(() => {
@@ -422,6 +428,8 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   override onunload(): void {
     this.disposed = true;
+    this.linkedFiles?.stop();
+    this.linkedFiles = null;
     this.workspaceReady = false;
     this.invitationPoller?.stop();
     this.offFeedStatus?.();
@@ -713,27 +721,12 @@ export default class AkashicRecordsPlugin extends Plugin {
         const found = embeddedCompanions(this.app.metadataCache, note, engine);
         if (found.length === 0) return found;
         const api = this.createSyncApi();
-        // After a split the note is its own root; its direct people decide which embeds are still missing.
+        // After a split the note is its own root.
         const leadRootId = engine.rootForPath(path)?.rootId ?? target.rootId;
-        const people = new Map<string, ReadonlySet<string>>();
-        const peopleOf = async (rootId: string): Promise<ReadonlySet<string>> => {
-          const known = people.get(rootId);
-          if (known !== undefined) return known;
-          const ids = new Set((await api.people(rootId)).people.map((person) => person.userId));
-          people.set(rootId, ids);
-          return ids;
-        };
-        const lead = (await api.people(leadRootId)).people;
-        const grantees = lead.filter((person) => person.role !== 'owner' && !person.inherited)
-          .map((person) => person.userId);
-        return markShared(found, grantees, peopleOf);
+        return companionAccess(engine, leadRootId, found, async (id) => (await api.people(id)).people);
       },
-      grant: async (leadRootId, items: readonly CompanionCandidate[]) => {
-        const actions = this.currentRootActions();
-        if (actions === null || this.syncGeneration !== generation) throw new Error('Akashic account changed');
-        await actions.shareCompanions(leadRootId, items.map(({ rootId, rel, name }) => (
-          { rootId, rel, name, kind: 'file' as const })));
-      },
+      grant: (leadRootId, items) =>
+        grantCompanions(this.requireMenuActions(target.rootId, generation), leadRootId, items),
     };
   }
 
@@ -1714,6 +1707,8 @@ export default class AkashicRecordsPlugin extends Plugin {
   private setSyncState(state: SessionState): Promise<void> {
     this.syncAccountIdentity = this.syncIdentity(state);
     const generation = ++this.syncGeneration;
+    this.linkedFiles?.stop();
+    this.linkedFiles = null;
     this.offFeedStatus?.();
     this.offFeedStatus = null;
     const account = state.kind === 'signed_in'
@@ -1833,6 +1828,18 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.rootActions = actions;
     this.rootActionCoordinator = coordinator;
     this.rootActionsGeneration = generation;
+    const linkedFiles = new LinkedFiles({
+      app: this.app, api, engine, actions,
+      current: (rootId) => this.rootContextCurrent(rootId, generation),
+      automatic: () => this.settings.shareLinkedFilesAutomatically,
+      enable: () => this.updateSettings({ shareLinkedFilesAutomatically: true }),
+      prompt: (request) => new Promise((resolve) => {
+        const modal = new RootActionModal(this.app, request, resolve);
+        modal.modalEl.addClass('akashic-linked-files');
+        this.trackSyncModal(modal);
+      }),
+    });
+    this.linkedFiles = linkedFiles;
     this.explorer?.setEngine(engine);
     this.noteHeader?.setEngine(engine);
     this.offSyncStatus = engine.subscribe(() => {
@@ -1875,6 +1882,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     });
     this.offSyncTransfers = engine.subscribeTransfers(() => this.notifySyncUi());
     this.offSyncNodes = engine.subscribeNodes(() => {
+      linkedFiles.retry();
       void this.refreshSyncNoteCache(engine);
     });
     this.editorSync.setEngine(engine);

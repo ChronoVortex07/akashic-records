@@ -210,9 +210,10 @@ export class ShareModal extends Modal {
     return this.laterMode() ? this.candidates.filter((candidate) => !candidate.shared) : this.candidates;
   }
 
-  /** Offered embeds still ticked once people already have the note; empty before the first share. */
+  /** A folder item's people can receive missing files too, without splitting the note. */
   private laterEmbeds(): CompanionCandidate[] {
-    return this.laterMode() ? this.offeredEmbeds().filter((candidate) => !this.excluded.has(candidate.path)) : [];
+    if (!this.view?.people.some((person) => person.role !== 'owner')) return [];
+    return this.candidates.filter((candidate) => !candidate.shared && !this.excluded.has(candidate.path));
   }
 
   private renderEmbeds(generation: number): void {

@@ -1,6 +1,6 @@
-import { Annotation, Compartment, EditorState, Prec, Transaction, type Extension } from '@codemirror/state';
+import { Annotation, Compartment, EditorState, Prec, Transaction, type Extension, type Text } from '@codemirror/state';
 import { EditorView, keymap, ViewPlugin, type ViewUpdate } from '@codemirror/view';
-import { editorInfoField } from 'obsidian';
+import { editorInfoField, type TFile } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
 import { yCollab, ySyncAnnotation, yUndoManagerKeymap } from 'y-codemirror.next';
 import * as Y from 'yjs';
@@ -29,7 +29,10 @@ export interface EditorSyncEngine {
 }
 
 /** Binds Obsidian source editors to their note document without replacing the whole editor value. */
-export function syncEditorExtension(engine: EditorSyncEngine): Extension {
+export function syncEditorExtension(
+  engine: EditorSyncEngine,
+  onLocalEdit?: (file: TFile, before: Text, after: Text) => void,
+): Extension {
   const collaboration = new Compartment();
   const permission = new Compartment();
   const alignment = Annotation.define<boolean>();
@@ -86,7 +89,15 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
 
     update(update: ViewUpdate): void {
       const path = editorPath(update.state);
-      if (path === this.path) return;
+      if (path === this.path) {
+        if (update.docChanged && onLocalEdit && update.transactions.every((transaction) =>
+          transaction.annotation(ySyncAnnotation) === undefined && !transaction.annotation(alignment)
+          && !transaction.annotation(Transaction.remote))) {
+          const file = update.state.field(editorInfoField, false)?.file;
+          if (file) onLocalEdit(file, update.startState.doc, update.state.doc);
+        }
+        return;
+      }
       // The transaction filter has already removed yCollab before this update can reach it.
       this.release(false);
       this.path = path;

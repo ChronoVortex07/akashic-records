@@ -44,6 +44,29 @@ afterEach(async () => {
 });
 
 describe('syncEditorExtension', () => {
+  it('attributes pasted embeds to the local editor and ignores alignment and collaborator edits', async () => {
+    const f = fakeEditorEngine('start');
+    const localEdit = vi.fn();
+    const view = new EditorView({ parent: document.body, state: EditorState.create({
+      doc: '',
+      extensions: [
+        editorInfoField.init(() => ({ file: { path: 'Note.md' } }) as never),
+        syncEditorExtension(f.engine, localEdit),
+      ],
+    }) });
+    try {
+      await waitFor(() => view.state.doc.toString() === 'start', 'editor was not bound');
+      f.document.getText('content').insert(5, '![[private.png]]');
+      expect(localEdit).not.toHaveBeenCalled();
+      view.dispatch({ changes: { from: 0, insert: '![[photo.png]]' }, userEvent: 'input.paste' });
+      expect(localEdit).toHaveBeenCalledOnce();
+      const [file, before, after] = localEdit.mock.calls[0]!;
+      expect(file.path).toBe('Note.md');
+      expect(before.toString()).toBe('start![[private.png]]');
+      expect(after.toString()).toBe('![[photo.png]]start![[private.png]]');
+    } finally { view.destroy(); }
+  });
+
   it('viewer is read-only before attachment and local transactions never reach Yjs', async () => {
     const f = fakeEditorEngine('shared');
     f.engine.isReadOnly = () => true;

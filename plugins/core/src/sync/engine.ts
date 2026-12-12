@@ -1225,6 +1225,11 @@ export class SyncEngine {
     return resolved === null ? null : this.runtime(resolved.rootId)?.nodeIdForPath(resolved.rel) ?? null;
   }
 
+  committedFileId(path: string): string | null {
+    const resolved = this.index.resolve(path);
+    return resolved === null ? null : this.runtime(resolved.rootId)?.committedFileId(resolved.rel) ?? null;
+  }
+
   async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
     return (await this.requiredRuntimeForNode(nodeId)).attach(nodeId, mode);
   }

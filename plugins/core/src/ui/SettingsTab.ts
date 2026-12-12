@@ -25,7 +25,7 @@ export class AkashicSettingTab extends PluginSettingTab {
   }
 
   getSettingDefinitions(): SettingRow[] {
-    return [this.serviceUrlRow(), this.accountRow(), this.deviceNameRow()];
+    return [this.serviceUrlRow(), this.accountRow(), this.deviceNameRow(), this.linkedFilesRow()];
   }
 
   display(): void {
@@ -108,6 +108,18 @@ export class AkashicSettingTab extends PluginSettingTab {
           .onChange(async (value) => {
             await this.plugin.updateSettings({ deviceName: value });
           }));
+      },
+    };
+  }
+
+  private linkedFilesRow(): SettingRow {
+    return {
+      name: 'Share linked files automatically',
+      desc: '',
+      render: (setting) => {
+        setting.addToggle((toggle) => toggle
+          .setValue(this.plugin.settings.shareLinkedFilesAutomatically)
+          .onChange((value) => this.plugin.updateSettings({ shareLinkedFilesAutomatically: value })));
       },
     };
   }

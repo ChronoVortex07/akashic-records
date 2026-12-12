@@ -722,7 +722,7 @@ export function createRootActionPrompt(app: App): RootActionPrompt {
   return (request) => new Promise((resolve) => new RootActionModal(app, request, resolve).open());
 }
 
-class RootActionModal extends Modal {
+export class RootActionModal extends Modal {
   private settled = false;
 
   constructor(

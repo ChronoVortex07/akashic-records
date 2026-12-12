@@ -110,9 +110,18 @@ describe('sanitizeSettings', () => {
 
   it('keeps only known keys and drops the legacy token secret name', () => {
     const s = sanitizeSettings({ serviceUrl: 'https://a.test', tokenSecretName: 'knowledge-api', token: 'kapi_x', apiKey: 'y' });
-    expect(Object.keys(s).sort()).toEqual(['deviceName', 'mobileDownloadMb', 'serviceUrl', 'timeoutSeconds']);
+    expect(Object.keys(s).sort()).toEqual([
+      'deviceName', 'mobileDownloadMb', 'serviceUrl', 'shareLinkedFilesAutomatically', 'timeoutSeconds',
+    ]);
     expect(JSON.stringify(s)).not.toContain('kapi_');
     expect(JSON.stringify(s)).not.toContain('tokenSecretName');
+  });
+
+  it('enables automatic sharing only for an explicit boolean true', () => {
+    for (const value of [undefined, 'true', 1, false, true]) {
+      expect(sanitizeSettings({ shareLinkedFilesAutomatically: value }).shareLinkedFilesAutomatically)
+        .toBe(value === true);
+    }
   });
 
   it('clamps the timeout and device name', () => {

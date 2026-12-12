@@ -1827,6 +1827,30 @@ describe('SyncEngine lifecycle', () => {
     expect(getTree).toHaveBeenCalledOnce();
   });
 
+  it('signals a shareable attachment only after its first commit, even without a feed echo', async () => {
+    const uploading = deferred<void>();
+    const content = { seq: 1, version_id: 'b'.repeat(32), sha256: await sha256('local attachment'), size: 16 };
+    const startUpload = vi.fn(async () => {
+      await uploading.promise;
+      return {
+        status: 'committed' as const, upload_id: null, piece_bytes: 4_194_304, missing: [],
+        result: { node: { ...fileNodeView(), content }, version_id: content.version_id, replaced: null },
+      };
+    });
+    const f = await makeFixture({ getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }), startUpload });
+    await putFile(f.durableStore, f.vault);
+    await f.start(binding(f.server));
+    await waitFor(() => startUpload.mock.calls.length > 0, 'attachment did not start');
+    const seen: Array<string | null> = [];
+    try {
+      expect(await f.engine.nodeIdForPath('scan.pdf')).toBe(FILE_ID);
+      expect(f.engine.committedFileId('scan.pdf')).toBeNull();
+      f.engine.subscribeNodes(() => seen.push(f.engine.committedFileId('scan.pdf')));
+    } finally { uploading.resolve(); }
+    await waitFor(() => seen.includes(FILE_ID), 'commit did not wake pending embeds');
+    expect(f.engine.committedFileId('Note.md')).toBeNull();
+  });
+
   it('note modifications and editor startup proceed while an attachment request is pending', async () => {
     const blocked = deferred<Awaited<ReturnType<SyncEngineApi['startUpload']>>>();
     const startUpload = vi.fn(() => blocked.promise);

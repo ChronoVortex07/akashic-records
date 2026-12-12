@@ -437,6 +437,8 @@ export class RootRuntime {
 
   trackedPath(nodeId: string): string | null { return this.tree?.trackedPath(nodeId) ?? null; }
 
+  committedFileId(path: string): string | null { return this.tree?.committedFileId(path) ?? null; }
+
   containsNodeNow(nodeId: string): boolean {
     return this.tree?.trackedNodes().has(nodeId) === true || this.docs !== null && this.docs.ydoc(nodeId) !== null;
   }
@@ -1255,7 +1257,10 @@ export class RootRuntime {
         afterAnnounce: (nodeId, sha256, path, stat) => {
           void thumbnails.afterAnnounce(nodeId, sha256, path, stat);
         },
-        afterCommit: (nodeId, sha256, path) => { void thumbnails.afterCommit(nodeId, sha256, path); },
+        afterCommit: (nodeId, sha256, path) => {
+          this.notifyNodes();
+          void thumbnails.afterCommit(nodeId, sha256, path);
+        },
         prefetchThumbnail: (nodeId, sha256) => thumbnails.prefetch(nodeId, sha256),
         thumbnailSignal: (node) => thumbnails.notifyNode(node),
         vaultId: binding.vaultId,

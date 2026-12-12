@@ -10,6 +10,7 @@ export interface CoreSettings {
   timeoutSeconds: number;
   /** Per-device mobile auto-download threshold in MiB; null follows the server default. */
   mobileDownloadMb: number | null;
+  shareLinkedFilesAutomatically: boolean;
 }
 
 export interface PlatformFlags {
@@ -43,6 +44,7 @@ export const DEFAULT_SETTINGS: Readonly<CoreSettings> = Object.freeze({
   deviceName: defaultDeviceName(),
   timeoutSeconds: 10,
   mobileDownloadMb: null,
+  shareLinkedFilesAutomatically: false,
 });
 
 export const TIMEOUT_LIMITS = { min: 2, max: 60 } as const;
@@ -74,5 +76,6 @@ export function sanitizeSettings(raw: unknown): CoreSettings {
   const mobileDownloadMb = typeof suppliedMobileDownloadMb === 'number' && Number.isFinite(suppliedMobileDownloadMb)
     ? Math.min(2_048, Math.max(0, suppliedMobileDownloadMb))
     : DEFAULT_SETTINGS.mobileDownloadMb;
-  return { serviceUrl, deviceName, timeoutSeconds, mobileDownloadMb };
+  const shareLinkedFilesAutomatically = src.shareLinkedFilesAutomatically === true;
+  return { serviceUrl, deviceName, timeoutSeconds, mobileDownloadMb, shareLinkedFilesAutomatically };
 }

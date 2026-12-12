@@ -143,6 +143,28 @@
     grid-column: 1 / -1;
   }
 }
+body:not(.is-phone) .modal.akashic-linked-files {
+  --dialog-width: min(26rem, 92vw);
+}
+.akashic-linked-files .modal-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.akashic-linked-files .setting-item-control {
+  flex-wrap: wrap;
+  gap: var(--size-4-2);
+}
+@media (max-width: 600px) {
+  .akashic-linked-files .setting-item {
+    flex-direction: column;
+  }
+  .akashic-linked-files .setting-item-control {
+    width: 100%;
+  }
+  .akashic-linked-files button {
+    flex: 1 0 auto;
+  }
+}
 body:not(.is-phone) .modal.akashic-share-modal {
   --dialog-width: calc(30rem + 2 * var(--size-4-4) + 2 * var(--modal-border-width));
 }

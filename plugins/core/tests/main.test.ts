@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Text } from '@codemirror/state';
 import { IDBFactory } from 'fake-indexeddb';
 import { MarkdownView, Menu, Modal, Notice, requestUrl, Vault } from 'obsidian';
 import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
@@ -11,6 +12,8 @@ import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { SyncEngine } from '../src/sync/engine';
+import * as editor from '../src/sync/editor';
+import type { Person } from '../src/sync/contract';
 import { SyncApi } from '../src/sync/api';
 import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
 import type { WebSocketLike } from '../src/sync/feed';
@@ -2970,6 +2973,312 @@ describe('plugin account wiring', () => {
       'Signed in as Alex (alex@example.com) on Linux desktop.',
     ]);
     expect(plugin.sessions.getState()).toMatchObject({ kind: 'signed_in', user: USER });
+  });
+
+  describe('linked files in shared notes', () => {
+    const folder = 'c'.repeat(32);
+    const noteRoot = 'd'.repeat(32);
+    const media = 'e'.repeat(32);
+    const owner: Person = { userId: USER.id, displayName: 'Alex', role: 'owner', email: null, inherited: false };
+    const sam: Person = { ...owner, userId: 'f'.repeat(32), displayName: 'Sam', role: 'editor' };
+    const lee: Person = { ...owner, userId: '1'.repeat(32), displayName: 'Lee', role: 'viewer' };
+    let plugin: AkashicRecordsPlugin;
+    afterEach(() => plugin.onunload());
+
+    async function linkedFixture(item = false) {
+      const harness = setup();
+      const { app } = harness;
+      plugin = harness.plugin;
+      const clock = new FakeClock();
+      vi.spyOn(connection, 'defaultClock').mockReturnValue(clock);
+      const extension = vi.spyOn(editor, 'syncEditorExtension');
+      const handlers = new Map<string, (...args: unknown[]) => void>();
+      await app.vault.createFolder('Notes');
+      await app.vault.createFolder('Media');
+      const note = await app.vault.create('Notes/UntitledFFEF.md', '');
+      const files = await Promise.all(['Notes/IMG_00567.png', 'Media/b.jpg', 'Media/c.pdf'].map((path) =>
+        app.vault.createBinary(path, new Uint8Array([1]).buffer)));
+      const unresolved = new Set<string>();
+      const uploading = new Set<string>();
+      let links: string[] = [];
+      const cache = {
+        on: (event: string, fn: (...args: unknown[]) => void) => { handlers.set(event, fn); return {}; },
+        getFileCache: () => ({ embeds: links.map((link) => ({ link, original: `![[${link}]]` })) }),
+        getFirstLinkpathDest: (link: string) => unresolved.has(link) ? null : files.find((f) => f.name === link) ?? null,
+      };
+      Object.assign(app, { metadataCache: cache });
+      await plugin.onload();
+      const signedIn = { kind: 'signed_in' as const, user: { ...USER, role: 'member' as const },
+        deviceSessionId: '1'.repeat(32), deviceName: 'Linux desktop' };
+      vi.spyOn(plugin.sessions, 'getState').mockReturnValue(signedIn);
+      const transition = plugin as unknown as { setSyncState(s: typeof signedIn | { kind: 'signed_out' }): Promise<void> };
+      vi.spyOn(SyncEngine.prototype, 'startAll').mockResolvedValue();
+      const nodes = vi.spyOn(SyncEngine.prototype, 'subscribeNodes');
+      await transition.setSyncState(signedIn);
+      const lead = item ? folder : noteRoot;
+      const records: RootRecord[] = [
+        { rootId: folder, path: 'Notes', name: 'Notes', kind: 'folder', role: 'owner', ownerName: 'Alex',
+          storeName: folder, state: 'active' },
+        { rootId: media, path: 'Media', name: 'Media', kind: 'folder', role: 'owner', ownerName: 'Alex',
+          storeName: media, state: 'active' },
+      ];
+      if (!item) records.unshift({ ...records[0]!, rootId: noteRoot, kind: 'file', path: note.path, name: note.name,
+        mount: { parentRootId: folder, mountNodeId: 'mount' } });
+      const node = (path: string) => uploading.has(path) ? null : `node:${path}`;
+      Object.assign(plugin.syncEngine!, {
+        rootForPath: (path: string) => records.find((r) => r.path === path || path.startsWith(`${r.path}/`)) ?? null,
+        rootRecord: (rootId: string) => records.find((r) => r.rootId === rootId) ?? null,
+        committedFileId: node,
+        nodeIdForPath: async (path: string) => node(path),
+      });
+      const access = new Map<string, Person[]>([[lead, [owner, sam, lee]], [media, [owner, lee]]]);
+      const people = vi.spyOn(SyncApi.prototype, 'people').mockImplementation(async (id) =>
+        ({ people: access.get(id) ?? [owner], invitations: [
+          { id: 'pending', email: 'pending@example.test', role: 'editor', status: 'waiting', createdAt: '' },
+        ] }));
+      const split = vi.spyOn(SyncApi.prototype, 'splitRoot').mockImplementation(async (_root, _node, id) => ({
+        id, name: 'IMG_00567.png', kind: 'file', ownerName: 'Alex', role: 'owner', parent: null, leadRootId: null,
+      }));
+      const grant = vi.spyOn(SyncApi.prototype, 'grantCompanions').mockResolvedValue();
+      const open = vi.spyOn(Modal.prototype, 'open');
+      const modal = () => open.mock.contexts.at(-1)! as Modal;
+      const buttons = () => (modal().contentEl as unknown as FakeEl).settings[0]!.controls as
+        Array<{ label: string; handler(): void }>;
+      let doc = Text.empty;
+      function update(next: string[], local = true) {
+        const after = Text.of(next.map((link) => `![[${link}]]`).concat(''));
+        if (local) extension.mock.calls[0]?.[1]?.(note, doc, after);
+        links = next;
+        doc = after;
+        handlers.get('changed')?.(note, doc.toString(), cache.getFileCache());
+      }
+      const settle = async () => { clock.advance(500); await flush(); };
+      const resolved = () => handlers.get('resolved')?.();
+      const committed = () => { for (const [notify] of nodes.mock.calls) notify(); };
+      return { app, access, records, people, split, grant, open, modal, buttons, update, settle,
+        unresolved, uploading, resolved, committed, transition,
+        title: () => (modal().titleEl as unknown as FakeEl).textContent };
+    }
+
+    it('asks once after link resolution and upload, then splits and grants using the note as the role source', async () => {
+      const f = await linkedFixture();
+      f.unresolved.add('IMG_00567.png');
+      f.uploading.add('Notes/IMG_00567.png');
+      f.update(['IMG_00567.png']);
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      f.unresolved.clear();
+      f.resolved();
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      f.uploading.clear();
+      f.committed();
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe('Share IMG_00567.png with the people who have UntitledFFEF?');
+      expect((f.modal().modalEl as unknown as FakeEl).cls).toContain('akashic-linked-files');
+      expect(f.buttons().map(({ label }) => label)).toEqual(['Share', 'Always', 'Not now']);
+      expect(f.split).not.toHaveBeenCalled();
+      f.buttons()[0]!.handler();
+      await f.settle();
+      expect(f.split).toHaveBeenCalledExactlyOnceWith(folder, 'node:Notes/IMG_00567.png', expect.any(String), expect.any(String));
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, [f.split.mock.calls[0]![2]]);
+      expect(plugin.settings.shareLinkedFilesAutomatically).toBe(false);
+    });
+
+    it('Always saves the switch and silently shares the next file in a shared folder as manager', async () => {
+      const f = await linkedFixture(true);
+      f.records[0]!.role = 'manager';
+      const managers = [{ ...owner, role: 'manager' as const }, { ...lee, role: 'owner' as const }];
+      f.access.set(folder, [...managers, sam]);
+      f.access.set(media, managers);
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      f.buttons()[1]!.handler();
+      await f.settle();
+      expect(f.app.pluginData).toMatchObject({ shareLinkedFilesAutomatically: true });
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(folder, [f.split.mock.calls[0]![2]]);
+      f.update(['b.jpg', 'c.pdf']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.grant).toHaveBeenCalledTimes(2);
+      expect(f.split.mock.calls[1]![1]).toBe('node:Media/c.pdf');
+    });
+
+    it('ignores existing embeds, remote edits and metadata and placement echoes during silent sharing', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['c.pdf'], false);
+      await f.settle();
+      expect(f.grant).not.toHaveBeenCalled();
+      f.grant.mockImplementation(async () => {
+        f.committed();
+        f.update(['c.pdf', 'b.jpg'], false);
+        f.resolved();
+      });
+      f.update(['c.pdf', 'b.jpg']);
+      await f.settle();
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
+      expect(f.grant).toHaveBeenCalledOnce();
+    });
+
+    it.each(['editor', 'viewer', 'owner alone', 'already visible'] as const)('skips %s', async (reason) => {
+      const f = await linkedFixture();
+      if (reason === 'owner alone') f.access.set(noteRoot, [owner]);
+      else if (reason === 'already visible') f.access.set(media, [owner, lee, { ...sam, inherited: true }]);
+      else f.records[0]!.role = reason;
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+      if (reason === 'editor' || reason === 'viewer') expect(f.people).not.toHaveBeenCalled();
+    });
+
+    it('skips embeds in the same shared folder without fetching people', async () => {
+      const f = await linkedFixture(true);
+      f.update(['IMG_00567.png']);
+      await f.settle();
+      expect(f.people).not.toHaveBeenCalled();
+      expect(f.open).not.toHaveBeenCalled();
+    });
+
+    it('honours a downgrade in the people list before the local root has caught up', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.access.set(noteRoot, [{ ...owner, role: 'editor' }, { ...sam, role: 'owner' }, lee]);
+      f.access.set(media, [owner]);
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+    });
+
+    it('drops a late people response without querying files under the next account', async () => {
+      const f = await linkedFixture();
+      const response = deferred<Awaited<ReturnType<SyncApi['people']>>>();
+      f.people.mockReturnValueOnce(response.promise);
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.people).toHaveBeenCalledExactlyOnceWith(noteRoot);
+      await f.transition.setSyncState({ kind: 'signed_out' });
+      response.resolve({ people: [owner, sam, lee], invitations: [] });
+      await f.settle();
+      expect(f.people).toHaveBeenCalledOnce();
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.split).not.toHaveBeenCalled();
+    });
+
+    it('keeps a paste together when only one link has resolved at first', async () => {
+      const f = await linkedFixture();
+      f.unresolved.add('b.jpg');
+      f.update(['IMG_00567.png', 'b.jpg']);
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      f.unresolved.clear();
+      f.resolved();
+      await f.settle();
+      expect(f.title()).toBe('Share 2 images with the people who have UntitledFFEF?');
+    });
+
+    it('uses the sharing ancestor for people with inherited access, splitting only once', async () => {
+      const f = await linkedFixture();
+      f.access.set(noteRoot, [owner, sam, { ...lee, inherited: true }]);
+      f.access.set(folder, [owner, lee]);
+      f.access.set(media, [owner]);
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      f.buttons()[0]!.handler();
+      await f.settle();
+      expect(f.split).toHaveBeenCalledOnce();
+      const image = f.split.mock.calls[0]![2];
+      expect(f.grant.mock.calls).toEqual([[noteRoot, [image]], [folder, [image]]]);
+    });
+
+    it.each([['images', ['IMG_00567.png', 'b.jpg']], ['files', ['IMG_00567.png', 'b.jpg', 'c.pdf']]] as const)(
+      'batches %s across changes and waits for the last upload', async (noun, links) => {
+        const f = await linkedFixture();
+        f.uploading.add('Media/b.jpg');
+        f.update([links[0]]);
+        f.update([...links, 'b.jpg']);
+        f.resolved();
+        await f.settle();
+        expect(f.open).not.toHaveBeenCalled();
+        f.uploading.clear();
+        f.committed();
+        await f.settle();
+        expect(f.open).toHaveBeenCalledOnce();
+        expect(f.title()).toBe(`Share ${links.length} ${noun} with the people who have UntitledFFEF?`);
+        f.buttons()[0]!.handler();
+        await f.settle();
+        expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, f.split.mock.calls.map((call) => call[2]));
+        expect(f.split).toHaveBeenCalledTimes(links.length);
+      });
+
+    it('Not now suppresses just that pair, leaving it ticked on the next Share', async () => {
+      const f = await linkedFixture();
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      f.buttons()[2]!.handler();
+      f.update([]);
+      f.update(['b.jpg']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.split).not.toHaveBeenCalled();
+      plugin.openShareModalForRoot(noteRoot);
+      await flush();
+      const row = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds-file')!;
+      expect(row.children[0]).toMatchObject({ checked: true });
+      f.modal().close();
+      f.update(['c.pdf', 'b.jpg']);
+      await f.settle();
+      expect(f.title()).toBe('Share c.pdf with the people who have UntitledFFEF?');
+    });
+
+    it('Done can still grant a deferred embed in a shared folder with automatic sharing on', async () => {
+      const f = await linkedFixture(true);
+      f.update(['b.jpg']);
+      await f.settle();
+      f.buttons()[2]!.handler();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      plugin.openShareNote(folder, 'Notes/UntitledFFEF.md');
+      await flush();
+      const content = f.modal().contentEl as unknown as FakeEl;
+      expect(content.find('akashic-share-embeds-file')!.children[0]).toMatchObject({ checked: true });
+      expect(f.grant).not.toHaveBeenCalled();
+      content.find('akashic-share-footer')!.children[0]!.click();
+      await flush();
+      expect(f.grant).toHaveBeenCalledOnce();
+      expect(f.grant).toHaveBeenCalledWith(folder, [f.split.mock.calls[0]![2]]);
+    });
+
+    it.each(['account change', 'root removal', 'role loss', 'embed removal', 'file removal', 'parent removal'])(
+      'refuses Always after %s', async (reason) => {
+        const f = await linkedFixture();
+        if (reason === 'parent removal') {
+          f.access.set(noteRoot, [owner, { ...sam, inherited: true }]);
+          f.access.set(folder, [owner, sam]);
+        }
+        f.update(['c.pdf']);
+        await f.settle();
+        expect(f.open).toHaveBeenCalledOnce();
+        const always = f.buttons()[1]!;
+        if (reason === 'account change') await f.transition.setSyncState({ kind: 'signed_out' });
+        if (reason === 'root removal') f.records.shift();
+        if (reason === 'role loss') f.records[0]!.role = 'editor';
+        if (reason === 'embed removal') f.update([]);
+        if (reason === 'file removal') f.records.pop();
+        if (reason === 'parent removal') f.records.splice(1, 1);
+        always.handler();
+        await f.settle();
+        expect(f.split).not.toHaveBeenCalled();
+        expect(f.grant).not.toHaveBeenCalled();
+        expect(plugin.settings.shareLinkedFilesAutomatically).toBe(false);
+      });
   });
 
   describe('Share entry points', () => {
