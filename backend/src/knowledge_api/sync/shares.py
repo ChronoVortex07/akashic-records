@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -54,23 +54,6 @@ def _inherited_role(conn: sqlite3.Connection, vault_id: str, user_id: str) -> Va
     if row is None or row["parent_root_id"] is None:
         return None
     return policy.vault_role(conn, user_id, row["parent_root_id"])
-
-
-def _still_inherits(conn: sqlite3.Connection, vault_id: str, lead: sqlite3.Row) -> bool:
-    if _inherited_role(conn, vault_id, lead["user_id"]) is None:
-        return False
-    # The parent chain is visible, but the ending share may itself supply
-    # that access. Check for another grant without changing the snapshot.
-    ancestors = [row["id"] for row in policy.root_chain(conn, vault_id)[1:]]
-    if lead["vault_id"] not in ancestors:
-        return True
-    placeholders = ", ".join("?" for _ in ancestors)
-    return conn.execute(
-        f"""SELECT 1 FROM vault_shares
-            WHERE user_id = ? AND status = 'active' AND id <> ?
-              AND vault_id IN ({placeholders}) LIMIT 1""",
-        (lead["user_id"], lead["id"], *ancestors),
-    ).fetchone() is not None
 
 
 def _role_inherited() -> ApiError:
@@ -175,50 +158,83 @@ class ShareService:
     def _record_coverage(
         conn: sqlite3.Connection,
         lead_share_id: str,
-        root_ids: Sequence[str],
+        companion_share_id: str,
     ) -> None:
-        for root_id in root_ids:
-            conn.execute(
-                """INSERT INTO companion_coverage(lead_share_id, companion_root_id)
-                   VALUES (?, ?)
-                   ON CONFLICT(lead_share_id, companion_root_id) DO NOTHING""",
-                (lead_share_id, root_id),
-            )
+        conn.execute(
+            """INSERT INTO companion_coverage(lead_share_id, companion_share_id)
+               VALUES (?, ?)
+               ON CONFLICT(lead_share_id, companion_share_id) DO NOTHING""",
+            (lead_share_id, companion_share_id),
+        )
 
     @staticmethod
     def _uncovered_companions(
-        conn: sqlite3.Connection, lead_share_id: str,
-        *, ending_share_ids: Collection[str] = (),
+        conn: sqlite3.Connection, lead_share_id: str, *, cascade: bool = False,
     ) -> list[sqlite3.Row]:
-        """List direct grants losing their last supplier, excluding shares already set to end."""
+        """List direct losses, or follow both selections and their suppliers transitively."""
+        # UNION visits each share once, including when a cycle leads back to the
+        # requested share. Only proven companion grants can enter the cascade.
         candidates = conn.execute(
-            """SELECT member.*
-               FROM vault_shares AS lead
-               JOIN companion_coverage AS c ON c.lead_share_id = lead.id
-               JOIN vault_shares AS member ON member.vault_id = c.companion_root_id
-                                         AND member.user_id = lead.user_id
-               WHERE lead.id = ? AND lead.status = 'active'
-                 AND member.status = 'active' AND member.grant_origin = 'companion'
+            """WITH RECURSIVE affected(id, user_id) AS (
+                   SELECT id, user_id FROM vault_shares WHERE id = :lead AND status = 'active'
+                   UNION
+                   SELECT member.id, member.user_id
+                   FROM affected
+                   JOIN companion_coverage AS c ON c.lead_share_id = affected.id
+                   JOIN vault_shares AS member ON member.id = c.companion_share_id
+                   WHERE (:cascade OR affected.id = :lead)
+                     AND member.user_id = affected.user_id AND member.status = 'active'
+                     AND member.grant_origin = 'companion'
+               )
+               SELECT member.* FROM affected JOIN vault_shares AS member ON member.id = affected.id
+               WHERE member.id <> :lead
                ORDER BY member.vault_id""",
-            (lead_share_id,),
-        )
-        uncovered = []
-        for member in candidates:
-            others = conn.execute(
-                """SELECT s.id, s.vault_id FROM companion_coverage AS c
+            {"lead": lead_share_id, "cascade": cascade},
+        ).fetchall()
+        if not candidates:
+            return []
+
+        # Trace incoming edges to possible sources of support, including paths
+        # through companions outside the affected set. Never cross the ending share.
+        user_id = candidates[0]["user_id"]
+        seen = {row["id"] for row in candidates}
+        pending = list(seen)
+        supplies: dict[str, list[str]] = {}
+        roots: dict[str, str] = {}
+        sources: set[str] = set()
+        while pending:
+            member_id = pending.pop()
+            suppliers = conn.execute(
+                """SELECT s.id, s.vault_id, s.grant_origin FROM companion_coverage AS c
                    JOIN vault_shares AS s ON s.id = c.lead_share_id
-                   WHERE c.companion_root_id = ? AND s.id <> ?
+                   WHERE c.companion_share_id = ? AND s.id <> ?
                      AND s.user_id = ? AND s.status = 'active'""",
-                (member["vault_id"], lead_share_id, member["user_id"]),
+                (member_id, lead_share_id, user_id),
             )
-            # A trashed ancestor can hide a supplier whose share is still active.
-            if not any(
-                policy.vault_role(conn, member["user_id"], other["vault_id"]) is not None
-                for other in others
-                if other["id"] not in ending_share_ids
-            ):
-                uncovered.append(member)
-        return uncovered
+            for supplier in suppliers:
+                share_id = supplier["id"]
+                supplies.setdefault(share_id, []).append(member_id)
+                roots[share_id] = supplier["vault_id"]
+                if not cascade or supplier["grant_origin"] != "companion":
+                    sources.add(share_id)
+                elif share_id not in seen:
+                    seen.add(share_id)
+                    pending.append(share_id)
+
+        # Propagate from surviving grants only. A cycle cannot support itself,
+        # and a trashed ancestor can hide an otherwise active supplier.
+        supported: set[str] = set()
+        pending = list(sources)
+        while pending:
+            share_id = pending.pop()
+            if share_id not in supplies or policy.vault_role(conn, user_id, roots[share_id]) is None:
+                continue
+            for member_id in supplies[share_id]:
+                if member_id not in supported:
+                    supported.add(member_id)
+                    if cascade:
+                        pending.append(member_id)
+        return [row for row in candidates if row["id"] not in supported]
 
     @staticmethod
     def _expire_waiting(
@@ -416,8 +432,6 @@ class ShareService:
                     )
                     recipient_key = recipient_id or ""
                     companion_ids = [root["id"] for root in companions]
-                    # The selection still counts when another grant already supplies access.
-                    self._record_coverage(conn, lead_share_id, companion_ids)
                     before = (
                         capture_access(conn, companion_ids)
                         if mode == "active"
@@ -441,9 +455,16 @@ class ShareService:
                                 group_role,
                             )
                         ):
+                            # An already-held or pending direct grant can have multiple
+                            # suppliers. Inheritance alone has no membership to cover.
+                            member_id = companion_state["active_id"] or companion_state["waiting_id"]
+                            if member_id is not None:
+                                self._record_coverage(conn, lead_share_id, member_id)
                             continue
                         if mode == "active":
-                            if companion_state["active_id"] is None:
+                            member_id = companion_state["active_id"]
+                            if member_id is None:
+                                member_id = secrets.token_hex(16)
                                 conn.execute(
                                     """INSERT INTO vault_shares
                                        (id, vault_id, user_id, email, role,
@@ -451,7 +472,7 @@ class ShareService:
                                         updated_at, expires_at, grant_origin)
                                        VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'companion')""",
                                     (
-                                        secrets.token_hex(16),
+                                        member_id,
                                         root_id,
                                         recipient_id,
                                         normalized,
@@ -467,9 +488,10 @@ class ShareService:
                                     """UPDATE vault_shares
                                        SET role = ?, updated_at = ?
                                        WHERE id = ?""",
-                                    (group_role, now, companion_state["active_id"]),
+                                    (group_role, now, member_id),
                                 )
                         else:
+                            member_id = secrets.token_hex(16)
                             conn.execute(
                                 """INSERT INTO vault_shares
                                    (id, vault_id, email, role, status,
@@ -477,7 +499,7 @@ class ShareService:
                                     expires_at, group_id, grant_origin)
                                    VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, 'companion')""",
                                 (
-                                    secrets.token_hex(16),
+                                    member_id,
                                     root_id,
                                     normalized,
                                     group_role,
@@ -488,6 +510,7 @@ class ShareService:
                                     group_id,
                                 ),
                             )
+                        self._record_coverage(conn, lead_share_id, member_id)
                         self._link_companions(conn, vault_id, [root], now)
                     if mode == "active":
                         notifications = apply_access_change(
@@ -537,7 +560,6 @@ class ShareService:
             ).fetchall()
             for grantee in grantees:
                 role = VaultRole(grantee["role"])
-                self._record_coverage(conn, grantee["id"], companion_ids)
                 for root_id in companion_ids:
                     existing = conn.execute(
                         """SELECT id, role FROM vault_shares
@@ -545,6 +567,8 @@ class ShareService:
                              AND status = 'active'""",
                         (root_id, grantee["user_id"]),
                     ).fetchone()
+                    if existing is not None:
+                        self._record_coverage(conn, grantee["id"], existing["id"])
                     held = policy.vault_role(conn, grantee["user_id"], root_id)
                     held_roles = ([] if held is None else [held]) + (
                         [] if existing is None else [VaultRole(existing["role"])]
@@ -556,13 +580,14 @@ class ShareService:
                     ):
                         continue
                     if existing is None:
+                        member_id = secrets.token_hex(16)
                         conn.execute(
                             """INSERT INTO vault_shares
                                (id, vault_id, user_id, email, role, status,
                                 invited_by, created_at, updated_at, expires_at, grant_origin)
                                VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'companion')""",
                             (
-                                secrets.token_hex(16),
+                                member_id,
                                 root_id,
                                 grantee["user_id"],
                                 grantee["email"],
@@ -573,6 +598,7 @@ class ShareService:
                                 format_utc(now_value + INVITATION_TTL),
                             ),
                         )
+                        self._record_coverage(conn, grantee["id"], member_id)
                     else:
                         conn.execute(
                             """UPDATE vault_shares SET role = ?, updated_at = ?
@@ -696,20 +722,8 @@ class ShareService:
 
     @staticmethod
     def _ending_rows(conn: sqlite3.Connection, lead: sqlite3.Row) -> list[sqlite3.Row]:
-        # A companion can itself supply another file. Follow each ending share's
-        # direct edges once, while every share still has its original status.
-        ending = {lead["id"]: lead}
-        pending = [lead["id"]]
-        while pending:
-            members = ShareService._uncovered_companions(
-                conn, pending.pop(), ending_share_ids=ending.keys(),
-            )
-            for member in members:
-                if member["id"] in ending or _still_inherits(conn, member["vault_id"], lead):
-                    continue
-                ending[member["id"]] = member
-                pending.append(member["id"])
-        return list(ending.values())
+        # Inheritance affects the final role, never the lifetime of a direct grant.
+        return [lead, *ShareService._uncovered_companions(conn, lead["id"], cascade=True)]
 
     def _end_membership(self, actor_id: str, session_id: str, vault_id: str,
                         user_id: str, status: Literal["removed", "left"]) -> None:
@@ -811,13 +825,22 @@ class ShareService:
     def _merge_coverage(
         conn: sqlite3.Connection, waiting_id: str, active_id: str,
     ) -> None:
-        # Both grants may already cover the same root. Keep the union on the survivor.
+        # A colliding member can supply other grants and have suppliers of its own.
+        # Move both sets to the survivor, dropping only duplicate edges.
         conn.execute(
             """UPDATE OR IGNORE companion_coverage SET lead_share_id = ?
                WHERE lead_share_id = ?""",
             (active_id, waiting_id),
         )
-        conn.execute("DELETE FROM companion_coverage WHERE lead_share_id = ?", (waiting_id,))
+        conn.execute(
+            """UPDATE OR IGNORE companion_coverage SET companion_share_id = ?
+               WHERE companion_share_id = ?""",
+            (active_id, waiting_id),
+        )
+        conn.execute(
+            "DELETE FROM companion_coverage WHERE lead_share_id = ? OR companion_share_id = ?",
+            (waiting_id, waiting_id),
+        )
 
     def _answer(self, user_id: str, session_id: str, invitation_id: str,
                 status: Literal["active", "declined"]) -> Vault | None:

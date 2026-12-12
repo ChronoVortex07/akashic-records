@@ -124,7 +124,7 @@ def test_removal_from_the_parent_keeps_a_direct_nested_grant(access_case, operat
 
 
 @pytest.mark.parametrize("other_grant", [None, ROOT, DEEP], ids=["none", "above", "below"])
-def test_companion_inheritance_excludes_the_ending_grant(access_case, monkeypatch, other_grant):
+def test_companion_inheritance_ends_with_the_last_folder_grant(access_case, monkeypatch, other_grant):
     import knowledge_api.sync.shares as shares_module
     from knowledge_api.sync.access_change import apply_access_change, capture_access
 
@@ -138,6 +138,15 @@ def test_companion_inheritance_excludes_the_ending_grant(access_case, monkeypatc
     case.shares.invite(OWNER, SESSION, NESTED, "member@example.com", "editor", [image])
     invitation, = case.shares.my_invitations(MEMBER)
     case.shares.accept(MEMBER, SESSION, invitation.id)
+    with case.db.connect() as conn:
+        share_ids = dict(conn.execute("SELECT vault_id, id FROM vault_shares WHERE user_id = ?", (MEMBER,)))
+
+    def removed_shares():
+        with case.db.connect() as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT target_id FROM audit_events WHERE action = 'share.removed' ORDER BY seq"
+            )]
+
     cursor = case.feed.page(MEMBER, 0).cursor
     kick_count = len(case.kicks())
     captures = []
@@ -156,21 +165,34 @@ def test_companion_inheritance_excludes_the_ending_grant(access_case, monkeypatc
     case.shares.remove(OWNER, SESSION, NESTED, MEMBER)
 
     # The nested image also appears through descendant expansion. Diff its final role only once.
-    affected = (NESTED,) if other_grant else (NESTED, image)
-    assert captures == [affected, affected]
-    assert len(changes) == 1
     with case.db.connect() as conn:
         assert conn.execute(
-            "SELECT status FROM vault_shares WHERE vault_id = ? AND user_id = ?", (image, MEMBER),
-        ).fetchone()[0] == ("active" if other_grant else "removed")
+            "SELECT status FROM vault_shares WHERE id = ?", (share_ids[image],),
+        ).fetchone()[0] == "removed"
+    assert captures == [(NESTED, image), (NESTED, image)]
+    assert len(changes) == 1
+    assert removed_shares() == [invitation.id, share_ids[image]]
     expected = [
         ("root.updated" if other_grant == ROOT else "root.removed", NESTED),
         ("root.updated" if other_grant else "root.removed", DEEP),
+        ("root.updated" if other_grant else "root.removed", image),
     ]
-    if not other_grant:
-        expected.append(("root.removed", image))
-    assert [(e.kind, e.root_id) for e in case.feed.page(MEMBER, cursor).events] == expected
+    page = case.feed.page(MEMBER, cursor)
+    assert [(e.kind, e.root_id) for e in page.events] == expected
     assert case.kicks()[kick_count:] == [("user_root", f"{MEMBER}:{root}") for _, root in expected]
+
+    if other_grant:
+        assert page.events[-1].root.role == VaultRole.VIEWER
+        kick_count = len(case.kicks())
+        case.shares.remove(OWNER, SESSION, other_grant, MEMBER)
+
+        lost = [ROOT, NESTED, DEEP, image] if other_grant == ROOT else [DEEP, image]
+        assert removed_shares() == [invitation.id, share_ids[image], share_ids[other_grant]]
+        assert case.kicks()[kick_count:] == [("user_root", f"{MEMBER}:{root}") for root in lost]
+        assert [(e.kind, e.root_id) for e in case.feed.page(MEMBER, page.cursor).events] == [
+            ("root.removed", root) for root in lost
+        ]
+    assert case.roots.list_roots(MEMBER, 7) == []
 
 
 def test_trash_of_parent_removes_nested_for_everyone_and_restore_readds_them(access_case):

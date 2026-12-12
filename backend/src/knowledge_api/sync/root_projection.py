@@ -20,7 +20,7 @@ def _visible_covering_lead(
     suppliers = conn.execute(
         """SELECT lead.vault_id
            FROM vault_shares AS member
-           JOIN companion_coverage AS c ON c.companion_root_id = member.vault_id
+           JOIN companion_coverage AS c ON c.companion_share_id = member.id
            JOIN vault_shares AS lead ON lead.id = c.lead_share_id
            LEFT JOIN vault_shares AS invitation ON invitation.id = member.group_id
            WHERE member.vault_id = ? AND member.user_id = ?

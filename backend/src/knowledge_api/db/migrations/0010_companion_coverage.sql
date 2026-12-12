@@ -2,17 +2,18 @@
 ALTER TABLE vault_shares ADD COLUMN grant_origin TEXT
     CHECK (grant_origin IN ('independent', 'companion'));
 
+-- A new grant on the same file must never pick up an earlier grant's suppliers.
 CREATE TABLE companion_coverage (
     lead_share_id TEXT NOT NULL REFERENCES vault_shares(id) ON DELETE CASCADE,
-    companion_root_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
-    PRIMARY KEY (lead_share_id, companion_root_id)
+    companion_share_id TEXT NOT NULL REFERENCES vault_shares(id) ON DELETE CASCADE,
+    PRIMARY KEY (lead_share_id, companion_share_id)
 );
 
-CREATE INDEX companion_coverage_root
-ON companion_coverage(companion_root_id, lead_share_id);
+CREATE INDEX companion_coverage_member
+ON companion_coverage(companion_share_id, lead_share_id);
 
 -- Only schema 9 needs reconstruction from the original invitation. Mark the
--- exact member rows before projecting their roots into coverage edges.
+-- exact member rows before recording their coverage edges.
 UPDATE vault_shares SET grant_origin = 'independent'
 WHERE status = 'active' AND id = group_id;
 
@@ -34,5 +35,5 @@ WHERE id IN (
       )
 );
 
-INSERT INTO companion_coverage(lead_share_id, companion_root_id)
-SELECT group_id, vault_id FROM vault_shares WHERE grant_origin = 'companion';
+INSERT INTO companion_coverage(lead_share_id, companion_share_id)
+SELECT group_id, id FROM vault_shares WHERE grant_origin = 'companion';

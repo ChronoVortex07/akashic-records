@@ -128,7 +128,7 @@ SYNC_COLUMNS = {
         "intent_id", "user_id", "root_id", "node_id", "new_root_id", "created_at",
     ],
     "companions": ["root_id", "lead_root_id", "created_at"],
-    "companion_coverage": ["lead_share_id", "companion_root_id"],
+    "companion_coverage": ["lead_share_id", "companion_share_id"],
 }
 
 
@@ -905,7 +905,7 @@ def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
         old_columns = ", ".join(before_shares[0].keys())
         after_shares = conn.execute(f"SELECT {old_columns} FROM vault_shares ORDER BY id").fetchall()
         after_feed_state = feed_state(conn)
-        assert coverage == {(accepted_lead, image), (waiting_lead, attachment)}
+        assert coverage == {(accepted_lead, "accepted-image"), (waiting_lead, "waiting-file")}
         assert before_shares == after_shares
         assert dict(conn.execute(
             "SELECT id, grant_origin FROM vault_shares WHERE grant_origin IS NOT NULL"
@@ -924,20 +924,20 @@ def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
             for row in conn.execute("PRAGMA foreign_key_list(companion_coverage)")
         } == {
             ("lead_share_id", "vault_shares", "id", "CASCADE"),
-            ("companion_root_id", "vaults", "id", "CASCADE"),
+            ("companion_share_id", "vault_shares", "id", "CASCADE"),
         }
         assert [
             (row["name"], row["pk"], row["notnull"])
             for row in conn.execute("PRAGMA table_info(companion_coverage)")
-        ] == [("lead_share_id", 1, 1), ("companion_root_id", 2, 1)]
+        ] == [("lead_share_id", 1, 1), ("companion_share_id", 2, 1)]
         assert [
-            row["name"] for row in conn.execute("PRAGMA index_info(companion_coverage_root)")
-        ] == ["companion_root_id", "lead_share_id"]
+            row["name"] for row in conn.execute("PRAGMA index_info(companion_coverage_member)")
+        ] == ["companion_share_id", "lead_share_id"]
         conn.execute("DELETE FROM vault_shares WHERE id = ?", (accepted_lead,))
         assert [tuple(row) for row in conn.execute("SELECT * FROM companion_coverage")] == [
-            (waiting_lead, attachment)
+            (waiting_lead, "waiting-file")
         ]
-        conn.execute("DELETE FROM vaults WHERE id = ?", (attachment,))
+        conn.execute("DELETE FROM vault_shares WHERE id = 'waiting-file'")
         assert conn.execute("SELECT * FROM companion_coverage").fetchall() == []
 
 

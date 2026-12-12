@@ -465,7 +465,9 @@ def test_equal_queries_for_an_unknown_email_with_companions(
         assert conn.execute(
             """SELECT count(*) FROM companion_coverage AS c
                JOIN vault_shares AS s ON s.id = c.lead_share_id
-               WHERE s.vault_id = ? AND s.status = 'waiting' AND c.companion_root_id = ?""",
+               JOIN vault_shares AS m ON m.id = c.companion_share_id
+               WHERE s.vault_id = ? AND s.status = 'waiting' AND m.vault_id = ?
+                 AND m.status = 'waiting' AND m.email = s.email""",
             (VAULT, companion),
         ).fetchone()[0] == 2
 
