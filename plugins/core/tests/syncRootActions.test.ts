@@ -1326,6 +1326,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
       storeName: `akashic-records-sync:test:${info.id}`, path, state,
     })),
     placementAvailable: vi.fn(async () => true),
+    userId: 'test', rootForPath: () => null, shareableNodeId: () => null, committedFileId: () => null,
     nodeIdForPath: vi.fn(async (path: string) => path === 'Projects/Labs' ? LABS_NODE : null),
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),

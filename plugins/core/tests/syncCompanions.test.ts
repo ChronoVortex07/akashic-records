@@ -27,6 +27,11 @@ const DOC = '6'.repeat(32);
 const INVITE = '7'.repeat(32);
 const NEW_IMG = '8'.repeat(32);
 const GRANTEE = '9'.repeat(32);
+const ME = 'a'.repeat(32);
+const peopleOf = async (rootId: string): Promise<Person[]> => {
+  const owner: Person = { userId: ME, displayName: 'Me', role: 'owner', email: null, inherited: false };
+  return rootId === FOREIGN ? [{ ...owner, userId: 'other' }, { ...owner, role: 'manager' }] : [owner];
+};
 
 function rootRecord(rootId: string, path: string, over: Partial<RootRecord> = {}): RootRecord {
   return {
@@ -46,6 +51,9 @@ function fakeEngine(records: RootRecord[]): CompanionEngine {
   const held = (path: string) => records.find((record) =>
     record.path === path || path.startsWith(`${record.path}/`)) ?? null;
   return {
+    userId: ME,
+    shareableNodeId: (path) => `node:${path}`,
+    committedFileId: (path) => `node:${path}`,
     rootForPath: (path) => { const record = held(path); return record === null ? null : { rootId: record.rootId }; },
     rootRecord: (rootId) => records.find((record) => record.rootId === rootId) ?? null,
   };
@@ -74,7 +82,7 @@ describe('embedded companions', () => {
     const engine = fakeEngine(records);
     const cache = fakeCache(NOTE, ['a.png', 'media/b.jpg', 'a.png', 'c.pdf'],
       { 'a.png': IMG_A, 'media/b.jpg': IMG_B, 'c.pdf': PDF });
-    const found = embeddedCompanions(cache, NOTE, engine);
+    const found = await embeddedCompanions(cache, NOTE, engine, peopleOf);
     // De-duplicated, in embed order, with the path inside its root.
     expect(found.map(({ path, rel, name, isImage, rootId }) => ({ path, rel, name, isImage, rootId }))).toEqual([
       { path: 'Notes/a.png', rel: 'a.png', name: 'a.png', isImage: true, rootId: FOLDER },
@@ -97,12 +105,13 @@ describe('embedded companions', () => {
       { rootId: LEAD, rel: '', name: 'Plan.md', kind: 'file' },
       {
         email: 'sam@example.com', role: 'editor', withRoots: [],
-        companions: found.map(({ rootId, rel, name }) => ({ rootId, rel, name, kind: 'file' })),
+        companions: found.map((item) => ({ ...item, kind: 'file', nodeId: `node:${item.path}`,
+          source: { rootId: FOLDER, rel: 'Plan.md', path: NOTE.path, nodeId: 'node:Notes/Plan.md' } })),
       },
     );
   });
 
-  it('local, foreign and note embeds are not offered', () => {
+  it('local, foreign and note embeds are not offered', async () => {
     const local = file('Scratch/local.png');
     const sibling = file('Notes/Other.md');
     const canvas = file('Notes/Map.canvas');
@@ -111,7 +120,7 @@ describe('embedded companions', () => {
     const cache = fakeCache(NOTE, ['local.png', 'Other.md', 'Map.canvas', 'x.png', 'y.png', 'gone.png', 'a.png#frag'], {
       'local.png': local, 'Other.md': sibling, 'Map.canvas': canvas, 'x.png': foreign, 'y.png': viewed, 'a.png': IMG_A,
     });
-    const found = embeddedCompanions(cache, NOTE, fakeEngine(records));
+    const found = await embeddedCompanions(cache, NOTE, fakeEngine(records), peopleOf);
     expect(found.map(({ path }) => path)).toEqual(['Notes/a.png']);
   });
 
@@ -157,8 +166,8 @@ describe('embedded companions', () => {
   it('later embeds are split and granted to the lead root through the engine', async () => {
     const fx = actions();
     const ids = await fx.actions.shareCompanions(LEAD, [
-      { rootId: FOLDER, rel: 'a.png', name: 'a.png', kind: 'file' },
-      { rootId: IMG, rel: '', name: 'b.png', kind: 'file' },
+      candidate('a.png', true),
+      { ...candidate('b.png', true), rootId: IMG, rel: '' },
     ]);
     expect(fx.api.splitRoot).toHaveBeenCalledExactlyOnceWith(FOLDER, 'node:Notes/a.png', expect.any(String), expect.any(String));
     expect(fx.api.grantCompanions).toHaveBeenCalledExactlyOnceWith(LEAD, ids);
@@ -171,8 +180,8 @@ describe('embedded companions', () => {
     await fx.actions.shareItem(
       { rootId: LEAD, rel: '', name: 'Plan.md', kind: 'file' },
       { email: 'sam@example.com', role: 'editor', withRoots: [], companions: [
-        { rootId: FOLDER, rel: 'a.png', name: 'a.png', kind: 'file' },
-        { rootId: IMG, rel: '', name: 'b.png', kind: 'file' },
+        candidate('a.png', true),
+        { ...candidate('b.png', true), rootId: IMG, rel: '' },
       ] },
     );
     const split = (await fx.api.splitRoot.mock.results[0]!.value as RootInfo).id;
@@ -259,7 +268,10 @@ describe('recipient group folder', () => {
 // ---- helpers ----
 
 function candidate(name: string, isImage: boolean, shared = false): CompanionCandidate {
-  return { path: `Notes/${name}`, rootId: FOLDER, rel: name, name, isImage, shared };
+  const path = 'Shared with me/Alex · Plan.md';
+  return { path: `Notes/${name}`, rootId: FOLDER, rel: name, name, isImage, shared, kind: 'file',
+    nodeId: `node:Notes/${name}`, source: { path, nodeId: `node:${path}`, rootId: LEAD, rel: '' },
+    grantFrom: shared ? [] : [LEAD] };
 }
 
 function info(id: string, name: string): RootInfo {
@@ -319,6 +331,7 @@ function actions(options: { invitation?: unknown; roots?: RootInfo[]; taken?: st
   ]);
   const taken = new Set(options.taken ?? []);
   const engine = {
+    ...fakeEngine([...held.values()].reverse()),
     rootRecord: (id: string) => held.get(id) ?? null,
     createRootRecord: (root: RootInfo, path: string) => rootRecord(root.id, path, {
       name: root.name, kind: root.kind, role: root.role, ownerName: root.ownerName }),

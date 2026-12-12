@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { history, historyKeymap } from '@codemirror/commands';
-import { EditorState, type Extension } from '@codemirror/state';
+import { EditorState, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import {
   HocuspocusProviderWebsocket,
@@ -44,6 +44,31 @@ afterEach(async () => {
 });
 
 describe('syncEditorExtension', () => {
+  it('reports transactions individually when one editor update mixes remote and local embeds', async () => {
+    const f = fakeEditorEngine('start');
+    const local = vi.fn();
+    const remote = vi.fn();
+    const view = new EditorView({ parent: document.body, state: EditorState.create({
+      doc: 'start',
+      extensions: [
+        editorInfoField.init(() => ({ file: { path: 'Note.md' } }) as never),
+        syncEditorExtension(f.engine, local, remote),
+      ],
+    }) });
+    try {
+      await waitFor(() => userOf(f.awareness)?.uid === USER_ID, 'editor was not bound');
+      const first = view.state.update({ changes: { from: 0, insert: '![[mine.png]]' } });
+      const second = first.state.update({ changes: { from: 0, insert: '![[theirs.png]]' },
+        annotations: Transaction.remote.of(true) });
+      view.update([first, second]);
+      expect(local).toHaveBeenCalledOnce();
+      expect(local.mock.calls[0]![2].toString()).toBe('![[mine.png]]start');
+      expect(local.mock.calls[0]![4]).toBe(NOTE_ID);
+      expect(remote).toHaveBeenCalledOnce();
+      expect(remote.mock.calls[0]![1].toString()).toBe('![[theirs.png]]![[mine.png]]start');
+    } finally { view.destroy(); }
+  });
+
   it('attributes pasted embeds to the local editor and ignores alignment and collaborator edits', async () => {
     const f = fakeEditorEngine('start');
     const localEdit = vi.fn();

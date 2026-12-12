@@ -22,7 +22,7 @@ import { SyncApi, SyncApiError } from './sync/api';
 import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
 import {
-  companionAccess, embeddedCompanions, grantCompanions, noteBasename, type CompanionSource,
+  embeddedCompanions, noteBasename, type CompanionSource,
 } from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
@@ -311,7 +311,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       }
     }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync,
-      (file, before, after) => this.linkedFiles?.edited(file, before, after)));
+      (...args) => this.linkedFiles?.edited(...args),
+      (...args) => this.linkedFiles?.remap(...args)));
     this.registerEvent(this.app.metadataCache.on('changed', (file, data, cache) =>
       this.linkedFiles?.changed(file, data, cache)));
     this.registerEvent(this.app.metadataCache.on('resolved', () => this.linkedFiles?.retry(true)));
@@ -718,15 +719,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       list: async () => {
         const note = this.app.vault.getAbstractFileByPath(path);
         if (!(note instanceof TFile)) return [];
-        const found = embeddedCompanions(this.app.metadataCache, note, engine);
-        if (found.length === 0) return found;
         const api = this.createSyncApi();
-        // After a split the note is its own root.
-        const leadRootId = engine.rootForPath(path)?.rootId ?? target.rootId;
-        return companionAccess(engine, leadRootId, found, async (id) => (await api.people(id)).people);
+        return embeddedCompanions(this.app.metadataCache, note, engine, async (id) => {
+          if (!this.rootContextCurrent(target.rootId, generation)) throw new Error('Akashic account changed');
+          return (await api.people(id)).people;
+        });
       },
-      grant: (leadRootId, items) =>
-        grantCompanions(this.requireMenuActions(target.rootId, generation), leadRootId, items),
+      grant: async (leadRootId, items) => {
+        await this.requireMenuActions(target.rootId, generation).shareCompanions(leadRootId, items);
+      },
     };
   }
 

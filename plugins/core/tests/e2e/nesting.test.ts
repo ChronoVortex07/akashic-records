@@ -450,7 +450,8 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     const notePath = `${OUTER}/${EMBED_NOTE}`;
     const imagePath = `${OUTER}/${EMBED_IMAGE}`;
     const cache = await metadataCacheFor(a.vault);
-    const candidates = embeddedCompanions(cache as never, cache.file(notePath) as never, a.engine);
+    const candidates = await embeddedCompanions(cache as never, cache.file(notePath) as never, a.engine,
+      async (id) => (await deviceA.api.people(id)).people);
     expect(candidates).toEqual([expect.objectContaining({
       path: imagePath, rootId: outerId, rel: EMBED_IMAGE, name: EMBED_IMAGE, isImage: true })]);
 
@@ -458,7 +459,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
       email: FRIEND_EMAIL,
       role: 'viewer',
       withRoots: [],
-      companions: candidates.map(({ rootId, rel, name }) => ({ rootId, rel, name, kind: 'file' as const })),
+      companions: candidates,
     });
     const invitations = (await deviceC.api.myInvitations()).invitations;
     const invitation = invitations.find(({ vaultId }) => vaultId === embedNoteId);

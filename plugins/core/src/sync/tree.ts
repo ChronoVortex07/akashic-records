@@ -153,12 +153,19 @@ export class TreeSync {
 
   trackedPath(nodeId: string): string | null { return this.localNodes.get(nodeId)?.path ?? null; }
 
-  /** A locally created file has an id before its first upload has committed. */
-  committedFileId(path: string): string | null {
+  /** A placement alone says nothing about rescue files, untracked paths or retained mount rows. */
+  shareableNodeId(path: string, kind: 'note' | 'file'): string | null {
     const id = this.index.byPath(path);
     const node = id === null ? undefined : this.localNodes.get(id);
-    return node?.kind === 'file' && node.mount == null && node.contentVersionId != null && !this.belowMount(path, node.id)
-      ? node.id : null;
+    if (node?.kind !== kind || node.path !== path || node.mount != null || this.roleGate?.isRescuePath(path)
+      || this.classifyLocal(path, 'file') !== kind || this.unsyncableByPath.has(path)) return null;
+    return node.id;
+  }
+
+  /** A locally created file has an id before its first upload has committed. */
+  committedFileId(path: string): string | null {
+    const id = this.shareableNodeId(path, 'file');
+    return id !== null && this.localNodes.get(id)?.contentVersionId != null ? id : null;
   }
 
   /** Called after the handed-over rows and their ownership markers are gone from storage. */

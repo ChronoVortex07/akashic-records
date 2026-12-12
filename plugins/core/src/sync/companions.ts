@@ -2,73 +2,99 @@ import type { MetadataCache, TFile } from 'obsidian';
 
 import type { Person } from './contract';
 import type { RootRecord } from './registry';
-import type { RootActions } from './rootActions';
 
-/** A file a shared note embeds, offered for sharing alongside it. */
-export interface CompanionCandidate {
-  path: string;
-  rootId: string;
-  rel: string;
+/** Vault and root-relative paths are snapshots. Neither one can stand in for the node id. */
+export interface CompanionNode {
+  readonly path: string;
+  readonly rootId: string;
+  readonly rel: string;
+  readonly nodeId: string;
+}
+
+export interface CompanionFile extends CompanionNode {
   name: string;
+  kind: 'file';
   isImage: boolean;
+}
+
+/** A committed file and the note whose people verified the common owner. */
+export interface CompanionCandidate extends CompanionFile {
+  source: CompanionNode;
   /** Every current grantee who can be reached by a companion grant already sees the file. */
   shared: boolean;
   /** Roots whose direct grants the file is missing, starting at the note and walking up its mounts. */
-  grantFrom?: string[];
+  grantFrom: string[];
 }
 
-/** What the Share dialog needs from the host to offer and apply a note's embedded files. */
 export interface CompanionSource {
   list(): Promise<CompanionCandidate[]>;
-  /** Grants files embedded later to the people who already have the note (the note's root `leadRootId`). */
   grant(leadRootId: string, items: readonly CompanionCandidate[]): Promise<void>;
 }
 
 export interface CompanionEngine {
+  readonly userId: string;
   rootForPath(path: string): { rootId: string } | null;
   rootRecord(rootId: string): RootRecord | null;
+  shareableNodeId(path: string, kind: 'note' | 'file'): string | null;
+  committedFileId(path: string): string | null;
 }
+
+type PeopleOf = (rootId: string) => Promise<Person[]>;
 
 const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp', 'svg', 'webp', 'avif']);
 const NOTE_EXTENSIONS: ReadonlySet<string> = new Set(['md', 'canvas', 'base']);
 
-/**
- * The files a note embeds that its sharer can share with it: non-note Akashic files whose root has the note's
- * owner and where the sharer is a manager or the owner, de-duplicated, in embed order. `shared` starts false;
- * `markShared` fills it from the people lists.
- */
-export function embeddedCompanions(
+export function sharingRoot(engine: CompanionEngine, path: string): RootRecord | null {
+  const rootId = engine.rootForPath(path)?.rootId;
+  const root = rootId === undefined ? null : engine.rootRecord(rootId);
+  return root?.state === 'active' && (root.role === 'owner' || root.role === 'manager') ? root : null;
+}
+
+export function companionNote(engine: CompanionEngine, path: string): CompanionNode | null {
+  const root = sharingRoot(engine, path);
+  const nodeId = root && engine.shareableNodeId(path, 'note');
+  return root && nodeId ? { path, rootId: root.rootId, rel: relativePath(root, path), nodeId } : null;
+}
+
+export function matchesNode(engine: CompanionEngine, node: CompanionNode, kind: 'note' | 'file'): boolean {
+  const root = sharingRoot(engine, node.path);
+  if (!root || root.rootId !== node.rootId || relativePath(root, node.path) !== node.rel) return false;
+  const id = kind === 'note' ? engine.shareableNodeId(node.path, kind) : engine.committedFileId(node.path);
+  return !!id && id === node.nodeId;
+}
+
+export function isAttachment(file: TFile): boolean {
+  return !NOTE_EXTENSIONS.has(file.extension.toLowerCase());
+}
+
+export function companionFile(engine: CompanionEngine, file: TFile): CompanionFile | null {
+  const { path, name } = file;
+  if (!isAttachment(file)) return null;
+  const root = sharingRoot(engine, path);
+  const nodeId = root && engine.committedFileId(path);
+  if (!root || !nodeId) return null;
+  return { path, rootId: root.rootId, rel: relativePath(root, path), nodeId, name, kind: 'file',
+    isImage: IMAGE_EXTENSIONS.has(file.extension.toLowerCase()) };
+}
+
+/** The Share dialog captures the exact committed files it will offer, in embed order. */
+export async function embeddedCompanions(
   cache: Pick<MetadataCache, 'getFileCache' | 'getFirstLinkpathDest'>,
   note: TFile,
   engine: CompanionEngine,
-  links?: ReadonlySet<string>,
-): CompanionCandidate[] {
-  const noteRoot = rootRecordFor(engine, note.path);
-  if (noteRoot === null) return [];
-  const seen = new Set<string>();
-  const found: CompanionCandidate[] = [];
+  peopleOf: PeopleOf,
+): Promise<CompanionCandidate[]> {
+  const source = companionNote(engine, note.path);
+  if (!source) return [];
+  const found = new Map<string, CompanionFile>();
   for (const embed of cache.getFileCache(note)?.embeds ?? []) {
-    if (links && !links.has(embed.link)) continue;
-    const linkpath = embed.link.split('#')[0] ?? '';
-    if (linkpath === '') continue;
+    const linkpath = embed.link.split('#')[0];
+    if (!linkpath) continue;
     const file = cache.getFirstLinkpathDest(linkpath, note.path);
-    if (file === null || seen.has(file.path)) continue;
-    seen.add(file.path);
-    const extension = file.extension.toLowerCase();
-    if (NOTE_EXTENSIONS.has(extension)) continue;
-    const root = rootRecordFor(engine, file.path);
-    if (root === null || root.state !== 'active' || root.ownerName !== noteRoot.ownerName) continue;
-    if (root.role !== 'owner' && root.role !== 'manager') continue;
-    found.push({
-      path: file.path,
-      rootId: root.rootId,
-      rel: relativePath(root, file.path),
-      name: file.name,
-      isImage: IMAGE_EXTENSIONS.has(extension),
-      shared: false,
-    });
+    const item = file && companionFile(engine, file);
+    if (item) found.set(item.nodeId, item);
   }
-  return found;
+  return companionAccess(engine, source, [...found.values()], peopleOf);
 }
 
 /** The recipient's flat folder for one note and the files it embeds. */
@@ -93,25 +119,37 @@ export function companionLeads(engine: CompanionEngine, rootId: string): Set<str
   return leads;
 }
 
-/** Inherited people get access through the root that granted it. Invitations aren't people with access. */
+/** Verify ownership even on first invite, when the note may have no direct grantees yet. */
 export async function companionAccess(
   engine: CompanionEngine,
-  leadRootId: string,
-  candidates: readonly CompanionCandidate[],
-  peopleOf: (rootId: string) => Promise<Person[]>,
+  source: CompanionNode,
+  files: readonly CompanionFile[],
+  peopleOf: PeopleOf,
 ): Promise<CompanionCandidate[]> {
-  const result = candidates.map((item) => ({ ...item, shared: true, grantFrom: [] as string[] }));
-  if (result.length === 0) return result;
+  if (!files.length) return [];
   const people = new Map<string, Person[]>();
   const read = async (id: string): Promise<Person[]> => {
     const known = people.get(id);
     if (known) return known;
     const list = await peopleOf(id);
-    people.set(id, list);
-    return list;
+    const role = list.find((p) => p.userId === engine.userId)?.role;
+    const verified = role === 'owner' || role === 'manager' ? list : [];
+    people.set(id, verified);
+    return verified;
   };
-  for (const id of companionLeads(engine, leadRootId)) {
+  const owner = (list: Person[]) => {
+    const owners = list.filter((p) => p.role === 'owner');
+    return owners.length === 1 ? owners[0]!.userId : null;
+  };
+  const ownerId = owner(await read(source.rootId));
+  if (!ownerId) return [];
+  const result: CompanionCandidate[] = [];
+  for (const file of files) {
+    if (owner(await read(file.rootId)) === ownerId) result.push({ ...file, source, shared: true, grantFrom: [] });
+  }
+  for (const id of companionLeads(engine, source.rootId)) {
     const list = await read(id);
+    if (owner(list) !== ownerId) return [];
     const direct = list.filter((person) => person.role !== 'owner' && !person.inherited).map((person) => person.userId);
     if (direct.length > 0) {
       const marked = await markShared(result, direct, async (other) => new Set((await read(other)).map((p) => p.userId)));
@@ -124,29 +162,6 @@ export async function companionAccess(
     if (!list.some((person) => person.inherited)) break;
   }
   return result;
-}
-
-/** Reuse the file roots from the first grant if both direct and inherited people need the same file. */
-export async function grantCompanions(
-  actions: RootActions,
-  leadRootId: string,
-  items: readonly CompanionCandidate[],
-): Promise<void> {
-  const groups = new Map<string, CompanionCandidate[]>();
-  for (const item of items) {
-    for (const id of item.grantFrom ?? [leadRootId]) {
-      const group = groups.get(id) ?? [];
-      group.push(item);
-      groups.set(id, group);
-    }
-  }
-  const split = new Map<string, string>();
-  for (const [id, group] of groups) {
-    const ids = await actions.shareCompanions(id, group.map(({ path, rootId, rel, name }) => ({
-      rootId: split.get(path) ?? rootId, rel: split.has(path) ? '' : rel, name, kind: 'file',
-    })));
-    group.forEach((item, index) => split.set(item.path, ids[index]!));
-  }
 }
 
 /** Sets `shared` from each root's people: true when every given grantee already appears there. */
@@ -167,11 +182,6 @@ export async function markShared(
     result.push({ ...candidate, shared: granteeIds.every((id) => reach.has(id)) });
   }
   return result;
-}
-
-function rootRecordFor(engine: CompanionEngine, path: string): RootRecord | null {
-  const rootId = engine.rootForPath(path)?.rootId;
-  return rootId === undefined ? null : engine.rootRecord(rootId);
 }
 
 function relativePath(root: RootRecord, path: string): string {

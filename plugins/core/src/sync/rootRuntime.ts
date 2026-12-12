@@ -437,7 +437,13 @@ export class RootRuntime {
 
   trackedPath(nodeId: string): string | null { return this.tree?.trackedPath(nodeId) ?? null; }
 
-  committedFileId(path: string): string | null { return this.tree?.committedFileId(path) ?? null; }
+  shareableNodeId(path: string, kind: 'note' | 'file'): string | null {
+    return this.acceptingWork ? this.tree?.shareableNodeId(path, kind) ?? null : null;
+  }
+
+  committedFileId(path: string): string | null {
+    return this.acceptingWork ? this.tree?.committedFileId(path) ?? null : null;
+  }
 
   containsNodeNow(nodeId: string): boolean {
     return this.tree?.trackedNodes().has(nodeId) === true || this.docs !== null && this.docs.ydoc(nodeId) !== null;

@@ -815,6 +815,8 @@ describe('SyncEngine lifecycle', () => {
     // Direct tree entry bypasses the event gate and exercises create admission itself.
     const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
     await tree.onLocalChange({ type: 'create', path: 'Unsynced changes/private.md', kind: 'file' });
+    expect(f.engine.rootForPath('Unsynced changes/private.md')).not.toBeNull();
+    expect(f.engine.shareableNodeId('Unsynced changes/private.md', 'note')).toBeNull();
     expect(operations).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
     expect((await f.store.nodes()).some((node) => node.path.startsWith('Unsynced changes/'))).toBe(false);
@@ -1844,6 +1846,9 @@ describe('SyncEngine lifecycle', () => {
     const seen: Array<string | null> = [];
     try {
       expect(await f.engine.nodeIdForPath('scan.pdf')).toBe(FILE_ID);
+      expect(f.engine.shareableNodeId('scan.pdf', 'file')).toBe(FILE_ID);
+      expect(f.engine.shareableNodeId('scan.pdf', 'note')).toBeNull();
+      expect(f.engine.shareableNodeId('Note.md', 'note')).toBe(NOTE_ID);
       expect(f.engine.committedFileId('scan.pdf')).toBeNull();
       f.engine.subscribeNodes(() => seen.push(f.engine.committedFileId('scan.pdf')));
     } finally { uploading.resolve(); }

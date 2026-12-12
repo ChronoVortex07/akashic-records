@@ -1,4 +1,6 @@
-import { Annotation, Compartment, EditorState, Prec, Transaction, type Extension, type Text } from '@codemirror/state';
+import {
+  Annotation, Compartment, EditorState, Prec, Transaction, type ChangeDesc, type Extension, type Text,
+} from '@codemirror/state';
 import { EditorView, keymap, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import { editorInfoField, type TFile } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
@@ -31,7 +33,8 @@ export interface EditorSyncEngine {
 /** Binds Obsidian source editors to their note document without replacing the whole editor value. */
 export function syncEditorExtension(
   engine: EditorSyncEngine,
-  onLocalEdit?: (file: TFile, before: Text, after: Text) => void,
+  onLocalEdit?: (file: TFile, before: Text, after: Text, changes: ChangeDesc, nodeId: string) => void,
+  onRemoteEdit?: (file: TFile, after: Text, changes: ChangeDesc) => void,
 ): Extension {
   const collaboration = new Compartment();
   const permission = new Compartment();
@@ -90,11 +93,16 @@ export function syncEditorExtension(
     update(update: ViewUpdate): void {
       const path = editorPath(update.state);
       if (path === this.path) {
-        if (update.docChanged && onLocalEdit && update.transactions.every((transaction) =>
-          transaction.annotation(ySyncAnnotation) === undefined && !transaction.annotation(alignment)
-          && !transaction.annotation(Transaction.remote))) {
-          const file = update.state.field(editorInfoField, false)?.file;
-          if (file) onLocalEdit(file, update.startState.doc, update.state.doc);
+        if (!update.docChanged) return;
+        for (const transaction of update.transactions) {
+          const file = transaction.state.field(editorInfoField, false)?.file;
+          if (!file || !transaction.docChanged) continue;
+          if (this.nodeId === null || transaction.annotation(ySyncAnnotation) !== undefined ||
+            transaction.annotation(alignment) || transaction.annotation(Transaction.remote)) {
+            onRemoteEdit?.(file, transaction.newDoc, transaction.changes);
+          } else {
+            onLocalEdit?.(file, transaction.startState.doc, transaction.newDoc, transaction.changes, this.nodeId);
+          }
         }
         return;
       }

@@ -7,14 +7,16 @@ import type { BindingPlan, BindingProgress } from './binding';
 import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, ShareRole } from './contract';
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
-import { groupFolderName, noteBasename } from './companions';
+import {
+  companionLeads, groupFolderName, matchesNode, noteBasename,
+  type CompanionCandidate, type CompanionEngine, type CompanionNode,
+} from './companions';
 import { pathKey } from './paths';
 import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
 import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
-export interface RootActionEngine {
-  rootRecord(rootId: string): RootRecord | null;
+export interface RootActionEngine extends CompanionEngine {
   createRootRecord(root: RootInfo, path: string, state?: RootState): RootRecord;
   placementAvailable(path: string, rootId?: string): Promise<boolean>;
   nodeIdForPath(path: string): Promise<string | null>;
@@ -70,13 +72,19 @@ export interface ShareInvite {
   role: ShareRole;
   withRoots: readonly string[];
   /** Embedded files to share with the note: each is split into a file root first and invited in the same group. */
-  companions?: readonly ShareTarget[];
+  companions?: readonly CompanionCandidate[];
 }
 
 interface SplitIntent {
   nodeId: string;
   newRootId: string;
   intentId: string;
+}
+
+interface PinnedSplit {
+  node: CompanionNode;
+  kind: 'note' | 'file';
+  checkSource?: () => void;
 }
 
 /** A split that stayed busy past the cap; its notice has already been shown. */
@@ -230,9 +238,16 @@ export class RootActions {
    */
   async shareItem(target: ShareTarget, invite: ShareInvite): Promise<string> {
     this.checkActive();
-    const split = await this.splitFor(target);
+    const items = invite.companions ?? [];
+    const source = items[0]?.source;
+    for (const item of items) {
+      if (item.source.rootId !== target.rootId || item.source.rel !== target.rel ||
+        item.source.nodeId !== source?.nodeId) throw new Error('The shared note changed');
+      this.requireNode(item, 'file');
+    }
+    const split = await this.splitFor(target, source && { node: source, kind: 'note' });
     this.checkActive();
-    const companions = await this.companionRoots(invite.companions ?? []);
+    const companions = await this.companionRoots(items);
     this.checkActive();
     await this.api.invite(split.rootId, invite.email, invite.role, [
       ...invite.withRoots, ...companions.map(({ rootId }) => rootId)]);
@@ -241,24 +256,48 @@ export class RootActions {
     return split.rootId;
   }
 
-  /** Splits files embedded after the first share into file roots and grants them to the note's current people. */
-  async shareCompanions(leadRootId: string, companions: readonly ShareTarget[]): Promise<string[]> {
-    this.checkActive();
-    const roots = await this.companionRoots(companions);
-    this.checkActive();
-    const ids = roots.map(({ rootId }) => rootId);
-    if (ids.length > 0) await this.api.grantCompanions(leadRootId, ids);
+  /** Split each verified node once, then reuse only the resulting root ids for inherited grants. */
+  async shareCompanions(
+    leadRootId: string, companions: readonly CompanionCandidate[], current: () => boolean = () => true,
+  ): Promise<string[]> {
+    const checkSource = () => {
+      this.checkActive();
+      const leads = companionLeads(this.engine, leadRootId);
+      if (!current()) throw new Error('The linked files changed');
+      for (const { source, grantFrom } of companions) {
+        if (source.rootId !== leadRootId || !grantFrom.length || !grantFrom.every((id) => leads.has(id))) {
+          throw new Error('The shared note changed');
+        }
+        this.requireNode(source, 'note');
+      }
+    };
+    const roots = await this.companionRoots(companions, checkSource);
+    const groups = new Map<string, Set<string>>();
+    for (const { rootId, grantFrom } of roots) {
+      for (const id of grantFrom) {
+        const group = groups.get(id) ?? new Set<string>();
+        group.add(rootId);
+        groups.set(id, group);
+      }
+    }
+    for (const [id, group] of groups) {
+      checkSource();
+      await this.api.grantCompanions(id, [...group]);
+    }
     for (const { key } of roots) this.splitIntents.delete(key);
-    return ids;
+    return roots.map(({ rootId }) => rootId);
   }
 
-  /** Every split keeps its intent until the invite or grant lands, so a retry replays the same ids. */
-  private async companionRoots(companions: readonly ShareTarget[]): Promise<Array<{ rootId: string; key: string }>> {
-    const roots: Array<{ rootId: string; key: string }> = [];
+  private requireNode(expected: CompanionNode, kind: 'note' | 'file'): void {
+    if (!matchesNode(this.engine, expected, kind)) throw new Error('The shared item changed');
+  }
+
+  private async companionRoots(companions: readonly CompanionCandidate[], checkSource?: () => void) {
+    const roots: Array<{ rootId: string; key: string; grantFrom: string[] }> = [];
     for (const companion of companions) {
-      const split = await this.splitFor(companion);
+      const split = await this.splitFor(companion, { node: companion, kind: 'file', checkSource });
       this.checkActive();
-      if (!roots.some(({ rootId }) => rootId === split.rootId)) roots.push(split);
+      roots.push({ ...split, grantFrom: companion.grantFrom });
     }
     return roots;
   }
@@ -271,22 +310,33 @@ export class RootActions {
     return split.rootId;
   }
 
-  private async splitFor(target: ShareTarget): Promise<{ rootId: string; key: string }> {
-    const key = `${target.rootId}\u0000${pathKey(target.rel)}`;
-    if (target.rel === '') return { rootId: target.rootId, key };
+  private async splitFor(target: ShareTarget, pin?: PinnedSplit): Promise<{ rootId: string; key: string }> {
+    const verify = () => {
+      this.checkActive();
+      if (pin) {
+        pin.checkSource?.();
+        this.requireNode(pin.node, pin.kind);
+      }
+    };
+    // A replacement must never inherit a previous file's retry intent.
+    const key = JSON.stringify([target.rootId, pathKey(target.rel), pin?.node.nodeId]);
+    if (target.rel === '') {
+      verify();
+      return { rootId: target.rootId, key };
+    }
     const root = this.requiredRoot(target.rootId);
     if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
     let intent = this.splitIntents.get(key);
     if (intent === undefined) {
       const path = root.path === '' ? target.rel : `${root.path}/${target.rel}`;
-      const nodeId = await this.engine.nodeIdForPath(path);
+      const nodeId = pin ? pin.node.nodeId : await this.engine.nodeIdForPath(path);
       this.checkActive();
       if (nodeId === null) throw new Error('Item is not synced yet');
       intent = { nodeId, newRootId: newId(), intentId: newId() };
       this.splitIntents.set(key, intent);
     }
     try {
-      return { rootId: (await this.splitWithRetry(target, intent)).id, key };
+      return { rootId: (await this.splitWithRetry(target, intent, verify)).id, key };
     } catch (error) {
       // Only a transient failure may have reached the server: keep the intent so the retry replays it.
       if (!(error instanceof SyncApiError) || !TRANSIENT_SPLIT_FAILURES.has(error.kind)) this.splitIntents.delete(key);
@@ -294,11 +344,12 @@ export class RootActions {
     }
   }
 
-  private async splitWithRetry(target: ShareTarget, intent: SplitIntent): Promise<RootInfo> {
+  private async splitWithRetry(target: ShareTarget, intent: SplitIntent, verify: () => void): Promise<RootInfo> {
     const started = this.clock.monotonic();
     let delay = 1_000;
     for (;;) {
       try {
+        verify();
         return await this.api.splitRoot(target.rootId, intent.nodeId, intent.newRootId, intent.intentId);
       } catch (error) {
         if (!(error instanceof SyncApiError) || error.kind !== 'split_busy') throw error;

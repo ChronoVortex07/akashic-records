@@ -191,8 +191,7 @@ export class ShareModal extends Modal {
             email: address,
             role: this.role,
             withRoots: [],
-            ...(ticked.length === 0 ? {} : { companions: ticked.map(({ rootId, rel, name }) => (
-              { rootId, rel, name, kind: 'file' as const })) }),
+            ...(ticked.length === 0 ? {} : { companions: ticked }),
           },
         );
         this.rel = '';
