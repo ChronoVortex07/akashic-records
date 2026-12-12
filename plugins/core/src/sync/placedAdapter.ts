@@ -62,6 +62,11 @@ export class PlacedRootAdapter implements VaultAdapter {
     }
     const vaultPath = this.visibleVaultPath(path);
     if (vaultPath === null) return { files: [], folders: [] };
+    // A new share has a placement before its first download creates that directory.
+    // RoleGate lists the root at startup, and some adapters reject a missing directory.
+    if (path === '' && vaultPath !== '' && !await this.adapter.pathExists(vaultPath)) {
+      return { files: [], folders: [] };
+    }
     return this.translatedListing(await this.adapter.listPath(vaultPath));
   }
 

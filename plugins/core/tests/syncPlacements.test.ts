@@ -156,19 +156,27 @@ describe('placement index', () => {
 });
 
 describe('placed root adapter', () => {
+  it('skips listing an absent placement but surfaces errors listing an existing one', async () => {
+    const record = root(FIRST, 'Shared with me/Owner · templates');
+    const vault = new MemoryVault();
+    const list = vi.spyOn(vault, 'listPath').mockRejectedValue(new Error('Directory unreadable'));
+    const adapter = new PlacedRootAdapter(vault, record, new PlacementIndex([record], new Map(), '.obsidian'));
+    expect(await adapter.listPath('')).toEqual({ files: [], folders: [] });
+    expect(list).not.toHaveBeenCalled();
+    await vault.createFolder(record.path);
+    await expect(adapter.listPath('')).rejects.toThrow('Directory unreadable');
+  });
+
   it.each(['readText', 'readBinary', 'stat', 'pathExists', 'listPath', 'list'] as const)(
     'Z1 re-resolves %s once after a placement publication', async (method) => {
       let record = root(FIRST, 'Before');
       const vault = new MemoryVault({ 'Before/Note.md': 'kept' });
       const published = deferred<void>(), attempted = deferred<void>();
       const adapter = new PlacedRootAdapter(vault, () => record,
-        () => new PlacementIndex([record], new Map(), '.obsidian'), undefined, () => published.promise);
+        () => new PlacementIndex([record], new Map(), '.obsidian'), undefined,
+        () => { attempted.resolve(); return published.promise; });
       await vault.rename('Before', 'After');
-      const original = vault[method].bind(vault);
-      const access = vi.spyOn(vault, method).mockImplementation((async (path?: string) => {
-        try { return await original(path!); }
-        finally { attempted.resolve(); }
-      }) as typeof original);
+      const access = vi.spyOn(vault, method);
       const reading = (method === 'list' ? adapter.list() : method === 'listPath' ? adapter.listPath('')
         : adapter[method]('Note.md')).then((value) => ({ value }), (error: unknown) => ({ error }));
       await attempted.promise;
@@ -180,7 +188,9 @@ describe('placed root adapter', () => {
         list: [{ path: 'Note.md', kind: 'file', mtime: expect.any(Number), size: 4 }],
       };
       expect(await reading).toEqual({ value: expected[method] });
-      expect(access).toHaveBeenCalledTimes(2);
+      // The old directory is absent, so only the retry actually lists a directory.
+      if (method === 'listPath') expect(access.mock.calls).toEqual([['After']]);
+      else expect(access).toHaveBeenCalledTimes(2);
       access.mockRestore();
     });
 

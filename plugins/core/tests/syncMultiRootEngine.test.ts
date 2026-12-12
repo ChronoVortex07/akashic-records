@@ -447,6 +447,46 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('A/Shared.md')).toBe('unsynced file-root edit');
   });
 
+  it.each(['accept', 'reload'] as const)('starts a shared folder before its placement exists on %s', async (step) => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry('shared-folder', idb);
+    registries.push(registry);
+    const vault = new MemoryVault();
+    const list = vault.listPath.bind(vault);
+    vi.spyOn(vault, 'listPath').mockImplementation(async (path) => {
+      if (path !== '' && !await vault.pathExists(path)) throw new Error(`Missing directory: ${path}`);
+      return list(path);
+    });
+    const root: RootInfo = { id: ROOT_B, name: 'templates', kind: 'folder', role: 'editor',
+      ownerName: 'Owner', parent: null, leadRootId: null };
+    const path = 'Shared with me/Owner · templates';
+    const api = apiFixture(new Map([[ROOT_B, [nodeView(NOTE_B, 'Daily.md', 'note')]]]));
+    api.listRoots = async () => [root];
+    const getTree = vi.spyOn(api, 'getTree');
+    vi.spyOn(DocManager.prototype, 'noteChangedRemotely').mockResolvedValue(undefined);
+    const f = engineFixture({ idb, registry, vault, api, isMobile: true });
+
+    if (step === 'accept') {
+      const { actions, api: invites } = actionFixture(f, async () => null);
+      invites.myInvitations.mockResolvedValue({ invitations: [{ id: OP_A, vaultId: ROOT_B, vaultName: root.name,
+        fromName: root.ownerName, role: root.role, createdAt: '', companions: [] }] } as never);
+      invites.acceptInvitation.mockResolvedValue({ vault: root });
+      try {
+        await actions.acceptInvitation(OP_A);
+        expect(invites.putPlacement).toHaveBeenCalledWith(ROOT_B, path);
+      } finally { actions.stop(); }
+    } else {
+      // A previous accept persisted the active record before the first binding could be saved.
+      await registry.putRoot(f.engine.createRootRecord(root, path));
+      await f.engine.startAll();
+    }
+    await f.engine.rootsSettled();
+    expect(api.getFeed).toHaveBeenCalledWith(ROOT_B, 0);
+    expect(getTree).toHaveBeenCalledWith(ROOT_B);
+    expect(await vault.pathExists(`${path}/Daily.md`)).toBe(true);
+    expect(await f.engine.nodeIdForPath(`${path}/Daily.md`)).toBe(NOTE_B);
+  });
+
   it('accepting an invitation to a mounted nested root keeps it at its mount', async () => {
     const f = await nestedFixture(true, 'viewer');
     await f.engine.startAll(); await f.engine.rootsSettled();
