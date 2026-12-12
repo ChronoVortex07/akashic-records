@@ -29,16 +29,18 @@ import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/b
 import type { Invitation, ShareRole, VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
+import { EmbedIndexes } from './sync/embedIndexes';
 import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
 import { resolvePlaceholdersBeforeUnbind } from './sync/files';
 import { SyncEngine, type EngineStatus, type OpenNotesSource, type SyncStatus } from './sync/engine';
+import { sha256Bytes } from './sync/hash';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
 import { InvitationActions } from './sync/invitationActions';
 import { InvitationPoller } from './sync/invitations';
-import { LinkedFiles, matchesNoteText } from './sync/linkedFiles';
+import { LinkedFiles, matchesNoteText, matchesSavedText } from './sync/linkedFiles';
 import { migrateLegacyBinding, openRegistry, type Registry } from './sync/registry';
-import { RootActionModal, RootActions, createRootActionPrompt, type ShareTarget } from './sync/rootActions';
+import { RootActionModal, RootActions, createRootActionPrompt, pinShareTarget, type SharePrimary, type ShareTarget } from './sync/rootActions';
 import { RootActionCoordinator } from './sync/rootActionCoordinator';
 import type { RootInfo, RootKind } from './sync/rootsContract';
 import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
@@ -149,7 +151,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   });
   private invitationAccount: string | null = null;
   private invitationBinding: string | null = null;
-  private readonly editorSync = new EditorEngineHost();
+  private readonly editorSync = new EditorEngineHost((path, text) => this.linkedFiles?.unboundEdit(path, text));
   private readonly notDownloadedIndex = new NotDownloadedIndex();
   private readonly accountModals = new Set<Modal>();
   private readonly syncModals = new Set<Modal>();
@@ -158,6 +160,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private activeShareModal: ShareModal | null = null;
   private activeShareRootId: string | null = null;
   private linkedFiles: LinkedFiles | null = null;
+  private readonly embedIndexes = new EmbedIndexes(this.app);
   private bindingInFlight = false;
   private syncBinding: Binding | null = null;
   private pendingSyncBinding: Binding | null = null;
@@ -192,6 +195,18 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   override async onload(): Promise<void> {
+    const { vault, metadataCache } = this.app;
+    this.registerEvent(vault.on('modify', (file) => this.embedIndexes.touch(file)));
+    this.registerEvent(vault.on('rename', (file) => this.embedIndexes.touch(file)));
+    this.registerEvent(vault.on('create', (file) => this.embedIndexes.touch(file, true)));
+    this.registerEvent(metadataCache.on('changed', (file, data, cache) => {
+      const links = this.embedIndexes.changed(file, data, cache);
+      this.linkedFiles?.changed(file, data, links);
+    }));
+    this.registerEvent(metadataCache.on('resolved', () => {
+      this.embedIndexes.resolutionComplete();
+      this.linkedFiles?.retry();
+    }));
     const settings: unknown = await this.loadData();
     if (this.disposed) return;
     this.settings = sanitizeSettings(settings);
@@ -311,9 +326,6 @@ export default class AkashicRecordsPlugin extends Plugin {
       }
     }));
     this.registerEditorExtension(syncEditorExtension(this.editorSync));
-    this.registerEvent(this.app.metadataCache.on('changed', (file, data, cache) =>
-      this.linkedFiles?.changed(file, data, cache)));
-    this.registerEvent(this.app.metadataCache.on('resolved', () => this.linkedFiles?.retry()));
     await this.setSyncState(this.sessions.getState());
     if (this.disposed) return;
     this.app.workspace.onLayoutReady(() => {
@@ -670,6 +682,9 @@ export default class AkashicRecordsPlugin extends Plugin {
       || !this.canShareRoot(rootId)
       || this.sessions.getState().kind !== 'signed_in' || this.activeShareModal !== null
     ) return;
+    const primary = pinShareTarget(this.syncEngine!, target, this.app.vault);
+    // Only the placement changes when this dialog completes a split.
+    const primaryAt = (item: ShareTarget) => primary && { ...primary, rootId: item.rootId, rel: item.rel };
     const modal = new ShareModal(
       this.app,
       this.createSyncApi(),
@@ -678,26 +693,15 @@ export default class AkashicRecordsPlugin extends Plugin {
       (context) => this.rootContextCurrent(context.rootId, context.generation),
       (changedRootId, changedGeneration) => this.uiState.peopleChanged(changedRootId, changedGeneration),
       this.uiState.account.kind === 'signed-in' ? this.uiState.account.userId : null,
-      async (item, invite) => {
-        const actions = this.currentRootActions();
-        if (actions === null || !this.rootContextCurrent(rootId, generation)) {
-          throw new Error('Akashic account changed');
-        }
-        return actions.shareItem(item, invite);
-      },
-      async (item) => {
-        const actions = this.currentRootActions();
-        if (actions === null || !this.rootContextCurrent(rootId, generation)) {
-          throw new Error('Akashic account changed');
-        }
-        return actions.splitItem(item);
-      },
-      this.companionSource(target, generation),
+      (item, invite) => this.requireMenuActions(rootId, generation).shareItem(item, invite, primaryAt(item)),
+      (item) => this.requireMenuActions(rootId, generation).splitItem(item, primaryAt(item)),
+      this.companionSource(target, generation, primary),
     );
     this.activeShareModal = modal;
     this.activeShareRootId = rootId;
     this.trackSyncModal(modal, () => {
       if (this.activeShareModal === modal) {
+        this.embedIndexes.cancelWait();
         this.activeShareModal = null;
         this.activeShareRootId = null;
       }
@@ -705,30 +709,34 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   /** The files a shared note embeds, and how to share later ones with the people who already have the note. */
-  private companionSource(target: ShareTarget, generation: number): CompanionSource {
+  private companionSource(target: ShareTarget, generation: number, primary: SharePrimary | null): CompanionSource {
     const none: CompanionSource = { list: async () => [], grant: async () => undefined };
     const engine = this.syncEngineGeneration === generation ? this.syncEngine : null;
-    const record = engine?.rootRecord(target.rootId) ?? null;
-    if (engine === null || record === null || target.kind !== 'file') return none;
-    const path = target.rel === '' ? record.path : record.path === '' ? target.rel : `${record.path}/${target.rel}`;
-    // The Share title drops `.md`, so only the item's vault path says whether it is a note.
-    if (!path.toLowerCase().endsWith('.md')) return none;
+    if (engine === null || primary?.kind !== 'note') return none;
+    const { path } = primary;
     return {
-      list: async () => {
+      list: async (isOpen) => {
+        const current = () => isOpen() && this.rootContextCurrent(target.rootId, generation) && primary.current() &&
+          engine.shareableNodeId(path, 'note') === primary.nodeId;
+        if (!current()) return [];
         const note = this.app.vault.getAbstractFileByPath(path);
         if (!(note instanceof TFile)) return [];
+        const index = await this.embedIndexes.forShare(note);
+        if (!index?.links.size || !current()) return [];
         const api = this.createSyncApi();
-        const { mtime } = note.stat;
+        const { mtime, size } = note.stat;
+        const unchanged = () => current() && note.stat.mtime === mtime && note.stat.size === size &&
+          this.embedIndexes.get(note) === index;
         const data = await this.app.vault.read(note);
+        if (index.digest && await sha256Bytes(new TextEncoder().encode(data)) !== await index.digest) return [];
+        if (!unchanged()) return [];
         const text = data.replace(/\r\n/g, '\n');
+        const verifyText = async () => unchanged() && matchesSavedText(this.app, note, text);
         return embeddedCompanions(this.app.metadataCache, note, engine, async (id) => {
-          if (!this.rootContextCurrent(target.rootId, generation)) throw new Error('Akashic account changed');
+          if (!unchanged()) throw new Error('The shared note changed');
           return (await api.people(id)).people;
-        }, (source, embed) => this.rootContextCurrent(target.rootId, generation) &&
-          this.app.vault.getAbstractFileByPath(path) === note && note.stat.mtime === mtime &&
-          (!embed.position || data.startsWith(embed.original, embed.position.start.offset) ||
-            text.startsWith(embed.original, embed.position.start.offset)) &&
-          matchesNoteText(this.app, engine, note, source.nodeId, text));
+        }, (source, embed) => unchanged() && index.links.has(embed.link) &&
+          matchesNoteText(this.app, engine, note, source.nodeId, text), verifyText);
       },
       grant: async (leadRootId, items) => {
         await this.requireMenuActions(target.rootId, generation).shareCompanions(leadRootId, items);
@@ -1840,6 +1848,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.rootActionsGeneration = generation;
     const linkedFiles = new LinkedFiles({
       app: this.app, api, engine, actions,
+      baseline: (note) => this.embedIndexes.get(note)?.links,
       current: (rootId) => this.rootContextCurrent(rootId, generation),
       prompt: (request) => new Promise((resolve) => {
         const modal = new RootActionModal(this.app, request, resolve);
@@ -2318,6 +2327,8 @@ function isObsidianConfigEntry(
 
 /** Keeps the registered CodeMirror extension stable while signed-in engines are replaced. */
 class EditorEngineHost implements EditorSyncEngine {
+  constructor(readonly unboundEdit: (path: string, text: string) => void) {}
+
   get userId(): string { return this.engine?.userId ?? ''; }
   get presence(): SyncEngine['presence'] { return this.engine?.presence ?? null; }
   isReadOnly(path: string): boolean { return this.engine?.isReadOnly(path) ?? false; }

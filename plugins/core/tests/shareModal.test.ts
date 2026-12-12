@@ -282,6 +282,29 @@ describe('share modal', () => {
     expect(textOf(modal)).not.toContain('wait@example.com');
   });
 
+  it('checks the modal account generation again before changing a role after a split', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor', email: null, inherited: false };
+    const api = {
+      people: vi.fn(async () => ({ people: [sam], invitations: [] })),
+      setRole: vi.fn(),
+    } as unknown as ShareApiStub;
+    const pending = deferred<string>();
+    const split = vi.fn(() => pending.promise);
+    let current = true;
+    const modal = new ShareModal(
+      {} as App, api, folderTarget('Labs', 'Labs'), 0, () => current, () => undefined, null, undefined, split,
+    );
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))!.click();
+    menuItem('Manager').callback?.();
+    expect(split).toHaveBeenCalledOnce();
+    current = false;
+    pending.resolve(NESTED_ID);
+    await flush();
+    expect(api.setRole).not.toHaveBeenCalled();
+  });
+
   it('raising a pre-split inherited person splits first, then sets the role on the nested root', async () => {
     const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com', inherited: false };
     const api = {

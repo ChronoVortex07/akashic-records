@@ -25,6 +25,8 @@ export interface EditorSyncEngine {
   detach(nodeId: string): void;
   awareness(nodeId: string): Awareness | null;
   ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void>;
+  /** A local transaction before yCollab can report its origin, including during handover. */
+  unboundEdit?(path: string, text: string): void;
   subscribe(fn: () => void): () => void;
   /** Emits a node id when its live provider, and so its Awareness, was replaced. */
   subscribeAwareness(fn: (nodeId: string) => void): () => void;
@@ -88,7 +90,12 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
 
     update(update: ViewUpdate): void {
       const path = editorPath(update.state);
-      if (path === this.path) return;
+      if (path === this.path) {
+        if (path && this.nodeId === null && update.transactions.some((transaction) =>
+          transaction.docChanged && transaction.annotation(ySyncAnnotation) === undefined &&
+          !transaction.annotation(alignment))) engine.unboundEdit?.(path, update.state.doc.toString());
+        return;
+      }
       // The transaction filter has already removed yCollab before this update can reach it.
       this.release(false);
       this.path = path;

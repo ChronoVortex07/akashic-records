@@ -149,6 +149,8 @@ body:not(.is-phone) .modal.akashic-linked-files {
 .akashic-linked-files .modal-title {
   white-space: normal;
   overflow-wrap: anywhere;
+  max-height: 50vh;
+  overflow-y: auto;
 }
 .akashic-linked-files .setting-item-control {
   flex-wrap: wrap;

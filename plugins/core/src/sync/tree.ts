@@ -154,11 +154,11 @@ export class TreeSync {
   trackedPath(nodeId: string): string | null { return this.localNodes.get(nodeId)?.path ?? null; }
 
   /** A placement alone says nothing about rescue files, untracked paths or retained mount rows. */
-  shareableNodeId(path: string, kind: 'note' | 'file'): string | null {
+  shareableNodeId(path: string, kind: NodeKind): string | null {
     const id = this.index.byPath(path);
     const node = id === null ? undefined : this.localNodes.get(id);
     if (node?.kind !== kind || node.path !== path || node.mount != null || this.roleGate?.isRescuePath(path)
-      || this.classifyLocal(path, 'file') !== kind || this.unsyncableByPath.has(path)) return null;
+      || this.classifyLocal(path, kind === 'folder' ? 'folder' : 'file') !== kind || this.unsyncableByPath.has(path)) return null;
     return node.id;
   }
 

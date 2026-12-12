@@ -442,7 +442,7 @@ export class RootRuntime {
 
   trackedPath(nodeId: string): string | null { return this.tree?.trackedPath(nodeId) ?? null; }
 
-  shareableNodeId(path: string, kind: 'note' | 'file'): string | null {
+  shareableNodeId(path: string, kind: 'note' | 'file' | 'folder'): string | null {
     return this.acceptingWork ? this.tree?.shareableNodeId(path, kind) ?? null : null;
   }
 

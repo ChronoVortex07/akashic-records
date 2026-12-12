@@ -38,31 +38,33 @@ describe('RootActions share item', () => {
     const f = setup();
     const nested = await f.actions.shareItem(target, invite);
     expect(f.api.splitRoot).toHaveBeenCalledExactlyOnceWith(ROOT, LABS_NODE, expect.stringMatching(/^[0-9a-f]{32}$/),
-      expect.stringMatching(/^[0-9a-f]{32}$/));
+      expect.stringMatching(/^[0-9a-f]{32}$/), expect.any(Object));
     const newRootId = vi.mocked(f.api.splitRoot).mock.calls[0]![2];
     expect(nested).toBe(newRootId);
-    expect(f.api.invite).toHaveBeenCalledExactlyOnceWith(newRootId, 'sam@example.com', 'editor', []);
+    expect(f.api.invite).toHaveBeenCalledExactlyOnceWith(newRootId, 'sam@example.com', 'editor', [], expect.any(Object));
     // The dialog now targets the nested root top: no further split.
+    const mounted = { ...record(nested, 'Labs'), path: 'Projects/Labs', mount: { parentRootId: ROOT, mountNodeId: LABS_NODE } };
+    f.engine.rootRecord.mockImplementation((id) => id === nested ? mounted : record());
+    f.engine.rootForPath.mockReturnValue(mounted);
     await f.actions.shareItem({ ...target, rootId: nested, rel: '' }, invite);
     expect(f.api.splitRoot).toHaveBeenCalledTimes(1);
-    expect(f.api.invite).toHaveBeenLastCalledWith(newRootId, 'sam@example.com', 'editor', []);
+    expect(f.api.invite).toHaveBeenLastCalledWith(newRootId, 'sam@example.com', 'editor', [], expect.any(Object));
   });
 
   it('a root top is invited directly without a split', async () => {
     const f = setup();
     expect(await f.actions.shareItem({ ...target, rel: '' }, invite)).toBe(ROOT);
     expect(f.api.splitRoot).not.toHaveBeenCalled();
-    expect(f.api.invite).toHaveBeenCalledExactlyOnceWith(ROOT, 'sam@example.com', 'editor', []);
+    expect(f.api.invite).toHaveBeenCalledExactlyOnceWith(ROOT, 'sam@example.com', 'editor', [], expect.any(Object));
   });
 
   it('a retried split replays the same intent', async () => {
     const f = setup();
     vi.mocked(f.api.invite).mockRejectedValueOnce(new SyncApiError('network', 'offline'));
     await expect(f.actions.shareItem(target, invite)).rejects.toThrow('offline');
-    f.engine.nodeIdForPath.mockResolvedValue(null); // the path now resolves into the nested root
     await f.actions.shareItem(target, invite);
     const [first, second] = vi.mocked(f.api.splitRoot).mock.calls;
-    expect(second).toEqual(first);
+    expect(second!.slice(0, 4)).toEqual(first!.slice(0, 4));
     expect(f.api.invite).toHaveBeenCalledTimes(2);
   });
 
@@ -71,10 +73,9 @@ describe('RootActions share item', () => {
     // The server may have applied the split; only the same intent replays it to success.
     vi.mocked(f.api.splitRoot).mockRejectedValueOnce(new SyncApiError('invalid_response', 'unreadable'));
     await expect(f.actions.shareItem(target, invite)).rejects.toThrow('unreadable');
-    f.engine.nodeIdForPath.mockResolvedValue(null);
     await f.actions.shareItem(target, invite);
     const [first, second] = vi.mocked(f.api.splitRoot).mock.calls;
-    expect(second).toEqual(first);
+    expect(second!.slice(0, 4)).toEqual(first!.slice(0, 4));
     expect(f.api.invite).toHaveBeenCalledOnce();
   });
 
@@ -108,13 +109,22 @@ describe('RootActions share item', () => {
     expect(new Set(vi.mocked(f.api.splitRoot).mock.calls.map((call) => call.join()))).toHaveProperty('size', 1);
   });
 
+  it('rejects a role split whose action lifecycle ended during the response', async () => {
+    const f = setup();
+    f.api.splitRoot.mockImplementationOnce(async () => {
+      f.actions.stop();
+      return rootInfo('Labs', OTHER);
+    });
+    await expect(f.actions.splitItem(target)).rejects.toThrow('lifecycle ended');
+  });
+
   it('splitItem splits with the same intent an invite would use and does not invite', async () => {
     const f = setup();
     vi.mocked(f.api.splitRoot).mockRejectedValueOnce(new SyncApiError('network', 'offline'));
     await expect(f.actions.splitItem(target)).rejects.toThrow('offline');
     const nested = await f.actions.splitItem(target);
     const [first, second] = vi.mocked(f.api.splitRoot).mock.calls;
-    expect(second).toEqual(first);
+    expect(second!.slice(0, 4)).toEqual(first!.slice(0, 4));
     expect(nested).toBe(first![2]);
     expect(f.api.invite).not.toHaveBeenCalled();
   });
@@ -1326,9 +1336,9 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
       storeName: `akashic-records-sync:test:${info.id}`, path, state,
     })),
     placementAvailable: vi.fn(async () => true),
-    userId: 'test', rootForPath: () => null, shareableNodeId: () => null, committedFileId: () => null,
+    userId: 'test', rootForPath: vi.fn(() => roots[0] ?? null),
+    shareableNodeId: (path: string) => path === 'Projects/Labs' ? LABS_NODE : null, committedFileId: () => null,
     committedFileVersion: () => null, fileContentCommitted: async () => false, pendingMount: () => undefined,
-    nodeIdForPath: vi.fn(async (path: string) => path === 'Projects/Labs' ? LABS_NODE : null),
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),

@@ -1,12 +1,12 @@
-import { MarkdownView, Notice, TFile, type App, type CachedMetadata } from 'obsidian';
+import { MarkdownView, Notice, TFile, type App } from 'obsidian';
 import { YSyncConfig } from 'y-codemirror.next';
-import type * as Y from 'yjs';
+import * as Y from 'yjs';
 
 import { TEXT_KEY } from '@akashic-records/sync-shared';
 import { defaultClock } from '../client/connection';
-import { SyncApiError, type SyncApi } from './api';
+import type { SyncApi } from './api';
 import {
-  companionAccess, companionFile, companionLeads, companionNote, isAttachment, matchesNode, noteBasename, sharingRoot,
+  attachmentLabels, companionAccess, companionFile, companionLeads, companionNote, isAttachment, matchesNode, noteBasename, sharingRoot,
   type CompanionFile, type CompanionNode,
 } from './companions';
 import type { SyncEngine } from './engine';
@@ -17,6 +17,7 @@ interface LinkedFilesHost {
   engine: SyncEngine;
   api: SyncApi;
   actions: RootActions;
+  baseline: (note: TFile) => ReadonlySet<string> | undefined;
   current: (rootId: string) => boolean;
   prompt: RootActionPrompt;
 }
@@ -31,6 +32,8 @@ interface Destination {
 interface Link {
   target: Destination | null;
   expires?: number;
+  readFailures?: number;
+  readAfter?: number;
   splitRootId?: string;
 }
 
@@ -43,24 +46,38 @@ interface Note {
   pins: Map<string, Destination | null>;
 }
 
+interface UnboundEdit {
+  nodeId?: string;
+  baseline: ReadonlySet<string> | undefined;
+  text: string;
+  indexed?: { links: ReadonlySet<string>; mtime: number };
+}
+
 interface Batch {
   state: Note;
   text: string;
   mtime: number;
   failures: number;
+  retryAfter?: number;
   batchUntil?: number;
   timer: unknown;
   running?: boolean;
   wake?: boolean;
 }
 
-const LOOKUP_RETRY_MS = [1_000, 2_000, 4_000];
+const RETRY_MS = [1_000, 2_000, 4_000];
 const MAX_BATCH_WAIT_MS = 5_000;
 const RESOLUTION_WINDOW_MS = 30_000;
 
-function linkpaths(cache: CachedMetadata): Set<string> {
+function subject(files: readonly CompanionFile[]): string {
+  const names = attachmentLabels(files);
+  if (names.length <= 2) return names.join(' and ');
+  return names.slice(0, -1).join(', ') + ', and ' + names.at(-1)!;
+}
+
+function linkpaths(links: Iterable<string> = []): Set<string> {
   const paths = new Set<string>();
-  for (const { link } of cache.embeds ?? []) {
+  for (const link of links) {
     const path = link.split('#')[0];
     if (path) paths.add(path);
   }
@@ -71,6 +88,7 @@ function linkpaths(cache: CachedMetadata): Set<string> {
 export class LinkedFiles {
   private readonly clock = defaultClock();
   private readonly notes = new WeakMap<TFile, Note>();
+  private readonly unbound = new WeakMap<TFile, UnboundEdit>();
   private readonly handled = new Map<string, Set<string>>();
   private readonly batches = new Map<TFile, Batch>();
   private queue = Promise.resolve();
@@ -78,24 +96,59 @@ export class LinkedFiles {
 
   constructor(private readonly host: LinkedFilesHost) {}
 
+  /** Disk ingestion alone cannot distinguish typing from a peer's save. */
+  unboundEdit(path: string, text: string): void {
+    const note = this.host.app.vault.getAbstractFileByPath(path);
+    if (this.stopped || !(note instanceof TFile) || note.extension.toLowerCase() !== 'md') return;
+    const source = companionNote(this.host.engine, path);
+    const previous = this.notes.get(note);
+    if (!source && !previous && !sharingRoot(this.host.engine, path)) return;
+    const edit = this.unbound.get(note);
+    const baseline = edit ? edit.baseline : this.host.baseline(note);
+    this.unbound.set(note, { nodeId: source?.nodeId ?? previous?.source.nodeId, baseline, text });
+    this.cancel(note);
+    const state = source ? this.state(note, source) : previous;
+    if (state) {
+      state.edited = true;
+      this.pinNames(state, text);
+    }
+  }
+
   /** Observe the shared document once, before the provider connects. Mirrors don't write back into Yjs. */
   watch(path: string, nodeId: string, doc: Y.Doc): void {
-    const { vault, metadataCache } = this.host.app;
-    const note = vault.getAbstractFileByPath(path);
+    const note = this.host.app.vault.getAbstractFileByPath(path);
     if (!(note instanceof TFile) || note.extension.toLowerCase() !== 'md') return;
-    const stateForEdit = () => {
+    const stateForEdit = (editing: boolean) => {
       const source = companionNote(this.host.engine, note.path);
       if (source?.nodeId !== nodeId || !this.host.current(source.rootId)) return null;
-      return this.state(note, source) ?? this.seed(note, source, metadataCache.getFileCache(note));
+      const state = this.state(note, source);
+      if (state) return state;
+      // An attached document can precede startup resolution. Retry on the first
+      // edit instead of recording an unavailable baseline as an empty note.
+      const baseline = this.host.baseline(note);
+      return baseline || editing ? this.seed(note, source, baseline) : null;
     };
-    stateForEdit();
     const text = doc.getText(TEXT_KEY);
+    const resume = () => {
+      const edit = this.unbound.get(note);
+      if (edit?.indexed && edit.indexed.mtime === note.stat.mtime && text.toJSON() === edit.text) {
+        this.changed(note, edit.text, edit.indexed.links);
+      }
+    };
+    stateForEdit(false);
+    resume();
     text.observe((event, transaction) => {
       if (this.stopped) return;
       this.cancel(note);
-      const state = stateForEdit();
       // Only a fresh index closes the edit window. A peer cannot supply our local binding.
-      if (!state || !transaction.local || !(transaction.origin instanceof YSyncConfig)) return;
+      const origin: unknown = transaction.origin;
+      const editor = origin instanceof YSyncConfig || origin instanceof Y.UndoManager &&
+        [...origin.trackedOrigins].some((binding) => binding instanceof YSyncConfig && binding.ytext === text);
+      const state = stateForEdit(transaction.local && editor);
+      if (!state || !transaction.local || !editor) {
+        resume();
+        return;
+      }
       state.edited = true;
       // Freeze identities before indexing can race a rename or new namesake.
       // These hints can only veto a target. They never add a candidate.
@@ -118,14 +171,25 @@ export class LinkedFiles {
 
   private state(note: TFile, source: CompanionNode): Note | null {
     const state = this.notes.get(note);
+    const edit = this.unbound.get(note);
+    if (edit && (edit.nodeId === undefined || edit.nodeId === source.nodeId)) {
+      edit.nodeId = source.nodeId;
+      if (state?.source.nodeId === source.nodeId && state.source.path === source.path) state.source = source;
+      else {
+        const seeded = this.seed(note, source, edit.baseline);
+        seeded.edited = true;
+        this.pinNames(seeded, edit.text);
+        return seeded;
+      }
+    } else if (edit) this.unbound.delete(note);
     return state?.source.nodeId === source.nodeId && state.source.rootId === source.rootId &&
       state.source.path === source.path ? state : null;
   }
 
-  private seed(note: TFile, source: CompanionNode, cache: CachedMetadata | null): Note {
+  private seed(note: TFile, source: CompanionNode, links: Iterable<string> | undefined): Note {
     // With no baseline, ask about uncertain additions only if this device edits before indexing.
     this.cancel(note);
-    const paths = linkpaths(cache ?? {});
+    const paths = linkpaths(links);
     const last = new Set<string>();
     for (const path of paths) {
       const id = this.pin(source, path)?.nodeId;
@@ -136,33 +200,35 @@ export class LinkedFiles {
     return state;
   }
 
-  changed(note: TFile, data: string, cache: CachedMetadata): void {
+  changed(note: TFile, data: string, links: ReadonlySet<string>): void {
     if (this.stopped || note.extension.toLowerCase() !== 'md') return;
-    const source = companionNote(this.host.engine, note.path);
-    if (!source || !this.host.current(source.rootId)) return;
     const text = data.replace(/\r\n/g, '\n');
     const mtime = note.stat.mtime;
+    const edit = this.unbound.get(note);
+    if (edit?.text === text) edit.indexed = { links, mtime };
+    const source = companionNote(this.host.engine, note.path);
+    if (!source || !this.host.current(source.rootId)) return;
     const doc = this.host.engine.ydoc(source.nodeId);
     if (doc) {
-      if (matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, cache, text, mtime);
+      if (matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, links, text, mtime);
       return;
     }
     // No live document. Read the file itself, since an older metadata event
     // can arrive with the TFile's already-updated mtime.
     void this.host.app.vault.read(note).then((disk) => {
       if (data === disk && note.stat.mtime === mtime && this.current(note, source) &&
-        matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, cache, text, mtime);
+        matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, links, text, mtime);
     }).catch(() => undefined);
   }
 
-  private evaluate(note: TFile, source: CompanionNode, cache: CachedMetadata, text: string, mtime: number): void {
+  private evaluate(note: TFile, source: CompanionNode, links: ReadonlySet<string>, text: string, mtime: number): void {
     const state = this.state(note, source);
     if (!state) {
-      this.seed(note, source, cache);
+      this.seed(note, source, links);
       return;
     }
     const previous = this.batches.get(note);
-    const paths = linkpaths(cache);
+    const paths = linkpaths(links);
     const last = new Set<string>();
     const pending = new Map<string, Link>();
     const byId = new Map([...state.pending.values()].map((link) => [link.target?.nodeId, link]));
@@ -172,7 +238,12 @@ export class LinkedFiles {
       if (id) last.add(id);
       const existing = state.pending.get(path) ?? (id && byId.get(id));
       if (existing) {
-        pending.set(path, existing);
+        const old = existing.target;
+        // Obsidian rewrites links on rename. Only follow the same vault object,
+        // tracked node and placement. A fresh snapshot invalidates an open prompt.
+        if (target && id && old?.nodeId === id && old.file === target.file &&
+          old.rootId === target.rootId && old.path !== target.path) pending.set(path, { ...existing, target });
+        else pending.set(path, existing);
         continue;
       }
       // A previously indexed link changing its resolution isn't a new embed.
@@ -184,6 +255,9 @@ export class LinkedFiles {
     state.paths = paths;
     state.last = last;
     state.pending = pending;
+    // A save can be indexed on disk before the first attach. Keep its evidence
+    // until ingestion can resume the offer against the live document.
+    if (!pending.size || this.host.engine.ydoc(source.nodeId)) this.unbound.delete(note);
     this.cancel(note);
     if (pending.size) this.schedule(note, { state, text, mtime, timer: null, failures: 0, batchUntil: previous?.batchUntil });
   }
@@ -191,10 +265,12 @@ export class LinkedFiles {
   /** Upload, link resolution and metadata can finish in any order. */
   retry(): void {
     for (const [note, batch] of this.batches) {
-      if (batch.failures) continue;
+      if (batch.retryAfter !== undefined) continue;
       if (batch.running) batch.wake = true;
       else if (batch.batchUntil !== undefined || batch.timer === null ||
-        [...batch.state.pending.values()].some((link) => link.expires !== undefined)) this.schedule(note, batch, 0);
+        [...batch.state.pending.values()].some((link) => link.expires !== undefined || link.readAfter !== undefined)) {
+        this.schedule(note, batch, 0);
+      }
     }
   }
 
@@ -202,6 +278,7 @@ export class LinkedFiles {
     for (const [note, batch] of this.batches) {
       if (!batch.failures) continue;
       batch.failures = 0;
+      delete batch.retryAfter;
       this.schedule(note, batch);
     }
   }
@@ -235,10 +312,14 @@ export class LinkedFiles {
           batch.running = false;
           if (this.batches.get(note) === batch) {
             if (!batch.state.pending.size || !this.current(note, batch.state.source)) this.cancel(note);
-            else if (batch.wake && !batch.failures) this.schedule(note, batch, 0);
-            else if (!batch.failures && batch.timer === null) {
-              const expiry = Math.min(...[...batch.state.pending.values()].map((link) => link.expires ?? Infinity));
-              if (Number.isFinite(expiry)) this.schedule(note, batch, Math.max(0, expiry - this.clock.monotonic()));
+            else if (batch.wake && batch.retryAfter === undefined) this.schedule(note, batch, 0);
+            else if (batch.timer === null) {
+              let next = batch.retryAfter ?? Infinity;
+              for (const link of batch.state.pending.values()) {
+                next = Math.min(next, link.expires ?? Infinity);
+                if (batch.retryAfter === undefined) next = Math.min(next, link.readAfter ?? Infinity);
+              }
+              if (Number.isFinite(next)) this.schedule(note, batch, Math.max(0, next - this.clock.monotonic()));
             }
             batch.wake = false;
           }
@@ -269,6 +350,8 @@ export class LinkedFiles {
   }
 
   private async attachment(state: Note, path: string, link: Link): Promise<CompanionFile | 'waiting' | 'unresolved' | null> {
+    if (link.readAfter !== undefined && this.clock.monotonic() < link.readAfter) return 'waiting';
+    delete link.readAfter;
     const { engine } = this.host;
     const file = this.resolve(state.source, path);
     if (!file) return link.target ? null : 'unresolved';
@@ -285,17 +368,37 @@ export class LinkedFiles {
     if (target.nodeId && target.nodeId !== id) return null;
     target.nodeId ??= id;
     if (!target.nodeId) return 'unresolved';
+    delete link.expires;
     state.last.add(target.nodeId);
     const item = companionFile(engine, file);
     if (!item) return 'waiting';
     if (item.nodeId !== target.nodeId) return null;
-    return await engine.fileContentCommitted(item.path, item.nodeId) && item.current() ? item : 'waiting';
+    try {
+      const committed = await engine.fileContentCommitted(item.path, item.nodeId);
+      delete link.readFailures;
+      return committed && item.current() ? item : 'waiting';
+    } catch {
+      const failures = link.readFailures ?? 0;
+      const delay = RETRY_MS[failures];
+      if (delay === undefined) return null;
+      link.readFailures = failures + 1;
+      link.readAfter = this.clock.monotonic() + delay;
+      return 'waiting';
+    }
   }
 
   private async offer(note: TFile, batch: Batch): Promise<void> {
-    const { state, text } = batch;
+    const { state } = batch;
     const { source, pending } = state;
     const { engine, api, actions, app } = this.host;
+    // Retire every expired link before any I/O, even while people lookups are paused.
+    const now = this.clock.monotonic();
+    for (const [path, link] of pending) {
+      if (link.expires !== undefined && now >= link.expires) pending.delete(path);
+    }
+    if (batch.retryAfter !== undefined && now < batch.retryAfter) return;
+    // A retry that finds only uploading files must allow the next upload notification.
+    delete batch.retryAfter;
     const fresh = (index: Batch) => this.batches.get(note) === index && index.state === state &&
       this.current(note, source) && note.stat.mtime === index.mtime &&
       matchesNoteText(app, engine, note, source.nodeId, index.text);
@@ -307,8 +410,7 @@ export class LinkedFiles {
       if (this.batches.get(note) !== batch) return;
       if (result === 'unresolved') {
         link.expires ??= this.clock.monotonic() + RESOLUTION_WINDOW_MS;
-        if (this.clock.monotonic() >= link.expires) pending.delete(path);
-        else waiting = true;
+        waiting = true;
         continue;
       }
       delete link.expires;
@@ -325,16 +427,23 @@ export class LinkedFiles {
         return;
       }
     }
-    if (!fresh(batch) || (await app.vault.read(note)).replace(/\r\n/g, '\n') !== text || !fresh(batch)) return;
-    const files = [...ready.values()].map(({ item }) => item);
-    const marked = await companionAccess(engine, source, files, async (id) => {
-      if (!fresh(batch)) throw new Error('Akashic account changed');
-      return (await api.people(id)).people;
-    }).catch((error: unknown) => {
+    const verifyText = async () => {
+      const latest = this.batches.get(note);
+      return !!latest && fresh(latest) && matchesSavedText(app, note, latest.text);
+    };
+    const lookup = async () => {
+      if (!fresh(batch) || !await verifyText() || !fresh(batch)) return null;
+      const files = [...ready.values()].map(({ item }) => item);
+      const candidates = await companionAccess(engine, { ...source, verifyText }, files, async (id) => {
+        if (!fresh(batch)) throw new Error('Akashic account changed');
+        return (await api.people(id)).people;
+      });
+      return candidates.length && !await verifyText() ? null : candidates;
+    };
+    const marked = await lookup().catch(() => {
       if (!fresh(batch)) return null;
-      if (error instanceof SyncApiError && !['network', 'unavailable', 'rate_limited'].includes(error.kind)) return [];
-      const delay = LOOKUP_RETRY_MS[batch.failures++];
-      if (delay !== undefined) this.schedule(note, batch, delay);
+      const delay = RETRY_MS[batch.failures++];
+      batch.retryAfter = delay === undefined ? Infinity : this.clock.monotonic() + delay;
       return null;
     });
     if (!marked || !fresh(batch)) return;
@@ -344,7 +453,9 @@ export class LinkedFiles {
     // same links forward, but cannot substitute a different destination for this offer.
     const active = () => {
       const latest = this.batches.get(note);
-      return !!latest && fresh(latest) && items.every((item) => {
+      if (!latest || !fresh(latest) || state.pending.size !== pending.size ||
+        [...pending].some(([path, link]) => state.pending.get(path) !== link)) return false;
+      return items.every((item) => {
         const entry = ready.get(item.nodeId)!;
         const file = this.resolve(source, entry.path);
         if (state.pending.get(entry.path) !== entry.link || !file ||
@@ -364,16 +475,30 @@ export class LinkedFiles {
     if (!items.length) return;
     try {
       const leads = companionLeads(engine, source.rootId);
-      if (!active() || !items.every((item) => item.grantFrom.every((id) => leads.has(id)) &&
-        matchesNode(engine, item, 'file'))) return;
-      const noun = items.every((item) => item.isImage) ? 'images' : 'files';
-      const subject = items.length === 1 ? items[0]!.name : `${items.length} ${noun}`;
+      const unchanged = () => active() && items.every((item) => matchesNode(engine, item, 'file'));
+      if (!unchanged() || !items.every((item) => item.grantFrom.every((id) => leads.has(id)))) return;
       const choice = await this.host.prompt({
-        message: `Share ${subject} with the people who have ${noteBasename(note.name)}?`,
+        message: `Share ${subject(items)} with the people who have ${noteBasename(note.name)}?`,
         actions: [{ id: 'share', label: 'Share' }, { id: 'skip', label: 'Not now' }],
       });
       if (choice === 'share') {
-        if (!active()) return; // A new index owns any surviving subset.
+        if (!unchanged()) {
+          // Re-evaluate surviving files even if only the destination changed.
+          batch.wake = true;
+          return;
+        }
+        // A stalled upload can become eligible without another index event.
+        if (waiting) {
+          for (const [path, link] of pending) {
+            if (link.target?.nodeId && offered.has(link.target.nodeId)) continue;
+            const item = await this.attachment(state, path, link);
+            if (!active()) return;
+            if (item && typeof item === 'object' && !handled.has(item.nodeId)) {
+              batch.wake = true;
+              return;
+            }
+          }
+        }
         await actions.shareCompanions(source.rootId, items, active);
       }
       release(offered);
@@ -393,6 +518,10 @@ export class LinkedFiles {
       throw error;
     }
   }
+}
+
+export async function matchesSavedText(app: App, note: TFile, text: string): Promise<boolean> {
+  return (await app.vault.read(note)).replace(/\r\n/g, '\n') === text;
 }
 
 /** A save can be older than both the shared document and the active editor. */

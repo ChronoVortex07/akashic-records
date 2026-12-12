@@ -1248,7 +1248,7 @@ export class SyncEngine {
     return resolved === null ? null : this.runtime(resolved.rootId)?.nodeIdForPath(resolved.rel) ?? null;
   }
 
-  shareableNodeId(path: string, kind: 'note' | 'file'): string | null {
+  shareableNodeId(path: string, kind: 'note' | 'file' | 'folder'): string | null {
     const resolved = this.index.resolve(path);
     return resolved === null ? null : this.runtime(resolved.rootId)?.shareableNodeId(resolved.rel, kind) ?? null;
   }

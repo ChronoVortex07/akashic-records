@@ -158,6 +158,21 @@ describe('syncEditorExtension', () => {
     view.destroy();
   });
 
+  it('reports explicit local edits before the first binding and during handover, ignoring alignment', async () => {
+    const f = fakeEditorEngine('server');
+    const edit = vi.fn();
+    const view = editorView('disk', Object.assign(f.engine, { unboundEdit: edit }));
+    try {
+      view.dispatch({ changes: { from: 0, insert: '![[a.png]]' }, userEvent: 'input.paste' });
+      await waitFor(() => view.state.doc.toString() === 'server', 'first binding was not installed');
+      (f.engine as { bindingToken: object }).bindingToken = {};
+      f.notify();
+      view.dispatch({ changes: { from: 0, insert: '![[b.png]]' }, userEvent: 'input.paste' });
+      await waitFor(() => f.engine.ingestDisk.mock.calls.length === 2, 'handover did not finish');
+      expect(edit.mock.calls).toEqual([['Note.md', '![[a.png]]disk'], ['Note.md', '![[b.png]]server']]);
+    } finally { view.destroy(); f.awareness.destroy(); }
+  });
+
   it('attaches first and preserves typing while attach and ingest are deferred', async () => {
     const fixture = fakeEditorEngine('hello');
     const attached = deferred<Y.Doc>();

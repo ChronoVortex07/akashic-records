@@ -1,6 +1,7 @@
 import type { EmbedCache, MetadataCache, TFile } from 'obsidian';
 
-import type { Person } from './contract';
+import { SyncApiError } from './api';
+import type { NodeKind, Person } from './contract';
 import type { RootRecord } from './registry';
 
 /** Vault and root-relative paths are snapshots. Neither one can stand in for the node id. */
@@ -19,9 +20,14 @@ export interface CompanionFile extends CompanionNode {
   current(): boolean;
 }
 
+export interface CompanionNote extends CompanionNode {
+  /** A closed editor may have no live document to attest to an unchanged disk revision. */
+  verifyText?: () => Promise<boolean>;
+}
+
 /** A committed file and the note whose people verified the common owner. */
 export interface CompanionCandidate extends CompanionFile {
-  source: CompanionNode;
+  source: CompanionNote;
   /** Every current grantee who can be reached by a companion grant already sees the file. */
   shared: boolean;
   /** Roots whose direct grants the file is missing, starting at the note and walking up its mounts. */
@@ -29,7 +35,7 @@ export interface CompanionCandidate extends CompanionFile {
 }
 
 export interface CompanionSource {
-  list(): Promise<CompanionCandidate[]>;
+  list(isOpen: () => boolean): Promise<CompanionCandidate[]>;
   grant(leadRootId: string, items: readonly CompanionCandidate[]): Promise<void>;
 }
 
@@ -37,7 +43,7 @@ export interface CompanionEngine {
   readonly userId: string;
   rootForPath(path: string): { rootId: string } | null;
   rootRecord(rootId: string): RootRecord | null;
-  shareableNodeId(path: string, kind: 'note' | 'file'): string | null;
+  shareableNodeId(path: string, kind: NodeKind): string | null;
   committedFileId(path: string): string | null;
   committedFileVersion(path: string, nodeId: string): string | null;
 }
@@ -59,15 +65,38 @@ export function companionNote(engine: CompanionEngine, path: string): CompanionN
   return root && nodeId ? { path, rootId: root.rootId, rel: relativePath(root, path), nodeId } : null;
 }
 
-export function matchesNode(engine: CompanionEngine, node: CompanionNode, kind: 'note' | 'file'): boolean {
+/** A folder split leaves the original folder id on the mount. A standalone folder has only a root id. */
+export function shareNodeId(engine: CompanionEngine, root: RootRecord, path: string, kind: NodeKind): string | null {
+  if (kind === 'folder' && root.path === path) {
+    return root.kind === 'folder' ? root.mount?.mountNodeId ?? root.rootId : null;
+  }
+  return kind === 'file' ? engine.committedFileId(path) : engine.shareableNodeId(path, kind);
+}
+
+export function matchesNode(engine: CompanionEngine, node: CompanionNode, kind: NodeKind): boolean {
   const root = sharingRoot(engine, node.path);
   if (!root || root.rootId !== node.rootId || relativePath(root, node.path) !== node.rel) return false;
-  const id = kind === 'note' ? engine.shareableNodeId(node.path, kind) : engine.committedFileId(node.path);
+  const id = shareNodeId(engine, root, node.path, kind);
   return !!id && id === node.nodeId;
 }
 
 export function isAttachment(file: TFile): boolean {
   return !NOTE_EXTENSIONS.has(file.extension.toLowerCase());
+}
+
+/** Show the vault path for every namesake in the selection. */
+export function attachmentLabels(items: readonly CompanionFile[]): string[] {
+  const counts = new Map<string, number>();
+  for (const { name } of items) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return items.map(({ path, name }) => counts.get(name)! > 1 ? path : name);
+}
+
+export function fileRevision(engine: CompanionEngine, path: string, nodeId: string, file?: TFile): () => boolean {
+  const version = engine.committedFileVersion(path, nodeId);
+  const mtime = file?.stat.mtime;
+  const size = file?.stat.size;
+  return () => (!file || file.path === path && file.stat.mtime === mtime && file.stat.size === size) &&
+    version !== null && engine.committedFileVersion(path, nodeId) === version;
 }
 
 export function companionFile(engine: CompanionEngine, file: TFile): CompanionFile | null {
@@ -76,12 +105,9 @@ export function companionFile(engine: CompanionEngine, file: TFile): CompanionFi
   const root = sharingRoot(engine, path);
   const nodeId = root && engine.committedFileId(path);
   if (!root || !nodeId) return null;
-  const version = engine.committedFileVersion(path, nodeId);
-  const { mtime, size } = file.stat;
   return { path, rootId: root.rootId, rel: relativePath(root, path), nodeId, name, kind: 'file',
     isImage: IMAGE_EXTENSIONS.has(file.extension.toLowerCase()),
-    current: () => file.path === path && file.stat.mtime === mtime && file.stat.size === size &&
-      version !== null && engine.committedFileVersion(path, nodeId) === version };
+    current: fileRevision(engine, path, nodeId, file) };
 }
 
 /** The Share dialog captures the exact committed files it will offer, in embed order. */
@@ -91,6 +117,7 @@ export async function embeddedCompanions(
   engine: CompanionEngine,
   peopleOf: PeopleOf,
   noteCurrent: (source: CompanionNode, embed: EmbedCache) => boolean = () => true,
+  verifyText?: () => Promise<boolean>,
 ): Promise<CompanionCandidate[]> {
   const source = companionNote(engine, note.path);
   if (!source) return [];
@@ -100,14 +127,16 @@ export async function embeddedCompanions(
     if (!linkpath) continue;
     const file = cache.getFirstLinkpathDest(linkpath, note.path);
     const item = file && companionFile(engine, file);
-    if (item) found.set(item.nodeId, {
+    if (item && noteCurrent(source, embed)) found.set(item.nodeId, {
       ...item,
       current: () => item.current() && noteCurrent(source, embed) &&
         cache.getFileCache(note)?.embeds?.some(({ link }) => link.split('#')[0] === linkpath) === true &&
         cache.getFirstLinkpathDest(linkpath, note.path) === file,
     });
   }
-  return companionAccess(engine, source, [...found.values()], peopleOf);
+  const candidates = await companionAccess(engine, { ...source, verifyText }, [...found.values()], peopleOf);
+  if (candidates.length && verifyText && !await verifyText()) return [];
+  return candidates.filter((item) => item.current());
 }
 
 /** The recipient's flat folder for one note and the files it embeds. */
@@ -132,10 +161,14 @@ export function companionLeads(engine: CompanionEngine, rootId: string): Set<str
   return leads;
 }
 
+function terminalAccessFailure(error: unknown): boolean {
+  return error instanceof SyncApiError && !['network', 'unavailable', 'rate_limited'].includes(error.kind);
+}
+
 /** Verify ownership even on first invite, when the note may have no direct grantees yet. */
 export async function companionAccess(
   engine: CompanionEngine,
-  source: CompanionNode,
+  source: CompanionNote,
   files: readonly CompanionFile[],
   peopleOf: PeopleOf,
 ): Promise<CompanionCandidate[]> {
@@ -144,7 +177,12 @@ export async function companionAccess(
   const read = async (id: string): Promise<Person[]> => {
     const known = people.get(id);
     if (known) return known;
-    const list = await peopleOf(id);
+    // An inaccessible file root excludes its own files. For the source and its
+    // ancestors an empty list fails the ownership check for the whole selection.
+    const list = await peopleOf(id).catch((error: unknown) => {
+      if (terminalAccessFailure(error)) return [];
+      throw error;
+    });
     const role = list.find((p) => p.userId === engine.userId)?.role;
     const verified = role === 'owner' || role === 'manager' ? list : [];
     people.set(id, verified);

@@ -1,8 +1,8 @@
 import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
-import type { CompanionCandidate, CompanionSource } from '../sync/companions';
-import { SplitBusyError, type ShareInvite, type ShareTarget } from '../sync/rootActions';
+import { attachmentLabels, type CompanionCandidate, type CompanionSource } from '../sync/companions';
+import { PendingAdoptionError, SplitBusyError, type ShareInvite, type ShareTarget } from '../sync/rootActions';
 import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
 import { ownersFirst, roleLabel, withArticle } from './format';
 
@@ -98,10 +98,11 @@ export class ShareModal extends Modal {
   }
 
   /** Loads the people list into `view`; false when the request failed. */
-  private async load(generation: number): Promise<boolean> {
+  private async load(generation: number, keepSelection = false): Promise<boolean> {
     try {
       const view = await this.api.people(this.rootId);
-      const candidates = await this.companions.list().catch(() => []);
+      if (!this.current(generation)) return false;
+      const candidates = keepSelection ? this.candidates : await this.companions.list(() => this.current(generation)).catch(() => []);
       if (this.current(generation)) {
         this.view = view;
         this.candidates = candidates;
@@ -196,7 +197,7 @@ export class ShareModal extends Modal {
         );
         this.rel = '';
         this.email = '';
-      }, 'Invitation sent.');
+      }, 'Invitation sent.', 'invite');
     });
   }
 
@@ -225,13 +226,14 @@ export class ShareModal extends Modal {
       }
       this.renderView(this.view, generation);
     });
-    for (const candidate of offered) {
+    const labels = attachmentLabels(offered);
+    for (const [index, candidate] of offered.entries()) {
       const row = wrap.createEl('label', { cls: 'akashic-share-embeds-file' });
       const box = row.createEl('input');
       box.type = 'checkbox';
       box.checked = !this.excluded.has(candidate.path);
       box.disabled = this.busy;
-      row.createSpan({ text: candidate.name });
+      row.createSpan({ text: labels[index]! });
       box.addEventListener('click', () => {
         if (!this.current(generation) || this.busy || this.view === null) return;
         if (box.checked) this.excluded.delete(candidate.path);
@@ -375,10 +377,11 @@ export class ShareModal extends Modal {
                 this.rootId = await this.splitItem({ ...this.target, rootId: this.rootId, rel: this.rel });
                 this.rel = '';
               }
+              if (!this.current(generation)) return;
               await this.api.setRole(this.rootId, person.userId, role);
             },
             `${person.displayName} is now ${withArticle(role)}.`,
-            true,
+            'people',
           );
         }));
     }
@@ -399,7 +402,7 @@ export class ShareModal extends Modal {
             generation,
             () => this.api.removePerson(this.rootId, person.userId),
             `Removed ${person.displayName}.`,
-            true,
+            'people',
           );
         }))
       .showAtMouseEvent(event);
@@ -431,7 +434,7 @@ export class ShareModal extends Modal {
     generation: number,
     action: () => Promise<unknown>,
     done: string | null,
-    peopleChanged = false,
+    change?: 'people' | 'invite',
   ): Promise<void> {
     if (!this.current(generation) || this.view === null) return;
     if (this.busy) {
@@ -449,11 +452,13 @@ export class ShareModal extends Modal {
         if (!this.current(generation)) return;
         // A busy split has already shown its own notice.
         this.error = error instanceof SplitBusyError ? '' : 'The sharing change could not be saved. Try again.';
-        await this.load(generation);
+        // Placement can precede adoption. A retry must keep the exact selection
+        // until its original node and every ticked attachment can be verified.
+        if (!(error instanceof PendingAdoptionError)) await this.load(generation, change === 'invite');
         return;
       }
       if (!this.current(generation)) return;
-      if (peopleChanged) this.onPeopleChanged(this.rootId, this.context.generation);
+      if (change === 'people') this.onPeopleChanged(this.rootId, this.context.generation);
       const loaded = await this.load(generation);
       if (!this.current(generation)) return;
       this.error = loaded ? '' : 'The change was saved, but the list could not be reloaded. Reopen to see it.';
