@@ -117,7 +117,7 @@ describe('local note uploads', () => {
     expect(await store.noteUploads()).toHaveLength(1);
   });
 
-  it('keeps a disk difference matching a mixed legacy log pending until relay acknowledgement', async () => {
+  async function mixedLegacyNote() {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();
     const vault = new MemoryVault({ 'Note.md': 'hello local' });
@@ -131,7 +131,13 @@ describe('local note uploads', () => {
     mixed.getText('content').insert(5, ' local');
     await store.appendUpdate(NOTE_ID, base);
     await store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(mixed, before));
+    const diskState = Y.encodeStateAsUpdate(mixed);
     mixed.destroy();
+    return { server, store, vault, syncedSha256, diskState };
+  }
+
+  it('keeps a disk difference matching a mixed legacy log pending until relay acknowledgement', async () => {
+    const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
     const gate = deferred<void>();
     let ack!: ReturnType<typeof holdAcks>;
     const { manager, api } = makeManager(server, store, vault, [NOTE_ID], 300, (provider) => {
@@ -159,6 +165,74 @@ describe('local note uploads', () => {
     const next = makeManager(server, store, vault, [NOTE_ID]);
     await next.manager.retryPendingNotes();
     expect(next.api.issuePasses).not.toHaveBeenCalled();
+  });
+
+  it('preserves the submitted identities across a rename during legacy acknowledgement', async () => {
+    const { server, store, vault, diskState } = await mixedLegacyNote();
+    let ack!: ReturnType<typeof holdAcks>;
+    const { manager } = makeManager(server, store, vault, [NOTE_ID], 300, (provider) => {
+      ack = holdAcks(provider);
+    });
+    await waitFor(() => ack?.replies.mock.calls.length === 1, 'missing legacy acknowledgement');
+    const node = (await store.nodes())[0]!;
+    await vault.rename('Note.md', 'Renamed.md');
+    await store.mutate({ putTreeNodes: [{ ...node, name: 'Renamed.md', path: 'Renamed.md', revision: 2 }] });
+    ack.replies.mockRestore();
+    ack.release();
+    await manager.retryPendingNotes();
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello local');
+    expect(await persistedText(store, NOTE_ID)).toBe('hello local');
+    expect(await vault.readText('Renamed.md')).toBe('hello local');
+    expect((await store.nodes())[0]).toMatchObject({
+      path: 'Renamed.md', revision: 2, syncedSha256: await hash('hello local'), diskBaseline: diskState,
+    });
+    expect(manager.pendingNoteIds().size).toBe(0);
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+  });
+
+  it('frees a replay slot on revocation during legacy acknowledgement without a relay reply', async () => {
+    const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
+    const queued = '5'.repeat(32);
+    const others = ['2'.repeat(32), '3'.repeat(32), '4'.repeat(32), queued];
+    for (const id of others) {
+      server.kapi.documents.set(id, encodedText(''));
+      await vault.createTextFile(id + '.md', id);
+      await putNote(store, vault, id, id + '.md');
+      await store.appendUpdate(id, encodedText(id), id);
+    }
+    const held = new Map<string, ReturnType<typeof holdAcks>>();
+    let legacy!: HocuspocusProvider;
+    const { manager, sockets } = makeManager(server, store, vault, [NOTE_ID, ...others], 300, (provider) => {
+      const id = provider.configuration.name;
+      if (id === NOTE_ID) legacy = provider;
+      if (id !== queued) held.set(id, holdAcks(provider));
+    });
+    await waitFor(() => held.size === 4 && [...held.values()].every((ack) => ack.replies.mock.calls.length > 0),
+      'replay slots did not fill');
+    expect(manager.ydoc(queued)).toBeNull();
+    expect(manager.pendingNoteIds().has(queued)).toBe(true);
+    legacy.receiveStateless(JSON.stringify({ type: 'akashic-close', code: 4403, reason: 'access-revoked' }));
+    await waitFor(() => !manager.pendingNoteIds().has(queued), 'revocation did not free a replay slot', 1_000);
+    expect(server.liveText(queued) ?? server.kapi.text(queued)).toBe(queued);
+    expect(hasProviderFor(sockets[0]!, NOTE_ID)).toBe(false);
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(manager.pendingAccessText().get(NOTE_ID)).toBe('hello local');
+    expect((await store.nodes())[0]!.syncedSha256).toBe(syncedSha256);
+  });
+
+  it('releases the closed provider after a failed legacy receipt and retries the receipt', async () => {
+    const { server, store, vault, syncedSha256 } = await mixedLegacyNote();
+    const { manager, sockets } = makeManager(server, store, vault, [NOTE_ID]);
+    vi.spyOn(store, 'mutate').mockRejectedValueOnce(new Error('receipt failed'));
+    await manager.retryPendingNotes();
+    expect(hasProviderFor(sockets[0]!, NOTE_ID)).toBe(false);
+    expect(manager.ydoc(NOTE_ID)).toBeNull();
+    expect(manager.pendingNoteIds().has(NOTE_ID)).toBe(true);
+    expect((await store.nodes())[0]!.syncedSha256).toBe(syncedSha256);
+    await manager.retryPendingNotes();
+    expect(manager.pendingNoteIds().size).toBe(0);
+    expect((await store.nodes())[0]!.syncedSha256).toBe(await hash('hello local'));
+    expect(server.liveText(NOTE_ID) ?? server.kapi.text(NOTE_ID)).toBe('hello local');
   });
 
   it('recovers a pending upload after the first live attachment fails without a detach or reopen', async () => {

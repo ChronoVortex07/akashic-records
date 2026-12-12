@@ -776,10 +776,7 @@ export class DocManager implements DocHooks {
       const fileText = snapshot === undefined ? text : await this.readFileOrNull(currentNode.path);
       if (await this.preserveViewerText(state, currentNode, text)) return;
       if (!state.needsServerDiskBaseline
-        && await this.acknowledgeMatchingDisk(state, currentNode, text, hash, fileText, previousBaseline)) {
-        this.clearDiskChange(nodeId);
-        return;
-      }
+        && await this.acknowledgeMatchingDisk(state, currentNode, text, hash, fileText, previousBaseline)) return;
       state.work.disk = { text, snapshot: snapshot !== undefined };
       this.onStatusChange();
       const ingest = async () => {
@@ -842,38 +839,44 @@ export class DocManager implements DocHooks {
       if (sequence !== state.nextUpdateSequence) continue;
       if (state.document.getText(TEXT_KEY).toJSON() !== text) return false;
       const diskState = Y.encodeStateAsUpdate(state.document);
-      // A legacy cache can contain unsent edits with exactly these Yjs identities.
-      // Resend them once, retaining the old disk receipt until the relay replies.
+      const recordReceipt = async () => {
+        const stats = await this.adapter.stat(node.path);
+        const latest = await this.note(node.id);
+        if (stats === null || latest === null || !sameNode(node, latest)) return false;
+        const fileBehind = await this.nextFileBehind(state, latest, text, fileText, previousBaseline);
+        await this.store.mutate({
+          putNodes: [{
+            ...latest,
+            syncedSha256: hash,
+            mtime: stats.mtime,
+            size: stats.size,
+            diskBaseline: diskState,
+            noteUploadsTracked: state.work.exchange ? latest.noteUploadsTracked : true,
+            handoverBaseline: undefined,
+            fileBehind,
+          }],
+        });
+        this.resetDiskDocument(state, diskState);
+        state.needsServerDiskBaseline = false;
+        this.clearDiskChange(node.id);
+        return true;
+      };
       const legacy = state.work.exchange && !node.noteUploadsTracked && !!state.work.disk;
-      if (legacy) {
-        this.setStatus(state, 'connecting');
-        await this.connect(state);
-        await this.waitUntilSettled(state);
-        this.ensureTransport(state);
-        if (state.work.exchange || state.work.revoked) throw new Error('Legacy document exchange did not complete');
-      }
-      const stats = await this.adapter.stat(node.path);
-      const latest = await this.note(node.id);
-      if (stats === null || latest === null || !sameNode(node, latest)) return false;
-      const fileBehind = await this.nextFileBehind(state, latest, text, fileText, previousBaseline);
-      await this.store.mutate({
-        putNodes: [{
-          ...latest,
-          syncedSha256: hash,
-          mtime: stats.mtime,
-          size: stats.size,
-          diskBaseline: diskState,
-          noteUploadsTracked: state.work.exchange ? latest.noteUploadsTracked : true,
-          handoverBaseline: undefined,
-          fileBehind,
-        }],
+      if (!legacy) return recordReceipt();
+
+      // Already inside the lifecycle queue. Use the same cancellable one-shot
+      // as runOnce, deferring the disk receipt until the legacy cache settles.
+      await this.finishOnce(state, {
+        acknowledgeDisk: async () => {
+          if (state.work.exchange || state.work.revoked) throw new Error('Legacy document exchange did not complete');
+          const recorded = await recordReceipt();
+          if (recorded && state.nextUpdateSequence === sequence) return;
+          // Write-back resolves the current path by id. Diff any newer file
+          // text against the identities we sent, even if a remote edit arrived.
+          if (!recorded) this.resetDiskDocument(state, diskState);
+          await this.performWriteBack(state);
+        },
       });
-      this.resetDiskDocument(state, diskState);
-      state.needsServerDiskBaseline = false;
-      if (legacy) {
-        if (state.nextUpdateSequence !== sequence) await this.performWriteBack(state);
-        if (!state.work.live) await this.releaseState(state);
-      }
       return true;
     }
     return false;
@@ -881,7 +884,7 @@ export class DocManager implements DocHooks {
 
   private async runOnce(state: ManagedDoc, waitForSettlement: boolean, writeBack = true): Promise<void> {
     if (state.once === null) {
-      const once = this.enqueueLifecycle(state, () => this.finishOnce(state, waitForSettlement, writeBack));
+      const once = this.enqueueLifecycle(state, () => this.finishOnce(state, { waitForSettlement, writeBack }));
       state.once = once;
       void once.then(
         () => { if (state.once === once) state.once = null; },
@@ -891,7 +894,10 @@ export class DocManager implements DocHooks {
     await state.once;
   }
 
-  private async finishOnce(state: ManagedDoc, waitForSettlement: boolean, writeBack: boolean): Promise<void> {
+  private async finishOnce(
+    state: ManagedDoc,
+    options: { waitForSettlement: boolean; writeBack: boolean } | { acknowledgeDisk: () => Promise<void> },
+  ): Promise<void> {
     state.onceActive = true;
     let complete = false;
     try {
@@ -900,11 +906,13 @@ export class DocManager implements DocHooks {
       await this.connect(state);
       if (this.isRevoked(state.nodeId)) return;
       await this.awaitDurable(state);
+      const writeBack = 'writeBack' in options && options.writeBack;
       if (writeBack) await this.alignDiskBaseline(state);
       this.setStatus(state, state.work.live ? 'live' : 'once');
-      if (waitForSettlement) await this.waitUntilSettled(state);
+      if ('acknowledgeDisk' in options || options.waitForSettlement) await this.waitUntilSettled(state);
       if (this.disposed || this.networkPaused || state.work.retired) return;
-      if (writeBack) await this.performWriteBack(state);
+      if ('acknowledgeDisk' in options) await options.acknowledgeDisk();
+      else if (writeBack) await this.performWriteBack(state);
       complete = true;
     } finally {
       state.onceActive = false;
