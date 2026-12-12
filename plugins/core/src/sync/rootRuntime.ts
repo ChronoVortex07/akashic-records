@@ -1202,6 +1202,16 @@ export class RootRuntime {
         if (storageInFlight !== null) storageInvalidatedPending = true;
         else void refreshStorage();
       };
+      const refreshAccountAfterQuotaRefusal = (error: unknown): void => {
+        if (!(error instanceof SyncApiError) || error.kind !== 'quota_exceeded') return;
+        if (storageStopped || generation !== this.generation) return;
+        // Refresh only the panel. Applying partial free space to FileManager could
+        // immediately retry an upload that still does not fit.
+        void this.storageReader.refresh().then(() => {
+          if (storageStopped || generation !== this.generation) return;
+          for (const listener of this.listeners) listener();
+        }).catch(() => undefined);
+      };
       const filesApi: FilesApi = {
         storage: async () => {
           const info = await this.storageReader.refresh();
@@ -1214,7 +1224,7 @@ export class RootRuntime {
             if (result.status === 'committed') refreshStorageAfterCommit();
             return result;
           } catch (error: unknown) {
-            if (error instanceof SyncApiError && error.kind === 'quota_exceeded') this.storageReader.invalidate();
+            refreshAccountAfterQuotaRefusal(error);
             throw error;
           }
         },
@@ -1227,7 +1237,7 @@ export class RootRuntime {
             refreshStorageAfterCommit();
             return result;
           } catch (error: unknown) {
-            if (error instanceof SyncApiError && error.kind === 'quota_exceeded') this.storageReader.invalidate();
+            refreshAccountAfterQuotaRefusal(error);
             throw error;
           }
         },

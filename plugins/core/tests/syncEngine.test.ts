@@ -2304,7 +2304,7 @@ describe('SyncEngine lifecycle', () => {
     await fixture.start(binding(fixture.server));
     await waitFor(() => fixture.engine.getStatus().files.quotaBlocked !== null,
       'attachment was not quota blocked');
-    expect(storage).toHaveBeenCalledOnce();
+    expect(storage).toHaveBeenCalledTimes(2);
 
     const runtime = runtimeOf(fixture.engine);
     const refreshStorage = (runtime as unknown as {
@@ -2312,7 +2312,7 @@ describe('SyncEngine lifecycle', () => {
     }).refreshCurrentStorage;
     if (refreshStorage === null) throw new Error('storage reader was not started');
     const inFlight = refreshStorage();
-    await waitFor(() => storage.mock.calls.length === 2, 'pre-restore storage request did not start');
+    expect(storage).toHaveBeenCalledTimes(2); // Joins the refresh triggered by the refusal.
     usedBytes = 0;
     const readerRefresh = vi.spyOn((runtime as unknown as {
       storageReader: { refresh(): Promise<Awaited<ReturnType<SyncEngineApi['storage']>>> };

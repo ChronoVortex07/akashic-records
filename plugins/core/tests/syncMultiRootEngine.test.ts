@@ -10,7 +10,7 @@ import type { CapabilitiesV2 } from '../src/client/contract';
 import { AccountSync } from '../src/sync/accountSync';
 import * as adoption from '../src/sync/adoption';
 import { SyncApiError } from '../src/sync/api';
-import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
+import type { FeedPage, NodeView, StorageInfo, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import { DocManager } from '../src/sync/docs';
 import { FileManager, type FileManagerDeps, type FileManagerStartState } from '../src/sync/files';
@@ -2131,32 +2131,37 @@ describe('SyncEngine multi-root core', () => {
     expect(storage).toHaveBeenCalledTimes(2);
   });
 
-  it('reads fresh storage explicitly after a quota refusal', async () => {
+  it.each(['startUpload', 'commitUpload'] as const)('refreshes account storage after a quota refusal from %s', async (method) => {
     const fixture = await twoRootFixture();
     const storage = vi.spyOn(fixture.api, 'storage');
     await fixture.engine.startAll();
     await fixture.engine.rootsSettled();
     expect(storage).toHaveBeenCalledOnce();
+    expect(fixture.engine.status().accountStorage?.usedBytes).toBe(0);
 
-    fixture.api.startUpload = vi.fn(async () => {
-      throw new SyncApiError('quota_exceeded', 'full', {
-        usedBytes: 1_000_000_000,
-        quotaBytes: 1_000_000_000,
-        owner: 'you',
-      });
-    });
+    const refresh = deferred<StorageInfo>();
+    storage.mockReturnValueOnce(refresh.promise);
+    const full = { usedBytes: 1_000_000_000, quotaBytes: 1_000_000_000 };
+    const refusal = new SyncApiError('quota_exceeded', 'full', { ...full, owner: 'you' });
+    vi.mocked(fixture.api[method]).mockRejectedValue(refusal);
     const manager = (fixture.engine.runtime(ROOT_A) as unknown as { files: FileManager }).files;
     const filesApi = (manager as unknown as { deps: FileManagerDeps }).deps.api;
-    await expect(filesApi.startUpload(ROOT_A, {
+    const upload = method === 'commitUpload' ? filesApi.commitUpload(UPLOAD_A) : filesApi.startUpload(ROOT_A, {
       intent_id: '8'.repeat(32),
       node_id: FILE_A,
       sha256: '7'.repeat(64),
       size: 1,
       base_version_id: null,
-    })).rejects.toMatchObject({ kind: 'quota_exceeded' });
+    });
+    await expect(upload).rejects.toBe(refusal);
 
-    await manager.refreshStorage();
-
+    const reported = vi.fn();
+    fixture.engine.subscribe(() => reported(fixture.engine.status().accountStorage));
+    refresh.resolve({ used_bytes: full.usedBytes, quota_bytes: full.quotaBytes,
+      max_file_bytes: 268_435_456, piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 });
+    await tick();
+    expect(fixture.engine.status().accountStorage).toEqual(full);
+    expect(reported).toHaveBeenCalledWith(full);
     expect(storage).toHaveBeenCalledTimes(2);
   });
 
