@@ -28,6 +28,11 @@ export class PlacedRootAdapter implements VaultAdapter {
     return root.kind === 'folder' && root.path === '' ? this.adapter.configDir : '';
   }
 
+  fileRevision(path: string): number | null {
+    const vaultPath = this.visibleVaultPath(path);
+    return vaultPath === null ? null : this.adapter.fileRevision(vaultPath);
+  }
+
   async list(): Promise<LocalEntry[]> {
     return this.readPlacement(() => this.listNow(), () => true);
   }

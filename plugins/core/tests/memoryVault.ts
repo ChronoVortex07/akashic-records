@@ -33,6 +33,13 @@ export class MemoryVault implements VaultAdapter {
   private readonly hiddenEntries = new Map<string, StoredEntry>();
   private readonly listeners = new Set<(change: LocalChange) => void>();
   private nextMtime = 1;
+  private readonly revisions = new Map<string, number>();
+
+  fileRevision(path: string): number { return this.revisions.get(path) ?? 0; }
+
+  private changed(path: string): void {
+    this.revisions.set(path, this.fileRevision(path) + 1);
+  }
 
   constructor(
     initialFiles: Readonly<Record<string, string>> = {},
@@ -112,6 +119,7 @@ export class MemoryVault implements VaultAdapter {
   }
 
   async writeText(path: string, text: string): Promise<void> {
+    this.changed(path);
     this.calls.push({ method: 'writeText', path, text });
     const existing = this.entries.get(path);
     if (existing?.kind === 'folder') throw new Error(`Expected a file at vault path: ${path}`);
@@ -180,6 +188,7 @@ export class MemoryVault implements VaultAdapter {
   }
 
   async processText(path: string, fn: (current: string) => string): Promise<void> {
+    this.changed(path);
     this.calls.push({ method: 'processText', path });
     const existing = this.entries.get(path);
     if (existing?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
@@ -222,6 +231,8 @@ export class MemoryVault implements VaultAdapter {
     for (const [path] of moved) this.entries.delete(path);
     for (const [oldPath, entry] of moved) {
       const path = `${to}${oldPath.slice(from.length)}`;
+      this.changed(oldPath);
+      this.changed(path);
       this.entries.set(path, {
         ...entry,
         path,
@@ -247,6 +258,7 @@ export class MemoryVault implements VaultAdapter {
   }
 
   async trash(path: string): Promise<void> {
+    this.changed(path);
     this.calls.push({ method: 'trash', path });
     if (!this.entries.has(path)) throw new Error(`Vault path does not exist: ${path}`);
     for (const candidate of [...this.entries.keys()]) {
@@ -267,6 +279,8 @@ export class MemoryVault implements VaultAdapter {
   }
 
   emit(change: LocalChange): void {
+    this.changed(change.path);
+    if (change.type === 'rename') this.changed(change.oldPath);
     for (const listener of [...this.listeners]) listener(change);
   }
 

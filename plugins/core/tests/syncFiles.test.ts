@@ -2751,6 +2751,49 @@ describe('FileManager', () => {
     expect(f.notices).toEqual([{ kind: 'replaced', path: 'asset.bin', deviceName: 'iPad' }]);
   });
 
+  it('rejects an observed same-stat change while reading the sharing snapshot', async () => {
+    const f = await fixture({ local: 'private', remote: 'private' });
+    await f.baseline('private');
+    await f.manager.start();
+    const stat = await f.vault.stat('asset.bin');
+    vi.spyOn(f.vault, 'stat').mockResolvedValue(stat);
+    const read = f.vault.readBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'readBinary').mockImplementationOnce(async (path) => {
+      const old = await read(path);
+      await f.vault.writeBinary(path, bytes('partial'));
+      return old;
+    });
+    expect(await f.manager.contentCommitted(FILE)).toBe(false);
+  });
+
+  it.each(['read', 'hash'])('does no further vault work after disposal during a sharing %s', async (stage) => {
+    const f = await fixture({ local: 'private', remote: 'private' });
+    await f.baseline('private');
+    await f.manager.start();
+    const stat = vi.spyOn(f.vault, 'stat');
+    const paused = deferred<void>();
+    const pending = deferred<void>();
+    const wait = async () => { paused.resolve(); await pending.promise; };
+    if (stage === 'read') {
+      const read = f.vault.readBinary.bind(f.vault);
+      vi.spyOn(f.vault, 'readBinary').mockImplementationOnce(async (path) => {
+        const data = await read(path);
+        await wait();
+        return data;
+      });
+    } else {
+      const hash = hashing.sha256Bytes;
+      vi.spyOn(hashing, 'sha256Bytes').mockImplementationOnce(async (data) => { await wait(); return hash(data); });
+    }
+    const check = f.manager.contentCommitted(FILE);
+    await paused.promise;
+    f.manager.dispose();
+    stat.mockClear();
+    pending.resolve();
+    expect(await check).toBe(false);
+    expect(stat).not.toHaveBeenCalled();
+  });
+
   it('requires the current attachment bytes and a completed replacement upload before sharing', async () => {
     const f = await fixture({ local: 'private', remote: 'private' });
     await f.baseline('private');

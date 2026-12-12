@@ -1253,6 +1253,10 @@ export class SyncEngine {
     return resolved === null ? null : this.runtime(resolved.rootId)?.shareableNodeId(resolved.rel, kind) ?? null;
   }
 
+  fileRevision(path: string): number | null {
+    return this.adapter.fileRevision(path);
+  }
+
   committedFileId(path: string): string | null {
     const resolved = this.index.resolve(path);
     return resolved === null ? null : this.runtime(resolved.rootId)?.committedFileId(resolved.rel) ?? null;

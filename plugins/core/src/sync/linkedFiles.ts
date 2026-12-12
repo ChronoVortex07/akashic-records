@@ -6,7 +6,7 @@ import { TEXT_KEY } from '@akashic-records/sync-shared';
 import { defaultClock } from '../client/connection';
 import type { SyncApi } from './api';
 import {
-  attachmentLabels, companionAccess, companionFile, companionLeads, companionNote, isAttachment, matchesNode, noteBasename, sharingRoot,
+  companionAccess, companionFile, companionLeads, companionNote, isAttachment, matchesNode, noteBasename, sharingRoot,
   type CompanionFile, type CompanionNode,
 } from './companions';
 import type { SyncEngine } from './engine';
@@ -31,6 +31,7 @@ interface Destination {
 
 interface Link {
   target: Destination | null;
+  checked?: { item: CompanionFile; committed: boolean };
   expires?: number;
   readFailures?: number;
   readAfter?: number;
@@ -44,19 +45,20 @@ interface Note {
   paths: Set<string>;
   pending: Map<string, Link>;
   pins: Map<string, Destination | null>;
+  paused?: Batch;
 }
 
 interface UnboundEdit {
   nodeId?: string;
   baseline: ReadonlySet<string> | undefined;
   text: string;
-  indexed?: { links: ReadonlySet<string>; mtime: number };
+  indexed?: { links: ReadonlySet<string>; revision: number };
 }
 
 interface Batch {
   state: Note;
   text: string;
-  mtime: number;
+  revision: number;
   failures: number;
   retryAfter?: number;
   batchUntil?: number;
@@ -70,7 +72,7 @@ const MAX_BATCH_WAIT_MS = 5_000;
 const RESOLUTION_WINDOW_MS = 30_000;
 
 function subject(files: readonly CompanionFile[]): string {
-  const names = attachmentLabels(files);
+  const names = files.map((file) => file.path);
   if (names.length <= 2) return names.join(' and ');
   return names.slice(0, -1).join(', ') + ', and ' + names.at(-1)!;
 }
@@ -91,6 +93,7 @@ export class LinkedFiles {
   private readonly unbound = new WeakMap<TFile, UnboundEdit>();
   private readonly handled = new Map<string, Set<string>>();
   private readonly batches = new Map<TFile, Batch>();
+  private readonly readRetries = new Map<TFile, unknown>();
   private queue = Promise.resolve();
   private stopped = false;
 
@@ -131,7 +134,7 @@ export class LinkedFiles {
     const text = doc.getText(TEXT_KEY);
     const resume = () => {
       const edit = this.unbound.get(note);
-      if (edit?.indexed && edit.indexed.mtime === note.stat.mtime && text.toJSON() === edit.text) {
+      if (edit?.indexed && edit.indexed.revision === this.host.engine.fileRevision(note.path) && text.toJSON() === edit.text) {
         this.changed(note, edit.text, edit.indexed.links);
       }
     };
@@ -139,12 +142,23 @@ export class LinkedFiles {
     resume();
     text.observe((event, transaction) => {
       if (this.stopped) return;
+      const batch = this.batches.get(note);
+      if (batch) batch.state.paused = batch;
       this.cancel(note);
       // Only a fresh index closes the edit window. A peer cannot supply our local binding.
       const origin: unknown = transaction.origin;
       const editor = origin instanceof YSyncConfig || origin instanceof Y.UndoManager &&
         [...origin.trackedOrigins].some((binding) => binding instanceof YSyncConfig && binding.ytext === text);
       const state = stateForEdit(transaction.local && editor);
+      // Undo can restore the indexed document without another save or changed event.
+      if (state?.paused && state.paused.revision === this.host.engine.fileRevision(note.path) &&
+        text.toJSON() === state.paused.text) {
+        this.schedule(note, { ...state.paused, running: false, wake: false });
+        delete state.paused;
+        state.edited = false;
+        state.pins.clear();
+        return;
+      }
       if (!state || !transaction.local || !editor) {
         resume();
         return;
@@ -171,6 +185,9 @@ export class LinkedFiles {
 
   private state(note: TFile, source: CompanionNode): Note | null {
     const state = this.notes.get(note);
+    // A rename preserves the TFile and node. Resolve future links relative to the new source.
+    if (state?.source.nodeId === source.nodeId && state.source.rootId === source.rootId &&
+      state.source.path !== source.path) state.source = source;
     const edit = this.unbound.get(note);
     if (edit && (edit.nodeId === undefined || edit.nodeId === source.nodeId)) {
       edit.nodeId = source.nodeId;
@@ -202,26 +219,46 @@ export class LinkedFiles {
 
   changed(note: TFile, data: string, links: ReadonlySet<string>): void {
     if (this.stopped || note.extension.toLowerCase() !== 'md') return;
+    this.clearReadRetry(note);
     const text = data.replace(/\r\n/g, '\n');
-    const mtime = note.stat.mtime;
+    const revision = this.host.engine.fileRevision(note.path);
+    if (revision === null) return;
     const edit = this.unbound.get(note);
-    if (edit?.text === text) edit.indexed = { links, mtime };
+    if (edit?.text === text) edit.indexed = { links, revision };
     const source = companionNote(this.host.engine, note.path);
     if (!source || !this.host.current(source.rootId)) return;
     const doc = this.host.engine.ydoc(source.nodeId);
     if (doc) {
-      if (matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, links, text, mtime);
+      if (matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, links, text, revision);
       return;
     }
-    // No live document. Read the file itself, since an older metadata event
-    // can arrive with the TFile's already-updated mtime.
-    void this.host.app.vault.read(note).then((disk) => {
-      if (data === disk && note.stat.mtime === mtime && this.current(note, source) &&
-        matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) this.evaluate(note, source, links, text, mtime);
-    }).catch(() => undefined);
+    // An older index can arrive after a new save. Retry transient reads only
+    // while this exact index, source node and account are still current.
+    const current = () => this.current(note, source) && this.host.engine.fileRevision(note.path) === revision &&
+      this.host.baseline(note) === links;
+    const read = (attempt: number) => {
+      this.readRetries.delete(note);
+      if (!current()) return;
+      void this.host.app.vault.read(note).then((disk) => {
+        if (data === disk && current() && matchesNoteText(this.host.app, this.host.engine, note, source.nodeId, text)) {
+          this.evaluate(note, source, links, text, revision);
+        }
+      }, () => {
+        const delay = RETRY_MS[attempt];
+        if (delay !== undefined && current()) {
+          this.readRetries.set(note, this.clock.setTimeout(() => read(attempt + 1), delay));
+        }
+      });
+    };
+    read(0);
   }
 
-  private evaluate(note: TFile, source: CompanionNode, links: ReadonlySet<string>, text: string, mtime: number): void {
+  private clearReadRetry(note: TFile): void {
+    if (this.readRetries.has(note)) this.clock.clearTimeout(this.readRetries.get(note));
+    this.readRetries.delete(note);
+  }
+
+  private evaluate(note: TFile, source: CompanionNode, links: ReadonlySet<string>, text: string, revision: number): void {
     const state = this.state(note, source);
     if (!state) {
       this.seed(note, source, links);
@@ -231,19 +268,25 @@ export class LinkedFiles {
     const paths = linkpaths(links);
     const last = new Set<string>();
     const pending = new Map<string, Link>();
-    const byId = new Map([...state.pending.values()].map((link) => [link.target?.nodeId, link]));
+    const byFile = new Map<TFile | string, Link>();
+    for (const link of state.pending.values()) {
+      if (!link.target) continue;
+      const { file, path, nodeId } = link.target;
+      byFile.set(file, link);
+      // A rewritten link may precede both link resolution and tree publication.
+      // Names only carry a pin forward. attachment() requires the same object and node.
+      if (nodeId && file.path !== path) {
+        byFile.set(file.path, link);
+        byFile.set(file.name, link);
+      }
+    }
     for (const path of paths) {
       const target = this.pin(source, path);
       const id = target?.nodeId;
       if (id) last.add(id);
-      const existing = state.pending.get(path) ?? (id && byId.get(id));
+      const existing = state.pending.get(path) ?? byFile.get(target?.file ?? path);
       if (existing) {
-        const old = existing.target;
-        // Obsidian rewrites links on rename. Only follow the same vault object,
-        // tracked node and placement. A fresh snapshot invalidates an open prompt.
-        if (target && id && old?.nodeId === id && old.file === target.file &&
-          old.rootId === target.rootId && old.path !== target.path) pending.set(path, { ...existing, target });
-        else pending.set(path, existing);
+        pending.set(path, existing);
         continue;
       }
       // A previously indexed link changing its resolution isn't a new embed.
@@ -251,6 +294,7 @@ export class LinkedFiles {
       pending.set(path, { target: state.pins.get(path) ?? target });
     }
     state.edited = false;
+    delete state.paused;
     state.pins.clear();
     state.paths = paths;
     state.last = last;
@@ -259,13 +303,16 @@ export class LinkedFiles {
     // until ingestion can resume the offer against the live document.
     if (!pending.size || this.host.engine.ydoc(source.nodeId)) this.unbound.delete(note);
     this.cancel(note);
-    if (pending.size) this.schedule(note, { state, text, mtime, timer: null, failures: 0, batchUntil: previous?.batchUntil });
+    if (pending.size) this.schedule(note, { state, text, revision, timer: null, failures: 0, batchUntil: previous?.batchUntil });
   }
 
   /** Upload, link resolution and metadata can finish in any order. */
-  retry(): void {
+  retry(path?: string): void {
     for (const [note, batch] of this.batches) {
       if (batch.retryAfter !== undefined) continue;
+      if (![...batch.state.pending.values()].some(({ target, checked }) =>
+        (path === undefined || target?.path === path || target?.file.path === path) &&
+        (!checked || !checked.item.current()))) continue;
       if (batch.running) batch.wake = true;
       else if (batch.batchUntil !== undefined || batch.timer === null ||
         [...batch.state.pending.values()].some((link) => link.expires !== undefined || link.readAfter !== undefined)) {
@@ -285,10 +332,12 @@ export class LinkedFiles {
 
   stop(): void {
     this.stopped = true;
+    for (const note of this.readRetries.keys()) this.clearReadRetry(note);
     for (const note of this.batches.keys()) this.cancel(note);
   }
 
   private cancel(note: TFile): void {
+    this.clearReadRetry(note);
     const batch = this.batches.get(note);
     if (batch) this.clock.clearTimeout(batch.timer);
     this.batches.delete(note);
@@ -354,9 +403,17 @@ export class LinkedFiles {
     delete link.readAfter;
     const { engine } = this.host;
     const file = this.resolve(state.source, path);
-    if (!file) return link.target ? null : 'unresolved';
+    if (!file) return link.target && link.target.file.path === link.target.path ? null : 'unresolved';
     const target = link.target ??= this.pin(state.source, path);
-    if (!target || file !== target.file || file.path !== target.path) return null;
+    if (!target || file !== target.file) return null;
+    if (file.path !== target.path) {
+      // The vault object moves before the tree publishes its new path.
+      if (!target.nodeId || sharingRoot(engine, file.path)?.rootId !== target.rootId) return null;
+      const moved = engine.shareableNodeId(file.path, 'file');
+      if (!moved) return 'unresolved';
+      if (moved !== target.nodeId) return null;
+      target.path = file.path;
+    }
     const root = sharingRoot(engine, target.path);
     if (!root) return link.splitRootId ? 'waiting' : null;
     if (root.rootId !== target.rootId &&
@@ -370,13 +427,21 @@ export class LinkedFiles {
     if (!target.nodeId) return 'unresolved';
     delete link.expires;
     state.last.add(target.nodeId);
+    // Discovery hashes each stable pair of local and committed revisions once.
+    // A transfer without a committed version waits without reading any bytes.
+    if (link.checked?.item.rootId === root.rootId && link.checked.item.current()) {
+      return link.checked.committed ? link.checked.item : 'waiting';
+    }
+    delete link.checked;
     const item = companionFile(engine, file);
     if (!item) return 'waiting';
     if (item.nodeId !== target.nodeId) return null;
     try {
       const committed = await engine.fileContentCommitted(item.path, item.nodeId);
       delete link.readFailures;
-      return committed && item.current() ? item : 'waiting';
+      if (!item.current()) return 'waiting';
+      link.checked = { item, committed };
+      return committed ? item : 'waiting';
     } catch {
       const failures = link.readFailures ?? 0;
       const delay = RETRY_MS[failures];
@@ -400,7 +465,7 @@ export class LinkedFiles {
     // A retry that finds only uploading files must allow the next upload notification.
     delete batch.retryAfter;
     const fresh = (index: Batch) => this.batches.get(note) === index && index.state === state &&
-      this.current(note, source) && note.stat.mtime === index.mtime &&
+      this.current(note, source) && engine.fileRevision(note.path) === index.revision &&
       matchesNoteText(app, engine, note, source.nodeId, index.text);
     const handled = this.handled.get(source.nodeId) ?? new Set<string>();
     const ready = new Map<string, { item: CompanionFile; link: Link; path: string }>();
@@ -499,7 +564,8 @@ export class LinkedFiles {
             }
           }
         }
-        await actions.shareCompanions(source.rootId, items, active);
+        const revision = engine.fileRevision(note.path);
+        await actions.shareCompanions(source.rootId, items, () => engine.fileRevision(note.path) === revision && active());
       }
       release(offered);
       if (choice !== 'share' && choice !== 'skip') return;
@@ -508,8 +574,10 @@ export class LinkedFiles {
     } catch (error) {
       if (error instanceof UncommittedFileError) {
         for (const item of items) {
+          const link = ready.get(item.nodeId)!.link;
+          delete link.checked;
           const split = actions.companionSplit(item);
-          if (split) ready.get(item.nodeId)!.link.splitRootId = split;
+          if (split) link.splitRootId = split;
         }
         if (this.batches.get(note) === batch) this.schedule(note, batch);
         return;

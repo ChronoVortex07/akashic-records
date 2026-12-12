@@ -17,6 +17,8 @@ export type LocalChange =
 /** The only vault surface used by the sync engine. */
 export interface VaultAdapter {
   readonly configDir: string;
+  /** Synchronous, local to this vault. A write in progress has no stable revision. */
+  fileRevision(path: string): number | null;
   list(): Promise<LocalEntry[]>;
   /** Read-only exact-path access, including entries hidden from Obsidian's loaded-file index. */
   pathExists(path: string): Promise<boolean>;

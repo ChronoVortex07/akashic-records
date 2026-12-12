@@ -1982,6 +1982,7 @@ class RoutedRootAdapter implements VaultAdapter {
   constructor(private readonly delegate: VaultAdapter) {}
 
   get configDir(): string { return this.delegate.configDir; }
+  fileRevision(path: string): number | null { return this.delegate.fileRevision(path); }
   list(): Promise<LocalEntry[]> { return this.delegate.list(); }
   pathExists(path: string): Promise<boolean> { return this.delegate.pathExists(path); }
   listPath(path: string): Promise<LocalDirectoryListing> { return this.delegate.listPath(path); }

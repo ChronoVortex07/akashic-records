@@ -54,6 +54,7 @@ function fakeEngine(records: RootRecord[]): CompanionEngine {
     userId: ME,
     shareableNodeId: (path) => `node:${path}`,
     committedFileId: (path) => `node:${path}`,
+    fileRevision: () => 0,
     committedFileVersion: () => 'version',
     rootForPath: (path) => { const record = held(path); return record === null ? null : { rootId: record.rootId }; },
     rootRecord: (rootId) => records.find((record) => record.rootId === rootId) ?? null,

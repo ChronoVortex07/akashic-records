@@ -22,18 +22,17 @@ import { SyncApi, SyncApiError } from './sync/api';
 import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
 import {
-  embeddedCompanions, noteBasename, type CompanionSource,
+  captureFileRevision, embeddedCompanions, noteBasename, type CompanionSource,
 } from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
 import type { Invitation, ShareRole, VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
-import { EmbedIndexes } from './sync/embedIndexes';
+import { EmbedIndexes, verifiedLinks } from './sync/embedIndexes';
 import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
 import { resolvePlaceholdersBeforeUnbind } from './sync/files';
 import { SyncEngine, type EngineStatus, type OpenNotesSource, type SyncStatus } from './sync/engine';
-import { sha256Bytes } from './sync/hash';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
 import { InvitationActions } from './sync/invitationActions';
@@ -160,6 +159,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   private activeShareModal: ShareModal | null = null;
   private activeShareRootId: string | null = null;
   private linkedFiles: LinkedFiles | null = null;
+  private readonly vaultAdapter = new ObsidianVaultAdapter(this.app);
   private readonly embedIndexes = new EmbedIndexes(this.app);
   private bindingInFlight = false;
   private syncBinding: Binding | null = null;
@@ -196,9 +196,18 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   override async onload(): Promise<void> {
     const { vault, metadataCache } = this.app;
-    this.registerEvent(vault.on('modify', (file) => this.embedIndexes.touch(file)));
-    this.registerEvent(vault.on('rename', (file) => this.embedIndexes.touch(file)));
-    this.registerEvent(vault.on('create', (file) => this.embedIndexes.touch(file, true)));
+    const changed = (path: string) => {
+      this.vaultAdapter.changed(path);
+      this.linkedFiles?.retry(path);
+    };
+    this.registerEvent(vault.on('modify', (file) => { changed(file.path); this.embedIndexes.touch(file); }));
+    this.registerEvent(vault.on('delete', (file) => { changed(file.path); this.embedIndexes.touch(file); }));
+    this.registerEvent(vault.on('create', (file) => { changed(file.path); this.embedIndexes.touch(file, true); }));
+    this.registerEvent(vault.on('rename', (file, oldPath) => {
+      changed(oldPath);
+      changed(file.path);
+      this.embedIndexes.rename(file, oldPath);
+    }));
     this.registerEvent(metadataCache.on('changed', (file, data, cache) => {
       const links = this.embedIndexes.changed(file, data, cache);
       this.linkedFiles?.changed(file, data, links);
@@ -225,9 +234,8 @@ export default class AkashicRecordsPlugin extends Plugin {
       return;
     }
     try {
-      const adapter = new ObsidianVaultAdapter(this.app);
       await migrateLegacyBinding(syncRegistry, syncStore, installId,
-        (path, contents) => adapter.writeText(path, contents));
+        (path, contents) => this.vaultAdapter.writeText(path, contents));
     } catch (error) {
       syncRegistry.close();
       this.dropSyncStore(syncStore);
@@ -715,28 +723,38 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (engine === null || primary?.kind !== 'note') return none;
     const { path } = primary;
     return {
-      list: async (isOpen) => {
+      list: async (isOpen, selected = []) => {
         const current = () => isOpen() && this.rootContextCurrent(target.rootId, generation) && primary.current() &&
           engine.shareableNodeId(path, 'note') === primary.nodeId;
         if (!current()) return [];
         const note = this.app.vault.getAbstractFileByPath(path);
         if (!(note instanceof TFile)) return [];
+        // Pin at Invite, before even waiting for the note's index. A different
+        // destination can be displayed for review but cannot join this invite.
+        const pins = new Map(selected.map((item) => [item.path, {
+          nodeId: item.nodeId, current: captureFileRevision(engine, item.path, item.nodeId),
+        }]));
         const index = await this.embedIndexes.forShare(note);
         if (!index?.links.size || !current()) return [];
         const api = this.createSyncApi();
-        const { mtime, size } = note.stat;
-        const unchanged = () => current() && note.stat.mtime === mtime && note.stat.size === size &&
+        const revision = engine.fileRevision(path);
+        if (revision === null) return [];
+        const unchanged = () => current() && engine.fileRevision(path) === revision &&
           this.embedIndexes.get(note) === index;
         const data = await this.app.vault.read(note);
-        if (index.digest && await sha256Bytes(new TextEncoder().encode(data)) !== await index.digest) return [];
-        if (!unchanged()) return [];
+        const links = await verifiedLinks(index, data);
+        if (!links.size || !unchanged()) return [];
         const text = data.replace(/\r\n/g, '\n');
         const verifyText = async () => unchanged() && matchesSavedText(this.app, note, text);
-        return embeddedCompanions(this.app.metadataCache, note, engine, async (id) => {
+        const candidates = await embeddedCompanions(this.app.metadataCache, note, engine, async (id) => {
           if (!unchanged()) throw new Error('The shared note changed');
           return (await api.people(id)).people;
-        }, (source, embed) => unchanged() && index.links.has(embed.link) &&
+        }, (source, embed) => unchanged() && links.has(embed.link) &&
           matchesNoteText(this.app, engine, note, source.nodeId, text), verifyText);
+        return candidates.filter((item) => {
+          const pin = pins.get(item.path);
+          return pin?.nodeId !== item.nodeId || pin.current?.();
+        });
       },
       grant: async (leadRootId, items) => {
         await this.requireMenuActions(target.rootId, generation).shareCompanions(leadRootId, items);
@@ -927,6 +945,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     try {
       if (kind === 'folder') await this.app.vault.createFolder(path);
       else {
+        this.vaultAdapter.changed(path);
         const file = await this.app.vault.create(path, '');
         if (generation === this.syncGeneration) await this.app.workspace.getLeaf(false).openFile(file);
       }
@@ -1139,7 +1158,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       files.set(record.path, { path: record.path, reason: reasonLabel(record.reason) });
     }
     for (const file of this.bindingNotSynced) files.set(file.path, file);
-    const adapter = new ObsidianVaultAdapter(this.app);
+    const adapter = this.vaultAdapter;
     for (const entry of await adapter.list()) {
       if (classify(entry.path, entry.kind, adapter.configDir) === 'not-synced' && !files.has(entry.path)) {
         files.set(entry.path, { path: entry.path, reason: reasonLabel('invalid_name') });
@@ -1366,7 +1385,7 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async previewBinding(target: BindTarget): Promise<BindingPreview> {
     const session = this.requireSignedIn();
-    const adapter = new ObsidianVaultAdapter(this.app);
+    const adapter = this.vaultAdapter;
     const sharedVaultId = target.kind === 'existing' && target.vault.role !== 'owner' ? target.vault.id : null;
     const resume = sharedVaultId === null ? null : await this.sharedSetupResume(sharedVaultId, session.user.id);
     const roleChanged = resume !== null && target.kind === 'existing' && resume.pending.role !== target.vault.role;
@@ -1428,7 +1447,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     let sharedPendingPersisted = false;
     try {
       const store = await this.openSyncStore();
-      const adapter = new ObsidianVaultAdapter(this.app);
+      const adapter = this.vaultAdapter;
       const sharedVault = preview.target.kind === 'existing' && preview.target.vault.role !== 'owner'
         ? preview.target.vault
         : null;
@@ -1588,7 +1607,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       const check = () => {
         if (this.disposed || this.syncBinding !== binding) throw new Error('Sync binding changed during turn-off');
       };
-      await resolvePlaceholdersBeforeUnbind(store, new ObsidianVaultAdapter(this.app), check);
+      await resolvePlaceholdersBeforeUnbind(store, this.vaultAdapter, check);
       check();
       await store.clear();
     }
@@ -1795,7 +1814,6 @@ export default class AkashicRecordsPlugin extends Plugin {
       this.settings.serviceUrl,
       this.settings.timeoutSeconds * 1_000,
     );
-    const adapter = new ObsidianVaultAdapter(this.app);
     const engine = new SyncEngine({
       onNoteDocument: (path, id, doc) => {
         if (generation === this.syncGeneration) this.linkedFiles?.watch(path, id, doc);
@@ -1823,7 +1841,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       deleteStore: deleteLocalStore,
       onStoreReleased: (storeName) => this.releaseSyncStore(storeName),
       legacyStoreName: `akashic-records-sync:${this.installId}`,
-      adapter,
+      adapter: this.vaultAdapter,
       serviceUrl: this.settings.serviceUrl,
       userId: state.user.id,
       deviceName: state.deviceName,
@@ -1897,7 +1915,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       }
       this.notifySyncUi();
     });
-    this.offSyncTransfers = engine.subscribeTransfers(() => this.notifySyncUi());
+    this.offSyncTransfers = engine.subscribeTransfers(() => {
+      linkedFiles.retry();
+      this.notifySyncUi();
+    });
     this.offSyncNodes = engine.subscribeNodes(() => {
       linkedFiles.retry();
       void this.refreshSyncNoteCache(engine);

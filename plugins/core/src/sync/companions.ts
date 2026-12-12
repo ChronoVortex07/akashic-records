@@ -35,7 +35,7 @@ export interface CompanionCandidate extends CompanionFile {
 }
 
 export interface CompanionSource {
-  list(isOpen: () => boolean): Promise<CompanionCandidate[]>;
+  list(isOpen: () => boolean, selected?: readonly CompanionFile[]): Promise<CompanionCandidate[]>;
   grant(leadRootId: string, items: readonly CompanionCandidate[]): Promise<void>;
 }
 
@@ -44,6 +44,7 @@ export interface CompanionEngine {
   rootForPath(path: string): { rootId: string } | null;
   rootRecord(rootId: string): RootRecord | null;
   shareableNodeId(path: string, kind: NodeKind): string | null;
+  fileRevision(path: string): number | null;
   committedFileId(path: string): string | null;
   committedFileVersion(path: string, nodeId: string): string | null;
 }
@@ -84,19 +85,12 @@ export function isAttachment(file: TFile): boolean {
   return !NOTE_EXTENSIONS.has(file.extension.toLowerCase());
 }
 
-/** Show the vault path for every namesake in the selection. */
-export function attachmentLabels(items: readonly CompanionFile[]): string[] {
-  const counts = new Map<string, number>();
-  for (const { name } of items) counts.set(name, (counts.get(name) ?? 0) + 1);
-  return items.map(({ path, name }) => counts.get(name)! > 1 ? path : name);
-}
-
-export function fileRevision(engine: CompanionEngine, path: string, nodeId: string, file?: TFile): () => boolean {
+/** A committed version alone misses local replacements awaiting ingestion. */
+export function captureFileRevision(engine: CompanionEngine, path: string, nodeId: string): (() => boolean) | null {
   const version = engine.committedFileVersion(path, nodeId);
-  const mtime = file?.stat.mtime;
-  const size = file?.stat.size;
-  return () => (!file || file.path === path && file.stat.mtime === mtime && file.stat.size === size) &&
-    version !== null && engine.committedFileVersion(path, nodeId) === version;
+  const revision = engine.fileRevision(path);
+  if (version === null || revision === null) return null;
+  return () => engine.fileRevision(path) === revision && engine.committedFileVersion(path, nodeId) === version;
 }
 
 export function companionFile(engine: CompanionEngine, file: TFile): CompanionFile | null {
@@ -105,9 +99,11 @@ export function companionFile(engine: CompanionEngine, file: TFile): CompanionFi
   const root = sharingRoot(engine, path);
   const nodeId = root && engine.committedFileId(path);
   if (!root || !nodeId) return null;
+  const revision = captureFileRevision(engine, path, nodeId);
+  if (!revision) return null;
   return { path, rootId: root.rootId, rel: relativePath(root, path), nodeId, name, kind: 'file',
     isImage: IMAGE_EXTENSIONS.has(file.extension.toLowerCase()),
-    current: fileRevision(engine, path, nodeId, file) };
+    current: () => file.path === path && revision() };
 }
 
 /** The Share dialog captures the exact committed files it will offer, in embed order. */

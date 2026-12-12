@@ -14,6 +14,23 @@ const makeAdapter = (configDir = '.obsidian') => {
 };
 
 describe('ObsidianVaultAdapter', () => {
+  it('invalidates both paths of plugin writes even without a vault echo', async () => {
+    const { adapter, vault } = makeAdapter();
+    await vault.createBinary('before.bin', new ArrayBuffer(1));
+    const before = adapter.fileRevision('before.bin');
+    const after = adapter.fileRevision('after.bin');
+    vi.spyOn(vault, 'modifyBinary').mockResolvedValueOnce(undefined);
+    const writing = adapter.writeBinary('before.bin', new Uint8Array([2]));
+    expect(adapter.fileRevision('before.bin')).toBeNull();
+    expect(adapter.fileRevision('after.bin')).toBe(after);
+    await writing;
+    const written = adapter.fileRevision('before.bin');
+    expect(written).not.toBe(before);
+    await adapter.rename('before.bin', 'after.bin');
+    expect(adapter.fileRevision('before.bin')).not.toBe(written);
+    expect(adapter.fileRevision('after.bin')).not.toBe(after);
+  });
+
   it('creates restored text in the creation write and never overwrites an occupied path', async () => {
     const { adapter, vault } = makeAdapter();
     const create = vi.spyOn(vault, 'create');

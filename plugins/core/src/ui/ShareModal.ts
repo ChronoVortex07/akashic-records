@@ -1,7 +1,7 @@
 import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
 import type { SyncApi } from '../sync/api';
-import { attachmentLabels, type CompanionCandidate, type CompanionSource } from '../sync/companions';
+import type { CompanionCandidate, CompanionSource } from '../sync/companions';
 import { PendingAdoptionError, SplitBusyError, type ShareInvite, type ShareTarget } from '../sync/rootActions';
 import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
 import { ownersFirst, roleLabel, withArticle } from './format';
@@ -185,7 +185,8 @@ export class ShareModal extends Modal {
         return;
       }
       void this.act(generation, async () => {
-        const ticked = this.candidates.filter((candidate) => !this.excluded.has(candidate.path));
+        const ticked = await this.inviteSelection(generation);
+        if (!this.current(generation)) return;
         this.rootId = await this.shareItem(
           { ...this.target, rootId: this.rootId, rel: this.rel },
           {
@@ -198,6 +199,28 @@ export class ShareModal extends Modal {
         this.rel = '';
         this.email = '';
       }, 'Invitation sent.', 'invite');
+    });
+  }
+
+  /** Refresh metadata and versions without substituting another file, losing a
+   * checked file during adoption, or forgetting the placement of a prior split. */
+  private async inviteSelection(generation: number): Promise<CompanionCandidate[]> {
+    const selected = this.candidates.filter((candidate) => !this.excluded.has(candidate.path));
+    if (!selected.length) return [];
+    const fresh = await this.companions.list(() => this.current(generation), selected);
+    const same = (a: CompanionCandidate, b: CompanionCandidate) => a.nodeId === b.nodeId && a.path === b.path;
+    return selected.map((previous) => {
+      const item = fresh.find((candidate) => same(previous, candidate));
+      if (!item) {
+        // A new destination needs another click with its path visible. An
+        // unavailable selection stays checked so the next attempt can recover.
+        if (fresh.some((candidate) => !this.candidates.some((old) => same(old, candidate)))) {
+          this.candidates = fresh;
+          throw new SelectionChangedError();
+        }
+        throw new PendingAdoptionError();
+      }
+      return { ...item, rootId: previous.rootId, rel: previous.rel };
     });
   }
 
@@ -226,14 +249,13 @@ export class ShareModal extends Modal {
       }
       this.renderView(this.view, generation);
     });
-    const labels = attachmentLabels(offered);
-    for (const [index, candidate] of offered.entries()) {
+    for (const candidate of offered) {
       const row = wrap.createEl('label', { cls: 'akashic-share-embeds-file' });
       const box = row.createEl('input');
       box.type = 'checkbox';
       box.checked = !this.excluded.has(candidate.path);
       box.disabled = this.busy;
-      row.createSpan({ text: labels[index]! });
+      row.createSpan({ text: candidate.path });
       box.addEventListener('click', () => {
         if (!this.current(generation) || this.busy || this.view === null) return;
         if (box.checked) this.excluded.delete(candidate.path);
@@ -450,6 +472,10 @@ export class ShareModal extends Modal {
         await action();
       } catch (error) {
         if (!this.current(generation)) return;
+        if (error instanceof SelectionChangedError) {
+          this.error = 'The linked files changed. Review them before inviting.';
+          return;
+        }
         // A busy split has already shown its own notice.
         this.error = error instanceof SplitBusyError ? '' : 'The sharing change could not be saved. Try again.';
         // Placement can precede adoption. A retry must keep the exact selection
@@ -474,6 +500,8 @@ export class ShareModal extends Modal {
     this.contentEl.createDiv({ cls: 'akashic-error', text: message });
   }
 }
+
+class SelectionChangedError extends Error {}
 
 const NO_COMPANIONS: CompanionSource = { list: async () => [], grant: async () => undefined };
 

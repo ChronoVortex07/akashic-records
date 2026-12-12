@@ -13,10 +13,36 @@ function checkedSegments(path: string): string[] {
 }
 
 export class ObsidianVaultAdapter implements VaultAdapter {
-  readonly configDir: string;
+  private readonly revisions = new Map<string, number>();
+  private readonly writing = new Map<string, number>();
 
-  constructor(private readonly app: App) {
-    this.configDir = app.vault.configDir;
+  constructor(private readonly app: App) {}
+
+  get configDir(): string { return this.app.vault.configDir; }
+
+  fileRevision(path: string): number | null {
+    return this.writing.has(path) ? null : this.revisions.get(path) ?? 0;
+  }
+
+  /** Called by the plugin's vault listeners before sync queues or filters an event. */
+  changed(path: string): void {
+    this.revisions.set(path, (this.revisions.get(path) ?? 0) + 1);
+  }
+
+  /** Vault echoes can be delayed or absent. Invalidate before starting our own write. */
+  private async write(paths: string[], perform: () => Promise<unknown>): Promise<void> {
+    for (const path of paths) {
+      this.changed(path);
+      this.writing.set(path, (this.writing.get(path) ?? 0) + 1);
+    }
+    try { await perform(); }
+    finally {
+      for (const path of paths) {
+        const count = this.writing.get(path)! - 1;
+        if (count) this.writing.set(path, count);
+        else this.writing.delete(path);
+      }
+    }
   }
 
   async list(): Promise<LocalEntry[]> {
@@ -72,7 +98,7 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     }
     if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
     await this.ensureParentFolders(path);
-    await this.app.vault.create(path, text);
+    await this.write([path], () => this.app.vault.create(path, text));
   }
 
   async writeBinary(path: string, data: Uint8Array): Promise<void> {
@@ -82,12 +108,12 @@ export class ObsidianVaultAdapter implements VaultAdapter {
       ? data.buffer
       : Uint8Array.from(data).buffer;
     if (existing instanceof TFile) {
-      await this.app.vault.modifyBinary(existing, buffer);
+      await this.write([path], () => this.app.vault.modifyBinary(existing, buffer));
       return;
     }
     if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
     await this.ensureParentFolders(path);
-    await this.app.vault.createBinary(path, buffer);
+    await this.write([path], () => this.app.vault.createBinary(path, buffer));
   }
 
   async createTextFile(path: string, text: string): Promise<boolean> {
@@ -105,7 +131,7 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     }
     await this.ensureParentFolders(path);
     try {
-      await create();
+      await this.write([path], create);
       return true;
     } catch (error) {
       if (await this.app.vault.adapter.exists(path)) return false;
@@ -115,11 +141,11 @@ export class ObsidianVaultAdapter implements VaultAdapter {
 
   async deleteFile(path: string): Promise<void> {
     const deletePermanently = this.app.vault.delete.bind(this.app.vault);
-    await deletePermanently(this.requireFile(path));
+    await this.write([path], () => deletePermanently(this.requireFile(path)));
   }
 
   async processText(path: string, fn: (current: string) => string): Promise<void> {
-    await this.app.vault.process(this.requireFile(path), fn);
+    await this.write([path], () => this.app.vault.process(this.requireFile(path), fn));
   }
 
   async createFolder(path: string): Promise<void> {
@@ -157,13 +183,13 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     checkedSegments(to);
     const file = this.requireEntry(from);
     await this.ensureParentFolders(to);
-    await this.app.vault.rename(file, to);
+    await this.write([from, to], () => this.app.vault.rename(file, to));
   }
 
   async trash(path: string): Promise<void> {
     checkedSegments(path);
     const trashLocally = this.app.vault.trash.bind(this.app.vault);
-    await trashLocally(this.requireEntry(path), false);
+    await this.write([path], () => trashLocally(this.requireEntry(path), false));
   }
 
   async stat(path: string): Promise<{ mtime: number; size: number } | null> {

@@ -694,7 +694,13 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   private async localBytesCommitted(node: LocalNode, sharing = false): Promise<boolean> {
-    const stat = await this.deps.adapter.stat(node.path);
+    const { adapter } = this.deps;
+    const { path } = node;
+    const revision = adapter.fileRevision(path);
+    const current = () => !this.disposed && node.path === path && adapter.fileRevision(path) === revision;
+    if (revision === null) return false;
+    const stat = await adapter.stat(path);
+    if (!current()) return false;
     if (stat === null) return !sharing;
     const state = this.states.get(node.id);
     if (stat.size > this.maxBytes() || state?.status !== 'synced' || state.versionId === null) return false;
@@ -702,11 +708,13 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     const release = sharing ? await this.deps.byteBudget.read(stat.size) : this.deps.byteBudget.tryRead(stat.size);
     if (release === null) return false;
     try {
-      if (this.disposed) return false;
-      const data = await this.deps.adapter.readBinary(node.path);
+      if (!current()) return false;
+      const data = await adapter.readBinary(path);
+      if (!current()) return false;
       const hash = await sha256Bytes(data);
-      const after = await this.deps.adapter.stat(node.path);
-      return after !== null && sameStat(stat, after) && data.length === stat.size && hash === state.sha256;
+      if (!current()) return false;
+      const after = await adapter.stat(path);
+      return current() && after !== null && sameStat(stat, after) && data.length === stat.size && hash === state.sha256;
     } finally { release(); }
   }
 

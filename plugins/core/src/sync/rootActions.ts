@@ -1,5 +1,5 @@
 import { nameKey, newId } from '@akashic-records/sync-shared';
-import { Modal, Notice, Setting, TFile, type App, type Vault } from 'obsidian';
+import { Modal, Notice, Setting, type App, type Vault } from 'obsidian';
 
 import { defaultClock, type Clock } from '../client/connection';
 import { SyncApiError, type ShareGuard } from './api';
@@ -8,7 +8,7 @@ import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, Nod
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
 import {
-  companionLeads, fileRevision, groupFolderName, matchesNode, noteBasename, shareNodeId,
+  captureFileRevision, companionLeads, groupFolderName, matchesNode, noteBasename, shareNodeId,
   type CompanionCandidate, type CompanionEngine, type CompanionNode,
 } from './companions';
 import { pathKey } from './paths';
@@ -80,14 +80,20 @@ export function pinShareTarget(engine: CompanionEngine, target: ShareTarget, vau
   if (!root) return null;
   const path = rel === '' ? root.path : root.path ? `${root.path}/${rel}` : rel;
   const kind = target.kind === 'file' && path.toLowerCase().endsWith('.md') ? 'note' : target.kind;
-  const nodeId = shareNodeId(engine, root, path, kind);
+  const nodeId = kind === 'file' ? engine.shareableNodeId(path, kind) : shareNodeId(engine, root, path, kind);
   if (!nodeId) return null;
   const item = vault?.getAbstractFileByPath(path);
-  const revision = kind === 'file' ? fileRevision(engine, path, nodeId, item instanceof TFile ? item : undefined) : null;
+  // A first upload may finish while the dialog is open. Pin its identity now
+  // and acquire the first available committed revision exactly once.
+  let revision = kind === 'file' ? captureFileRevision(engine, path, nodeId) : null;
   return {
     path, rootId, rel, nodeId, kind,
-    current: () => (!vault || path === '' || !!item && item.path === path && vault.getAbstractFileByPath(path) === item)
-      && (!revision || revision()),
+    current: () => {
+      if (vault && path && (!item || item.path !== path || vault.getAbstractFileByPath(path) !== item)) return false;
+      if (kind !== 'file') return true;
+      revision ??= captureFileRevision(engine, path, nodeId);
+      return revision?.() === true;
+    },
   };
 }
 

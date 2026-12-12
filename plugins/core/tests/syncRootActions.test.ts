@@ -1338,7 +1338,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     placementAvailable: vi.fn(async () => true),
     userId: 'test', rootForPath: vi.fn(() => roots[0] ?? null),
     shareableNodeId: (path: string) => path === 'Projects/Labs' ? LABS_NODE : null, committedFileId: () => null,
-    committedFileVersion: () => null, fileContentCommitted: async () => false, pendingMount: () => undefined,
+    fileRevision: () => 0, committedFileVersion: () => null, fileContentCommitted: async () => false, pendingMount: () => undefined,
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
