@@ -48,6 +48,7 @@ describe('rebuilt UI toggle focus', () => {
       app: app as unknown as App,
       settings: { serviceUrl: 'https://api.example.test', deviceName: 'iPad' },
       uiState: state,
+      watchInvitations: () => () => undefined,
       signIn: vi.fn(), openSignInCodeModal: vi.fn(), openSettings: vi.fn(),
       pauseTransfers: vi.fn(), resumeTransfers: vi.fn(), invitationActions: new InvitationActions({
         accept: vi.fn(), decline: vi.fn(), refresh: vi.fn(), generation: () => 1, notice: vi.fn(),

@@ -116,6 +116,8 @@ function actions(): ExplorerActions {
     share: vi.fn(),
     more: vi.fn(),
     ensureSharedFolder: vi.fn(async () => undefined),
+    checkInvitations: vi.fn(async () => undefined),
+    watchInvitations: vi.fn(() => () => undefined),
   };
 }
 
@@ -152,6 +154,41 @@ function setWidth(width: number): void {
 }
 
 describe('Akashic explorer', () => {
+  it('checks invitations only on real Shared with me expansion, even with zero roots', async () => {
+    const { folder, children } = sharedFolder();
+    folder.classList.add('is-collapsed');
+    explorer(folder);
+    const state = new TestUiState();
+    state.roots = [];
+    const checkInvitations = vi.fn(async () => undefined);
+    const hide = vi.fn();
+    const watchInvitations = vi.fn(() => hide);
+    const integration = new Explorer(document, state, { ...actions(), checkInvitations, watchInvitations });
+    integration.start();
+    try {
+      state.emit();
+      expect(checkInvitations).not.toHaveBeenCalled();
+      expect(watchInvitations).not.toHaveBeenCalled();
+      folder.classList.remove('is-collapsed');
+      await flush();
+      expect(checkInvitations).toHaveBeenCalledOnce();
+      expect(watchInvitations).toHaveBeenCalledOnce();
+      children.append(row('Shared with me/A.md'));
+      state.emit();
+      integration.refresh();
+      await flush();
+      expect(checkInvitations).toHaveBeenCalledOnce();
+      expect(watchInvitations).toHaveBeenCalledOnce();
+      folder.classList.add('is-collapsed');
+      await flush();
+      expect(hide).toHaveBeenCalledOnce();
+      folder.classList.remove('is-collapsed');
+      await flush();
+      expect(checkInvitations).toHaveBeenCalledTimes(2);
+    } finally { integration.stop(); }
+    expect(hide).toHaveBeenCalledTimes(2);
+  });
+
   it('marks explorers active only while roots are held', () => {
     const container = explorer(row('Physics', 'folder'));
     const state = new TestUiState();
@@ -400,7 +437,7 @@ describe('Akashic explorer', () => {
       .map((button) => button.getAttribute('aria-label'));
     expect(labels).toEqual(['New note', 'New folder', 'Share', 'More']);
     folder.querySelector<HTMLButtonElement>('[aria-label="Share"]')?.click();
-    expect(handlers.share).toHaveBeenCalledExactlyOnceWith(ROOT, 1);
+    expect(handlers.share).toHaveBeenCalledExactlyOnceWith('Physics', 1);
     integration.stop();
   });
 

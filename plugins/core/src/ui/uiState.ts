@@ -132,9 +132,9 @@ export class AkashicUiState implements AkashicUiStateReader {
       ? engine.transfers().map((transfer) => ({ ...transfer }))
       : [];
     this.overall = overallView(this.account, status, this.transfers);
-    const aggregateStorage = status?.aggregate.files.storage ?? null;
-    this.storage = session.kind === 'signed_in' && aggregateStorage !== null
-      ? { used: aggregateStorage.usedBytes, total: aggregateStorage.quotaBytes }
+    const storage = status?.accountStorage ?? null;
+    this.storage = session.kind === 'signed_in' && storage !== null
+      ? { used: storage.usedBytes, total: storage.quotaBytes }
       : null;
     const visible = session.kind === 'signed_in' && engine !== null && status !== null
       ? new Set(status.roots.keys())

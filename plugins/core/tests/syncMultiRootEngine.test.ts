@@ -2045,6 +2045,20 @@ describe('SyncEngine multi-root core', () => {
     expect(storage).toHaveBeenCalledOnce();
   });
 
+  it('reports the latest account storage when the second root refreshes files', async () => {
+    const fixture = await twoRootFixture();
+    const storage = vi.spyOn(fixture.api, 'storage');
+    await fixture.engine.startAll();
+    await fixture.engine.rootsSettled();
+    storage.mockResolvedValue({
+      used_bytes: 42, quota_bytes: 1000, max_file_bytes: 500, piece_bytes: 10, mobile_download_bytes: 20,
+    });
+    const manager = (fixture.engine.runtime(ROOT_B) as unknown as { files: FileManager }).files;
+    await manager.refreshStorage();
+    expect(storage).toHaveBeenCalledTimes(2);
+    expect(fixture.engine.status().accountStorage).toEqual({ usedBytes: 42, quotaBytes: 1000 });
+  });
+
   it('owns storage caches per engine when one API object serves different scopes', async () => {
     const idb = new IDBFactory();
     const firstScope = { serviceUrl: SERVICE_URL, userId: USER_ID };

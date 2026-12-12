@@ -26,6 +26,11 @@ export class StorageReader {
     private readonly clock: Pick<Clock, 'monotonic'>,
   ) {}
 
+  /** Last known quota for display, even while a newer revision is being fetched. */
+  get latest(): Readonly<StorageInfo> | null {
+    return this.cached?.info ?? null;
+  }
+
   read(): Promise<StorageInfo> {
     const cached = this.cached;
     if (cached !== null && cached.revision >= this.revision) {
@@ -45,7 +50,6 @@ export class StorageReader {
   /** Marks reads started before a storage-affecting event as stale. */
   invalidate(): void {
     this.revision++;
-    this.cached = null;
     if (this.active !== null) {
       this.active.dirty = true;
       this.ensureTrailing();

@@ -363,6 +363,7 @@ body.is-phone .akashic-share-footer button {
 .akashic-panel-person,
 .akashic-panel-actions,
 .akashic-panel-server,
+.akashic-panel-section-header,
 .akashic-panel-section-toggle,
 .akashic-panel-storage-line,
 .akashic-panel-share {
@@ -451,9 +452,13 @@ body.is-phone .akashic-share-footer button {
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-.akashic-panel button.akashic-panel-section-toggle {
+.akashic-panel-section-header {
   flex: none;
-  width: 100%;
+  gap: var(--size-2-3);
+}
+.akashic-panel button.akashic-panel-section-toggle {
+  flex: 1;
+  min-width: 0;
   height: var(--akashic-section-header);
   justify-content: flex-start;
   gap: var(--size-2-3);

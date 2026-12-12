@@ -122,6 +122,174 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  async function withoutRoots(doc?: Document) {
+    const { plugin, app, secrets, layoutReadyCallbacks } = setup();
+    if (doc !== undefined) app.workspace.containerEl.doc = doc;
+    const clock = new FakeClock();
+    vi.spyOn(connection, 'defaultClock').mockReturnValue(clock);
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({
+      v: 1, base_url: BASE, refresh_token: 'refresh-token',
+      device_session_id: '1'.repeat(32), user: USER, device_name: 'Linux desktop',
+    }));
+    const storage = vi.spyOn(SyncApi.prototype, 'storage').mockResolvedValue({
+      used_bytes: 0, quota_bytes: 10 * 1024 ** 3, max_file_bytes: 1000, piece_bytes: 4, mobile_download_bytes: 20,
+    });
+    const invitations = vi.spyOn(SyncApi.prototype, 'myInvitations').mockResolvedValue({ invitations: [] });
+    vi.spyOn(SyncApi.prototype, 'getAccessToken').mockResolvedValue('token');
+    vi.spyOn(SyncApi.prototype, 'getAccountFeed').mockResolvedValue({ events: [], cursor: 0, reset: false });
+    vi.spyOn(SyncApi.prototype, 'listRoots').mockResolvedValue([]);
+    const events = new Map<string, (event: Event) => unknown>();
+    vi.spyOn(plugin, 'registerDomEvent').mockImplementation((
+      _target: EventTarget, name: string, callback: (event: Event) => unknown,
+    ) => { events.set(name, callback); });
+    await plugin.onload();
+    layoutReadyCallbacks[0]!();
+    await flush();
+    expect(plugin.uiState.roots).toEqual([]);
+    expect(invitations).toHaveBeenCalledOnce();
+    invitations.mockClear();
+    const fire = (name: string) => events.get(name)!(new Event(name));
+    const visibility = (visibilityState: DocumentVisibilityState) => {
+      Object.assign(app.workspace.containerEl.doc, { visibilityState });
+      fire('visibilitychange');
+    };
+    return { plugin, app, clock, invitations, storage, fire, visibility };
+  }
+
+  it('checks invitations on panel open and already-open panel reveal with zero roots', async () => {
+    const { plugin, app, invitations } = await withoutRoots();
+    const panel = new AkashicPanel({} as WorkspaceLeaf, plugin);
+    const leaf = { view: panel };
+    Object.assign(app.workspace, { getLeavesOfType: () => [leaf], revealLeaf: vi.fn() });
+    try {
+      await panel.onOpen();
+      await flush();
+      expect(invitations).toHaveBeenCalledOnce();
+      await plugin.activateView();
+      await flush();
+      expect(invitations).toHaveBeenCalledTimes(2);
+    } finally { await panel.onClose(); plugin.onunload(); }
+  });
+
+  it('keeps minute polling for visible Shared with me when a panel tab is hidden', async () => {
+    const { Window } = await import('happy-dom');
+    const browser = new Window();
+    const doc = browser.document as unknown as Document;
+    const visibility = new Map<HTMLElement, (shown: boolean) => void>();
+    class Observer {
+      constructor(private readonly change: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe(element: HTMLElement): void {
+        visibility.set(element, (isIntersecting) => this.change([{ isIntersecting }]));
+      }
+      disconnect(): void {}
+    }
+    Object.defineProperty(browser, 'IntersectionObserver', { value: Observer });
+    const container = doc.body.appendChild(doc.createElement('div'));
+    container.className = 'nav-files-container';
+    const folder = container.appendChild(doc.createElement('div'));
+    folder.className = 'nav-folder';
+    const title = folder.appendChild(doc.createElement('div'));
+    title.className = 'nav-folder-title';
+    title.dataset.path = 'Shared with me';
+    const { plugin, clock, invitations } = await withoutRoots(doc);
+    const panel = new AkashicPanel({} as WorkspaceLeaf, plugin);
+    Object.assign(panel.contentEl, { ownerDocument: doc });
+    try {
+      await panel.onOpen();
+      await flush();
+      invitations.mockClear();
+      visibility.get(panel.contentEl)?.(false);
+      clock.advance(60_000);
+      await flush();
+      expect(invitations).toHaveBeenCalledOnce();
+      visibility.get(folder)?.(false);
+      clock.advance(60_000);
+      expect(invitations).toHaveBeenCalledOnce();
+      visibility.get(panel.contentEl)?.(true);
+      await flush();
+      expect(invitations).toHaveBeenCalledTimes(2);
+    } finally {
+      await panel.onClose();
+      plugin.onunload();
+      await browser.happyDOM.close();
+    }
+  });
+
+  it('polls invitations every minute only while a panel is visible', async () => {
+    const { plugin, clock, invitations, visibility } = await withoutRoots();
+    const panel = new AkashicPanel({} as WorkspaceLeaf, plugin);
+    try {
+      await panel.onOpen();
+      await flush();
+      invitations.mockClear();
+      clock.advance(59_999);
+      expect(invitations).not.toHaveBeenCalled();
+      clock.advance(1);
+      await flush();
+      expect(invitations).toHaveBeenCalledOnce();
+      visibility('hidden');
+      clock.advance(60_000);
+      expect(invitations).toHaveBeenCalledOnce();
+      visibility('visible');
+      await flush();
+      expect(invitations).toHaveBeenCalledTimes(2);
+      await panel.onClose();
+      clock.advance(899_999);
+      expect(invitations).toHaveBeenCalledTimes(2);
+      clock.advance(1);
+      expect(invitations).toHaveBeenCalledTimes(3);
+    } finally { plugin.onunload(); }
+  });
+
+  it('checks invitations on foreground and online recovery with zero roots', async () => {
+    const { plugin, invitations, fire, visibility } = await withoutRoots();
+    try {
+      visibility('hidden');
+      expect(invitations).not.toHaveBeenCalled();
+      visibility('visible');
+      await flush();
+      expect(invitations).toHaveBeenCalledOnce();
+      fire('online');
+      await flush();
+      expect(invitations).toHaveBeenCalledTimes(2);
+    } finally { plugin.onunload(); }
+  });
+
+  it('checks invitations when the account feed reconnects with zero roots', async () => {
+    const { plugin, invitations } = await withoutRoots();
+    try {
+      const hub = plugin.syncEngine!.accountFeedHub();
+      const socket = TestWebSocket.instances.at(-1)!;
+      socket.onopen!();
+      await flush();
+      expect(invitations).not.toHaveBeenCalled();
+      socket.fail();
+      hub.reconnect();
+      TestWebSocket.instances.at(-1)!.onopen!();
+      await flush();
+      expect(invitations).toHaveBeenCalledOnce();
+    } finally { plugin.onunload(); }
+  });
+
+  it('shows account storage and a bar with zero roots and updates on resume', async () => {
+    const { plugin, storage, fire } = await withoutRoots();
+    const panel = new AkashicPanel({} as WorkspaceLeaf, plugin);
+    try {
+      await panel.onOpen();
+      const section = (panel.contentEl as unknown as FakeEl).find('akashic-panel-storage')!;
+      expect(section.textContent).toBe('Storage 0 B of 10 GB');
+      expect(section.children[1]).toMatchObject({ tagName: 'progress', value: 0, max: 10 * 1024 ** 3 });
+      expect(storage).toHaveBeenCalledOnce();
+      storage.mockResolvedValue({
+        used_bytes: 42, quota_bytes: 10 * 1024 ** 3, max_file_bytes: 1000, piece_bytes: 4, mobile_download_bytes: 20,
+      });
+      fire('online');
+      await flush();
+      expect(section.textContent).toBe('Storage 42 B of 10 GB');
+      expect(storage).toHaveBeenCalledTimes(2);
+    } finally { await panel.onClose(); plugin.onunload(); }
+  });
+
   it('P4 F29 binds explorer and note-header DOM work to the main workspace document', async () => {
     const { app, plugin } = setup();
     const mainDocument = { visibilityState: 'visible' } as Document;
@@ -2820,9 +2988,10 @@ describe('plugin account wiring', () => {
      * A held folder root `Research` (`Labs/Recipe.md` embeds `Labs/photo.png`), its mounted nested root
      * `Research/Nested` (`Plan.md`), and the note file root `Recipe.md`; every note embeds the photo.
      */
-    async function shareFixture() {
+    async function shareFixture(doc?: Document) {
       const harness = setup();
       const { app, plugin } = harness;
+      if (doc !== undefined) app.workspace.containerEl.doc = doc;
       await plugin.onload();
       vi.spyOn(plugin.sessions, 'getState').mockReturnValue({
         kind: 'signed_in', user: { ...USER, role: 'member' },
@@ -2881,6 +3050,36 @@ describe('plugin account wiring', () => {
       return all(modal.contentEl as unknown as FakeEl)
         .find((el) => el.cls.split(' ').includes('akashic-share-embeds-title'))?.textContent ?? null;
     };
+
+    it.each([
+      ['Research/Labs', FOLDER_ROOT, 'Labs'],
+      ['Research', FOLDER_ROOT, ''],
+      ['Research/Nested', NESTED_ROOT, ''],
+    ] as const)('hover Share targets the folder at %s', async (path, rootId, rel) => {
+      const { Window } = await import('happy-dom');
+      const browser = new Window();
+      const doc = browser.document as unknown as Document;
+      const container = doc.createElement('div');
+      container.className = 'nav-files-container';
+      const row = container.appendChild(doc.createElement('div'));
+      row.className = 'nav-folder-title';
+      row.dataset.path = path;
+      doc.body.append(container);
+      const { plugin } = await shareFixture(doc);
+      try {
+        await plugin.uiState.refresh();
+        row.dispatchEvent(new browser.MouseEvent('mouseenter') as unknown as MouseEvent);
+        row.querySelector<HTMLButtonElement>('[aria-label="Share"]')!.click();
+        expect((shareModal(plugin) as unknown as { target: unknown }).target).toEqual({
+          rootId, rel, name: path.split('/').at(-1), kind: 'folder',
+        });
+      } finally {
+        shareModal(plugin)?.close();
+        plugin.syncEngine = null;
+        plugin.onunload();
+        await browser.happyDOM.close();
+      }
+    });
 
     it('menu Share on a note in a folder offers the files it embeds', async () => {
       const f = await shareFixture();

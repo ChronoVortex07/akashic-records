@@ -3,6 +3,7 @@ import type { SyncApi } from './api';
 import type { Invitation } from './contract';
 
 export const INVITATION_POLL_MS = 900_000;
+const VISIBLE_POLL_MS = 60_000;
 
 type InvitationApi = Pick<SyncApi, 'myInvitations'>;
 type InvitationNotice = (message: string) => void;
@@ -10,10 +11,10 @@ type InvitationNotice = (message: string) => void;
 /** Polls account invitations without allowing interval and foreground checks to overlap. */
 export class InvitationPoller {
   private active = false;
+  private visible = false;
   private generation = 0;
   private timer: unknown = null;
-  private flight: Promise<Invitation[]> | null = null;
-  private rerun = false;
+  private flight: { generation: number; promise: Promise<Invitation[]> } | null = null;
   private invitations: Invitation[] = [];
   private readonly seen = new Set<string>();
   private readonly listeners = new Set<() => void>();
@@ -35,7 +36,17 @@ export class InvitationPoller {
   stop(): void {
     this.active = false;
     this.generation++;
-    this.rerun = false;
+    this.clearTimer();
+  }
+
+  setVisible(visible: boolean): void {
+    if (this.visible === visible) return;
+    this.visible = visible;
+    this.clearTimer();
+    this.schedule();
+  }
+
+  private clearTimer(): void {
     if (this.timer !== null) this.clock.clearTimeout(this.timer);
     this.timer = null;
   }
@@ -50,21 +61,20 @@ export class InvitationPoller {
     }
   }
 
-  checkNow(): Promise<Invitation[]> {
-    if (this.flight !== null) {
-      if (this.active) this.rerun = true;
-      return this.flight;
-    }
+  checkNow(afterAnswer = false): Promise<Invitation[]> {
     const generation = this.generation;
-    const flight = this.read(generation).finally(() => {
-      if (this.flight === flight) this.flight = null;
-      if (this.rerun && this.active) {
-        this.rerun = false;
-        void this.checkNow().catch(() => undefined);
-      }
+    const current = this.flight;
+    if (current !== null) {
+      if (!afterAnswer && current.generation === generation) return current.promise;
+      // A pre-answer or previous account read cannot satisfy this request.
+      return current.promise.catch(() => undefined).then(() =>
+        generation === this.generation ? this.checkNow() : this.invitations);
+    }
+    const promise = this.read(generation).finally(() => {
+      this.flight = null;
     });
-    this.flight = flight;
-    return flight;
+    this.flight = { generation, promise };
+    return promise;
   }
 
   getInvitations(): readonly Invitation[] {
@@ -98,6 +108,6 @@ export class InvitationPoller {
       if (!this.active) return;
       void this.checkNow().catch(() => undefined);
       this.schedule();
-    }, INVITATION_POLL_MS);
+    }, this.visible ? VISIBLE_POLL_MS : INVITATION_POLL_MS);
   }
 }

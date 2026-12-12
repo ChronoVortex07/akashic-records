@@ -5,6 +5,7 @@ import type { App } from 'obsidian';
 
 import type { Person } from '../src/sync/contract';
 import { InvitationActions } from '../src/sync/invitationActions';
+import { InvitationPoller } from '../src/sync/invitations';
 import { AkashicPanel, type AkashicPanelHost } from '../src/ui/AkashicPanel';
 import type { AkashicUiChange, AkashicUiStateReader } from '../src/ui/uiState';
 import { flush } from './helpers';
@@ -60,10 +61,14 @@ async function openPanel(stored = new Map<string, unknown>()) {
     loadLocalStorage: (key: string) => stored.get(key) ?? null,
     saveLocalStorage: vi.fn((key: string, value: unknown) => { stored.set(key, value); }),
   });
+  const myInvitations = vi.fn(async () => ({ invitations: [] }));
+  const poller = new InvitationPoller({ myInvitations }, vi.fn());
   const host = {
     app: app as unknown as App,
     settings: { serviceUrl: 'https://api.example.test', deviceName: 'iPad' },
     uiState: state,
+    checkInvitations: async () => { await poller.checkNow(); },
+    watchInvitations: () => () => undefined,
     invitationActions: new InvitationActions({
       accept: vi.fn(), decline: vi.fn(), refresh: vi.fn(), generation: () => 1, notice: vi.fn(),
     }),
@@ -76,7 +81,7 @@ async function openPanel(stored = new Map<string, unknown>()) {
   document.body.append(root);
   await panel.onOpen();
   await flush();
-  return { app, panel, root, state };
+  return { app, panel, root, state, myInvitations };
 }
 
 function pane(root: HTMLElement, id: string): HTMLElement {
@@ -92,6 +97,39 @@ function paneBody(root: HTMLElement, id: string): HTMLElement {
 }
 
 describe('panel panes in a real DOM', () => {
+  it('refreshes an empty Invitations pane once per click without toggling it', async () => {
+    const { panel, root, state, myInvitations } = await openPanel();
+    const section = pane(root, 'invitations');
+    const toggle = sectionToggle(root, 'Invitations');
+    const refresh = section.querySelector<HTMLButtonElement>('button.clickable-icon[aria-label="Refresh invitations"]');
+    expect(refresh?.dataset.icon).toBe('refresh-cw');
+    expect(refresh?.textContent).toBe('');
+    expect(toggle.contains(refresh)).toBe(false);
+    const bubbled = vi.fn();
+    section.addEventListener('click', bubbled);
+    myInvitations.mockClear();
+    refresh!.click();
+    await flush();
+    expect(myInvitations).toHaveBeenCalledOnce();
+    expect(bubbled).not.toHaveBeenCalled();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    toggle.click();
+    state.emit();
+    refresh!.click();
+    await flush();
+    expect(myInvitations).toHaveBeenCalledTimes(2);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    await panel.onClose();
+  });
+
+  it('renders an empty storage bar without a value while signed-in storage is unknown', async () => {
+    const { root } = await openPanel();
+    const storage = root.querySelector('.akashic-panel-storage')!;
+    expect(storage.querySelector('progress')?.value).toBe(0);
+    expect(storage.querySelector('.akashic-panel-storage-value')).toBeNull();
+    expect(storage.textContent).toBe('Storage');
+  });
+
   it('panes survive a UI update', async () => {
     const { root, state } = await openPanel();
     const ids = ['transfers', 'invitations', 'people'];

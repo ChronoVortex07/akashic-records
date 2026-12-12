@@ -20,10 +20,12 @@ export interface ExplorerActions {
   openPanel(): void;
   newNote(path: string, generation: number): Promise<void>;
   newFolder(path: string, generation: number): Promise<void>;
-  share(rootId: string, generation: number): void;
+  share(path: string, generation: number): void;
   more(path: string, generation: number, event: MouseEvent): void;
   /** Creates the `Shared with me` folder when it does not exist; never removes anything. */
   ensureSharedFolder(): void | Promise<void>;
+  checkInvitations(): Promise<void>;
+  watchInvitations(folder: HTMLElement): () => void;
 }
 
 const EXPLORER_SELECTOR = '.nav-files-container';
@@ -57,6 +59,7 @@ export class Explorer {
   private offInvitations: (() => void) | null = null;
   private resize: (() => void) | null = null;
   private folderRequested = false;
+  private readonly sharedFolders = new Map<HTMLElement, (() => void) | null>();
   private started = false;
 
   constructor(
@@ -106,6 +109,8 @@ export class Explorer {
     if (this.resize !== null) this.document.defaultView?.removeEventListener('resize', this.resize);
     this.resize = null;
     this.folderRequested = false;
+    for (const hide of this.sharedFolders.values()) hide?.();
+    this.sharedFolders.clear();
     this.detachEngine();
     this.engine = null;
     for (const [row, events] of this.rowEvents) {
@@ -152,11 +157,23 @@ export class Explorer {
     if (!this.started) return;
     const body = this.document.body;
     if (body === null || body === undefined) return;
+    const current = new Set<HTMLElement>();
     for (const explorer of body.querySelectorAll<HTMLElement>(EXPLORER_SELECTOR)) {
       explorer.classList.toggle(ACTIVE_CLASS, this.state.roots.length > 0);
       this.renderSummary(explorer);
       for (const row of explorer.querySelectorAll<HTMLElement>(ROW_SELECTOR)) this.decorate(row);
-      this.renderInvitations(explorer);
+      const title = explorer.querySelector<HTMLElement>(`.nav-folder-title[data-path="${SHARED_FOLDER}"]`);
+      const folder = title?.parentElement ?? null;
+      if (folder !== null && title !== null) {
+        current.add(folder);
+        this.trackSharedFolder(folder, title);
+      }
+      this.renderInvitations(explorer, folder);
+    }
+    for (const [folder, hide] of this.sharedFolders) {
+      if (current.has(folder)) continue;
+      hide?.();
+      this.sharedFolders.delete(folder);
     }
     this.requestSharedFolder();
   }
@@ -178,7 +195,22 @@ export class Explorer {
     });
   }
 
-  private renderInvitations(explorer: HTMLElement): void {
+  private trackSharedFolder(folder: HTMLElement, title: HTMLElement): void {
+    // Observe collapse attributes only on this folder, never our own badge and action classes.
+    this.observer?.observe(folder, { attributes: true, attributeFilter: ['class'] });
+    this.observer?.observe(title, { attributes: true, attributeFilter: ['aria-expanded'] });
+    const previous = this.sharedFolders.get(folder);
+    if (folder.classList.contains('is-collapsed') || title.getAttribute('aria-expanded') === 'false') {
+      previous?.();
+      this.sharedFolders.set(folder, null);
+    } else if (previous === null || previous === undefined) {
+      this.sharedFolders.set(folder, this.actions.watchInvitations(folder));
+      // An initially expanded or recycled row is not an expand action.
+      if (previous === null) void this.actions.checkInvitations().catch(() => undefined);
+    }
+  }
+
+  private renderInvitations(explorer: HTMLElement, folder: HTMLElement | null): void {
     const invitations = this.invitations;
     const waiting = this.waiting();
     const phone = (this.document.defaultView?.innerWidth ?? PHONE_WIDTH + 1) < PHONE_WIDTH;
@@ -189,8 +221,7 @@ export class Explorer {
       ]),
     ]);
     // Rows go under the folder's own children; phone cards close the drawer.
-    const folder = explorer.querySelector<HTMLElement>(`.nav-folder-title[data-path="${SHARED_FOLDER}"]`);
-    const children = folder?.parentElement?.querySelector<HTMLElement>(':scope > .nav-folder-children') ?? null;
+    const children = folder?.querySelector<HTMLElement>(':scope > .nav-folder-children') ?? null;
     const holder = phone || waiting.length === 0 ? explorer : children;
     const className = phone ? CARDS_CLASS : INVITATIONS_CLASS;
     for (const stale of explorer.querySelectorAll<HTMLElement>(`.${INVITATIONS_CLASS}, .${CARDS_CLASS}`)) {
@@ -425,7 +456,7 @@ export class Explorer {
       add('New folder', 'folder-plus', 1, () => { void this.actions.newFolder(path, generation); });
     }
     if (permission >= 2) {
-      add('Share', 'share', 2, () => this.actions.share(root.rootId, generation));
+      add('Share', 'share', 2, () => this.actions.share(path, generation));
     }
     add('More', 'more-horizontal', 0, (event) => this.actions.more(path, generation, event));
     row.append(actions);

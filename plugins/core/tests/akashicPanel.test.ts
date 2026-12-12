@@ -126,6 +126,8 @@ function setup(state = new TestUiState(), storage = new Map<string, unknown>()) 
     openSettings: vi.fn(),
     pauseTransfers: vi.fn(),
     resumeTransfers: vi.fn(),
+    checkInvitations: invitationMocks.checkInvitations,
+    watchInvitations: () => () => undefined,
     invitationActions: new InvitationActions({
       accept: (id) => invitationMocks.acceptInvitation(id),
       decline: (id) => invitationMocks.declineInvitation(id),
@@ -1303,9 +1305,10 @@ describe('Akashic UI state', () => {
 
   it('projects only roots this account can see', async () => {
     const status = liveStatus();
-    status.files.storage = { usedBytes: 12, quotaBytes: 50 };
+    status.files.storage = { usedBytes: 10, quotaBytes: 50 };
     const engineStatus: EngineStatus = {
       aggregate: status,
+      accountStorage: { usedBytes: 12, quotaBytes: 50 },
       roots: new Map([[ROOT_A, status]]),
     };
     const localItemForPath = vi.fn((path: string) => path === 'Visible/Private'

@@ -35,6 +35,8 @@ export interface AkashicPanelHost {
   pauseTransfers(): void;
   resumeTransfers(): void;
   readonly invitationActions: InvitationActions;
+  checkInvitations(): Promise<void>;
+  watchInvitations(element: HTMLElement, checkOnReveal: boolean): () => void;
   activeFilePath(): string | null;
   openShareTarget(target: ShareTarget): void;
   changePersonRole(
@@ -105,6 +107,7 @@ export class AkashicPanel extends ItemView {
   private addRootsRequest = 0;
   private trashRequest = 0;
   private offInvitations: (() => void) | null = null;
+  private offVisibility: (() => void) | null = null;
   private readonly restoringRoots = new Set<string>();
   private openSections = new Set<PanelSectionId>(PANEL_SECTION_ORDER);
   private weights = new Map<PanelSectionId, number>();
@@ -146,6 +149,7 @@ export class AkashicPanel extends ItemView {
     });
     this.offInvitations = this.host.invitationActions.subscribe(() => this.render());
     this.render();
+    this.offVisibility = this.host.watchInvitations(this.contentEl, true);
   }
 
   override async onClose(): Promise<void> {
@@ -153,6 +157,8 @@ export class AkashicPanel extends ItemView {
     this.unsubscribe = null;
     this.offInvitations?.();
     this.offInvitations = null;
+    this.offVisibility?.();
+    this.offVisibility = null;
     this.resetAccountState();
     this.accountGeneration = null;
     this.endDrag?.();
@@ -248,12 +254,23 @@ export class AkashicPanel extends ItemView {
   private buildPane(parent: HTMLElement, id: PanelSectionId): PaneEls {
     const section = parent.createEl('section', { cls: 'akashic-panel-pane' });
     section.dataset.section = id;
-    const toggle = section.createEl('button', { cls: 'akashic-panel-section-toggle' });
+    const header = section.createDiv({ cls: 'akashic-panel-section-header' });
+    const toggle = header.createEl('button', { cls: 'akashic-panel-section-toggle' });
     const chevron = toggle.createSpan({ cls: 'akashic-panel-section-chevron' });
     toggle.createSpan({ cls: 'akashic-panel-section-title', text: sectionTitle(id) });
     const context = toggle.createSpan({ cls: 'akashic-panel-section-context' });
     const count = toggle.createSpan({ cls: 'akashic-panel-count' });
     toggle.addEventListener('click', () => this.toggleSection(id));
+    if (id === 'invitations') {
+      const refresh = header.createEl('button', { cls: 'clickable-icon' });
+      refresh.type = 'button';
+      refresh.setAttribute('aria-label', 'Refresh invitations');
+      setIcon(refresh, 'refresh-cw');
+      refresh.addEventListener('click', (event) => {
+        event.stopPropagation();
+        void this.host.checkInvitations().catch(() => undefined);
+      });
+    }
     const body = section.createDiv({ cls: 'akashic-panel-pane-body' });
     return { section, toggle, chevron, context, count, body };
   }
@@ -660,14 +677,15 @@ export class AkashicPanel extends ItemView {
     const line = section.createDiv({ cls: 'akashic-panel-storage-line' });
     line.createSpan({ cls: 'akashic-panel-storage-title', text: 'Storage' });
     const storage = this.host.uiState.storage;
-    if (storage === null) return;
-    line.createSpan({
-      cls: 'akashic-panel-storage-value',
-      text: `${formatBytes(storage.used)} of ${formatBytes(storage.total)}`,
-    });
+    if (storage !== null) {
+      line.createSpan({
+        cls: 'akashic-panel-storage-value',
+        text: `${formatBytes(storage.used)} of ${formatBytes(storage.total)}`,
+      });
+    }
     const progress = section.createEl('progress');
-    progress.max = Math.max(storage.total, 1);
-    progress.value = storage.used;
+    progress.max = Math.max(storage?.total ?? 0, 1);
+    progress.value = storage?.used ?? 0;
   }
 
   private renderDeleted(parent: HTMLElement): void {

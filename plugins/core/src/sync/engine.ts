@@ -53,6 +53,7 @@ export type SyncEngineApi = RootRuntimeApi;
 export interface EngineStatus {
   aggregate: SyncStatus;
   roots: ReadonlyMap<string, SyncStatus>;
+  accountStorage: SyncStatus['files']['storage'];
 }
 
 export interface SyncEngineDeps {
@@ -1017,9 +1018,13 @@ export class SyncEngine {
     }
     const aggregate = roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
       : aggregateStatus([...roots.values()]);
+    const storage = this.lifecycle.signal.aborted ? null : this.storageReader.latest;
     const hostError = this.hostError ?? this.accountError;
-    return { aggregate: hostError === null ? aggregate
-      : { ...aggregate, state: 'error', lastError: hostError }, roots };
+    return {
+      aggregate: hostError === null ? aggregate : { ...aggregate, state: 'error', lastError: hostError },
+      roots,
+      accountStorage: storage === null ? null : { usedBytes: storage.used_bytes, quotaBytes: storage.quota_bytes },
+    };
   }
 
   /** One-root setup entry point retained until Task 8 replaces the 3A setup UI. */
@@ -1136,6 +1141,7 @@ export class SyncEngine {
   async onResume(): Promise<void> {
     await this.changeTail;
     this.hub?.reconnect();
+    this.readAccountStorage(true);
     const staleDocSocket = this.docSocket;
     this.docSocket = null;
     this.docSocketUrl = null;
@@ -1145,6 +1151,15 @@ export class SyncEngine {
       await held.runtime.onResume();
     }));
     staleDocSocket?.destroy();
+  }
+
+  /** Held roots already drive the shared reader at startup, on resume and after file changes. */
+  readAccountStorage(force = false): void {
+    if (this.lifecycle.signal.aborted || this.held.size > 0) return;
+    const read = force ? this.storageReader.refresh() : this.storageReader.read();
+    void read.then(() => {
+      if (!this.lifecycle.signal.aborted) this.emitStatus();
+    }).catch(() => undefined);
   }
 
   accountFeedHub(): FeedHub {

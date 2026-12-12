@@ -19,6 +19,57 @@ const invitation = {
 };
 
 describe('invitation poller', () => {
+  it('coalesces simultaneous foreground checks without an extra trailing read or notice', async () => {
+    const clock = new FakeClock();
+    const pending = deferred<{ invitations: Invitation[] }>();
+    const myInvitations = vi.fn(() => pending.promise);
+    const notice = vi.fn();
+    const poller = new InvitationPoller({ myInvitations }, notice, clock);
+    poller.start();
+    clock.advance(INVITATION_POLL_MS);
+    const requests = [poller.checkNow(), poller.checkNow()];
+    expect(myInvitations).toHaveBeenCalledOnce();
+    pending.resolve({ invitations: [invitation] });
+    await Promise.all(requests);
+    expect(myInvitations).toHaveBeenCalledOnce();
+    await poller.checkNow();
+    expect(notice).toHaveBeenCalledOnce();
+    poller.stop();
+  });
+
+  it('drops an old account response and gives the new account its own check after reset', async () => {
+    const pending = deferred<{ invitations: Invitation[] }>();
+    const next = { ...invitation, fromName: 'Bea' };
+    const myInvitations = vi.fn<SyncApi['myInvitations']>()
+      .mockReturnValueOnce(pending.promise).mockResolvedValue({ invitations: [next] });
+    const notice = vi.fn();
+    const poller = new InvitationPoller({ myInvitations }, notice, new FakeClock());
+    poller.start();
+    poller.reset();
+    poller.start();
+    const current = poller.checkNow();
+    expect(myInvitations).toHaveBeenCalledOnce();
+    pending.resolve({ invitations: [invitation] });
+    expect(await current).toEqual([next]);
+    expect(myInvitations).toHaveBeenCalledTimes(2);
+    expect(notice).toHaveBeenCalledExactlyOnceWith('Bea wants to share Research with you as editor');
+    poller.stop();
+  });
+
+  it('reads again after an answer even when an earlier check is pending', async () => {
+    const pending = deferred<{ invitations: Invitation[] }>();
+    const myInvitations = vi.fn<SyncApi['myInvitations']>()
+      .mockReturnValueOnce(pending.promise).mockResolvedValue({ invitations: [] });
+    const poller = new InvitationPoller({ myInvitations }, vi.fn(), new FakeClock());
+    poller.start();
+    const afterAnswer = poller.checkNow(true);
+    expect(myInvitations).toHaveBeenCalledOnce();
+    pending.resolve({ invitations: [invitation] });
+    expect(await afterAnswer).toEqual([]);
+    expect(myInvitations).toHaveBeenCalledTimes(2);
+    poller.stop();
+  });
+
   it('notifies once per new invitation id at startup and on the 15-minute interval', async () => {
     const clock = new FakeClock();
     const notice = vi.fn();

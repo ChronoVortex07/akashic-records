@@ -9,6 +9,7 @@ import {
   type FileView,
   type Modal,
   TFile,
+  TFolder,
   type WorkspaceLeaf,
 } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
@@ -136,10 +137,12 @@ export default class AkashicRecordsPlugin extends Plugin {
   private accountSync: AccountSync | null = null;
   private rootActionCoordinator: RootActionCoordinator | null = null;
   private invitationPoller: InvitationPoller | null = null;
+  private readonly visibleInvitationViews = new Set<HTMLElement>();
+  private offFeedStatus: (() => void) | null = null;
   readonly invitationActions: InvitationActions = new InvitationActions({
     accept: (id) => this.acceptInvitation(id),
     decline: (id) => this.declineInvitation(id),
-    refresh: () => this.checkInvitations(),
+    refresh: () => this.checkInvitations(true),
     generation: () => this.syncGeneration,
     notice: (message) => { if (!this.disposed) new Notice(message); },
   });
@@ -230,11 +233,6 @@ export default class AkashicRecordsPlugin extends Plugin {
     // Invalidate the account generation before the projection handles the same session signal.
     this.offSession = this.sessions.subscribe((state) => {
       if (this.syncIdentity(state) === this.syncAccountIdentity) return;
-      if (state.kind === 'signed_in') this.invitationPoller?.stop();
-      else {
-        this.invitationAccount = null;
-        this.invitationPoller?.reset();
-      }
       void this.setSyncState(state);
     });
     this.uiState = new AkashicUiState({
@@ -271,9 +269,19 @@ export default class AkashicRecordsPlugin extends Plugin {
       openPanel: () => { void this.activateView(); },
       newNote: (path, generation) => this.createExplorerItem(path, 'note', generation),
       newFolder: (path, generation) => this.createExplorerItem(path, 'folder', generation),
-      share: (rootId, generation) => this.openShareModalForRoot(rootId, generation),
+      share: (path, generation) => {
+        const context = this.rootMenuContext(path);
+        if (context === null || context.generation !== generation) return;
+        const folder = this.app.vault.getAbstractFileByPath(path);
+        if (!(folder instanceof TFolder)) return;
+        this.openShareTarget({
+          rootId: context.rootId, rel: context.rel, name: folder.name, kind: 'folder',
+        }, generation);
+      },
       more: (path, generation, event) => this.openExplorerMenu(path, generation, event),
       ensureSharedFolder: () => this.ensureSharedFolder(),
+      checkInvitations: () => this.checkInvitations(),
+      watchInvitations: (folder) => this.watchInvitations(folder),
     }, this.invitationActions);
     this.explorer.start();
     this.noteHeader = new NoteHeader(this.app.workspace, workspaceDocument, this.uiState, {
@@ -312,6 +320,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     });
 
     this.registerDomEvent(workspaceDocument, 'visibilitychange', () => {
+      this.updateInvitationCadence();
       if (workspaceDocument.visibilityState === 'visible') void this.resumeSync();
     });
     if (typeof window !== 'undefined') {
@@ -415,6 +424,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     this.disposed = true;
     this.workspaceReady = false;
     this.invitationPoller?.stop();
+    this.offFeedStatus?.();
+    this.offFeedStatus = null;
+    this.visibleInvitationViews.clear();
     this.syncGeneration++;
     this.offSession?.();
     this.offSession = null;
@@ -1006,9 +1018,41 @@ export default class AkashicRecordsPlugin extends Plugin {
     await this.app.vault.createFolder('Shared with me').catch(() => undefined);
   }
 
-  async checkInvitations(): Promise<void> {
+  async checkInvitations(afterAnswer = false): Promise<void> {
     if (this.disposed || this.sessions.getState().kind !== 'signed_in') return;
-    await this.invitationPoller?.checkNow();
+    await this.invitationPoller?.checkNow(afterAnswer);
+  }
+
+  /** A sidebar tab can stay mounted while hidden. Only visible surfaces need the faster timer. */
+  watchInvitations(element: HTMLElement, checkOnReveal = false): () => void {
+    const update = (visible: boolean): void => {
+      if (visible) {
+        if (checkOnReveal && !this.visibleInvitationViews.has(element)) {
+          void this.checkInvitations().catch(() => undefined);
+        }
+        this.visibleInvitationViews.add(element);
+      } else this.visibleInvitationViews.delete(element);
+      this.updateInvitationCadence();
+    };
+    const Observer = element.ownerDocument?.defaultView?.IntersectionObserver;
+    let watching = true;
+    const observer = Observer === undefined ? null : new Observer((entries) => {
+      if (!watching || this.disposed) return;
+      for (const entry of entries) update(entry.isIntersecting);
+    });
+    update(true);
+    observer?.observe(element);
+    return () => {
+      watching = false;
+      observer?.disconnect();
+      update(false);
+    };
+  }
+
+  private updateInvitationCadence(): void {
+    this.invitationPoller?.setVisible(
+      this.visibleInvitationViews.size > 0 && this.app.workspace.containerEl.doc.visibilityState === 'visible',
+    );
   }
 
   async acceptInvitation(id: string): Promise<VaultInfo> {
@@ -1284,6 +1328,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private async resumeSync(): Promise<void> {
+    void this.checkInvitations().catch(() => undefined);
     const engine = this.syncEngine;
     if (engine === null) return;
     await engine.onResume().catch(() => undefined);
@@ -1608,6 +1653,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (!leaf) {
       leaf = workspace.getRightLeaf(false) ?? workspace.getLeaf(true);
       await leaf.setViewState({ type: VIEW_TYPE_AKASHIC, active: true });
+    } else if (!leaf.isDeferred) {
+      // Count this explicit reveal once, even if the observer sees the same transition later.
+      if (leaf.view instanceof AkashicPanel) this.visibleInvitationViews.add(leaf.view.contentEl);
+      void this.checkInvitations().catch(() => undefined);
     }
     if (this.disposed) return;
     await workspace.revealLeaf(leaf);
@@ -1665,6 +1714,13 @@ export default class AkashicRecordsPlugin extends Plugin {
   private setSyncState(state: SessionState): Promise<void> {
     this.syncAccountIdentity = this.syncIdentity(state);
     const generation = ++this.syncGeneration;
+    this.offFeedStatus?.();
+    this.offFeedStatus = null;
+    const account = state.kind === 'signed_in'
+      ? `${serviceUrlIdentity(this.settings.serviceUrl)}\n${state.user.id}` : null;
+    if (account === null || account !== this.invitationAccount) this.invitationPoller?.reset();
+    else this.invitationPoller?.stop();
+    this.invitationAccount = account;
     // Invalidate actions now; an earlier network startup may still own the transition queue.
     this.rootActions?.stop();
     void this.syncEngine?.retire();
@@ -1682,17 +1738,6 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private async applySyncState(state: SessionState, generation: number): Promise<void> {
-    this.invitationPoller?.stop();
-    if (state.kind === 'signed_in') {
-      const account = `${serviceUrlIdentity(this.settings.serviceUrl)}\n${state.user.id}`;
-      if (account !== this.invitationAccount) {
-        this.invitationPoller?.reset();
-        this.invitationAccount = account;
-      }
-    } else {
-      this.invitationAccount = null;
-      this.invitationPoller?.reset();
-    }
     this.closeSyncModals();
     const previous = this.syncEngine;
     this.offSyncStatus?.();
@@ -1928,7 +1973,8 @@ export default class AkashicRecordsPlugin extends Plugin {
     let accountSync = this.accountSync;
     if (accountSync === null) {
       const api = this.createSyncApi();
-      accountSync = new AccountSync(engine, this.syncRegistry, api, engine.accountFeedHub(), coordinator);
+      const hub = engine.accountFeedHub();
+      accountSync = new AccountSync(engine, this.syncRegistry, api, hub, coordinator);
       if (
         this.disposed || generation !== this.syncGeneration
         || this.syncEngine !== engine || this.rootActions !== actions
@@ -1938,6 +1984,16 @@ export default class AkashicRecordsPlugin extends Plugin {
         return;
       }
       this.accountSync = accountSync;
+      engine.readAccountStorage();
+      let offline = hub.status === 'offline';
+      this.offFeedStatus = hub.onStatus((status) => {
+        if (status === 'offline') offline = true;
+        if (status === 'connected' && offline) {
+          offline = false;
+          engine.readAccountStorage();
+          void this.checkInvitations().catch(() => undefined);
+        }
+      });
     }
     const firstRootSelection = (await this.syncRegistry.roots()).length === 0;
     if (
