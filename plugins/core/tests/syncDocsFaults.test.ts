@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as Y from 'yjs';
 
 import type { DocManager } from '../src/sync/docs';
 import { NoteReplayQueue } from '../src/sync/noteReplay';
@@ -24,6 +25,9 @@ interface Row {
   cachedDownload?: boolean;
   afterStartup?: boolean;
   raceDeletion?: boolean;
+  afterClose?: boolean;
+  editAfterFault?: boolean;
+  undoPrefix?: boolean;
 }
 type Mode = 'retry' | 'restart';
 type Fault = 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'initial receipt' | 'ingest baseline' | `F1 ${string}`;
@@ -48,16 +52,34 @@ const rows: Row[] = [
 
 // Inapplicable cells, including the S5/S6 variants:
 // S1/S8 × F2 — already live at the edit, so there is no pass request.
+// S1 × F4/F5 — only after closing. Obsidian owns the open file. The closed
+// hook reuses the cached pass, with no new local generation for F3/F6.
 // S4/S8 × F3/F6 — received text and an effective no-op have no local relay acknowledgement.
 // S7 × F6 — the reset is intrinsic to S7, exercised even on its control run.
-function faults({ source }: Row): Fault[] {
+// R adds an independent disk edit to S2–S5 and the rename variants. While
+// S1 (including S5/S6) is open the editor saves its own visible text. R
+// applies again after close. S7 holds an existing upload and S8 tests a
+// no-op. Neither starts with a user disk edit or an initial download.
+function faults({ source, afterClose }: Row): Fault[] {
+  if (source === 'editor') return afterClose ? ['F4', 'F5'] : ['F3', 'F6'];
   const result: Fault[] = ['F4', 'F5'];
-  if (source !== 'editor' && source !== 'deletion') result.push('F2');
+  if (source !== 'deletion') result.push('F2');
   if (source !== 'incoming' && source !== 'deletion') {
     result.push('F3');
     if (source !== 'held') result.push('F6');
   }
   return result;
+}
+
+function cellName(row: Row, fault: Fault): string {
+  if (!row.editAfterFault) return row.name + ' × ' + fault;
+  if (row.source === 'incoming' && !row.cachedDownload && !row.afterStartup && fault === 'F4') {
+    return 'S4×F4×R typing draft into the undelivered placeholder preserves hello';
+  }
+  if (row.source === 'disk' && row.prefix && fault === 'F5') {
+    return 'S2/S5×F5×R another edit after a completed merge preserves remote exactly once';
+  }
+  return row.name + ' × ' + fault + ' × R';
 }
 
 async function setup(source: Source) {
@@ -110,8 +132,13 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
   const hook = { nodeId: id, kind: 'noteChangedRemotely' as const };
   if (row.afterStartup) await store.mutate({ deleteNodeIds: [id], deletePendingHooks: [hook] });
   const live = source === 'editor' || source === 'deletion' || source === 'another edit';
-  const expected = source === 'incoming' ? 'hello' : source === 'deletion' ? 'remote hell'
+  const initial = source === 'incoming' ? 'hello' : source === 'deletion' ? 'remote hell'
     : prefix || source === 'held' || source === 'another edit' ? merged : local;
+  const closeEditor = row.afterClose;
+  let editorOpen = source === 'editor';
+  let lastSave: string | undefined;
+  const result = closeEditor ? 'closed ' + initial : initial;
+  let expectedTexts = [result];
   const finalPath = rename ? moved : path;
   const clock = new FakeClock();
   const trace: Fault[] = [];
@@ -144,6 +171,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
   }
   const process = vault.processText.bind(vault);
   vi.spyOn(vault, 'processText').mockImplementation(async (file, fn) => {
+    expect(editorOpen, 'manager attempted an editor-owned write').toBe(false);
     checkReconciliation();
     fail('F4');
     await process(file, fn);
@@ -179,6 +207,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
         manager.resetNetwork([id]);
       }
     }
+    if (row.afterClose && editorOpen) return;
     const label = mutation ? 'mutate(' + Object.keys(mutation).sort().join('+') + ')' : key;
     const start = 'F1 ' + label + ' #';
     const point: Fault = `F1 ${label} #${1 + trace.filter((call) => call.startsWith(start)).length}`;
@@ -188,7 +217,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     if (mutation?.putNoteReceipts) {
       if (!injected && fault === 'initial receipt') await vault.rename(path, moved);
       fail('initial receipt');
-      if (written) fail('F5');
+      if (written && mutation.putNoteReceipts.some((receipt) => receipt.syncedSha256 !== undefined)) fail('F5');
     }
     // The split implementation writes the baseline *after* appendUpdate.
     // Once atomic, reject the single transaction containing both instead.
@@ -199,6 +228,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     const fixture = makeManager(server, wrapped, vault, [id], 300, undefined, undefined, undefined, undefined,
       () => pending.push(...fixture.manager.pendingNoteIds()), { set: clock.setTimeout, clear: clock.clearTimeout });
     manager = fixture.manager;
+    manager.isOpenInEditor = (nodeId) => nodeId === id && editorOpen;
     const issue = vi.mocked(fixture.api.issuePasses).getMockImplementation()!;
     vi.mocked(fixture.api.issuePasses).mockImplementation(async (ids) => {
       fail('F2');
@@ -217,6 +247,25 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
       return false;
     }
   }
+  // MemoryVault.writeText is silent. Route the modify event exactly as
+  // RootRuntime does, with the file read under DocManager's lifecycle.
+  async function notifySave() {
+    let ingestion: Promise<boolean> | undefined;
+    const unsubscribe = vault.onChange((change) => {
+      if (change.type === 'modify' && change.path === finalPath) ingestion = attempt(manager.ingestDisk(id));
+    });
+    vault.emit({ type: 'modify', path: finalPath, kind: 'file' });
+    unsubscribe();
+    expect(ingestion).toBeDefined();
+    await ingestion;
+  }
+  async function saveEditor(visible: string) {
+    expect(manager.isOpenInEditor(id)).toBe(true);
+    await vault.writeText(finalPath, visible);
+    lastSave = visible;
+    await notifySave();
+    expect(await vault.readText(finalPath)).toBe(visible);
+  }
   if (prefix && !live) await server.replaceText(id, remote);
   const first = start();
   try {
@@ -228,15 +277,27 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
         await server.replaceText(id, incoming);
         await waitFor(() => doc.getText('content').toString() === incoming, 'remote edit missing');
       }
+      if (editorOpen) await first.noteChangedRemotely([id]);
       armed = true;
       if (source === 'editor') {
         doc.getText('content').insert(doc.getText('content').length, ' local');
         await waitFor(() => !first.pendingNoteIds().size || injected && !holdingAck, 'editor acknowledgement missing');
-        // A rejected first append has no durable bytes yet. On restart the
-        // editor's normal file save is the surviving copy of the keystrokes.
-        if (mode === 'restart' && first.getStatusSummary().pendingUpdates) {
-          await vault.writeText(finalPath, doc.getText('content').toString());
-        } else await attempt(first.writeBack(id));
+        // A failed first append precedes the checkpoint that normally
+        // introduces S5's concurrent remote edit.
+        if (editorRemote) {
+          editorRemote = false;
+          await server.replaceText(id, remote);
+        }
+        await saveEditor(doc.getText('content').toString());
+        if (closeEditor) {
+          editorOpen = false;
+          first.detach(id);
+          await waitFor(() => first.ydoc(id) === null || injected, 'editor did not detach');
+          await server.replaceText(id, result);
+          await store.mutate({ putPendingHooks: [hook] });
+          // A failed detach compact leaves the remote hook queued for recovery.
+          hookFailed = injected || !await attempt(first.noteChangedRemotely([id]));
+        }
       } else if (source === 'deletion') {
         await vault.writeText(path, 'hell');
         await attempt(first.ingestDisk(id));
@@ -252,7 +313,7 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
         armed = true;
       }
       if (row.cachedDownload) await attempt(first.retryPendingNotes());
-      hookFailed = !await attempt(first.noteChangedRemotely([id]));
+      hookFailed = !!row.editAfterFault && injected || !await attempt(first.noteChangedRemotely([id]));
     } else {
       // Join the constructor's first flight without advancing any retry timer.
       await attempt(first.retryPendingNotes());
@@ -270,35 +331,89 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
       await attempt(first.resume([]));
       await waitFor(() => injected, 'fault was never reached: ' + fault);
     }
+    let delayedModify = false;
+    if (row.editAfterFault) {
+      expect(injected, fault).toBe(true);
+      // Early F1 rejections can precede the rename's triggering transaction.
+      const editPath = renamed ? moved : path;
+      const current = await vault.readText(editPath);
+      const beforeEdit = (await store.nodes())[0]!;
+      if (source === 'incoming') {
+        expect(pending).toEqual([]);
+        expect(uploads).toEqual([]);
+        if (fault === 'F4') {
+          expect(current).toBe('');
+          expect(await persistedText(store, id)).toBe('hello');
+          if (row.afterStartup) expect(beforeEdit.diskBaseline).toEqual(Y.mergeUpdates([]));
+        }
+      }
+      if (source === 'disk' && prefix && fault === 'F5') {
+        expect(current).toBe(merged);
+        expect(beforeEdit.syncedSha256).toBe(await hash('hello'));
+        const staged = new Y.Doc();
+        Y.applyUpdate(staged, beforeEdit.diskBaseline!);
+        expect(staged.getText('content').toString()).toBe(local);
+        staged.destroy();
+        expect(await persistedText(store, id)).toBe(merged);
+      }
+      // Concurrent insertions into an empty Y.Text can sort either way.
+      const typingIntoPlaceholder = source === 'incoming' && current === '';
+      expectedTexts = typingIntoPlaceholder ? ['hellodraft', 'drafthello'] : [(row.undoPrefix ? local : result) + '!'];
+      await vault.writeText(editPath, typingIntoPlaceholder ? 'draft' : (row.undoPrefix ? local : current) + '!');
+      if (row.afterStartup && (fault === 'F4' || fault === 'F5')) {
+        // Tree refresh can replace the original placeholder stats. Both the
+        // empty baseline and a completed write must survive that replacement.
+        await store.mutate({ putTreeNodes: [{ ...original, ...await vault.stat(editPath) }] });
+      }
+      // A failed checkpoint or release can leave an already receipted file
+      // with no disk retry. In that case the new edit has its own modify event.
+      delayedModify = beforeEdit.syncedSha256 === await hash(current) && !hookFailed;
+    }
     if (mode === 'restart') {
+      editorOpen = false;
       await first.dispose();
       await start().retryPendingNotes();
     } else if (source === 'another edit') await first.ingestDisk(id);
-    const saved = await hash(expected);
+    const hashes = await Promise.all(expectedTexts.map(hash));
     // Only fire the manager's actual scheduled retries. No attach, explicit sweep
     // or manual write-back here: a dropped disk job must leave the cell red.
     let settled = false;
     await waitFor(async () => {
       if (reset === manager && !resumed) {
         resumed = true;
-        await attempt(manager.resume(live ? [id] : []));
+        await attempt(manager.resume(live && !closeEditor ? [id] : []));
       }
       if (clock.timers.size) clock.advance(60_000);
       // TreeSync retains a rejected download hook and re-delivers it.
       if (hookFailed) hookFailed = !await attempt(manager.noteChangedRemotely([id]));
+      if (mode === 'retry' && delayedModify) {
+        delayedModify = false;
+        await notifySave();
+      }
+      const visible = manager.ydoc(id)?.getText('content').toString();
+      if (editorOpen && visible !== undefined && visible !== lastSave) await saveEditor(visible);
+      // Firing the timer dequeues it before the retry has loaded the note.
+      // A legacy receipt can already have the target hash in that gap.
+      const current = (await store.nodes())[0];
       settled = !hookFailed && manager.pendingNoteIds().size === 0 && manager.getStatusSummary().pendingUpdates === 0
-        && !clock.timers.size && (live && manager === first || manager.ydoc(id) === null)
-        && (await store.nodes())[0]?.syncedSha256 === saved && (!rename || renamed);
+        && !clock.timers.size && (live && !closeEditor && manager === first || manager.ydoc(id) === null)
+        && !current?.unreceiptedWrite && hashes.includes(current?.syncedSha256 ?? '') && (!rename || renamed);
       return settled;
     }, 'unsettled', 1500).catch((error: unknown) => {
       if (!(error instanceof Error && error.message === 'unsettled')) throw error;
     });
     expect(injected, fault).toBe(fault !== undefined);
     if (source === 'held') expect(reset).toBeDefined();
+    // Only a remote change guarantees a stale closed file. Purely local
+    // saves can finish by acknowledging already matching bytes on retry.
+    if (!live && (prefix || source === 'held')) expect(outstanding.length).toBeGreaterThan(0);
     expect(outstanding).not.toContain(false);
     const node = (await store.nodes())[0]!;
+    expect(node.unreceiptedWrite).toBeUndefined();
     expect({ path: node.path, revision: node.revision }).toEqual({ path: finalPath, revision: rename ? 2 : 1 });
     const durable = await persistedText(store, id);
+    const expected = expectedTexts.find((text) => text === durable) ?? expectedTexts[0]!;
+    const saved = await hash(expected);
     expect({
       disk: await vault.readText(finalPath), document: manager.ydoc(id)?.getText('content').toString() ?? durable,
       log: durable, relay: server.liveText(id) ?? server.kapi.text(id),
@@ -310,8 +425,8 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
     });
     expect((await server.flush(id)).text).toBe(expected);
     expect(server.kapi.text(id)).toBe(expected);
-    if (source === 'incoming') expect(pending).toEqual([]);
-    if (source === 'incoming' || source === 'deletion' && !row.raceDeletion) expect(uploads).toEqual([]);
+    if (source === 'incoming' && !row.editAfterFault) expect(pending).toEqual([]);
+    if (source === 'incoming' && !row.editAfterFault || source === 'deletion' && !row.raceDeletion) expect(uploads).toEqual([]);
     return [...trace];
   } finally {
     replay.mockRestore();
@@ -321,9 +436,10 @@ async function exercise(row: Row, mode: Mode, fault?: Fault) {
 }
 
 describe.each(['retry', 'restart'] as const)('DocManager fault matrix / %s', (mode) => {
-  for (const row of rows) {
-    it(row.name + ' × F1 each store transaction', async () => {
-      const trace = await exercise(row, 'retry');
+  function sweep(row: Row) {
+    const dimension = row.editAfterFault ? ' × R' : '';
+    it(row.name + ' × F1 each store transaction' + dimension, async () => {
+      const trace = await exercise({ ...row, editAfterFault: false }, 'retry');
       expect(trace.length).toBeGreaterThan(0);
       const failures: string[] = [];
       for (const point of trace) {
@@ -335,8 +451,24 @@ describe.each(['retry', 'restart'] as const)('DocManager fault matrix / %s', (mo
       }
       expect(failures).toEqual([]);
     }, 60_000);
-    it.each(faults(row))(row.name + ' × %s', async (fault) => { await exercise(row, mode, fault); });
+    for (const fault of faults(row)) {
+      it(cellName(row, fault), async () => { await exercise(row, mode, fault); });
+    }
   }
+  for (const row of rows) {
+    sweep(row);
+    if (row.source === 'editor') {
+      const closed = { ...row, name: row.name + ' after editor closes', afterClose: true };
+      sweep(closed);
+      sweep({ ...closed, editAfterFault: true });
+    }
+    if (['disk', 'legacy', 'incoming'].includes(row.source)) sweep({ ...row, editAfterFault: true });
+  }
+
+  // The same restart bytes as S2/S5×F4×R ("hello local!"). Here the user
+  // actually saw the remote prefix on disk and deliberately removed it.
+  it('S2/S5×F5×R deleting a delivered prefix differs from editing before delivery', () =>
+    exercise({ name: 'undo', source: 'disk', prefix: true, editAfterFault: true, undoPrefix: true }, mode, 'F5'));
 
   it('round-4: delayed tree rename bypasses a failed initial receipt (S3×F1 + S6)', () =>
     exercise({ name: 'delayed', source: 'legacy', prefix: true, rename: true }, mode, 'initial receipt'));

@@ -976,6 +976,7 @@ export class RootRuntime {
       putNodes: nodes.filter((node) => !created.has(node.id)).map((node) => {
         const copy = { ...node, mtime: 0 };
         delete copy.diskBaseline;
+        delete copy.unreceiptedWrite;
         delete copy.handoverBaseline;
         return copy;
       }) });
