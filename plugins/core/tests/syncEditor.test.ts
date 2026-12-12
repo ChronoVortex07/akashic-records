@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 
 import { history, historyKeymap } from '@codemirror/commands';
-import { EditorState, Transaction, type Extension } from '@codemirror/state';
+import { EditorState, type Extension } from '@codemirror/state';
+import { YSyncConfig } from 'y-codemirror.next';
 import { EditorView, keymap } from '@codemirror/view';
 import {
   HocuspocusProviderWebsocket,
@@ -16,7 +17,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CapabilitiesV2 } from '../src/client/contract';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { syncEditorExtension, type EditorSyncEngine } from '../src/sync/editor';
-import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
+import { SyncEngine, type SyncEngineApi, type SyncEngineDeps } from '../src/sync/engine';
 import type { WebSocketLike } from '../src/sync/feed';
 import { openRegistry, type Registry } from '../src/sync/registry';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
@@ -44,76 +45,31 @@ afterEach(async () => {
 });
 
 describe('syncEditorExtension', () => {
-  it('distinguishes the editing view from the Yjs mirror of the same note', async () => {
-    const f = fakeEditorEngine('');
-    const file = { path: 'Note.md' };
-    const local = vi.fn();
-    const remote = vi.fn();
-    const extensions = [editorInfoField.init(() => ({ file }) as never), syncEditorExtension(f.engine, local, remote)];
-    const views = [0, 1].map(() => new EditorView({ parent: document.body, extensions }));
+  it('observes one local Yjs transaction per paste and a nonlocal transaction for a peer update', async () => {
+    const f = fakeEditorEngine('start');
+    const text = f.document.getText('content');
+    const edits: boolean[] = [];
+    text.observe((_event, transaction) => {
+      edits.push(transaction.local && transaction.origin instanceof YSyncConfig);
+    });
+    const views = [editorView('', f.engine), editorView('', f.engine)];
     try {
-      await waitFor(() => f.engine.ingestDisk.mock.calls.length === 2, 'editors were not bound');
-      views[0]!.dispatch({ changes: { from: 0, insert: '![[photo.png]]' } });
+      await waitFor(() => views.every((view) => view.state.doc.toString() === 'start'), 'editors were not bound');
+      expect(edits).toEqual([]);
+      views[0]!.dispatch({ changes: { from: 0, insert: '![[photo.png]]' }, userEvent: 'input.paste' });
       views[1]!.dispatch({ changes: { from: 0, insert: 'x' } });
-      expect(local).toHaveBeenCalledTimes(2);
-      expect(remote).toHaveBeenCalledTimes(2);
-      const [first, second] = local.mock.calls.map((call) => call[5]);
-      expect(first).toBeDefined();
-      expect(second).not.toBe(first);
-      expect(remote.mock.calls[0]![3]).toBe(second);
-      expect(remote.mock.calls[1]![3]).toBe(first);
+      expect(edits).toEqual([true, true]);
+      const peer = new Y.Doc();
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(f.document));
+      peer.getText('content').insert(0, '![[private.png]]');
+      Y.applyUpdate(f.document, Y.encodeStateAsUpdate(peer));
+      peer.destroy();
+      expect(edits).toEqual([true, true, false]);
+      for (const view of views) expect(view.state.doc.toString()).toBe('![[private.png]]x![[photo.png]]start');
     } finally {
       for (const view of views) view.destroy();
       f.awareness.destroy();
     }
-  });
-
-  it('reports transactions individually when one editor update mixes remote and local embeds', async () => {
-    const f = fakeEditorEngine('start');
-    const local = vi.fn();
-    const remote = vi.fn();
-    const view = new EditorView({ parent: document.body, state: EditorState.create({
-      doc: 'start',
-      extensions: [
-        editorInfoField.init(() => ({ file: { path: 'Note.md' } }) as never),
-        syncEditorExtension(f.engine, local, remote),
-      ],
-    }) });
-    try {
-      await waitFor(() => userOf(f.awareness)?.uid === USER_ID, 'editor was not bound');
-      const first = view.state.update({ changes: { from: 0, insert: '![[mine.png]]' } });
-      const second = first.state.update({ changes: { from: 0, insert: '![[theirs.png]]' },
-        annotations: Transaction.remote.of(true) });
-      view.update([first, second]);
-      expect(local).toHaveBeenCalledOnce();
-      expect(local.mock.calls[0]![2].toString()).toBe('![[mine.png]]start');
-      expect(local.mock.calls[0]![4]).toBe(NOTE_ID);
-      expect(remote).toHaveBeenCalledOnce();
-      expect(remote.mock.calls[0]![1].toString()).toBe('![[theirs.png]]![[mine.png]]start');
-    } finally { view.destroy(); }
-  });
-
-  it('attributes pasted embeds to the local editor and ignores alignment and collaborator edits', async () => {
-    const f = fakeEditorEngine('start');
-    const localEdit = vi.fn();
-    const view = new EditorView({ parent: document.body, state: EditorState.create({
-      doc: '',
-      extensions: [
-        editorInfoField.init(() => ({ file: { path: 'Note.md' } }) as never),
-        syncEditorExtension(f.engine, localEdit),
-      ],
-    }) });
-    try {
-      await waitFor(() => view.state.doc.toString() === 'start', 'editor was not bound');
-      f.document.getText('content').insert(5, '![[private.png]]');
-      expect(localEdit).not.toHaveBeenCalled();
-      view.dispatch({ changes: { from: 0, insert: '![[photo.png]]' }, userEvent: 'input.paste' });
-      expect(localEdit).toHaveBeenCalledOnce();
-      const [file, before, after] = localEdit.mock.calls[0]!;
-      expect(file.path).toBe('Note.md');
-      expect(before.toString()).toBe('start![[private.png]]');
-      expect(after.toString()).toBe('![[photo.png]]start![[private.png]]');
-    } finally { view.destroy(); }
   });
 
   it('viewer is read-only before attachment and local transactions never reach Yjs', async () => {
@@ -424,7 +380,11 @@ describe('syncEditorExtension', () => {
     const store = await makeStore();
     const vault = new MemoryVault({ 'Note.md': 'hello' });
     await putNote(store, vault);
-    const engine = await makeEngine(server, store, vault);
+    const transactions: boolean[] = [];
+    const watch = vi.fn((_path: string, _id: string, doc: Y.Doc) => {
+      doc.on('update', (_bytes, _origin, _doc, tr) => transactions.push(tr.local));
+    });
+    const engine = await makeEngine(server, store, vault, watch);
     runningEngines.push(engine);
     await engine.start(binding(server));
     const view = editorView('hello', engine);
@@ -433,6 +393,8 @@ describe('syncEditorExtension', () => {
     await server.replaceText(NOTE_ID, 'hello remote');
     await waitFor(() => view.state.doc.toString() === 'hello remote', 'remote edit did not reach editor');
     const document = engine.ydoc(NOTE_ID)!;
+    expect(watch).toHaveBeenCalledWith('Note.md', NOTE_ID, document);
+    expect(transactions.at(-1)).toBe(false);
     let updates = 0;
     document.on('update', () => { updates += 1; });
 
@@ -519,11 +481,14 @@ class FeedSocket implements WebSocketLike {
   close(): void { this.readyState = 3; }
 }
 
-async function makeEngine(server: TestServer, store: LocalStore, vault: MemoryVault): Promise<SyncEngine> {
+async function makeEngine(
+  server: TestServer, store: LocalStore, vault: MemoryVault, onNoteDocument?: SyncEngineDeps['onNoteDocument'],
+): Promise<SyncEngine> {
   const storeName = `sync-editor-runtime-${databaseSequence++}`;
   const registry = await openRegistry(storeName, new IDBFactory());
   runningRegistries.push(registry);
   return new SyncEngine({
+    onNoteDocument,
     api: { ...apiFor(server), listVaults: async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault',
       role: (await store.getBinding())?.role ?? 'owner', ownerName: 'Alex' }] }) },
     registry,

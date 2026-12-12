@@ -2075,6 +2075,36 @@ describe('SyncEngine multi-root core', () => {
     expect(ready).toHaveBeenCalledOnce();
   });
 
+  it('reads account storage even when the only uncached file root fails to start', async () => {
+    const f = await fileRootFixture();
+    await f.registry.deleteRoot(ROOT_B);
+    await f.registry.putRoot({ ...(await f.registry.roots())[0]!, storeName: 'uncached' });
+    vi.spyOn(f.api, 'getTree').mockRejectedValue(new Error('offline'));
+    const storage = vi.spyOn(f.api, 'storage');
+    await expect(f.engine.startAll()).rejects.toThrow('offline');
+    expect(f.engine.runtime(ROOT_A)).not.toBeNull();
+    f.engine.readAccountStorage();
+    await tick();
+    expect(f.engine.status().accountStorage).toEqual({ usedBytes: 0, quotaBytes: 1_000_000_000 });
+    await f.engine.onResume();
+    expect(storage).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels an account storage refresh queued before disposal', async () => {
+    const f = await twoRootFixture();
+    const initial = deferred<StorageInfo>();
+    const storage = vi.spyOn(f.api, 'storage').mockReturnValueOnce(initial.promise);
+    f.engine.readAccountStorage();
+    await f.engine.onResume();
+    expect(storage).toHaveBeenCalledOnce();
+    await f.engine.stop();
+    initial.resolve({ used_bytes: 11, quota_bytes: 100,
+      max_file_bytes: 50, piece_bytes: 10, mobile_download_bytes: 20 });
+    await tick();
+    expect(storage).toHaveBeenCalledOnce();
+    expect(f.engine.status().accountStorage).toBeNull();
+  });
+
   it('starts every root with one account storage request', async () => {
     const fixture = await twoRootFixture();
     const storage = vi.spyOn(fixture.api, 'storage');

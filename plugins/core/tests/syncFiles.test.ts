@@ -2751,6 +2751,28 @@ describe('FileManager', () => {
     expect(f.notices).toEqual([{ kind: 'replaced', path: 'asset.bin', deviceName: 'iPad' }]);
   });
 
+  it('requires the current attachment bytes and a completed replacement upload before sharing', async () => {
+    const f = await fixture({ local: 'private', remote: 'private' });
+    await f.baseline('private');
+    await f.manager.start();
+    expect(await f.manager.contentCommitted(FILE)).toBe(true);
+    // Even before the vault event, the same-length replacement mismatches the committed hash.
+    await f.vault.writeBinary('asset.bin', bytes('partial'));
+    expect(await f.manager.contentCommitted(FILE)).toBe(false);
+    const start = f.api.startUpload.getMockImplementation()!;
+    f.api.startUpload.mockRejectedValue(quotaError());
+    f.api.info.used_bytes = f.api.info.quota_bytes;
+    await changed(f.manager, FILE);
+    expect(f.manager.status().quotaBlocked?.nodeId).toBe(FILE);
+    expect(f.nodes.get(FILE)?.contentVersionId).toBe(VERSION);
+    expect(await f.manager.contentCommitted(FILE)).toBe(false);
+    f.api.info.used_bytes = 0;
+    f.api.startUpload.mockImplementation(start);
+    await f.manager.refreshStorage();
+    expect(f.nodes.get(FILE)?.syncedSha256).toBe(await sha256Bytes(bytes('partial')));
+    expect(await f.manager.contentCommitted(FILE)).toBe(true);
+  });
+
   it('quota refusal parks uploads, notices once and resumes when room appears', async () => {
     const f = await fixture({ local: 'new' });
     const start = f.api.startUpload.getMockImplementation()!;

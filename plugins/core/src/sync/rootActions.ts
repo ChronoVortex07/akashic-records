@@ -17,6 +17,7 @@ import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordin
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
 export interface RootActionEngine extends CompanionEngine {
+  fileContentCommitted(path: string, nodeId: string): Promise<boolean>;
   createRootRecord(root: RootInfo, path: string, state?: RootState): RootRecord;
   placementAvailable(path: string, rootId?: string): Promise<boolean>;
   nodeIdForPath(path: string): Promise<string | null>;
@@ -94,6 +95,10 @@ export class SplitBusyError extends SyncApiError {
     super('split_busy', 'Split is busy');
     this.name = 'SplitBusyError';
   }
+}
+
+export class UncommittedFileError extends Error {
+  constructor() { super('The linked file has not finished syncing'); }
 }
 
 /** Failures after which the split may have reached the server; `invalid_response` is an applied split we could not read. */
@@ -254,6 +259,7 @@ export class RootActions {
     const split = await this.splitFor(target, source && { node: source, kind: 'note' });
     this.checkActive();
     const companions = await this.companionRoots(items);
+    await this.requireCommitted(items);
     this.checkActive();
     await this.api.invite(split.rootId, invite.email, invite.role, [
       ...invite.withRoots, ...companions.map(({ rootId }) => rootId)]);
@@ -287,6 +293,7 @@ export class RootActions {
       }
     }
     for (const [id, group] of groups) {
+      await this.requireCommitted(companions);
       checkSource();
       await this.api.grantCompanions(id, [...group]);
     }
@@ -296,6 +303,16 @@ export class RootActions {
 
   private requireNode(expected: CompanionNode, kind: 'note' | 'file'): void {
     if (!matchesNode(this.engine, expected, kind)) throw new Error('The shared item changed');
+  }
+
+  private async requireCommitted(files: readonly CompanionNode[]): Promise<void> {
+    for (const { path, nodeId } of files) {
+      this.checkActive();
+      if (!await this.engine.fileContentCommitted(path, nodeId)) throw new UncommittedFileError();
+    }
+    if (files.some(({ path, nodeId }) => this.engine.committedFileId(path) !== nodeId)) {
+      throw new Error('The shared item changed');
+    }
   }
 
   private async companionRoots(companions: readonly CompanionCandidate[], checkSource?: () => void) {
@@ -327,11 +344,10 @@ export class RootActions {
     // A replacement must never inherit a previous file's retry intent.
     const key = JSON.stringify([target.rootId, pathKey(target.rel), pin?.node.nodeId]);
     let intent = this.splitIntents.get(key);
-    // The feed can mount the note before a failed invitation reloads its candidates.
-    // Accept a changed target only for our completed split of this exact node.
+    // The feed can confirm our split even if we lost its HTTP response.
     if (pin?.kind === 'note' && (pin.node.rootId !== target.rootId || pin.node.rel !== target.rel)) {
       const { rootId, rel } = pin.node;
-      if (rel !== '' || intent?.completedRootId !== rootId ||
+      if (rel !== '' || intent?.nodeId !== pin.node.nodeId || (intent.completedRootId ?? intent.newRootId) !== rootId ||
         this.engine.rootRecord(rootId)?.mount?.parentRootId !== target.rootId) {
         throw new Error('The shared note changed');
       }
@@ -353,7 +369,7 @@ export class RootActions {
       this.splitIntents.set(key, intent);
     }
     try {
-      intent.completedRootId = (await this.splitWithRetry(target, intent, verify)).id;
+      intent.completedRootId = (await this.splitWithRetry(target, intent, verify, pin)).id;
       return { rootId: intent.completedRootId, key };
     } catch (error) {
       // Only a transient failure may have reached the server: keep the intent so the retry replays it.
@@ -362,11 +378,15 @@ export class RootActions {
     }
   }
 
-  private async splitWithRetry(target: ShareTarget, intent: SplitIntent, verify: () => void): Promise<RootInfo> {
+  private async splitWithRetry(target: ShareTarget, intent: SplitIntent, verify: () => void, pin?: PinnedSplit): Promise<RootInfo> {
     const started = this.clock.monotonic();
     let delay = 1_000;
     for (;;) {
       try {
+        if (pin?.kind === 'file') {
+          verify();
+          await this.requireCommitted([pin.node]);
+        }
         verify();
         return await this.api.splitRoot(target.rootId, intent.nodeId, intent.newRootId, intent.intentId);
       } catch (error) {

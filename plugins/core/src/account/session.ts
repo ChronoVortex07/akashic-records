@@ -76,6 +76,10 @@ export class SessionManager {
   private readonly retryWaits = new Map<unknown, () => void>();
   private disposed = false;
   private signOutGeneration = 0;
+  private generation = 0;
+
+  /** Stable across access/refresh token rotation, unique to a configured sign-in. */
+  get accountGeneration(): number { return this.generation; }
 
   constructor(
     private readonly transport: HttpTransport,
@@ -92,6 +96,7 @@ export class SessionManager {
     const normalized = normalizeBaseUrl(baseUrl);
     const nextBaseUrl = normalized.ok ? normalized.url : null;
     if (nextBaseUrl === this.configuredBaseUrl) return;
+    this.generation++;
     this.configuredBaseUrl = nextBaseUrl;
     this.session = null;
     this.accessToken = null;
@@ -161,7 +166,7 @@ export class SessionManager {
     if (cancelled()) return this.state;
     const token = this.parseTokenSuccess(response);
     if (token !== null) {
-      if (ownsPending()) this.storeToken(token, baseUrl, deviceName.trim(), this.configuredBaseUrl === baseUrl);
+      if (ownsPending()) this.storeToken(token, baseUrl, deviceName.trim(), this.configuredBaseUrl === baseUrl, true);
       return this.state;
     }
 
@@ -195,6 +200,7 @@ export class SessionManager {
   async signOut(): Promise<boolean> {
     if (this.disposed) return false;
     this.signOutGeneration++;
+    this.generation++;
     const session = this.session ?? this.readSession();
     let accessToken = this.session !== null && this.accessToken !== null &&
       this.accessToken.expiresAt > this.clock.monotonic() ? this.accessToken.value : null;
@@ -244,6 +250,7 @@ export class SessionManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.generation++;
     this.listeners.clear();
     for (const [handle, settle] of this.retryWaits) {
       this.clock.clearTimeout(handle);
@@ -410,7 +417,7 @@ export class SessionManager {
       this.session?.refresh_token === session?.refresh_token;
   }
 
-  private storeToken(token: TokenResponse, baseUrl: string, deviceName: string, active: boolean): void {
+  private storeToken(token: TokenResponse, baseUrl: string, deviceName: string, active: boolean, login = false): void {
     if (this.disposed) return;
     const stored: PersistedSession = {
       v: 1,
@@ -422,6 +429,8 @@ export class SessionManager {
     };
     this.writeSecret(JSON.stringify(stored));
     if (!active) return;
+    if (login || this.session?.user.id !== stored.user.id ||
+      this.session.device_session_id !== stored.device_session_id) this.generation++;
     this.session = stored;
     this.accessToken = {
       value: token.access_token,
@@ -480,6 +489,7 @@ export class SessionManager {
     if (this.disposed) return;
     this.writeSecret('');
     if (!active) return;
+    this.generation++;
     this.session = null;
     this.accessToken = null;
     this.setState(state);

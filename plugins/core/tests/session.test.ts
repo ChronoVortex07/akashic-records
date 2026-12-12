@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   pendingSecretName,
   sessionSecretName,
@@ -8,6 +8,7 @@ import {
 import { SignInFlow } from '../src/account/signin';
 import { API_VERSION_HEADER, CLIENT_API_VERSION, type TokenResponse, type UserInfo } from '../src/client/contract';
 import { NetworkError, type HttpRequest, type HttpResponse, type HttpTransport } from '../src/client/transport';
+import { SyncApi } from '../src/sync/api';
 import { BASE, FakeClock, deferred, errorBody, flush, json } from './helpers';
 
 const ID = '0123456789abcdef';
@@ -115,6 +116,50 @@ function pendingState(openedUrl: string): string {
 async function settle(): Promise<void> {
   await flush();
 }
+
+describe('sync requests across session changes', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('never retries a late grant 401 under a new sign-in on the same service', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    const tokens = [tokenResponse(), { ...tokenResponse(ACCESS_2, REFRESH_2),
+      device_session_id: '3'.repeat(32), user: { ...USER, id: '4'.repeat(32) } }];
+    const sessions = newConfiguredManager(async () => json(200, tokens.shift()), secrets, clock);
+    const login = async () => {
+      secrets.set(pendingSecretName(ID), persistedPending(clock));
+      await sessions.exchangeCode(CODE, VERIFIER, 'iPad', 'ios');
+    };
+    await login();
+    const late = deferred<HttpResponse>();
+    const requests = responseTransport(() => late.promise);
+    const api = new SyncApi(requests.transport, sessions, BASE, 1000);
+    const grant = api.grantCompanions('a'.repeat(32), ['b'.repeat(32)]);
+    await flush();
+    expect(requests.calls).toHaveLength(1);
+    await login();
+    expect(await sessions.getAccessToken(BASE)).toBe(ACCESS_2);
+    late.resolve(json(401, errorBody('auth_invalid')));
+    await expect(grant).rejects.toMatchObject({ kind: 'auth' });
+    expect(requests.calls.map((call) => call.headers.Authorization)).toEqual([`Bearer ${ACCESS_1}`]);
+  });
+
+  it('keeps expired-token refresh failures transient for people lookup', async () => {
+    const clock = new FakeClock();
+    const secrets = new MemorySecrets();
+    secrets.set(sessionSecretName(ID), persistedSession());
+    const sessions = newConfiguredManager(async () => { throw new NetworkError('offline'); }, secrets, clock);
+    const api = new SyncApi(vi.fn(), sessions, BASE, 1000);
+    const result = api.people('a'.repeat(32)).catch((error: unknown) => error);
+    await flush();
+    clock.advance(1000);
+    await flush();
+    clock.advance(3000);
+    expect(await result).toMatchObject({ kind: 'network' });
+    expect(sessions.getState().kind).toBe('signed_in');
+  });
+});
 
 describe('session secret names', () => {
   it('uses vault-install-specific names containing only safe characters', () => {

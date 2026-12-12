@@ -722,6 +722,27 @@ describe('SyncApi', () => {
     ]);
   });
 
+  it.each(['getAccessToken', 'onUnauthorized'] as const)('stops if the sign-in changes during %s', async (method) => {
+    const auth = { ...authSource(), accountGeneration: 1 };
+    auth[method].mockImplementationOnce(async () => {
+      auth.accountGeneration++;
+      return 'next-account';
+    });
+    const transport = vi.fn(async () => response(401, {}));
+    const api = new SyncApi(transport, auth, 'https://service.test', 1_000);
+    await expect(api.grantCompanions(vaultId, [nodeId])).rejects.toMatchObject({ kind: 'auth' });
+    expect(transport).toHaveBeenCalledTimes(method === 'getAccessToken' ? 0 : 1);
+  });
+
+  it('reports a network failure during forced refresh as transient', async () => {
+    const auth = authSource();
+    auth.onUnauthorized.mockRejectedValueOnce(new NetworkError('offline'));
+    const transport = vi.fn(async () => response(401, {}));
+    const api = new SyncApi(transport, auth, 'https://service.test', 1_000);
+    await expect(api.people(vaultId)).rejects.toMatchObject({ kind: 'network' });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
   it('refreshes after one 401 and retries exactly once', async () => {
     const replies = [response(401, { error: { code: 'auth_invalid', message: 'no', request_id: 'req_1' } }), response(200, { vaults: [] })];
     const transport = vi.fn(async (_request: Parameters<HttpTransport>[0]) => replies.shift()!);

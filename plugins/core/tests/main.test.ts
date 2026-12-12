@@ -13,7 +13,8 @@ import { base64url } from '../src/account/pkce';
 import { pendingSecretName, sessionSecretName } from '../src/account/session';
 import * as connection from '../src/client/connection';
 import { SyncEngine } from '../src/sync/engine';
-import * as editor from '../src/sync/editor';
+import * as Y from 'yjs';
+import { YSyncConfig } from 'y-codemirror.next';
 import type { Person } from '../src/sync/contract';
 import { SyncApi, SyncApiError } from '../src/sync/api';
 import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
@@ -609,6 +610,7 @@ describe('plugin account wiring', () => {
     });
     const engine: RootActionEngine = {
       userId: USER.id, rootForPath: () => null, shareableNodeId: () => null, committedFileId: () => null,
+      fileContentCommitted: async () => false,
       prepareLocalSubtree: vi.fn(),
       commitLocalSubtree: vi.fn(),
       mountRoot: vi.fn(),
@@ -2991,13 +2993,12 @@ describe('plugin account wiring', () => {
     let plugin: AkashicRecordsPlugin;
     afterEach(() => plugin.onunload());
 
-    async function linkedFixture(item = false, privateNote = false) {
+    async function linkedFixture(item = false, privateNote = false, initial: string[] = []) {
       const harness = setup();
       const { app } = harness;
       plugin = harness.plugin;
       const clock = new FakeClock();
       vi.spyOn(connection, 'defaultClock').mockReturnValue(clock);
-      const extension = vi.spyOn(editor, 'syncEditorExtension');
       const handlers = new Map<string, (...args: unknown[]) => void>();
       await app.vault.createFolder('Notes');
       await app.vault.createFolder('Media');
@@ -3007,8 +3008,14 @@ describe('plugin account wiring', () => {
         app.vault.createBinary(path, new Uint8Array([1]).buffer)));
       const unresolved = new Set<string>();
       const uploading = new Set<string>();
-      let doc = Text.empty;
-      let embeds: { link: string; original: string; position: { start: { offset: number } } }[] = [];
+      const committedBytes = new Map(files.map(({ path }) => [path, 1]));
+      let doc = Text.of(initial.map((link) => `![[${link}]]`).concat(''));
+      const document = new Y.Doc();
+      document.getText('content').insert(0, doc.toString());
+      let live = true;
+      let saved = doc.toString();
+      let embeds = initial.map((link) => ({ link }));
+      vi.spyOn(app.vault, 'read').mockImplementation(async () => saved);
       const cache = {
         on: (event: string, fn: (...args: unknown[]) => void) => { handlers.set(event, fn); return {}; },
         getFileCache: () => ({ embeds }),
@@ -3040,7 +3047,13 @@ describe('plugin account wiring', () => {
         rootForPath: (path: string) => records.find((r) => r.path === path || path.startsWith(`${r.path}/`)) ?? null,
         rootRecord: (rootId: string) => records.find((r) => r.rootId === rootId) ?? null,
         shareableNodeId: node,
+        ydoc: () => live ? document : null,
         committedFileId: (path: string) => uploading.has(path) || path === note.path ? null : node(path),
+        fileContentCommitted: async (path: string, id: string) => {
+          const file = files.find((item) => item.path === path);
+          return !!file && !uploading.has(path) && node(path) === id &&
+            new Uint8Array(await app.vault.readBinary(file))[0] === committedBytes.get(path);
+        },
         nodeIdForPath: async (path: string) => node(path),
       });
       const access = new Map<string, Person[]>([[lead, [owner, sam, lee]], [media, [owner, lee]]]);
@@ -3056,20 +3069,31 @@ describe('plugin account wiring', () => {
       const modal = () => open.mock.contexts.at(-1)! as Modal;
       const buttons = () => (modal().contentEl as unknown as FakeEl).settings[0]!.controls as
         Array<{ label: string; handler(): void }>;
-      const view = {};
-      const mirror = {};
-      function indexed(links: string[], prefix = 0) {
-        embeds = links.map((link, i) => ({ link, original: doc.line(i + 1).text.slice(prefix),
-          position: { start: { offset: doc.line(i + 1).from + prefix } } }));
-        handlers.get('changed')?.(note, doc.toString(), cache.getFileCache());
+      const view = new YSyncConfig(document.getText('content'), null);
+      const mirror = new YSyncConfig(document.getText('content'), null);
+      (plugin.syncEngine as unknown as { onNoteDocument(path: string, id: string, doc: Y.Doc): void })
+        .onNoteDocument(note.path, `node:${note.path}`, document);
+      function indexed(links: string[]) {
+        embeds = links.map((link) => ({ link }));
+        saved = doc.toString();
+        note.stat.mtime++;
+        handlers.get('changed')?.(note, saved, cache.getFileCache());
       }
-      function change(spec: ChangeSpec, local = true, mirrored = false) {
+      function change(spec: ChangeSpec, local = true, secondLeaf = false) {
         const changes = ChangeSet.of(spec, doc.length);
-        const after = changes.apply(doc);
-        if (mirrored) extension.mock.calls[0]![2]!(note, after, changes, mirror);
-        if (local) extension.mock.calls[0]![1]!(note, doc, after, changes, `node:${note.path}`, view);
-        else extension.mock.calls[0]![2]!(note, after, changes, view);
-        doc = after;
+        const target = local ? document : new Y.Doc();
+        if (!local) Y.applyUpdate(target, Y.encodeStateAsUpdate(document));
+        const text = target.getText('content');
+        target.transact(() => changes.iterChanges((from, to, start, _end, insert) => {
+          if (to > from) text.delete(start, to - from);
+          if (insert.length) text.insert(start, insert.toString());
+        }), secondLeaf ? mirror : view);
+        if (!local) {
+          Y.applyUpdate(document, Y.encodeStateAsUpdate(target), Symbol('remote relay'));
+          target.destroy();
+        }
+        doc = changes.apply(doc);
+        expect(document.getText('content').toString()).toBe(doc.toString());
       }
       function update(next: string[], local = true, index = true, literals = next.map((link) => `![[${link}]]`)) {
         const after = Text.of(literals.concat(''));
@@ -3086,8 +3110,232 @@ describe('plugin account wiring', () => {
       const committed = () => { for (const [notify] of nodes.mock.calls) notify(); };
       return { app, access, records, people, split, grant, open, modal, buttons, update, settle, note, files, identities,
         unresolved, uploading, resolved, committed, transition, indexed, change, fire,
+        closeEditor: () => { live = false; document.destroy(); },
+        stale: (data: string, links: string[] = []) =>
+          handlers.get('changed')?.(note, data, { embeds: links.map((link) => ({ link })) }),
+        committedBytes,
+        remoteProperty: () => {
+          const peer = new Y.Doc();
+          peer.getMap('properties').set('color', 'blue');
+          Y.applyUpdate(document, Y.encodeStateAsUpdate(peer));
+          peer.destroy();
+        },
+        resizeInMirror: () => change({ from: '![[b.jpg'.length, insert: '|200' }, true, true),
         title: () => (modal().titleEl as unknown as FakeEl).textContent };
     }
+
+    it.each([true, false])('waits for the quota-blocked replacement before sharing (automatic %s)', async (automatic) => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: automatic });
+      const path = 'Media/c.pdf';
+      await f.app.vault.modifyBinary(f.files[2]!, new Uint8Array([2]).buffer);
+      const badge = vi.spyOn(plugin.syncEngine!, 'badgeFor').mockImplementation((value) =>
+        value === path ? { badge: 'waiting-for-storage', detail: 'Waiting for storage' } : null);
+      f.update(['c.pdf']);
+      await f.settle();
+      await f.settle(10_000);
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+      expect(f.open).not.toHaveBeenCalled();
+      badge.mockReturnValue(null);
+      f.committedBytes.set(path, 2);
+      f.committed();
+      await f.settle();
+      if (!automatic) {
+        expect(f.title()).toBe('Share c.pdf with the people who have UntitledFFEF?');
+        f.buttons()[0]!.handler();
+        await f.settle();
+      }
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/c.pdf']);
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, [f.split.mock.calls[0]![2]]);
+    });
+
+    it.each(['prompt', 'split'] as const)('rechecks the local bytes after a delayed %s', async (stage) => {
+      const f = await linkedFixture();
+      const split = f.split.getMockImplementation()!;
+      const replace = () => f.app.vault.modifyBinary(f.files[1]!, new Uint8Array([2]).buffer);
+      if (stage === 'split') f.split.mockImplementationOnce(async (...args) => {
+        await replace();
+        return split(...args);
+      });
+      f.update(['b.jpg']);
+      await f.settle();
+      if (stage === 'prompt') await replace();
+      f.buttons()[0]!.handler();
+      await f.settle();
+      expect(f.split).toHaveBeenCalledTimes(stage === 'prompt' ? 0 : 1);
+      expect(f.grant).not.toHaveBeenCalled();
+      f.committedBytes.set('Media/b.jpg', 2);
+      f.committed();
+      await f.settle();
+      expect(f.open).toHaveBeenCalledTimes(2);
+      f.buttons()[0]!.handler();
+      await f.settle();
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, [f.split.mock.calls[0]![2]]);
+    });
+
+    it('refuses the whole grant if the first file changes while verifying the last', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      const engine = plugin.syncEngine!;
+      const check = engine.fileContentCommitted.bind(engine);
+      vi.spyOn(engine, 'fileContentCommitted').mockImplementation(async (path, id) => {
+        if (path === 'Media/c.pdf' && f.split.mock.calls.length === 2 && f.committedBytes.get('Media/b.jpg') === 1) {
+          await f.app.vault.modifyBinary(f.files[1]!, new Uint8Array([2]).buffer);
+        }
+        return check(path, id);
+      });
+      f.update(['b.jpg', 'c.pdf']);
+      await f.settle();
+      expect(f.split).toHaveBeenCalledTimes(2);
+      expect(f.grant).not.toHaveBeenCalled();
+      f.committedBytes.set('Media/b.jpg', 2);
+      f.committed();
+      await f.settle();
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, f.split.mock.calls.slice(0, 2).map((call) => call[2]));
+    });
+
+    it('ignores an obsolete index after the document has closed', async () => {
+      const f = await linkedFixture();
+      f.update([]);
+      f.closeEditor();
+      f.stale('![[b.jpg]]', ['b.jpg']);
+      await flush();
+      await f.settle();
+      expect(f.people).not.toHaveBeenCalled();
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+    });
+
+    it('preserves the offer but requires consent for a save no live document can attest to', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['b.jpg'], true, false);
+      f.closeEditor();
+      f.indexed(['b.jpg']);
+      await flush();
+      await f.settle();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.open).toHaveBeenCalledOnce();
+    });
+
+    it('requires consent when the indexed destination is temporarily unresolved', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['b.jpg'], true, false);
+      f.unresolved.add('b.jpg');
+      f.indexed(['b.jpg']);
+      f.unresolved.clear();
+      f.resolved();
+      await f.settle();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.open).toHaveBeenCalledOnce();
+    });
+
+    it('requires consent for remote additions, then authorizes a new purely local window', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['c.pdf'], false);
+      await f.settle();
+      expect(f.title()).toBe('Share c.pdf with the people who have UntitledFFEF?');
+      expect(f.split).not.toHaveBeenCalled();
+      f.buttons()[2]!.handler();
+      await f.settle();
+      f.update(['c.pdf', 'b.jpg']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, [f.split.mock.calls[0]![2]]);
+    });
+
+    it('requires consent even for a non-text remote Yjs update in the window', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['c.pdf'], true, false);
+      f.remoteProperty();
+      f.indexed(['c.pdf']);
+      await f.settle();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+      expect(f.open).toHaveBeenCalledOnce();
+    });
+
+    it('does not share an indexed embed wrapped in backticks before the debounce', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['b.jpg']);
+      f.change([{ from: 0, insert: '`' }, { from: 10, insert: '`' }]);
+      await f.settle();
+      f.indexed([]);
+      await f.settle();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+    });
+
+    it('keeps an upload-dependent offer after switching editors', async () => {
+      const f = await linkedFixture();
+      f.uploading.add('Media/b.jpg');
+      f.update(['b.jpg']);
+      await f.settle();
+      f.closeEditor();
+      f.uploading.clear();
+      f.committed();
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe('Share b.jpg with the people who have UntitledFFEF?');
+    });
+
+    it('ignores an obsolete save while waiting for the latest metadata and upload', async () => {
+      const f = await linkedFixture();
+      f.uploading.add('Media/b.jpg');
+      f.update(['b.jpg']);
+      await f.settle();
+      f.change({ from: 0, insert: 'x' });
+      f.change({ from: 0, insert: 'y' });
+      f.stale('x![[b.jpg]]\n');
+      f.uploading.clear();
+      f.committed();
+      await f.settle();
+      expect(f.open).not.toHaveBeenCalled();
+      f.indexed(['b.jpg']);
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe('Share b.jpg with the people who have UntitledFFEF?');
+    });
+
+    it.each(['code sample', 'page fragment', 'second leaf'])('keeps the real embed across a %s', async (edit) => {
+      const f = await linkedFixture();
+      const name = edit === 'page fragment' ? 'c.pdf' : 'b.jpg';
+      f.uploading.add('Media/' + name);
+      if (edit === 'code sample') {
+        f.change({ from: 0, insert: '`![[b.jpg]]`' });
+        f.indexed([]);
+        f.change({ from: 0, insert: '![[b.jpg]]\n' });
+      } else {
+        f.update([name]);
+        await f.settle();
+        if (edit === 'second leaf') f.resizeInMirror();
+        else f.change({ from: '![[c.pdf'.length, insert: '#page=2' });
+      }
+      f.indexed([edit === 'page fragment' ? 'c.pdf#page=2' : name]);
+      f.uploading.clear();
+      f.committed();
+      await f.settle();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe(`Share ${name} with the people who have UntitledFFEF?`);
+    });
+
+    it('prompts for a local paste with an unrelated collaborator change in the same window', async () => {
+      const f = await linkedFixture();
+      await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
+      f.update(['b.jpg'], true, false);
+      f.change({ from: 0, insert: 'x' }, false);
+      f.indexed(['b.jpg']);
+      await f.settle();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.title()).toBe('Share b.jpg with the people who have UntitledFFEF?');
+    });
 
     it('never shares from a manager’s untracked rescue note inside an active placement', async () => {
       const f = await linkedFixture(true, true);
@@ -3166,7 +3414,7 @@ describe('plugin account wiring', () => {
       expect(f.grant).not.toHaveBeenCalled();
     });
 
-    it.each(['companion', 'invite', 'replaced note', 'unticked file'])('checks the mounted note on retry after %s', async (failure) => {
+    it.each(['lost response', 'companion', 'invite', 'replaced note', 'unticked file'])('checks the mounted note on retry after %s', async (failure) => {
       const f = await linkedFixture(true);
       f.update(['b.jpg'], false);
       const invite = vi.spyOn(SyncApi.prototype, 'invite').mockResolvedValue({} as never);
@@ -3175,11 +3423,12 @@ describe('plugin account wiring', () => {
         const root = await split(...args);
         f.records.unshift({ ...f.records[0]!, rootId: root.id, kind: 'file', name: f.note.name, path: f.note.path,
           mount: { parentRootId: folder, mountNodeId: 'mount' } });
+        if (failure === 'lost response') throw offline;
         return root;
       });
       const offline = new SyncApiError('network', 'offline');
       if (failure === 'companion') f.split.mockRejectedValueOnce(offline);
-      else invite.mockImplementationOnce(async () => {
+      else if (failure !== 'lost response') invite.mockImplementationOnce(async () => {
         if (failure === 'replaced note') f.identities.set(f.note.path, 'replacement');
         throw offline;
       });
@@ -3195,7 +3444,8 @@ describe('plugin account wiring', () => {
       };
       await send();
       const nested = f.split.mock.calls[0]![2];
-      expect(invite).toHaveBeenCalledTimes(failure === 'companion' ? 0 : 1);
+      const invited = failure === 'companion' || failure === 'lost response' ? 0 : 1;
+      expect(invite).toHaveBeenCalledTimes(invited);
       if (failure === 'unticked file') {
         const row = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds-file')!;
         Object.assign(row.children[0]!, { checked: false });
@@ -3206,7 +3456,7 @@ describe('plugin account wiring', () => {
         expect(invite).toHaveBeenCalledOnce();
         return;
       }
-      expect(invite).toHaveBeenCalledTimes(failure === 'companion' ? 1 : 2);
+      expect(invite).toHaveBeenCalledTimes(invited + 1);
       expect(invite).toHaveBeenLastCalledWith(nested, 'other@example.com', 'editor',
         failure === 'unticked file' ? [] : [f.split.mock.calls[1]![2]]);
       expect(f.split.mock.calls.filter(([, node]) => node === `node:${f.note.path}`)).toHaveLength(1);
@@ -3249,12 +3499,12 @@ describe('plugin account wiring', () => {
         expect(f.grant).not.toHaveBeenCalled();
       });
 
-    it('maps a local occurrence only once when a second editor mirrors the same changes', async () => {
+    it('shares a new destination once across two editor leaves', async () => {
       const f = await linkedFixture();
       await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
-      f.change({ from: 0, insert: '![[b.jpg]]' }, true, true);
+      f.change({ from: 0, insert: '![[b.jpg]]' });
       f.change({ from: 0, insert: 'x' }, true, true);
-      f.indexed(['b.jpg'], 1);
+      f.indexed(['b.jpg']);
       await f.settle();
       expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
       expect(f.grant).toHaveBeenCalledOnce();
@@ -3319,14 +3569,19 @@ describe('plugin account wiring', () => {
       expect(f.grant).not.toHaveBeenCalled();
     });
 
-    it('attributes only the local embed when a collaborator adds another before indexing', async () => {
+    it('requires consent for both files when a collaborator adds another before indexing', async () => {
       const f = await linkedFixture();
       await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
       f.update(['b.jpg'], true, false);
       f.update(['c.pdf', 'b.jpg'], false);
       await f.settle();
-      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg']);
-      expect(f.grant).toHaveBeenCalledOnce();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+      expect(f.title()).toBe('Share 2 files with the people who have UntitledFFEF?');
+      f.buttons()[0]!.handler();
+      await f.settle();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/c.pdf', 'node:Media/b.jpg']);
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, f.split.mock.calls.map((call) => call[2]));
     });
 
     it('keeps both local transactions across an intervening remote edit and a single save', async () => {
@@ -3336,8 +3591,13 @@ describe('plugin account wiring', () => {
       f.update(['b.jpg', 'c.pdf'], false, false);
       f.update(['b.jpg', 'c.pdf', 'IMG_00567.png']);
       await f.settle();
-      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg', 'node:Notes/IMG_00567.png']);
-      expect(f.grant).toHaveBeenCalledOnce();
+      expect(f.split).not.toHaveBeenCalled();
+      expect(f.grant).not.toHaveBeenCalled();
+      expect(f.title()).toBe('Share 3 files with the people who have UntitledFFEF?');
+      f.buttons()[0]!.handler();
+      await f.settle();
+      expect(f.split.mock.calls.map((call) => call[1])).toEqual(['node:Media/b.jpg', 'node:Media/c.pdf', 'node:Notes/IMG_00567.png']);
+      expect(f.grant).toHaveBeenCalledExactlyOnceWith(noteRoot, f.split.mock.calls.map((call) => call[2]));
     });
 
     it('does not transfer a removed local occurrence to a collaborator re-adding the same literal', async () => {
@@ -3481,8 +3741,8 @@ describe('plugin account wiring', () => {
       expect(f.split.mock.calls[1]![1]).toBe('node:Media/c.pdf');
     });
 
-    it('ignores existing embeds, remote edits and metadata and placement echoes during silent sharing', async () => {
-      const f = await linkedFixture();
+    it('ignores existing embeds and metadata and placement echoes during silent sharing', async () => {
+      const f = await linkedFixture(false, false, ['c.pdf']);
       await plugin.updateSettings({ shareLinkedFilesAutomatically: true });
       f.update(['c.pdf'], false);
       await f.settle();

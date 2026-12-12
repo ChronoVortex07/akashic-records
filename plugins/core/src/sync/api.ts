@@ -74,6 +74,7 @@ import {
 } from './rootsContract';
 
 export interface AuthSource {
+  readonly accountGeneration?: number;
   getAccessToken(baseUrl: string): Promise<string | null>;
   onUnauthorized(baseUrl: string, rejectedAccessToken: string): Promise<string | null>;
 }
@@ -514,22 +515,25 @@ export class SyncApi {
     method: HttpRequest['method'],
     options: RequestOptions,
   ): Promise<HttpResponse> {
+    const generation = this.auth.accountGeneration;
+    const current = () => generation === this.auth.accountGeneration;
     let token: string | null;
     try {
       token = await this.auth.getAccessToken(this.baseUrl);
-    } catch {
-      throw apiError('auth');
+    } catch (error) {
+      throw apiError(current() && error instanceof NetworkError ? 'network' : 'auth');
     }
-    if (token === null) throw apiError('auth');
+    if (!current() || token === null) throw apiError('auth');
 
     let response = await this.send(path, method, options, token);
     if (response.status === 401) {
+      if (!current()) throw apiError('auth');
       try {
         token = await this.auth.onUnauthorized(this.baseUrl, token);
-      } catch {
-        throw apiError('auth');
+      } catch (error) {
+        throw apiError(current() && error instanceof NetworkError ? 'network' : 'auth');
       }
-      if (token === null) throw apiError('auth');
+      if (!current() || token === null) throw apiError('auth');
       response = await this.send(path, method, options, token);
     }
     return response;

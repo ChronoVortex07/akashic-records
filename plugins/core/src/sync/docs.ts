@@ -103,6 +103,7 @@ interface ManagedDoc {
 }
 
 export interface DocManagerDeps {
+  onNoteDocument?: (path: string, nodeId: string, doc: Y.Doc) => void;
   checkAccess?: CheckAccess;
   roleGate?: RoleGate;
   api: PassApi;
@@ -127,6 +128,7 @@ export interface DocManagerDeps {
 const FILE_BEHIND_LIMIT = 32;
 
 export class DocManager implements DocHooks {
+  private readonly onNoteDocument: DocManagerDeps['onNoteDocument'];
   private readonly checkAccess?: CheckAccess;
   private readonly roleGate: RoleGate | undefined;
   private readonly store: LocalStore;
@@ -153,6 +155,7 @@ export class DocManager implements DocHooks {
   isOpenInEditor: (nodeId: string) => boolean = () => false;
 
   constructor(deps: DocManagerDeps) {
+    this.onNoteDocument = deps.onNoteDocument;
     this.checkAccess = deps.checkAccess;
     this.roleGate = deps.roleGate;
     this.store = deps.store;
@@ -849,6 +852,7 @@ export class DocManager implements DocHooks {
       this.unloadState(state);
       throw new Error('Document manager is disposed');
     }
+    if (node) this.onNoteDocument?.(node.path, nodeId, document);
     return state;
   }
 

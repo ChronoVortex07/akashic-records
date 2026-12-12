@@ -310,13 +310,10 @@ export default class AkashicRecordsPlugin extends Plugin {
         if (!leaves.has(leaf) || !this.leafStillShows(leaf, owned.file)) this.clearPlaceholderOpenView(leaf);
       }
     }));
-    this.registerEditorExtension(syncEditorExtension(this.editorSync,
-      (...args) => this.linkedFiles?.edited(...args),
-      (...args) => this.linkedFiles?.remap(...args),
-      (...args) => this.linkedFiles?.closed(...args)));
+    this.registerEditorExtension(syncEditorExtension(this.editorSync));
     this.registerEvent(this.app.metadataCache.on('changed', (file, data, cache) =>
       this.linkedFiles?.changed(file, data, cache)));
-    this.registerEvent(this.app.metadataCache.on('resolved', () => this.linkedFiles?.retry(true)));
+    this.registerEvent(this.app.metadataCache.on('resolved', () => this.linkedFiles?.retry()));
     await this.setSyncState(this.sessions.getState());
     if (this.disposed) return;
     this.app.workspace.onLayoutReady(() => {
@@ -1785,6 +1782,9 @@ export default class AkashicRecordsPlugin extends Plugin {
     );
     const adapter = new ObsidianVaultAdapter(this.app);
     const engine = new SyncEngine({
+      onNoteDocument: (path, id, doc) => {
+        if (generation === this.syncGeneration) this.linkedFiles?.watch(path, id, doc);
+      },
       onRescueFolderReady: (path, nonce) => {
         if (this.syncEngine === engine) this.recordRescueFolder(path, nonce);
       },

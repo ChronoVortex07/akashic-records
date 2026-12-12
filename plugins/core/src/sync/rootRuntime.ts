@@ -15,7 +15,7 @@ import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { resolveDownloadMode, type DownloadModeTarget } from './downloadModes';
-import { DocManager } from './docs';
+import { DocManager, type DocManagerDeps } from './docs';
 import { RootFeed, type FeedApi, type FeedClientStatus } from './feed';
 import type { FeedHub } from './feedHub';
 import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileManagerStartState, type FileNotice, type FilesApi, type FilesStatus } from './files';
@@ -86,6 +86,7 @@ export interface OpenNotesSource {
 }
 
 export interface RootRuntimeDeps {
+  onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
   beforeAccessLoss?: () => Promise<boolean>;
@@ -127,6 +128,7 @@ interface AttachmentsReadyState {
 
 /** Composes one root's tree, feed, document, role and transfer lifecycles. */
 export class RootRuntime {
+  private readonly onNoteDocument: RootRuntimeDeps['onNoteDocument'];
   private readonly treeHost?: TreeSyncHost;
   private readonly downloadMode?: (chain: string[]) => Promise<DownloadMode>;
   private readonly beforeAccessLoss?: () => Promise<boolean>;
@@ -221,6 +223,7 @@ export class RootRuntime {
   private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: RootRuntimeDeps) {
+    this.onNoteDocument = deps.onNoteDocument;
     this.treeHost = deps.treeHost;
     this.downloadMode = deps.downloadMode;
     this.beforeAccessLoss = deps.beforeAccessLoss;
@@ -264,6 +267,8 @@ export class RootRuntime {
   }
 
   downloadModeTarget(): DownloadModeTarget | null { return this.files; }
+
+  drivesStorage(): boolean { return this.acceptingWork && this.refreshCurrentStorage !== null; }
 
   updateMetadata(name: string, ownerName: string): void {
     if (this.binding === null) return;
@@ -443,6 +448,10 @@ export class RootRuntime {
 
   committedFileId(path: string): string | null {
     return this.acceptingWork ? this.tree?.committedFileId(path) ?? null : null;
+  }
+
+  async fileContentCommitted(nodeId: string): Promise<boolean> {
+    return this.acceptingWork && await this.files?.contentCommitted(nodeId) === true;
   }
 
   containsNodeNow(nodeId: string): boolean {
@@ -1338,6 +1347,7 @@ export class RootRuntime {
       if (generation !== this.generation) return { committed, connected: false };
       this.lifecycleSignal?.throwIfAborted();
       const docs = new DocManager({
+        onNoteDocument: this.onNoteDocument,
         ...checkAccess,
         roleGate,
         api: this.api,

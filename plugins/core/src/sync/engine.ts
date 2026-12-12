@@ -57,6 +57,7 @@ export interface EngineStatus {
 }
 
 export interface SyncEngineDeps {
+  onNoteDocument?: (path: string, nodeId: string, doc: Y.Doc) => void;
   onAdoptionStep?: (step: AdoptionStep) => Promise<void>;
   api: SyncEngineApi;
   registry: Registry;
@@ -103,6 +104,7 @@ const DELETE_QUIET_WINDOW_MS = 250;
 
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
+  private readonly onNoteDocument: SyncEngineDeps['onNoteDocument'];
   private readonly onAdoptionStep?: SyncEngineDeps['onAdoptionStep'];
   private readonly api: SyncEngineApi;
   private readonly registry: Registry;
@@ -177,6 +179,7 @@ export class SyncEngine {
   private readonly lossFlights = new Map<string, Promise<boolean>>();
 
   constructor(deps: SyncEngineDeps) {
+    this.onNoteDocument = deps.onNoteDocument;
     this.onAdoptionStep = deps.onAdoptionStep;
     if (deps.registry.scope !== undefined && (deps.serviceUrl === undefined || deps.userId === undefined ||
       accountScopeKey(deps.registry.scope) !== accountScopeKey({ serviceUrl: deps.serviceUrl, userId: deps.userId }))) {
@@ -203,7 +206,10 @@ export class SyncEngine {
     this.isMobile = deps.isMobile ?? Platform.isMobile;
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
     this.clock = deps.clock ?? defaultClock();
-    this.storageReader = new StorageReader(() => this.api.storage(), this.clock);
+    this.storageReader = new StorageReader(() => {
+      this.checkActive(); // Also covers a trailing refresh queued before retirement.
+      return this.api.storage();
+    }, this.clock);
     this.createThumbnailRenderer = deps.createThumbnailRenderer;
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
     this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
@@ -1153,9 +1159,9 @@ export class SyncEngine {
     staleDocSocket?.destroy();
   }
 
-  /** Held roots already drive the shared reader at startup, on resume and after file changes. */
+  /** A held file root can still be waiting for its identity, without a running storage reader. */
   readAccountStorage(force = false): void {
-    if (this.lifecycle.signal.aborted || this.held.size > 0) return;
+    if (this.lifecycle.signal.aborted || [...this.held.values()].some(({ runtime }) => runtime.drivesStorage())) return;
     const read = force ? this.storageReader.refresh() : this.storageReader.read();
     void read.then(() => {
       if (!this.lifecycle.signal.aborted) this.emitStatus();
@@ -1233,6 +1239,13 @@ export class SyncEngine {
   committedFileId(path: string): string | null {
     const resolved = this.index.resolve(path);
     return resolved === null ? null : this.runtime(resolved.rootId)?.committedFileId(resolved.rel) ?? null;
+  }
+
+  async fileContentCommitted(path: string, nodeId: string): Promise<boolean> {
+    const runtime = this.rootForPath(path);
+    return runtime !== null && this.committedFileId(path) === nodeId &&
+      await runtime.fileContentCommitted(nodeId) && this.rootForPath(path) === runtime &&
+      this.committedFileId(path) === nodeId;
   }
 
   async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
@@ -1407,6 +1420,7 @@ export class SyncEngine {
       byteBudget: this.byteBudget,
       transferLane: this.transferLane,
       storageReader: this.storageReader,
+      onNoteDocument: (path, id, doc) => this.onNoteDocument?.(this.toVault(record.rootId, path), id, doc),
       registry: this.registry,
       docSocket: (url) => this.sharedDocSocket(url),
       deviceName: this.deviceName,

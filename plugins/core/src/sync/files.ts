@@ -675,15 +675,30 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (this.disposed) throw new Error('File synchronization was disposed');
   }
 
-  private async localBytesCommitted(node: LocalNode): Promise<boolean> {
+  /** A previous version can remain current on the server throughout a failed replacement. */
+  async contentCommitted(nodeId: string): Promise<boolean> {
+    await this.load();
+    const node = this.node(nodeId);
+    if (!node) return false;
+    const current = () => {
+      const state = this.states.get(nodeId);
+      return !this.disposed && this.node(nodeId) === node && !this.uploads.has(nodeId) &&
+        !this.uploadFailures.has(nodeId) && this.quotaBlocked?.nodeId !== nodeId &&
+        state?.status === 'synced' && state.versionId === node.contentVersionId && state.sha256 === node.syncedSha256;
+    };
+    return current() && await this.localBytesCommitted(node, true) && current();
+  }
+
+  private async localBytesCommitted(node: LocalNode, sharing = false): Promise<boolean> {
     const stat = await this.deps.adapter.stat(node.path);
-    if (stat === null) return true;
+    if (stat === null) return !sharing;
     const state = this.states.get(node.id);
     if (stat.size > this.maxBytes() || state?.status !== 'synced' || state.versionId === null) return false;
-    // If a transfer owns the byte budget, keep a conservative copy instead of waiting.
-    const release = this.deps.byteBudget.tryRead(stat.size);
+    // Remote removal owns the tree queue and must never wait for a transfer lease.
+    const release = sharing ? await this.deps.byteBudget.read(stat.size) : this.deps.byteBudget.tryRead(stat.size);
     if (release === null) return false;
     try {
+      if (this.disposed) return false;
       const data = await this.deps.adapter.readBinary(node.path);
       const hash = await sha256Bytes(data);
       const after = await this.deps.adapter.stat(node.path);
@@ -1773,9 +1788,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     }
     await this.mutate(() => this.deps.recordCommitted(nodeId, content));
     await this.recordSynced(nodeId, content, disk);
-    this.afterCommit(nodeId, content.sha256, disk.path);
     await this.deleteUpload(nodeId, false, true);
     this.unparkQuota();
+    this.afterCommit(nodeId, content.sha256, disk.path);
     this.quotaNotified = false;
     if (result.replaced !== null) this.deps.onNotice({
       kind: 'replaced', path: this.node(nodeId)?.path ?? disk.path, deviceName: result.replaced.device_name,

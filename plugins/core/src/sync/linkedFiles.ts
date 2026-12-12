@@ -1,6 +1,8 @@
-import type { ChangeDesc, Text } from '@codemirror/state';
-import { Notice, type App, type CachedMetadata, type TFile } from 'obsidian';
+import { MarkdownView, Notice, TFile, type App, type CachedMetadata } from 'obsidian';
+import { YSyncConfig } from 'y-codemirror.next';
+import type * as Y from 'yjs';
 
+import { TEXT_KEY } from '@akashic-records/sync-shared';
 import { defaultClock } from '../client/connection';
 import { SyncApiError, type SyncApi } from './api';
 import {
@@ -8,7 +10,7 @@ import {
   type CompanionFile, type CompanionNode,
 } from './companions';
 import type { SyncEngine } from './engine';
-import { SplitBusyError, type RootActionPrompt, type RootActions } from './rootActions';
+import { SplitBusyError, UncommittedFileError, type RootActionPrompt, type RootActions } from './rootActions';
 
 interface LinkedFilesHost {
   app: App;
@@ -28,241 +30,241 @@ interface Destination {
   nodeId: string | null;
 }
 
-interface LocalEmbed {
-  view: object;
-  source: CompanionNode;
-  original: string;
-  linkpath: string;
-  from: number;
-  /** Only keep a local snapshot for an identity known at the local transaction. */
-  authored: Text | null;
-  indexed: boolean;
-  destination: Destination | null;
-  /** False until we have positive syntax evidence in the authored document. */
+interface Link {
+  target: Destination | null;
   silent: boolean;
 }
 
-interface Pending {
+interface Ready {
+  item: CompanionFile;
+  mtime: number;
+  size: number;
+}
+
+interface Note {
   source: CompanionNode;
-  links: Set<LocalEmbed>;
-  resolved: boolean;
+  last: Set<string>;
+  paths: Set<string>;
+  pending: Map<string, Link>;
+  pins: Map<string, Destination | null>;
+}
+
+interface Batch {
+  state: Note;
+  text: string;
+  mtime: number;
   failures: number;
   batchUntil?: number;
   timer: unknown;
+  running?: boolean;
+  wake?: boolean;
 }
 
 const LOOKUP_RETRY_MS = [1_000, 2_000, 4_000];
 const MAX_BATCH_WAIT_MS = 5_000;
 
-/** Recognize direct wiki and Markdown embeds. Obsidian must confirm the same occurrence and target. */
-function* embeds(text: string) {
-  const pattern = /!\[\[([^\]|\n]+)(?:\|[^\]\n]*)?\]\]|!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^\s()]+))\)/g;
-  for (const match of text.matchAll(pattern)) {
-    let path = match[1];
-    if (!path) {
-      try { path = decodeURIComponent(match[2] ?? match[3]!); } catch { continue; }
-    }
-    const linkpath = path.split('#')[0];
-    if (linkpath) yield { original: match[0], linkpath, from: match.index };
+function linkpaths(cache: CachedMetadata): Set<string> {
+  const paths = new Set<string>();
+  for (const { link } of cache.embeds ?? []) {
+    const path = link.split('#')[0];
+    if (path) paths.add(path);
   }
+  return paths;
 }
 
-/** Without an index for the authored snapshot, recognize only an unambiguous
- * document of standalone wiki embeds. Any other Markdown context needs consent. */
-function standaloneEmbeds(doc: Text): boolean {
-  for (const line of doc.iterLines()) {
-    if (line && !/^!\[\[[\p{L}\p{N}_. /-]+(?:\|[\p{L}\p{N}_. -]*)?\]\]$/u.test(line)) return false;
-  }
-  return true;
-}
-
-/** Compare the complete target, including its fragment, ignoring only display text. */
-function presentationChange(original: string, next: string): boolean {
-  const wiki = /^!\[\[([^\]|\n]+)(?:\|[^\]\n]*)?\]\]$/;
-  const markdown = /^!\[[^\]\n]*\]\((<[^>\n]+>|[^\s()]+)\)$/;
-  const pattern = wiki.test(original) ? wiki : markdown;
-  const target = pattern.exec(original)?.[1];
-  return target !== undefined && target === pattern.exec(next)?.[1];
-}
-
-/** One account generation. Only local edits can offer a file or authorize a silent grant. */
+/** One account generation. Only a fresh Obsidian index can add or remove an offer. */
 export class LinkedFiles {
   private readonly clock = defaultClock();
-  private readonly edits = new WeakMap<TFile, Set<LocalEmbed>>();
+  private readonly notes = new WeakMap<TFile, Note>();
+  private readonly mixed = new WeakSet<TFile>();
   private readonly handled = new Map<string, Set<string>>();
-  private readonly pending = new Map<TFile, Pending>();
+  private readonly batches = new Map<TFile, Batch>();
   private queue = Promise.resolve();
+  private stopped = false;
 
   constructor(private readonly host: LinkedFilesHost) {}
 
-  closed(note: TFile, view: object): void {
-    const edits = this.edits.get(note);
-    if (!edits) return;
-    for (const edit of edits) if (edit.view === view) edits.delete(edit);
-    const pending = this.pending.get(note);
-    if (!pending) return;
-    for (const edit of pending.links) if (edit.view === view) pending.links.delete(edit);
-    if (!pending.links.size) {
-      this.clock.clearTimeout(pending.timer);
-      this.pending.delete(note);
-    }
-  }
-
-  /** Both kinds of transaction can move or destroy a local occurrence. Only edited() can create one. */
-  remap(note: TFile, after: Text, changes: ChangeDesc, view: object, beforeLocal?: Text): void {
-    const edits = this.edits.get(note);
-    if (!edits) return;
-    for (const edit of edits) {
-      if (edit.view !== view) continue;
-      const end = edit.from + edit.original.length;
-      if (end > changes.length) {
-        edits.delete(edit);
-        continue;
-      }
-      let start = changes.mapPos(edit.from, 1);
-      let finish = changes.mapPos(end, -1);
-      let replaced = false;
-      changes.iterChangedRanges((from, to, nextFrom, nextTo) => {
-        if (from >= end || to <= edit.from) return;
-        replaced = true;
-        // A command may replace a whole line. Trim its unchanged surroundings
-        // before comparing the two presentations of this occurrence.
-        if (!beforeLocal || from > edit.from || to < end) return;
-        const left = nextFrom + (edit.from - from);
-        const right = nextTo - (to - end);
-        if (left < right && beforeLocal.sliceString(from, edit.from) === after.sliceString(nextFrom, left) &&
-          beforeLocal.sliceString(end, to) === after.sliceString(right, nextTo)) {
-          start = left;
-          finish = right;
-        }
-      });
-      const next = after.sliceString(start, finish);
-      if (replaced ? !beforeLocal || !presentationChange(edit.original, next) : next !== edit.original) {
-        edits.delete(edit);
-        continue;
-      }
-      edit.from = start;
-      edit.original = next;
-      if (edit.authored) {
-        if (beforeLocal) edit.authored = after;
-        else {
-          // A later index cannot attest to the syntax *before* a remote edit.
-          edit.silent = standaloneEmbeds(edit.authored);
-          edit.authored = null;
-        }
-      }
-    }
-  }
-
-  edited(note: TFile, before: Text, after: Text, changes: ChangeDesc, boundId: string, view: object): void {
-    this.remap(note, after, changes, view, before);
-    if (note.extension.toLowerCase() !== 'md') return;
-    // Examine just the edited lines while typing. Consult the old targets only for a potential addition.
-    const additions = new Map<string, { original: string; linkpath: string; from: number }>();
-    changes.iterChangedRanges((_a, _b, from, to) => {
-      const start = after.lineAt(from).from;
-      for (const embed of embeds(after.sliceString(start, after.lineAt(to).to))) {
-        embed.from += start;
-        if (embed.from < to && embed.from + embed.original.length > from) additions.set(embed.linkpath, embed);
+  /** Observe the shared document once, before the provider connects. Mirrors don't write back into Yjs. */
+  watch(path: string, nodeId: string, doc: Y.Doc): void {
+    const { vault, metadataCache } = this.host.app;
+    const note = vault.getAbstractFileByPath(path);
+    if (!(note instanceof TFile) || note.extension.toLowerCase() !== 'md') return;
+    const stateForEdit = () => {
+      const source = companionNote(this.host.engine, note.path);
+      if (source?.nodeId !== nodeId || !this.host.current(source.rootId)) return null;
+      return this.state(note, source) ?? this.seed(note, source, metadataCache.getFileCache(note));
+    };
+    stateForEdit();
+    // Observe the whole document, including changes made before the tree is
+    // ready. Only a fresh index closes the window. Y.applyUpdate is nonlocal
+    // and a peer cannot supply this device's binding object over the wire.
+    const local = (tr: Y.Transaction) => tr.local && tr.origin instanceof YSyncConfig;
+    doc.on('update', (_update, _origin, _doc, transaction) => {
+      if (this.stopped || local(transaction)) return;
+      this.mixed.add(note);
+      const state = this.notes.get(note);
+      if (state) for (const link of state.pending.values()) link.silent = false;
+    });
+    const text = doc.getText(TEXT_KEY);
+    text.observe((event, transaction) => {
+      if (this.stopped) return;
+      this.cancel(note);
+      const state = stateForEdit();
+      if (!state || !local(transaction)) return;
+      // Freeze identities before indexing can race a rename or new namesake.
+      // These hints can only veto a target. They never add a candidate.
+      for (const { insert } of event.delta) {
+        if (typeof insert !== 'string' || !/[!\])]/.test(insert)) continue;
+        this.pinNames(state, insert.includes('![') ? insert : text.toJSON());
       }
     });
-    if (!additions.size) return;
-    const source = companionNote(this.host.engine, note.path);
-    if (!source || source.nodeId !== boundId || !this.host.current(source.rootId)) return;
-    for (const { linkpath } of embeds(before.toString())) additions.delete(linkpath);
-    const edits = this.edits.get(note) ?? new Set<LocalEmbed>();
-    for (const embed of additions.values()) {
-      const file = this.resolve(source, embed.linkpath);
-      const destination = file && this.pin(file, source);
-      if (file && !destination) continue;
-      edits.add({ ...embed, view, source, authored: destination?.nodeId ? after : null,
-        indexed: false, destination, silent: false });
+  }
+
+  private pinNames(state: Note, text: string): void {
+    for (const match of text.matchAll(/!\[\[([^\]|\n#]+)|!\[[^\]\n]*\]\(<?([^>\n)#]+)/g)) {
+      let path = match[1];
+      if (!path) {
+        try { path = decodeURIComponent(match[2]!); } catch { continue; }
+      }
+      if (!state.pins.has(path)) state.pins.set(path, this.pin(state.source, path));
     }
-    this.edits.set(note, edits);
+  }
+
+  private state(note: TFile, source: CompanionNode): Note | null {
+    const state = this.notes.get(note);
+    return state?.source.nodeId === source.nodeId && state.source.rootId === source.rootId &&
+      state.source.path === source.path ? state : null;
+  }
+
+  private seed(note: TFile, source: CompanionNode, cache: CachedMetadata | null): Note | null {
+    if (!cache && note.stat.size !== 0) return null;
+    this.cancel(note);
+    const paths = linkpaths(cache ?? {});
+    const last = new Set<string>();
+    for (const path of paths) {
+      const id = this.pin(source, path)?.nodeId;
+      if (id) last.add(id);
+    }
+    const state: Note = { source, last, paths, pending: new Map(), pins: new Map() };
+    this.notes.set(note, state);
+    return state;
   }
 
   changed(note: TFile, data: string, cache: CachedMetadata): void {
-    const edits = this.edits.get(note);
-    if (!edits?.size) return;
-    const links = new Set<LocalEmbed>();
+    if (this.stopped || note.extension.toLowerCase() !== 'md') return;
+    const source = companionNote(this.host.engine, note.path);
+    if (!source || !this.host.current(source.rootId)) return;
     const text = data.replace(/\r\n/g, '\n');
-    const indexed = new Map((cache.embeds ?? []).map((embed) => {
-      const offset = embed.position.start.offset;
-      return [text.length === data.length ? offset : data.slice(0, offset).replace(/\r\n/g, '\n').length, embed];
-    }));
-    for (const edit of edits) {
-      if (!this.current(note, edit.source)) {
-        edits.delete(edit);
-        continue;
-      }
-      // An older save may predate the edit. Once the literal is indexed, plain text (e.g. a
-      // code sample) must never become an authorization on a later metadata change.
-      if (!text.startsWith(edit.original, edit.from)) {
-        if (edit.indexed) edits.delete(edit);
-        continue;
-      }
-      const embed = indexed.get(edit.from);
-      if (embed?.original !== edit.original || embed.link.split('#')[0] !== edit.linkpath) {
-        edits.delete(edit);
-      } else if (!edit.indexed) {
-        if (edit.authored) edit.silent = edit.authored.toString() === text;
-        edit.authored = null;
-        edit.indexed = true;
-        links.add(edit);
-      }
+    const mtime = note.stat.mtime;
+    const doc = this.host.engine.ydoc(source.nodeId);
+    if (doc) {
+      if (this.matchesText(note, source, text)) this.evaluate(note, source, cache, text, mtime, true);
+      return;
     }
-    const source = links.values().next().value?.source;
-    if (!source) return;
-    const pending = this.pending.get(note);
-    if (pending) {
-      this.clock.clearTimeout(pending.timer);
-      if (pending.source.nodeId === source.nodeId) for (const link of pending.links) links.add(link);
-    }
-    this.schedule(note, { source, links, resolved: false, failures: 0, timer: null,
-      batchUntil: pending?.source.nodeId === source.nodeId ? pending.batchUntil : undefined });
+    // No live document. Read the file itself, since an older metadata event
+    // can arrive with the TFile's already-updated mtime.
+    void this.host.app.vault.read(note).then((disk) => {
+      if (data === disk && note.stat.mtime === mtime && this.current(note, source) &&
+        this.matchesText(note, source, text)) this.evaluate(note, source, cache, text, mtime, false);
+    }).catch(() => undefined);
   }
 
-  /** Resolution and upload can finish in either order. Only retry notes still waiting for them. */
-  retry(resolved = false): void {
-    for (const [note, pending] of this.pending) {
-      if (resolved) pending.resolved = true;
-      if (pending.failures) continue;
-      if (pending.batchUntil !== undefined) {
-        // An upload or resolution can finish ahead of the batch deadline.
-        this.clock.clearTimeout(pending.timer);
-        this.schedule(note, { ...pending }, 0);
-      } else if (pending.timer === null) this.schedule(note, pending);
+  private matchesText(note: TFile, source: CompanionNode, text: string): boolean {
+    const doc = this.host.engine.ydoc(source.nodeId);
+    if (doc && doc.getText(TEXT_KEY).toJSON() !== text) return false;
+    let matches = true;
+    this.host.app.workspace.iterateAllLeaves(({ view }) => {
+      if (view instanceof MarkdownView && view.file === note && view.getMode() === 'source' &&
+        view.editor.getValue().replace(/\r\n/g, '\n') !== text) matches = false;
+    });
+    return matches;
+  }
+
+  private evaluate(note: TFile, source: CompanionNode, cache: CachedMetadata, text: string, mtime: number, live: boolean): void {
+    const state = this.state(note, source);
+    const mixed = this.mixed.has(note);
+    this.mixed.delete(note);
+    if (!state) {
+      this.seed(note, source, cache);
+      return;
+    }
+    const previous = this.batches.get(note);
+    const paths = linkpaths(cache);
+    const last = new Set<string>();
+    const pending = new Map<string, Link>();
+    const byId = new Map([...state.pending.values()].map((link) => [link.target?.nodeId, link]));
+    for (const path of paths) {
+      const target = this.pin(source, path);
+      const id = target?.nodeId;
+      if (id) last.add(id);
+      const existing = state.pending.get(path) ?? (id && byId.get(id));
+      if (existing) {
+        if (mixed || !id || !live && previous?.text !== text) existing.silent = false;
+        pending.set(path, existing);
+        continue;
+      }
+      // A previously indexed link changing its resolution isn't a new embed.
+      if (state.paths.has(path) || id && state.last.has(id)) continue;
+      const pin = state.pins.get(path);
+      pending.set(path, { target: pin ?? target, silent: live && !mixed && !!id && pin?.nodeId === id });
+    }
+    state.pins.clear();
+    state.paths = paths;
+    state.last = last;
+    state.pending = pending;
+    this.cancel(note);
+    if (pending.size) this.schedule(note, { state, text, mtime, timer: null, failures: 0, batchUntil: previous?.batchUntil });
+  }
+
+  /** Upload, link resolution and metadata can finish in any order. */
+  retry(): void {
+    for (const [note, batch] of this.batches) {
+      if (batch.failures) continue;
+      if (batch.running) batch.wake = true;
+      else if (batch.batchUntil !== undefined || batch.timer === null) this.schedule(note, batch, 0);
     }
   }
 
-  /** Only a reconnect restarts exhausted lookup retries, not every node notification. */
   reconnect(): void {
-    for (const [note, pending] of this.pending) {
-      if (!pending.failures) continue;
-      this.clock.clearTimeout(pending.timer);
-      this.schedule(note, { ...pending, failures: 0 });
+    for (const [note, batch] of this.batches) {
+      if (!batch.failures) continue;
+      batch.failures = 0;
+      this.schedule(note, batch);
     }
   }
 
   stop(): void {
-    for (const pending of this.pending.values()) this.clock.clearTimeout(pending.timer);
-    this.pending.clear();
+    this.stopped = true;
+    for (const note of this.batches.keys()) this.cancel(note);
   }
 
-  private schedule(note: TFile, pending: Pending, delay = 350): void {
-    this.pending.set(note, pending);
-    pending.timer = this.clock.setTimeout(() => {
-      // Serialize prompts, including the resulting splits, across notes.
-      this.queue = this.queue.then(() => {
-        if (this.pending.get(note) !== pending) return;
-        this.pending.delete(note);
-        return this.offer(note, pending).finally(() => {
-          const remaining = this.pending.get(note)?.links;
-          for (const edit of pending.links) if (!remaining?.has(edit)) this.edits.get(note)?.delete(edit);
-        });
-      }).catch((error: unknown) => {
-        if (this.current(note, pending.source) && !(error instanceof SplitBusyError)) {
-          new Notice('Could not share linked files.');
+  private cancel(note: TFile): void {
+    const batch = this.batches.get(note);
+    if (batch) this.clock.clearTimeout(batch.timer);
+    this.batches.delete(note);
+  }
+
+  private schedule(note: TFile, batch: Batch, delay = 350): void {
+    this.clock.clearTimeout(batch.timer);
+    this.batches.set(note, batch);
+    batch.timer = this.clock.setTimeout(() => {
+      batch.timer = null;
+      batch.running = true;
+      this.queue = this.queue.then(async () => {
+        if (this.batches.get(note) !== batch) return;
+        try {
+          await this.offer(note, batch);
+        } catch (error) {
+          if (this.current(note, batch.state.source) && !(error instanceof SplitBusyError)) {
+            new Notice('Could not share linked files.');
+          }
+        } finally {
+          batch.running = false;
+          if (this.batches.get(note) === batch) {
+            if (!batch.state.pending.size || !this.current(note, batch.state.source)) this.cancel(note);
+            else if (batch.wake && !batch.failures) this.schedule(note, batch, 0);
+            batch.wake = false;
+          }
         }
       });
     }, delay);
@@ -270,29 +272,30 @@ export class LinkedFiles {
 
   private current(note: TFile, source: CompanionNode): boolean {
     const { app, engine, current } = this.host;
-    if (!current(source.rootId) || note.path !== source.path || app.vault.getAbstractFileByPath(source.path) !== note) return false;
-    return matchesNode(engine, source, 'note');
+    return !this.stopped && current(source.rootId) && note.path === source.path &&
+      app.vault.getAbstractFileByPath(note.path) === note && matchesNode(engine, source, 'note');
   }
 
-  private resolve(source: CompanionNode, linkpath: string): TFile | null {
+  private resolve(source: CompanionNode, path: string): TFile | null {
     const { metadataCache, vault } = this.host.app;
-    const file = metadataCache.getFirstLinkpathDest(linkpath, source.path);
+    const file = metadataCache.getFirstLinkpathDest(path, source.path);
     return file && vault.getAbstractFileByPath(file.path) === file ? file : null;
   }
 
-  private pin(file: TFile, source: CompanionNode): Destination | null {
+  private pin(source: CompanionNode, path: string): Destination | null {
+    const file = this.resolve(source, path);
+    if (!file || !isAttachment(file)) return null;
     const { engine } = this.host;
     const root = sharingRoot(engine, file.path);
-    if (!root || root.rootId === source.rootId || !isAttachment(file)) return null;
+    if (!root || root.rootId === source.rootId) return null;
     return { file, path: file.path, rootId: root.rootId, nodeId: engine.shareableNodeId(file.path, 'file') };
   }
 
-  /** A missing identity can be filled once for a prompted offer. An existing identity can only be lost. */
-  private attachment(edit: LocalEmbed, resolved: boolean): CompanionFile | 'waiting' | 'untracked' | null {
+  private async attachment(state: Note, path: string, link: Link): Promise<Ready | 'waiting' | 'untracked' | null> {
     const { engine } = this.host;
-    const file = this.resolve(edit.source, edit.linkpath);
-    if (!file) return !edit.destination && !resolved ? 'waiting' : null;
-    const target = edit.destination ??= this.pin(file, edit.source);
+    const file = this.resolve(state.source, path);
+    if (!file) return link.target ? null : 'waiting';
+    const target = link.target ??= this.pin(state.source, path);
     if (!target || file !== target.file || file.path !== target.path ||
       sharingRoot(engine, target.path)?.rootId !== target.rootId) return null;
     const badge = engine.badgeFor(target.path)?.badge;
@@ -301,89 +304,96 @@ export class LinkedFiles {
     if (target.nodeId && target.nodeId !== id) return null;
     target.nodeId ??= id;
     if (!target.nodeId) return 'untracked';
+    state.last.add(target.nodeId);
     const item = companionFile(engine, file);
     if (!item) return 'waiting';
-    return item.nodeId === target.nodeId ? item : null;
+    if (item.nodeId !== target.nodeId) return null;
+    const { mtime, size } = file.stat;
+    return await engine.fileContentCommitted(item.path, item.nodeId) ? { item, mtime, size } : 'waiting';
   }
 
-  private async offer(note: TFile, pending: Pending): Promise<void> {
-    const { source, links } = pending;
-    if (!this.current(note, source)) return;
+  private async offer(note: TFile, batch: Batch): Promise<void> {
+    const { state, text, mtime } = batch;
+    const { source, pending } = state;
     const { engine, api, actions } = this.host;
+    const fresh = () => this.batches.get(note) === batch && this.current(note, source) &&
+      note.stat.mtime === mtime && this.matchesText(note, source, text);
+    if (!fresh() || (await this.host.app.vault.read(note)).replace(/\r\n/g, '\n') !== text || !fresh()) return;
+
     const handled = this.handled.get(source.nodeId) ?? new Set<string>();
-    const ready = new Map<string, { item: CompanionFile; edit: LocalEmbed }>();
-    const deferred = new Set<LocalEmbed>();
-    let batching = false;
-    for (const edit of links) {
-      const item = this.edits.get(note)?.has(edit) ? this.attachment(edit, pending.resolved) : null;
-      if (item === 'waiting' || item === 'untracked') {
-        deferred.add(edit);
-        if (item === 'waiting') batching = true;
-      } else if (!item || handled.has(item.nodeId)) {
-        links.delete(edit);
-        this.edits.get(note)?.delete(edit);
-      } else ready.set(item.nodeId, { item, edit });
+    const ready = new Map<string, Ready & { link: Link; path: string }>();
+    let waiting = false;
+    for (const [path, link] of pending) {
+      const result = await this.attachment(state, path, link);
+      if (this.batches.get(note) !== batch) return;
+      if (result === 'waiting') waiting = true;
+      else if (result === 'untracked') continue;
+      else if (!result || handled.has(result.item.nodeId)) pending.delete(path);
+      else ready.set(result.item.nodeId, { ...result, link, path });
     }
-    // Keep a paste together during normal resolution and upload. A rescue
-    // file without an id cannot hold up the batch, nor can a stalled upload
-    // hold it indefinitely. Both can still be offered if later committed.
-    if (batching && ready.size) {
+    if (!ready.size) return;
+    if (waiting) {
       const now = this.clock.monotonic();
-      const batchUntil = pending.batchUntil ?? now + MAX_BATCH_WAIT_MS;
-      if (now < batchUntil) {
-        this.schedule(note, { ...pending, batchUntil, failures: 0 }, batchUntil - now);
+      batch.batchUntil ??= now + MAX_BATCH_WAIT_MS;
+      if (now < batch.batchUntil) {
+        this.schedule(note, batch, batch.batchUntil - now);
         return;
       }
     }
-    if (deferred.size) this.pending.set(note, { source, links: deferred, resolved: pending.resolved, failures: 0, timer: null });
-    if (!ready.size) return;
-    const marked = await companionAccess(engine, source, [...ready.values()].map(({ item }) => item), async (id) => {
-      if (!this.current(note, source)) throw new Error('Akashic account changed');
+    const files = [...ready.values()].map(({ item }) => item);
+    const marked = await companionAccess(engine, source, files, async (id) => {
+      if (!fresh()) throw new Error('Akashic account changed');
       return (await api.people(id)).people;
     }).catch((error: unknown) => {
-      if (!this.current(note, source)) return [];
+      if (!fresh()) return null;
       if (error instanceof SyncApiError && !['network', 'unavailable', 'rate_limited'].includes(error.kind)) return [];
-      const newer = this.pending.get(note);
-      if (newer && newer.links !== deferred) {
-        // A new local edit has its own batch. Don't overwrite it with the retry.
-        if (newer.source.nodeId === source.nodeId) for (const link of links) newer.links.add(link);
-        return [];
-      }
-      // Node notifications for the deferred subset must respect the same backoff.
-      if (newer) this.clock.clearTimeout(newer.timer);
-      const retry = { ...pending, resolved: newer?.resolved ?? pending.resolved, failures: pending.failures + 1, timer: null };
-      const delay = LOOKUP_RETRY_MS[pending.failures];
-      if (delay === undefined) this.pending.set(note, retry);
-      else this.schedule(note, retry, delay);
-      return [];
+      const delay = LOOKUP_RETRY_MS[batch.failures++];
+      if (delay !== undefined) this.schedule(note, batch, delay);
+      return null;
     });
+    if (!marked || !fresh()) return;
+    batch.failures = 0;
     const items = marked.filter((item) => !item.shared);
-    const active = (): boolean => this.current(note, source) && items.every(({ nodeId, path }) => {
-      const { edit } = ready.get(nodeId)!;
-      const file = this.resolve(source, edit.linkpath);
-      return this.edits.get(note)?.has(edit) && file === edit.destination?.file && file?.path === path;
+    const active = () => fresh() && items.every(({ nodeId, path }) => {
+      const entry = ready.get(nodeId)!;
+      const file = this.resolve(source, entry.path);
+      if (!file || file !== entry.link.target?.file || file.path !== path) return false;
+      // The first file can change while hashing the last one. Check the entire
+      // batch synchronously at each split and grant boundary.
+      if (file.stat.mtime !== entry.mtime || file.stat.size !== entry.size) throw new UncommittedFileError();
+      return true;
     });
-    const valid = (): boolean => {
+    const valid = () => {
       const leads = companionLeads(engine, source.rootId);
-      return active() && items.every((item) => item.grantFrom.every((id) => leads.has(id))
-        && matchesNode(engine, item, 'file'));
+      return active() && items.every((item) => item.grantFrom.every((id) => leads.has(id)) && matchesNode(engine, item, 'file'));
     };
-    if (!items.length || !valid()) return;
-    const noun = items.every((item) => item.isImage) ? 'images' : 'files';
-    const subject = items.length === 1 ? items[0]!.name : `${items.length} ${noun}`;
-    const silent = this.host.automatic() && items.every(({ nodeId }) => ready.get(nodeId)!.edit.silent);
-    const choice = silent ? 'share' : await this.host.prompt({
-      message: `Share ${subject} with the people who have ${noteBasename(note.name)}?`,
-      actions: [
-        { id: 'share', label: 'Share' }, { id: 'always', label: 'Always' }, { id: 'skip', label: 'Not now' },
-      ],
-    });
-    if (choice === 'share' || choice === 'always') {
-      if (!valid()) return;
-      await actions.shareCompanions(source.rootId, items, active);
-    } else if (choice !== 'skip') return;
-    for (const item of items) handled.add(item.nodeId);
-    this.handled.set(source.nodeId, handled);
-    if (choice === 'always' && this.current(note, source)) await this.host.enable();
+    // A prompt already owns these entries. A concurrent index may retain the
+    // waiting subset, but must not queue the same prompt a second time.
+    for (const [path, link] of pending) if (link.target?.nodeId && ready.has(link.target.nodeId)) pending.delete(path);
+    try {
+      if (!items.length || !valid()) return;
+      const noun = items.every((item) => item.isImage) ? 'images' : 'files';
+      const subject = items.length === 1 ? items[0]!.name : `${items.length} ${noun}`;
+      const silent = this.host.automatic() && items.every(({ nodeId }) => ready.get(nodeId)!.link.silent);
+      const choice = silent ? 'share' : await this.host.prompt({
+        message: `Share ${subject} with the people who have ${noteBasename(note.name)}?`,
+        actions: [
+          { id: 'share', label: 'Share' }, { id: 'always', label: 'Always' }, { id: 'skip', label: 'Not now' },
+        ],
+      });
+      if (choice === 'share' || choice === 'always') {
+        if (!valid()) return;
+        await actions.shareCompanions(source.rootId, items, active);
+      } else if (choice !== 'skip') return;
+      for (const item of items) handled.add(item.nodeId);
+      this.handled.set(source.nodeId, handled);
+      if (choice === 'always' && this.current(note, source)) await this.host.enable();
+    } catch (error) {
+      if (error instanceof UncommittedFileError) {
+        if (fresh()) for (const { path, link } of ready.values()) pending.set(path, link);
+        return;
+      }
+      throw error;
+    }
   }
 }
