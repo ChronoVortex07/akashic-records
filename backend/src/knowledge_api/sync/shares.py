@@ -759,6 +759,56 @@ class ShareService:
         )
         conn.execute("DELETE FROM companion_coverage WHERE lead_share_id = ?", (waiting_id,))
 
+    @classmethod
+    def _acceptance_groups(
+        cls,
+        conn: sqlite3.Connection,
+        lead: sqlite3.Row,
+        root_ids: Sequence[str],
+        active_by_root: dict[str, sqlite3.Row],
+    ) -> dict[str, str]:
+        # Resolve suppliers while all the original waiting coverage is still intact.
+        # A selection can also cover an existing grant or another pending invitation.
+        new_roots = set(root_ids) - active_by_root.keys() - {lead["vault_id"]}
+        companions: dict[str, list[str]] = {}
+        for supplier, root in conn.execute(
+            """SELECT s.vault_id, c.companion_root_id
+               FROM vault_shares AS s
+               JOIN companion_coverage AS c ON c.lead_share_id = s.id
+               WHERE s.group_id = ? AND s.status = 'waiting'""",
+            (lead["group_id"],),
+        ):
+            if root in new_roots:
+                companions.setdefault(supplier, []).append(root)
+
+        groups: dict[str, str | None] = {lead["vault_id"]: lead["group_id"]}
+        for root, survivor in active_by_root.items():
+            if root == lead["vault_id"]:
+                # Accepting the invitation itself makes this an independent grant,
+                # even if another note already granted it as a companion.
+                groups[root] = survivor["id"]
+                conn.execute("UPDATE vault_shares SET group_id = id WHERE id = ?", (survivor["id"],))
+            elif root in companions:
+                groups[root] = cls._ensure_group(conn, survivor["id"], survivor["group_id"])
+
+        # A newly activated member may itself supply coverage. Propagate a group
+        # only where all paths agree. A conflict leaves the recorded origin intact.
+        pending = list(groups)
+        while pending:
+            supplier = pending.pop()
+            for root in companions.get(supplier, ()):
+                if root not in groups:
+                    groups[root] = groups[supplier]
+                elif groups[root] is not None and groups[root] != groups[supplier]:
+                    groups[root] = None
+                else:
+                    continue
+                pending.append(root)
+        return {
+            root: group for root, group in groups.items()
+            if root in new_roots and group is not None
+        }
+
     def _answer(self, user_id: str, session_id: str, invitation_id: str,
                 status: Literal["active", "declined"]) -> Vault | None:
         now = format_utc(self._clock.now())
@@ -788,47 +838,39 @@ class ShareService:
                     raise NotVisible()
             root_ids = [member["vault_id"] for member in rows]
             before = capture_access(conn, root_ids)
-            # The lead is answered first. Only newly activated members take its
-            # effective group; an existing direct companion keeps its own origin.
-            effective_lead_id = lead["id"]
-            group_id = lead["group_id"]
-            for member in rows:
-                if status == "active":
+            active_by_root = {}
+            groups = {}
+            if status == "active":
+                for root_id in root_ids:
                     active = conn.execute(
                         """SELECT id, role, group_id FROM vault_shares
-                           WHERE vault_id = ? AND user_id = ?
-                             AND status = 'active' AND id <> ?""",
-                        (member["vault_id"], user_id, member["id"]),
+                           WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
+                        (root_id, user_id),
                     ).fetchone()
-                    if active is None:
-                        member_status = "active"
-                        if effective_lead_id != lead["id"]:
-                            group_id = self._ensure_group(conn, effective_lead_id, group_id)
-                    else:
-                        self._merge_coverage(conn, member["id"], active["id"])
-                        if member["id"] == lead["id"]:
-                            effective_lead_id = active["id"]
-                            group_id = active["group_id"]
-                        active_role = VaultRole(active["role"])
-                        invited_role = VaultRole(member["role"])
-                        if (
-                            policy._ROLE_RANK[active_role]
-                            < policy._ROLE_RANK[invited_role]
-                        ):
-                            conn.execute(
-                                """UPDATE vault_shares
-                                   SET role = ?, updated_at = ? WHERE id = ?""",
-                                (invited_role, now, active["id"]),
-                            )
-                        member_status = "removed"
-                else:
-                    member_status = status
+                    if active is not None:
+                        active_by_root[root_id] = active
+                if active_by_root:
+                    groups = self._acceptance_groups(conn, lead, root_ids, active_by_root)
+            for member in rows:
+                member_status = status
+                active = active_by_root.get(member["vault_id"])
+                if active is not None:
+                    self._merge_coverage(conn, member["id"], active["id"])
+                    active_role = VaultRole(active["role"])
+                    invited_role = VaultRole(member["role"])
+                    if policy._ROLE_RANK[active_role] < policy._ROLE_RANK[invited_role]:
+                        conn.execute(
+                            """UPDATE vault_shares
+                               SET role = ?, updated_at = ? WHERE id = ?""",
+                            (invited_role, now, active["id"]),
+                        )
+                    member_status = "removed"
                 conn.execute(
                     """UPDATE vault_shares
                        SET user_id = ?, status = ?, updated_at = ?, group_id = ?
                        WHERE id = ?""",
                     (user_id, member_status, now,
-                     group_id if member_status == "active" else member["group_id"], member["id"]),
+                     groups.get(member["vault_id"], member["group_id"]), member["id"]),
                 )
                 self._audit_change(
                     conn,
