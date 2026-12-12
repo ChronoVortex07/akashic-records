@@ -413,7 +413,9 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      and a verified metadata baseline; (2) r7 #3 account-feed pagination can cross an account switch (bind AccountSync /
      account-scoped API instances to their generation, invalidate synchronously in setSyncState); (3) r7 P3s #6–#10
      (fail-safe lost/duplicate prompts: source rename, resolution gap, duplicate prompt after commit, metadata during a
-     plugin write, direct-file dialog after a completed replacement); (4) S-R1 per-node startup isolation; (5) make
+     plugin write, direct-file dialog after a completed replacement) and r8 P3s (restored embed turned into code by
+     offset-preserving fences — path stays visible; second invite after a split in the same dialog; an unrelated open prompt
+     expiring a ready attachment; reconnect joining a doomed invitation check); (4) S-R1 per-node startup isolation; (5) make
      MemoryVault strict for missing directories (it hid the accepted-folder ENOENT); (6) H1-F1 server fix.
      Then: merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
      delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
