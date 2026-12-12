@@ -367,6 +367,25 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      regression. Base `3505327` 9/9, branch before 4/9, after 9/9 at `--cpus 4` and `0.5` (codex-astra GPT-6.3).
      Full `scripts/check.sh` green on `9f349d6`: backend 2,474, plugin 2,016 (64 skipped), sync-shared 55,
      sync-server 88, live e2e all files (nesting 9/9), compose safety.
+     **0.7.0-beta.2 PUBLISHED 2026-12-12** (BRAT pre-release from `2ffd937`; `0.7.0-beta.1` draft deleted). Its first
+     Release build failed on an unhandled rejection that exposed a PRE-EXISTING race (S-R1, below); owner chose
+     "release now, fix after" and the failed build was re-run on the same commit. **Next: owner device check N1–N10
+     (N9 on a 0.6.0-beta.3 device BEFORE upgrading it).**
+     **S-R1 (open, pre-existing on 3505327 and 0.6.0-beta.3): startup reconcile vs a mount.** DocManager's background
+     `reconcileStartup` (docs.ts ~172/~503) reads a note inside its lifecycle; `TreeSync.applyMount` (tree.ts ~1558)
+     renames the folder before committing the new ownership boundary (~1568) → the read rejects the shared
+     `this.startup` promise: unhandled rejection, every later document operation on that manager fails until
+     restart, real adoption fails at handOver. It FAILS CLOSED, and that latch is load-bearing: codex-astra showed
+     catch-and-continue loses offline edits (2 reproduced cases + 5 handover tests fail). Two algorithm rewrites
+     (local branch `startup-race-attempt-abandoned`, never pushed) each drew a fresh astra review of 2–3 P1 + 2 P2
+     data-loss findings IN THE FIX — do not resume them. Direction (astra counter-proposal): isolate startup failures
+     PER NODE — keep reconciling unrelated notes, keep each failed node's error and reject later operations on that
+     node until it reconciles; allow handover of a failed-read node once the published mount shows the parent no
+     longer owns it; keep transaction/write-back failures propagating; keep a background rejection observer
+     (`store.nodes()` can still reject). Residual on base too: an offline edit to a note a remote rename moves during
+     startup is not ingested by startup. Evidence, specs, both reviews, both attempt reports: `.claude/spool/startup-race/`.
+     Under `--cpus 0.5` the full plugin suite shows contention-only failures that also fail on BASE (e.g. "grantee top
+     deletion Leave" 1/6 on `2ffd937`).
      Then: merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
      delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
