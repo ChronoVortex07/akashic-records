@@ -772,6 +772,38 @@ describe('sync server', () => {
     }
   });
 
+  it('Leave flush persists an editorless deletion during a preceding ordinary store', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const first = holdNextStore(kapi);
+    try {
+      client.doc.getText('content').insert(0, 'abc');
+      await waitFor(() => !client.provider.hasUnsyncedChanges, 'insert was not acknowledged');
+      await first.observed;
+      const document = server.loadedDocument(DOC_A)!;
+      const queued = vi.spyOn(document.saveMutex, 'runExclusive');
+      let settled = false;
+      const flush = server.flushDirty([DOC_A]).finally(() => { settled = true; });
+      await waitFor(() => queued.mock.calls.length > 0 || settled, 'flush never entered the save queue');
+      expect(settled).toBe(false);
+
+      const before = Y.snapshot(document);
+      document.getText('content').delete(1, 1);
+      const after = Y.snapshot(document);
+      expect(after.sv).toEqual(before.sv);
+      expect(Y.equalSnapshots(after, before)).toBe(false);
+      expect(first.attempts).toHaveBeenCalledTimes(1);
+      first.release();
+      await flush;
+      expect(kapi.text(DOC_A)).toBe('ac');
+      expect(kapi.stores.map((s) => textFromState(s.state))).toEqual(['abc', 'ac']);
+      expect(kapi.stores[1]!.editors).toEqual([]);
+    } finally {
+      first.release();
+      client.provider.destroy();
+    }
+  });
+
   it.each(['succeeds', 'fails'])(
     'Leave flush waits for a preceding single-note store that %s without newer edits',
     async (outcome) => {

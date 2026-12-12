@@ -78,6 +78,7 @@ interface PendingStore {
   delayMs: number;
   timer?: ReturnType<typeof setTimeout>;
   operations: Set<Promise<void>>;
+  lastStoredSnapshot?: Y.Snapshot;
   flushDirty?: Promise<void>;
   retryRequired: boolean;
   unloadAfterRecovery: boolean;
@@ -424,7 +425,7 @@ export function createSyncServer(
     document: Document,
     snapshotReason?: StoreSnapshot,
   ): Promise<Y.Snapshot> {
-    if (shutdownDeadlineReached) throw new Error('store started after shutdown deadline');
+    const pending = pendingStore(documentName, document);
     const currentEditors = editorVersions.get(documentName);
     const editorSnapshot = currentEditors === undefined
       ? []
@@ -437,6 +438,7 @@ export function createSyncServer(
       editorSnapshot.map(([, entry]) => entry.editor),
       snapshotReason,
     );
+    pending.lastStoredSnapshot = snapshot;
     for (const [key, entry] of editorSnapshot) {
       if (currentEditors?.get(key)?.version === entry.version) currentEditors.delete(key);
     }
@@ -856,7 +858,10 @@ export function createSyncServer(
       const pending = pendingStores.get(nodeId);
       return (editorVersions.get(nodeId)?.size ?? 0) > 0
         || pending?.retryRequired === true
-        || (pending?.operations.size ?? 0) > ownOperations;
+        || (pending?.operations.size ?? 0) > ownOperations
+        // A preceding store can clear all editors despite a local deletion.
+        || (pending?.lastStoredSnapshot !== undefined
+          && !Y.equalSnapshots(pending.lastStoredSnapshot, Y.snapshot(pending.document)));
     }
 
     function storeDirty(nodeId: string, document: Document): Promise<void> {
