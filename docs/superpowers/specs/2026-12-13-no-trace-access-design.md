@@ -1,6 +1,6 @@
 # Per-file sync status and no-trace access loss — design (2026-12-13)
 
-Status: **draft for owner review**. Piece 1 of 2 from the 2026-12-12/13 brainstorm (piece 2, managed note media in
+Status: **APPROVED by the owner 2026-12-13 (as written)**. Piece 1 of 2 from the 2026-12-12/13 brainstorm (piece 2, managed note media in
 `Akashic Media/`, gets its own design). Brainstormed with codex-astra (GPT-6.3); its report and a builder check by
 astra are the evidence for "Today". Calls marked *(my call)* are the controller's and are listed for the owner in §11.
 
