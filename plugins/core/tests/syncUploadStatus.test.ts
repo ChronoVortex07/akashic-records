@@ -174,18 +174,89 @@ it('a queued intent is pending until active and an acknowledgement covers only t
   expect((await collectUploads(input)).notUploaded).toBe(1);
 });
 
-it('a refusal alone requires consent and contributes no discarded file', async () => {
-  const input = await inventory();
-  await input.store.mutate({ putUnsyncable: [
-    { nodeId: id('1'), path: 'refused.md', kind: 'note', reason: 'invalid_name' },
+it('tracked received text survives an interrupted receipt without hiding a legacy edit', async () => {
+  const input = await inventory(new MemoryVault({ 'received.md': 'new text', 'legacy.md': 'new text' }));
+  const doc = new Y.Doc();
+  doc.getText('content').insert(0, 'old');
+  const previous = { syncedSha256: await hash('old'), diskBaseline: Y.encodeStateAsUpdate(doc) };
+  doc.getText('content').delete(0, 3);
+  doc.getText('content').insert(0, 'new text');
+  await input.store.mutate({ putNodes: [
+    node('1', 'received.md', { ...previous, noteUploadsTracked: true }),
+    node('2', 'legacy.md', { ...previous, diskBaseline: Y.encodeStateAsUpdate(doc) }),
   ] });
+  for (const digit of ['1', '2']) await input.store.appendUpdate(id(digit), Y.encodeStateAsUpdate(doc));
+  doc.destroy();
   expect(await collectUploads(input)).toMatchObject({
-    entries: [{ state: 'refused' }], blocked: 1, progressing: 0, discardCount: 0,
+    entries: [{ path: 'legacy.md', state: 'pending' }], discardCount: 1,
   });
   input.pendingNotes = new Set([id('1')]);
+  expect((await collectUploads(input)).discardCount).toBe(2);
+});
+
+it('an unsyncable record is no refusal and cannot hide an independent disk edit', async () => {
+  const vault = new MemoryVault({ 'refused.md': 'clean' });
+  const input = await inventory(vault);
+  await input.store.mutate({ putNodes: [node('1', 'refused.md', { syncedSha256: await hash('clean') })], putUnsyncable: [
+    { nodeId: id('1'), path: 'refused.md', kind: 'note', reason: 'invalid_name' },
+  ] });
+  expect((await collectUploads(input)).entries).toEqual([]);
+  await vault.writeText('refused.md', 'edited');
   expect(await collectUploads(input)).toMatchObject({
-    entries: [{ state: 'pending' }], blocked: 0, progressing: 1, discardCount: 1,
+    entries: [{ path: 'refused.md' }], blocked: 1, progressing: 0, discardCount: 1,
   });
+});
+
+it('re-stats growth before allocation and again after waiting for the lease', async () => {
+  const vault = new MemoryVault({ 'grow.bin': 'a' });
+  const input = await inventory(vault);
+  input.maxFileBytes = 4;
+  await input.store.mutate({ putNodes: [node('1', 'grow.bin')] });
+  const stale = await vault.list();
+  vi.spyOn(vault, 'list').mockResolvedValueOnce(stale);
+  await vault.writeText('grow.bin', 'abc');
+  const read = input.byteBudget.read.bind(input.byteBudget);
+  const lease = vi.spyOn(input.byteBudget, 'read').mockImplementationOnce(async (size) => {
+    await vault.writeText('grow.bin', 'oversized');
+    return read(size);
+  });
+  expect(await collectUploads(input)).toMatchObject({ entries: [{ state: 'too-large' }], discardCount: 1 });
+  expect(lease.mock.calls).toEqual([[3]]);
+  expect(vault.calls.some((call) => call.method === 'readBinary')).toBe(false);
+});
+
+it('retries a changed revision during reading and blocks an unresolved snapshot', async () => {
+  const vault = new MemoryVault({ 'moving.bin': 'old' });
+  const input = await inventory(vault);
+  await input.store.mutate({ putNodes: [node('1', 'moving.bin', { syncedSha256: await hash('old') })] });
+  const read = vault.readBinary.bind(vault);
+  vi.spyOn(vault, 'readBinary').mockImplementationOnce(async (path) => {
+    const data = await read(path);
+    await vault.writeText(path, 'new');
+    return data;
+  });
+  expect(await collectUploads(input)).toMatchObject({ notUploaded: 1, discardCount: 1 });
+  let revision = 0;
+  vi.spyOn(vault, 'fileRevision').mockImplementation(() => ++revision);
+  expect(await collectUploads(input)).toMatchObject({ blocked: 1, progressing: 0, discardCount: 1 });
+});
+
+it('an operation whose parent cannot be resolved is blocked and still counted', async () => {
+  const input = await inventory();
+  await input.store.mutate({ enqueueOps: [
+    { op_id: id('a'), type: 'create', node_id: id('1'), name: 'N.md', kind: 'note', parent_id: id('2') },
+  ] });
+  expect(await collectUploads(input)).toMatchObject({
+    entries: [{ nodeId: id('1') }], blocked: 1, progressing: 0, discardCount: 1,
+  });
+});
+
+it('missing placements cannot erase a local generation or queued transfer', async () => {
+  const input = await inventory();
+  input.pendingNotes = new Set([id('1')]);
+  await input.store.putTransfer({ nodeId: id('2'), queuedAt: 1, uploadId: null, sha256: await hash('a'),
+    size: 1, baseVersionId: null });
+  expect(await collectUploads(input)).toMatchObject({ blocked: 2, progressing: 0, discardCount: 2 });
 });
 
 it('queued parents resolve a create, and path-only transfer progress follows a deferred rename', async () => {

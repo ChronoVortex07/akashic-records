@@ -68,6 +68,14 @@ export interface TreeSyncHost {
   restoreMountedDelete?(rootIds: readonly string[]): Promise<void>;
 }
 
+/** A server decision in this sync session, independent of durable path warnings. */
+export interface TreeRefusal {
+  nodeId: string;
+  path: string;
+  kind: NodeKind;
+  error?: string;
+}
+
 interface TreeSyncDeps {
   host?: TreeSyncHost;
   onQueueChange?: () => void;
@@ -119,6 +127,7 @@ export class TreeSync {
   private readonly expectedFileRenames = new Map<string, BindingJournalEntry>();
   private readonly awaitingDeleteResults = new Set<string>();
   private readonly refusedDeletes = new Set<string>();
+  private readonly refusals = new Map<string, TreeRefusal>();
   private linkedFiles = 0;
   private copiedFiles = 0;
   private loading: Promise<void> | null = null;
@@ -781,6 +790,18 @@ export class TreeSync {
     }
   }
 
+  recentRefusals(): TreeRefusal[] { return [...this.refusals.values()]; }
+
+  private recordRefusal(operation: QueuedOp, error?: string): void {
+    const nodeId = operation.node_id;
+    const local = this.localNodes.get(nodeId);
+    this.refusals.set(nodeId, {
+      nodeId, path: local?.path ?? operation.originPath ?? operation.name ?? nodeId,
+      kind: local?.kind ?? operation.kind ?? 'file',
+      error: error ?? (local ? undefined : 'Could not verify the local copy after the server rejected the change.'),
+    });
+  }
+
   private async handleResult(
     operation: QueuedOp,
     result: OpResult,
@@ -793,6 +814,7 @@ export class TreeSync {
     if (result.status === 'nested_root' && operation.type === 'delete') {
       const local = this.localNodes.get(operation.node_id);
       if (local === undefined) {
+        this.recordRefusal(operation);
         await this.store.mutate({ dequeueOpIds: [operation.op_id] });
         return true;
       }
@@ -807,9 +829,12 @@ export class TreeSync {
         await this.host?.restoreMountedDelete?.(mounts.map((node) => node.mount!.rootId));
       } catch (error) {
         // The refused op stays queued; the retry replays the refusal and its restore.
+        this.recordRefusal(operation, 'Could not restore the rejected deletion. Sync will retry.');
+        this.onQueueChange?.();
         this.scheduleRetry();
         throw error;
       }
+      this.recordRefusal(operation);
       await this.store.mutate({ dequeueOpIds: [operation.op_id] });
       // Dequeued first: a refused op is never handled twice, so it is announced at most once.
       this.roleGate?.refusedDelete(mounts[0]?.name ?? local.name);
@@ -909,6 +934,7 @@ export class TreeSync {
     }
 
     if (result.status === 'invalid_name') {
+      this.recordRefusal(operation);
       const local = this.localNodes.get(operation.node_id);
       const path = operation.originPath ?? local?.path;
       if (local !== undefined && path !== undefined) {
@@ -938,10 +964,13 @@ export class TreeSync {
       await this.resolveRejectedPlacement(operation, 'The destination folder is no longer available');
       return true;
     }
+    this.recordRefusal(operation, 'Could not reconcile the rejected change with the server.');
+    this.onQueueChange?.();
     return false;
   }
 
   private async acceptSuccess(operation: QueuedOp, node: NodeView | null): Promise<void> {
+    this.refusals.delete(operation.node_id);
     if (operation.type === 'delete') {
       await this.commitRemoval(operation.node_id, operation.op_id, true);
       return;
@@ -973,6 +1002,7 @@ export class TreeSync {
 
   private async resolveTerminalConflict(operation: QueuedOp, server: NodeView | null): Promise<void> {
     const local = this.localNodes.get(operation.node_id);
+    this.recordRefusal(operation, server ? undefined : 'Could not verify the server copy after the conflict.');
     if (server === null) {
       const path = operation.originPath ?? local?.path ?? operation.node_id;
       const status: UnsyncableRecord = {
@@ -1288,6 +1318,7 @@ export class TreeSync {
       await this.resolveTerminalConflict(operation, server);
       return;
     }
+    this.recordRefusal(operation, reason);
     const local = this.localNodes.get(operation.node_id);
     const path = operation.originPath ?? local?.path ?? operation.node_id;
     const status: UnsyncableRecord = {
@@ -1978,6 +2009,7 @@ export class TreeSync {
   }
 
   private deleteNode(id: string): void {
+    this.refusals.delete(id);
     this.mounts.delete(id);
     this.localNodes.delete(id);
     this.index.delete(id);

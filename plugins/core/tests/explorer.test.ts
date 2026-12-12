@@ -569,7 +569,7 @@ describe('SyncEngine.badgeFor', () => {
       clock: { now(): number };
       tree: null;
     }, {
-      status, pendingPaths: new Set(), incomingProgress: new Map(), clock: { now: () => 0 }, tree: null,
+      status, uploadsByPath: new Map(), incomingProgress: new Map(), clock: { now: () => 0 }, tree: null,
     });
     const rootId = 'f'.repeat(32);
     const engine = Object.create(SyncEngine.prototype) as SyncEngine;

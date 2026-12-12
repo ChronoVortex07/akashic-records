@@ -12,6 +12,7 @@ import * as hashing from '../src/sync/hash';
 import type { DownloadMode } from '../src/sync/registry';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync } from '../src/sync/tree';
+import { collectUploads } from '../src/sync/uploadStatus';
 import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
 import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -233,6 +234,10 @@ const changed = async (manager: FileManager, nodeId: string) => {
   await manager.localChanged(nodeId);
   await idle(manager);
 };
+const inventory = (f: Awaited<ReturnType<typeof fixture>>, manager = f.manager) => collectUploads({
+  store: f.store, adapter: f.vault, byteBudget: f.deps.byteBudget, pendingNotes: new Set(),
+  files: manager.status(), changes: [], owns: () => true,
+});
 const networkError = () => new SyncApiError('network', 'offline');
 const quotaError = () => new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
 
@@ -2107,6 +2112,22 @@ describe('FileManager', () => {
     } finally { tree.dispose(); }
   });
 
+  it('an unreadable attachment leaves other files free to upload during startup retry', async () => {
+    const f = await fixture({ local: 'unreadable' });
+    await f.vault.writeText('other.bin', 'working');
+    f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'other.bin', name: 'other.bin' });
+    await f.store.mutate({ putNodes: [...f.nodes.values()] });
+    const read = f.vault.readBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path) => {
+      if (path === 'asset.bin') throw new Error('permission denied');
+      return read(path);
+    });
+    await expect(f.manager.start()).rejects.toThrow('permission denied');
+    await idle(f.manager);
+    expect(f.api.committed.map(({ request }) => request.node_id)).toEqual([OTHER]);
+    expect(await inventory(f)).toMatchObject({ blocked: 1, progressing: 0, discardCount: 1 });
+  });
+
   it('background startup retries a transient disk failure without another vault event', async () => {
     const f = await fixture({ local: 'unsent' });
     vi.spyOn(f.vault, 'stat').mockRejectedValueOnce(new Error('disk temporarily unavailable'));
@@ -2349,6 +2370,24 @@ describe('FileManager', () => {
       expect(await f.store.fileStates()).toMatchObject([{ versionId: VERSION, seq: 2 }]);
       expect(await f.store.transfers()).toEqual([]);
     } finally { tree.dispose(); }
+  });
+
+  it('a revert to the previous receipt after acknowledgement is pending and uploads on restart', async () => {
+    const f = await fixture({ local: 'A', remote: 'A' });
+    await f.baseline('A', { seq: 1 });
+    await f.vault.writeText('asset.bin', 'B');
+    f.recordCommitted.mockRejectedValueOnce(networkError());
+    await changed(f.manager, FILE);
+    expect(await f.store.transfers()).toMatchObject([{ acknowledgedSeq: 2 }]);
+    expect((await inventory(f)).entries).toEqual([]);
+    await f.vault.writeText('asset.bin', 'A');
+    expect(await inventory(f)).toMatchObject({ notUploaded: 1, discardCount: 1 });
+    f.manager.dispose();
+    const restarted = f.makeManager();
+    await restarted.start();
+    await idle(restarted);
+    expect(f.api.committed.map(({ data }) => data)).toEqual([bytes('B'), bytes('A')]);
+    expect((await inventory(f, restarted)).entries).toEqual([]);
   });
 
   it('a lost acknowledgement resumes its original intent after an intervening winner', async () => {
@@ -2818,6 +2857,29 @@ describe('FileManager', () => {
     expect(f.nodes.get(FILE)?.syncedSha256).toBe(await sha256Bytes(bytes('partial')));
     expect(await f.manager.contentCommitted(FILE)).toBe(true);
     expect(f.manager.committedVersion(FILE)).toBe(f.nodes.get(FILE)?.contentVersionId);
+  });
+
+  it('a sustained quota park blocks both queued uploads before and after restart', async () => {
+    const f = await fixture({ local: 'first' });
+    await f.vault.writeText('other.bin', 'second');
+    f.nodes.set(OTHER, { ...f.nodes.get(FILE)!, id: OTHER, path: 'other.bin', name: 'other.bin' });
+    await f.store.mutate({ putNodes: [...f.nodes.values()] });
+    f.api.startUpload.mockRejectedValue(quotaError());
+    f.api.info.used_bytes = f.api.info.quota_bytes;
+    await f.manager.start();
+    await idle(f.manager);
+    const blocked = { blocked: 2, progressing: 0, notUploaded: 0, discardCount: 2 };
+    expect(f.manager.status().queued).toBe(2);
+    expect(await inventory(f)).toMatchObject(blocked);
+    f.manager.dispose();
+    const restarted = f.makeManager();
+    await restarted.hydrateStatus();
+    expect(await inventory(f, restarted)).toMatchObject(blocked);
+    await restarted.start();
+    f.clock.advance(900_000);
+    await idle(restarted);
+    expect(await inventory(f, restarted)).toMatchObject(blocked);
+    expect(f.api.committed).toEqual([]);
   });
 
   it('quota survives restart and clears when the upload succeeds', async () => {

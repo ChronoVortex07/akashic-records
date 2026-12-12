@@ -70,7 +70,7 @@ describe('SyncEngine lifecycle', () => {
       expect(f.engine.badgeFor('scan.pdf')).toEqual({ badge: 'not-uploaded', detail: 'Not uploaded' });
       expect(f.engine.badgeFor('big.bin')).toEqual({ badge: 'too-large', detail: 'Too large to sync' });
       expect(f.engine.badgeFor('bad.pdf')).toEqual({ badge: 'not-synced', detail: 'Not synced' });
-      expect(await runtimeOf(f.engine).uploadSnapshot()).toMatchObject({ blocked: 2, discardCount: 3 });
+      expect(await runtimeOf(f.engine).uploadSnapshot()).toMatchObject({ blocked: 1, discardCount: 3 });
     }
     await f.store.acknowledgeNote(NOTE_ID, 'a'.repeat(32));
     await f.store.putTransfer({ ...(await f.store.transfers())[0]!, acknowledgedSeq: 1 });
@@ -92,6 +92,132 @@ describe('SyncEngine lifecycle', () => {
     await waitFor(() => fixture.engine.getStatus().queued === 1, 'delete was not queued');
     expect(fixture.engine.getStatus().notUploaded).toBe(1);
     expect((await runtime.uploadSnapshot()).discardCount).toBe(1);
+  });
+
+  it('a delete rejected by local queue storage remains in the inventory until replay', async () => {
+    const f = await makeFixture();
+    await f.start(binding(f.server));
+    const runtime = runtimeOf(f.engine);
+    const mutate = runtime.store.mutate.bind(runtime.store);
+    let failed = false;
+    vi.spyOn(runtime.store, 'mutate').mockImplementation(async (mutation) => {
+      if (!failed && mutation.enqueueOps?.some((op) => op.type === 'delete')) {
+        failed = true;
+        throw new Error('queue busy');
+      }
+      return mutate(mutation);
+    });
+    await f.vault.deleteFile('Note.md');
+    advanceDeleteWindow(f);
+    const routing = f.engine as unknown as { changeTail: Promise<void>; arrivals: Map<unknown, number> };
+    await routing.changeTail;
+    await waitFor(() => failed && routing.arrivals.size === 0, 'routing did not settle');
+    expect(await runtime.uploadSnapshot()).toMatchObject({ notUploaded: 1, discardCount: 1 });
+    f.api.applyOps = vi.fn<SyncEngineApi['applyOps']>(async (_root, ops) => ({
+      results: ops.map(({ op_id }) => ({ op_id, status: 'ok' as const, node: null })),
+    }));
+    await f.engine.onResume();
+    expect(f.api.applyOps).toHaveBeenCalledOnce();
+    expect((await runtime.uploadSnapshot()).entries).toEqual([]);
+  });
+
+  it.each([false, true])('a cold offline deletion survives the routing window through admission on resume (journal failure: %s)', async (failure) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await makeFixture({ applyOps: async () => { throw new SyncApiError('network', 'offline'); } });
+    const capabilities = f.api.capabilities;
+    f.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
+    await f.start(binding(f.server)).catch(() => undefined);
+    const runtime = runtimeOf(f.engine);
+    expect(runtime.canHandleChanges()).toBe(false);
+    if (failure) vi.spyOn(f.registry, 'deferVaultChanges').mockRejectedValueOnce(new Error('journal busy'));
+    await f.vault.deleteFile('Note.md');
+    advanceDeleteWindow(f);
+    const routing = f.engine as unknown as { changeTail: Promise<void>; arrivals: Map<unknown, number> };
+    await routing.changeTail;
+    await waitFor(() => routing.arrivals.size === 0, 'routing did not settle');
+    expect(await f.store.queued()).toEqual([]);
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: NOTE_ID, state: 'pending' }], notUploaded: 1, discardCount: 1,
+    });
+    f.api.capabilities = capabilities;
+    await f.engine.onResume();
+    await waitForAsync(async () => (await f.store.queued()).length === 1, 'offline delete was never admitted');
+    expect(await f.registry.deferredVaultChanges()).toEqual([]);
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect((await runtime.uploadSnapshot()).discardCount).toBe(1);
+  });
+
+  it('a rejected rename requires consent while independent text on the same note counts once', async () => {
+    const f = await makeFixture({ applyOps: async (_server, _root, ops) => ({
+      results: ops.map(({ op_id }) => ({ op_id, status: 'invalid_name', node: null })),
+    }) });
+    await f.store.mutate({ enqueueOps: [{ type: 'rename', node_id: NOTE_ID,
+      op_id: 'b'.repeat(32), originPath: 'Note.md', name: 'Note.md' }] });
+    await f.start(binding(f.server));
+    const runtime = runtimeOf(f.engine);
+    expect(await f.store.queued()).toEqual([]);
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ state: 'refused', nodeId: NOTE_ID }], blocked: 1, progressing: 0, discardCount: 0,
+    });
+    await f.vault.writeText('Note.md', 'independent edit');
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: NOTE_ID }], blocked: 1, progressing: 0, discardCount: 1,
+    });
+  });
+
+  it('a rejected delete without a restorable node fails closed for that identity', async () => {
+    const f = await makeFixture({ applyOps: async (_server, _root, ops) => ({
+      results: ops.map(({ op_id }) => ({ op_id, status: 'nested_root', node: null })),
+    }) });
+    await f.store.mutate({ enqueueOps: [{ type: 'delete', node_id: FILE_ID,
+      op_id: 'b'.repeat(32), originPath: 'lost.pdf' }] });
+    await f.start(binding(f.server));
+    const runtime = runtimeOf(f.engine);
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: FILE_ID }], blocked: 1, progressing: 0, discardCount: 1,
+    });
+    expect(runtime.getStatus().lastError).toContain('lost.pdf');
+  });
+
+  it('a failed inventory still publishes its queued trailing refresh', async () => {
+    const f = await makeFixture();
+    f.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
+    await f.start(binding(f.server)).catch(() => undefined);
+    const runtime = runtimeOf(f.engine);
+    const list = vi.spyOn(f.vault, 'list').mockRejectedValueOnce(new Error('vault unavailable'));
+    await f.vault.writeText('Note.md', 'changed');
+    const change = { type: 'modify', kind: 'file', path: 'Note.md' } as const;
+    await Promise.allSettled([runtime.handleChange(change), runtime.handleChange(change)]);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(runtime.getStatus().notUploaded).toBe(1);
+    expect(runtime.getStatus().state).toBe('offline');
+  });
+
+  it('an unreadable attachment blocks Leave while startup and working notes proceed', async () => {
+    const clock = new FakeClock();
+    const f = await makeFixture({ clock, getTree: async () => ({ seq: 1, nodes: [nodeView(), fileNodeView()] }) });
+    await putFile(f.store, f.vault);
+    const read = f.vault.readBinary.bind(f.vault);
+    const unreadable = vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path) => {
+      if (path === 'scan.pdf') throw new Error('permission denied');
+      return read(path);
+    });
+    await f.start(binding(f.server));
+    const runtime = runtimeOf(f.engine);
+    expect(runtime.canHandleChanges()).toBe(true);
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ path: 'scan.pdf' }], blocked: 1, progressing: 0, discardCount: 1,
+    });
+    expect(runtime.getStatus().lastError).toMatch(/scan\.pdf.*permission denied/);
+    expect(f.engine.badgeFor('scan.pdf')?.badge).toBe('needs-attention');
+    const doc = await f.engine.attach(NOTE_ID, 'live');
+    doc.getText('content').insert(5, ' world');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'hello world', 'working note did not sync');
+    unreadable.mockRestore();
+    clock.advance(1_000);
+    await runtime.attachmentsReady();
+    await waitFor(() => runtime.getStatus().notUploaded === 1 && !runtime.getStatus().lastError,
+      'attachment recovery was not published');
   });
 
   it('a revoked root rechecks roles without spending the signed-out allowance', async () => {
@@ -2229,11 +2355,13 @@ describe('SyncEngine lifecycle', () => {
     expect(await fixture.vault.readText('Note.md')).toBe('hello');
   });
 
-  it('retries a pending same-stat edit found by the cold disk inventory', async () => {
+  it.each([false, true])('retries a pending same-stat edit found by the cold disk inventory (queued rename: %s)', async (renamed) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
     const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('old'), size: 3 };
     const startUpload = vi.fn<SyncEngineApi['startUpload']>(async () => { throw new SyncApiError('network', 'offline'); });
     const fixture = await makeFixture({
       getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }),
+      applyOps: async () => { throw new SyncApiError('network', 'offline'); },
       startUpload,
     });
     await fixture.vault.writeBinary('scan.pdf', new TextEncoder().encode('new'));
@@ -2242,11 +2370,19 @@ describe('SyncEngine lifecycle', () => {
       id: FILE_ID, parentId: null, name: 'scan.pdf', kind: 'file', revision: 1,
       path: 'scan.pdf', syncedSha256: content.sha256, contentVersionId: content.version_id,
       contentSeq: content.seq, contentSize: content.size, ...stat,
-    }] });
+    }], enqueueOps: renamed ? [{ type: 'rename', node_id: FILE_ID, op_id: 'b'.repeat(32),
+      name: 'scan.pdf', originPath: 'old.pdf', expected_revision: 1 }] : [] });
     await fixture.store.putFileState({ nodeId: FILE_ID, versionId: content.version_id, sha256: content.sha256,
       ...stat, status: 'synced', pinned: false });
     await fixture.start(binding(fixture.server));
     await runtimeOf(fixture.engine).attachmentsReady();
+    if (renamed) {
+      fixture.api.applyOps = async (_rootId, ops) => ({ results: ops.map((op) => ({
+        op_id: op.op_id, status: 'ok', node: { ...fileNodeView(), content, revision: 2 },
+      })) });
+      await (runtimeOf(fixture.engine) as unknown as { tree: TreeSync }).tree.flush();
+      expect(await fixture.store.queued()).toEqual([]);
+    }
     expect(fixture.engine.badgeFor('scan.pdf')).toEqual({ badge: 'not-uploaded', detail: 'Not uploaded' });
     expect(startUpload.mock.calls[0]?.[1].sha256).toBe(await sha256('new'));
   });

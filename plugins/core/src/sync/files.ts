@@ -435,13 +435,21 @@ export class FileManager implements FileHooks, DownloadModeTarget {
             for (const nodeId of new Set([...this.states.keys(), ...this.uploads.keys()])) {
               if (!this.node(nodeId)) await this.forget(nodeId);
             }
+            let failure: Error | undefined;
             for (const node of this.deps.nodes().values()) {
               if (this.disposed) return;
-              if (node.kind === 'file') await this.reconcile(node.id, true);
+              if (node.kind !== 'file') continue;
+              try { await this.reconcile(node.id, true); }
+              catch (error) {
+                // Keep the startup retry, but let independent attachments reach the lane first.
+                if (!(error instanceof Error) || error instanceof SyncApiError) throw error;
+                failure ??= error;
+              }
             }
-            await this.flushHooks();
+            if (!failure) await this.flushHooks();
             // Resume durable transfers before the feed's first connected callback.
             await this.drain();
+            if (failure) throw failure;
           });
           if (job.waitForTransfers) await this.waitForLaneJobs(undefined, false);
           if (this.disposed) return;
@@ -1109,7 +1117,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         return;
       }
     } else if (remote && (state.versionId !== null || state.status === 'too-large') && sameStat(stat, state)
-        && (this.deps.knownDiskHash?.(node.path, stat) ?? state.sha256) === state.sha256) {
+        && (!this.deps.knownDiskHash || this.deps.knownDiskHash(node.path, stat) === state.sha256)) {
       await this.queueDownloadInternal(node);
       return;
     }
@@ -1670,7 +1678,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (this.quotaBlocked !== null) return;
     for (const job of [...this.jobs]) {
       const transfer = this.uploads.get(job.nodeId);
-      if (this.disposed || job.nodeId === failedOrCompleted || job.direction !== 'up' || !transfer || transfer.uploadId !== null) continue;
+      if (this.disposed || job.nodeId === failedOrCompleted || job.direction !== 'up' || !transfer ||
+          transfer.uploadId !== null || transfer.acknowledgedSeq !== undefined) continue;
       if ([...this.uploads.values()].filter((item) => item.uploadId !== null).length >= 8) break;
       try {
         const disk = await this.readDisk(job.nodeId);
@@ -1722,6 +1731,27 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       if (!await this.mayUploadEmpty(node, disk)) {
         await this.deleteUpload(nodeId);
         return;
+      }
+      const checkpoint = this.uploads.get(nodeId);
+      if (checkpoint?.acknowledgedSeq !== undefined && checkpoint.sha256 !== disk.sha256 &&
+          checkpoint.acknowledgedSeq > (previous?.seq ?? -1)) {
+        disk.data = null;
+        // Finish the committed intent before comparing a newer edit with the old receipt.
+        // This also gives the replacement its correct base version across another retry.
+        const intentId = checkpoint.intentId;
+        if (!intentId) throw invalidResponse();
+        const recovered = await this.uploadMutation(nodeId, () => this.deps.api.startUpload(this.deps.vaultId, {
+          intent_id: intentId, node_id: nodeId, sha256: checkpoint.sha256, size: checkpoint.size,
+          base_version_id: checkpoint.baseVersionId,
+        }));
+        if (recovered.status !== 'committed' || recovered.result?.node.content?.seq !== checkpoint.acknowledgedSeq) {
+          throw invalidResponse();
+        }
+        // The original mtime is unknown. Never give the acknowledged bytes the new edit's stat.
+        await this.finishUpload(nodeId, { ...checkpoint, path: node.path, mtime: 0, data: null }, recovered.result);
+        await this.reconcile(nodeId, false);
+        if (!this.uploads.has(nodeId)) return;
+        continue;
       }
       if (previous?.status === 'synced' && previous.versionId !== null && previous.sha256 === disk.sha256) {
         disk.data = null;

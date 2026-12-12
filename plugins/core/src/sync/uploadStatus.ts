@@ -7,14 +7,15 @@ import type { NodeKind } from './contract';
 import type { FilesStatus } from './files';
 import { sha256Bytes } from './hash';
 import { classify, pathKey } from './paths';
-import type { LocalNode, LocalStore, QueuedOp } from './store';
-import { belowMount } from './tree';
+import type { FileState, LocalNode, LocalStore, QueuedOp, Transfer } from './store';
+import { belowMount, type TreeRefusal } from './tree';
 
 export interface UploadEntry {
   key: string;
   nodeId: string | null;
   path: string;
-  state: 'pending' | 'uploading' | 'quota' | 'too-large' | 'refused';
+  state: 'pending' | 'uploading' | 'quota' | 'too-large' | 'refused' | 'blocked';
+  error?: string;
   kind: NodeKind;
 }
 
@@ -34,6 +35,7 @@ export interface UploadInventory {
   pendingNotes: ReadonlySet<string>;
   files: FilesStatus;
   changes: readonly LocalChange[];
+  refusals?: readonly TreeRefusal[];
   owns: (path: string) => boolean;
   byteBudget: ByteBudget;
   maxFileBytes?: number;
@@ -81,38 +83,58 @@ function placements(nodes: readonly LocalNode[], queued: readonly QueuedOp[]): M
   return result;
 }
 
-async function diskHash(input: UploadInventory, file: LocalEntry): Promise<string | null> {
+/** Listing metadata is only a hint. A lease is for one stable version of one file. */
+async function diskEvidence(input: UploadInventory, file: LocalEntry, limit: number, tracked: boolean) {
   const { adapter, byteBudget, hashes } = input;
-  const { path, size, mtime } = file;
-  const revision = adapter.fileRevision(path);
+  const { path } = file;
   const cached = hashes?.get(path);
-  if (cached && cached.revision === revision && cached.size === size && cached.mtime === mtime) return cached.hash;
-  const release = await byteBudget.read(size);
-  try {
-    if (adapter.fileRevision(path) !== revision) return null;
-    const hash = await sha256Bytes(await adapter.readBinary(path));
-    if (revision !== null && adapter.fileRevision(path) === revision) {
-      hashes?.set(path, { revision, size, mtime, hash });
-    }
-    return hash;
-  } catch (error) {
-    if (await adapter.stat(path) === null) return null;
-    throw error;
-  } finally { release(); }
+  if (cached && cached.revision === adapter.fileRevision(path) &&
+      cached.size === file.size && cached.mtime === file.mtime) return cached.size > limit ? 'too-large' : cached;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const revision = adapter.fileRevision(path);
+    const stat = await adapter.stat(path);
+    if (!stat || revision === null || adapter.fileRevision(path) !== revision) continue;
+    const { size, mtime } = stat;
+    if (size > limit) return 'too-large';
+    if (!tracked) return { size, mtime, hash: undefined };
+    const stable = async () => {
+      const current = await adapter.stat(path);
+      return current?.size === size && current.mtime === mtime && adapter.fileRevision(path) === revision;
+    };
+    const release = await byteBudget.read(size);
+    try {
+      if (!await stable()) continue;
+      const bytes = await adapter.readBinary(path);
+      if (bytes.length !== size) continue;
+      const hash = await sha256Bytes(bytes);
+      if (!await stable()) continue;
+      const evidence = { revision, size, mtime, hash };
+      hashes?.set(path, evidence);
+      return evidence;
+    } finally { release(); }
+  }
+  throw new Error('File changed during the sync check. Retry when the write finishes.');
 }
 
-/** A tree upsert can announce newer text while the previous disk receipt is still current. */
-async function matchesBaseline(node: LocalNode, hash: string): Promise<boolean> {
-  if (node.fileBehind?.includes(hash)) return true;
-  if (!node.diskBaseline) return false;
+async function matchesText(updates: readonly Uint8Array[], hash: string): Promise<boolean> {
+  if (!updates.length) return false;
   const baseline = new Y.Doc();
   try {
-    Y.applyUpdate(baseline, node.diskBaseline);
+    for (const update of updates) Y.applyUpdate(baseline, update);
     return hash === await sha256Bytes(new TextEncoder().encode(baseline.getText(TEXT_KEY).toJSON()));
   } finally { baseline.destroy(); }
 }
 
-const priority = { refused: 0, pending: 1, uploading: 2, quota: 3, 'too-large': 4 };
+/** A committed upload supersedes older receipts, including a later revert to their exact bytes.
+ * A newer server announcement can also have reached disk before its receipt was saved. */
+function matchesFile(hash: string, node: LocalNode, receipt?: FileState, ack?: Transfer): boolean {
+  const seq = ack?.acknowledgedSeq;
+  return hash === ack?.sha256 && (receipt?.seq ?? -1) <= (seq ?? -1)
+    || hash === node.syncedSha256 && (seq === undefined || (node.contentSeq ?? -1) >= seq)
+    || receipt?.status === 'synced' && hash === receipt.sha256 && (seq === undefined || (receipt.seq ?? -1) >= seq);
+}
+
+const priority = { refused: 0, pending: 1, quota: 2, uploading: 3, 'too-large': 4, blocked: 5 };
 
 /** Project local work onto its current physical file. Nothing here admits, retries or acknowledges work. */
 export async function collectUploads(
@@ -135,7 +157,11 @@ export async function collectUploads(
   const placed = placements(nodes, queued);
   for (const row of unsyncable) if (!placed.has(row.nodeId)) placed.set(row.nodeId, { ...row });
   const pending = new Set(queued.map((op) => op.node_id));
-  for (const [id, item] of placed) if (!owns(item.path, id)) placed.delete(id);
+  const excluded = new Set<string>();
+  for (const [id, item] of placed) if (!owns(item.path, id)) {
+    excluded.add(id);
+    placed.delete(id);
+  }
 
   // A folder operation dirties its files, never the folder badge or the file counts itself.
   let folderPending = false;
@@ -181,82 +207,117 @@ export async function collectUploads(
 
   const byPath = new Map([...placed.values()].map((item) => [pathKey(item.path), item]));
   const work = new Map<string, UploadEntry>();
-  const add = (item: Placement | undefined, state: UploadEntry['state']) => {
-    if (!item || item.kind === 'folder') return;
+  const add = (item: Placement | undefined, state: UploadEntry['state'], error?: string) => {
+    if (!item || item.kind === 'folder' && state !== 'refused' && state !== 'blocked') return;
     const key = item.nodeId ?? pathKey(item.path);
     const previous = work.get(key);
-    if (!previous || priority[state] >= priority[previous.state]) {
-      work.set(key, { key, nodeId: item.nodeId, kind: item.kind, path: item.path, state });
+    if (!previous || priority[state] > priority[previous.state] || error) {
+      work.set(key, { key, nodeId: item.nodeId, kind: item.kind, path: item.path, state, ...(error && { error }) });
     }
   };
   const atPath = (path: string): Placement | undefined => byPath.get(pathKey(path)) ?? priorPaths.get(pathKey(path)) ??
     (owns(path) ? { path, nodeId: null, kind: 'file' } : undefined);
-  for (const record of unsyncable) add(placed.get(record.nodeId), record.reason === 'too-large' ? 'too-large' : 'refused');
+  const localWork = (nodeId: string, kind: NodeKind, path = nodeId) => {
+    const item = placed.get(nodeId);
+    if (!item && !excluded.has(nodeId)) {
+      add({ nodeId, kind, path }, 'blocked', 'Could not resolve the queued change to a vault path.');
+    }
+    return item;
+  };
+  // A restored refusal still requires consent. A durable "Not synced" badge alone says
+  // nothing about a refusal or whether independent bytes remain on disk.
+  for (const refusal of input.refusals ?? []) {
+    const item = placed.get(refusal.nodeId) ?? refusal;
+    // The parent submits the operation on a mount itself. Its contents still belong to the child.
+    if (!mounts.has(refusal.nodeId) && !owns(item.path, refusal.nodeId)) continue;
+    if (refusal.error) add(item, 'blocked', refusal.error);
+    else add(item, 'refused');
+  }
+  const unsyncableIds = new Set(unsyncable.filter((row) => row.reason !== 'too-large').map((row) => row.nodeId));
+  for (const record of unsyncable) if (record.reason === 'too-large') add(placed.get(record.nodeId), 'too-large');
+  for (const op of queued) if (!placed.has(op.node_id)) localWork(op.node_id, op.kind ?? 'file', op.name ?? op.node_id);
   for (const id of pending) add(placed.get(id), 'pending');
   for (const [key, item] of unadmitted) if (!byPath.has(key) && !placeholders.has(key)) add(item, 'pending');
-  for (const id of input.pendingNotes) add(placed.get(id), 'pending');
-  for (const note of notes) add(placed.get(note.nodeId), 'pending');
+  const pendingNotes = new Set([...input.pendingNotes, ...notes.map((note) => note.nodeId)]);
+  for (const id of pendingNotes) add(localWork(id, 'note'), 'pending');
 
   const receipts = new Map(states.map((state) => [state.nodeId, state]));
-  const acknowledged = new Map<string, string>();
+  const acknowledged = new Map<string, Transfer>();
+  const quota = files.quotaBlocked;
+  const parkedUploads = quota !== null || transfers.some((transfer) =>
+    transfer.quotaBlocked && transfer.acknowledgedSeq === undefined && placed.has(transfer.nodeId));
+  const addContent = (item: Placement | undefined) => {
+    if (item?.nodeId && unsyncableIds.has(item.nodeId)) add(item, 'blocked');
+    else add(item, item?.kind === 'file' && parkedUploads ? 'quota' : 'pending');
+  };
   for (const transfer of transfers) {
-    if (transfer.acknowledgedSeq !== undefined) acknowledged.set(transfer.nodeId, transfer.sha256);
-    else add(placed.get(transfer.nodeId), transfer.quotaBlocked ? 'quota' : 'pending');
+    if (transfer.acknowledgedSeq !== undefined) acknowledged.set(transfer.nodeId, transfer);
+    else addContent(localWork(transfer.nodeId, 'file'));
   }
   const incomingNotes = new Set<string>();
   for (const hook of hooks) {
     if (hook.kind === 'noteChangedRemotely') incomingNotes.add(hook.nodeId);
-    if (hook.kind === 'upload' || hook.kind === 'noteCreatedLocally' ||
-        hook.kind === 'fileCreatedLocally' && !acknowledged.has(hook.nodeId)) add(placed.get(hook.nodeId), 'pending');
+    if (hook.kind === 'upload' || hook.kind === 'noteCreatedLocally') addContent(localWork(hook.nodeId, 'note'));
+    if (hook.kind === 'fileCreatedLocally' && !acknowledged.has(hook.nodeId)) addContent(localWork(hook.nodeId, 'file'));
   }
   for (const state of states) if (state.status === 'too-large') add(placed.get(state.nodeId), 'too-large');
   for (const path of files.tooLarge) add(atPath(path), 'too-large');
-  const quota = files.quotaBlocked;
   if (quota) {
     const parked = quota.nodeId ? placed.get(quota.nodeId) : atPath(quota.path);
     if (!parked?.nodeId || !acknowledged.has(parked.nodeId)) add(parked, 'quota');
   }
   if (files.transfer?.direction === 'up') {
     const active = atPath(files.transfer.path);
-    if (!active?.nodeId || !acknowledged.has(active.nodeId)) add(active, 'uploading');
+    if (active && (!active.nodeId || !acknowledged.has(active.nodeId))) add(active, quota ? 'quota' : 'uploading');
   }
 
-  const disk = await adapter.list();
+  const listing = await adapter.list();
   if (input.hashes) {
-    const paths = new Set(disk.map((entry) => entry.path));
+    const paths = new Set(listing.map((entry) => entry.path));
     for (const path of input.hashes.keys()) if (!paths.has(path)) input.hashes.delete(path);
   }
-  for (const file of disk) {
+  for (const file of listing) {
     if (file.kind !== 'file' || !owns(file.path)) continue;
     const kind = classify(file.path, 'file', adapter.configDir);
     if (kind !== 'file' && kind !== 'note') continue;
     const key = pathKey(file.path);
-    if (file.size === 0 && placeholders.has(key)) continue;
     const item = byPath.get(key) ?? { path: file.path, nodeId: null, kind };
     const id = item.nodeId;
-    if (kind === 'file' && file.size > (input.maxFileBytes ?? 268_435_456)) {
-      add(item, 'too-large');
-      continue;
+    try {
+      // Even a file already counted for a rename needs evidence for FileManager's cold reconciliation.
+      const node = id && byId.get(id);
+      const limit = kind === 'file' ? input.maxFileBytes ?? 268_435_456 : Infinity;
+      const disk = await diskEvidence(input, file, limit, !!node);
+      if (disk === 'too-large') { add(item, 'too-large'); continue; }
+      if (disk.size === 0 && placeholders.has(key)) continue;
+      if (!id || !node || disk.hash === undefined) { addContent(item); continue; }
+      const receipt = receipts.get(id);
+      if (disk.size === 0 && (receipt?.status === 'placeholder' || receipt?.status === 'placeholder-pending'
+        || node.incoming || incomingNotes.has(id))) continue;
+      const { hash } = disk;
+      if (kind === 'file') {
+        if (matchesFile(hash, node, receipt, acknowledged.get(id))) continue;
+      } else {
+        if (hash === node.syncedSha256 || node.fileBehind?.includes(hash)) continue;
+        const initial = node.syncedSha256 === null && node.size === disk.size && node.mtime === disk.mtime;
+        if (initial && !node.diskBaseline && !unsyncableIds.has(id)) continue;
+        if (node.diskBaseline && (initial || incomingNotes.has(id) || node.noteUploadsTracked) &&
+            await matchesText([node.diskBaseline], hash)) continue;
+        // Only tracked logs distinguish received/acknowledged text from untagged legacy edits.
+        // A pending generation above still counts independently of the disk comparison.
+        if (node.noteUploadsTracked && !pendingNotes.has(id) && await matchesText(await input.store.updates(id), hash)) continue;
+      }
+      addContent(item);
+    } catch (error) {
+      input.hashes?.delete(file.path);
+      add(item, 'blocked', error instanceof Error && error.message || 'Could not check the local file.');
     }
-    if (id && work.has(id)) continue;
-    const node = id && byId.get(id);
-    if (!id || !node) { add(item, 'pending'); continue; }
-    const receipt = receipts.get(id);
-    if (file.size === 0 && (receipt?.status === 'placeholder' || receipt?.status === 'placeholder-pending'
-      || node.incoming || incomingNotes.has(id))) continue;
-    if (kind === 'note' && node.syncedSha256 === null && !node.diskBaseline &&
-        node.size === file.size && node.mtime === file.mtime) continue;
-    const hash = await diskHash(input, file);
-    if (hash === null || hash === node.syncedSha256 || hash === acknowledged.get(id)
-      || receipt?.status === 'synced' && hash === receipt.sha256
-      || kind === 'note' && await matchesBaseline(node, hash)) continue;
-    add(item, 'pending');
   }
 
   const entries = [...work.values()];
   const notUploaded = entries.filter((entry) => entry.state === 'pending').length;
   const progressing = notUploaded + entries.filter((entry) => entry.state === 'uploading').length;
   // A refusal can require Leave consent after the write has already been undone.
-  const discardCount = entries.filter((entry) => entry.state !== 'refused').length;
+  const discardCount = entries.filter((entry) => entry.kind !== 'folder' && entry.state !== 'refused').length;
   return { entries, notUploaded, progressing, blocked: entries.length - progressing, discardCount, folderPending };
 }

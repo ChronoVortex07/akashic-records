@@ -5,7 +5,7 @@ import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
-import type { VaultAdapter } from './adapter';
+import type { LocalChange, VaultAdapter } from './adapter';
 import { adoptSubtree, finishCopiedAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
@@ -136,6 +136,9 @@ export class SyncEngine {
   private readonly pluginDeletes = new PluginDeleteReceipts();
   private readonly routedWork = new Map<Promise<void>, Parameters<typeof routeChange>[0]>();
   private readonly arrivals = new Map<Parameters<typeof routeChange>[0], number>();
+  private readonly unjournaled: LocalChange[] = [];
+  private journalTail: Promise<void> = Promise.resolve();
+  private journalError: string | null = null;
   private arrivalSequence = 0;
   private readonly routingArrivals = new Set<Parameters<typeof routeChange>[0]>();
   private replayGeneration = 0;
@@ -1042,7 +1045,7 @@ export class SyncEngine {
     const aggregate = roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
       : aggregateStatus([...roots.values()]);
     const storage = this.lifecycle.signal.aborted ? null : this.storageReader.latest;
-    const hostError = this.hostError ?? this.accountError;
+    const hostError = this.hostError ?? this.journalError ?? this.accountError;
     return {
       aggregate: hostError === null ? aggregate : { ...aggregate, state: 'error', lastError: hostError },
       roots,
@@ -1127,6 +1130,7 @@ export class SyncEngine {
     const deferred = [...this.arrivals.entries()].sort((a, b) => a[1] - b[1])
       .map(([change]) => change).filter((change) => change.type !== 'delete');
     this.discardDeleteQuietWindow();
+    await this.persistDeferred();
     await this.registry.deferVaultChanges(deferred);
     await this.changeTail;
     await retiring;
@@ -1163,6 +1167,7 @@ export class SyncEngine {
 
   async onResume(): Promise<void> {
     await this.changeTail;
+    await this.persistDeferred().catch(() => undefined);
     this.hub?.reconnect();
     this.readAccountStorage(true);
     const staleDocSocket = this.docSocket;
@@ -1174,6 +1179,7 @@ export class SyncEngine {
       await held.runtime.onResume();
     }));
     staleDocSocket?.destroy();
+    await this.replayDeferredChanges();
   }
 
   /** A held file root can still be waiting for its identity, without a running storage reader. */
@@ -1415,12 +1421,16 @@ export class SyncEngine {
         } catch { return false; }
       },
       treeHost: {
-        pendingLocalChanges: async () => (await this.registry.deferredVaultChanges()).flatMap(({ change }) => {
-          const source = this.index.resolve(change.type === 'rename' ? change.oldPath : change.path);
-          if (source?.rootId !== record.rootId) return [];
-          return [change.type === 'rename' ? { ...change, oldPath: source.rel,
-            path: this.index.resolve(change.path)?.rel ?? change.path } : { ...change, path: source.rel }];
-        }),
+        pendingLocalChanges: async () => {
+          const unsaved = this.unjournaled.slice();
+          const pending = await this.registry.deferredVaultChanges();
+          return [...pending.map((entry) => entry.change), ...unsaved].flatMap((change) => {
+            const source = this.index.resolve(change.type === 'rename' ? change.oldPath : change.path);
+            if (source?.rootId !== record.rootId) return [];
+            return [change.type === 'rename' ? { ...change, oldPath: source.rel,
+              path: this.index.resolve(change.path)?.rel ?? change.path } : { ...change, path: source.rel }];
+          });
+        },
         onMounted: (nodeId, rootId, kind) =>
           this.trackMountDiscovery(rootId, this.onMounted(record.rootId, nodeId, rootId, kind)),
         mountPathChanged: (rootId) => this.refreshMountedPath(rootId),
@@ -1785,6 +1795,24 @@ export class SyncEngine {
     this.emitStatus();
   }
 
+  /** A failed journal write leaves arrivals visible and in order for the next write, resume or stop. */
+  private persistDeferred(change?: LocalChange): Promise<void> {
+    if (change) this.unjournaled.push(change);
+    const write = this.journalTail.then(async () => {
+      if (!this.unjournaled.length) return;
+      const batch = this.unjournaled.slice();
+      await this.registry.deferVaultChanges(batch, true);
+      this.unjournaled.splice(0, batch.length);
+      this.journalError = null;
+    });
+    this.journalTail = write.catch((error: unknown) => {
+      const detail = error instanceof Error ? error.message : 'storage unavailable';
+      this.journalError = `Could not save local changes for replay — ${detail}`;
+      this.emitStatus();
+    });
+    return change ? this.journalTail : write;
+  }
+
   /** With `replayGeneration`, returns false without routing when a placement committed while this call waited:
    * the change's addresses predate that move, so the replay must take a fresh snapshot instead. */
   private async routeVaultChange(change: Parameters<typeof routeChange>[0], waitForWork = false,
@@ -1808,10 +1836,16 @@ export class SyncEngine {
     for (const routed of routes) {
       if (routed.type === 'root' || routed.type === 'into') {
         const runtime = this.held.get(routed.rootId)?.runtime;
-        if (runtime === undefined) continue;
-        const work = runtime.handleChange(routed.change);
+        // An arrival covers the routing window only. If startup or shutdown prevented
+        // admission, keep the original vault address in the existing replay journal.
+        let deferred: Promise<void> | undefined;
+        const defer = () => deferred ??= replayGeneration === undefined
+          ? this.persistDeferred(change) : Promise.resolve();
+        if (runtime === undefined) { await defer(); return false; }
+        const work = runtime.handleChange(routed.change, defer);
         this.trackRoutedWork(work, change);
         if (waitForWork) await work;
+        if (deferred) { await defer(); return false; }
         if (routed.type === 'into' && routed.change.kind === 'folder') {
           const record = this.records.get(routed.rootId)!;
           const adapter = new PlacedRootAdapter(this.adapter, record, this.index);
@@ -1819,9 +1853,10 @@ export class SyncEngine {
           const entries = (await adapter.list()).filter(({ path }) => path.startsWith(prefix))
             .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
           for (const entry of entries) {
-            const importing = runtime.handleChange({ type: 'create', path: entry.path, kind: entry.kind });
+            const importing = runtime.handleChange({ type: 'create', path: entry.path, kind: entry.kind }, defer);
             this.trackRoutedWork(importing, change);
             if (waitForWork) await importing;
+            if (deferred) { await defer(); return false; }
           }
         }
       } else if (routed.type === 'moveBack') {

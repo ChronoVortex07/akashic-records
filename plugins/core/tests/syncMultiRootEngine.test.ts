@@ -709,6 +709,9 @@ describe('SyncEngine multi-root core', () => {
 
     expect(await f.vault.pathExists('A/Shared')).toBe(true);
     expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+    expect(await f.engine.runtime(ROOT_A)!.uploadSnapshot()).toMatchObject({
+      blocked: 1, folderPending: false, discardCount: 0,
+    });
     expect(f.engine.status().aggregate.state).not.toBe('error');
     expect(Notice.messages.slice(noticeCount)).toEqual([
       '‘Shared’ has its own sharing. Only its owner or a manager can delete it.',
@@ -792,6 +795,28 @@ describe('SyncEngine multi-root core', () => {
     expect(deleteOps(f)).toHaveLength(1);
   });
 
+  it('a restored nested delete requires Leave consent and only independent bytes count as discarded', async () => {
+    const f = await containerFixture('editor');
+    refuseParentDeletes(f);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.engine.setRootActions(actionFixture(f, async () => null).actions);
+    const parent = f.engine.runtime(ROOT_A)!;
+    await f.vault.trash('A/Container');
+    emitDeletes(f.vault, ['A/Container']);
+    f.clock.advance(250);
+    await waitFor(() => deleteOps(f).length === 1, 'folder delete did not reach parent root');
+    await parentSettled(f);
+    expect(await f.vault.readText('A/Container/Own.md')).toBe('own text');
+    expect(await parent.store.unsyncable()).toEqual([]);
+    expect(await parent.uploadSnapshot()).toMatchObject({
+      folderPending: false, blocked: 1, progressing: 0, discardCount: 0,
+    });
+    await f.vault.writeText('A/Container/Own.md', 'independent edit');
+    expect(await parent.uploadSnapshot()).toMatchObject({
+      blocked: 1, progressing: 1, discardCount: 1, notUploaded: 1,
+    });
+  });
+
   it('a refused delete is announced once when its own restore has to be retried', async () => {
     const f = await containerFixture('editor');
     refuseParentDeletes(f);
@@ -855,7 +880,9 @@ describe('SyncEngine multi-root core', () => {
     let held = false, oldReadFailed = false;
     vi.spyOn(f.vault, 'stat').mockImplementation(async (path) => {
       const result = await stat(path);
-      if (order === 'startup first' && path === 'B/Note.md' && !held && result !== null) {
+      // Hold DocManager's stat/readText pair, after the earlier binary inventory has finished.
+      const runtime = f.engine.runtime(ROOT_B) as unknown as { docs: DocManager | null } | null;
+      if (order === 'startup first' && runtime?.docs && path === 'B/Note.md' && !held && result !== null) {
         held = true; statHeld.resolve(); await renamed.promise;
       }
       return result;

@@ -29,8 +29,8 @@ import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
 import { RoleGate, type RescueNamespace } from './roleGate';
-import { TreeSync, ownedTreeNodes, trashSyncedEntries, type TreeApi, type TreeSyncHost } from './tree';
-import { collectUploads, uploadRows, type UploadHashes, type UploadSnapshot } from './uploadStatus';
+import { TreeSync, ownedTreeNodes, trashSyncedEntries, type TreeApi, type TreeRefusal, type TreeSyncHost } from './tree';
+import { collectUploads, uploadRows, type UploadEntry, type UploadHashes, type UploadSnapshot } from './uploadStatus';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
 const DEFAULT_PIECE_BYTES = 4_194_304;
@@ -135,9 +135,11 @@ export class RootRuntime {
   private readonly owns: RootRuntimeDeps['owns'];
   private readonly arrivingChanges: RootRuntimeDeps['arrivingChanges'];
   private readonly hashes: UploadHashes = new Map();
-  private pendingPaths = new Set<string>();
+  private uploadsByPath = new Map<string, UploadEntry>();
+  private stoppedRefusals: TreeRefusal[] = [];
   private stoppedPendingNotes: ReadonlySet<string> = new Set();
   private refreshing: Promise<void> | null = null;
+  private stateBeforeInventoryError?: SyncStatus['state'];
   private requestedRefresh?: { state?: SyncStatus['state']; lastError?: string };
   private readonly onNoteDocument: RootRuntimeDeps['onNoteDocument'];
   private readonly treeHost?: TreeSyncHost;
@@ -203,7 +205,7 @@ export class RootRuntime {
   }>();
   private thumbnails: ThumbnailService | null = null;
   private feed: RootFeed | null = null;
-  private routedChange: ((change: LocalChange) => Promise<void>) | null = null;
+  private routedChange: ((change: LocalChange, defer?: () => Promise<void>) => Promise<void>) | null = null;
   private offOpenNotes: (() => void) | null = null;
   private changeTail: Promise<void> = Promise.resolve();
   private lifecycleTail: Promise<void> = Promise.resolve();
@@ -408,9 +410,13 @@ export class RootRuntime {
   }
 
   /** Receives one already-classified root-relative event from the engine's sole vault listener. */
-  handleChange(change: LocalChange): Promise<void> {
+  handleChange(change: LocalChange, defer?: () => Promise<void>): Promise<void> {
     this.adapter.emit(change);
-    return this.routedChange?.(change) ?? this.refreshStatus();
+    if (this.routedChange) return this.routedChange(change, defer);
+    // Access cleanup may still emit local-only rescue events after the handler stops.
+    if (!this.binding || this.roleGate?.isRescuePath(change.path) ||
+        change.type === 'rename' && this.roleGate?.isRescuePath(change.oldPath)) return Promise.resolve();
+    return defer ? defer().then(() => this.refreshStatus()) : this.refreshStatus();
   }
 
   /** The engine already consumed the vault-path receipt; retire inner receipts too. */
@@ -489,6 +495,7 @@ export class RootRuntime {
       store: this.store, adapter: this.adapter, files, changes: [...deferred, ...this.arrivingChanges()],
       owns: (path) => this.owns(path) && !this.roleGate?.isRescuePath(path),
       pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
+      refusals: this.tree?.recentRefusals() ?? this.stoppedRefusals,
       byteBudget: this.byteBudget, maxFileBytes: this.maxFileBytes, hashes: this.hashes,
     }, rows);
   }
@@ -508,6 +515,8 @@ export class RootRuntime {
   }
 
   badgeFor(path: string): FileSyncBadgeState | null {
+    const upload = this.uploadsByPath.get(path);
+    if (upload?.error) return { badge: 'needs-attention', detail: `Needs attention — ${upload.error}` };
     const failure = this.status.documentFailures.find((candidate) => candidate.path === path);
     if (failure !== undefined) {
       return { badge: 'needs-attention', detail: `Needs attention — ${failure.error}` };
@@ -542,7 +551,7 @@ export class RootRuntime {
     const quotaBlockedPath = quotaBlocked?.nodeId !== undefined && activeTree !== null && activeTree !== undefined
       ? activeTree.trackedNodes().get(quotaBlocked.nodeId)?.path
       : quotaBlocked?.path;
-    if (quotaBlockedPath === path) {
+    if (quotaBlockedPath === path || upload?.state === 'quota') {
       return { badge: 'waiting-for-storage', detail: 'Waiting for storage' };
     }
     if (this.status.files.tooLarge.includes(path)) {
@@ -554,7 +563,7 @@ export class RootRuntime {
     if (this.status.files.placeholders.some((file) => file.path === path)) {
       return { badge: 'not-downloaded', detail: 'Not downloaded' };
     }
-    if (this.pendingPaths.has(path)) return { badge: 'not-uploaded', detail: 'Not uploaded' };
+    if (upload?.state === 'pending') return { badge: 'not-uploaded', detail: 'Not uploaded' };
     return null;
   }
 
@@ -1048,6 +1057,8 @@ export class RootRuntime {
     this.filesStartState = null;
     this.filesPreparationError = null;
     this.stoppedPendingNotes = new Set();
+    this.stoppedRefusals = [];
+    this.stateBeforeInventoryError = undefined;
     this.hashes.clear();
     this.setStatus({
       state: 'starting',
@@ -1480,7 +1491,7 @@ export class RootRuntime {
         }
       }
 
-      this.routedChange = (change) => {
+      this.routedChange = (change, defer) => {
         if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return Promise.resolve();
         const creating = change.type === 'create';
         if (creating && pendingCreates++ === 0) {
@@ -1490,7 +1501,10 @@ export class RootRuntime {
           const activeTree = this.tree;
           const activeDocs = this.docs;
           const activeFiles = this.files;
-          if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
+          if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) {
+            await defer?.();
+            return;
+          }
           if (await roleGate.admit(change) === 'handled') return;
           const trackedFile = [...activeTree.trackedNodes().values()]
             .find((node) => node.kind === 'file' && node.path === change.path);
@@ -1512,6 +1526,14 @@ export class RootRuntime {
           if (treeChanged) this.notifyNodes();
           await this.reconcileOpenNotes();
           await this.refreshStatus();
+        }).catch(async (error: unknown) => {
+          // A failed local admission can leave no disk path to rediscover. A failed
+          // flush, on the other hand, already has a durable operation for replay.
+          if (defer && (change.type === 'delete' || change.type === 'rename')) {
+            const queued = await this.store.queued().catch(() => []);
+            if (!queued.some((op) => op.originPath === change.path)) await defer();
+          }
+          throw error;
         });
         if (creating) {
           const finished = () => {
@@ -1734,6 +1756,7 @@ export class RootRuntime {
     this.offOpenNotes?.();
     this.offOpenNotes = null;
     this.feed?.stop();
+    if (this.tree) this.stoppedRefusals = this.tree.recentRefusals();
     this.tree?.dispose();
     if (!keepLocalAttachments) {
       if (this.files !== null) {
@@ -1918,9 +1941,26 @@ export class RootRuntime {
       while (this.requestedRefresh) {
         const { state, lastError } = this.requestedRefresh;
         this.requestedRefresh = undefined;
-        await this.readStatus(state, lastError);
+        const generation = this.generation;
+        try {
+          await this.readStatus(state, lastError);
+        } catch (error) {
+          // A store/list failure has no per-file scope. Keep the previous inventory and
+          // drain any request that arrived during this read. Explicit snapshots still reject.
+          if (generation !== this.generation) continue;
+          const detail = error instanceof Error ? error.message : 'unknown error';
+          this.setStatus({ ...this.status, state: this.inventoryState(state, true),
+            lastError: `Could not check local changes — ${detail}` },
+            this.uploadsByPath);
+        }
       }
     } finally { this.refreshing = null; }
+  }
+
+  private inventoryState(state: SyncStatus['state'] | undefined, failed: boolean): SyncStatus['state'] {
+    const requested = state ?? this.stateBeforeInventoryError ?? this.status.state;
+    this.stateBeforeInventoryError = failed ? requested : undefined;
+    return failed && requested !== 'off' && requested !== 'signed-out' ? 'error' : requested;
   }
 
   private async readStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
@@ -1938,17 +1978,19 @@ export class RootRuntime {
       : `${documentFailures.length} note${documentFailures.length === 1 ? '' : 's'} need attention`;
     await this.refreshLocalFiles();
     const startError = this.filesStartError ?? this.filesPreparationError;
-    const statusError = lastError ?? documentError ?? startError ?? this.storageError ?? undefined;
-    const requestedState = state ?? this.status.state;
-    const initializationFailed = startError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
     const managerFiles = this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus();
     const uploads = this.binding === null ? null : await this.collectCurrentUploads(managerFiles, rows);
     if (generation !== this.generation) return;
-    const pendingPaths = new Set<string>();
+    const failed = uploads?.entries.find((entry) => entry.error);
+    const inventoryError = failed && `Could not check ${failed.path} — ${failed.error}`;
+    const statusError = lastError ?? inventoryError ?? documentError ?? startError ?? this.storageError ?? undefined;
+    const requestedState = this.inventoryState(state, !!inventoryError);
+    const initializationFailed = startError !== null && requestedState !== 'signed-out' && requestedState !== 'off';
+    const uploadsByPath = new Map<string, UploadEntry>();
     const tooLarge = new Set<string>();
     for (const entry of uploads?.entries ?? []) {
       if (entry.state === 'too-large') tooLarge.add(entry.path);
-      if (entry.state === 'pending') pendingPaths.add(entry.path);
+      if (entry.kind !== 'folder') uploadsByPath.set(entry.path, entry);
     }
     this.setStatus({
       state: documentFailures.length > 0 || initializationFailed ? 'error' : requestedState,
@@ -1960,7 +2002,7 @@ export class RootRuntime {
       files: { ...managerFiles, tooLarge: [...tooLarge].sort(), maxFileBytes: this.maxFileBytes },
       filesSummary: this.filesSummary,
       ...(statusError === undefined ? {} : { lastError: statusError }),
-    }, pendingPaths);
+    }, uploadsByPath);
   }
 
   private transportState(): SyncStatus['state'] {
@@ -1972,13 +2014,16 @@ export class RootRuntime {
       : this.status.state;
   }
 
-  private setStatus(status: SyncStatus, pendingPaths = new Set<string>()): void {
+  private setStatus(status: SyncStatus, uploadsByPath = new Map<string, UploadEntry>()): void {
     this.trackIncomingProgress(status.files.incoming);
     const same = this.status.state === status.state
       && this.status.queued === status.queued
       && this.status.notUploaded === status.notUploaded
-      && this.pendingPaths.size === pendingPaths.size
-      && [...pendingPaths].every((path) => this.pendingPaths.has(path))
+      && this.uploadsByPath.size === uploadsByPath.size
+      && [...uploadsByPath].every(([path, entry]) => {
+        const previous = this.uploadsByPath.get(path);
+        return previous?.state === entry.state && previous.error === entry.error;
+      })
       && this.status.lastError === status.lastError
       && this.status.pendingDocumentUpdates === status.pendingDocumentUpdates
       && this.status.filesSummary === status.filesSummary
@@ -1992,7 +2037,7 @@ export class RootRuntime {
           && failure.kind === next.kind && failure.error === next.error;
       });
     if (same) return;
-    this.pendingPaths = pendingPaths;
+    this.uploadsByPath = uploadsByPath;
     this.status = status;
     for (const listener of this.listeners) listener();
   }
