@@ -169,16 +169,37 @@ class ShareService:
             )
 
     @staticmethod
-    def _ensure_group(
-        conn: sqlite3.Connection,
-        lead_share_id: str,
-        group_id: str | None,
-    ) -> str:
-        if group_id is not None:
-            return group_id
-        # A legacy lead starts its own group. Other ungrouped grants stay independent.
-        conn.execute("UPDATE vault_shares SET group_id = id WHERE id = ?", (lead_share_id,))
-        return lead_share_id
+    def _uncovered_companions(
+        conn: sqlite3.Connection, lead_share_id: str,
+    ) -> list[sqlite3.Row]:
+        """List direct companion grants losing their last supplier if this share ends."""
+        candidates = conn.execute(
+            """SELECT member.*
+               FROM vault_shares AS lead
+               JOIN companion_coverage AS c ON c.lead_share_id = lead.id
+               JOIN vault_shares AS member ON member.vault_id = c.companion_root_id
+                                         AND member.user_id = lead.user_id
+               WHERE lead.id = ? AND lead.status = 'active'
+                 AND member.status = 'active' AND member.grant_origin = 'companion'
+               ORDER BY member.vault_id""",
+            (lead_share_id,),
+        )
+        uncovered = []
+        for member in candidates:
+            others = conn.execute(
+                """SELECT s.vault_id FROM companion_coverage AS c
+                   JOIN vault_shares AS s ON s.id = c.lead_share_id
+                   WHERE c.companion_root_id = ? AND s.id <> ?
+                     AND s.user_id = ? AND s.status = 'active'""",
+                (member["vault_id"], lead_share_id, member["user_id"]),
+            )
+            # A trashed ancestor can hide a supplier whose share is still active.
+            if not any(
+                policy.vault_role(conn, member["user_id"], other["vault_id"]) is not None
+                for other in others
+            ):
+                uncovered.append(member)
+        return uncovered
 
     @staticmethod
     def _expire_waiting(
@@ -220,7 +241,7 @@ class ShareService:
                    WHERE vault_id = ? AND email = ? AND status = 'waiting'
                    LIMIT 1
                ), active AS (
-                   SELECT s.id, s.group_id, s.user_id, s.role
+                   SELECT s.id, s.user_id, s.role
                    FROM vault_shares AS s
                    JOIN users AS u ON u.id = s.user_id
                    WHERE s.vault_id = ? AND u.email = ?
@@ -238,7 +259,6 @@ class ShareService:
                       (SELECT role FROM waiting) AS waiting_role,
                       (SELECT expires_at FROM waiting) AS waiting_expires_at,
                       (SELECT id FROM active) AS active_id,
-                      (SELECT group_id FROM active) AS active_group_id,
                       (SELECT user_id FROM active) AS active_user_id,
                       (SELECT role FROM active) AS active_role""",
             (
@@ -343,13 +363,16 @@ class ShareService:
                 if not state["is_owner"]:
                     if state["waiting_id"] is not None:
                         lead_share_id = state["waiting_id"]
-                        group_id = self._ensure_group(conn, lead_share_id, state["waiting_group_id"])
+                        group_id = state["waiting_group_id"] or lead_share_id
+                        if state["waiting_group_id"] is None:
+                            conn.execute(
+                                "UPDATE vault_shares SET group_id = id WHERE id = ?", (lead_share_id,),
+                            )
                         group_role = VaultRole(state["waiting_role"])
                         group_expires_at = state["waiting_expires_at"]
                         mode = "waiting"
                     elif state["active_id"] is not None:
                         lead_share_id = state["active_id"]
-                        group_id = state["active_group_id"]
                         group_role = VaultRole(state["active_role"])
                         group_expires_at = expires_at
                         mode = "active"
@@ -402,13 +425,12 @@ class ShareService:
                             continue
                         if mode == "active":
                             if companion_state["active_id"] is None:
-                                group_id = self._ensure_group(conn, lead_share_id, group_id)
                                 conn.execute(
                                     """INSERT INTO vault_shares
                                        (id, vault_id, user_id, email, role,
                                         status, invited_by, created_at,
-                                        updated_at, expires_at, group_id)
-                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
+                                        updated_at, expires_at, grant_origin)
+                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'companion')""",
                                     (
                                         secrets.token_hex(16),
                                         root_id,
@@ -419,7 +441,6 @@ class ShareService:
                                         now,
                                         now,
                                         expires_at,
-                                        group_id,
                                     ),
                                 )
                             else:
@@ -434,8 +455,8 @@ class ShareService:
                                 """INSERT INTO vault_shares
                                    (id, vault_id, email, role, status,
                                     invited_by, created_at, updated_at,
-                                    expires_at, group_id)
-                                   VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?)""",
+                                    expires_at, group_id, grant_origin)
+                                   VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, 'companion')""",
                                 (
                                     secrets.token_hex(16),
                                     root_id,
@@ -488,7 +509,7 @@ class ShareService:
             before = capture_access(conn, companion_ids)
             self._link_companions(conn, lead_root_id, companions, now)
             grantees = conn.execute(
-                """SELECT s.id, s.group_id, s.user_id, s.email, s.role
+                """SELECT s.id, s.user_id, s.email, s.role
                    FROM vault_shares AS s
                    WHERE s.vault_id = ? AND s.status = 'active'
                      AND s.user_id IS NOT NULL
@@ -497,7 +518,6 @@ class ShareService:
             ).fetchall()
             for grantee in grantees:
                 role = VaultRole(grantee["role"])
-                group_id = grantee["group_id"]
                 self._record_coverage(conn, grantee["id"], companion_ids)
                 for root_id in companion_ids:
                     existing = conn.execute(
@@ -517,12 +537,11 @@ class ShareService:
                     ):
                         continue
                     if existing is None:
-                        group_id = self._ensure_group(conn, grantee["id"], group_id)
                         conn.execute(
                             """INSERT INTO vault_shares
                                (id, vault_id, user_id, email, role, status,
-                                invited_by, created_at, updated_at, expires_at, group_id)
-                               VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
+                                invited_by, created_at, updated_at, expires_at, grant_origin)
+                               VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'companion')""",
                             (
                                 secrets.token_hex(16),
                                 root_id,
@@ -533,7 +552,6 @@ class ShareService:
                                 now,
                                 now,
                                 format_utc(now_value + INVITATION_TTL),
-                                group_id,
                             ),
                         )
                     else:
@@ -631,8 +649,8 @@ class ShareService:
                 conn.execute(
                     """INSERT INTO vault_shares
                        (id, vault_id, user_id, email, role, status, invited_by,
-                        created_at, updated_at, expires_at)
-                       SELECT ?, ?, id, email, ?, 'active', ?, ?, ?, ?
+                        created_at, updated_at, expires_at, grant_origin)
+                       SELECT ?, ?, id, email, ?, 'active', ?, ?, ?, ?, 'independent'
                        FROM users WHERE id = ? AND status = 'active'""",
                     (share_id, vault_id, granted_role, actor_id, now, now,
                      format_utc(self._clock.now() + INVITATION_TTL), user_id),
@@ -759,56 +777,6 @@ class ShareService:
         )
         conn.execute("DELETE FROM companion_coverage WHERE lead_share_id = ?", (waiting_id,))
 
-    @classmethod
-    def _acceptance_groups(
-        cls,
-        conn: sqlite3.Connection,
-        lead: sqlite3.Row,
-        root_ids: Sequence[str],
-        active_by_root: dict[str, sqlite3.Row],
-    ) -> dict[str, str]:
-        # Resolve suppliers while all the original waiting coverage is still intact.
-        # A selection can also cover an existing grant or another pending invitation.
-        new_roots = set(root_ids) - active_by_root.keys() - {lead["vault_id"]}
-        companions: dict[str, list[str]] = {}
-        for supplier, root in conn.execute(
-            """SELECT s.vault_id, c.companion_root_id
-               FROM vault_shares AS s
-               JOIN companion_coverage AS c ON c.lead_share_id = s.id
-               WHERE s.group_id = ? AND s.status = 'waiting'""",
-            (lead["group_id"],),
-        ):
-            if root in new_roots:
-                companions.setdefault(supplier, []).append(root)
-
-        groups: dict[str, str | None] = {lead["vault_id"]: lead["group_id"]}
-        for root, survivor in active_by_root.items():
-            if root == lead["vault_id"]:
-                # Accepting the invitation itself makes this an independent grant,
-                # even if another note already granted it as a companion.
-                groups[root] = survivor["id"]
-                conn.execute("UPDATE vault_shares SET group_id = id WHERE id = ?", (survivor["id"],))
-            elif root in companions:
-                groups[root] = cls._ensure_group(conn, survivor["id"], survivor["group_id"])
-
-        # A newly activated member may itself supply coverage. Propagate a group
-        # only where all paths agree. A conflict leaves the recorded origin intact.
-        pending = list(groups)
-        while pending:
-            supplier = pending.pop()
-            for root in companions.get(supplier, ()):
-                if root not in groups:
-                    groups[root] = groups[supplier]
-                elif groups[root] is not None and groups[root] != groups[supplier]:
-                    groups[root] = None
-                else:
-                    continue
-                pending.append(root)
-        return {
-            root: group for root, group in groups.items()
-            if root in new_roots and group is not None
-        }
-
     def _answer(self, user_id: str, session_id: str, invitation_id: str,
                 status: Literal["active", "declined"]) -> Vault | None:
         now = format_utc(self._clock.now())
@@ -838,22 +806,15 @@ class ShareService:
                     raise NotVisible()
             root_ids = [member["vault_id"] for member in rows]
             before = capture_access(conn, root_ids)
-            active_by_root = {}
-            groups = {}
-            if status == "active":
-                for root_id in root_ids:
-                    active = conn.execute(
-                        """SELECT id, role, group_id FROM vault_shares
-                           WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
-                        (root_id, user_id),
-                    ).fetchone()
-                    if active is not None:
-                        active_by_root[root_id] = active
-                if active_by_root:
-                    groups = self._acceptance_groups(conn, lead, root_ids, active_by_root)
             for member in rows:
                 member_status = status
-                active = active_by_root.get(member["vault_id"])
+                active = None
+                if status == "active":
+                    active = conn.execute(
+                        """SELECT id, role FROM vault_shares
+                           WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
+                        (member["vault_id"], user_id),
+                    ).fetchone()
                 if active is not None:
                     self._merge_coverage(conn, member["id"], active["id"])
                     active_role = VaultRole(active["role"])
@@ -867,10 +828,9 @@ class ShareService:
                     member_status = "removed"
                 conn.execute(
                     """UPDATE vault_shares
-                       SET user_id = ?, status = ?, updated_at = ?, group_id = ?
+                       SET user_id = ?, status = ?, updated_at = ?
                        WHERE id = ?""",
-                    (user_id, member_status, now,
-                     groups.get(member["vault_id"], member["group_id"]), member["id"]),
+                    (user_id, member_status, now, member["id"]),
                 )
                 self._audit_change(
                     conn,
@@ -880,6 +840,13 @@ class ShareService:
                     member,
                 )
             if status == "active":
+                # Only the invitation's lead was accepted in its own right. The
+                # unique active grant may be a survivor with its own coverage.
+                conn.execute(
+                    """UPDATE vault_shares SET grant_origin = 'independent'
+                       WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
+                    (lead["vault_id"], user_id),
+                )
                 policy.require(conn, user_id, lead["vault_id"], Permission.READ)
                 role = policy.vault_role(conn, user_id, lead["vault_id"])
                 assert role is not None  # required above, in the same transaction

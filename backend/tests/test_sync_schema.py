@@ -14,7 +14,7 @@ NOW = "2026-12-03T00:00:00Z"
 SYNC_COLUMNS = {
     "vault_shares": [
         "id", "vault_id", "user_id", "email", "role", "status", "invited_by",
-        "created_at", "updated_at", "expires_at", "group_id",
+        "created_at", "updated_at", "expires_at", "group_id", "grant_origin",
     ],
     "vaults": [
         "id",
@@ -902,10 +902,21 @@ def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
     assert database.migrate() == 10
     with database.connect() as conn:
         coverage = {tuple(row) for row in conn.execute("SELECT * FROM companion_coverage")}
-        after_shares = conn.execute("SELECT * FROM vault_shares ORDER BY id").fetchall()
+        old_columns = ", ".join(before_shares[0].keys())
+        after_shares = conn.execute(f"SELECT {old_columns} FROM vault_shares ORDER BY id").fetchall()
         after_feed_state = feed_state(conn)
         assert coverage == {(accepted_lead, image), (waiting_lead, attachment)}
         assert before_shares == after_shares
+        assert dict(conn.execute(
+            "SELECT id, grant_origin FROM vault_shares WHERE grant_origin IS NOT NULL"
+        )) == {
+            accepted_lead: "independent",
+            "direct": "independent",
+            "accepted-image": "companion",
+            "waiting-file": "companion",
+        }
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE vault_shares SET grant_origin = 'unknown' WHERE id = 'legacy'")
         assert before_feed_state == after_feed_state
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert {
