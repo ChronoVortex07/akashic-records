@@ -529,14 +529,16 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeText('Note.md', 'private edit');
     await f.store.mutate({
       appendUpdates: [{ nodeId: NOTE_ID, update: state }],
-      putNoteReceipts: [{ nodeId: NOTE_ID, unreceiptedWrite: state }],
+      putNoteReceipts: [{ nodeId: NOTE_ID, unreceiptedWrite: state, sharedSave: { state, uploadId: 'a'.repeat(32) } }],
     });
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
     // Inspect the reset before the first new download can replace the row.
     vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('tree unavailable'));
     await expect(f.start(shared)).rejects.toThrow('tree unavailable');
     expect(await f.store.updates(NOTE_ID)).toEqual([]);
-    expect((await f.store.nodes())[0]!.unreceiptedWrite).toBeUndefined();
+    const [reset] = await f.store.nodes();
+    expect(reset!.unreceiptedWrite).toBeUndefined();
+    expect(reset!.sharedSave).toBeUndefined();
   });
 
   it('a downgrade notice claimed before failed recovery is not repeated after restart', async () => {

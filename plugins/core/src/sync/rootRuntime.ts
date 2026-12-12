@@ -977,6 +977,7 @@ export class RootRuntime {
         const copy = { ...node, mtime: 0 };
         delete copy.diskBaseline;
         delete copy.unreceiptedWrite;
+        delete copy.sharedSave;
         delete copy.handoverBaseline;
         return copy;
       }) });

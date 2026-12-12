@@ -66,7 +66,9 @@ export interface LocalNode {
   size: number;
   /** Exact Yjs state corresponding to the last disk ingest/write-back. Absent on legacy rows. */
   diskBaseline?: Uint8Array;
-  /** A completed write-back, or an observed legacy save still needing its first upload generation. */
+  /** Editor identities before any later relay changes. A checkpoint only retires the upload. */
+  sharedSave?: { uploadId: string; state: Uint8Array };
+  /** Exact file contents awaiting a receipt. Legacy saves also need their first generation. */
   unreceiptedWrite?: Uint8Array | { legacySave: Uint8Array };
   /** From this baseline onward every unacknowledged local append carries an upload ID. */
   noteUploadsTracked?: true;
@@ -215,6 +217,8 @@ export interface TreeMutation {
   appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array; uploadId?: string }>;
   /** TreeSync-owned fields; the stored DocManager-owned disk baseline is preserved atomically. */
   putTreeNodes?: readonly LocalNode[];
+  /** Record an observed file save before the first fallible step towards its receipt. */
+  journalNoteWrites?: ReadonlyArray<{ nodeId: string; write: NonNullable<LocalNode['unreceiptedWrite']> }>;
   /** Patch document-owned fields on the current row. Only a completed save
    * supplies a hash and file stats. A new disk baseline consumes handover. */
   putNoteReceipts?: ReadonlyArray<{
@@ -222,6 +226,8 @@ export interface TreeMutation {
     syncedSha256?: string;
     diskBaseline?: Uint8Array;
     unreceiptedWrite?: LocalNode['unreceiptedWrite'];
+    sharedSave?: LocalNode['sharedSave'];
+    consumeSharedSave?: string;
     handoverBaseline?: Uint8Array;
     noteUploadsTracked?: true;
     fileBehind?: string[];
@@ -283,8 +289,9 @@ export interface LocalStore {
   setFilesReconciledAt(at: number): Promise<void>;
   cursor(): Promise<number>;
   mutate(mutation: TreeMutation): Promise<void>;
-  /** Only local changes supply an upload id. Received updates leave it untouched. */
-  appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string): Promise<void>;
+  /** Only local changes supply an upload id. An editor's visible state
+   * commits with that generation and outlives its relay acknowledgement. */
+  appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string, editorState?: Uint8Array): Promise<void>;
   noteUploads(): Promise<NoteUpload[]>;
   acknowledgeNote(nodeId: string, uploadId: string): Promise<boolean>;
   updates(nodeId: string): Promise<Uint8Array[]>;
@@ -727,6 +734,7 @@ class IndexedDbLocalStore implements LocalStore {
         if (isObject(current) && current.diskBaseline instanceof Uint8Array) {
           next.diskBaseline = current.diskBaseline;
         }
+        if (isObject(current) && isSharedSave(current.sharedSave)) next.sharedSave = current.sharedSave;
         if (isObject(current) && isUnreceiptedWrite(current.unreceiptedWrite)) {
           next.unreceiptedWrite = current.unreceiptedWrite;
         }
@@ -740,20 +748,20 @@ class IndexedDbLocalStore implements LocalStore {
         nodes.put(withNewestFileContent(next, isLocalNode(current) ? current : undefined));
       };
     }
-    for (const { nodeId, file, ...receipt } of mutation.putNoteReceipts ?? []) {
-      const currentRequest = nodes.get(nodeId);
-      currentRequest.onsuccess = () => {
-        const current: unknown = currentRequest.result;
-        if (!isLocalNode(current) || current.kind !== 'note') return;
-        const next = { ...current, ...receipt };
+    for (const { nodeId, write } of mutation.journalNoteWrites ?? []) {
+      patchNote(nodes, nodeId, (node) => { node.unreceiptedWrite = write; });
+    }
+    for (const { nodeId, file, consumeSharedSave, ...receipt } of mutation.putNoteReceipts ?? []) {
+      patchNote(nodes, nodeId, (next) => {
+        Object.assign(next, receipt);
         if (receipt.diskBaseline !== undefined) delete next.handoverBaseline;
         if (receipt.syncedSha256 !== undefined) delete next.unreceiptedWrite;
-        if (file && file.path === current.path && file.revision === current.revision) {
+        if (consumeSharedSave && next.sharedSave?.uploadId === consumeSharedSave) delete next.sharedSave;
+        if (file && file.path === next.path && file.revision === next.revision) {
           next.mtime = file.mtime;
           next.size = file.size;
         }
-        nodes.put(next);
-      };
+      });
     }
     for (const { nodeId, expected } of mutation.clearFileBehind ?? []) {
       const currentRequest = nodes.get(nodeId);
@@ -794,10 +802,18 @@ class IndexedDbLocalStore implements LocalStore {
     }
   }
 
-  async appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string): Promise<void> {
+  async appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string, editorState?: Uint8Array): Promise<void> {
     const append = prepareAppend(nodeId, update, uploadId);
     const stores = append.upload === undefined ? [UPDATES] : [UPDATES, META];
-    await this.write(stores, (transaction) => queueAppend(transaction, append));
+    if (editorState && uploadId) stores.push(NODES);
+    await this.write(stores, (transaction) => {
+      queueAppend(transaction, append);
+      if (editorState && uploadId) {
+        patchNote(transaction.objectStore(NODES), nodeId, (node) => {
+          node.sharedSave = { uploadId, state: editorState };
+        });
+      }
+    });
   }
 
   private async write(stores: string[], schedule: (transaction: IDBTransaction) => void): Promise<void> {
@@ -1054,6 +1070,20 @@ function queueAppend(transaction: IDBTransaction, { record, upload }: PreparedAp
   if (upload !== undefined) transaction.objectStore(META).put(upload);
 }
 
+function patchNote(nodes: IDBObjectStore, id: string, change: (node: LocalNode) => void): void {
+  const request = nodes.get(id);
+  request.onsuccess = () => {
+    const node: unknown = request.result;
+    if (!isLocalNode(node) || node.kind !== 'note') return;
+    change(node);
+    nodes.put(node);
+  };
+}
+
+function isSharedSave(value: unknown): value is NonNullable<LocalNode['sharedSave']> {
+  return isObject(value) && isId(value.uploadId) && value.state instanceof Uint8Array;
+}
+
 function isUnreceiptedWrite(value: unknown): value is NonNullable<LocalNode['unreceiptedWrite']> {
   return value instanceof Uint8Array || isObject(value) && value.legacySave instanceof Uint8Array;
 }
@@ -1062,6 +1092,7 @@ function treeOwnedNode(node: LocalNode): LocalNode {
   const next = { ...node };
   delete next.diskBaseline;
   delete next.unreceiptedWrite;
+  delete next.sharedSave;
   delete next.noteUploadsTracked;
   delete next.handoverBaseline;
   delete next.fileBehind;
@@ -1113,6 +1144,7 @@ function isLocalNode(value: unknown): value is LocalNode {
     typeof value.mtime === 'number' && Number.isFinite(value.mtime) &&
     typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 &&
     (value.diskBaseline === undefined || value.diskBaseline instanceof Uint8Array) &&
+    (value.sharedSave === undefined || isSharedSave(value.sharedSave)) &&
     (value.unreceiptedWrite === undefined || isUnreceiptedWrite(value.unreceiptedWrite)) &&
     (value.noteUploadsTracked === undefined || value.noteUploadsTracked === true) &&
     (value.handoverBaseline === undefined || value.handoverBaseline instanceof Uint8Array) &&

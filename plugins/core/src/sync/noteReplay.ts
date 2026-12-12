@@ -28,8 +28,6 @@ export class NoteWork {
   inventoryError?: Error;
   /** A pending download owns the empty file until its first successful save. */
   placeholder = false;
-  /** The file write completed. Keep its exact identities through receipt failures and unloads. */
-  written?: { output: string; state: Uint8Array; legacy?: boolean };
   reconcileDisk = false;
   exchange = false;
   checkpoint?: Promise<void>;
