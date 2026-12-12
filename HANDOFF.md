@@ -386,6 +386,24 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      startup is not ingested by startup. Evidence, specs, both reviews, both attempt reports: `.claude/spool/startup-race/`.
      Under `--cpus 0.5` the full plugin suite shows contention-only failures that also fail on BASE (e.g. "grantee top
      deletion Leave" 1/6 on `2ffd937`).
+     **0.7.0-beta.3 IN PROGRESS (local branch `beta3-n1-fixes`, not pushed) — owner N1 findings on beta.2 + rulings
+     2026-12-12; owner: ship ALL of it together; S-R1 → beta.4.** Commits: `f675906` hover Share targets the hovered folder
+     (was always the root, since 3R-1) + invitations checked on panel open/reveal, real `Shared with me` expand, foreground,
+     reconnect, 60 s while visible (ruling: device-side; ADR-018 keeps invitations out of the account feed) + a refresh button
+     on the panel Invitations section + storage bar from the account (missing with zero roots); `34c8202` an accepted shared
+     FOLDER never started on a real file system ("Could not accept the invitation" although server 200/204): RoleGate listed
+     the root top before its placement folder existed → ENOENT; MemoryVault answers empty, so every test passed (follow-up:
+     make MemoryVault strict for missing directories); `dcba83c` linked files — embedding a file in a note the owner/manager
+     shared prompts "Share {file} with the people who have {note}?" [Share] [Always] [Not now]; Always turns on setting
+     "Share linked files automatically" (default off); `4a1d9f5` quota refusal refreshes account storage; `0800807` linked-files
+     review round 1 (3 P1 + 3 P2 fixed). Review round 2 of 215f819..0800807: 1 P1 + 6 P2 (all linked files) → round 3 in
+     progress (keep occurrence tracking per editor view, positive local syntax evidence before silent grants; astra rejected
+     paste/drop correlation: no causal link in Obsidian 1.15.1). Also under `--cpus 0.5`: syncFiles "refuses every durable
+     write after disposal across committed replay awaits" failed 2/2 at HEAD vs 0/2 base — treat as a possible regression.
+     Full gate green at `0800807`. Evidence/specs/reviews: `/tmp/claude-1000/.../scratchpad/` (ephemeral) — copy what matters
+     into `.claude/spool/beta3/`. Then: fresh full-diff astra review until clean → gate → merge/push → CI → `scripts/release.sh
+     --beta 0.7.0-beta.3` → owner resumes N1–N10 (account 2 holds `templates` as editor with nothing on disk; beta.3
+     startup should start it — verify a tree GET for ec933f2f in the API log).
      Then: merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
      delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
