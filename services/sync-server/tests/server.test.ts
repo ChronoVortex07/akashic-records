@@ -181,6 +181,24 @@ function textFromState(state: Uint8Array): string {
   return text;
 }
 
+function holdNextStore(kapi: MemoryKapi) {
+  let release!: () => void;
+  let fail!: (error: Error) => void;
+  let started!: () => void;
+  const gate = new Promise<void>((resolve, reject) => {
+    release = resolve;
+    fail = reject;
+  });
+  const observed = new Promise<void>((resolve) => { started = resolve; });
+  const store = kapi.store.bind(kapi);
+  const attempts = vi.spyOn(kapi, 'store').mockImplementationOnce(async (...args) => {
+    started();
+    await gate;
+    await store(...args);
+  });
+  return { observed, release, fail, attempts };
+}
+
 async function setup(documents: string[], clock?: ManualClock) {
   const keys = testKeys();
   const kapi = new MemoryKapi([keys.jwk]);
@@ -701,6 +719,224 @@ describe('sync server', () => {
     });
     expect(kapi.text(DOC_A)).toBe('durable before restore');
     client.provider.destroy();
+  });
+
+  it('Leave flush stores acknowledged edits without loading cold notes or storing clean ones', async () => {
+    const { keys, kapi, server } = await setup([DOC_A, DOC_B, DOC_C]);
+    const a = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const b = await openClient(server.url, DOC_B, pass(keys, DOC_B));
+    try {
+      a.doc.getText('content').insert(0, 'accepted edit A');
+      await waitFor(() => !a.provider.hasUnsyncedChanges, 'edit A was not acknowledged');
+      expect(server.isDocumentLoaded(DOC_B)).toBe(true);
+      expect(kapi.text(DOC_A)).toBe('');
+      const loadsBefore = [...kapi.loads];
+      const storesBefore = kapi.stores.length;
+      await server.flushDirty([DOC_A, DOC_B, DOC_C, DOC_A]);
+      expect(kapi.text(DOC_A)).toBe('accepted edit A');
+      expect(kapi.loads).toEqual(loadsBefore);
+      expect(kapi.stores.slice(storesBefore).map((s) => s.nodeId)).toEqual([DOC_A]);
+      expect(server.isDocumentLoaded(DOC_C)).toBe(false);
+      expect(server.directConnectionCount(DOC_A)).toBe(0);
+    } finally {
+      a.provider.destroy();
+      b.provider.destroy();
+    }
+  });
+
+  it('Leave flush waits for an in-flight store and includes a deletion during that store', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const first = holdNextStore(kapi);
+    try {
+      client.doc.getText('content').insert(0, 'abc');
+      await waitFor(() => !client.provider.hasUnsyncedChanges, 'insert was not acknowledged');
+      await first.observed; // The ordinary debounced store owns the save mutex.
+      const queued = vi.spyOn(server.loadedDocument(DOC_A)!.saveMutex, 'runExclusive');
+      let settled = false;
+      const flush = server.flushDirty([DOC_A]).finally(() => { settled = true; });
+      await waitFor(() => queued.mock.calls.length > 0 || settled, 'flush never entered the save queue');
+      expect(settled).toBe(false);
+      client.doc.getText('content').delete(1, 1);
+      await waitFor(() => !client.provider.hasUnsyncedChanges, 'deletion was not acknowledged');
+      expect(server.liveText(DOC_A)).toBe('ac');
+      expect(settled).toBe(false);
+      expect(first.attempts).toHaveBeenCalledTimes(1);
+      first.release();
+      await flush;
+      expect(kapi.stores.map((s) => textFromState(s.state))).toEqual(['abc', 'ac']);
+      expect(kapi.text(DOC_A)).toBe('ac');
+    } finally {
+      first.release();
+      client.provider.destroy();
+    }
+  });
+
+  it.each(['succeeds', 'fails'])(
+    'Leave flush waits for a preceding single-note store that %s without newer edits',
+    async (outcome) => {
+      const { kapi, server } = await setup([DOC_A]);
+      const first = holdNextStore(kapi);
+      const single = server.flush(DOC_A);
+      try {
+        await first.observed;
+        const queued = vi.spyOn(server.loadedDocument(DOC_A)!.saveMutex, 'runExclusive');
+        const flush = server.flushDirty([DOC_A]);
+        await waitFor(() => queued.mock.calls.length > 0, 'flush never entered the save queue');
+        if (outcome === 'succeeds') {
+          first.release();
+          await Promise.all([single, flush]);
+          expect(kapi.stores).toHaveLength(1);
+        } else {
+          first.fail(new Error('injected store failure'));
+          await Promise.all([expect(single).rejects.toThrow('503'), expect(flush).rejects.toThrow('503')]);
+          expect(server.shutdownState().pendingStores).toBe(1);
+          expect(kapi.stores).toHaveLength(0);
+          await server.flushDirty([DOC_A]);
+          expect(kapi.stores).toHaveLength(1);
+        }
+      } finally {
+        first.release();
+      }
+    },
+  );
+
+  it('Leave flush repeats its store for a deletion without a newer editor version', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const first = holdNextStore(kapi);
+    try {
+      client.doc.getText('content').insert(0, 'abc');
+      await waitFor(() => !client.provider.hasUnsyncedChanges, 'insert was not acknowledged');
+      const flush = server.flushDirty([DOC_A]);
+      await first.observed;
+      const document = server.loadedDocument(DOC_A)!;
+      const before = Y.snapshot(document);
+      // A local transaction has no editor context. Only the delete set changes.
+      document.getText('content').delete(1, 1);
+      expect(Y.snapshot(document).sv).toEqual(before.sv);
+      expect(Y.equalSnapshots(Y.snapshot(document), before)).toBe(false);
+      first.release();
+      await flush;
+      expect(kapi.text(DOC_A)).toBe('ac');
+      expect(kapi.stores.map((s) => s.editors)).toEqual([
+        [{ user_id: 'user-1', session_id: 'session-1' }], [],
+      ]);
+    } finally {
+      first.release();
+      client.provider.destroy();
+    }
+  });
+
+  it('Leave flush rechecks initially clean notes after waiting for other stores', async () => {
+    const { keys, kapi, server } = await setup([DOC_A, DOC_B]);
+    const a = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const b = await openClient(server.url, DOC_B, pass(keys, DOC_B));
+    const first = holdNextStore(kapi);
+    try {
+      a.doc.getText('content').insert(0, 'accepted edit A');
+      await waitFor(() => !a.provider.hasUnsyncedChanges, 'edit A was not acknowledged');
+      const flush = server.flushDirty([DOC_B, DOC_A]);
+      await first.observed;
+      b.doc.getText('content').insert(0, 'accepted edit B');
+      await waitFor(() => !b.provider.hasUnsyncedChanges, 'edit B was not acknowledged');
+      first.release();
+      await flush;
+      expect(kapi.text(DOC_A)).toBe('accepted edit A');
+      expect(kapi.text(DOC_B)).toBe('accepted edit B');
+    } finally {
+      first.release();
+      a.provider.destroy();
+      b.provider.destroy();
+    }
+  });
+
+  it('Leave flush retries a failed store after the last provider disconnects', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const attempts = vi.spyOn(kapi, 'store').mockRejectedValue(new Error('injected store failure'));
+    try {
+      client.doc.getText('content').insert(0, 'accepted edit A');
+      await waitFor(() => !client.provider.hasUnsyncedChanges, 'edit A was not acknowledged');
+      client.provider.destroy();
+      await waitFor(() => attempts.mock.calls.length === 1, 'disconnect did not attempt a store');
+      await expect(server.flushDirty([DOC_A])).rejects.toThrow('503');
+      expect(attempts).toHaveBeenCalledTimes(2);
+      expect(server.shutdownState()).toEqual({ pendingStores: 1, trackedTimers: 1, loadedDocuments: 1 });
+      expect(kapi.text(DOC_A)).toBe('');
+    } finally {
+      attempts.mockRestore();
+    }
+    await kapi.waitForStores(1);
+    expect(kapi.text(DOC_A)).toBe('accepted edit A');
+    await waitFor(() => !server.isDocumentLoaded(DOC_A), 'recovered document did not unload');
+    expect(server.shutdownState()).toEqual({ pendingStores: 0, trackedTimers: 0, loadedDocuments: 0 });
+  });
+
+  it("Leave flush cannot consume an unrelated document's dirty state", async () => {
+    const { keys, kapi, server } = await setup([DOC_A, DOC_B]);
+    const a = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const b = await openClient(server.url, DOC_B, pass(keys, DOC_B));
+    try {
+      a.doc.getText('content').insert(0, 'accepted edit A');
+      b.doc.getText('content').insert(0, 'accepted edit B');
+      await waitFor(() => !a.provider.hasUnsyncedChanges && !b.provider.hasUnsyncedChanges,
+        'edits were not acknowledged');
+      const storesBefore = kapi.stores.length;
+      await server.flushDirty([DOC_A]);
+      expect(kapi.stores.slice(storesBefore).map((s) => s.nodeId)).toEqual([DOC_A]);
+      expect(kapi.text(DOC_B)).toBe('');
+      await waitFor(() => kapi.text(DOC_B) === 'accepted edit B', 'ordinary store missed B');
+      expect(kapi.stores.find((s) => s.nodeId === DOC_B)?.editors).toEqual([
+        { user_id: 'user-1', session_id: 'session-1' },
+      ]);
+    } finally {
+      a.provider.destroy();
+      b.provider.destroy();
+    }
+  });
+
+  it('Leave flush returns 503 at the request deadline while retaining a stalled store', async () => {
+    const server = await startTestServer({ kapiTimeoutMs: 100 });
+    running.add(server);
+    const { keys, kapi } = server;
+    kapi.documents.set(DOC_A, new Uint8Array());
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const first = holdNextStore(kapi);
+    try {
+      client.doc.getText('content').insert(0, 'abc');
+      await waitFor(() => !client.provider.hasUnsyncedChanges, 'insert was not acknowledged');
+      const failure = expect(server.flushDirty([DOC_A])).rejects.toThrow('503');
+      await first.observed;
+      await failure;
+      expect(server.shutdownState().pendingStores).toBe(1);
+      expect(kapi.text(DOC_A)).toBe('');
+      first.release();
+      await kapi.waitForStores(1);
+      expect(kapi.text(DOC_A)).toBe('abc');
+    } finally {
+      first.release();
+      client.provider.destroy();
+    }
+  });
+
+  it('Leave flush fails if shutdown begins during a store', async () => {
+    const { keys, kapi, server } = await setup([DOC_A]);
+    const client = await openClient(server.url, DOC_A, pass(keys, DOC_A));
+    const first = holdNextStore(kapi);
+    try {
+      client.doc.getText('content').insert(0, 'abc');
+      await waitFor(() => !client.provider.hasUnsyncedChanges, 'insert was not acknowledged');
+      const flush = expect(server.flushDirty([DOC_A])).rejects.toThrow('503');
+      await first.observed;
+      const stopping = server.stop();
+      first.release();
+      await Promise.all([flush, stopping]);
+      expect(kapi.text(DOC_A)).toBe('abc');
+    } finally {
+      first.release();
+      client.provider.destroy();
+    }
   });
 
   it('serializes each before-image store, diff, and replacement store', async () => {

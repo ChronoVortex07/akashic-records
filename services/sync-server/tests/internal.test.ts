@@ -6,11 +6,50 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { createInternalServer } from '../src/internal.js';
+import { createInternalServer, InternalUnavailableError } from '../src/internal.js';
+
+const DOC_A = 'a'.repeat(32);
+const DOC_B = 'b'.repeat(32);
 
 describe('internal Unix socket', () => {
+  it('flush-dirty authenticates and accepts only document ids', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'akashic-flush-dirty-'));
+    const socketPath = join(directory, 'sync.sock');
+    const secret = randomBytes(32);
+    const flushDirty = vi.fn(async (_nodeIds: readonly string[]) => {});
+    const internal = createInternalServer(socketPath, secret, {
+      kick: () => 0,
+      flush: async () => '',
+      flushDirty,
+      replaceText: async () => '',
+    });
+    const path = '/documents/flush-dirty';
+    try {
+      await internal.listen();
+      expect((await post(socketPath, randomBytes(32), path, { node_ids: [DOC_A] })).status).toBe(404);
+      for (const body of [
+        { node_ids: ['bad'] }, { node_ids: [DOC_A, DOC_B.toUpperCase()] },
+        { node_ids: [42] }, { node_ids: DOC_A }, { node_ids: [], root_id: DOC_A }, {},
+      ]) {
+        expect((await post(socketPath, secret, path, body)).status).toBe(422);
+      }
+      expect(flushDirty).not.toHaveBeenCalled();
+      expect(await post(socketPath, secret, path, { node_ids: [DOC_A, DOC_B] }))
+        .toEqual({ status: 200, body: '{}' });
+      expect(flushDirty).toHaveBeenCalledWith([DOC_A, DOC_B]);
+      expect((await post(socketPath, secret, path, { node_ids: [DOC_A, DOC_B, DOC_A] })).status).toBe(200);
+      expect(flushDirty).toHaveBeenLastCalledWith([DOC_A, DOC_B]);
+      expect((await post(socketPath, secret, path, { node_ids: [] })).status).toBe(200);
+      flushDirty.mockRejectedValueOnce(new InternalUnavailableError());
+      expect((await post(socketPath, secret, path, { node_ids: [DOC_A] })).status).toBe(503);
+    } finally {
+      await internal.destroy();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each(['user_root', 'user_vault'] as const)(
     'accepts %s and dispatches the canonical user_root kind',
     async (kind) => {
@@ -24,6 +63,7 @@ describe('internal Unix socket', () => {
           return 1;
         },
         flush: async () => '',
+        flushDirty: vi.fn(async () => {}),
         replaceText: async () => '',
       });
       try {
@@ -64,6 +104,7 @@ describe('internal Unix socket', () => {
     const internal = createInternalServer(socketPath, secret, {
       kick: () => 0,
       flush: async () => '',
+      flushDirty: vi.fn(async () => {}),
       replaceText: async () => '',
     });
     try {
@@ -88,6 +129,7 @@ describe('internal Unix socket', () => {
     const attempted = createInternalServer(socketPath, randomBytes(32), {
       kick: () => 0,
       flush: async () => '',
+      flushDirty: vi.fn(async () => {}),
       replaceText: async () => '',
     });
     try {

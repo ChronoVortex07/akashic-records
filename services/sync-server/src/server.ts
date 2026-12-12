@@ -77,7 +77,8 @@ interface PendingStore {
   document: Document;
   delayMs: number;
   timer?: ReturnType<typeof setTimeout>;
-  operations: Set<symbol>;
+  operations: Set<Promise<void>>;
+  flushDirty?: Promise<void>;
   retryRequired: boolean;
   unloadAfterRecovery: boolean;
 }
@@ -482,9 +483,8 @@ export function createSyncServer(
       clearTimeout(pending.timer);
       pending.timer = undefined;
     }
-    const operationId = Symbol('store-operation');
-    pending.operations.add(operationId);
-    const operation = (async () => {
+    // Register the promise before the attempt can queue for the save mutex.
+    const operation = Promise.resolve().then(async () => {
       try {
         await attempt();
         if (pending.retryRequired || retry) pending.unloadAfterRecovery = true;
@@ -502,10 +502,11 @@ export function createSyncServer(
         }
         throw error;
       } finally {
-        pending.operations.delete(operationId);
+        pending.operations.delete(operation);
         settlePendingStore(documentName, pending);
       }
-    })();
+    });
+    pending.operations.add(operation);
     return operation;
   }
 
@@ -830,9 +831,85 @@ export function createSyncServer(
     }
   }
 
+  async function flushDirty(nodeIds: readonly string[]): Promise<void> {
+    const deadline = Date.now() + config.kapiTimeoutMs;
+    const selected = new Map<string, Document>();
+
+    function checkDeadline(): void {
+      if (destroyed || Date.now() >= deadline) throw new InternalUnavailableError();
+    }
+
+    function currentDocument(nodeId: string): Document | undefined {
+      const retained = pendingStores.get(nodeId)?.document;
+      const document = publicServer.hocuspocus.documents.get(nodeId) ?? retained;
+      const previous = selected.get(nodeId);
+      if (document === undefined) return undefined;
+      if (document.isDestroyed || (retained !== undefined && retained !== document)
+        || (previous !== undefined && previous !== document)) {
+        throw new InternalUnavailableError();
+      }
+      selected.set(nodeId, document);
+      return document;
+    }
+
+    function needsStore(nodeId: string, ownOperations = 0): boolean {
+      const pending = pendingStores.get(nodeId);
+      return (editorVersions.get(nodeId)?.size ?? 0) > 0
+        || pending?.retryRequired === true
+        || (pending?.operations.size ?? 0) > ownOperations;
+    }
+
+    function storeDirty(nodeId: string, document: Document): Promise<void> {
+      const pending = pendingStore(nodeId, document);
+      // Concurrent Leave requests must not keep queuing behind one another's
+      // operations. Each caller still rechecks its entire selection afterwards.
+      if (pending.flushDirty !== undefined) return pending.flushDirty;
+      const preceding = [...pending.operations];
+      pending.flushDirty = runStoreAttempt(nodeId, document, () =>
+        document.saveMutex.runExclusive(async () => {
+          // The mutex can pass to us before the previous holder records its
+          // outcome. Only wait for attempts already ahead of us in the queue.
+          await Promise.all(preceding);
+          if (currentDocument(nodeId) !== document) throw new InternalUnavailableError();
+          if (!needsStore(nodeId, 1)) return;
+          for (;;) {
+            checkDeadline();
+            const stored = await persistDocumentWithSnapshot(nodeId, document);
+            if (currentDocument(nodeId) !== document) throw new InternalUnavailableError();
+            if (Y.equalSnapshots(stored, Y.snapshot(document))
+              && !editorVersions.get(nodeId)?.size) return;
+          }
+        }),
+      ).finally(() => { pending.flushDirty = undefined; });
+      return pending.flushDirty;
+    }
+
+    async function drain(): Promise<void> {
+      for (;;) {
+        checkDeadline();
+        const batch = new Map<string, Document>();
+        for (const nodeId of nodeIds) {
+          const document = currentDocument(nodeId);
+          if (document !== undefined && needsStore(nodeId)) batch.set(nodeId, document);
+        }
+        checkDeadline();
+        if (batch.size === 0) return;
+        await Promise.all(Array.from(batch, ([nodeId, document]) => storeDirty(nodeId, document)));
+      }
+    }
+
+    try {
+      if (await completesWithin(drain(), deadline - Date.now())) return;
+    } catch {
+      // runStoreAttempt retains failed writes for the normal retry path.
+    }
+    throw new InternalUnavailableError();
+  }
+
   const internalServer = createInternalServer(config.internalSocket, config.secret, {
     kick,
     flush,
+    flushDirty,
     replaceText,
   });
 

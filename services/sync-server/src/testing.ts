@@ -11,6 +11,7 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import type { Document } from '@hocuspocus/server';
 import * as Y from 'yjs';
 
 import {
@@ -169,7 +170,9 @@ export interface TestServer {
   internalSocketPath: string;
   kick(kind: KickIngressKind, id: string): Promise<{ closed: number }>;
   flush(nodeId: string): Promise<{ text: string }>;
+  flushDirty(nodeIds: readonly string[]): Promise<void>;
   replaceText(nodeId: string, text: string): Promise<{ previous_text: string }>;
+  loadedDocument(nodeId: string): Document | undefined;
   isDocumentLoaded(nodeId: string): boolean;
   directConnectionCount(nodeId: string): number;
   liveText(nodeId: string): string | null;
@@ -183,6 +186,7 @@ export async function startTestServer(
     keys?: TestKeys;
     now?: () => number;
     connectionTimerScheduler?: ConnectionTimerScheduler;
+    kapiTimeoutMs?: number;
     shutdownStoreWaitMs?: number;
   } = {},
 ): Promise<TestServer> {
@@ -198,7 +202,7 @@ export async function startTestServer(
       host: '127.0.0.1',
       internalSocket: internalSocketPath,
       kapiSocket: join(directory, 'kapi.sock'),
-      kapiTimeoutMs: 10_000,
+      kapiTimeoutMs: options.kapiTimeoutMs ?? 10_000,
       secret,
     },
     {
@@ -248,9 +252,13 @@ export async function startTestServer(
     internalSocketPath,
     kick: (kind, id) => post('/kick', { kind, id }),
     flush: (nodeId) => post(`/documents/${nodeId}/flush`, {}),
+    flushDirty: async (nodeIds) => {
+      await post('/documents/flush-dirty', { node_ids: nodeIds });
+    },
     replaceText: (nodeId, text) => post(`/documents/${nodeId}/replace-text`, {
       text, user_id: 'user-1', session_id: 'session-1',
     }),
+    loadedDocument: (nodeId) => sync.hocuspocus.documents.get(nodeId),
     isDocumentLoaded: (nodeId) => sync.hocuspocus.documents.has(nodeId),
     directConnectionCount: (nodeId) => (
       sync.hocuspocus.documents.get(nodeId)?.directConnectionsCount ?? 0

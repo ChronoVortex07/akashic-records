@@ -3,6 +3,8 @@ import { chmod, lstat, unlink } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 
+import { ID_PATTERN } from '@akashic-records/sync-shared';
+
 import { log } from './logger.js';
 import type { Editor } from './kapi.js';
 
@@ -12,6 +14,7 @@ export type KickIngressKind = KickKind | 'user_vault';
 export interface InternalHandlers {
   kick(kind: KickKind, id: string): number;
   flush(nodeId: string): Promise<string>;
+  flushDirty(nodeIds: readonly string[]): Promise<void>;
   replaceText(nodeId: string, text: string, actor: Editor): Promise<string>;
 }
 
@@ -57,6 +60,18 @@ export function createInternalServer(
         }
         const kind: KickKind = body.kind === 'user_vault' ? 'user_root' : body.kind;
         json(response, 200, { closed: handlers.kick(kind, body.id) });
+        return;
+      }
+
+      if (request.method === 'POST' && url.pathname === '/documents/flush-dirty') {
+        const body = await readJson(request);
+        if (!isRecord(body) || Object.keys(body).length !== 1 || !Array.isArray(body.node_ids)
+          || !body.node_ids.every((id) => typeof id === 'string' && ID_PATTERN.test(id))) {
+          bare(response, 422);
+          return;
+        }
+        await handlers.flushDirty([...new Set<string>(body.node_ids)]);
+        json(response, 200, {});
         return;
       }
 
