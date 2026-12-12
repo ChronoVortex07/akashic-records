@@ -360,14 +360,13 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
      provider `onClose` while the shared socket is Connected and `state.provider === provider` rejects the sync waiters
      so `renewalFailed` backoff takes over. H1-F3 (note): `claimAdmission` matches node + token, not the exact address.
      **Owner APPROVED (2026-12-12): merge + push + release beta.2 once CI is green; F1 next as its own server fix.**
-     **BLOCKER found before merging: full `scripts/e2e.sh` on `h1-session-keys` → `nesting.test.ts` 5 of 9 FAIL** (all
-     other e2e files pass; log was `/tmp/.../scratchpad/e2e-full.log`, re-run to reproduce): "role change kicks C's
-     nested connections" + "removing C closes C's connections within 5 s" (relay connection "not closed" — the test's
-     `documentClosedAt` map is keyed by the frame address, probably now `nodeId\0sid`, so likely a TEST probe like the
-     four fixed in syncDocs/syncEngine; check `nesting.test.ts` ~594-610 + `assertDocumentClosedWithin` 761); but also
-     "share a note with its image" (image never reached C), "owner deletes the shared sub-folder" (root file did not
-     reach C) and "0.6 client is refused" (expected id list lacks "") — these may be REAL regressions (an id parsed from
-     a session address?). Investigate red/green on base vs branch before merging. NOT merged, NOT pushed.
+     **Nesting e2e blocker RESOLVED 2026-12-12 (`9f349d6`):** the 5 of 9 `nesting.test.ts` failures were two TEST
+     probe defects (role change, removing C: `documentClosedAt` was keyed by the full frame address `nodeId\0sid`
+     while `assertDocumentClosedWithin` looked up the bare node id) and three cascades from them (the image test
+     failed because outer-folder removal was skipped; delete/restore and 0.6 refusal followed). No product
+     regression. Base `3505327` 9/9, branch before 4/9, after 9/9 at `--cpus 4` and `0.5` (codex-astra GPT-6.3).
+     Full `scripts/check.sh` green on `9f349d6`: backend 2,474, plugin 2,016 (64 skipped), sync-shared 55,
+     sync-server 88, live e2e all files (nesting 9/9), compose safety.
      Then: merge + push; CI green; then `scripts/release.sh --beta 0.7.0-beta.2`,
      delete the 0.7.0-beta.1 draft, N1–N10, 3R-2b. Known one-off live flakes, each failed once
      and passed on re-run: `files.test.ts` thumbnail-prefetch commit timeout, and "replacing the same file on both
