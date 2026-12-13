@@ -1626,7 +1626,7 @@ describe('SyncEngine lifecycle', () => {
     expect(await f.store.nodes()).toEqual([]);
   });
 
-  it('resumes an editor note and keeps a blocked attachment from the writable admission epoch', async () => {
+  it('resumes a writable admission epoch note and discards a pre-downgrade too-large attachment', async () => {
     const f = await makeFixture({ storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: 2,
       piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 }) });
     const text = 'hello editor';
@@ -1635,25 +1635,104 @@ describe('SyncEngine lifecycle', () => {
     doc.getText('content').insert(5, ' editor');
     await f.vault.writeText('Note.md', text);
     await f.vault.writeBinary('large.bin', new Uint8Array([1, 2, 3]));
+    f.store.setAdmission({ epoch: 0, role: 'editor' });
+    await f.store.mutate({ putUnsyncable: [{ path: 'large.bin', reason: 'too-large', nodeId: FILE_ID, kind: 'file' }] });
     await f.vault.writeBinary('viewer.bin', new Uint8Array([9]));
     f.store.setAdmission({ epoch: 2, role: 'editor' });
     await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(doc), '7'.repeat(32));
     doc.destroy();
-    await f.store.mutate({ putUnsyncable: [{ path: 'large.bin', reason: 'too-large', nodeId: FILE_ID, kind: 'file' }] });
     await f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, upgradeReset: true });
     await runtimeOf(f.engine).attachmentsReady();
     await waitFor(() => (f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)) === text, 'note did not upload');
     expect(await f.vault.readText('Note.md')).toBe(text);
-    expect(f.vault.binary('large.bin')).toEqual(new Uint8Array([1, 2, 3]));
+    expect(f.vault.calls).toContainEqual({ method: 'removePermanent', path: 'large.bin', kind: 'file' });
+    expect(await f.vault.pathExists('large.bin')).toBe(false);
+    expect(await f.store.unsyncable()).toEqual([]);
     expect(await f.vault.pathExists('viewer.bin')).toBe(false);
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
 
-  it.each(['queued', 'acknowledged', 'modified', 'transfer', 'admitted'] as const)(
+  it('counts and permanently removes a too-large attachment on downgrade', async () => {
+    const f = await makeFixture({ storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: 2,
+      piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 }) });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await runtimeOf(f.engine).attachmentsReady();
+    await f.vault.writeBinary('large.bin', new Uint8Array([1, 2, 3]));
+    await routingSettled(f.engine);
+    expect(await f.store.unsyncable()).toMatchObject([{ path: 'large.bin', reason: 'too-large',
+      admission: { role: 'editor', epoch: 0 }, disk: await f.vault.stat('large.bin') }]);
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const start = messages.length;
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    await f.engine.accessMonitor!.check('kick');
+    await f.engine.accessSettled;
+    expect(messages.slice(start)).toEqual(['Test vault is now view-only for you · 1 unsent changes discarded']);
+    expect(f.vault.calls).toContainEqual({ method: 'removePermanent', path: 'large.bin', kind: 'file' });
+    expect(await f.vault.pathExists('large.bin')).toBe(false);
+    expect(await f.store.unsyncable()).toEqual([]);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it.each(['viewer replacement', 'remote create', 'unchanged editor file', 'missing editor file', 'smaller before retry'] as const)(
+    'reconciles a former too-large path during an upgrade retry (%s)', async (collision) => {
+      const path = 'large.bin';
+      const server = { ...fileNodeView(), id: 'b'.repeat(32), name: path,
+        content: { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('ok'), size: 2 } };
+      const f = await makeFixture({
+        storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: 2,
+          piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 }),
+        getTree: async () => ({ seq: 1, nodes: collision === 'remote create' ? [nodeView(), server] : [nodeView()] }),
+        applyOps: async (_server, _root, ops) => ({ results: ops.map((op) => ({
+          op_id: op.op_id, status: 'ok' as const, node: { ...fileNodeView(), id: op.node_id, name: path },
+        })) }),
+      });
+      const shared = new TextEncoder().encode('ok');
+      f.api.downloadRange = vi.fn(async () => shared);
+      const apply = vi.spyOn(f.api, 'applyOps');
+      const original = new Uint8Array([1, 2, 3]);
+      await f.vault.writeBinary(path, original);
+      f.store.setAdmission({ epoch: 2, role: 'editor' });
+      await f.store.mutate({ putUnsyncable: [{ path, reason: 'too-large', nodeId: FILE_ID, kind: 'file',
+        disk: (await f.vault.stat(path))! }] });
+      if (collision === 'missing editor file') await f.vault.deleteFile(path);
+      if (collision === 'smaller before retry') await f.vault.writeBinary(path, new Uint8Array([9]));
+      const save = f.store.setBinding.bind(f.store);
+      const relist = vi.spyOn(f.api, 'getTree');
+      let replaced = false;
+      vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+        if (collision === 'viewer replacement' && next?.upgradeReset && relist.mock.calls.length) {
+          expect(f.engine.isReadOnly(path)).toBe(true);
+          await f.vault.writeBinary(path, new Uint8Array([9]));
+          await routingSettled(f.engine);
+          replaced = true;
+        }
+        await save(next);
+      });
+      await f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, upgradeReset: true });
+      await runtimeOf(f.engine).attachmentsReady();
+      expect(replaced).toBe(collision === 'viewer replacement');
+      expect(apply).not.toHaveBeenCalled();
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(f.vault.binary(path)).toEqual(collision === 'remote create' ? shared
+        : collision === 'unchanged editor file' ? original : null);
+      expect((await f.store.nodes()).filter((node) => node.path === path).map((node) => node.id))
+        .toEqual(collision === 'remote create' ? [server.id] : []);
+      if (collision === 'remote create') expect(f.engine.shareableNodeId(path, 'file')).toBe(server.id);
+      if (collision === 'unchanged editor file') {
+        expect(await f.store.unsyncable()).toMatchObject([{ path, reason: 'too-large' }]);
+      } else expect(await f.store.unsyncable()).toEqual([]);
+      expect((await f.store.getBinding())?.upgradeReset).toBeUndefined();
+      expect(f.engine.isReadOnly(path)).toBe(false);
+    });
+
+  it.each([
+    'queued', 'acknowledged', 'modified', 'transfer', 'admitted', 'suspended modify', 'deferred modify', 'name_taken',
+  ] as const)(
     'uploads an editor attachment admitted during a failed second upgrade save after restart (%s)', async (stage) => {
       vi.stubGlobal('window', { setTimeout, clearTimeout });
       const previous = { seq: 1, version_id: '6'.repeat(32), sha256: await sha256('old'), size: 3 };
-      let remote: NodeView | undefined = stage === 'modified'
+      const tracked = stage === 'modified' || stage === 'suspended modify' || stage === 'deferred modify';
+      let remote: NodeView | undefined = tracked
         ? { ...fileNodeView(), name: 'editor.bin', content: previous } : undefined;
       let restarted = false;
       const bytes = new TextEncoder().encode('editor bytes');
@@ -1663,6 +1742,10 @@ describe('SyncEngine lifecycle', () => {
         applyOps: async (_server, _root, ops) => {
           if (!restarted && stage === 'queued') throw new SyncApiError('network', 'offline');
           return { results: ops.map((op) => {
+            if (stage === 'name_taken') {
+              remote = { ...fileNodeView(), name: op.name! };
+              return { op_id: op.op_id, status: 'name_taken' as const, node: remote };
+            }
             remote = { ...fileNodeView(), id: op.node_id, name: op.name! };
             return { op_id: op.op_id, status: 'ok' as const, node: remote };
           }) };
@@ -1701,7 +1784,28 @@ describe('SyncEngine lifecycle', () => {
         await entered.promise;
         expect(f.engine.isReadOnly('Note.md')).toBe(false);
         expect(await f.vault.pathExists('viewer.bin')).toBe(false);
-        if (stage === 'admitted') {
+        if (stage === 'deferred modify') {
+          const runtime = runtimeOf(f.engine) as unknown as { files: FileManager; changeTail: Promise<void> };
+          const disposed = vi.spyOn(runtime.files, 'dispose');
+          // Hold the preceding change until the new event has been delivered and the failed save retires the manager.
+          runtime.changeTail = runtime.changeTail.then(() => waitFor(() => disposed.mock.calls.length > 0, 'files not stopped'));
+          const root = runtimeOf(f.engine);
+          const handleChange = root.handleChange.bind(root);
+          vi.spyOn(root, 'handleChange').mockImplementationOnce((change) => {
+            const work = handleChange(change);
+            admitted.resolve();
+            return work;
+          });
+        } else if (stage === 'suspended modify') {
+          const files = (runtimeOf(f.engine) as unknown as { files: FileManager }).files;
+          const changed = files.localChanged.bind(files);
+          const disposed = vi.spyOn(files, 'dispose');
+          vi.spyOn(files, 'localChanged').mockImplementationOnce(async (id) => {
+            admitted.resolve();
+            await waitFor(() => disposed.mock.calls.length > 0, 'save failure did not stop files');
+            await changed(id);
+          });
+        } else if (stage === 'admitted') {
           const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
           const onLocalChange = tree.onLocalChange.bind(tree);
           const treeDisposed = vi.spyOn(tree, 'dispose');
@@ -1713,11 +1817,16 @@ describe('SyncEngine lifecycle', () => {
           });
         }
         await f.vault.writeBinary('editor.bin', bytes);
-        if (stage === 'admitted') await admitted.promise;
+        if (stage === 'admitted' || stage === 'suspended modify' || stage === 'deferred modify') await admitted.promise;
         else {
           await routingSettled(f.engine);
           expect(await f.store.queued()).toHaveLength(stage === 'queued' ? 1 : 0);
           if (stage !== 'modified') expect(apply.mock.calls[0]?.[1]).toMatchObject([{ type: 'create', name: 'editor.bin' }]);
+          if (stage === 'name_taken') {
+            expect(apply.mock.calls[0]![1][0]!.node_id).not.toBe(FILE_ID);
+            expect((await f.store.nodes()).find((node) => node.path === 'editor.bin')?.id).toBe(FILE_ID);
+            expect(await f.store.pendingHooks()).toEqual([]);
+          }
           if (stage === 'transfer') await f.store.putTransfer({ nodeId: remote!.id, sha256: content.sha256,
             size: bytes.length, queuedAt: 1, baseVersionId: null, uploadId: null, intentId });
           expect(f.api.startUpload).not.toHaveBeenCalled();
@@ -1729,15 +1838,24 @@ describe('SyncEngine lifecycle', () => {
       const interrupted = (await reopened.getBinding())!;
       expect(interrupted).toMatchObject({ role: 'editor', roleEpoch: 1, upgradeEpoch: 1, upgradeReset: true });
       const queued = await reopened.queued();
+      const stored = (await reopened.nodes()).find((node) => node.path === 'editor.bin');
+      const hooks = await reopened.pendingHooks();
       reopened.close();
       restarted = true;
       await f.start(interrupted);
       await runtimeOf(f.engine).attachmentsReady();
       expect(f.vault.binary('editor.bin')).toEqual(bytes);
+      expect(stored?.admission).toEqual({ role: 'editor', epoch: 1 });
+      if (stage === 'admitted') expect(hooks).toEqual([{
+        kind: 'fileCreatedLocally', nodeId: stored!.id, admission: { role: 'editor', epoch: 1 },
+      }]);
+      expect(await f.store.pendingHooks()).toEqual([]);
       expect(await f.vault.pathExists('viewer.bin')).toBe(false);
       expect(f.api.putPiece).toHaveBeenCalledWith(FILE_ID, 0, bytes, content.sha256);
       expect(f.api.commitUpload).toHaveBeenCalledWith(FILE_ID);
-      if (stage === 'modified') expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
+      if (stage === 'name_taken') expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
+        expect.objectContaining({ node_id: FILE_ID, base_version_id: null }));
+      if (tracked) expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
         expect.objectContaining({ base_version_id: previous.version_id }));
       if (stage === 'transfer') expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
         expect.objectContaining({ intent_id: intentId }));

@@ -133,6 +133,8 @@ export interface DeferredRemote {
 
 export interface UnsyncableRecord {
   admission?: Admission;
+  /** Disk version of a local edit that has no tree node or transfer yet. */
+  disk?: { size: number; mtime: number };
   placeholderArtifact?: boolean;
   path: string;
   reason: string;
@@ -226,8 +228,8 @@ export interface BindingJournalEntry {
 }
 
 export interface TreeMutation {
-  /** A disk edit admitted before the attachment manager can queue its transfer. */
-  admitFile?: string;
+  /** An edit without a tree op, or an admitted op moving to a server-assigned identity. */
+  admitNode?: { nodeId: string; admission?: Admission };
   putNodes?: readonly LocalNode[];
   /** Commit ingestion, its disk baseline and any local upload generation together. */
   appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array; uploadId?: string }>;
@@ -397,8 +399,10 @@ class IndexedDbLocalStore implements LocalStore {
     this.admission = admission;
   }
 
-  private stamp<T extends { admission?: Admission }>(row: T): T {
-    return row.admission || !this.admission ? row : { ...row, admission: this.admission };
+  /** Choose the epoch once, before scheduling any asynchronous IndexedDB callbacks.
+   * Retries and replacement IDs carry their original admission across writable role changes. */
+  private stamp<T extends { admission?: Admission }>(row: T, admission = this.admission): T {
+    return row.admission || !admission ? row : { ...row, admission };
   }
 
   async exportSubtree(topNodeId: string, kind: RootKind): Promise<SubtreeExport> {
@@ -737,7 +741,7 @@ class IndexedDbLocalStore implements LocalStore {
       throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
     }
     const appends = (mutation.appendUpdates ?? []).map(({ nodeId, update, uploadId }) =>
-      prepareAppend(nodeId, update, uploadId, this.admission));
+      this.prepareAppend(nodeId, update, uploadId));
     await this.write(
       [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES],
       (transaction) => this.queueMutation(transaction, mutation, appends),
@@ -754,22 +758,34 @@ class IndexedDbLocalStore implements LocalStore {
 
     for (const node of mutation.putNodes ?? []) nodes.put(node);
     for (const append of appends) queueAppend(transaction, append);
-    const admission = this.admission;
-    if (mutation.admitFile && admission) {
-      const request = nodes.get(mutation.admitFile);
+    // Persist the same evidence on the queue, the local hook and the node that
+    // outlives both. A remote-only tree write must not acquire a local stamp.
+    const operations = mutation.enqueueOps?.map((op) => this.stamp(op)) ?? [];
+    const admitted = new Map(operations.map((op) => [op.node_id, op.admission]));
+    const edit = mutation.admitNode && this.stamp(mutation.admitNode);
+    if (edit) admitted.set(edit.nodeId, edit.admission);
+    for (const hook of mutation.putPendingHooks ?? []) {
+      const stamped = this.stamp(hook, admitted.get(hook.nodeId));
+      pendingHooks.add(stamped);
+      if (hook.kind === 'fileCreatedLocally' || hook.kind === 'noteCreatedLocally' || hook.kind === 'upload') {
+        admitted.set(hook.nodeId, stamped.admission);
+      }
+    }
+    if (edit?.admission && !mutation.putTreeNodes?.some((node) => node.id === edit.nodeId)) {
+      const { admission } = edit;
+      const request = nodes.get(edit.nodeId);
       request.onsuccess = () => {
         const current: unknown = request.result;
-        if (isLocalNode(current) && current.kind === 'file') nodes.put({ ...current, admission });
+        if (isLocalNode(current)) nodes.put({ ...current, admission });
       };
     }
-    const admitted = mutation.enqueueOps && new Map(mutation.enqueueOps.map((op) => [op.node_id, op.admission ?? admission]));
     for (const node of mutation.putTreeNodes ?? []) {
       const currentRequest = nodes.get(node.id);
       currentRequest.onsuccess = () => {
         const current: unknown = currentRequest.result;
         const next = treeOwnedNode(node);
         const previous = isLocalNode(current) ? current : undefined;
-        const stamp = admitted?.get(node.id) ?? previous?.admission;
+        const stamp = admitted.get(node.id) ?? previous?.admission;
         if (stamp) next.admission = stamp;
         if (isObject(current) && current.diskBaseline instanceof Uint8Array) {
           next.diskBaseline = current.diskBaseline;
@@ -810,8 +826,8 @@ class IndexedDbLocalStore implements LocalStore {
     }
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
     for (const opId of mutation.dequeueOpIds ?? []) deleteQueued(queue, opId);
-    for (const operation of mutation.enqueueOps ?? []) {
-      const { admission, retryCount, originPath, bindingConflict, pendingNameTaken, pendingCollision, ...op } = this.stamp(operation);
+    for (const operation of operations) {
+      const { admission, retryCount, originPath, bindingConflict, pendingNameTaken, pendingCollision, ...op } = operation;
       const record: QueueRecord = { op_id: op.op_id, op };
       if (admission) record.admission = admission;
       if (retryCount !== undefined) record.retry_count = retryCount;
@@ -827,7 +843,6 @@ class IndexedDbLocalStore implements LocalStore {
       unsyncable.put(record.reason === 'preserved-local' ? record : this.stamp(record));
     }
     for (const path of mutation.deleteUnsyncablePaths ?? []) unsyncable.delete(path);
-    for (const hook of mutation.putPendingHooks ?? []) pendingHooks.add(this.stamp(hook));
     for (const hook of mutation.deletePendingHooks ?? []) deletePendingHook(pendingHooks, hook);
     for (const entry of mutation.putBindingJournal ?? []) bindingJournal.put(this.stamp(entry));
     for (const id of mutation.deleteBindingJournalIds ?? []) bindingJournal.delete(id);
@@ -839,8 +854,17 @@ class IndexedDbLocalStore implements LocalStore {
     }
   }
 
+  private prepareAppend(nodeId: string, update: Uint8Array, uploadId?: string): PreparedAppend {
+    let upload: MetaRecord | undefined;
+    if (uploadId !== undefined) upload = this.stamp(noteUploadRecord(nodeId, uploadId));
+    else if (!isId(nodeId)) throw new LocalStoreError('invalid_argument', 'Invalid note id');
+    const record: UpdateRecord = { node_id: nodeId, update: update.slice() };
+    if (upload?.admission) record.admission = upload.admission;
+    return { record, upload };
+  }
+
   async appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string): Promise<void> {
-    const append = prepareAppend(nodeId, update, uploadId, this.admission);
+    const append = this.prepareAppend(nodeId, update, uploadId);
     const stores = append.upload === undefined ? [UPDATES] : [UPDATES, META];
     await this.write(stores, (transaction) => queueAppend(transaction, append));
   }
@@ -928,7 +952,11 @@ class IndexedDbLocalStore implements LocalStore {
     const putPendingHooks = hooks.filter(writable);
     const putBindingJournal = journals.filter(writable);
     const keepTransfers = transfers.filter(writable);
-    for (const row of local) if (writable(row)) retained.add(row.nodeId);
+    // A size refusal has no shared identity. Never protect its ID or path.
+    // Only a retry of the same upgrade can have a newer editor disk receipt.
+    const keepLocal = local.filter((row) => row.reason === 'preserved-local' ||
+      writable(row) && (row.reason !== 'too-large' || row.disk));
+    for (const row of keepLocal) if (row.reason !== 'preserved-local' && row.reason !== 'too-large') retained.add(row.nodeId);
     for (const op of enqueueOps) retained.add(op.node_id);
     for (const row of [...putPendingHooks, ...keepTransfers, ...uploads.filter(writable)]) retained.add(row.nodeId);
     for (const row of putBindingJournal) {
@@ -955,9 +983,7 @@ class IndexedDbLocalStore implements LocalStore {
       delete node.noteUploadsTracked;
       transaction.objectStore(NODES).put(node);
     }
-    for (const row of local) {
-      if (row.reason === 'preserved-local' || retained.has(row.nodeId)) transaction.objectStore(UNSYNCABLE).put(row);
-    }
+    for (const row of keepLocal) transaction.objectStore(UNSYNCABLE).put(row);
     meta.put({ key: 'relistRequired', value: true });
     await transactionDone(transaction);
     return retained;
@@ -1136,13 +1162,6 @@ function noteUploadRecord(nodeId: string, uploadId: string, admission?: Admissio
   return { key: NOTE_UPLOAD_PREFIX + nodeId, value: uploadId, ...(admission && { admission }) };
 }
 
-function prepareAppend(nodeId: string, update: Uint8Array, uploadId?: string, admission?: Admission): PreparedAppend {
-  let upload: MetaRecord | undefined;
-  if (uploadId !== undefined) upload = noteUploadRecord(nodeId, uploadId, admission);
-  else if (!isId(nodeId)) throw new LocalStoreError('invalid_argument', 'Invalid note id');
-  return { record: { node_id: nodeId, update: update.slice(), ...(upload && admission && { admission }) }, upload };
-}
-
 function queueAppend(transaction: IDBTransaction, { record, upload }: PreparedAppend): void {
   transaction.objectStore(UPDATES).add(record);
   if (upload !== undefined) transaction.objectStore(META).put(upload);
@@ -1249,6 +1268,8 @@ function storedNodeWire(value: unknown): unknown {
 function isUnsyncableRecord(value: unknown): value is UnsyncableRecord {
   return isObject(value) &&
     (value.admission === undefined || isAdmission(value.admission)) &&
+    (value.disk === undefined || isObject(value.disk) && isNonNegativeNumber(value.disk.size) &&
+      typeof value.disk.mtime === 'number' && Number.isFinite(value.disk.mtime)) &&
     typeof value.path === 'string' &&
     typeof value.reason === 'string' &&
     typeof value.nodeId === 'string' &&

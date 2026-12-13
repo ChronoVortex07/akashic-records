@@ -1648,7 +1648,8 @@ describe('TreeSync file nodes', () => {
     await tree.onLocalChange({ type: 'create', path: 'Assets/scan.pdf', kind: 'file' });
     expect(await store.nodes()).toEqual([]);
     expect(await store.unsyncable()).toEqual([
-      { path: 'Assets/scan.pdf', reason: 'too-large', kind: 'file', nodeId: expect.stringMatching(/^[a-f0-9]{32}$/) },
+      { path: 'Assets/scan.pdf', reason: 'too-large', kind: 'file', nodeId: expect.stringMatching(/^[a-f0-9]{32}$/),
+        disk: await adapter.stat('Assets/scan.pdf') },
     ]);
     expect(api.applyOps).not.toHaveBeenCalled();
     expect(files.created).toEqual([]);

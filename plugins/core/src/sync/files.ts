@@ -559,11 +559,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   fileCreatedLocally(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
 
-  async localChanged(nodeId: string): Promise<void> {
-    // Until start(), the hook is only in memory and no transfer can carry this admission yet.
-    if (!this.started && !this.disposed) await this.mutate(() => this.deps.store.mutate({ admitFile: nodeId }));
-    return this.enqueueHook(nodeId, 'local');
-  }
+  localChanged(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
 
   fileContentChanged(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'remote'); }
 

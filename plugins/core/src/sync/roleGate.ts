@@ -265,7 +265,14 @@ export class RoleGate {
       }
       return 'handled';
     }
-    if (this.role() !== 'viewer') return 'pass';
+    if (this.role() !== 'viewer') {
+      // Tree operations carry their own admission. A tracked disk edit can
+      // otherwise reach a retired manager before an upload or append exists.
+      if (source && source.kind !== 'folder' && (change.type === 'modify' || change.type === 'create')) {
+        await this.deps.store.mutate({ admitNode: { nodeId: source.id } });
+      }
+      return 'pass';
+    }
     const classification = classify(change.path, change.kind, this.adapter.configDir);
     if (classification === 'excluded' || classification === 'not-synced') return 'handled';
     // The entry now at the event's path: a chained rename can land on a shared entry's path.
@@ -313,15 +320,22 @@ export class RoleGate {
 
   async discardUntracked(): Promise<void> {
     const tracked = new Set([...this.deps.tree.trackedNodes().values()].map((node) => nameKey(node.path)));
-    const entries = (await this.adapter.list()).filter((entry) => !tracked.has(nameKey(entry.path)));
+    // A retry can inventory a disk edit made after the previous writable hand-over.
+    // Its receipt applies only to this inventory, never to a viewer event or a remote create.
+    const receipts = new Map(this.binding?.upgradeReset
+      ? (await this.deps.store.unsyncable()).map((row) => [row.path, row.disk]) : []);
+    const entries = (await this.adapter.list()).filter((entry) => {
+      if (tracked.has(nameKey(entry.path))) return false;
+      const disk = receipts.get(entry.path);
+      return !disk || entry.kind !== 'file' || entry.size !== disk.size || entry.mtime !== disk.mtime;
+    });
     await this.removeEntries(entries.sort((a, b) => b.path.length - a.path.length));
   }
 
   private async removeEntries(entries: { path: string; kind: 'file' | 'folder' }[]): Promise<void> {
     if (!entries.length) return;
     const [local, nodes] = await Promise.all([this.deps.store.unsyncable(), this.deps.store.nodes()]);
-    const protectedPaths = [...local.filter((row) => row.reason === 'preserved-local' ||
-      this.restoring && this.retainedNodeIds.has(row.nodeId)), ...nodes.filter((node) => node.mount)];
+    const protectedPaths = [...local.filter((row) => row.reason === 'preserved-local'), ...nodes.filter((node) => node.mount)];
     for (const { path, kind } of entries) {
       const type = classify(path, kind, this.adapter.configDir);
       if (!path || this.frozen || type === 'excluded' || type === 'not-synced' || this.isRescuePath(path)

@@ -80,6 +80,32 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it('carries the admission epoch through ID replacement and a consumed local hook', async () => {
+    const store = await openLocalStore('adoption', new IDBFactory());
+    const editor = { role: 'editor', epoch: 4 } as const;
+    const provisional = { ...node, kind: 'file' as const, name: 'new.bin', path: 'new.bin' };
+    const adopted = { ...provisional, id: newId() };
+    store.setAdmission(editor);
+    await store.mutate({ putTreeNodes: [provisional], enqueueOps: [{
+      type: 'create', node_id: provisional.id, op_id: op.op_id, parent_id: null, name: provisional.name, kind: 'file',
+    }] });
+    const [creation] = await store.queued();
+    expect((await store.nodes())[0]?.admission).toEqual(editor);
+    store.setAdmission({ role: 'manager', epoch: 5 });
+    const created = { nodeId: adopted.id, kind: 'fileCreatedLocally' as const };
+    await store.mutate({
+      admitNode: { nodeId: adopted.id, admission: creation!.admission },
+      putTreeNodes: [adopted], deleteNodeIds: [provisional.id], dequeueOpIds: [creation!.op_id],
+      putPendingHooks: [created],
+    });
+    expect(await store.pendingHooks()).toEqual([{ ...created, admission: editor }]);
+    await store.mutate({ deletePendingHooks: [created], putTreeNodes: [{ ...adopted, revision: 2 }] });
+    expect(await store.nodes()).toEqual([{ ...adopted, revision: 2, admission: editor }]);
+    expect(await store.resetRefusedWork({ ...binding, role: 'manager', roleEpoch: 5, upgradeReset: true, upgradeEpoch: 4 }))
+      .toEqual(new Set([adopted.id]));
+    store.close();
+  });
+
   it('keeps the writable admission epoch across reopen, retry and reset, until a new downgrade', async () => {
     const idb = new IDBFactory();
     const store = await openLocalStore('epochs', idb);

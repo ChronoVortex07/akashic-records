@@ -1485,26 +1485,24 @@ export class RootRuntime {
           createsSettled = new Promise<void>((resolve) => { finishCreates = resolve; });
         }
         const changing = this.queueChange(async () => {
-          const activeTree = this.tree;
-          const activeDocs = this.docs;
-          const activeFiles = this.files;
-          if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
-          if (await roleGate.admit(change) === 'handled' || generation !== this.generation) return;
-          const trackedFile = [...activeTree.trackedNodes().values()]
+          // A failed binding save detaches the managers before changeTail drains.
+          // Finish admission against the generation that received this event.
+          if (generation !== this.generation || await roleGate.admit(change) === 'handled') return;
+          const trackedFile = [...tree.trackedNodes().values()]
             .find((node) => node.kind === 'file' && node.path === change.path);
           let treeChanged = false;
           if (change.type === 'modify') {
             const nodeId = await this.noteIdAtPath(change.path);
-            if (nodeId !== null) await activeDocs.ingestDisk(nodeId);
-            else if (trackedFile !== undefined) await activeFiles.localChanged(trackedFile.id);
+            if (nodeId !== null) await docs.ingestDisk(nodeId);
+            else if (trackedFile !== undefined) await files.localChanged(trackedFile.id);
             else {
-              await activeTree.onLocalChange(change);
+              await tree.onLocalChange(change);
               treeChanged = true;
             }
           } else if (change.type === 'create' && trackedFile !== undefined) {
-            await activeFiles.localChanged(trackedFile.id);
+            await files.localChanged(trackedFile.id);
           } else {
-            await activeTree.onLocalChange(change);
+            await tree.onLocalChange(change);
             treeChanged = true;
           }
           if (treeChanged) this.notifyNodes();

@@ -225,8 +225,18 @@ export class TreeSync {
     await this.ensureReady();
     const pending = await this.host?.pendingLocalChanges?.() ?? [];
     let created = 0;
-    for (const entry of await this.adapter.list()) {
-      if (this.classifyLocal(entry.path, entry.kind) !== 'file' || this.index.byPath(entry.path) !== null) continue;
+    // A viewer sweep or a remote upsert can retire an untracked file without
+    // going through onLocalChange. Retire its badge and lookup together.
+    const entries = (await this.adapter.list()).filter((entry) =>
+      this.classifyLocal(entry.path, entry.kind) === 'file' && this.index.byPath(entry.path) === null);
+    const stale = new Set([...this.unsyncableByPath.values()]
+      .filter((row) => row.reason === 'too-large' && !this.belowMount(row.path, row.nodeId)).map((row) => row.path));
+    if (stale.size) for (const entry of entries) stale.delete(entry.path);
+    if (stale.size) {
+      await this.store.mutate({ deleteUnsyncablePaths: [...stale] });
+      for (const path of stale) this.unsyncableByPath.delete(path);
+    }
+    for (const entry of entries) {
       // Deferred renames still own their destination, including folder descendants.
       if (pending.some((change) => nameKey(entry.path) === nameKey(change.path) ||
         nameKey(entry.path).startsWith(`${nameKey(change.path)}/`))) continue;
@@ -616,7 +626,7 @@ export class TreeSync {
       if (stats === null) return null;
       if (stats.size > this.maxFileBytes()) {
         const status: UnsyncableRecord = {
-          path, kind, reason: 'too-large',
+          path, kind, reason: 'too-large', disk: stats,
           nodeId: options?.nodeId ?? this.unsyncableByPath.get(path)?.nodeId ?? newId(),
         };
         await this.store.mutate({
@@ -956,6 +966,7 @@ export class TreeSync {
             retryCount: 0,
           }));
           await this.store.mutate({
+            admitNode: { nodeId: adopted.id, admission: operation.admission },
             putTreeNodes: [adopted], deleteNodeIds: [local.id],
             dequeueOpIds: [operation.op_id, ...dependent.map((candidate) => candidate.op_id)],
             enqueueOps: replacements,
@@ -1041,6 +1052,7 @@ export class TreeSync {
       ? [{ kind: 'upload', nodeId: node.id }]
       : createdHooks(local);
     await this.store.mutate({
+      admitNode: { nodeId: local.id, admission: operation.admission },
       putTreeNodes: [local],
       dequeueOpIds: [operation.op_id],
       deleteUnsyncablePaths: operation.originPath === undefined ? [] : [operation.originPath],
@@ -1131,6 +1143,7 @@ export class TreeSync {
       parent_id: serverFolder.id,
     }));
     await this.store.mutate({
+      admitNode: { nodeId: serverLocal.id, admission: operation.admission },
       putTreeNodes: [serverLocal, ...children],
       deleteNodeIds: [provisional.id],
       dequeueOpIds: [operation.op_id, ...replaced.map((candidate) => candidate.op_id)],
@@ -1927,6 +1940,9 @@ export class TreeSync {
         });
         if (hooks.length === 0) return;
         for (const hook of hooks) {
+          // A retiring runtime can still commit an admitted change. Leave
+          // its hooks for the next manager instead of acknowledging a no-op.
+          if (this.disposed) return;
           if (hook.kind === 'noteCreatedLocally') {
             await this.docs.noteCreatedLocally(hook.nodeId);
           } else if (hook.kind === 'noteChangedRemotely') {
@@ -1944,6 +1960,7 @@ export class TreeSync {
             this.removedHooks.add(hook.nodeId);
             await this.docs.noteRemoved(hook.nodeId);
           }
+          if (this.disposed) return;
           await this.store.mutate({ deletePendingHooks: [hook] });
         }
       }
