@@ -18,6 +18,8 @@ export interface AccountSyncEngine {
   updateRootFromAccount(root: RootInfo): Promise<void>;
   mountRoot(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
+  pendingPlacements(): ReadonlySet<string>;
+  deferPlacement(rootId: string): Promise<boolean>;
   moveRootLocally(rootId: string, to: string): Promise<boolean>;
   setAccountSyncError(error: string | null): void;
 }
@@ -127,6 +129,7 @@ export class AccountSync {
     let cursor = await this.registry.accountCursor();
     this.checkpoint(generation);
     while (true) {
+      const publishing = this.engine.pendingPlacements();
       const page = await this.api.getAccountFeed(cursor);
       this.checkpoint(generation);
       if (page.reset) {
@@ -135,7 +138,7 @@ export class AccountSync {
       }
       for (const event of page.events) {
         if (event.seq <= cursor) continue;
-        await this.apply(event, generation);
+        await this.apply(event, generation, publishing.has(event.rootId));
         this.checkpoint(generation);
       }
       if (page.cursor < cursor) throw new Error('Account feed cursor moved backwards');
@@ -154,7 +157,7 @@ export class AccountSync {
     this.feedVersion = version;
   }
 
-  private async apply(event: AccountFeedEvent, generation: number): Promise<void> {
+  private async apply(event: AccountFeedEvent, generation: number, publishing: boolean): Promise<void> {
     this.checkpoint(generation);
     const pending = this.coordinator.wait(event.rootId);
     if (pending) {
@@ -163,12 +166,12 @@ export class AccountSync {
     }
     if (this.coordinator.isDisposed) return;
     const stale = () => this.coordinator.changedSince(event.rootId, this.feedVersion);
-    if (!pending && !stale()) await this.applyEvent(event, generation, stale);
+    if (!pending && !stale()) await this.applyEvent(event, generation, stale, publishing);
     this.checkpoint(generation);
     if (pending || stale()) await this.reconcileSnapshot(generation, event.rootId);
   }
 
-  private async applyEvent(event: AccountFeedEvent, generation: number, stale: () => boolean): Promise<void> {
+  private async applyEvent(event: AccountFeedEvent, generation: number, stale: () => boolean, publishing: boolean): Promise<void> {
     if (event.kind === 'root.added') {
       if (event.root === null) return;
       if (event.root.parent !== null && this.engine.rootRecord(event.root.parent.rootId) !== null) {
@@ -199,15 +202,31 @@ export class AccountSync {
       await this.engine.stopRoot(event.rootId, 'removed');
       return;
     }
-    if (event.placement !== null) await this.applyPlacement(event.rootId, event.placement, generation);
+    if (event.placement !== null) await this.applyPlacement(event.rootId, event.placement, generation, publishing);
   }
 
-  private async applyPlacement(rootId: string, path: string, generation: number): Promise<void> {
-    // A nested grant can be standalone on a device that lacks its parent.
-    const local = this.engine.rootRecord(rootId);
-    if (!local || local.mount || local.pendingPlacement || local.path === path) return;
-    await this.engine.moveRootLocally(rootId, path);
-    this.checkpoint(generation);
+  private async applyPlacement(rootId: string, path: string | undefined, generation: number, pendingAtRead: boolean): Promise<void> {
+    for (;;) {
+      // A nested grant can be standalone on a device that lacks its parent.
+      const local = this.engine.rootRecord(rootId);
+      if (!local || local.mount || this.coordinator.isDisposed) return;
+      if (local.pendingPlacement) {
+        if (await this.engine.deferPlacement(rootId)) return;
+        // Completion won the placement queue. Discard the pre-completion sample.
+        this.checkpoint(generation);
+      } else if (!pendingAtRead) {
+        if (path === undefined || local.path === path) return;
+        await this.engine.moveRootLocally(rootId, path);
+        this.checkpoint(generation);
+        if (!this.engine.rootRecord(rootId)?.pendingPlacement) return;
+        continue;
+      }
+      const version = this.coordinator.version;
+      path = (await this.api.listPlacements()).find((row) => row.rootId === rootId)?.path;
+      this.checkpoint(generation);
+      if (this.coordinator.changedSince(rootId, version)) return;
+      pendingAtRead = false;
+    }
   }
 
   /** Both passes must use a listing taken after the last overlapping action.
@@ -223,18 +242,28 @@ export class AccountSync {
   }
 
   private async applySnapshot(generation: number, stale: () => boolean, only?: string): Promise<void> {
+    // Sample durable intents before asking the server. The PUT can settle while
+    // either listing or the subsequent account metadata update is outstanding.
+    const heldRoots = (await this.registry.roots()).filter((root) => only === undefined || root.rootId === only);
+    this.checkpoint(generation);
+    if (stale()) return;
+    for (const held of heldRoots) {
+      if (!held.pendingPlacement || held.mount) continue;
+      await this.engine.deferPlacement(held.rootId);
+      this.checkpoint(generation);
+      if (stale()) return;
+    }
+    // A reset still needs the other roots' paths. A targeted read can wait for settlement.
+    const deferListing = only !== undefined && heldRoots[0]?.pendingPlacement !== undefined;
     const [roots, placements] = await Promise.all([
       this.api.listRoots(),
-      this.api.listPlacements(),
+      deferListing ? [] : this.api.listPlacements(),
     ]);
     this.checkpoint(generation);
     if (stale()) return;
     const visible = new Map(roots.map((root) => [root.id, root]));
     const paths = new Map(placements.map(({ rootId, path }) => [rootId, path]));
-    const heldRoots = await this.registry.roots();
-    this.checkpoint(generation);
     for (const held of heldRoots) {
-      if (only !== undefined && held.rootId !== only) continue;
       const pending = this.coordinator.wait(held.rootId);
       if (pending !== null) {
         await pending;
@@ -251,9 +280,9 @@ export class AccountSync {
       this.checkpoint(generation);
       if (stale()) return;
       const path = paths.get(held.rootId);
-      // The listing predates publication even if the intent cleared during the role update.
-      if (!held.pendingPlacement && path !== undefined && path !== held.path) {
-        await this.applyPlacement(held.rootId, path, generation);
+      if (held.pendingPlacement && this.engine.rootRecord(held.rootId)?.pendingPlacement) continue;
+      if (held.pendingPlacement || path !== held.path) {
+        await this.applyPlacement(held.rootId, path, generation, held.pendingPlacement !== undefined);
       }
     }
     const autoAdd = await this.registry.autoAdd();

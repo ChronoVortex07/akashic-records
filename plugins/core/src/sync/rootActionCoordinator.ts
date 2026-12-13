@@ -27,6 +27,11 @@ export class RootActionCoordinator {
     return (this.lastChange.get(rootId) ?? 0) > version;
   }
 
+  /** Invalidate account pages and snapshots that straddle a placement publication. */
+  placementSettled(rootId: string): void {
+    this.lastChange.set(rootId, ++this.revision);
+  }
+
   claim(rootId: string): RootActionClaim {
     if (this.disposed) throw new Error('Root action coordinator is disposed');
     if (this.claims.get(rootId)?.result === null) throw new Error(`Root action is already pending: ${rootId}`);

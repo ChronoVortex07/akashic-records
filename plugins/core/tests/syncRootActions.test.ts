@@ -689,6 +689,7 @@ describe('RootActions', () => {
       return { vault: { id: OTHER, name: root.name, role: root.role, ownerName: root.ownerName } };
     });
     const account = new AccountSync({ ...f.engine, updateRootFromAccount: vi.fn(), mountRoot: vi.fn(),
+      pendingPlacements: () => new Set(), deferPlacement: vi.fn(),
       moveRootLocally: vi.fn(), setAccountSyncError: vi.fn() }, f.registry, {
       ...f.api, getAccountFeed: async (after) => ({ cursor: 1, reset: reset && after === 0, events: !reset && after === 0 ? [{
         seq: 1, kind: 'root.added', rootId: OTHER, root, placement: null,
@@ -1514,6 +1515,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
       await registry.putRoot({ ...root, path, pendingPlacement });
       return pendingPlacement;
     }),
+    finishPlacementRefresh: vi.fn(),
     completePlacement: vi.fn(async (rootId: string, intentId: string) => {
       const root = (await registry.roots()).find((candidate) => candidate.rootId === rootId);
       if (root?.pendingPlacement?.intentId !== intentId) return;

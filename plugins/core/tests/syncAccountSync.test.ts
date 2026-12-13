@@ -80,6 +80,48 @@ describe('AccountSync', () => {
     expect(await f.registry.accountCursor()).toBe(1);
   });
 
+  it('publication completes while an ordinary placement page is outstanding', async () => {
+    const local = record(root('Shared', FIRST, 'editor'), 'C');
+    const f = setup([{ ...local, pendingPlacement: { intentId: '4'.repeat(32), path: 'C' } }], []);
+    f.api.getAccountFeed.mockImplementationOnce(async () => {
+      const event = { seq: 1, kind: 'placement.changed' as const, rootId: FIRST, root: null, placement: 'A' };
+      await f.registry.putRoot(local);
+      return { cursor: 1, reset: false, events: [event] };
+    });
+    f.api.listPlacements.mockResolvedValue([{ rootId: FIRST, path: 'D' }]);
+    await f.sync.catchUp();
+    expect(f.engine.moveRootLocally).toHaveBeenCalledExactlyOnceWith(FIRST, 'D');
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
+  it.each(['targeted', 'reset'])('publication completes while listRoots is outstanding (%s)', async (kind) => {
+    const coordinator = new RootActionCoordinator();
+    const shared = root('Shared', FIRST, 'editor');
+    const local = record(shared, 'C');
+    const f = setup([{ ...local, pendingPlacement: { intentId: '4'.repeat(32), path: 'C' } }],
+      kind === 'targeted' ? [{ seq: 1, kind: 'root.updated', rootId: FIRST, root: shared, placement: null }] : [],
+      [], undefined, coordinator);
+    if (kind === 'targeted') coordinator.claim(FIRST).complete();
+    else f.api.getAccountFeed.mockResolvedValueOnce({ cursor: 1, reset: true, events: [] });
+    const listing = deferred<void>(), release = deferred<void>();
+    let serverPath = 'A';
+    f.api.listPlacements.mockImplementation(async () => [{ rootId: FIRST, path: serverPath }]);
+    f.api.listRoots.mockImplementation(async () => {
+      listing.resolve();
+      await release.promise;
+      return [shared];
+    });
+    const catchingUp = f.sync.catchUp();
+    await listing.promise;
+    serverPath = 'C';
+    await f.registry.putRoot(local);
+    release.resolve();
+    await catchingUp;
+    expect(f.engine.moveRootLocally).not.toHaveBeenCalled();
+    expect(f.api.listPlacements).toHaveLastResolvedWith([{ rootId: FIRST, path: 'C' }]);
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
   it('keeps the cursor until a placement refresh succeeds after the claim is gone', async () => {
     const coordinator = new RootActionCoordinator();
     const shared = root('Shared', FIRST, 'editor');
@@ -554,6 +596,8 @@ function setup(
     updateRootFromAccount: vi.fn(async () => undefined),
     mountRoot: vi.fn(async () => undefined),
     stopRoot: vi.fn(async () => undefined),
+    pendingPlacements: () => new Set(records.filter((r) => r.pendingPlacement).map((r) => r.rootId)),
+    deferPlacement: vi.fn(async () => true),
     moveRootLocally: vi.fn(async () => true),
     setAccountSyncError: vi.fn((error: string | null) => { accountError = error; }),
   };

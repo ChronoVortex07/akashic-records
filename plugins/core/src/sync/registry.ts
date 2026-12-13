@@ -100,6 +100,8 @@ export interface PendingPlacement {
   intentId: string;
   path: string;
   name?: string;
+  /** Pending account reconciliation. A settled publication retries only the server read. */
+  reconcile?: 'deferred' | 'published' | 'failed';
 }
 
 export interface PendingLocalItem {
@@ -742,6 +744,8 @@ class IndexedDbRegistry implements Registry {
       const path = rebase(record.path);
       if (path === record.path) return [record.rootId, record] as const;
       const pendingPlacement = { ...record.pendingPlacement, intentId: newId(), path };
+      // The ancestor move creates a new publication, even during a previous refresh.
+      if (pendingPlacement.reconcile) pendingPlacement.reconcile = 'deferred';
       return [record.rootId, { ...record, path, pendingPlacement }] as const;
     }));
     if (new Set([...after.values()].map(({ path }) => pathKey(path))).size !== after.size) {
@@ -1285,6 +1289,8 @@ function isLocalItemRecord(value: unknown): value is LocalItemRecord {
 
 function isPendingPlacement(value: unknown): value is PendingPlacement {
   return isObject(value) && isId(value.intentId) && typeof value.path === 'string' &&
+    (value.reconcile === undefined || value.reconcile === 'deferred' ||
+      value.reconcile === 'published' || value.reconcile === 'failed') &&
     (value.name === undefined || typeof value.name === 'string');
 }
 

@@ -1875,6 +1875,7 @@ export class SyncEngine {
       const record = this.records.get(rootId);
       if (record === undefined) throw new Error('Root is not held on this device');
       const pendingPlacement: PendingPlacement = { intentId: newId(), path: to,
+        ...(record.pendingPlacement?.reconcile && { reconcile: 'deferred' }),
         ...(name === undefined ? {} : { name }) };
       await this.updateRootRecord({ ...record, path: to,
         ...(name === undefined ? {} : { name }), pendingPlacement });
@@ -1882,11 +1883,63 @@ export class SyncEngine {
     });
   }
 
-  completePlacement(rootId: string, intentId: string): Promise<void> {
+  pendingPlacements(): ReadonlySet<string> {
+    const ids = new Set<string>();
+    for (const record of this.records.values()) if (record.pendingPlacement) ids.add(record.rootId);
+    return ids;
+  }
+
+  /** Save the refresh obligation before the account cursor can pass the event. */
+  deferPlacement(rootId: string): Promise<boolean> {
+    return this.queuePlacement(async () => {
+      const record = this.records.get(rootId);
+      const pending = record?.pendingPlacement;
+      if (!record || !pending) return false;
+      if (pending.reconcile !== 'deferred') {
+        // A second event during the GET invalidates that response, never restarts the PUT.
+        const pendingPlacement: PendingPlacement = pending.reconcile
+          ? { ...pending, intentId: newId() } : { ...pending, reconcile: 'deferred' };
+        await this.updateRootRecord({ ...record, pendingPlacement });
+      }
+      return true;
+    });
+  }
+
+  completePlacement(rootId: string, intentId: string, failed = false): Promise<void> {
     return this.queuePlacement(async () => {
       const record = this.records.get(rootId);
       if (record === undefined || record.pendingPlacement?.intentId !== intentId) return;
-      const updated = { ...record };
+      // A lost reply may precede the account page that reports a competing move.
+      // Resolve it by reading before any retry can overwrite that move.
+      if (failed || record.pendingPlacement.reconcile === 'deferred') {
+        await this.updateRootRecord({ ...record,
+          pendingPlacement: { ...record.pendingPlacement, reconcile: failed ? 'failed' : 'published' } });
+      } else {
+        const updated = { ...record };
+        delete updated.pendingPlacement;
+        await this.updateRootRecord(updated);
+      }
+    });
+  }
+
+  finishPlacementRefresh(rootId: string, intentId: string, path: string | undefined): Promise<void> {
+    return this.queuePlacement(async () => {
+      const record = this.records.get(rootId);
+      const pending = record?.pendingPlacement;
+      if (!record || pending?.intentId !== intentId || !pending.reconcile || pending.reconcile === 'deferred') return;
+      if (pending.reconcile === 'failed' && (path === undefined || path === record.path && pending.name !== undefined)) {
+        // No competing placement resolved the failed write or its accompanying owner rename.
+        const retry = { ...pending };
+        delete retry.reconcile;
+        await this.updateRootRecord({ ...record, pendingPlacement: retry });
+        return;
+      }
+      if (!record.mount && path !== undefined && path !== record.path) {
+        await this.moveRootLocallyNow(rootId, path);
+      }
+      const current = this.records.get(rootId);
+      if (current?.pendingPlacement?.intentId !== intentId) return;
+      const updated = { ...current };
       delete updated.pendingPlacement;
       await this.updateRootRecord(updated);
     });

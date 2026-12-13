@@ -49,7 +49,8 @@ export interface RootActionEngine extends CompanionEngine {
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
   stagePlacement(rootId: string, to: string, name?: string): Promise<PendingPlacement>;
-  completePlacement(rootId: string, intentId: string): Promise<void>;
+  completePlacement(rootId: string, intentId: string, failed?: boolean): Promise<void>;
+  finishPlacementRefresh(rootId: string, intentId: string, path: string | undefined): Promise<void>;
 }
 
 export interface RootActionsApi {
@@ -967,25 +968,54 @@ export class RootActions {
   }
 
   private async syncPlacement(rootId: string, job: PlacementSyncJob): Promise<void> {
+    let failure: { intentId: string; error: unknown } | undefined;
     try {
       while (job.dirty) {
         job.dirty = false;
         const pending = (await this.registry.roots()).find((root) => root.rootId === rootId)?.pendingPlacement;
+        this.checkActive();
         if (pending === undefined || this.engine.rootRecord(rootId) === null) continue;
+        const refresh = pending.reconcile === 'published' || pending.reconcile === 'failed';
+        // The read found no placement. Leave this write for the usual retry timer.
+        if (!refresh && failure?.intentId === pending.intentId && !job.dirty) throw failure.error;
         try {
-          await this.api.putPlacement(rootId, pending.path);
-          if (pending.name !== undefined) await this.api.renameRoot(rootId, pending.name);
-          await this.engine.completePlacement(rootId, pending.intentId);
+          if (refresh) {
+            const placement = (await this.api.listPlacements()).find((row) => row.rootId === rootId);
+            this.checkActive();
+            await this.engine.finishPlacementRefresh(rootId, pending.intentId, placement?.path);
+          } else {
+            failure = undefined;
+            await this.publishPlacement(rootId, pending);
+          }
         } catch (error) {
+          this.checkActive();
           const current = (await this.registry.roots()).find((root) => root.rootId === rootId)?.pendingPlacement;
-          if (current?.intentId === pending.intentId && !job.dirty) throw error;
+          if (current?.intentId === pending.intentId && !job.dirty) {
+            if (refresh || current.reconcile !== 'failed') throw error;
+            // A lost reply still needs the deferred GET before reporting the failure.
+            failure = { intentId: pending.intentId, error };
+          }
         }
         // Completion only clears the sent ID; drain any newer durable intent, even after a failure.
         job.dirty = true;
       }
+      if (failure) throw failure.error;
     } finally {
       // Remove the job before yielding so a newly staged move cannot join a finished drain.
       this.placementJobs.delete(rootId);
+    }
+  }
+
+  private async publishPlacement(rootId: string, pending: PendingPlacement): Promise<void> {
+    let published = false;
+    try {
+      await this.api.putPlacement(rootId, pending.path);
+      if (pending.name !== undefined) await this.api.renameRoot(rootId, pending.name);
+      published = true;
+    } finally {
+      this.coordinator.placementSettled(rootId);
+      if (published) await this.engine.completePlacement(rootId, pending.intentId);
+      else await this.engine.completePlacement(rootId, pending.intentId, true);
     }
   }
 

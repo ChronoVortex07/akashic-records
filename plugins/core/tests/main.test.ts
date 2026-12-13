@@ -693,6 +693,7 @@ describe('plugin account wiring', () => {
       updatePlacement: vi.fn(),
       stagePlacement: vi.fn(),
       completePlacement: vi.fn(),
+      finishPlacementRefresh: vi.fn(),
     };
     const actions = new RootActions({
       engine,
@@ -2541,6 +2542,8 @@ describe('plugin account wiring', () => {
       updateRootFromAccount: async () => undefined,
       mountRoot: async () => undefined,
       stopRoot: async () => undefined,
+      pendingPlacements: () => new Set(),
+      deferPlacement: async () => false,
       moveRootLocally: async () => true,
       setAccountSyncError: () => undefined,
     };

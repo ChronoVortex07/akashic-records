@@ -25,7 +25,7 @@ import { migrateLegacyBinding, openRegistry, type CleanupIntent, type Registry, 
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions } from '../src/sync/rootActions';
 import { RootRuntime } from '../src/sync/rootRuntime';
-import type { RootInfo } from '../src/sync/rootsContract';
+import type { Placement, RootInfo } from '../src/sync/rootsContract';
 import { openLocalStore, type Binding, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
 import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -5929,6 +5929,146 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('C/A/Note.md')).toBe('alpha');
   });
 
+  it.each(['acknowledged', 'lost reply', 'targeted refresh'] as const)(
+    'a remote move arriving before local placement settles wins after publication (%s)', async (outcome) => {
+      const f = await twoRootFixture({ roleA: 'editor' });
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      const { actions, api, coordinator } = actionFixture(f, async () => null);
+      f.engine.setRootActions(actions);
+      const accepted = deferred<void>(), reply = deferred<void>();
+      api.putPlacement.mockImplementationOnce(async () => {
+        accepted.resolve();
+        await reply.promise;
+        if (outcome === 'lost reply') throw new Error('lost reply');
+      });
+      let remote = 'D';
+      const listPlacements = api.listPlacements.mockImplementation(async () => [{ rootId: ROOT_A, path: remote }]);
+      const account = new AccountSync(f.engine, f.registry, {
+        listRoots: api.listRoots, listPlacements,
+        getAccountFeed: async (after) => ({ cursor: 1, reset: false, events: after ? [] : [
+          { seq: 1, kind: 'placement.changed', rootId: ROOT_A, root: null, placement: 'D' },
+        ] }),
+      }, { onAccount: () => () => undefined }, coordinator);
+      await f.vault.rename('A', 'C');
+      const publishing = actions.placementMoved(ROOT_A, 'C');
+      await accepted.promise;
+      if (outcome === 'targeted refresh') coordinator.claim(ROOT_A).complete();
+      try {
+        await account.catchUp();
+        expect(await f.registry.accountCursor()).toBe(1);
+        expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement?.path).toBe('C');
+        expect(await f.vault.readText('C/Note.md')).toBe('alpha');
+        // A deferred event must trigger a fresh read, even if its payload has since gone stale.
+        if (outcome === 'targeted refresh') remote = 'E';
+        expect(listPlacements).not.toHaveBeenCalled();
+      } finally { reply.resolve(); }
+      if (outcome === 'lost reply') await expect(publishing).rejects.toThrow('lost reply');
+      else await publishing;
+      expect(f.engine.rootRecord(ROOT_A)?.path).toBe(remote);
+      expect(listPlacements).toHaveBeenCalledOnce();
+      expect(await f.vault.readText(`${remote}/Note.md`)).toBe('alpha');
+      expect(await f.vault.pathExists('C')).toBe(false);
+      expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+      await actions.retryPending();
+      expect(api.putPlacement).toHaveBeenCalledExactlyOnceWith(ROOT_A, 'C');
+    },
+  );
+
+  it.each(['restart', 'new local move', 'new remote move'])(
+    'a deferred placement read never replays a settled PUT after %s', async (duringRead) => {
+      const f = await twoRootFixture({ roleA: 'editor' });
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      const { actions, api } = actionFixture(f, async () => null);
+      const reading = deferred<void>(), listing = deferred<Placement[]>();
+      api.putPlacement.mockImplementationOnce(async () => { await f.engine.deferPlacement(ROOT_A); });
+      api.listPlacements.mockImplementationOnce(() => { reading.resolve(); return listing.promise; })
+        .mockResolvedValue([{ rootId: ROOT_A, path: 'E' }]);
+      await f.vault.rename('A', 'C');
+      const publishing = actions.placementMoved(ROOT_A, 'C');
+      await reading.promise;
+      if (duringRead === 'new local move') {
+        await f.vault.rename('C', 'E');
+        const newer = actions.placementMoved(ROOT_A, 'E');
+        await vi.waitFor(() => expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement?.path).toBe('E'));
+        listing.reject(new Error('stale failure'));
+        await Promise.all([publishing, newer]);
+        expect(api.putPlacement.mock.calls).toEqual([[ROOT_A, 'C'], [ROOT_A, 'E']]);
+      } else if (duringRead === 'new remote move') {
+        await f.engine.deferPlacement(ROOT_A);
+        const rename = vi.spyOn(f.vault, 'rename');
+        listing.resolve([{ rootId: ROOT_A, path: 'D' }]);
+        await publishing;
+        expect(rename).toHaveBeenCalledExactlyOnceWith('C', 'E');
+      } else {
+        listing.reject(new Error('offline'));
+        await expect(publishing).rejects.toThrow('offline');
+        actions.stop();
+        await f.engine.stop();
+        const next = engineFixture({ idb: f.idb, registry: f.registry, vault: f.vault, api: f.api });
+        await next.engine.startAll(); await next.engine.rootsSettled();
+        await actionFixture(next, async () => null, api).actions.retryPending();
+      }
+      if (duringRead !== 'new local move') expect(api.putPlacement).toHaveBeenCalledExactlyOnceWith(ROOT_A, 'C');
+      expect(await f.vault.readText('E/Note.md')).toBe('alpha');
+      expect((await f.registry.roots()).find(({ rootId }) => rootId === ROOT_A)?.pendingPlacement).toBeUndefined();
+    },
+  );
+
+  it.each(['listRoots', 'getAccountFeed'])('a failed publication settles during %s without losing a remote move', async (read) => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions, api, coordinator } = actionFixture(f, async () => null);
+    const started = deferred<void>(), reply = deferred<void>();
+    api.putPlacement.mockImplementationOnce(async () => { started.resolve(); await reply.promise; });
+    const listing = deferred<void>(), release = deferred<void>();
+    const pause = async () => {
+      listing.resolve();
+      await release.promise;
+    };
+    if (read === 'listRoots') api.listRoots.mockImplementationOnce(async () => { await pause(); return f.visibleRoots; });
+    api.listPlacements.mockResolvedValue([{ rootId: ROOT_A, path: 'D' }]);
+    const account = new AccountSync(f.engine, f.registry, {
+      listRoots: api.listRoots, listPlacements: api.listPlacements,
+      getAccountFeed: async (after) => {
+        if (read === 'getAccountFeed' && !after) await pause();
+        return { cursor: 1, reset: false, events: after ? [] : [
+          { seq: 1, kind: 'placement.changed', rootId: ROOT_A, root: null, placement: 'D' },
+        ] };
+      },
+    }, { onAccount: () => () => undefined }, coordinator);
+    await f.vault.rename('A', 'C');
+    const moving = actions.placementMoved(ROOT_A, 'C');
+    await started.promise;
+    if (read === 'listRoots') coordinator.claim(ROOT_A).complete();
+    const catchingUp = account.catchUp();
+    await listing.promise;
+    reply.reject(new Error('offline'));
+    await expect(moving).rejects.toThrow('offline');
+    release.resolve();
+    await catchingUp;
+    expect(f.engine.rootRecord(ROOT_A)?.path).toBe('D');
+    expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+    expect(await f.vault.readText('D/Note.md')).toBe('alpha');
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
+  it('a deferred read with no server placement keeps a failed local publication retryable', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions, api } = actionFixture(f, async () => null);
+    api.putPlacement.mockImplementationOnce(async () => {
+      await f.engine.deferPlacement(ROOT_A);
+      throw new Error('offline');
+    });
+    await f.vault.rename('A', 'C');
+    await expect(actions.placementMoved(ROOT_A, 'C')).rejects.toThrow('offline');
+    expect(api.listPlacements).toHaveBeenCalledOnce();
+    expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement?.path).toBe('C');
+    await actions.retryPending();
+    expect(api.putPlacement.mock.calls).toEqual([[ROOT_A, 'C'], [ROOT_A, 'C']]);
+    expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+  });
+
   it('failed remote placement keeps routing at the moved path and retries across restart', async () => {
     const fixture = await twoRootFixture();
     await fixture.engine.startAll();
@@ -6597,14 +6737,15 @@ function actionFixture(
   existingApi?: ReturnType<typeof actionApiFixture>,
 ) {
   const api = existingApi ?? actionApiFixture(fixture.api);
+  const coordinator = new RootActionCoordinator();
   const actions = new RootActions({
     engine: fixture.engine, registry: fixture.registry, api,
     prompt: async (request) => request.onProgress
       ? new Promise((resolve) => request.signal!.addEventListener('abort', () => resolve(null)))
       : prompt(request),
-    coordinator: new RootActionCoordinator(),
+    coordinator,
   });
-  return { actions, api };
+  return { actions, api, coordinator };
 }
 
 function actionApiFixture(engineApi: SyncEngineApi) {
@@ -6622,7 +6763,7 @@ function actionApiFixture(engineApi: SyncEngineApi) {
     acceptInvitation: vi.fn(),
     myInvitations: vi.fn(async () => ({ invitations: [] })),
     listRoots: vi.fn(() => engineApi.listRoots?.() ?? Promise.resolve([])),
-    listPlacements: vi.fn(async () => []), splitRoot: vi.fn(), invite: vi.fn(), grantCompanions: vi.fn(),
+    listPlacements: vi.fn(async (): Promise<Placement[]> => []), splitRoot: vi.fn(), invite: vi.fn(), grantCompanions: vi.fn(),
   };
 }
 
