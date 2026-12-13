@@ -291,6 +291,9 @@ renewal immediately re-check Python's authoritative policy, so an upgrade can re
 close with 4401 on a shared binding goes through the binding's access monitor before session sign-out is considered;
 owned bindings retain the existing sign-out behaviour.
 
+**Historical policy.** [ADR-020](#adr-020) supersedes the following rescue, preservation and recipient trash
+rules. The at-most-once notice boundary still applies.
+
 Viewer protection is one policy across every disk-to-Yjs path, including vault events, startup reconciliation,
 creation replay and atomic write-back races. A viewer's local changes never enter Yjs or upload. They are moved to a
 binding-specific, local-only `Unsynced changes` folder and the synced version is restored. Nothing under that folder
@@ -304,6 +307,9 @@ state remains visible. Removal or leave trashes synced local files, retains resc
 already present on another person's device cannot be recalled.
 
 ## ADR-018 — Milestone 3R-1 Akashic folders (2026-12-09)
+
+[ADR-020](#adr-020) changes shared Stop syncing, recipient cleanup and refused writes in the folder design.
+Owner Stop, Make local and 30-day owner restore retain their separate meanings.
 
 An Obsidian vault can now hold many independently synchronized roots instead of being one server container. The
 server deliberately keeps the `vaults` table and internal `vault_id` names, while every new public surface says
@@ -357,6 +363,9 @@ user-facing copy to be shortened.
 
 
 ## ADR-019 — Milestone 3R-2a sharing part of a folder (2026-12-10)
+
+[ADR-020](#adr-020) supersedes the failed-relocation rule, rescue references, first-lead and already-held
+rules for companion coverage, and the bundle limit below. The split and mounting model still applies.
 
 Owner ruling S1 splits 3R-2 into two betas. 3R-2a, recorded here, lets the owner share a sub-folder, a single file or
 a note with its embedded files. 3R-2b (move prompts, out-to-local as its own root, cross-root moves with history,
@@ -461,3 +470,159 @@ Decline, with an `{n} new` badge, and as a phone card under 600 px. Inherited Pe
 Builder's calls C1–C11 (mounts, split on first grant, inherited people, no join, embeds, deleting over mounts,
 revision, busy, live documents, mounted vs standalone, depth) are as above and in the plan header
 (`docs/superpowers/plans/2026-12-10-3r2a-share-part-of-a-folder.md`).
+
+<a id="adr-020"></a>
+
+## ADR-020 — Per-file sync status and no-trace access loss (2026-12-13)
+
+**Decision.** Access controls outweigh saving files. Discard writes refused for lack of access. Keep retryable
+work in place while the device has access. The server enforces permissions. Local cleanup cannot recall exports,
+backups, another app's copies or a user's own trash. The plugin never searches or purges Obsidian's trash.
+
+This [approved design](superpowers/specs/2026-12-13-no-trace-access-design.md) replaces ADR-017's rescue rule,
+the [folder design](superpowers/specs/2026-12-07-akashic-folders-design.md) §5.2 for shared Stop, §5.3 for
+access loss and §5.5 for notices, and the parts of ADR-018/019 marked above. The owner raised the bundle
+guard to **900,000 B** on 2026-12-13 (`7f4b2c6`). A bundle at the limit fails.
+
+### What counts as unsent
+
+The explorer and note or attachment header show one status per file. The panel's Transfers pane shows
+**N not uploaded** for each positive root count. Folders have no aggregate badge.
+
+| Status | Evidence and action |
+|---|---|
+| Synced | Current content acknowledged and no outstanding change. No badge. |
+| Not uploaded | A pending local note generation, unconsumed disk edit or queued work, including create, rename, move or delete. Show `cloud-upload` and retry automatically. |
+| Uploading / Downloading / Arriving | Keep the existing progress indicators. Only outgoing work counts toward discard. |
+| Waiting for storage | Quota has parked the upload. Retry when storage permits. |
+| Too large to sync / Not synced / Not downloaded | Keep the specific badge. Too-large local content is unsent. A placeholder or a badge alone proves no refusal. |
+| Needs attention | A file check or document operation failed. Show the error on that file. |
+
+An editor update or disk ingestion gets a fresh generation. Its Yjs update and generation commit together in
+IndexedDB before submission. The disk baseline records text already ingested and can advance independently.
+Received updates never generate local work. Only the current provider's relay acknowledgement after an outstanding
+submission can clear the matching generation. Initial sync, an empty persistence queue and a late acknowledgement
+of A cannot clear B. The generation follows a note through adoption. Closed notes replay with bounded concurrency.
+
+Y3 still applies. A hash in `fileBehind` identifies the lagging file or an older autosave. Ignore that read,
+clear the marker on catch-up and ingest genuinely different text. Old logs mix local and received updates.
+On upgrade use a real disk difference against synced text, excluding Y3, and persist pending work before advancing
+a matching local baseline. Normal online exchange resends missing updates. The count before first reconnect is
+best-effort. A nonempty log alone never counts.
+
+Count a file once across its current identity, operations, hooks, transfers and disk state. Deduplicate overlapping
+placements by physical path. Compare stable bytes with current server, upload and download evidence, including an
+interrupted download. A changed mtime alone proves nothing. Isolate uncertain reads as blocked work with an error.
+The root count covers **Not uploaded** only. Discard also counts uploads, quota, oversized and unresolved files.
+An already undone refusal requires Leave consent but adds no discarded file. Folder and mount operations can delay
+Leave without adding a file.
+
+### Role changes and loss
+
+A viewer gets the shared version back. Undo moves and deletes, remove creations permanently and restore modified
+content. Throttle attempt notices to one per 10 seconds. On downgrade freeze writes, persist the count, discard
+refused work including oversized files and restore from the server. Append the discard suffix below to
+`{item} is now view-only for you`.
+Stamp admitted work with its role epoch, including deferred operations and adoption. Reconcile viewer-era changes
+before writable handover, preserving newly admitted editor work across reset retries. Protect both endpoints before
+a conflict rename. Offline, quota, rate limits and server failures trigger retry. A device offline through a
+downgrade and upgrade can know only the role at upload. There is no server role history.
+
+1. Confirm loss by authenticated listing before reconnecting producers or sending pending writes. A network error
+   or expired session proves no loss. Invalidate stale passes, queued frames and providers on a kick. Close an
+   emptied document socket immediately and keep unrelated sessions alive.
+2. Choose the reason before freezing editors, transfers, retries and events. Drain admitted work and count the
+   missing group. Journal the original placements, reason, lead, count and progress in the account registry
+   before any destructive step. Resume interrupted intents even when a root store has gone.
+3. Protect all held roots by path containment, including independent placements, regrants, provisional roots
+   and pending moves. Sweep **bottom-up in place**. First clear lost descendants inside survivors at their
+   original locations, recursively protecting any deeper survivors. Then move survivors clear or restore a
+   missing top from tracked state. Rename, verify and publish under one placement lock. Rename evidence is
+   never reusable after interruption. Never sweep a relocated path on the strength of an earlier move.
+   A failed or ambiguous move protects both paths and their ancestors and keeps cleanup pending for retry.
+4. Permanently delete the **whole verified lost placement**, top included, even hidden, unindexed, local-only,
+   newly added or oversized occupants. Recheck current identity and protected boundaries for each exact,
+   non-recursive operation. For a missing or inconsistent record or vault top, report a host error and limit
+   removal to provable tracked entries and plugin-created directories. Retain reservations without proof of absence.
+5. Prune only physically empty parents with current plugin-creation evidence, including group folders and
+   `Shared with me/`. Checkpoint the completed sweep before clearing local storage, caches and placement records
+   so restart cannot sweep a replacement. Persist the notice claim before display.
+   A crash in between can suppress the notice. The lead covers lost companions in one notice,
+   `{owner} stopped sharing {item} with you` or `You left {item}`. Append ` · {n} unsent changes discarded`
+   only for n > 0.
+
+Removal, ancestor loss, owner trash and Leave use this recipient policy. A mounted subtree deleted while the
+parent remains visible is a silent remote delete. Individual remote deletes are permanent for non-owners too.
+For an owner, send remote deletions and a root trashed elsewhere to Obsidian trash with the newest available
+local content, including editor snapshots. Server trash allows owner restore for 30 days. Check identity before
+preparation, accept a racing transfer only with matching write evidence and arm the removal marker immediately
+before the verified call. Keep a changed or uncertain occupant protected.
+
+**Stop syncing** acts on this vault alone. Shared Stop runs the same silent cleanup without requiring revocation,
+protects all other held roots and leaves membership intact. **Add to this vault** brings it back. Owner Stop
+keeps local files. Upgrade retires rescue metadata, markers as ownership proof and the F2 empty-vault exception.
+Existing `Unsynced changes/` folders stay ordinary local folders with occupied legacy paths protected from
+automatic adoption. A later verified whole-placement removal includes any such folder inside it.
+
+### Companion membership and Leave
+
+Schema 10 records `companion_coverage(lead_share_id, companion_share_id)` for the recipient, including a second
+selection of an already-held direct share. Merge edges onto surviving memberships at acceptance. A separately
+accepted grant is independent. Invitation `group_id` still groups answers. Only explicit edges determine the
+cascade. Backfill provable grouped relationships only. Protect legacy grants whose `grant_origin` is null.
+The first lead in `companions` cannot reconstruct a missing second association or transfer coverage to a regrant.
+
+On removal or Leave, follow the ending membership's edges transitively to companion-origin grants. Retain those
+reachable from another active and visible grant with independent or unknown origin. Cycles cannot support themselves.
+End unsupported direct rows even where a folder supplies inherited access. The inherited role lasts exactly as
+long as that grant. Commit the cascade, one audit per changed row, effective access events and kicks together,
+then publish. Revision 7 projects a supporting lead along a reachable path without changing the public shape.
+
+Deleting a standalone shared top or choosing Leave asks **Leave ‘{item}’?** with **Leave** and **Move back**.
+Offline only **Move back** is available. Restore a missing retained top. Wait for the lead, nested placements
+and affected companions wherever placed, following supporting leads transitively. Uncertain support cannot
+certify readiness. Show **Uploading {n} changes…**, retry runnable work and proceed automatically once drained.
+Blocked work needs explicit **Leave anyway** or **Move back**. Persist the pending decision and revalidate
+readiness with a fresh authenticated listing immediately before handing the request to HTTP. This is the
+consent boundary. A later external edit, including during token refresh or a 401 retry, can be discarded.
+HTTP completion, early kick and restart share one engine path. Resolve pending leads first and protect regrants.
+Defer placement reconciliation during local publication and fetch fresh server state afterwards.
+
+A relay acknowledgement is the normal synced boundary. `POST /v2/vaults/{vault_id}/leave` adds a private
+authenticated flush before the membership transaction. Within one three-second budget, Python snapshots ending
+shares, roots and live note ids, releases the reader and asks the relay to store loaded dirty documents,
+including nested notes. Skip cold notes.
+For more than 1,024 ids, send preliminary batches of up to 1,024. The final request covers every id together.
+An empty scope needs no relay call. Compare Yjs snapshots including deletions across in-flight
+stores. Recheck scope and membership identities under the writer lock. A failed store, timeout or changed scope
+prevents this Leave from ending membership. On 503 `sync_unavailable`, offer **Retry** or **Move back**.
+Owner or manager removal proceeds without a Leave flush. See the [API contract](api-contract.md).
+
+There is no per-edit durable receipt. A relay crash after acknowledgement and before storage can lose an edit
+if the note is never reopened. Leave applies to the account. Other offline devices discard outstanding work
+on confirmed loss. Deleting the top yourself may already have created a copy per Obsidian's **Deleted files** setting.
+
+### Known limits
+
+- A historical second selection may be unknowable. An inherited-only selection has no direct edge. Losing that
+  folder and then the note that supplied a direct image can remove the image despite another note's selection.
+- Task 6b was reverted. DocManager persistence hardening is deferred. Failed initial receipts followed by rename,
+  failed ingestion baselines or restart after a failed merged write-back receipt can duplicate text. A reset during
+  acknowledgement can leave a closed file stale. Typing in an empty placeholder after a failed initial download
+  write and restarting can delete remote text.
+- Failed enqueue, offline path reuse and case-only rename chains can undercount. A failed removal retry after
+  recreation with a stale index can lose the original echo receipt and route a delayed echo as a user delete.
+  A recreated empty parent with identical creation time can be pruned.
+- Interrupted survivor moves or missing-top recovery can leave protected paths pending indefinitely. A recreated
+  nested loss can travel with a survivor. A superseded startup refusal can stall a root until restart.
+- Viewer replacements can publish after an identical-size/mtime oversized replacement and limit increase, or
+  after a crash between a conflict rename and its checkpoint followed by external replacement. Recreating the
+  source too can stall upgrade. An old pre-rename preservation journal can block an attachment and reset.
+- Owner trash can capture the frozen edit before a later revert. Byte-budget contention can stall restricted owner
+  cleanup or skip a missing-registration check. A download crossing initial lookup can leave shared bytes.
+  An unindexed replacement during checkpointing can be deleted if stat fails through verification and recovery.
+- After an ancestor stat failure, a synthesized mount deletion can bypass the recreated-path check, a child
+  deletion can cancel unrelated Move back recovery, or a recreated folder can suppress valid descendant deletes.
+- A same-size, same-mtime replacement of an untracked quota blocker without a callback can reuse discard consent.
+  A crash before recording placement acknowledgement can republish an older path. A concurrent remote move can
+  drop a combined owner rename.

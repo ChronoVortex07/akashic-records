@@ -606,11 +606,108 @@ owner-gated step in section C.
    `WWW-Authenticate: Bearer` through the public API path, and `/v2/capabilities` must advertise revision 7. Then
    run the §13 deployment checks before publishing `0.7.0-beta.1`.
 
+   **No-trace access schema-10 roll (owner approval required; preparation only)**
+
+   This sequence replaces step 5 for the schema 9 → 10 transition. Keep client traffic quiescent through the
+   stopped proof. Allow only controlled verification until the paired services pass. No public ingress change
+   or plugin distribution is part of this procedure.
+
+   1. **Identify both pairs.** Record the running `knowledge-api` and `sync-server` image ids and tags,
+      the last backup location in the private operations record and the approved reviewed SHA. Build and
+      scan `knowledge-api:$SHA` and `akashic-sync:$SHA` as in step 5. Leave the running tags alone.
+   2. **Take the §F stopped backup.** Use the schema-8 backup block above with a fresh
+      `ARCHIVE=/srv/dev/archives/akashic-records-pre-no-trace-$ROLL_DATE` and
+      `BACKUP_NAME=akashic-pre-no-trace-$ROLL_DATE.db`. Stop both writers with
+      `docker compose stop knowledge-api sync-server`. Keep them stopped. Use the SQLite backup API in
+      `tokens` to write the copy under `/data`. Require integrity `ok`. Archive it as `akashic.db` with
+      the same-point `blobs/`, `tokens.json`, `.env`, `compose.yaml` and `config/`. Exclude `staging/`.
+      Before migration, compare the archive against the stopped sources, verify the archived database
+      against the backup copy and confirm a readable, restorable set with both previous images available.
+      Keep the archive private. Run `count_3r1_db "/data/$BACKUP_NAME" > "$ARCHIVE/pre-counts.txt"`.
+      Require schema 9. Record root and share counts, each root's `min_client_revision` and the id,
+      `sequence` and `prune_watermark` from both `vault_feed_state` and `account_feed_state` in the
+      private baseline. Use the schema-9 feed capture above for per-root feed counts and high-water marks.
+   3. **Migrate once and prove the result.** With both services stopped, set `KAPI_TAG` and `SYNC_TAG`
+      to the approved SHA and run `docker compose run --rm tokens check-config`. Apply
+      `0010_companion_coverage.sql` through the staged image's migrator. This one-off compares the new
+      database to the backup without printing account, share or document contents. Require exit zero.
+
+      ```bash
+      set -euo pipefail
+      cd "$S"
+      docker compose run --rm -T --no-deps --entrypoint python tokens - \
+        "/data/$BACKUP_NAME" <<'PY' > "$ARCHIVE/migration-0010.txt"
+      import sqlite3, sys
+      from pathlib import Path
+      from knowledge_api.db import Database
+
+      path = Path("/data/akashic.db")
+      db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+      db.execute("ATTACH DATABASE ? AS old", (f"file:{sys.argv[1]}?mode=ro",))
+      def require(ok, label):
+          if not ok:
+              raise SystemExit("failed " + label)
+          print("ok", label)
+
+      for schema in ("old", "main"):
+          require(db.execute(f"SELECT max(version) FROM {schema}.schema_version").fetchone() == (9,),
+                  schema + " schema 9")
+      require(Database(path).migrate() == 10, "schema 10")
+      require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "integrity")
+      require(not db.execute("PRAGMA foreign_key_check").fetchall(), "zero foreign-key violations")
+
+      def same(label, before, after):
+          for a, b in ((before, after), (after, before)):
+              require(db.execute(f"SELECT count(*) FROM ({a} EXCEPT {b})").fetchone() == (0,), label)
+
+      for table in ("vaults", "vault_shares", "companions", "vault_feed_state", "account_feed_state",
+                    "feed_events", "account_feed_events", "sqlite_sequence"):
+          cols = ",".join('"' + r[1].replace('"', '""') + '"'
+                          for r in db.execute(f"PRAGMA old.table_info({table})"))
+          same(table, f"SELECT {cols} FROM old.{table}", f"SELECT {cols} FROM main.{table}")
+
+      expected = """SELECT l.id, m.id FROM old.vault_shares l
+          JOIN old.vault_shares m ON m.group_id=l.id AND m.id<>l.id AND m.vault_id<>l.vault_id
+          JOIN old.vaults r ON r.id=l.vault_id
+          JOIN old.vaults f ON f.id=m.vault_id AND f.owner_id=r.owner_id AND f.kind='file'
+          WHERE l.group_id=l.id AND l.status=m.status AND
+            ((l.status='active' AND l.user_id=m.user_id) OR
+             (l.status='waiting' AND l.email=m.email AND l.user_id IS NULL AND m.user_id IS NULL))"""
+      actual = "SELECT lead_share_id, companion_share_id FROM main.companion_coverage"
+      for label, query in (("expected", expected), ("actual", actual)):
+          print(label, "grouped edges", db.execute(f"SELECT count(*) FROM ({query})").fetchone()[0])
+      same("grouped edges", expected, actual)
+      same("companion origins", expected,
+           "SELECT group_id, id FROM main.vault_shares WHERE grant_origin='companion'")
+      same("independent origins", "SELECT id FROM old.vault_shares WHERE status='active' AND id=group_id",
+           "SELECT id FROM main.vault_shares WHERE grant_origin='independent'")
+      PY
+      count_3r1_db /data/akashic.db > "$ARCHIVE/post-counts.txt"
+      ```
+
+      Compare the count files. Only the new schema version row and the new coverage table are expected.
+      All existing share columns, feed rows, sequences, watermarks and revision floors must match. Never
+      infer missing historical secondary edges from the first-lead `companions` table. Keep unknown origins null.
+   4. **Start the matched pair together.** Run `docker compose up -d knowledge-api sync-server`, then
+      `docker compose ps`. Check both image ids, both health checks and schema 10 in the startup log.
+      Verify uid/gid 1000:1000, `/run/akashic` mode 0770 and `kapi.sock` and `sync.sock` mode 0660.
+      Confirm the configured backend client can call private `POST /documents/flush-dirty` on `sync.sock`
+      with `{"node_ids":[]}` and receive 200 `{}`. An unauthenticated call returns 404. Use the existing
+      internal authentication without exposing the secret. Never publish this route or change the gateway.
+      Run §D externally and [test-matrix §14](test-matrix.md#14-no-trace-access-loss) deployment checks
+      before distributing the plugin. Require public API revision 7.
+   5. **On failure keep traffic stopped.** Stop both services. Save the failed proof. Follow the stopped
+      rollback above with this roll's archive and **schema-9 pair**. If any client has written since the
+      backup, report the loss window to the owner before restoring. Remove the migrated WAL and shared-memory
+      sidecars, restore matching database, blobs and configuration, and leave staging empty and writable as
+      in §F. Restore both previous tags, check config, start together and recheck schema 9, counts, feed state
+      and health before reopening. There is no downgrade migration. Never continue with a mixed pair.
+
 5. Roll both images. Build and verify them from the worktree, update both staged tags to the same commit, validate
    all configuration before starting, then recreate the services. Python startup applies database migrations
    before accepting traffic and logs only the schema version. (If step 2 already built the images and set both
-   tags, skip to `cd "$S"`.) For the 3R-1 schema-8 roll, stop after `tokens check-config`; use the stopped-stack
-   migration/proof/start sequence above instead of the `docker compose up -d` below.
+   tags, skip to `cd "$S"`.) For schema 8, 9 or 10 use the corresponding stopped-stack sequence above.
+   Change tags only at its specified step and start only after the migration proof passes.
 
    ```bash
    W=/srv/dev/worktrees/akashic-records/main; cd "$W"
@@ -1024,6 +1121,15 @@ After the approved sync rollout, run the controller's WebSocket S-checks through
 upgrade without a pass must close without gaining document access. Do not put a pass in a command line, URL, log,
 or this matrix. Then run the milestone 2A matrix in [test-matrix.md](test-matrix.md) §5.
 
+**Schema 10 external verification.** Use the unchanged public routes and disposable test accounts. Confirm
+authenticated `/v2/capabilities` reports revision 7 (the earlier revision-6 check belongs to schema 8).
+Repeat the unauthenticated sharing and nested-route checks and the authenticated WebSocket checks above.
+Execute [§14](test-matrix.md#14-no-trace-access-loss) against the approved pair. Keep an owner connected
+when checking stored text immediately after Leave so a last disconnect cannot mask a missed flush. Exercise
+the unavailable-socket case on an isolated matching stack without interrupting production. Record id-only
+evidence with counts, status codes, audit actions and timings. Exclude names, paths, contents, emails,
+tokens, passes and secrets. Leave unperformed checks pending.
+
 ## E. Plugin releases (GitHub → community directory, ADR-010)
 
 ```bash
@@ -1060,6 +1166,9 @@ all take their files from there. If a release is bad, publish a fixed higher ver
 
 ## F. Operations
 
+- **Schema 10** requires the owner-approved stopped backup, paired migration proof and rollback sequence
+  in Accounts (API v2) §B. Keep both previous images and the same-point data archive until verification ends.
+  The generic roll below cannot substitute for that procedure.
 - **Roll**: build `knowledge-api:<sha>` and `akashic-sync:<sha>` from the same worktree commit, bump `KAPI_TAG` and
   `SYNC_TAG` together in `$S/.env`, validate, then `docker compose up -d`. Startup applies pending migrations
   before serving. **Rollback** only to a pair of images compatible with the current schema, then set both tags and
@@ -1079,6 +1188,9 @@ all take their files from there. If a release is bad, publish a fixed higher ver
   Each device keeps its own durable Yjs state; after a relay restart, state-vector synchronization re-sends any
   update that the relay acknowledged but had not yet stored through Python. The relay intentionally has no local
   journal, so investigate repeated Python-store failures promptly even though connected devices retain the state.
+  Leave flushes loaded dirty documents before changing membership. A crash before storage can still lose an
+  acknowledged edit if the note was never reopened. On 503 `sync_unavailable` check both services and private
+  socket permissions, confirm membership remains active and retry Leave after recovery.
 - **Backup**: back up the entire `/srv/prod/data/akashic-records` directory, including `akashic.db`, `blobs/`, and
   legacy `tokens.json`, with a SQLite-consistent backup while the services are stopped or through SQLite's backup
   API, but **exclude `staging/`**: it contains disposable incomplete transfers, not committed attachment data.

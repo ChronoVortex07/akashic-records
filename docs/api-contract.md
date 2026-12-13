@@ -83,7 +83,7 @@ integer `Retry-After` when exceeded.
 
 ### Account and device responses
 
-`GET /v2/capabilities` advertises API version 2 revision 3 and the `connection-test` v1 and `accounts` v1
+`GET /v2/capabilities` advertises API version 2 revision 7 and the `connection-test` v1 and `accounts` v1
 capabilities. Its `auth` object contains the current `user`, `device_session_id`, and `device_name`. When all sync
 settings are configured it also advertises `{"id":"sync","version":1}` and
 `"sync":{"url":"wss://..."}`; both are absent when sync is disabled.
@@ -169,18 +169,47 @@ Invitations match only the account's normalized primary `users.email`, never a s
 They wait for an unknown or pending account to become active, expire after 30 days, and do not bypass
 account approval. Only the matching active account can list, accept, or decline an unexpired waiting
 invitation. A sharer can withdraw waiting invitations and invite again after decline. Repeated invitations
-and invitations to someone who already has access change no membership or invitation state.
+and invitations to someone who already has access leave the existing grant in place. An invitation with
+companions can still record another source of coverage for an already-held file.
 
 Invitation requests run the same queries and return exactly status 202 and body `{}` for unknown, pending,
 suspended, active, and already-shared recipients. Authorized invite requests are audited uniformly, including
 no-ops, using only the vault id and requested role. Other share changes and their audit events commit together;
-any role change, removal, or leave also queues a `user_vault` kick in that transaction. Waiting-invitation
+effective access changes queue `user_root` kicks in that transaction (formerly `user_vault`). Waiting-invitation
 withdrawal queues no kick. Periodic maintenance expires unanswered invitations and audits each expiry.
 
 The invitation limit is **20 per account per 3600 seconds**, shared by all device sessions; rejection is
 429 `rate_limited` with `Retry-After: 3600`. Existing address-based limits remain unchanged.
 The additive `VaultInfo.owner_name` field is also returned on vault creation, repeated creation, and acceptance.
 Existing clients ignore unknown response fields and continue to receive owned vaults by default.
+
+### Nested roots, removal and Leave
+
+The schema-10 roll keeps **public API revision 7** and the existing request and response shapes.
+`POST /v2/vaults/{vault_id}/leave` takes no body and returns 204, empty body. A direct membership can end
+while an inherited role remains. With inherited access alone, removal or Leave here returns 409 `role_inherited`.
+The parent grant must be managed at its source.
+
+Removal and Leave also end the recipient's unsupported direct companion memberships in the same transaction.
+For the same invitation group, `companion_coverage` connects the effective lead and companion **share ids**.
+The invitation group id alone never authorizes removal. A separately accepted share survives, as does a companion
+reachable from another active visible source. A cycle alone supplies no access. An inherited role remains effective
+through its folder only. Each changed share gets one audit. Account events and kicks reflect effective access,
+with publication after commit. The existing `lead_root_id` can identify a supporting lead on a transitive path.
+
+Before ending membership, Leave asks the relay over the authenticated private socket to store loaded dirty
+documents across the affected roots, their descendants and ending companions. Cold notes stay closed.
+Within one three-second budget it checks all notes together after any batches and revalidates the ending shares,
+root and note ids in the write transaction. A failed flush, unavailable socket, timeout or scope mismatch
+fails the Leave with the existing 503 `sync_unavailable` error envelope. No Leave membership, audit or kick
+commits on that failure. The private flush adds no public route or per-edit durable receipt.
+
+A relay acknowledgement is the normal synced boundary. If the relay crashes after acknowledging an edit
+and before persistence, Leave cannot recover it from a note that was never reopened. The initiating device
+waits for uploads or explicit discard consent through the last readiness check before HTTP dispatch.
+Leave applies to the whole account. Other offline devices discard outstanding work when they confirm loss.
+Deleting a shared top yourself may already have sent a copy to your configured trash. The plugin leaves it alone.
+See [ADR-020](decisions.md#adr-020).
 
 ## API v2 attachment sync
 
@@ -269,7 +298,8 @@ token returns `auth_invalid`; a token belonging to a revoked session or non-acti
   capabilities added or withdrawn. Revision 1 added `plugin-updates`, and revision 2 withdrew it (plugin delivery moved
   to the Obsidian community directory, ADR-010). Clients **must ignore unknown fields** and check capabilities
   rather than assume them. Revision 3 added personal notes sync; revision 4 added attachment sync;
-  revision 5 adds whole-vault sharing routes and `VaultInfo.owner_name`. The plugin's
+  revision 5 added whole-vault sharing routes and `VaultInfo.owner_name`. Revision 6 added roots and placements.
+  Revision 7 added nested roots, splits and companions. Schema 10 leaves client revision floors unchanged. The plugin's
   validators are lenient by design, while the server validates requests strictly.
 - **Request header** `X-Knowledge-Api-Version: <int>` (optional; the plugin always sends it). An unsupported value
   gets 400 `unsupported_api_version` with `supported_versions`.
@@ -302,12 +332,13 @@ Every non-2xx response: `{"error": {"code", "message", "request_id", ...}}` with
 | 409 | `upload_mismatch` | The session's upload intent was cancelled; retry a deliberate edit with a new intent |
 | 409 | `quota_exceeded` | Owner storage is full (`used_bytes`, `quota_bytes`, and `owner` included) |
 | 409 | `too_many_uploads` | The user already has eight open uploads |
+| 409 | `role_inherited` | Access from a folder above cannot be lowered or removed here |
 | 416 | `range_not_satisfiable` | File range is missing, malformed, over one piece, or outside the version |
 | 429 | `rate_limited` | Too many requests for the endpoint (`Retry-After` included) |
 | 500 | `internal_error` | Unhandled error (details only in server log, by `request_id`) |
 | 503 | `auth_unavailable` | Token file unreadable/corrupt: fails closed |
 | 503 | `request_timeout` | Handling exceeded `KAPI_REQUEST_TIMEOUT_S` |
-| 503 | `sync_unavailable` | The live sync service could not complete a restore |
+| 503 | `sync_unavailable` | The live sync service could not complete a restore or Leave safely |
 
 ## Limits and headers
 

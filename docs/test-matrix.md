@@ -5,6 +5,235 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+### No-trace access loss · ADR-020 (2026-12-14)
+
+[ADR-020](decisions.md#adr-020) supersedes earlier rescue, recipient trash, shared Stop and bundle assumptions.
+The earlier runs below remain historical evidence. §14 tracks the separate roll and device checks.
+
+| Check | Observed result |
+|---|---|
+| Task 20 final gate | `ch run scripts/check.sh` passed on the first run (439.5 s). Backend 2,541, sync-shared 55, sync-server 100 and plugin 2,837 passed. Obsidian lint 0 errors, TypeScript, build, package and release checks passed. The 69 tests skipped in the unit phase ran live, 69/69 passed. Both log checks, Compose config and both safety checks passed. Ended with `all gates passed`. |
+| Bundle guard | Owner ruling 2026-12-13, `7f4b2c6`. Limit **900,000 B**. Packaging accepts 899,999 and rejects 900,000 (6/6). Task 20 measured **856,148 B** for both built and packaged `main.js`, byte-identical. |
+| Task 20 full constrained live gate | `ch run "E2E_CPUS=0.5 scripts/e2e.sh"` passed all 69 cases across six suites in 137.9 s. Both service log checks passed. |
+| Task 19 full live gates | First unrestricted run failed owner trash in `roots.test.ts` (closed IndexedDB handle). Use fresh non-legacy test handles as in production. Restored roots 12/12, then unrestricted 69/69 and three full `E2E_CPUS=0.5` runs 69/69 each. |
+| Task 19 load regression | Under 0.5 CPU, sharing + nesting failed at run 29 of 30, then 2/10 more. Both downgrade and removal missed the 5 s kick bound. Sharing alone had 0/8 failures. Pristine `a7a2a4f` had 0/10 combined failures at the same limit with the same bound. |
+| Fix `2ebebef` | Synchronous invalidation detached the last provider before the relay matched its kick. The per-document Close released the route but left the empty transport open. Close the empty socket immediately and preserve other sessions. Unrestricted 69/69, **35 consecutive** `E2E_CPUS=0.5` sharing + nesting passes (20 + 15 = 35/35, exceeding T19-L's 30/30 target for these two suites). |
+| Notice capture `a872b46` | Count caller notices too. Three further 0.5 CPU sharing + nesting runs passed 19/19 each and the full unrestricted run passed 69/69. |
+| Timing triage | Invite revalidation in `main.test.ts` failed about one in three isolated runs on both base `a7a2a4f` and head. Zero-root storage refresh failed 1/6 constrained on head and 0/6 on base. Awaiting the second storage call fixed the new test timing issue in Task 15. |
+
+#### Mutation evidence
+
+Each row gives the observed failing test or focused test selector and the passing result after restoration at
+that step. Counts apply to that selection or the named wider run. Round numbers follow the task number.
+Superseded and reverted experiments are evidence of the failure mode only.
+
+| Task and mutation | Failing regression | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 1 Compare only state vectors after Leave store | Leave flush repeats its store for a deletion without a newer editor version | 1 failed, deleted character remained (`abc` vs `ac`) | 2 passed |
+| 1.1 Compare vectors in preceding-store dirty check | Leave flush persists an editorless deletion during a preceding ordinary store | 1 failed, same stale text | 5 passed |
+| 2, 2.2 Record coverage after already-held skip | `same_recipient_second_lead_records_coverage` | One supplier instead of two in both runs | 1 passed, later 167 suite passes |
+| 2.1 Empty acceptance groups (superseded design) | `colliding_member`, `accept_collision`, `accepting_a_standalone_file` | 9 wrong or missing group assignments | 9 passed |
+| 2.2 Mark displaced invitation independent | `accepting_a_standalone_file` | 2 failed, effective survivor still a companion | 167 suite passes |
+| 2.2 Skip coverage merge | `overlapping_selections_follow_both_survivors` | 2 failed, edges still on waiting shares | 167 suite passes |
+| 2.2 Suppress other suppliers | Same, both ending orders | 2 failed, attachment returned with a live supplier | 167 suite passes |
+| 3, 3.1 Ignore other active covering grants | `second_note_keeps_the_image_until_the_last_covering_grant_ends` | Both orders removed image at first removal | 2 passed each time |
+| 3 Count an ending supplier as live | `ending_companion_cannot_keep_its_own_attachment_active` | 1 failed, attachment visible | 3 passed |
+| 3.1 Skip inherited companions | `companion_inheritance`, `leaving_a_note_ends_direct` | 4 failed, direct access lingered | 4 passed |
+| 3.1 Seed support from every active supplier | `reciprocal_companions`, `outside_companion` | 3 failed, cycle or hidden source kept access | 4 passed |
+| 3.1 Match by vault instead of share id | `removing_an_image`, `leaving_an_image` | 2 failed, stale coverage reached new grant | 2 passed |
+| 4 Commit membership before flush | `leave_flushes_live_nested_notes_before_membership_and_kicks`, `leave_store_failure_keeps_membership_and_all_companions` | Callback saw left (500 vs 204), three 503 cases changed rows and audits | 4 passed |
+| 5, 5.1 Clear generation unconditionally | An old acknowledgement cannot clear the next local update | 1 failed, late A erased B | Store 43 then 47 passed |
+| 5.1 Omit transaction abort | Aborts queued writes when a later request throws synchronously | 1 failed, committed node after clone error | Store 47 passed |
+
+**Note generations, replay and status.** The first four controls were repeated through Task 6 rounds 1–5.
+Restored selections passed 8, 16, 12, 14, 22 and 13 respectively. Round 4 is the retained design. Task 20
+reran the four controls on the integrated tree (8 passed).
+
+| Task and mutation | Failing regression | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 6 Mark received updates local | Received-only update never becomes pending | One durable upload row | 8 passed |
+| 6 Clear on initial sync | Retired-provider A/B and concurrent closed replay | 2 failed, B or closed generation missing | 8 passed |
+| 6 Ignore `fileBehind` during inventory | Legacy logs are quiet unless disk differs | 2 failed, actual file and older snapshot both signalled pending | 8 passed |
+| 6 Drop generation before adoption | Unacknowledged editor update follows the split | Nested generation absent | 8 passed |
+| 6.1 Disable queued-create check | Delayed create | Refused as incomplete upload | 16 passed |
+| 6.1 Ignore refusal and outstanding work | Omitted pass | Hook resolved unexpectedly | 16 passed |
+| 6.1 Trust unmarked cache text | Mixed legacy log | Empty pending set | 16 passed |
+| 6.1 Skip live claim rollback | Failed live attachment | Retry suppressed | 16 passed |
+| 6.1 Rethrow per-note inventory error | Other note attachment | File busy stopped startup | 16 passed |
+| 6.1 Skip missing file replay | Deleted top | Offline text missing on relay | 16 passed |
+| 6.1 Invoke retries from timers directly | Replay worker bound | 9 workers exceeded 4 | 16 passed |
+| 6.2 Keep old baseline | Rename during legacy acknowledgement | Local suffix doubled | 12 passed |
+| 6.2 Queue revocation behind pending exchange | Revocation during legacy acknowledgement | Replay slot never freed | 12 passed |
+| 6.2 Release one-shot only on success | Failed legacy receipt | Provider stayed registered | 12 passed |
+| 6.3 Omit durable receipt on invalid path | Delayed rename retry and restart | Local suffix doubled in both | 14 passed |
+| 6.3 Disable closed replay on failed write-back | Same-manager retry | Remote prefix missing | 14 passed |
+| 6.3 Apply stale stats unconditionally | Store path/revision receipt | Wrong mtime and size | 14 passed |
+| 6.3 Skip pre-replay disk reconciliation | Racing rename after receipt failure | Remote prefix doubled | 14 passed |
+| 6.4 Omit legacy upload id | Blocked-pass restart | No durable generation | 22 passed |
+| 6.4 Skip local matching receipt during upload | Mixed log and blocked-pass restart | Both retained old baseline | 22 passed |
+| 6.4 Skip closed write-back reconciliation | First receipt failure after rename | Old hash remained | 22 passed |
+| 6.4 Clear reconciliation before retry | Repeated write-back failures | No second retry | 22 passed |
+| 6.4 Skip ordinary ingestion obligation | Cache missing edit | Remote prefix absent | 22 passed |
+| 6.4 Wait for awareness alone with existing provider | Saved-editor adoption | Both immediate Yjs checks failed | 2 passed with identity wait |
+| 7 Use only mtime | Changed mtime, interrupted download, received logs and placeholders | 3 spurious entries and a real edit missed, 4 then 6 and 6 failures | 11, 16 and 18 collector passes |
+| 7 Count queue rows | One id with edit, rename, move and upload | Count 2 vs 1 in all rounds | 391, 407 and 566 suite passes |
+| 8 Omit cleared badge removal | Pending note or attachment, badge move and rename | 3 failed, stale upload icon remained | 413 passed |
+
+<details>
+<summary>Reverted persistence experiments (Task 6 round 5 and Task 6b)</summary>
+
+These passes precede reverts `0c9a266` and `5b6358e`. The last 6b run covered 3,164 injected failures.
+Review still found independent edits lost through text overlap and consumed evidence recreated on reload.
+The matrix and recovery code were reverted together. See ADR-020 for the remaining faults. S and F identify
+the report's scenario and fault, R an intervening disk edit.
+
+| Task and mutation | Failing regression | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 6.5 Separate generation from receipt | Delayed tree rename | Repeated suffix | 13 passed |
+| 6.5 Append before baseline transaction | Cleanup after abort | Orphan upload | 13 passed |
+| 6.5 Mark reconciliation after settlement | Network reset | Stale closed file | 13 passed |
+| 6.5 Apply staged baseline early | Detached snapshot after rejection | Baseline bytes changed | 13 passed |
+| 6.5 Ingest unchanged hash against newer cache | Offline replay | Local suffix lost | 13 passed |
+| 6b Write captured node at ingestion | S2×S6 rename | Revision reverted in both modes | 14 passed |
+| 6b Force no-op generation | S8 applied deletion | Both attempted an upload | 14 passed |
+| 6b Clear reconciliation before replay | S2/S5 F6 held acknowledgement | Both missed obligation | 14 passed |
+| 6b.1 Omit empty baseline | S4 late hook F4 R | Missing empty update | 280 passed |
+| 6b.1 Replace known baseline on empty log | S4 F2 R restart | Only draft survived | 280 passed |
+| 6b.1 Infer placeholder from size alone | S4 F1 R restart | Draft replaced remote text | 280 passed |
+| 6b.1 Omit post-write journal | S2/S5 F5 R restart | Remote duplicated or deleted prefix returned | 280 passed |
+| 6b.1 Retain completed write | S2/S5 F5 R next edit | Journal remained | 280 passed |
+| 6b.1 Drop journal on tree refresh | S4 late hook F5 R | Text doubled | 280 passed |
+| 6b.1 Skip editor ownership | S1 F3 and S5/S6 | Manager wrote editor-owned file | 280 passed |
+| 6b.1 Exclude live editors from save recovery | S5 during S1 F1 retry | Local suffix doubled | 280 passed |
+| 6b.1 Require tracked shared save | S3 F1 R and S5/S6 | Local edit duplicated | 280 passed |
+| 6b.1 Omit reset cleanup | Engine downgrade before download | Private bytes remained | 1 passed |
+| 6b.2 Remove open-editor fallback | S5/S1 F1 retry | Local suffix doubled | 307 passed |
+| 6b.2 Merge untracked exchanges | S3/S5 cached overlap | Independent punctuation lost | 307 passed |
+| 6b.2 Merge against post-connect state | S2/S5 tracked suffix | Independent insertion lost | 307 passed |
+| 6b.2 Skip rejected-save journal | S3 F1 R observed save | Both missing Yjs evidence | 307 passed |
+| 6b.2 Back off first failed root read | S3 F1 R retry | Duplicate suffix | 307 passed |
+| 6b.2 Clear reconciliation on failed release | S1 after close F4/F5 | False reconciliation signal | 307 passed |
+| 6b.2 Skip initially live observations | S1 after close F4/F5 | Zero stale-file observations | 307 passed |
+| 6b.2 Wait on failed incoming append | S5/S1 F1 restart | Local suffix doubled | 307 passed |
+| 6b.2 Preserve only byte arrays on refresh | S3 F1 R restart | Disk and relay duplicated text | 307 passed |
+| 6b.2 Drop save on local append rejection | S5/S1 F1 retry | Local suffix doubled | 307 passed |
+| 6b.2 Substitute ownership for generation | S1/S5 open editor | Lost punctuation | 307 passed |
+| 6b.3 Omit matching editor journal | S1/S5 F1 receipt after acknowledgement | Saved state missing | 942 passed |
+| 6b.3 Skip pre-connect snapshot | Tracked suffix F1 | Duplicated insertion | 942 passed |
+| 6b.3 Skip write-back journal | S2/S5 F5 R | Deleted prefix returned | 942 passed |
+| 6b.3 Consume snapshot on any receipt | S1/S5 older receipt | Suffix doubled | 942 passed |
+| 6b.3 Skip journal identity recovery | S1/S5 interrupted append | Lost local edit or observation | 942 passed |
+| 6b.3 Omit atomic editor snapshot | S1/S5 after acknowledgement | State missing | 942 passed |
+| 6b.3 Drop shared save on tree refresh | Tracked F1 append and receipt | Cached suffix evidence missing | 942 passed |
+
+</details>
+
+**Exact removal, survivor relocation and role changes.** Task 11 replaced the early reusable move
+checkpoints with a single locked operation and an in-place sweep. Combined mutations are labelled as such.
+
+| Task and mutation | Failing regression | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 9 Ignore hidden occupancy in memory | Reoccupied and unindexed directories, placed boundaries | Nonempty removal resolved, 3 then 4 and 4 failures | 102, 108 and 114 passed |
+| 9 Ignore physical files in emptiness check | Exact empty directory and non-syncable child | 2 premature rmdir calls each run | 102, 108 and 114 passed |
+| 9.1 Retain failed removal marker | Stale-index folder and failed file deletion | 2 genuine deletes tagged as echoes | 108 passed |
+| 9.2 Drop receipt during existence check | Delayed folder deletion in router | Spurious topDeleted | 114 passed |
+| 9.2 Omit shared in-flight removal | Overlapping deletion, reentrant listing and index error | 3 failed, lost marker and diverging outcomes | 114 passed |
+| 10, 10.1 Claim existing parents | Never claims a pre-existing Shared with me, group or race winner | False provenance, later two attempted claims | 1 passed each |
+| 11, 11.1, 11.4 Discover only mounts | Folded containment and failed separately held survivor | Independent placement missed, 2, 4 and 11 failures | 4, 7 and 14 passed |
+| 11, 11.1, 11.4 Continue without failed-move protection | Failed separately held survivor and interrupted relocation | Missing protected paths, 3, 4 and 1 failures | 4, 7 and 14 passed |
+| 11.1 Skip visibility protection | Immediate regrant | New location missing | 7 passed |
+| 11.1 Accept any matching destination kind | Unrelated destination restart | Both protections missing | 7 passed |
+| 11.1 Skip final fallback provenance check | Replacement during empty listing | Replacement gone | 7 passed |
+| 11.2 Omit contradicted phase | Both-absent restart | 8 failed, false completion | 10 passed |
+| 11.2 Allow stale renamed checkpoint | Interrupted evidence write and competing registry | 2 failed, unsafe completion or checkpoint error | 10 passed |
+| 11.3 Republish saved destination by kind | Source returned during sweep | Unrelated destination adopted | 4 passed |
+| 11.3 Rebuild publication from endpoints | File mid-walk | Relocated file deleted | 4 passed |
+| 11.3 Reuse claimed move | Competing recovery at selection | False completion | 4 passed |
+| 11.4 Sweep parent first | Alternating chain | 8 failed, cleanup incomplete | 14 passed |
+| 11.4 Walk vacated source | Returned survivor source | Parent reported complete | 14 passed |
+| 11.4 Rebase swept entries | In-place child reservation and alternating chain | 3 failed, original records changed | 14 passed |
+| 11.4 Ignore fresh regrant | Regrant before sweep | Reported gone | 14 passed |
+| 11.5 Let cleared id mask live registration | Registered root at cleared path | Reported gone with no protection | 1 passed |
+| 12 Allow normal ingestion as soon as writable | Viewer-era difference never publishes after upgrade including undo | Private editor text replaced shared text | 1 passed |
+| 12.1 Same plus delete reset count | Viewer-era difference and interrupted downgrade claim | Private text and missing notice (2 failures) | 2 passed |
+| 12.2 Clear reset early, skip destination protection and use stale kind | Upgrade drain, protection write and stale creation | 10 failed, missing reset, unsafe rename and deleted child | 11 passed |
+| 12.3 Stamp new editor work viewer and bypass placed kind | Handover attachments and placed note | 6 failed, lost or reverted bytes and invalid path | 15 passed |
+| 12.4 Disable admission stamps, copy previous id only and exempt disk receipts | Suspended modify, adoption, viewer replacement and remote collision | 12 failed, old or missing bytes, viewer create and blocked path | 19 passed |
+| 12.5 Invert restoration guard | Remote create at former too-large path on upgrade retry | 6 failed, lost bytes or unexpected success | 12 passed |
+
+**Reconnect, cleanup and ownership.**
+
+| Task and mutation | Failing regression | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 13, 13.1 Omit post-token guard | Token refresh cannot release a retired request and cancellation waits | Retired initial and 401 sends escaped, including two cancellations | 767 then 774 suite passes |
+| 13, 13.1 Remove disconnect listener | Reconnecting a shared socket cannot replay its old provider queue | 4 physical sends before authenticated confirmation | 767 then 774 passed |
+| 13.1 Use base provider | Two-root retired session on shared socket | Type 0 and 7 frames escaped | 774 passed |
+| 13.2 Skip deferred live attachment | Root starting with an open note | Document null after backoff | 567 passed |
+| 14 Count every nonempty Yjs log | Received-only removal clears the complete placement and reports zero | False suffix for one discarded change | 1 passed each round |
+| 14 Report claim success without saving | Restart after claim and after display | Both saw noticeClaimed false, allowing repetition | 2 passed each round |
+| 14.2 Compare old synced hash instead of exact baseline | Live pending owner edit | Trash lacked latest edit | 5 passed |
+| 14.2 Trust revision without read-back | Restricted replacement after write | Private bytes reached trash | 5 passed |
+| 14.2 Skip Stop check on survivor startup | Stop queued during group regrant | Stop lost | 5 passed |
+| 15, 15.1 Always trash | Remote file deletion follows ownership with pending upload | Manager, editor and viewer all saw trash calls | 4 passed each |
+| 15 Drop whole-root snapshot | Owner root trashed on another device, failed append | Unsaved suffix missing | 4 passed |
+| 15 Drop individual snapshot | Individual owner note delete keeps newest text, failed append | Unsaved suffix missing | 3 passed |
+| 15.1 Check only recorded placeholder collisions | Shared move and removal with missing attachment | Private destination disappeared | 1 passed |
+| 15.1 Return no owner text | Individual and whole-root failed append | Both lost typing | 7 passed |
+| 15.2 Trust uninitialized claim | Omitted-grant owner trash and snapshot map | 3 failed, empty text admitted | 3 passed |
+| 15.2 Delay child commits | Cleared child path, feed and relist | Both kept row and stalled at replacement | 3 passed |
+| 15.2 Ignore durable attempt | Interrupted child commit | Two permanent deletions | 3 passed |
+| 15.2 Skip second size check | Second stat failure before sealing | Premature seal | 6 passed |
+| 15.2 Skip seal cancellation | Stat failure during seal | Stop journal retained id | 6 passed |
+| 15.2 Merge stale seals | Cancelled pre-delete seal | Second connection revived seal | 2 passed |
+| 15.3 Mark before hook | Transient hook failures and unstable reads | 4 failed, blocked replay or armed rows | 9 passed |
+| 15.3 Cancel without waiting for write | Delayed download | Bytes remained after commit | 9 passed |
+| 15.3 Sample presence before hook | Immediate and delayed download | 4 failed, bytes remained | 9 passed |
+| 15.3 Skip placeholder checkpoint | Replay over replacement | Both replayed unsafely | 9 passed |
+| 15.3 Resume marked transfer | Restarted manager | Both ranges requested | 9 passed |
+| 15.4 Ignore initial identity without transfer | Replacement during preparation | 4 private files reached deletion | 28 passed |
+| 15.4 Disable unused-attempt recovery | Delayed deletion events | 5 failed, removals stranded | 28 passed |
+| 15.4 Omit absence record | Child commit failure | Replay deleted new occupant | 28 passed |
+| 15.4 Ignore download receipt hash | Same-size replacement | Different file deleted | 28 passed |
+| 15.4 Drop transfer receipt | Both legitimate download timings | Both classified as replacements | 28 passed |
+| 15.5 Arm before adapter guard | Individual index disagreement | 3 failed, marked or unverified child | 3 passed |
+| 15.5 Disable unused attempt cancellation | Disposal during placeholder checkpoint | Restart blocked by armed row | 3 passed |
+| 15.5 Ignore recovery revision | Same-stat replacement with failed fileStates | Replacement vanished | 3 passed |
+| 15.5 Persist retry after observed change | Same-stat replacement during checkpoint | Row lost and replay deleted replacement | 3 passed |
+| 15.5 Drop forwarded delete guard | Disposal during placeholder checkpoint | Placeholder removed before checkpoint | 3 passed |
+
+**Leave, migration and live controls.** Task 16 repeated both mutations through round 3.
+
+| Task and mutation | Failing regression | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 16 Restrict scope to lead | Acknowledged note and nested commit, missing upload bytes, late edit | 3 failed, missed nested work and separately placed companion | 3 passed each run |
+| 16 Use persistence counts for readiness | Same three Leave drains | No progress calls after local persistence settled | 3 passed each run |
+| 17 Bypass Leave anyway | Blocked Leave needs explicit Leave anyway | 4 failed, unintended Leave or lost warning | 7 passed |
+| 17 Ignore pending lead | Kick before HTTP reply from top and panel, crash recovery | 3 removal messages instead of Leave | 7 passed |
+| 17.1 Make readiness validation always return true | Late vault, disk, marker, metadata and consent changes | 6 failed, stale POST or missing second warning | 12 passed |
+| 17.1 Drop pending events | Placement after failed Leave, fresh grant or role after success | 4 failed, no reconciliation | 12 passed |
+| 17.1 Omit snapshot version guard | Departed root during or between snapshot passes | Both restarted old grant | 12 passed |
+| 17.2 Reuse pre-marker listing | Supplier switch and offline listing | One warning or premature POST | 9 passed |
+| 17.2 Skip quota version | Disk-only quota replacement | 2 failed, consent reused | 9 passed |
+| 17.2 Require null parent | Nested root without held parent | No move | 9 passed |
+| 17.2 Drop pending placement checks | Role event during move | Old placement reapplied | 9 passed |
+| 17.2 Ignore queued local intent | Queued placement and rename | Both moved incorrectly | 9 passed |
+| 17.2 Hold placement queue through HTTP | Other root rename | No operation before reply | 9 passed |
+| 17.3 Ignore pending publication at read | Ordinary page, targeted snapshot and reset | 3 stale or missing reads | 6 passed |
+| 17.3 Refresh only on failure | Acknowledgement and targeted reconciliation | Both kept stale placement | 6 passed |
+| 17.3 Require deferred marker even on failure | Failed publication settles during page | Lost rejection | 3 passed |
+| 18 Reinstate F2 blocker exemption | Old rescue folder and marker are ordinary occupants | Unsynced changes missing from blockers | 1 passed |
+| 18.1 Exempt blocker and stop on exact migration miss | Ordinary, case-renamed viewer/editor and ambiguous path | 4 failed, private data deletable or routed to share | 4 passed |
+| 18.1 Invert journal filter and omit reset validation | Legacy reset and preservation reservation cases | 8 failed, invalid resets accepted or reservations lost | 8 passed |
+| 19 Run new sharing assertions on base | Downgrade and removal | 2 failed, rescue files remained | 5 sharing passed on branch |
+| 19 End only lead | Removing recipient from note with image | Image grant remained | 14 nesting passed |
+| 19 POST immediately on consent | Last upload and other offline device | 2 failed, POST before progress and wrong notice | 14 nesting passed |
+| 19 Omit Leave flush | Relay-acknowledged text before 204 | Initially 14 passed falsely on last disconnect. With owner attached, 1 failed twice, backend still held baseline at 204 | 14 nesting passed |
+| 19 Ignore sweep protection | Failed relocation keeps directly granted sub-folder | Original path missing | 14 nesting passed |
+| 19 Request pass before startup access check | Both offline reconnect cases | 2 early pass requests observed across cases | 14 nesting passed |
+| 19.2 Duplicate caller notice after postLeave | Last upload and offline-device Leave | Both saw two notices | 14 nesting passed |
+| 19.2 Add unattributed duplicate and separate installation probe | Downgrade attribution | 1 failed, unattributed notice. Other installation stayed separate | 5 sharing passed |
+| 20 Replace Android pending result with a dash | §14 exact device table comparison against brief | Exit 1, Stop syncing row differed | Exit 0, all eight rows match |
+
 No-trace access, Task 19 (2026-12-14). A feed revocation can detach the last document provider before
 the relay finds it. The engine closes the empty WebSocket synchronously while the new access listing is pending.
 Both focused tests passed with the guard in place.
@@ -13,6 +242,32 @@ Both focused tests passed with the guard in place.
 |---|---|---|
 | Leave the empty engine socket open after feed revocation (`c6b2a8d`) | `syncEngine.test.ts` → `a feed kick closes the last document socket before the access listing settles` | 1 failed, 1 control passed. The provider map was empty but the physical socket was still OPEN. |
 | Close the document socket on every feed revocation, even with a remaining provider | `syncMultiRootEngine.test.ts` → `a single root kick keeps the unrelated connected owner's session usable` | 1 failed, 1 control passed. The owner's edit stalled. |
+
+#### Additional safety regressions
+
+These are test-first failures against earlier implementations. The last column records the corresponding
+passing selection or expanded suites at that step. Later exceptions are listed under **Known limits** in ADR-020.
+
+| Task and regression | Observed RED before fix | GREEN after fix |
+|---|---|---|
+| 1 Private flush validation and store failures | Authenticated bad body fell through to 404, missing dirty flush, 9 failures across internal and server tests | 80 passed after the preceding-store fix |
+| 2 `test_migration_0010_from_schema_9` and invitation suites | Schema stayed at 9, 26 failures across five suites | 153 passed initially. Final migration checks preserve feed and share values, backfill only proven active and waiting edges and verify both share foreign keys |
+| 3 Companion audit rollback, inheritance and recipient projection | 14 failures after correcting the setup kick baseline, including no exception on injected audit failure and companion rows still active | 127 passed, then 132 with reachability and regrant coverage |
+| 4 Leave deadlines, regrant and 1,025-note scope | Pre-commit expiry returned 204. Competing writer raised a database lock error | 20 API cases and writer case passed, 243 across covering suites including the final full-scope recheck |
+| 5 Unmarked invalid ids and append failure | 4 failed, detached buffer or scheduling failure left writes and two invalid ids succeeded | 47 store tests passed |
+| 7 Revert after acknowledgement, quota, receipt, refusal and unstable reads | 11 failed across five suites. Stale evidence masked edits, quota appeared runnable and one bad read could stop other files | 704 passed in expanded run. Deferred rename/delete and coalesced refresh then went from empty snapshots to 2 and 1 passing cases in round 2 |
+| 10 Cleanup restart, occupied restoration and trash rebase | 7 failed, stale writer revived cleanup, changed saved evidence and occupied or forbidden paths were accepted | 288 passed |
+| 12 Protected child and delayed upgrade | 3 failed, protected child lost or late file admitted. 6 more failed on writable recreation, editor attachment, notice and opposite-kind restore | 3 and 6 passed |
+| 13 Kick during startup, omitted grant and backoff | 6 failed including stale frames and duplicate handshake. Superseded refusal, sibling recovery and open-note backoff then failed separately | 8 and 3 passed |
+| 14 Restart after prune, provisional setup, group retry, Stop, regrant, Leave and owner trash | 8 failed including deletion of replacements and older content in trash. Expanded vault-top case completed without a byte lease | 9 passed |
+| 15 Owner acknowledged text and Y3, unindexed placeholder, missing source and listing error | 7 failed, stale owner content, private destination deleted or incomplete removal treated as success | 8 passed |
+| 16 `projection_reaches_reciprocal_companions_from_their_only_support` | Projected a cycle instead of the supporting note | 97 backend cases passed |
+| 16 Companion cycle, mount operation, batched tops, child-only delete, rename, captured bytes, second edit, Move back and listing errors | All 9 failed, including ready with zero for blocked companions and losing the second top's transfer | 9 passed |
+| 16 Missing mount row, unrelated owner, transient ancestor stat and newer delete | 4 failed, premature or blocked Leave, dropped delete or stale restoration | 4 passed |
+| 16 Nested recovery, recreated occupant and concurrent Move back | 3 failed, stale restore, remote delete or reservation collision | 3 passed |
+| 18 Legacy protection, vault-top trash avoidance, reset and preference failure | 11 failed including missing cross-account reservations and unsafe case-only rename | 782 passed |
+
+### Earlier automated evidence
 
 CI hang H1 / 0.7.0-beta.2 (2026-12-12): live `sync.test.ts` tests timed out at 30 s with no `waitFor` message
 (offline merge, p95, retried create, sign-out). Every document provider was addressed by the bare note id on the
@@ -2447,6 +2702,9 @@ column unrun.
 
 ## 9. Whole-vault sharing (milestone 3A)
 
+**S4–S7 are historical.** [ADR-020](decisions.md#adr-020) supersedes their rescue and recipient trash expectations.
+Use §14 for viewer reversion, permanent removal and upload-first Leave.
+
 Run the deployment checks after the owner-approved schema-7 rollout and before beta `0.5.0-beta.1`; run the device
 rows only after that beta is published. The gateway is unchanged because every sharing request fits the ordinary
 64 KB handle. The device check uses the owner and one active second test account across Android and iPad; record
@@ -2489,6 +2747,9 @@ beta `0.5.0-beta.2` PASSED 2026-12-07. **S3 (grantee upload) and S7 (Leave) WAIV
 reworked by milestone 3R (Akashic folders), whose own device check covers them.
 
 ## 10. Akashic folders (milestone 3R-1)
+
+**R7 is historical.** [ADR-020](decisions.md#adr-020) supersedes rescue with owner Obsidian trash including
+unsent edits. The 30-day server restore remains. R6 keeps local files for owner Stop only. See §14 for shared Stop.
 
 Run the deployment checks only after the owner approves the schema-8 rollout and before publishing BRAT beta
 `0.6.0-beta.1`; run R1–R10 only after that beta is published. Build and roll `knowledge-api` and `akashic-sync` from
@@ -2622,6 +2883,9 @@ control is the released `0.6.0-beta.2`; the branch build is `cb7fce7` (after the
 
 ## 13. Sharing part of a folder (milestone 3R-2a)
 
+**N8 and N10 are historical.** [ADR-020](decisions.md#adr-020) supersedes the cached-note rescue in N8 and
+recipient trash in N10. Keep the surviving grant and remove the lost placement permanently. See §14.
+
 Run the schema-9 checks only after the owner approves the roll and before publishing BRAT beta `0.7.0-beta.1`; run
 N1–N10 only after that beta is published. Build and roll `knowledge-api` and `akashic-sync` from the same reviewed
 commit, following the runbook's "Milestone 3R-2a schema-9 roll". The gateway conclusion is **no change**: the new
@@ -2658,3 +2922,36 @@ upload, version, audit or feed event.
 | N8 | Delete rules: an editor deleting the shared sub-folder from inside the outer folder is refused with `‘{name}’ has its own sharing. Only its owner or a manager can delete it.` and the files reappear; the owner's delete is allowed and trashes the nested root with it, and restoring the folder brings both back. On access loss the second account's device rescues every cached note of the lost root, so it may get `Unsynced changes/` copies of notes it never edited, and a restored folder may come back as `… (2)` | skipped (owner) | not run | not run | skipped (owner) | `nested_root` op status for the refused delete and no node or version change; for the owner's delete, one `node.trashed` batch with the nested root's `trash_batch` equal to it and one `node.restored`; `purge_after` identical on both |
 | N9 | Run before upgrading one device: a device still on `0.6.0-beta.3` holds the outer folder when the owner splits it → it shows the update notice, keeps every file, never lists the nested root and deletes nothing. Upgrading it afterwards resumes syncing. The feed-socket refusal for revision 6 is covered by backend unit tests only, so check the notice live | skipped (owner) | not run | not run | skipped (owner) | 426 `update_required` on the parent's tree, ops and subscription from the revision-6 client; no `X-Akashic-Client-Revision: 7` from that device; its listings omit the nested root; zero delete ops from it; unchanged node counts |
 | N10 | The second account is removed from the outer folder but keeps a direct grant on the sub-folder → its nested files and unsynced edits survive, re-placed under `Shared with me`; the outer folder's other files go to trash. The device shows one access-change notice | skipped (owner) | not run | not run | skipped (owner) | One `share.removed` audit on the outer root and a `user_root` kick; the nested root's grant is untouched; the nested root's account feed shows `root.added` with `parent` null; no `node.removed` for nested nodes; the device uploads its unsynced edits to the nested root |
+
+## 14. No-trace access loss
+
+Follow the owner-approved schema-10 roll in [runbook §B](deployment-runbook.md#accounts-api-v2) and §D
+before plugin distribution. Use disposable accounts. Record ids, versions, counts, statuses, timings, sequences
+and audit actions only. Never record credentials, names, paths or content. Automated checks do not certify a
+deployment or a device.
+
+| Deployment check | Expected | Recorded result |
+|---|---|---|
+| Paired roll | Approved same-SHA backend and sync server, stopped backup verified, both services healthy, private sockets 0660, authenticated flush succeeds, public API revision 7, unchanged ingress | ⏳ |
+| Migration 0010 | Schema 9 → 10, integrity `ok`, zero foreign-key violations. Existing share values, feed rows, sequences, watermarks and revision floors unchanged. Coverage count and pairs match provable grouped memberships only | ⏳ |
+| Leave with a loaded dirty nested note | Keep owner connected. Confirm the acknowledged edit is still unstored at dispatch. Immediately after 204 the backend holds the final text without reopening. Record only equality and timing | ⏳ |
+| Sync socket unavailable on isolated pair | Leave a root with notes. Expect 503 `sync_unavailable`, unchanged membership including companion rows, no Leave audits, feed changes or kicks. Restore socket and retry | ⏳ |
+| Same-group companion removal and Leave | Repeat with fresh grants for each action. Lead and unsupported companions disappear together, one `share.removed` or `share.left` audit per changed row, corresponding access events and kicks | ⏳ |
+| Independent image coverage | Separately accepted image and image covered by a second note remain. End the second note and confirm only the latter disappears. A folder's inherited role ends with that folder | ⏳ |
+| Kick deadline | With healthy delivery, every affected dedicated connection closes within 5 s of sending the downgrade or removal request. Unrelated sessions keep working | ⏳ |
+
+### Device checks
+
+Run on Android and iPad with the approved build. Record app, OS and plugin versions and which device held each
+role. Use a clean placement so a prior personal delete cannot be mistaken for plugin-created trash.
+
+| Check | Android | iPad |
+|---|---|---|
+| Viewer changes a note/file and creates a folder. Original content returns, new content disappears and no rescue folder appears. | ⏳ | ⏳ |
+| Downgrade mid-edit restores the shared version and shows one view-only notice with the correct discarded-file count. Upgrade publishes none of the refused text. | ⏳ | ⏳ |
+| Removal leaves nothing in the explorer or plugin-created Obsidian trash, including an empty placement or group folder. A received-only note adds no suffix. | ⏳ | ⏳ |
+| Remove a person from a note with images. Its invitation companions disappear with one notice and an independently covered image remains. | ⏳ | ⏳ |
+| Edit offline, revoke access, reconnect. The pending badge disappears with the placement before any rejected changes upload. | ⏳ | ⏳ |
+| Leave waits through pending note and nested attachment uploads, then finishes automatically. The owner has the final content. | ⏳ | ⏳ |
+| Leave anyway requires explicit consent for blocked work. Move back retains access and restores the top. Offline offers only Move back. | ⏳ | ⏳ |
+| Stop syncing a shared root removes its files silently. Add to this vault brings it back. Owner Stop keeps local files. | ⏳ | ⏳ |
