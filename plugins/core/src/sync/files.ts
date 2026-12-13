@@ -32,14 +32,16 @@ export interface FilesApi {
 
 /**
  * Hooks acknowledge queued work, not transfers; TreeSync may await them inside splitOccupied.
- * Only beforeRemoteRemoval waits for preservation. TreeSync persists node changes before hooks;
+ * beforeRemoteRemoval waits only for local I/O. TreeSync persists node changes before hooks;
  * nodes, FileState, Transfer and disk reconstruct the queue after a crash in start().
  */
 export interface FileHooks {
+  /** Post-write verification owns any move collision while a download is settling. */
+  verifyingWrite?(path: string): boolean;
   fileCreatedLocally(nodeId: string): Promise<void>;
   fileContentChanged(nodeId: string): Promise<void>;
   fileRemoved(nodeId: string): Promise<void>;
-  beforeRemoteRemoval(nodeId: string): Promise<void>;
+  beforeRemoteRemoval(nodeId: string, mode: 'permanent' | 'trash'): Promise<void>;
 }
 
 export type FileNotice =
@@ -81,8 +83,6 @@ export interface FileManagerDeps {
   pendingLocalChanges?: () => Promise<LocalChange[]>;
   /** May await FileHooks, but must never call beforeRemoteRemoval from inside a split. */
   splitOccupied: (nodeId: string, localOnly?: boolean) => Promise<string | null>;
-  /** Local I/O only, called on the tree queue before its removal commit. */
-  preserveRemoved?: (node: LocalNode) => Promise<void>;
   /** Durably updates TreeSync's content fields before FileState/Transfer acknowledge a commit. */
   recordCommitted: (nodeId: string, content: FileContent) => Promise<void>;
   /** Requests optional preview work without waiting for it to finish. */
@@ -115,6 +115,13 @@ interface OwnedFileState extends FileState {
   placeholderRevoked?: boolean;
   userContent?: boolean;
 }
+
+/** A pending creation or a revoked path cannot prove that we own the occupant. */
+export function ownedPlaceholderPath(state: OwnedFileState): string | undefined {
+  return state.status === 'placeholder' && !state.userContent && !state.placeholderRevoked
+    ? state.placeholderPath : undefined;
+}
+
 interface PlaceholderOwner { path: string }
 // Only observed renames may change this path/stat pair while a write is verified.
 interface WrittenFile { path: string; stat: { size: number; mtime: number } | null; valid: boolean }
@@ -676,22 +683,20 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     this.deps.onStatus();
   }
 
-  async beforeRemoteRemoval(nodeId: string): Promise<void> {
+  async beforeRemoteRemoval(nodeId: string, _mode: 'permanent' | 'trash'): Promise<void> {
     if (this.disposed) throw new Error('File synchronization was disposed');
     // This is owned by the tree queue, never FileManager's transfer/announcement queue.
     const node = this.deps.nodes().get(nodeId);
     if (!node) return;
     this.removing.add(nodeId);
     this.uploadEpochs.set(nodeId, (this.uploadEpochs.get(nodeId) ?? 0) + 1);
+    this.transferLane.cancel(this.laneScope, new Set([nodeId]));
     this.removeJobs(nodeId);
-    await this.load(); // Local metadata only; no transfer/budget lease or network wait.
-    if (!await this.deleteEmptyPlaceholder(node) &&
-        (this.uploads.has(nodeId) || !await this.localBytesCommitted(node))) {
-      if (await this.deps.adapter.stat(node.path) !== null) {
-        if (this.deps.roleGate?.role() !== 'viewer' && this.deps.preserveRemoved) await this.deps.preserveRemoved(node);
-        else await this.split(node, true);
-      }
-    }
+    await this.load();
+    this.removeJobs(nodeId); // Cold metadata can reintroduce a durable upload.
+    // Both modes leave real bytes at the tracked path for TreeSync. Only the
+    // plugin's own still-empty placeholder is disposable in either mode.
+    await this.deleteEmptyPlaceholder(node);
     // fileRemoved queues retryable cancellation after tree commit, off the tree queue.
     if (this.disposed) throw new Error('File synchronization was disposed');
   }
@@ -710,11 +715,11 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     await this.load();
     const node = this.node(nodeId);
     const version = this.committedVersion(nodeId);
-    return !!node && version !== null && await this.localBytesCommitted(node, true) &&
+    return !!node && version !== null && await this.localBytesCommitted(node) &&
       this.node(nodeId) === node && this.committedVersion(nodeId) === version;
   }
 
-  private async localBytesCommitted(node: LocalNode, sharing = false): Promise<boolean> {
+  private async localBytesCommitted(node: LocalNode): Promise<boolean> {
     const { adapter } = this.deps;
     const { path } = node;
     const revision = adapter.fileRevision(path);
@@ -722,12 +727,10 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (revision === null) return false;
     const stat = await adapter.stat(path);
     if (!current()) return false;
-    if (stat === null) return !sharing;
+    if (stat === null) return false;
     const state = this.states.get(node.id);
     if (stat.size > this.maxBytes() || state?.status !== 'synced' || state.versionId === null) return false;
-    // Remote removal owns the tree queue and must never wait for a transfer lease.
-    const release = sharing ? await this.deps.byteBudget.read(stat.size) : this.deps.byteBudget.tryRead(stat.size);
-    if (release === null) return false;
+    const release = await this.deps.byteBudget.read(stat.size);
     try {
       if (!current()) return false;
       const data = await adapter.readBinary(path);
@@ -832,6 +835,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     return node?.path === path && state?.status === 'synced' && state.versionId !== null &&
       state.versionId === node.contentVersionId;
   }
+
+  verifyingWrite(path: string): boolean { return this.writtenFile?.path === path; }
 
   isPlaceholder(path: string): boolean {
     if (this.disposed) return false;
@@ -986,8 +991,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         if (node) this.placeholderLocations.add(node.path);
       }
       if (state.placeholderRevoked) this.revokedOwners.add(state.nodeId);
-      const path = state.placeholderPath;
-      if (state.status === 'placeholder' && typeof path === 'string' &&
+      const path = ownedPlaceholderPath(state);
+      if (typeof path === 'string' &&
           !this.initialDeletes.some((change) => path === change.path ||
             change.kind === 'folder' && path.startsWith(`${change.path}/`))) {
         const owner = { path };
@@ -1261,6 +1266,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   private async split(node: LocalNode, localOnly?: boolean): Promise<void> {
+    if (this.removing.has(node.id)) return;
     if (this.deps.roleGate?.role() === 'viewer') {
       await this.deps.roleGate.discard(node.path);
       return;

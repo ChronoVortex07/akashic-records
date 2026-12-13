@@ -1,4 +1,5 @@
 import type { CheckAccess } from './access';
+import { exactKind } from './accessCleanup';
 import type { RootKind } from './rootsContract';
 import { SyncApiError, type ShareGuard } from './api';
 import { nameKey, newId } from '@akashic-records/sync-shared';
@@ -44,6 +45,7 @@ const MAX_RETRY_MS = 60_000;
 export interface DocHooks {
   noteCreatedLocally(nodeId: string): Promise<void>;
   noteChangedRemotely(nodeIds: string[]): Promise<void>;
+  beforeRemoteRemoval?(nodeId: string, mode: 'permanent' | 'trash'): Promise<void>;
   noteRemoved(nodeId: string): Promise<void>;
   upload(nodeId: string): Promise<void>;
 }
@@ -1622,6 +1624,14 @@ export class TreeSync {
         }
       } else if (sourceExists && !this.roleGate?.restoring) {
         return;
+      } else if (!sourceExists && occupied && node.kind === 'file' && this.index.byPath(desiredPath) === null &&
+          !this.files.verifyingWrite?.(existing.path) &&
+          (await this.store.fileStates()).some((row) => row.nodeId === node.id && row.status === 'placeholder' &&
+            row.placeholderPath === existing.path)) {
+        // A missing placeholder did not move onto this occupant. Resolve the
+        // collision now, before a following removal can claim the new path.
+        await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey, { localOnly: true, snapshot: relist?.snapshot });
+        return;
       }
       repathed = this.repathedNodes(existing.path, desiredPath)
         .filter((candidate) => candidate.id !== existing.id);
@@ -1903,7 +1913,11 @@ export class TreeSync {
     const nodes = [...ids]
       .map((id) => this.localNodes.get(id))
       .filter((node): node is LocalNode => node !== undefined);
-    await trashSyncedEntries(this.adapter, nodes, (id) => this.files.beforeRemoteRemoval(id));
+    const mode = (this.roleGate?.role() ?? 'owner') === 'owner' ? 'trash' : 'permanent';
+    await removeSyncedEntries(this.adapter, ownedTreeNodes(nodes), mode, async (id) => {
+      if (this.localNodes.get(id)?.kind === 'file') await this.files.beforeRemoteRemoval(id, mode);
+      else await this.docs.beforeRemoteRemoval?.(id, mode);
+    });
     return ids;
   }
 
@@ -2371,20 +2385,29 @@ function orderParentsFirst(nodes: NodeView[]): NodeView[] {
   return [...nodes].sort((left, right) => depth(left) - depth(right));
 }
 
-/** Shared by remote deletion and whole-binding access loss; only empty folders are trashed. */
-export async function trashSyncedEntries(
-  adapter: VaultAdapter, nodes: LocalNode[], beforeRemoval?: (id: string) => Promise<void>,
+/** Retire content before its tree row. An empty placeholder may disappear in the hook. */
+export async function removeSyncedEntries(
+  adapter: VaultAdapter, nodes: LocalNode[], mode: 'permanent' | 'trash', beforeRemoval?: (id: string) => Promise<void>,
 ): Promise<void> {
+  const matches = async (path: string, kind: 'file' | 'folder') => {
+    // Permanent removal rechecks the physical kind itself, even for entries
+    // missing from the loaded vault index. Trash requires a loaded object.
+    if (mode === 'permanent') return adapter.pathExists(path);
+    if (await adapter.stat(path) === null) return false;
+    return await (adapter.exactKind?.(path) ?? exactKind(adapter, path)) === kind;
+  };
   const files = nodes.filter((node) => node.kind !== 'folder')
     .sort((left, right) => right.path.length - left.path.length);
   for (const file of files) {
-    if (file.kind === 'file') await beforeRemoval?.(file.id);
-    if (await adapter.stat(file.path) !== null) await adapter.trash(file.path);
+    await beforeRemoval?.(file.id);
+    if (!await matches(file.path, 'file')) continue;
+    if (mode === 'permanent') await adapter.removePermanent(file.path, 'file');
+    else await adapter.trash(file.path);
   }
   const folders = nodes.filter((node) => node.kind === 'folder')
     .sort((left, right) => right.path.length - left.path.length);
   for (const folder of folders) {
-    if (await adapter.stat(folder.path) === null) continue;
+    if (!await matches(folder.path, 'folder')) continue;
     let empty = false;
     try {
       const listing = await adapter.listPath(folder.path);
@@ -2392,6 +2415,9 @@ export async function trashSyncedEntries(
     } catch {
       empty = false;
     }
-    if (empty) await adapter.trash(folder.path);
+    // A placed listing can hide a local item or live descendant root.
+    if (!empty || adapter.canRemoveFolder?.(folder.path) === false) continue;
+    if (mode === 'permanent') await adapter.removePermanent(folder.path, 'folder');
+    else await adapter.trash(folder.path);
   }
 }

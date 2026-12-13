@@ -9,7 +9,9 @@ import { type Awareness } from 'y-protocols/awareness';
 import diff from 'fast-diff';
 import * as Y from 'yjs';
 
-import type { VaultAdapter } from './adapter';
+import type { RawVaultAdapter, VaultAdapter } from './adapter';
+import { ByteBudget } from './byteBudget';
+import { sha256Bytes } from './hash';
 import {
   defaultRetryScheduler, INITIAL_RETRY_MS, MAX_RETRY_MS, NoteReplayQueue, NoteWork, type RetryScheduler, type RetryTimer,
 } from './noteReplay';
@@ -83,6 +85,7 @@ export interface DocumentStatusSummary {
 
 interface ManagedDoc {
   nodeId: string;
+  remoteRemoval?: true;
   work: NoteWork;
   document: Y.Doc;
   networkDocument: Y.Doc;
@@ -119,6 +122,7 @@ interface ManagedDoc {
 }
 
 export interface DocManagerDeps {
+  byteBudget?: ByteBudget;
   onNoteDocument?: (path: string, nodeId: string, doc: Y.Doc) => void;
   checkAccess?: CheckAccess;
   accessReady?: () => boolean;
@@ -149,6 +153,7 @@ export class DocManager implements DocHooks {
   private readonly roleGate: RoleGate | undefined;
   private readonly store: LocalStore;
   private readonly adapter: VaultAdapter;
+  private readonly byteBudget: ByteBudget;
   private readonly syncUrl: string;
   private readonly createSocket: (url: string) => HocuspocusProviderWebsocket;
   private readonly sharedSocketSource: (() => HocuspocusProviderWebsocket) | null;
@@ -177,6 +182,7 @@ export class DocManager implements DocHooks {
     this.roleGate = deps.roleGate;
     this.store = deps.store;
     this.adapter = deps.adapter;
+    this.byteBudget = deps.byteBudget ?? new ByteBudget();
     this.syncUrl = deps.syncUrl;
     this.createSocket = deps.createSocket;
     this.sharedSocketSource = typeof deps.socket === 'function' ? deps.socket : null;
@@ -320,14 +326,19 @@ export class DocManager implements DocHooks {
   pendingAccessText(): ReadonlyMap<string, string> {
     const texts = new Map<string, string>();
     for (const id of this.pendingNoteIds()) {
-      const state = this.states.get(id);
-      const work = this.notes.get(id)!;
-      const disk = work.disk;
-      const text = disk && !state?.pendingUpdates.some((update) => update.uploadId !== undefined)
-        ? disk.text : state?.document.getText(TEXT_KEY).toJSON() ?? work.upload?.closedText;
+      const text = this.pendingText(id);
       if (text !== undefined) texts.set(id, text);
     }
     return texts;
+  }
+
+  private pendingText(id: string): string | undefined {
+    const state = this.states.get(id);
+    const work = this.notes.get(id);
+    const appending = state?.pendingUpdates.some((update) => update.uploadId !== undefined);
+    if (work?.disk && !appending) return work.disk.text;
+    if (!work?.upload && !appending) return undefined;
+    return state?.document.getText(TEXT_KEY).toJSON() ?? work?.upload?.closedText;
   }
 
   /** Omit text for a vault event: its file is read only after earlier document work has finished. */
@@ -522,6 +533,31 @@ export class DocManager implements DocHooks {
     }));
   }
 
+  /** Freeze this provider before the tree touches disk. A failed append may
+   * leave the only copy of the latest edit in the live document. */
+  async beforeRemoteRemoval(nodeId: string, mode: 'permanent' | 'trash'): Promise<void> {
+    this.ensureActive();
+    const text = mode === 'trash' ? this.pendingText(nodeId) : undefined;
+    const state = this.states.get(nodeId);
+    if (state) {
+      state.remoteRemoval = true;
+      state.document.off('update', state.onDocumentUpdate);
+      state.networkDocument.off('update', state.onNetworkUpdate);
+    }
+    this.retire(nodeId);
+    if (mode === 'permanent' || text === undefined &&
+        !(await this.store.noteUploads()).some((row) => row.nodeId === nodeId)) return;
+    const node = await this.note(nodeId);
+    if (!node || !await this.adapter.pathExists(node.path)) return;
+    const revision = this.adapter.fileRevision(node.path);
+    const prepared = revision === null ? null : await prepareOwnerNote(this.adapter, this.byteBudget, this.store,
+      node, node.path, revision, text === undefined ? undefined : { text, revision }, async () => !this.disposed);
+    this.ensureActive();
+    if (prepared === null || this.adapter.fileRevision(node.path) !== prepared) {
+      throw new Error('Could not verify the owner note before trash');
+    }
+  }
+
   async noteRemoved(nodeId: string): Promise<void> {
     this.ensureActive();
     this.retire(nodeId);
@@ -542,7 +578,10 @@ export class DocManager implements DocHooks {
       this.cancelStateTimers(state);
       this.rejectSyncWaiters(state, new Error('Document was removed'));
       if (state.provider !== null) this.destroyProvider(state, state.provider);
-      await this.awaitDurable(state);
+      // Finish an in-flight append before deleting its log. Failed appends
+      // have already been captured for owner trash or discarded by removal.
+      try { await this.awaitDurable(state); }
+      catch (error) { if (!state.remoteRemoval) throw error; }
       await this.store.deleteDoc(nodeId);
       this.unloadState(state);
       this.forgetPending(nodeId);
@@ -1943,6 +1982,64 @@ function mergeHandoverText(base: Y.Doc, ours: Y.Doc, theirs: string): string {
     if (rightOffset === b[1].length) { j += 1; rightOffset = 0; }
   }
   return merged.join('');
+}
+
+type OwnerNoteAdapter = Pick<RawVaultAdapter, 'stat' | 'readBinary' | 'fileRevision' | 'processText'>;
+
+/** Never wait for a transfer while holding the placement queue. Each read owns its own lease. */
+async function readOwnerNote(adapter: OwnerNoteAdapter, byteBudget: ByteBudget, path: string, revision: number, hash: boolean) {
+  const stat = await adapter.stat(path, true);
+  if (!stat || !Number.isSafeInteger(stat.size) || stat.size < 0 || adapter.fileRevision(path) !== revision) return null;
+  const release = byteBudget.tryRead(stat.size);
+  if (!release) return null;
+  try {
+    const bytes = await adapter.readBinary(path);
+    if (bytes.length !== stat.size) return null;
+    const digest = hash ? await sha256Bytes(bytes) : undefined;
+    if (adapter.fileRevision(path) !== revision) return null;
+    return { text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), digest, ...stat };
+  } finally { release(); }
+}
+
+/** Only a stable read of the exact replacement authorizes trash at a new revision. */
+export async function prepareOwnerNote(adapter: OwnerNoteAdapter, byteBudget: ByteBudget, store: LocalStore,
+  node: LocalNode, path: string, revision: number, live: { text: string; revision: number | null } | undefined,
+  verify: () => Promise<boolean>): Promise<number | null> {
+  const disk = await readOwnerNote(adapter, byteBudget, path, revision, !node.diskBaseline || !!node.fileBehind);
+  if (!disk) return null;
+  // The synced hash can lag an ingest, or match a later revert. Y3 also
+  // recognizes older saves while the file is catching up with the editor.
+  const behind = disk.digest && node.fileBehind?.includes(disk.digest);
+  if (!behind && node.diskBaseline) {
+    if (disk.text !== cachedText([node.diskBaseline])) return revision;
+  } else if (!behind) {
+    // Legacy rows have no exact baseline. Require corroborating disk evidence.
+    if (live && live.revision !== revision) return live.revision === null ? null : revision;
+    if (disk.digest !== node.syncedSha256) {
+      const changed = disk.size !== node.size || disk.mtime !== node.mtime;
+      return !live && node.syncedSha256 && changed ? revision : null;
+    }
+    if (disk.size !== node.size) return null;
+  }
+  let text = live?.text;
+  if (text === undefined) {
+    const updates = await store.updates(node.id);
+    if (!updates.length) return null;
+    text = cachedText(updates);
+  }
+  if (disk.text === text) return revision;
+  if (!await verify() || adapter.fileRevision(path) !== revision) return null;
+  const replacement = text;
+  let applied = false;
+  await adapter.processText(path, (current) => {
+    applied = current === disk.text;
+    return applied ? replacement : current;
+  });
+  if (!applied) return null;
+  const written = adapter.fileRevision(path);
+  if (written === null) return null;
+  const actual = await readOwnerNote(adapter, byteBudget, path, written, false);
+  return actual?.text === replacement ? written : null;
 }
 
 export function cachedText(updates: readonly Uint8Array[]): string {

@@ -1178,6 +1178,54 @@ describe('plugin account wiring', () => {
     expect(app.workspace.detachLeavesOfType).toHaveBeenCalledExactlyOnceWith('akashic-records-sync');
   });
 
+  it.each(['registered', 'missing registration', 'uncommitted'])('shared turn-off without an engine journals before clearing the store (%s)', async (state) => {
+    const { plugin } = setup();
+    await plugin.onload();
+    const store = plugin.syncStore;
+    const binding: Binding = { serviceUrl: BASE, vaultId: 'a'.repeat(32), vaultName: 'Team',
+      userId: USER.id, boundAt: 1, role: 'editor' };
+    const vault = new MemoryVault({ 'Note.md': 'draft', 'Private.md': 'keep' });
+    if (state === 'uncommitted') await store.setPendingBinding(binding);
+    else await store.setBinding(binding);
+    await store.mutate({ putNodes: [{ id: 'b'.repeat(32), parentId: null, name: 'Note.md', path: 'Note.md',
+      kind: 'note', revision: 1, size: 5, mtime: 1, syncedSha256: await sha256Bytes(new TextEncoder().encode('draft')) }] });
+    if (state !== 'missing registration') await migrateLegacyBinding(plugin.syncRegistry, store, INSTALL_ID, async () => undefined);
+    Object.assign(plugin, { syncBinding: binding, vaultAdapter: vault });
+    expect(plugin.syncEngine).toBeNull();
+    const originalOpen = Modal.prototype.open;
+    let message = '';
+    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
+      originalOpen.call(this);
+      const el = this.contentEl as unknown as FakeEl;
+      message = el.children[0]!.text;
+      (el.settings[0]!.controls[1] as unknown as { handler: () => void }).handler();
+    });
+    const remove = vault.removePermanent.bind(vault);
+    vi.spyOn(vault, 'removePermanent').mockImplementation(async (...args) => {
+      expect(await plugin.syncRegistry.pendingCleanups()).toMatchObject([{ reason: 'stop' }]);
+      expect(await store.getBinding()).toEqual(binding);
+      await remove(...args);
+    });
+    const clear = vi.spyOn(store, 'clear');
+    const stop = plugin.turnOffSync();
+    if (state !== 'uncommitted') {
+      await stop;
+      expect(await vault.pathExists('Note.md')).toBe(false);
+      expect(await plugin.syncRegistry.stopped(binding.vaultId)).toBe(true);
+      expect(await plugin.syncRegistry.roots()).toEqual([]);
+      expect(await plugin.syncRegistry.pendingCleanups()).toEqual([]);
+      expect(clear).toHaveBeenCalledOnce();
+    } else {
+      await expect(stop).rejects.toThrow();
+      expect(clear).not.toHaveBeenCalled();
+      expect(await store.getPendingBinding()).toEqual(binding);
+    }
+    expect(message).not.toContain('files stay');
+    expect(await vault.readText('Private.md')).toBe('keep');
+    expect(vault.calls.some((c) => c.method === 'trash')).toBe(false);
+    plugin.onunload();
+  });
+
   it('turn-off resolves owned placeholders before clearing their metadata', async () => {
     const { app, plugin } = setup();
     await plugin.onload();

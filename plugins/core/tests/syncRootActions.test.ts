@@ -512,7 +512,7 @@ describe('RootActions', () => {
     }
   });
 
-  it.each(['feed retry', 'restart'])('P3c F20rr completes a failed rescue reservation after %s', async (retry) => {
+  it.each(['feed retry', 'restart'])('P3c F20rr retries failed owner trash after %s without creating a conflict copy', async (retry) => {
     const f = await realStopFixture(true);
     let engine = f.engine;
     const gate = deferred<void>();
@@ -528,7 +528,7 @@ describe('RootActions', () => {
       let runtime = engine.runtime(ROOT)!;
       await runtime.handleChange({ type: 'modify', path: 'Assets/download.bin', kind: 'file' });
       await entered.promise;
-      const reserve = vi.spyOn(f.registry, 'reserveLocalPath').mockRejectedValueOnce(new Error('reservation unavailable'));
+      const trash = vi.spyOn(f.vault, 'trash').mockRejectedValueOnce(new Error('trash unavailable'));
       vi.spyOn(f.runtimeApi, 'getFeed').mockImplementation(async (id, after) => ({
         events: id !== ROOT ? [] : after === 0 ? [
           { seq: 1, kind: 'node.removed', node_id: 'b'.repeat(32), node: null },
@@ -537,9 +537,9 @@ describe('RootActions', () => {
         last_seq: id !== ROOT ? after : after === 0 ? 2 : 3, reset: false,
       }));
       const feed = (runtime as unknown as { feed: RootFeed }).feed;
-      await expect(feed.catchUp()).rejects.toThrow('reservation unavailable');
-      const rescued = 'Projects/Assets/download (from Laptop).bin';
-      expect(await f.vault.readText(rescued)).toBe('unsent bytes');
+      await expect(feed.catchUp()).rejects.toThrow('trash unavailable');
+      const path = 'Projects/Assets/download.bin';
+      expect(await f.vault.readText(path)).toBe('unsent bytes');
       if (retry === 'restart') {
         gate.resolve(); f.actions.stop(); await engine.stop();
         engine = new SyncEngine(f.engineDeps);
@@ -549,10 +549,9 @@ describe('RootActions', () => {
       } else await feed.catchUp();
       expect(await runtime.containsNode('b'.repeat(32))).toBe(false);
       expect(changed).toHaveBeenCalled();
-      expect(await f.registry.localPaths(), 'rescued bytes must be reserved after retry').toContain(rescued);
-      expect(engine.rootForPath(rescued)).toBeNull();
-      expect(reserve).toHaveBeenCalledTimes(2);
-      expect(await f.vault.readText(rescued)).toBe('unsent bytes');
+      expect(trash).toHaveBeenCalledTimes(2);
+      expect(await f.vault.pathExists(path)).toBe(false);
+      expect(await f.vault.pathExists('Projects/Assets/download (from Laptop).bin')).toBe(false);
       expect((await runtime.store.bindingJournal()).filter((row) => row.localOnly)).toEqual([]);
       expect(f.runtimeApi.commitUpload).not.toHaveBeenCalled();
     } finally {
@@ -561,7 +560,7 @@ describe('RootActions', () => {
     }
   });
 
-  it('P3b F20r remote removal rescues bytes with vault-wide LR while startUpload is held', async () => {
+  it('P3b F20r remote removal trashes the latest owner bytes while startUpload is held', async () => {
     const f = await realStopFixture(true);
     const gate = deferred<void>();
     const entered = deferred<void>();
@@ -583,14 +582,18 @@ describe('RootActions', () => {
           { seq: 2, kind: 'note.content', node_id: 'a'.repeat(32), node: null },
         ] : [], last_seq: id === ROOT ? 2 : after, reset: false,
       }));
+      const trash = f.vault.trash.bind(f.vault);
+      const contents: string[] = [];
+      vi.spyOn(f.vault, 'trash').mockImplementation(async (path) => {
+        contents.push(await f.vault.readText(path));
+        await trash(path);
+      });
       catching = (runtime as unknown as { feed: RootFeed }).feed.catchUp();
       await vi.waitFor(() => expect(noteChanged).toHaveBeenCalled());
       await catching;
-      const reservations = await f.registry.localPaths();
-      expect(reservations).toContain('Projects/Assets/download (from Laptop).bin');
-      const rescued = (await f.vault.list()).filter(({ path, kind }) => kind === 'file' && reservations.includes(path));
-      expect(await Promise.all(rescued.map(({ path }) => f.vault.readText(path)))).toContain('unsent bytes');
-      for (const { path } of rescued) expect(f.engine.rootForPath(path)).toBeNull();
+      expect(contents).toEqual(['unsent bytes']);
+      expect(await f.registry.localPaths()).not.toContain('Projects/Assets/download (from Laptop).bin');
+      expect(await f.vault.pathExists('Projects/Assets/download (from Laptop).bin')).toBe(false);
       expect(f.runtimeApi.commitUpload).not.toHaveBeenCalled();
     } finally {
       gate.resolve(); await catching;
@@ -971,7 +974,21 @@ describe('RootActions', () => {
     store.close();
   });
 
-  it('stop syncing leaves notes and downloaded files, removes placeholders, keeps other roots', async () => {
+  it.each(['stop', 'cancel'])('shared Stop confirms removal of local files (%s)', async (choice) => {
+    const f = setup({ ...record(), role: 'manager' });
+    f.prompt.mockResolvedValue(choice);
+    await f.actions.stopSyncing(ROOT);
+    expect(f.prompt).toHaveBeenCalledWith({
+      message: 'Stop syncing ‘Projects’ on this device? Its files will be removed from this vault.',
+      actions: [{ id: 'stop', label: 'Stop syncing', warning: true }, { id: 'cancel', label: 'Cancel' }],
+    });
+    if (choice === 'stop') expect(f.engine.stopRoot).toHaveBeenCalledWith(ROOT, 'stop');
+    else expect(f.engine.stopRoot).not.toHaveBeenCalled();
+    expect(f.api.leave).not.toHaveBeenCalled();
+    expect(f.api.trashRoot).not.toHaveBeenCalled();
+  });
+
+  it('owner Stop retains local files and its reservation', async () => {
     const fixture = await realStopFixture();
 
     await fixture.actions.stopSyncing(ROOT);
@@ -980,6 +997,8 @@ describe('RootActions', () => {
       message: "Stop syncing ‘Projects’ on this device? 1 file not downloaded here will be removed.",
       actions: [{ id: 'stop', label: 'Stop syncing', warning: true }, { id: 'cancel', label: 'Cancel' }],
     });
+    expect(await fixture.registry.localPaths()).toContain('Projects');
+    expect(await fixture.registry.stopped(ROOT)).toBe(true);
     expect(await fixture.vault.readText('Projects/Note.md')).toBe('note stays');
     expect(await fixture.vault.readText('Projects/download.bin')).toBe('download stays');
     expect(await fixture.vault.pathExists('Projects/cold.bin')).toBe(false);

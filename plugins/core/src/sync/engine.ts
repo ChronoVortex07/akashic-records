@@ -16,12 +16,12 @@ import { adoptSubtree, transferAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
-import { cachedText } from './docs';
+import { prepareOwnerNote } from './docs';
 import { DownloadModeController } from './downloadModes';
 import { folderChain } from './downloadModes';
 import { selectPlacement } from './accountSync';
-import { sha256Bytes } from './hash';
 import { FeedHub } from './feedHub';
+import { ownedPlaceholderPath } from './files';
 import type { WebSocketLike } from './feed';
 import { PlacedRootAdapter } from './placedAdapter';
 import { PlacementIndex } from './placements';
@@ -759,7 +759,7 @@ export class SyncEngine {
         const root = intent.roots.find((record) => record.rootId === id)!;
         // A migrated vault-top binding has only tracked authority. It can finish
         // without claiming absence. A blocked placement or move must stay pending.
-        if (result.gone || !root.path && !root.pendingPlacement && !result.protectedPaths.includes('')) swept.push(root);
+        if (result.gone || result.keptLocal || !root.path && !root.pendingPlacement && !result.protectedPaths.includes('')) swept.push(root);
       }
       if (swept.length) {
         // Persist a veto, never a reusable proof of absence. A replacement
@@ -819,8 +819,16 @@ export class SyncEngine {
       if (current?.state === 'setting-up' || !samePlacement(root, current) || !samePlacement(root, this.records.get(id))) {
         throw new Error('Cleanup placement changed');
       }
-      if (root.path && await exactKind(this.adapter, root.path)) throw new Error('Placement returned during cleanup');
-      await this.clearCleanupRoot(intent, root, !!root.path);
+      const present = root.path && await exactKind(this.adapter, root.path);
+      if (present) {
+        // Only an owner sweep that left local occupants deliberately skips
+        // sealing the top. A sealed top that returned still blocks retirement.
+        const saved = (await this.registry.pendingCleanups()).find((row) => row.id === intent.id);
+        if (saved?.reason !== 'owner-trash' || saved.sealed?.includes(id)) {
+          throw new Error('Placement returned during cleanup');
+        }
+      }
+      await this.clearCleanupRoot(intent, root, !!root.path && !present);
       intent.cleared.push(id);
       await this.registry.putCleanup(intent);
     });
@@ -1046,14 +1054,17 @@ export class SyncEngine {
     if (!saved || !record || saved.cleared.includes(rootId) || saved.swept?.includes(rootId)) throw new Error('Cleanup is no longer pending');
     const visible = await this.visibleRoots(saved.reason);
     let ownerNotes: Map<string, LocalNode> | undefined;
-    if (saved.reason === 'owner-trash' && record.role === 'owner') {
-      const uploads = await this.withCleanupStore(saved, record, (store) => store.noteUploads());
+    const placeholders = new Set<string>();
+    if (saved.reason === 'owner-trash' || saved.reason === 'remote-delete' || saved.reason === 'stop') {
+      const [states, uploads] = await this.withCleanupStore(saved, record, (store) =>
+        Promise.all([store.fileStates(), saved.reason === 'owner-trash' ? store.noteUploads() : []]));
+      const receipts = new Map(states.map((row) => [row.nodeId, ownedPlaceholderPath(row)]));
       const pending = new Set(uploads.map((row) => row.nodeId));
-      ownerNotes = new Map();
+      if (saved.reason === 'owner-trash') ownerNotes = new Map();
       for (const node of tracked) {
-        if (node.kind !== 'note' || !pending.has(node.id) && !this.runtime(rootId)?.ownerEdit(node.id)) continue;
         const path = record.kind === 'file' ? record.path : record.path ? `${record.path}/${node.path}` : node.path;
-        ownerNotes.set(path, node);
+        if (node.kind === 'file' && receipts.get(node.id) === node.path) placeholders.add(path);
+        if (node.kind === 'note' && (pending.has(node.id) || this.runtime(rootId)?.ownerEdit(node.id))) ownerNotes?.set(path, node);
       }
     } else if (saved.boundAt) await this.withCleanupStore(saved, record, async () => undefined);
     const protectedPaths: string[] = [];
@@ -1118,9 +1129,10 @@ export class SyncEngine {
       return roots.find((root) => root.rootId === rootId) ?? null;
     };
     const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated: skipped, adapter: this.adapter,
-      sealed, sealTop,
+      sealed, sealTop, placeholders,
       ...(ownerNotes && { ownerTrash: { pending: ownerNotes, prepare: (node, path, revision, verify) =>
-        this.prepareOwnerNote(saved, record, node, path, revision, verify) } }),
+        this.withCleanupStore(saved, record, (store) => prepareOwnerNote(this.adapter, this.byteBudget, store,
+          node, path, revision, this.runtime(rootId)?.ownerEdit(node.id), verify)) } }),
       signal: this.lifecycle.signal, receipts: this.pluginDeletes, createdFolders: () => this.registry.createdFolders(), byteBudget: this.byteBudget,
       hostError: (error) => this.recordHostError(error) });
     if (result.gone) {
@@ -1129,64 +1141,6 @@ export class SyncEngine {
         async () => samePlacement(record, await current(true)), this.lifecycle.signal);
     }
     return result;
-  }
-
-  /** Never wait for a transfer while holding the placement queue. Each read owns its own lease. */
-  private async readOwnerNote(path: string, revision: number, hash: boolean) {
-    const stat = await this.adapter.stat(path, true);
-    if (!stat || !Number.isSafeInteger(stat.size) || stat.size < 0 || this.adapter.fileRevision(path) !== revision) return null;
-    const release = this.byteBudget.tryRead(stat.size);
-    if (!release) return null;
-    try {
-      const bytes = await this.adapter.readBinary(path);
-      if (bytes.length !== stat.size) return null;
-      const digest = hash ? await sha256Bytes(bytes) : undefined;
-      if (this.adapter.fileRevision(path) !== revision) return null;
-      return { text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), digest, ...stat };
-    } finally { release(); }
-  }
-
-  /** A replacement earns a new revision only after a stable read of the exact text we wrote. */
-  private async prepareOwnerNote(intent: CleanupIntent, root: RootRecord, node: LocalNode,
-    path: string, revision: number, verify: () => Promise<boolean>): Promise<number | null> {
-    const live = this.runtime(root.rootId)?.ownerEdit(node.id);
-    return this.withCleanupStore(intent, root, async (store) => {
-      const disk = await this.readOwnerNote(path, revision, !node.diskBaseline || !!node.fileBehind);
-      if (!disk) return null;
-      // The synced hash can lag an ingest, or match a later revert. Y3 also
-      // recognizes older saves while the file is catching up with the editor.
-      const behind = disk.digest && node.fileBehind?.includes(disk.digest);
-      if (!behind && node.diskBaseline) {
-        if (disk.text !== cachedText([node.diskBaseline])) return revision;
-      } else if (!behind) {
-        // Legacy rows have no exact baseline. Require corroborating disk evidence.
-        if (live && live.revision !== revision) return live.revision === null ? null : revision;
-        if (disk.digest !== node.syncedSha256) {
-          const changed = disk.size !== node.size || disk.mtime !== node.mtime;
-          return !live && node.syncedSha256 && changed ? revision : null;
-        }
-        if (disk.size !== node.size) return null;
-      }
-      let text = live?.text;
-      if (text === undefined) {
-        const updates = await store.updates(node.id);
-        if (!updates.length) return null;
-        text = cachedText(updates);
-      }
-      if (disk.text === text) return revision;
-      if (!await verify() || this.adapter.fileRevision(path) !== revision) return null;
-      const replacement = text;
-      let applied = false;
-      await this.adapter.processText(path, (current) => {
-        applied = current === disk.text;
-        return applied ? replacement : current;
-      });
-      if (!applied) return null;
-      const written = this.adapter.fileRevision(path);
-      if (written === null) return null;
-      const actual = await this.readOwnerNote(path, written, false);
-      return actual?.text === replacement ? written : null;
-    });
   }
 
   async applyModeChange(rootId: string, folderNodeId: string, mode: DownloadMode): Promise<void> {
@@ -1890,6 +1844,30 @@ export class SyncEngine {
     this.retireDocSocket();
     this.editorBindingToken = {};
     this.emitStatus();
+  }
+
+  /** Cold legacy turn-off has no producers. A missing registration grants
+   * only the host's restricted, independently verified tracked-file sweep. */
+  async stopLegacyShare(binding: Binding): Promise<void> {
+    const id = binding.vaultId;
+    const records = await this.registry.roots();
+    const registered = records.find((root) => root.rootId === id);
+    if (!this.legacyStoreName || records.some((root) => root.rootId !== id && root.storeName === this.legacyStoreName)) {
+      throw new Error('Legacy store belongs to another root');
+    }
+    const record = registered ?? rootRecord(binding, this.legacyStoreName);
+    if (record.storeName !== this.legacyStoreName || record.role === 'owner' || record.state === 'setting-up') {
+      throw new Error('Legacy share binding changed');
+    }
+    const saved = await this.withCleanupStore(null, record, async (_, current) => current);
+    if (!saved || saved.boundAt !== binding.boundAt || !saved.role || saved.role === 'owner') {
+      throw new Error('Shared Stop requires a committed binding');
+    }
+    if (!registered) {
+      this.records.set(id, record);
+      await this.prepareRootRecord(record, saved);
+    }
+    await this.stopRoot(id, 'stop');
   }
 
   async clearBinding(): Promise<void> {

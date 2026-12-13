@@ -513,7 +513,7 @@ export class RootActions {
   async stopSyncing(rootId: string): Promise<void> {
     const root = this.requiredRoot(rootId);
     const count = this.engine.placeholderCount(rootId);
-    const suffix = count === 0 ? ''
+    const suffix = root.role !== 'owner' ? ' Its files will be removed from this vault.' : count === 0 ? ''
       : ` ${count} ${count === 1 ? 'file' : 'files'} not downloaded here will be removed.`;
     const choice = await this.prompt({
       message: `Stop syncing ‘${root.name}’ on this device?${suffix}`,

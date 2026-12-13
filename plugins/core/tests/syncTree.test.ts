@@ -73,7 +73,7 @@ class RecordingFiles implements FileHooks {
   async fileCreatedLocally(id: string): Promise<void> { this.created.push(id); }
   async fileContentChanged(id: string): Promise<void> { this.changed.push(id); }
   async fileRemoved(id: string): Promise<void> { this.removed.push(id); }
-  async beforeRemoteRemoval(id: string): Promise<void> { this.beforeRemoval.push(id); }
+  async beforeRemoteRemoval(id: string, _mode: 'permanent' | 'trash'): Promise<void> { this.beforeRemoval.push(id); }
 }
 
 const makeStore = (() => {
@@ -349,6 +349,18 @@ describe('TreeSync local operation queue', () => {
     expect(await store.queued()).toEqual([operation]);
     expect(await store.nodes()).toEqual([localNode()]);
     tree.dispose(); store.close();
+  });
+
+  it('owner removal leaves a folder that replaced a tracked note untouched', async () => {
+    const store = await makeStore();
+    await store.mutate({ putNodes: [localNode()] });
+    const adapter = new MemoryVault({ 'Note.md/Private.md': 'local' });
+    const { tree } = makeTree(fileApi(), store, adapter);
+    await tree.applyRemotePage([{ seq: 2, kind: 'node.removed', node_id: NOTE_ID, node: null }], false, 2);
+    expect(await adapter.readText('Note.md/Private.md')).toBe('local');
+    expect(await store.nodes()).toEqual([]);
+    tree.dispose();
+    store.close();
   });
 
   it.each([false, true])('a removal whose local path is already absent skips trashing (removed by hook=%s)', async (removedByHook) => {
@@ -1871,7 +1883,7 @@ describe('TreeSync file nodes', () => {
     expect(await store.nodes()).toEqual([]);
   });
 
-  it.each(['feed', 'relist'] as const)('preserves an oversized file beside its remotely removed folder through %s', async (route) => {
+  it.each(['feed', 'relist'] as const)('trashes an oversized owner file and its remotely removed folder through %s', async (route) => {
     const store = await makeStore();
     await store.mutate({ putNodes: [
       localNode({ id: FOLDER_ID, kind: 'folder', name: 'Assets', path: 'Assets' }),
@@ -1880,14 +1892,16 @@ describe('TreeSync file nodes', () => {
     const adapter = new MemoryVault({ 'Assets/scan.pdf': 'oversized' });
     const files = new RecordingFiles();
     const { tree } = makeTree(fileApi(), store, adapter, undefined, files, () => 4);
-    files.beforeRemoteRemoval = vi.fn(async (id: string) => { await tree.splitOccupiedFile(id); });
+    vi.spyOn(files, 'beforeRemoteRemoval');
     if (route === 'feed') {
       await tree.applyRemotePage([{ seq: 2, kind: 'node.removed', node_id: FOLDER_ID, node: null }], false, 2);
     } else await tree.relist();
-    expect(files.beforeRemoteRemoval).toHaveBeenCalledTimes(1);
-    expect(await adapter.readText('Assets/scan (from Phone).pdf')).toBe('oversized');
-    expect(await adapter.stat('Assets')).not.toBeNull();
-    expect(await store.unsyncable()).toMatchObject([{ path: 'Assets/scan (from Phone).pdf', reason: 'too-large' }]);
+    expect(files.beforeRemoteRemoval).toHaveBeenCalledWith(NOTE_ID, 'trash');
+    expect(adapter.calls.filter((call) => call.method === 'trash')).toEqual([
+      { method: 'trash', path: 'Assets/scan.pdf' }, { method: 'trash', path: 'Assets' },
+    ]);
+    expect(await adapter.stat('Assets')).toBeNull();
+    expect(await store.unsyncable()).toEqual([]);
     expect(await store.nodes()).toEqual([]);
     expect(files.removed).toEqual([NOTE_ID]);
   });
@@ -2005,14 +2019,15 @@ describe('TreeSync file nodes', () => {
     const api = fileApi([root]);
     api.applyOps = vi.fn(async () => { throw new Error('offline'); });
     const { tree } = makeTree(api, store, adapter, undefined, files);
-    files.beforeRemoteRemoval = vi.fn(async (id: string) => { await tree.splitOccupiedFile(id); });
+    // An earlier edit/edit conflict already queued a separate local create.
+    await tree.splitOccupiedFile(NOTE_ID);
     if (route === 'feed') {
       await tree.applyRemotePage([{ seq: 2, kind: 'node.removed', node_id: FOLDER_ID, node: null }], false, 2);
     } else await tree.relist();
     tree.dispose();
     const copyPath = 'Library/Assets/Nested/scan (from Phone).pdf';
     expect(await adapter.readText(copyPath)).toBe('unsent');
-    expect(files.beforeRemoteRemoval).toHaveBeenCalledTimes(1);
+    expect(files.beforeRemoval).toEqual([NOTE_ID]);
     expect(files.removed).toEqual([NOTE_ID]);
     const nodes = await store.nodes();
     const copy = nodes.find((node) => node.path === copyPath);
@@ -2059,7 +2074,8 @@ describe('TreeSync file nodes', () => {
     const api = fileApi([root]);
     api.applyOps = vi.fn(async () => { throw new Error('offline'); });
     const { tree } = makeTree(api, store, adapter, undefined, files);
-    files.beforeRemoteRemoval = vi.fn(async (id: string) => { await tree.splitOccupiedFile(id); });
+    // An earlier edit/edit conflict already queued a separate local create.
+    await tree.splitOccupiedFile(NOTE_ID);
     if (route === 'relist') {
       await tree.relist();
     } else {
@@ -2076,7 +2092,7 @@ describe('TreeSync file nodes', () => {
     const copyPath = 'Library/Assets/Nested/scan (from Phone).pdf';
     const copy = (await store.nodes()).find((node) => node.path === copyPath)!;
     expect(copy).toMatchObject({ kind: 'file' });
-    expect(files.beforeRemoteRemoval).toHaveBeenCalledTimes(1);
+    expect(files.beforeRemoval).toEqual([NOTE_ID]);
     expect(files.removed).toEqual([NOTE_ID]);
     expect.soft((await store.queued()).map((op) => op.name))
       .toEqual(['Assets', 'Nested', 'scan (from Phone).pdf']);
@@ -2125,8 +2141,8 @@ describe('TreeSync file nodes', () => {
     const adapter = new MemoryVault({ 'Library/Assets/Nested/scan.pdf': 'unsent' });
     const api = fileApi([root]);
     api.applyOps = vi.fn(async () => { throw new Error('offline'); });
-    const { tree, files } = makeTree(api, store, adapter);
-    files.beforeRemoteRemoval = async (id) => { await tree.splitOccupiedFile(id); };
+    const { tree } = makeTree(api, store, adapter);
+    await tree.splitOccupiedFile(NOTE_ID);
     await tree.applyRemotePage([{ seq: 2, kind: 'node.removed', node_id: NOTE_ID, node: null }], false, 2);
     const oldPath = 'Library/Assets/Nested/scan (from Phone).pdf';
     const path = 'Library/Assets/Nested/Local/Deep/kept.pdf';

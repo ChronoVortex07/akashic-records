@@ -1601,12 +1601,31 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (binding === null) return;
     const confirmed = await confirmAction(
       this.app,
-      'Sync stops on this device. Your files stay here and on the server.',
+      isSharedBinding(binding)
+        ? `Stop syncing ‘${binding.vaultName}’ on this device? Its files will be removed from this vault.`
+        : 'Sync stops on this device. Your files stay here and on the server.',
     );
     if (!confirmed || this.disposed || this.syncBinding !== binding) return;
     this.closeSyncModals();
-    if (this.syncEngine !== null) await this.syncEngine.clearBinding();
-    else {
+    if (this.syncEngine !== null) await this.syncEngine.stopRoot(binding.vaultId, 'stop');
+    else if (isSharedBinding(binding)) {
+      // Use the same journal and placement protections without starting a feed,
+      // opening editors or requiring a connection. Retirement still cancels it.
+      const legacyStoreName = `akashic-records-sync:${this.installId}`;
+      const engine = new SyncEngine({
+        api: this.createSyncApi(), registry: this.syncRegistry, adapter: this.vaultAdapter, legacyStoreName,
+        openStore: (name) => name === legacyStoreName ? this.openSyncStore() : openLocalStore(name, indexedDB),
+        onStoreReleased: (name) => this.releaseSyncStore(name), deleteStore: deleteLocalStore,
+        serviceUrl: binding.serviceUrl, userId: binding.userId, deviceName: '', deviceSessionId: '',
+        createThumbnailRenderer: () => createBrowserThumbnailRenderer(this.app),
+      });
+      this.syncEngine = engine;
+      try { await engine.stopLegacyShare(binding); }
+      finally {
+        if (this.syncEngine === engine) this.syncEngine = null;
+        await engine.stop();
+      }
+    } else {
       const store = await this.openSyncStore();
       const check = () => {
         if (this.disposed || this.syncBinding !== binding) throw new Error('Sync binding changed during turn-off');
@@ -1615,6 +1634,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       check();
       await store.clear();
     }
+    if (this.disposed || this.syncBinding !== binding) return;
     this.filesSummaryNoticeShown = false;
     this.syncCacheGeneration++;
     this.syncBinding = null;

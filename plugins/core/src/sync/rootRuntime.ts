@@ -1363,10 +1363,6 @@ export class RootRuntime {
         adapter,
         nodes,
         splitOccupied: (nodeId, localOnly) => tree.splitOccupiedFile(nodeId, localOnly),
-        preserveRemoved: async (node) => {
-          if (this.rescue !== undefined) { await roleGate.preserve(node.path); return; }
-          await tree.splitOccupiedFile(node.id, true, true);
-        },
         recordCommitted: (nodeId, content) => tree.recordFileCommitted(nodeId, content),
         afterAnnounce: (nodeId, sha256, path, stat) => {
           void thumbnails.afterAnnounce(nodeId, sha256, path, stat);
@@ -1436,6 +1432,7 @@ export class RootRuntime {
       if (generation !== this.generation) return { committed, connected: false };
       this.lifecycleSignal?.throwIfAborted();
       const docs = new DocManager({
+        byteBudget,
         onNoteDocument: this.onNoteDocument,
         ...(monitor && { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => {
           if (reason === 'refusal') retryPass = true;
@@ -2186,6 +2183,7 @@ class RoutedRootAdapter implements VaultAdapter {
   createEmptyFile(path: string): Promise<boolean> { return this.delegate.createEmptyFile(path); }
   createTextFile(path: string, text: string): Promise<boolean> { return this.delegate.createTextFile(path, text); }
   deleteFile(path: string): Promise<void> { return this.delegate.deleteFile(path); }
+  canRemoveFolder(path: string): boolean { return this.delegate.canRemoveFolder?.(path) ?? true; }
   removePermanent(path: string, kind: LocalEntry['kind']): Promise<void> {
     return this.delegate.removePermanent(path, kind);
   }

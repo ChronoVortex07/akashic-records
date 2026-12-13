@@ -40,6 +40,8 @@ export interface VaultAdapter {
   createEmptyFile(path: string): Promise<boolean>;
   /** Permanently deletes a file. Reserved for plugin-created empty placeholders. */
   deleteFile(path: string): Promise<void>;
+  /** False when a filtered listing hides a protected placement or local boundary. */
+  canRemoveFolder?(path: string): boolean;
   /** Removes one verified file or physically empty folder, never its descendants. */
   removePermanent(path: string, kind: 'file' | 'folder'): Promise<void>;
   /** Atomically replaces an existing file from its current text. */

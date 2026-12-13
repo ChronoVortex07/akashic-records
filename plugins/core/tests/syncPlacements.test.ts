@@ -7,7 +7,7 @@ import { PlacedRootAdapter } from '../src/sync/placedAdapter';
 import { PlacementIndex } from '../src/sync/placements';
 import { classify, isAlwaysLocal } from '../src/sync/paths';
 import type { RootRecord } from '../src/sync/registry';
-import { trashSyncedEntries } from '../src/sync/tree';
+import { removeSyncedEntries } from '../src/sync/tree';
 import { MemoryVault } from './memoryVault';
 import { deferred } from './helpers';
 
@@ -391,20 +391,37 @@ describe('placed root adapter', () => {
     ]);
   });
 
-  it.each(['Make local', 'child placement'] as const)('P2a F6 cleanup preserves physically nonempty folders containing %s', async (boundary) => {
+  it('shared removal includes tracked disk entries missing from the loaded index', async () => {
+    const record = root(FIRST, 'Work');
+    const vault = new MemoryVault({}, '.obsidian', { 'Work/Assets/doc.pdf': 'shared' });
+    const adapter = new PlacedRootAdapter(vault, record, new PlacementIndex([record], new Map(), '.obsidian'));
+    const folder = { id: FIRST, parentId: null, name: 'Assets', kind: 'folder' as const, revision: 1,
+      path: 'Assets', syncedSha256: null, mtime: 0, size: 0 };
+    await removeSyncedEntries(adapter, [folder, { ...folder, id: FILE, parentId: FIRST, name: 'doc.pdf',
+      kind: 'file', path: 'Assets/doc.pdf' }], 'permanent');
+    expect(await vault.pathExists('Work/Assets/doc.pdf')).toBe(false);
+    expect(await vault.pathExists('Work/Assets')).toBe(false);
+  });
+
+  it.each([
+    ['Make local', 'trash'], ['Make local', 'permanent'], ['child placement', 'trash'], ['child placement', 'permanent'],
+  ] as const)('P2a F6 cleanup preserves physically nonempty folders containing %s (%s)', async (boundary, mode) => {
     const records = [root(FIRST, 'Work')];
     if (boundary === 'child placement') records.push(root(SECOND, 'Work/Projects/Private'));
     const index = new PlacementIndex(records,
       new Map([[FIRST, boundary === 'Make local' ? ['Projects/Private'] : []]]), '.obsidian');
     const vault = new MemoryVault({ 'Work/Projects/Private/secret.pdf': 'private bytes' });
     const adapter = new PlacedRootAdapter(vault, records[0]!, index);
-    await trashSyncedEntries(adapter, [{ id: FILE, parentId: null, name: 'Projects',
-      kind: 'folder', revision: 1, path: 'Projects', syncedSha256: null, mtime: 0, size: 0 }]);
+    await removeSyncedEntries(adapter, [{ id: FILE, parentId: null, name: 'Projects',
+      kind: 'folder', revision: 1, path: 'Projects', syncedSha256: null, mtime: 0, size: 0 }], mode);
 
     expect(await vault.readText('Work/Projects/Private/secret.pdf')).toBe('private bytes');
     expect(vault.calls).not.toContainEqual({ method: 'trash', path: 'Work/Projects' });
     await vault.createFolder('Work/Empty');
-    await adapter.trash('Empty');
+    await removeSyncedEntries(adapter, [{ id: FILE, parentId: null, name: 'Empty',
+      kind: 'folder', revision: 1, path: 'Empty', syncedSha256: null, mtime: 0, size: 0 }], mode);
+    expect(vault.calls).toContainEqual(mode === 'trash' ? { method: 'trash', path: 'Work/Empty' }
+      : { method: 'removePermanent', path: 'Work/Empty', kind: 'folder' });
     expect(await vault.pathExists('Work/Empty')).toBe(false);
   });
 

@@ -10,7 +10,7 @@ import type { LocalNode } from './store';
 
 // Resolve the whole missing component, regardless of which kick or account row arrived first.
 export function lossGroup(trigger: RootRecord, reason: CleanupReason, records: readonly RootRecord[],
-  visible: ReadonlyMap<string, unknown>) {
+  visible: ReadonlyMap<string, Pick<RootRecord, 'role'>>) {
   if (reason === 'stop') return { lead: trigger, roots: [trigger], reason };
   const missing = records.filter((root) => root.state !== 'setting-up' && !visible.has(root.rootId) &&
     (root.role === 'owner') === (trigger.role === 'owner'));
@@ -30,8 +30,9 @@ export function lossGroup(trigger: RootRecord, reason: CleanupReason, records: r
   };
   const lead = leadOf(trigger);
   const roots = missing.filter((root) => leadOf(root).rootId === lead.rootId);
-  if (lead.role === 'owner') reason = 'owner-trash';
-  else if (lead.mount && visible.has(lead.mount.parentRootId)) reason = 'remote-delete';
+  const parent = lead.mount && visible.get(lead.mount.parentRootId);
+  if ((parent ?? lead).role === 'owner') reason = 'owner-trash';
+  else if (parent) reason = 'remote-delete';
   return { lead, roots, reason };
 }
 
@@ -41,6 +42,7 @@ export interface SweepInput {
   /** A successful claim is good for this call only. On restart only absence can be checked. */
   sealed?: boolean;
   sealTop?: () => Promise<void>;
+  placeholders?: ReadonlySet<string>;
   ownerTrash?: {
     pending: ReadonlyMap<string, LocalNode>;
     /** Return the verified file revision for Obsidian trash, or null to defer. */
@@ -97,7 +99,7 @@ export function exactKind(adapter: VaultAdapter, path: string): Promise<RootReco
 }
 
 /** The caller serializes this walk with placement publication. Re-read its proof after disk waits. */
-export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean; protectedPaths: string[] }> {
+export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean; keptLocal?: boolean; protectedPaths: string[] }> {
   const { adapter, protectedPaths, receipts, current } = input;
   const record = { ...input.record }, top = record.path;
   const vacated = (path: string) => input.vacated?.some((other) => containsPath(other, path));
@@ -120,11 +122,12 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     const check = () => revision === undefined || adapter.fileRevision(path) === revision;
     const stillOwned = async () => await verify() && !overlaps(protectedPaths, path) && check();
     const trash = kind === 'file' && input.ownerTrash;
-    if (trash) {
+    const placeholder = kind === 'file' && input.placeholders?.has(path);
+    if (trash || placeholder) {
       if (await exactKind(adapter, path) !== 'file') return;
       const initialRevision = adapter.fileRevision(path);
       if (initialRevision === null || !check()) { deferred = true; return; }
-      const pending = trash.pending.get(path);
+      const pending = trash && trash.pending.get(path);
       const prepared = pending ? await trash.prepare(pending, path, initialRevision, stillOwned) : initialRevision;
       if (prepared === null) { deferred = true; return; }
       // processText invalidates the original proof. Check the verified revision
@@ -139,14 +142,27 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
         return;
       }
     }
-    if (trash) {
+    if (placeholder && (await adapter.stat(path, true))?.size === 0) {
+      if (!check()) { deferred = true; return; }
+      input.signal?.throwIfAborted();
+      await receipts.perform(path, () => adapter.deleteFile(path), true);
+    } else if (trash) {
       if (!check()) { deferred = true; return; }
       input.signal?.throwIfAborted();
       await receipts.perform(path, () => adapter.trash(path), true);
     } else await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
   };
+  // Owner trash has authority over tracked content only. Do not even
+  // descend into unrelated folders that happen to share the placement.
+  const owned = input.ownerTrash && new Map(input.tracked.filter((node) => !node.mount).map((node) =>
+    [record.kind === 'file' ? top : `${top}/${node.path}`, node.kind === 'folder' ? 'folder' : 'file']));
+  let keptLocal = false;
   const walk = async (path: string, kind: RootRecord['kind']): Promise<void> => {
     if (invalid || vacated(path) || protectedPaths.some((other) => containsPath(other, path))) return;
+    if (owned && !(path === top && kind === 'folder') && owned.get(path) !== kind) {
+      keptLocal = true;
+      return;
+    }
     if (kind === 'folder') {
       const { files, folders } = await adapter.listPath(path);
       if (!await verify()) return;
@@ -214,6 +230,9 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     if (!kind && !overlaps(protectedPaths, top) && await verify()) await input.sealTop?.();
     if (kind && await verify()) await walk(top, kind);
     gone = !invalid && await exactKind(adapter, top) === null && await verify() && !overlaps(protectedPaths, top);
+  }
+  if (keptLocal && !gone && !invalid && !deferred && await verify() && !overlaps(protectedPaths, top)) {
+    return { gone, keptLocal, protectedPaths: [...protectedPaths] };
   }
   // Even a tracked-only sweep must wait for a deferred owner note.
   return { gone, protectedPaths: deferred ? [...protectedPaths, top] : [...protectedPaths] };

@@ -1777,6 +1777,98 @@ describe('SyncEngine multi-root core', () => {
     expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 1 unsent changes discarded']);
   });
 
+  it.each(['live', 'failed append', 'disk ahead', 'clean'] as const)(
+    'owner root trashed on another device puts the newest unsaved text and files in local trash (%s)', async (state) => {
+      const f = await twoRootFixture({ textA: 'base' });
+      const server = await startTestServer();
+      try {
+        const data = new Uint8Array([0, 127, 255]);
+        const content = { version_id: VERSION_A, sha256: await sha256Bytes(data), size: data.length, seq: 1 };
+        f.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'asset.bin', 'file', null, content));
+        const store = await openLocalStore('store-a', f.idb);
+        await store.mutate({ putNodes: [{ ...localNode(FILE_A, 'asset.bin', 'file', content.sha256, data.length),
+          contentVersionId: VERSION_A, contentSize: data.length, contentSeq: 1 }] });
+        store.close();
+        f.api.downloadRange = vi.fn(async () => data);
+        const { a, shared } = await attachTwoRoots(f, server);
+        await f.engine.rootsSettled();
+        f.docSockets[0]!.webSocket!.send = vi.fn();
+        if (state === 'failed append') vi.spyOn(a.store, 'appendUpdate').mockRejectedValue(new Error('storage full'));
+        if (state !== 'clean') {
+          shared.getText('content').insert(4, ' typed');
+          if (state === 'failed append') await vi.waitFor(() => expect(a.store.appendUpdate).toHaveBeenCalled());
+          else await vi.waitFor(async () => expect(await a.store.noteUploads()).toHaveLength(1));
+        }
+        if (state === 'disk ahead') await f.vault.writeText('A/Note.md', 'newer save');
+        const latest = state === 'clean' ? data : new Uint8Array([254, 1, 0]);
+        await f.vault.writeBinary('A/asset.bin', latest);
+        await f.vault.writeText('A/Private.md', 'untracked');
+        const trash = f.vault.trash.bind(f.vault);
+        const trashed = new Map<string, Uint8Array>();
+        vi.spyOn(f.vault, 'trash').mockImplementation(async (path) => {
+          trashed.set(path, await f.vault.readBinary(path));
+          await trash(path);
+        });
+        const start = Notice.messages.length;
+        f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+        await f.engine.stopRoot(ROOT_A, 'removed');
+        expect(new TextDecoder().decode(trashed.get('A/Note.md'))).toBe(
+          state === 'disk ahead' ? 'newer save' : state === 'clean' ? 'base' : 'base typed');
+        expect(trashed.get('A/asset.bin')).toEqual(latest);
+        expect(await f.vault.readText('A/Private.md')).toBe('untracked');
+        expect(await f.registry.localPaths()).toContain('A');
+        expect(await f.registry.pendingCleanups()).toEqual([]);
+        expect(f.engine.rootRecord(ROOT_A)).toBeNull();
+        expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.kind === 'file')).toBe(false);
+        expect(Notice.messages.slice(start)).toEqual([]);
+      } finally { await f.engine.stop(); await server.stop(); }
+    });
+
+  it.each(['owner', 'manager', 'editor', 'viewer'] as const)(
+    'individual remote note delete retires a queued update and follows ownership (%s)', async (role) => {
+      const f = await twoRootFixture({ roleA: role });
+      await f.engine.startAll();
+      const store = f.engine.runtime(ROOT_A)!.store;
+      const doc = new Y.Doc();
+      doc.getText('content').insert(0, 'base');
+      const diskBaseline = Y.encodeStateAsUpdate(doc);
+      doc.getText('content').insert(4, ' typed');
+      await f.vault.writeText('A/Note.md', 'base');
+      await store.mutate({ putNodes: [{ ...(await store.nodes())[0]!, diskBaseline, syncedSha256: await hash('older') }] });
+      await store.appendUpdate(NOTE_A, Y.encodeStateAsUpdate(doc), OP_A);
+      doc.destroy();
+      const trashed = captureTrash(f.vault);
+      await parentTree(f.engine).applyRemote([{ seq: 1, kind: 'node.removed', node_id: NOTE_A, node: null }]);
+      expect(trashed).toEqual(role === 'owner' ? ['base typed'] : []);
+      expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path === 'A/Note.md')).toBe(role !== 'owner');
+      expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+      expect(await f.vault.pathExists('A/Unsynced changes')).toBe(false);
+      expect(await store.noteUploads()).toEqual([]);
+      expect(await store.updates(NOTE_A)).toEqual([]);
+    });
+
+  it.each(['live', 'failed append', 'disk ahead'] as const)(
+    'individual owner note delete keeps the newest text (%s)', async (state) => {
+      vi.stubGlobal('window', { setTimeout, clearTimeout });
+      const f = await twoRootFixture();
+      const server = await startTestServer();
+      try {
+        const { a, shared } = await attachTwoRoots(f, server);
+        f.docSockets[0]!.webSocket!.send = vi.fn();
+        if (state === 'failed append') vi.spyOn(a.store, 'appendUpdate').mockRejectedValue(new Error('storage full'));
+        shared.getText('content').insert(5, ' typed');
+        if (state === 'failed append') await vi.waitFor(() => expect(a.store.appendUpdate).toHaveBeenCalled());
+        else await vi.waitFor(async () => expect(await a.store.noteUploads()).toHaveLength(1));
+        if (state === 'disk ahead') await f.vault.writeText('A/Note.md', 'newer save');
+        const trashed = captureTrash(f.vault);
+        await parentTree(f.engine).applyRemote([{ seq: 1, kind: 'node.removed', node_id: NOTE_A, node: null }]);
+        expect(trashed).toEqual([state === 'disk ahead' ? 'newer save' : 'alpha typed']);
+        expect(await a.store.noteUploads()).toEqual([]);
+        expect(await a.store.updates(NOTE_A)).toEqual([]);
+        expect(await a.store.pendingHooks()).toEqual([]);
+      } finally { await f.engine.stop(); await server.stop(); }
+    });
+
   it('owner trash keeps a live edit when the synced hash lags the exact disk baseline', async () => {
     const f = await twoRootFixture();
     const server = await startTestServer();
@@ -1960,6 +2052,73 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.stopRoot(ROOT_A, 'removed');
     expect(trashed).toEqual([ahead ? 'newer disk edit' : 'pending update']);
     expect(Notice.messages.slice(start)).toEqual([]);
+  });
+
+  it('Stop removes a non-owner placement, leaves no notice and permits Add to this vault', async () => {
+    const f = await twoRootFixture({ roleA: 'manager' });
+    await f.registry.setAutoAdd(true);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions, api } = actionFixture(f, async () => 'stop');
+    const start = Notice.messages.length;
+    await actions.stopSyncing(ROOT_A);
+    expect(await f.registry.stopped(ROOT_A)).toBe(true);
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.vault.readText('B/Note.md')).toBe('bravo');
+    expect(api.leave).not.toHaveBeenCalled();
+    expect(api.trashRoot).not.toHaveBeenCalled();
+    expect(Notice.messages.slice(start)).toEqual([]);
+    const account = new AccountSync(f.engine, f.registry, {
+      getAccountFeed: async () => ({ events: [], cursor: 10, reset: true }),
+      listRoots: async () => f.visibleRoots, listPlacements: async () => [],
+    }, { onAccount: () => () => undefined }, new RootActionCoordinator(), f.clock);
+    await account.catchUp();
+    expect(f.engine.rootRecord(ROOT_A)).toBeNull();
+    await actions.addRoots([ROOT_A]);
+    expect(await f.registry.stopped(ROOT_A)).toBe(false);
+    const restored = f.engine.rootRecord(ROOT_A)!;
+    expect(await f.vault.pathExists(`${restored.path}/Note.md`)).toBe(true);
+    await account.stop();
+  });
+
+  it('offline shared Stop journals before relocating a held descendant and keeps it available', async () => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.api.listRoots = vi.fn(async () => { throw new Error('offline'); });
+    const rename = f.vault.rename.bind(f.vault);
+    vi.spyOn(f.vault, 'rename').mockImplementation(async (from, to) => {
+      expect(await f.registry.pendingCleanups()).toMatchObject([{ reason: 'stop', moves: [{ from, to }] }]);
+      expect(await f.registry.stopped(ROOT_A)).toBe(true);
+      await rename(from, to);
+    });
+    await f.engine.stopRoot(ROOT_A, 'stop');
+    expect(f.api.listRoots).not.toHaveBeenCalled();
+    const survivor = f.engine.rootRecord(ROOT_B)!;
+    expect(survivor.mount).toBeUndefined();
+    expect(await f.vault.readText(`${survivor.path}/Note.md`)).toBe('bravo');
+    expect(f.engine.rootForPath(`${survivor.path}/Note.md`)).toBe(f.engine.runtime(ROOT_B));
+    expect(f.engine.runtime(ROOT_B)).not.toBeNull();
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
+  it.each(['owner', 'editor'] as const)('whole-root removal retires only proven empty placeholders with deleteFile (%s)', async (role) => {
+    const f = await twoRootFixture({ roleA: role });
+    const store = await openLocalStore('store-a', f.idb);
+    for (const [id, name, text] of [[PLACEHOLDER_A, 'cold.bin', ''], [FILE_A, 'filled.bin', 'bytes']] as const) {
+      const digest = await hash('remote');
+      await store.mutate({ putNodes: [{ ...localNode(id, name, 'file', digest, 6), contentVersionId: VERSION_A,
+        contentSize: 6, contentSeq: 1 }] });
+      await store.putFileState({ nodeId: id, status: 'placeholder', placeholderPath: name, versionId: VERSION_A,
+        size: 6, sha256: digest, mtime: 0, pinned: false });
+      await f.vault.writeText(`A/${name}`, text);
+    }
+    store.close();
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    await f.engine.stopRoot(ROOT_A, role === 'owner' ? 'removed' : 'stop');
+    expect(f.vault.calls.filter((call) => call.method === 'deleteFile')).toEqual([{ method: 'deleteFile', path: 'A/cold.bin' }]);
+    expect(f.vault.calls).toContainEqual(role === 'owner' ? { method: 'trash', path: 'A/filled.bin' }
+      : { method: 'removePermanent', path: 'A/filled.bin', kind: 'file' });
+    expect(await f.vault.pathExists('A')).toBe(false);
   });
 
   it('shared Stop is silent and clears only its own placement without a listing', async () => {
@@ -2802,14 +2961,15 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.pathExists('A/Container/Shared')).toBe(false);
     const trashed = f.vault.calls.flatMap((call) => call.method === 'trash' ? [call.path] : []);
     expect(trashed.filter((path) => path.includes('Shared'))).toEqual([]);
-    expect(trashed.filter((path) => path === 'A/Container/Own.md')).toHaveLength(1);
+    expect(trashed).toEqual([]);
+    expect(f.vault.calls).toContainEqual({ method: 'removePermanent', path: 'A/Container/Own.md', kind: 'file' });
     expect(await f.vault.pathExists('A/Container/Shared/Clean.md')).toBe(false);
     expect(f.engine.runtime(ROOT_A)).not.toBeNull();
     expect(f.engine.runtime(ROOT_B)).toBeNull();
     expect(f.api.applyOps).not.toHaveBeenCalled();
   });
 
-  it.each(['owner', 'editor'] as const)('a mounted subtree removed while its parent is visible raises no sharing notice (%s)', async (role) => {
+  it.each(['owner', 'editor'] as const)('a mounted shared subtree deleted under a visible parent is permanent and silent unless owned (%s)', async (role) => {
     const f = await nestedFixture(true, role);
     await f.engine.startAll(); await f.engine.rootsSettled();
     expect(f.engine.rootRecord(ROOT_B)!.mount).toEqual({ parentRootId: ROOT_A, mountNodeId: REMOTE_FOLDER });
@@ -2826,7 +2986,20 @@ describe('SyncEngine multi-root core', () => {
     expect(f.engine.runtime(ROOT_B)).toBeNull();
     expect(f.engine.runtime(ROOT_A)).not.toBeNull();
     expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(false);
+    expect(f.vault.calls.some((c) => c.method === 'trash' && c.path === 'A/Shared/Note.md')).toBe(role === 'owner');
+    expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path === 'A/Shared/Note.md')).toBe(role !== 'owner');
     expect(Notice.messages.slice(notices)).toEqual([]);
+  });
+
+  it.each(['owner', 'editor'] as const)('a mounted delete uses the visible parent policy over stale child metadata (%s)', async (role) => {
+    const f = await nestedFixture(true, role === 'owner' ? 'editor' : 'owner');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const start = Notice.messages.length;
+    f.api.listRoots = async () => [{ ...f.outer, role }];
+    await f.engine.stopRoot(ROOT_B, 'removed');
+    expect(f.vault.calls.some((c) => c.method === 'trash' && c.path === 'A/Shared/Note.md')).toBe(role === 'owner');
+    expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path === 'A/Shared/Note.md')).toBe(role !== 'owner');
+    expect(Notice.messages.slice(start)).toEqual([]);
   });
 
   it('a direct-only grantee is told once when the owner deletes the shared sub-folder', async () => {
@@ -5090,11 +5263,12 @@ async function cleanupFixture(withLostChild = false, reason: CleanupIntent['reas
   return { ...f, visible, intent, lost, keep, sweep, relocateAndSweep, sweepChildAndRelocate };
 }
 
-async function twoRootFixture(options: { roleA?: RootRecord['role']; openPaths?: string[] } = {}) {
+async function twoRootFixture(options: { roleA?: RootRecord['role']; openPaths?: string[]; textA?: string } = {}) {
   const idb = new IDBFactory();
   const registry = await openRegistry(`roots-${Math.random()}`, idb);
   registries.push(registry);
   const roleA = options.roleA ?? 'owner';
+  const textA = options.textA ?? 'alpha';
   const records: RootRecord[] = [
     { rootId: ROOT_A, name: 'A', kind: 'folder', role: roleA, ownerName: 'Owner',
       storeName: 'store-a', path: 'A', state: 'active' },
@@ -5102,12 +5276,12 @@ async function twoRootFixture(options: { roleA?: RootRecord['role']; openPaths?:
       storeName: 'store-b', path: 'B', state: 'active' },
   ];
   for (const record of records) await registry.putRoot(record);
-  const vault = new MemoryVault({ 'A/Note.md': 'alpha', 'B/Note.md': 'bravo' });
+  const vault = new MemoryVault({ 'A/Note.md': textA, 'B/Note.md': 'bravo' });
   const nodes = new Map<string, NodeView[]>([
-    [ROOT_A, [nodeView(NOTE_A, 'Note.md', 'note', await hash('alpha'))]],
+    [ROOT_A, [nodeView(NOTE_A, 'Note.md', 'note', await hash(textA))]],
     [ROOT_B, [nodeView(NOTE_B, 'Note.md', 'note', await hash('bravo'))]],
   ]);
-  for (const [record, noteId, text] of [[records[0]!, NOTE_A, 'alpha'], [records[1]!, NOTE_B, 'bravo']] as const) {
+  for (const [record, noteId, text] of [[records[0]!, NOTE_A, textA], [records[1]!, NOTE_B, 'bravo']] as const) {
     const store = await openLocalStore(record.storeName, idb);
     await store.setBinding(rootBinding(record.rootId, record.name, record.role, record.ownerName));
     await store.mutate({ putNodes: [localNode(noteId, 'Note.md', 'note', await hash(text), text.length)] });
@@ -5118,13 +5292,13 @@ async function twoRootFixture(options: { roleA?: RootRecord['role']; openPaths?:
     role: record.role, ownerName: record.ownerName, kind: record.kind, parent: null, leadRootId: null }));
   api.listRoots = async () => visibleRoots;
   const base = engineFixture({ idb, registry, vault, api, ...(options.openPaths && { openPaths: options.openPaths }) });
-  return { ...base, idb, registry, vault, api, nodes,
+  return { ...base, idb, registry, vault, api, nodes, textA,
     get visibleRoots() { return visibleRoots; },
     set visibleRoots(value) { visibleRoots = value; } };
 }
 
 function configureRelay(f: Awaited<ReturnType<typeof twoRootFixture>>, server: Awaited<ReturnType<typeof startTestServer>>) {
-  for (const [id, value] of [[NOTE_A, 'alpha'], [NOTE_B, 'bravo']] as const) {
+  for (const [id, value] of [[NOTE_A, f.textA], [NOTE_B, 'bravo']] as const) {
     const doc = new Y.Doc();
     doc.getText('content').insert(0, value);
     server.kapi.documents.set(id, Y.encodeStateAsUpdate(doc));

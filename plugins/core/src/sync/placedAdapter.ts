@@ -110,6 +110,10 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.pluginDelete(vaultPath, () => this.adapter.deleteFile(vaultPath));
   }
 
+  canRemoveFolder(path: string): boolean {
+    return this.placements().physicalDescendant(this.root().rootId, path, true) !== null;
+  }
+
   async removePermanent(path: string, kind: LocalEntry['kind']): Promise<void> {
     if (!path) throw new Error('Cannot remove the placement folder');
     const version = this.placementVersion();
