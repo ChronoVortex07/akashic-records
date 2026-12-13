@@ -49,6 +49,48 @@ describe('access cleanup', () => {
     expect(await sweepPlacement(sweep)).toMatchObject({ gone: true });
   });
 
+  it('defers a placeholder with an unavailable physical stat before sealing the top', async () => {
+    const path = 'top.bin';
+    const vault = new MemoryVault({ [path]: '' });
+    const sealTop = vi.fn();
+    vi.spyOn(vault, 'stat').mockResolvedValue(null);
+    const sweep = { ...input(vault, { ...lost, kind: 'file', path }), placeholders: new Set([path]), sealTop };
+    expect(await sweepPlacement(sweep)).toMatchObject({ gone: false });
+    expect(sealTop).not.toHaveBeenCalled();
+    expect(await vault.pathExists(path)).toBe(true);
+  });
+
+  it('never permanently deletes owner bytes that reach a placeholder during the seal', async () => {
+    const path = 'top.bin';
+    const vault = new MemoryVault({ [path]: '' });
+    // The external save is visible on disk before Obsidian delivers its change event.
+    vi.spyOn(vault, 'fileRevision').mockReturnValue(0);
+    const sweep = { ...input(vault, { ...lost, role: 'owner', kind: 'file', path }),
+      tracked: [{ ...note, path, kind: 'file' as const }], placeholders: new Set([path]),
+      ownerTrash: { pending: new Map(), prepare: vi.fn() }, sealTop: () => vault.writeText(path, 'new bytes') };
+    expect(await sweepPlacement(sweep)).toMatchObject({ gone: false });
+    expect(await vault.readText(path)).toBe('new bytes');
+    expect(vault.calls.some((c) => c.method === 'deleteFile')).toBe(false);
+  });
+
+  it('a replacement stays protected after an attempted file-root placeholder deletion', async () => {
+    const path = 'top.bin';
+    const vault = new MemoryVault({ [path]: '' });
+    const sealTop = vi.fn();
+    const sweep = { ...input(vault, { ...lost, kind: 'file', path }), placeholders: new Set([path]), sealTop };
+    const remove = vault.deleteFile.bind(vault);
+    vi.spyOn(vault, 'deleteFile').mockImplementationOnce(async (at) => {
+      expect(sealTop).toHaveBeenCalledOnce();
+      await remove(at);
+      await vault.writeText(at, 'replacement');
+      throw new Error('interrupted');
+    });
+    await expect(sweepPlacement(sweep)).rejects.toThrow('interrupted');
+    expect(await sweepPlacement({ ...sweep, sealed: true })).toMatchObject({ gone: false });
+    expect(await vault.readText(path)).toBe('replacement');
+    expect(vault.deleteFile).toHaveBeenCalledOnce();
+  });
+
   it('preserves a folded survivor and its ancestors while removing safe siblings', async () => {
     const vault = new MemoryVault({ 'A/Group/Keep/Own.md': 'own', 'A/Group/Keep2/Other': 'lost', 'A/Extra': 'lost' });
     const result = await sweepPlacement({ ...input(vault), protectedPaths: ['a/group/KEEP'] });

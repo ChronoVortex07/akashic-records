@@ -70,6 +70,14 @@ export class MemoryVault implements RawVaultAdapter {
     this.hiddenEntries.set(path, { path, kind: 'file', mtime: this.nextMtime++, size: byteLength(text), text });
   }
 
+  indexHiddenFile(path: string): void {
+    const entry = this.hiddenEntries.get(path);
+    if (entry?.kind !== 'file') throw new Error(`Expected a hidden file at vault path: ${path}`);
+    this.addParents(path);
+    this.hiddenEntries.delete(path);
+    this.entries.set(path, entry);
+  }
+
   async list(): Promise<LocalEntry[]> {
     this.calls.push({ method: 'list' });
     return [...this.entries.values()]
@@ -228,6 +236,10 @@ export class MemoryVault implements RawVaultAdapter {
     this.addParents(`${path}/child`);
   }
 
+  loadedKind(path: string): LocalEntry['kind'] | null {
+    return this.entries.get(path)?.kind ?? null;
+  }
+
   async placementKind(path: string): Promise<LocalEntry['kind'] | null> {
     return (this.entries.get(path) ?? this.hiddenEntries.get(path))?.kind ?? null;
   }
@@ -294,9 +306,10 @@ export class MemoryVault implements RawVaultAdapter {
     }
   }
 
-  async stat(path: string): Promise<{ mtime: number; size: number } | null> {
+  async stat(path: string, physical = false): Promise<{ mtime: number; size: number } | null> {
     this.calls.push({ method: 'stat', path });
-    const entry = this.entries.get(path);
+    const entry = this.entries.get(path) ?? (physical ? this.hiddenEntries.get(path) : undefined);
+    if (physical && entry?.kind !== 'file') return null;
     return entry === undefined ? null : { mtime: entry.mtime, size: entry.size };
   }
 

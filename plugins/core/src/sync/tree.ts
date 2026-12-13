@@ -422,15 +422,22 @@ export class TreeSync {
     }
   }
 
-  /** Retire source protection in the same transaction that records the observed placement. */
+  /** Never retire source protection before recording the observed placement. */
   private async updatePreservedPaths(from: string | undefined, to: string | null, placement?: TreeMutation): Promise<void> {
     const { previous, moved } = from === undefined ? { previous: [], moved: [] } : this.preservedMove(from, to);
     if (!previous.length) {
       if (placement) await this.store.mutate(placement);
       return;
     }
-    await this.store.mutate({ ...placement, deleteUnsyncablePaths: [...(placement?.deleteUnsyncablePaths ?? []), ...previous],
-      putUnsyncable: [...(placement?.putUnsyncable ?? []), ...moved] });
+    if (this.roleGate?.restoring && placement?.putTreeNodes && moved.length) {
+      // renameProtected already covered both paths. A failed exclusion cleanup
+      // must leave the verified placement durable for the next read-only pass.
+      await this.store.mutate(placement);
+      await this.store.mutate({ deleteUnsyncablePaths: previous });
+    } else {
+      await this.store.mutate({ ...placement, deleteUnsyncablePaths: [...(placement?.deleteUnsyncablePaths ?? []), ...previous],
+        putUnsyncable: [...(placement?.putUnsyncable ?? []), ...moved] });
+    }
     for (const path of previous) this.unsyncableByPath.delete(path);
     for (const record of moved) this.unsyncableByPath.set(record.path, record);
   }
@@ -1576,6 +1583,12 @@ export class TreeSync {
     await this.replayPendingHooks();
   }
 
+  private async hasMoveSource(path: string): Promise<boolean> {
+    const present = await this.adapter.pathExists(path);
+    if (present !== (this.adapter.loadedKind(path) !== null)) throw new Error(`Waiting for vault index: ${path}`);
+    return present;
+  }
+
   private async applyUpsert(
     node: NodeView,
     deferredKey?: string,
@@ -1609,9 +1622,12 @@ export class TreeSync {
     let contentMissing = false;
     let linkedFile = false;
     let uploadAdoptedFile = false;
+    const moving = existing !== undefined && existing.path !== desiredPath;
     let occupied = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
-    if (existing !== undefined && existing.path !== desiredPath) {
-      const sourceExists = knownPaths?.has(existing.path) ?? await this.adapter.stat(existing.path) !== null;
+    if (moving) {
+      const sourceExists = await this.hasMoveSource(existing.path);
+      // A relist and the loaded index can both miss a physical occupant.
+      occupied ||= await this.adapter.pathExists(desiredPath);
       if (sourceExists && (!occupied || nameKey(existing.path) === nameKey(desiredPath))) {
         await this.renameProtected(existing.path, desiredPath);
         movedFrom = existing.path;
@@ -1624,12 +1640,14 @@ export class TreeSync {
         }
       } else if (sourceExists && !this.roleGate?.restoring) {
         return;
-      } else if (!sourceExists && occupied && node.kind === 'file' && this.index.byPath(desiredPath) === null &&
-          !this.files.verifyingWrite?.(existing.path) &&
-          (await this.store.fileStates()).some((row) => row.nodeId === node.id && row.status === 'placeholder' &&
-            row.placeholderPath === existing.path)) {
-        // A missing placeholder did not move onto this occupant. Resolve the
-        // collision now, before a following removal can claim the new path.
+      } else if (!sourceExists && occupied) {
+        // Only an observed rename carries ownership. A removal can arrive
+        // before even an in-flight download gets to verify its write.
+        if (node.kind !== 'file' || this.index.byPath(desiredPath) !== null ||
+            await (this.adapter.exactKind?.(desiredPath) ?? exactKind(this.adapter, desiredPath)) !== 'file' ||
+            this.adapter.loadedKind(desiredPath) !== 'file' || this.roleGate?.role() === 'viewer') {
+          throw new Error(`Unverified remote move destination: ${desiredPath}`);
+        }
         await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey, { localOnly: true, snapshot: relist?.snapshot });
         return;
       }
@@ -1658,7 +1676,10 @@ export class TreeSync {
       }
     }
     if (!occupied) {
-      if (!await this.createRemoteEntry(node.kind, desiredPath) && existing === undefined) {
+      const created = moving && node.kind === 'folder' ? await this.adapter.createFolderExclusive(desiredPath)
+        : await this.createRemoteEntry(node.kind, desiredPath);
+      if (!created && moving) throw new Error(`Remote move destination became occupied: ${desiredPath}`);
+      if (!created && existing === undefined) {
         // An entry appeared after the inventory.
         await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
         return;
@@ -1674,6 +1695,9 @@ export class TreeSync {
       uploadAdoptedFile = linkedFile && node.content === null;
     }
     const local = await this.localFromView(node, desiredPath);
+    if (moving && !occupied && node.kind === 'file' && await this.adapter.pathExists(desiredPath)) {
+      throw new Error(`Remote move destination became occupied: ${desiredPath}`);
+    }
     const previousHash = existing?.syncedSha256 ?? adoptedSha256 ?? null;
     const hooks: PendingHook[] = node.kind === 'file'
       ? uploadAdoptedFile ? createdHooks(local)
@@ -1703,10 +1727,12 @@ export class TreeSync {
     if (path === null) return;
     let movedFrom: string | undefined;
     if (existing !== undefined && existing.path !== path) {
-      if (await this.adapter.stat(existing.path) !== null) {
-        if (await this.adapter.stat(path) !== null && pathKey(path) !== pathKey(existing.path)) return;
+      if (await this.hasMoveSource(existing.path)) {
+        if (await this.adapter.pathExists(path) && pathKey(path) !== pathKey(existing.path)) return;
         await this.renameProtected(existing.path, path);
         movedFrom = existing.path;
+      } else if (await this.adapter.pathExists(path) || this.adapter.loadedKind(path) !== null) {
+        throw new Error(`Unverified remote move destination: ${path}`);
       }
     }
     const updated = existing !== undefined && (node.revision < existing.revision || queued)
@@ -1851,6 +1877,9 @@ export class TreeSync {
         await this.createRemoteEntry(journal.node.kind, journal.path);
       }
       const local = await this.localFromView(journal.node, journal.path);
+      if (journal.localOnly && journal.node.kind === 'file' && await this.adapter.pathExists(journal.path)) {
+        throw new Error(`Conflict source became occupied: ${journal.path}`);
+      }
       // Keep the existing copy journal until its vault-wide reservation is durable.
       if (journal.reserveLocal) await this.reserveLocal?.(journal.conflictPath);
       await this.store.mutate({
@@ -2393,8 +2422,9 @@ export async function removeSyncedEntries(
     // Permanent removal rechecks the physical kind itself, even for entries
     // missing from the loaded vault index. Trash requires a loaded object.
     if (mode === 'permanent') return adapter.pathExists(path);
-    if (await adapter.stat(path) === null) return false;
-    return await (adapter.exactKind?.(path) ?? exactKind(adapter, path)) === kind;
+    if (await (adapter.exactKind?.(path) ?? exactKind(adapter, path)) !== kind) return false;
+    if (adapter.loadedKind(path) !== kind) throw new Error(`Waiting for vault index: ${path}`);
+    return true;
   };
   const files = nodes.filter((node) => node.kind !== 'folder')
     .sort((left, right) => right.path.length - left.path.length);
@@ -2407,16 +2437,10 @@ export async function removeSyncedEntries(
   const folders = nodes.filter((node) => node.kind === 'folder')
     .sort((left, right) => right.path.length - left.path.length);
   for (const folder of folders) {
-    if (!await matches(folder.path, 'folder')) continue;
-    let empty = false;
-    try {
-      const listing = await adapter.listPath(folder.path);
-      empty = listing.files.length === 0 && listing.folders.length === 0;
-    } catch {
-      empty = false;
-    }
     // A placed listing can hide a local item or live descendant root.
-    if (!empty || adapter.canRemoveFolder?.(folder.path) === false) continue;
+    if (adapter.canRemoveFolder?.(folder.path) === false || !await matches(folder.path, 'folder')) continue;
+    const { files, folders } = await adapter.listPath(folder.path);
+    if (files.length || folders.length || adapter.canRemoveFolder?.(folder.path) === false) continue;
     if (mode === 'permanent') await adapter.removePermanent(folder.path, 'folder');
     else await adapter.trash(folder.path);
   }

@@ -16,7 +16,7 @@ import { adoptSubtree, transferAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
-import { prepareOwnerNote } from './docs';
+import { ownerCacheAhead, prepareOwnerNote } from './docs';
 import { DownloadModeController } from './downloadModes';
 import { folderChain } from './downloadModes';
 import { selectPlacement } from './accountSync';
@@ -1056,16 +1056,17 @@ export class SyncEngine {
     let ownerNotes: Map<string, LocalNode> | undefined;
     const placeholders = new Set<string>();
     if (saved.reason === 'owner-trash' || saved.reason === 'remote-delete' || saved.reason === 'stop') {
-      const [states, uploads] = await this.withCleanupStore(saved, record, (store) =>
-        Promise.all([store.fileStates(), saved.reason === 'owner-trash' ? store.noteUploads() : []]));
-      const receipts = new Map(states.map((row) => [row.nodeId, ownedPlaceholderPath(row)]));
-      const pending = new Set(uploads.map((row) => row.nodeId));
       if (saved.reason === 'owner-trash') ownerNotes = new Map();
-      for (const node of tracked) {
-        const path = record.kind === 'file' ? record.path : record.path ? `${record.path}/${node.path}` : node.path;
-        if (node.kind === 'file' && receipts.get(node.id) === node.path) placeholders.add(path);
-        if (node.kind === 'note' && (pending.has(node.id) || this.runtime(rootId)?.ownerEdit(node.id))) ownerNotes?.set(path, node);
-      }
+      await this.withCleanupStore(saved, record, async (store) => {
+        const receipts = new Map((await store.fileStates()).map((row) => [row.nodeId, ownedPlaceholderPath(row)]));
+        for (const node of tracked) {
+          const path = record.kind === 'file' ? record.path : record.path ? `${record.path}/${node.path}` : node.path;
+          if (node.kind === 'file' && receipts.get(node.id) === node.path) placeholders.add(path);
+          if (ownerNotes && node.kind === 'note' && (this.runtime(rootId)?.ownerEdit(node.id) || await ownerCacheAhead(store, node))) {
+            ownerNotes.set(path, node);
+          }
+        }
+      });
     } else if (saved.boundAt) await this.withCleanupStore(saved, record, async () => undefined);
     const protectedPaths: string[] = [];
     const blocked = new Set(paths);

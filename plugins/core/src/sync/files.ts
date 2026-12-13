@@ -36,8 +36,6 @@ export interface FilesApi {
  * nodes, FileState, Transfer and disk reconstruct the queue after a crash in start().
  */
 export interface FileHooks {
-  /** Post-write verification owns any move collision while a download is settling. */
-  verifyingWrite?(path: string): boolean;
   fileCreatedLocally(nodeId: string): Promise<void>;
   fileContentChanged(nodeId: string): Promise<void>;
   fileRemoved(nodeId: string): Promise<void>;
@@ -835,8 +833,6 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     return node?.path === path && state?.status === 'synced' && state.versionId !== null &&
       state.versionId === node.contentVersionId;
   }
-
-  verifyingWrite(path: string): boolean { return this.writtenFile?.path === path; }
 
   isPlaceholder(path: string): boolean {
     if (this.disposed) return false;

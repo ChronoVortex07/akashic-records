@@ -429,13 +429,35 @@ describe('SyncEngine lifecycle', () => {
       fault.mockRestore();
       expect(await f.vault.readText(moved.path)).toBe('keep me');
       expect.soft(await f.store.unsyncable()).toEqual([exclusion, moved]);
-      expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Renamed' }));
+      // Commit the observed move before dropping either exclusion. Restart
+      // must not infer that this occupant moved just because the source is gone.
+      expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Shared' }));
       await f.start((await f.store.getBinding())!);
     } else await f.start(editor);
     expect(await f.vault.readText(moved.path)).toBe('keep me');
     expect(await f.store.unsyncable()).toEqual(fail ? [exclusion, moved] : [moved]);
     expect(await f.vault.pathExists('Shared/refused.md')).toBe(false);
     expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Shared' }));
+  });
+
+  it('a protected destination alone cannot prove a folder move after interrupted publication', async () => {
+    const { f, id, editor, exclusion, moved } = await rejectedRenameFixture();
+    const mutate = f.store.mutate.bind(f.store);
+    const fault = vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
+      if (mutation.putTreeNodes?.some((node) => node.id === id && node.path === 'Shared')) throw new Error('cannot record move');
+      await mutate(mutation);
+    });
+    await expect(f.start(editor)).rejects.toThrow('cannot record move');
+    fault.mockRestore();
+    expect(await f.store.unsyncable()).toEqual([exclusion, moved]);
+    expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Renamed' }));
+    await f.vault.rename('Shared', 'Aside');
+    await f.vault.writeText('Shared/private.md', 'unrelated');
+    await expect(f.start((await f.store.getBinding())!)).rejects.toThrow('Unverified remote move destination');
+    expect(await f.vault.readText('Shared/private.md')).toBe('unrelated');
+    expect(await f.vault.readText('Aside/local.bin')).toBe('keep me');
+    expect(await f.store.unsyncable()).toEqual([exclusion, moved]);
+    expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Renamed' }));
   });
 
   it('downgrade with zero unsent files announces only the change of role', async () => {

@@ -495,7 +495,7 @@ export class RootRuntime {
     this.frozenFiles = this.files?.status() ?? this.localFilesStatus ?? undefined;
     this.frozenChanges = this.arrivingChanges();
     if (ownerTrash && this.docs) {
-      for (const [id, text] of this.docs.pendingAccessText()) {
+      for (const [id, text] of this.docs.ownerTrashText()) {
         const path = this.trackedPath(id);
         this.ownerEdits.set(id, { text, revision: path === null ? null : this.adapter.fileRevision(path) });
       }
@@ -2173,6 +2173,7 @@ class RoutedRootAdapter implements VaultAdapter {
   list(): Promise<LocalEntry[]> { return this.delegate.list(); }
   pathExists(path: string): Promise<boolean> { return this.delegate.pathExists(path); }
   listPath(path: string): Promise<LocalDirectoryListing> { return this.delegate.listPath(path); }
+  loadedKind(path: string): LocalEntry['kind'] | null { return this.delegate.loadedKind(path); }
   exactKind(path: string): Promise<LocalEntry['kind'] | null> {
     return this.delegate.exactKind?.(path) ?? exactKind(this.delegate, path);
   }

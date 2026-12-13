@@ -341,6 +341,24 @@ export class DocManager implements DocHooks {
     return state?.document.getText(TEXT_KEY).toJSON() ?? work?.upload?.closedText;
   }
 
+  /** Relay acknowledgement says nothing about whether Obsidian has saved the editor. */
+  ownerTrashText(): ReadonlyMap<string, string> {
+    const texts = new Map<string, string>();
+    for (const id of this.notes.keys()) {
+      const text = this.ownerText(id);
+      if (text !== undefined) texts.set(id, text);
+    }
+    return texts;
+  }
+
+  private ownerText(id: string): string | undefined {
+    const state = this.states.get(id);
+    if (state && (state.work.live?.attached || state.pendingUpdates.some((update) => update.uploadId !== undefined))) {
+      return state.document.getText(TEXT_KEY).toJSON();
+    }
+    return this.notes.get(id)?.disk?.text;
+  }
+
   /** Omit text for a vault event: its file is read only after earlier document work has finished. */
   async ingestDisk(nodeId: string, text?: string, baseline?: Y.Doc): Promise<void> {
     this.ensureActive();
@@ -537,7 +555,7 @@ export class DocManager implements DocHooks {
    * leave the only copy of the latest edit in the live document. */
   async beforeRemoteRemoval(nodeId: string, mode: 'permanent' | 'trash'): Promise<void> {
     this.ensureActive();
-    const text = mode === 'trash' ? this.pendingText(nodeId) : undefined;
+    const text = mode === 'trash' ? this.ownerText(nodeId) : undefined;
     const state = this.states.get(nodeId);
     if (state) {
       state.remoteRemoval = true;
@@ -545,10 +563,10 @@ export class DocManager implements DocHooks {
       state.networkDocument.off('update', state.onNetworkUpdate);
     }
     this.retire(nodeId);
-    if (mode === 'permanent' || text === undefined &&
-        !(await this.store.noteUploads()).some((row) => row.nodeId === nodeId)) return;
+    if (mode === 'permanent') return;
     const node = await this.note(nodeId);
-    if (!node || !await this.adapter.pathExists(node.path)) return;
+    if (!node || text === undefined && !await ownerCacheAhead(this.store, node) ||
+        !await this.adapter.pathExists(node.path)) return;
     const revision = this.adapter.fileRevision(node.path);
     const prepared = revision === null ? null : await prepareOwnerNote(this.adapter, this.byteBudget, this.store,
       node, node.path, revision, text === undefined ? undefined : { text, revision }, async () => !this.disposed);
@@ -1986,6 +2004,16 @@ function mergeHandoverText(base: Y.Doc, ours: Y.Doc, theirs: string): string {
 
 type OwnerNoteAdapter = Pick<RawVaultAdapter, 'stat' | 'readBinary' | 'fileRevision' | 'processText'>;
 
+/** A closed editor can have a newer log, or a baseline ahead of an older Y3 save. */
+export async function ownerCacheAhead(store: LocalStore, node: LocalNode): Promise<boolean> {
+  if (node.fileBehind?.length) return true;
+  const updates = await store.updates(node.id);
+  if (!updates.length) return false;
+  if (!node.diskBaseline) return true;
+  if (updates.length === 1 && sameBytes(node.diskBaseline, updates[0])) return false;
+  return cachedText(updates) !== cachedText([node.diskBaseline]);
+}
+
 /** Never wait for a transfer while holding the placement queue. Each read owns its own lease. */
 async function readOwnerNote(adapter: OwnerNoteAdapter, byteBudget: ByteBudget, path: string, revision: number, hash: boolean) {
   const stat = await adapter.stat(path, true);
@@ -2024,8 +2052,9 @@ export async function prepareOwnerNote(adapter: OwnerNoteAdapter, byteBudget: By
   let text = live?.text;
   if (text === undefined) {
     const updates = await store.updates(node.id);
-    if (!updates.length) return null;
-    text = cachedText(updates);
+    if (updates.length) text = cachedText(updates);
+    else if (behind && node.diskBaseline) text = cachedText([node.diskBaseline]);
+    else return null;
   }
   if (disk.text === text) return revision;
   if (!await verify() || adapter.fileRevision(path) !== revision) return null;

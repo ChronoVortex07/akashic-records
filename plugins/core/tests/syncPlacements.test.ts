@@ -391,14 +391,22 @@ describe('placed root adapter', () => {
     ]);
   });
 
-  it('shared removal includes tracked disk entries missing from the loaded index', async () => {
+  it.each(['permanent', 'trash'] as const)('removal handles tracked disk entries missing from the loaded index (%s)', async (mode) => {
     const record = root(FIRST, 'Work');
     const vault = new MemoryVault({}, '.obsidian', { 'Work/Assets/doc.pdf': 'shared' });
     const adapter = new PlacedRootAdapter(vault, record, new PlacementIndex([record], new Map(), '.obsidian'));
     const folder = { id: FIRST, parentId: null, name: 'Assets', kind: 'folder' as const, revision: 1,
       path: 'Assets', syncedSha256: null, mtime: 0, size: 0 };
-    await removeSyncedEntries(adapter, [folder, { ...folder, id: FILE, parentId: FIRST, name: 'doc.pdf',
-      kind: 'file', path: 'Assets/doc.pdf' }], 'permanent');
+    const remove = () => removeSyncedEntries(adapter, [folder, { ...folder, id: FILE, parentId: FIRST, name: 'doc.pdf',
+      kind: 'file', path: 'Assets/doc.pdf' }], mode);
+    if (mode === 'trash') {
+      await expect(remove()).rejects.toThrow();
+      expect(await vault.readText('Work/Assets/doc.pdf')).toBe('shared');
+      expect(vault.calls.some((call) => call.method === 'trash')).toBe(false);
+      vault.indexHiddenFile('Work/Assets/doc.pdf');
+    }
+    await remove();
+    if (mode === 'trash') expect(vault.calls).toContainEqual({ method: 'trash', path: 'Work/Assets/doc.pdf' });
     expect(await vault.pathExists('Work/Assets/doc.pdf')).toBe(false);
     expect(await vault.pathExists('Work/Assets')).toBe(false);
   });

@@ -123,17 +123,26 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     const stillOwned = async () => await verify() && !overlaps(protectedPaths, path) && check();
     const trash = kind === 'file' && input.ownerTrash;
     const placeholder = kind === 'file' && input.placeholders?.has(path);
+    let emptyPlaceholder = false;
     if (trash || placeholder) {
       if (await exactKind(adapter, path) !== 'file') return;
       const initialRevision = adapter.fileRevision(path);
-      if (initialRevision === null || !check()) { deferred = true; return; }
+      if (initialRevision === null || !check() || adapter.loadedKind(path) !== 'file') { deferred = true; return; }
+      if (placeholder) {
+        const stat = await adapter.stat(path, true);
+        if (!stat || !Number.isSafeInteger(stat.size) || stat.size < 0) { deferred = true; return; }
+        emptyPlaceholder = stat.size === 0;
+      }
       const pending = trash && trash.pending.get(path);
       const prepared = pending ? await trash.prepare(pending, path, initialRevision, stillOwned) : initialRevision;
       if (prepared === null) { deferred = true; return; }
       // processText invalidates the original proof. Check the verified revision
       // on both sides of the irreversible top seal, including on restricted sweeps.
       revision = prepared;
-      if (await exactKind(adapter, path) !== 'file' || !await stillOwned()) { deferred = true; return; }
+      if (await exactKind(adapter, path) !== 'file' || !await stillOwned() || adapter.loadedKind(path) !== 'file') {
+        deferred = true;
+        return;
+      }
     }
     if (path === top) {
       await input.sealTop?.();
@@ -142,14 +151,12 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
         return;
       }
     }
-    if (placeholder && (await adapter.stat(path, true))?.size === 0) {
-      if (!check()) { deferred = true; return; }
+    if (emptyPlaceholder || trash) {
+      // An external save can reach disk during verification or sealing, before its vault event.
+      if (emptyPlaceholder && (await adapter.stat(path, true))?.size !== 0) { deferred = true; return; }
+      if (!check() || adapter.loadedKind(path) !== 'file') { deferred = true; return; }
       input.signal?.throwIfAborted();
-      await receipts.perform(path, () => adapter.deleteFile(path), true);
-    } else if (trash) {
-      if (!check()) { deferred = true; return; }
-      input.signal?.throwIfAborted();
-      await receipts.perform(path, () => adapter.trash(path), true);
+      await receipts.perform(path, () => emptyPlaceholder ? adapter.deleteFile(path) : adapter.trash(path), true);
     } else await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
   };
   // Owner trash has authority over tracked content only. Do not even

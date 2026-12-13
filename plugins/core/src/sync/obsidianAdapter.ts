@@ -284,6 +284,12 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     await this.write([path], () => trashLocally(this.requireEntry(path), false));
   }
 
+  loadedKind(path: string): LocalEntry['kind'] | null {
+    const entry = this.app.vault.getAbstractFileByPath(path);
+    if (entry?.path !== path) return null;
+    return entry instanceof TFile ? 'file' : entry instanceof TFolder ? 'folder' : null;
+  }
+
   async stat(path: string, physical = false): Promise<{ mtime: number; size: number } | null> {
     checkedSegments(path);
     if (physical) {

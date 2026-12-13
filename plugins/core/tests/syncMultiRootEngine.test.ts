@@ -1869,6 +1869,50 @@ describe('SyncEngine multi-root core', () => {
       } finally { await f.engine.stop(); await server.stop(); }
     });
 
+  it.each(['individual', 'whole root'])('owner trash keeps an acknowledged live edit before disk save (%s)', async (scope) => {
+    const f = await twoRootFixture();
+    const server = await startTestServer();
+    try {
+      const { a, shared } = await attachTwoRoots(f, server);
+      const ack = vi.spyOn(a.store, 'acknowledgeNote');
+      shared.getText('content').insert(5, ' typed');
+      await vi.waitFor(async () => {
+        expect(server.liveText(NOTE_A)).toBe('alpha typed');
+        expect(ack).toHaveBeenCalledWith(NOTE_A, expect.any(String));
+        expect(await a.store.noteUploads()).toEqual([]);
+      });
+      expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+      const trashed = captureTrash(f.vault);
+      if (scope === 'individual') {
+        await parentTree(f.engine).applyRemote([{ seq: 1, kind: 'node.removed', node_id: NOTE_A, node: null }]);
+      } else {
+        f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+        await f.engine.stopRoot(ROOT_A, 'removed');
+      }
+      expect(trashed).toEqual(['alpha typed']);
+      expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    } finally { await f.engine.stop(); await server.stop(); }
+  });
+
+  it('owner trash recovers a restarted Y3 note with a stale disk hash and no upload', async () => {
+    const f = await twoRootFixture();
+    const store = await openLocalStore('store-a', f.idb);
+    const doc = new Y.Doc();
+    doc.getText('content').insert(0, 'alpha typed');
+    const diskBaseline = Y.encodeStateAsUpdate(doc);
+    doc.destroy();
+    await store.appendUpdate(NOTE_A, diskBaseline);
+    await store.mutate({ putNodes: [{ ...(await store.nodes())[0]!, diskBaseline, noteUploadsTracked: true,
+      syncedSha256: await hash('alpha typed'), fileBehind: [await hash('alpha')] }] });
+    expect(await store.noteUploads()).toEqual([]);
+    store.close();
+    const trashed = captureTrash(f.vault);
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    await f.engine.stopRoot(ROOT_A, 'removed');
+    expect(trashed).toEqual(['alpha typed']);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
   it('owner trash keeps a live edit when the synced hash lags the exact disk baseline', async () => {
     const f = await twoRootFixture();
     const server = await startTestServer();
@@ -2098,6 +2142,34 @@ describe('SyncEngine multi-root core', () => {
     expect(f.engine.rootForPath(`${survivor.path}/Note.md`)).toBe(f.engine.runtime(ROOT_B));
     expect(f.engine.runtime(ROOT_B)).not.toBeNull();
     expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
+  it('Stop retries an unindexed file-root placeholder without sealing its placement', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const record = (await f.registry.roots()).find(({ rootId }) => rootId === ROOT_A)!;
+    const path = 'cold.bin';
+    await f.registry.putRoot({ ...record, kind: 'file', name: path, path });
+    const store = await openLocalStore('store-a', f.idb);
+    const digest = await hash('remote');
+    await store.mutate({ deleteNodeIds: [NOTE_A], putNodes: [{
+      ...localNode(FILE_A, path, 'file', digest, 6), contentVersionId: VERSION_A, contentSize: 6, contentSeq: 1,
+    }] });
+    await store.putFileState({ nodeId: FILE_A, status: 'placeholder', placeholderPath: path, versionId: VERSION_A,
+      size: 6, sha256: digest, mtime: 0, pinned: false });
+    store.close();
+    f.vault.addHiddenFile(path, '');
+    await f.engine.stopRoot(ROOT_A, 'stop');
+    const intents = await f.registry.pendingCleanups();
+    expect(intents).toHaveLength(1);
+    expect(intents[0]!.sealed ?? []).toEqual([]);
+    expect(await f.vault.pathExists(path)).toBe(true);
+    expect(f.vault.calls.some((c) => c.method === 'deleteFile' || c.method === 'removePermanent')).toBe(false);
+    f.vault.indexHiddenFile(path);
+    await f.engine.resumeCleanups();
+    expect(f.vault.calls.filter((c) => c.method === 'deleteFile')).toEqual([{ method: 'deleteFile', path }]);
+    expect(await f.vault.pathExists(path)).toBe(false);
+    expect(await f.registry.stopped(ROOT_A)).toBe(true);
     expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 

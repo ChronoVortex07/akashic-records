@@ -351,6 +351,27 @@ describe('TreeSync local operation queue', () => {
     tree.dispose(); store.close();
   });
 
+  it.each(['file', 'note', 'folder', 'mount'] as const)('defers a missing-source %s move over an unverified occupant', async (item) => {
+    const store = await makeStore();
+    const kind = item === 'mount' ? 'folder' : item;
+    const mount = item === 'mount' ? { rootId: SERVER_FOLDER_ID, kind: 'folder' as const } : undefined;
+    const name = kind === 'file' ? 'New.bin' : kind === 'note' ? 'New.md' : 'New';
+    const old = localNode({ kind, path: 'Old', name: 'Old', mount });
+    await store.mutate({ putNodes: [old] });
+    const adapter = new MemoryVault();
+    if (kind === 'file') adapter.addHiddenFile(name, 'private');
+    else if (kind === 'note') await adapter.writeText(name, 'private');
+    else await adapter.createFolder(name);
+    const { tree } = makeTree({ getTree: vi.fn(), applyOps: vi.fn() }, store, adapter);
+    await expect(tree.applyRemotePage([
+      { seq: 2, kind: 'node.upsert', node_id: NOTE_ID, node: view({ kind, name, revision: 2, mount }) },
+      { seq: 3, kind: 'node.removed', node_id: NOTE_ID, node: null },
+    ], false, 3)).rejects.toThrow();
+    expect(await store.nodes()).toEqual([old]);
+    expect(await store.deferred()).toHaveLength(2);
+    expect(await adapter.pathExists(name)).toBe(true);
+  });
+
   it('owner removal leaves a folder that replaced a tracked note untouched', async () => {
     const store = await makeStore();
     await store.mutate({ putNodes: [localNode()] });
@@ -1218,6 +1239,30 @@ describe('TreeSync remote reconciliation', () => {
     expect(await adapter.stat('Folder')).not.toBeNull();
     expect(adapter.calls).not.toContainEqual({ method: 'trash', path: 'Folder' });
     expect(await store.nodes()).toEqual([]);
+  });
+
+  it('replays a remote folder removal after a transient listing failure', async () => {
+    const folder = localNode({ id: FOLDER_ID, kind: 'folder', name: 'Folder', path: 'Folder' });
+    const store = await makeStore();
+    await store.mutate({ putNodes: [folder] });
+    const adapter = new MemoryVault();
+    await adapter.createFolder('Folder');
+    const list = adapter.listPath.bind(adapter);
+    const listing = vi.spyOn(adapter, 'listPath').mockImplementation(async (path) => {
+      if (path === 'Folder') throw new Error('listing unavailable');
+      return list(path);
+    });
+    const { tree } = makeTree({ getTree: vi.fn(), applyOps: vi.fn() }, store, adapter);
+    const event: FeedEvent = { seq: 2, kind: 'node.removed', node_id: FOLDER_ID, node: null };
+    await expect(tree.applyRemotePage([event], false, 2)).rejects.toThrow('listing unavailable');
+    expect(await store.nodes()).toEqual([folder]);
+    expect(await store.deferred()).toMatchObject([{ event }]);
+    expect(await adapter.pathExists('Folder')).toBe(true);
+    listing.mockRestore();
+    await tree.applyRemotePage([], false, 2);
+    expect(await adapter.pathExists('Folder')).toBe(false);
+    expect(await store.nodes()).toEqual([]);
+    expect(await store.deferred()).toEqual([]);
   });
 
   it('keeps a rejected removal hook durable and completes it on retry', async () => {

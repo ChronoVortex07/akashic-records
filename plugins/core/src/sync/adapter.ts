@@ -28,6 +28,8 @@ export interface VaultAdapter {
   pathExists(path: string): Promise<boolean>;
   /** Read-only direct-child listing for one exact directory path. */
   listPath(path: string): Promise<LocalDirectoryListing>;
+  /** Exact loaded object required by Obsidian trash and placeholder deletion. */
+  loadedKind(path: string): LocalEntry['kind'] | null;
   /** Placed roots must validate the exact physical kind at the vault-relative path. */
   exactKind?(path: string): Promise<LocalEntry['kind'] | null>;
   readText(path: string): Promise<string>;

@@ -2,7 +2,9 @@ import type { App } from 'obsidian';
 import { TFile, TFolder, Vault } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
-import { exactKind } from '../src/sync/accessCleanup';
+import { exactKind, sweepPlacement } from '../src/sync/accessCleanup';
+import { ByteBudget } from '../src/sync/byteBudget';
+import { PluginDeleteReceipts } from '../src/sync/changeRouter';
 import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
 import { deferred, flush } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -235,6 +237,24 @@ describe('ObsidianVaultAdapter', () => {
     expect(trash).not.toHaveBeenCalled();
     expect(vault.getAbstractFileByPath('Placeholder.bin')).toBeNull();
     expect(changes).toEqual([{ type: 'delete', path: 'Placeholder.bin', kind: 'file' }]);
+  });
+
+  it('requires a loaded TFile before sealing a physically empty placeholder', async () => {
+    const { adapter, vault } = makeAdapter();
+    const path = 'cold.bin';
+    await vault.createFolder(path);
+    Object.assign(vault.adapter, {
+      list: async () => ({ files: [path], folders: [] }),
+      stat: async () => ({ type: 'file', size: 0, mtime: 1 }),
+    });
+    const record = { rootId: '1'.repeat(32), name: path, path, role: 'editor', kind: 'file',
+      ownerName: 'Owner', storeName: 'store', state: 'active' } as const;
+    const sealTop = vi.fn();
+    const result = await sweepPlacement({ adapter, record, current: async () => record, tracked: [],
+      placeholders: new Set([path]), sealTop, protectedPaths: [], receipts: new PluginDeleteReceipts(),
+      createdFolders: async () => [], byteBudget: new ByteBudget(), hostError: vi.fn() });
+    expect(result.gone).toBe(false);
+    expect(sealTop).not.toHaveBeenCalled();
   });
 
   it('checks placement folders on disk even when the vault index is stale or missing', async () => {

@@ -59,6 +59,11 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.readPlacement(() => this.listPathNow(path), () => true);
   }
 
+  loadedKind(path: string): LocalEntry['kind'] | null {
+    const vaultPath = this.visibleVaultPath(path);
+    return vaultPath === null ? null : this.adapter.loadedKind(vaultPath);
+  }
+
   exactKind(path: string): Promise<LocalEntry['kind'] | null> {
     return this.readPlacement(() => exactKind(this.adapter, this.requiredVaultPath(path, true)), () => true);
   }

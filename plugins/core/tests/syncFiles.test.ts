@@ -1119,6 +1119,39 @@ describe('FileManager', () => {
     } finally { tree.dispose(); }
   });
 
+  it('a shared move and removal preserve an unrelated occupant when the ordinary attachment is missing', async () => {
+    const f = await fixture({ local: 'original', remote: 'original' });
+    await f.baseline('original');
+    await f.vault.trash('asset.bin');
+    await f.vault.writeBinary('moved.bin', bytes('private'));
+    const gate = await gateFor(f, 'editor');
+    const tree = new TreeSync({
+      api: { getTree: vi.fn(), applyOps: vi.fn() }, store: f.store, adapter: f.vault, roleGate: gate,
+      vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100,
+      docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() },
+    });
+    try {
+      await tree.start();
+      f.deps.nodes = () => tree.trackedNodes();
+      const node = f.nodes.get(FILE)!;
+      await tree.applyRemotePage([
+        { seq: 2, kind: 'node.upsert', node_id: FILE, node: {
+          id: FILE, parent_id: null, name: 'moved.bin', kind: 'file', revision: 2, text_sha256: null,
+          content: { version_id: VERSION, sha256: node.syncedSha256!, size: node.contentSize!, seq: node.contentSeq! },
+          incoming: null, mount: null,
+        } },
+        { seq: 3, kind: 'node.removed', node_id: FILE, node: null },
+      ], false, 3);
+      await idle(f.manager);
+      expect(f.vault.binary('moved (from iPad).bin')).toEqual(bytes('private'));
+      expect(await f.store.unsyncable()).toMatchObject([{ path: 'moved (from iPad).bin', reason: 'preserved-local' }]);
+      expect(await f.vault.pathExists('moved.bin')).toBe(false);
+      expect(await f.store.nodes()).toEqual([]);
+      expect(await f.store.deferred()).toEqual([]);
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+    } finally { tree.dispose(); gate.dispose(); }
+  });
+
   it.each(['download', 'remote removal', 'download before start', 'remote removal before start'] as const)(
     'restart: a remote move with a missing placeholder source preserves an occupied destination through %s',
     async (next) => {
@@ -1471,8 +1504,7 @@ describe('FileManager', () => {
       expect(f.vault.binary('asset.bin')).toEqual(older);
       const writtenStat = await f.vault.stat('asset.bin');
       const path = placement === 'replacement at the written path' ? 'asset.bin' : 'moved.bin';
-      // No rename event: TreeSync permits the placement change when the source
-      // vanished. Matching bytes at the destination do not make it our write.
+      // Matching bytes at the destination do not make it our write.
       await f.vault.trash('asset.bin');
       await f.vault.writeBinary(path, older);
       if (placement === 'remote move with matching stat') {
@@ -1487,13 +1519,17 @@ describe('FileManager', () => {
       } }], false, 2);
       expect(f.tree.trackedNodes().get(FILE)?.path).toBe(path);
       expect(f.vault.calls.some((call) => call.method === 'rename' && call.from === 'asset.bin')).toBe(false);
+      // A removal can follow immediately, before the verification read finishes.
+      if (path !== 'asset.bin') expect(f.vault.binary('moved (from iPad).bin')).toEqual(older);
       release();
       expect(await pending).toBe('downloaded');
       await idle(f.manager);
       expect(f.vault.binary(path.replace('.bin', ' (from iPad).bin'))).toEqual(older);
       expect(f.vault.binary(path)).toEqual(newer);
       if (path !== 'asset.bin') expect(await f.vault.stat('asset.bin')).toBeNull();
-      expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE, true);
+      if (path === 'asset.bin') expect(f.splitOccupied).toHaveBeenCalledExactlyOnceWith(FILE, true);
+      else expect(f.splitOccupied).not.toHaveBeenCalled();
+      expect(f.vault.calls.filter((call) => call.method === 'rename' && call.from === path)).toHaveLength(1);
       expect(synced.mock.calls.some(([state]) => state.status === 'synced' && state.versionId === VERSION)).toBe(false);
       expect(f.api.startUpload).not.toHaveBeenCalled();
       expect(f.api.commitUpload).not.toHaveBeenCalled();
