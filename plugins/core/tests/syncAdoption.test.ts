@@ -571,7 +571,44 @@ describe('split adoption', () => {
     edit.destroy(); saved.destroy();
   });
 
-  it('parent Leave clears a copying adoption and binds the survivor fresh', async () => {
+  it.each(['imported', 'copied'] as const)(
+    "loss during copying and copied adoption preserves the survivor's pending editor generation (%s)", async (step) => {
+      const f = await fixture();
+      f.checkpoint = async (current) => { if (current === step) throw new Error('interrupted'); };
+      await expect(f.split()).rejects.toThrow('interrupted');
+      f.checkpoint = undefined;
+      const nested = await f.nested();
+      const source = step === 'imported' ? f.parent : nested;
+      const edit = new Y.Doc(); Y.applyUpdate(edit, f.base);
+      edit.getText('content').insert(4, ' pending');
+      await source.appendUpdate(NOTE, Y.encodeStateAsUpdate(edit), CREATE);
+      await f.registry.addLocalItem(R, 'Shared/Private');
+      await f.registry.setDownloadMode(R, M, 'available-offline');
+      const survivor: RootInfo = { id: N, name: 'Shared', kind: 'folder', role: 'editor', ownerName: 'Owner',
+        parent: null, leadRootId: null };
+      f.api.listRoots = async () => [survivor];
+      if (step === 'imported') await f.vault.trash('A');
+      const intent = { id: CREATE_OP, reason: 'left' as const, leadRootId: R, roots: [f.engine.rootRecord(R)!],
+        count: 0, moves: [], cleared: [], noticeClaimed: false };
+      await f.registry.putCleanup(intent);
+      // Inspect the checkpoint before a live relay can acknowledge the generation.
+      const start = vi.spyOn(f.engine, 'startRoot').mockResolvedValue(undefined);
+      await f.engine.relocateSurvivors(intent, new Map([[N, survivor]]));
+      expect(start).toHaveBeenCalledWith(expect.objectContaining({ path: 'Shared with me/Owner · Shared' }));
+      expect(f.engine.rootRecord(N)?.restorePending).toBe(step === 'imported' ? true : undefined);
+      expect(await f.registry.pendingAdoptions()).toEqual([]);
+      expect(await nested.noteUploads()).toEqual([{ nodeId: NOTE, uploadId: CREATE }]);
+      expect(await f.parent.noteUploads()).toEqual([]);
+      expect(await f.registry.localItems(N)).toEqual(['Private']);
+      expect(await f.registry.downloadMode(N, '')).toBe('available-offline');
+      const saved = new Y.Doc();
+      for (const update of await nested.updates(NOTE)) Y.applyUpdate(saved, update);
+      expect(Y.encodeStateVector(saved)).toEqual(Y.encodeStateVector(edit));
+      expect(saved.getText('content').toString()).toBe('base pending');
+      edit.destroy(); saved.destroy();
+    });
+
+  it('parent Leave finishes a copying adoption from the authoritative parent', async () => {
     const f = await fixture();
     f.checkpoint = async (step) => { if (step === 'imported') throw new Error('interrupted:imported'); };
     await expect(f.split()).rejects.toThrow('interrupted:imported');
@@ -588,7 +625,7 @@ describe('split adoption', () => {
     expect(await f.registry.pendingAdoptions()).toEqual([]);
     expect((await nested.nodes()).map(({ id }) => id)).not.toContain(LOCAL);
     expect(await f.vault.readText('Shared with me/Owner · Shared/Note.md')).toBe('base');
-    expect(f.vault.calls.filter((call) => call.method === 'rename' && call.from === 'A/Shared')).toEqual([]);
+    expect(f.vault.calls.filter((call) => call.method === 'rename' && call.from === 'A/Shared')).toHaveLength(1);
   });
 
   it.each(['imported', 'copied', 'forgotten'] as const)('parent Leave resolves a real adoption at %s and routes survivor edits without restart', async (step) => {

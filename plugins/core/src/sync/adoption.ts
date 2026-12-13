@@ -21,6 +21,21 @@ export interface AdoptionHost {
 /** The copied marker is the sole authority for retiring the source. Neither
  * database can transact with the other, so every interrupted phase is replayable. */
 export async function adoptSubtree(adoption: Adoption, host: AdoptionHost): Promise<void> {
+  await transferAdoption(adoption, host);
+  await host.clearMount();
+  const active = { ...host.record, state: 'active' as const };
+  delete active.adoptionNeeded;
+  await host.activate(active);
+  await host.checkpoint?.('active');
+  await host.start(active);
+  await host.checkpoint?.('started');
+  await host.registry.completeAdoption(adoption.rootId);
+  await host.checkpoint?.('completed');
+}
+
+/** Loss can finish the hand-over, but must publish the new placement before activation. */
+export async function transferAdoption(adoption: Adoption,
+  host: Omit<AdoptionHost, 'clearMount' | 'activate' | 'start'>): Promise<void> {
   const { registry, parent, nested } = host;
   const step = async (value: AdoptionStep): Promise<void> => { await host.checkpoint?.(value); };
   await registry.beginAdoption(adoption);
@@ -44,15 +59,6 @@ export async function adoptSubtree(adoption: Adoption, host: AdoptionHost): Prom
     await step('copied');
   }
   await finishCopiedAdoption(adoption, host);
-  await host.clearMount();
-  const active = { ...host.record, state: 'active' as const };
-  delete active.adoptionNeeded;
-  await host.activate(active);
-  await step('active');
-  await host.start(active);
-  await step('started');
-  await registry.completeAdoption(adoption.rootId);
-  await step('completed');
 }
 
 /** Complete the durable hand-over even when the parent runtime can no longer run. */
