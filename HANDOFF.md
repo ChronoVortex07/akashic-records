@@ -5,6 +5,25 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
+## NOW (2026-12-14) — read first: branch `no-trace-access` (piece 1 of the 2026-12-13 brainstorm)
+
+- **Not merged, not pushed, not deployed.** Local branch `no-trace-access` at `5bb063b` = 78 commits over main `950df81`.
+  Spec `docs/superpowers/specs/2026-12-13-no-trace-access-design.md` (owner-approved), plan
+  `docs/superpowers/plans/2026-12-13-no-trace-access.md`, as-built ADR-020, draft notes `docs/release-notes/0.7.0-beta.4.md`.
+- Owner principle (2026-12-13): **access controls outweigh saving files** — no `Unsynced changes/`, access loss deletes the
+  placement permanently, refused writes discarded with a count, Leave uploads first then "Leave anyway".
+- Server roll needed when shipped: **schema 10** (companion coverage) + sync-server internal `POST /documents/flush-dirty`
+  (runbook section added). Bundle guard raised to **900 KB** (owner, 2026-12-13).
+- Gate: `ch run scripts/check.sh` all green at `5bb063b`. CPU-limited e2e: `E2E_CPUS=0.5 E2E_SUITES="sharing nesting"`.
+- **Open after the final review + one fix wave:** 2 Critical (server: a skipped waiting selection can retain an unearned
+  manager role; cleanup: a removal uses stale physical metadata after async content verification) and ~12 Important.
+  Every ruling, parked finding and the residual list: git-ignored SDD ledger
+  `.superpowers/sdd/2026-12-13-no-trace-access/progress.md` (+ `final-*-review.out`, `final-*-rereview.out`). Keep it.
+- DocManager persistence-under-faults hardening is a separate follow-up (Task 6b fault matrix reverted; design in the ledger).
+- Piece 2 (managed media in `Akashic Media/`) is mid-brainstorm: decided = attachments belong to the note, reserved
+  folder, "Tidy up media" on request, unused media gone after 24 h; OPEN = folder naming (id folder + title label vs
+  frozen title vs renamed with the note).
+
 ## State (Phase 0, 2026-12-01)
 
 - **Phase 0 is built and verified locally** with `scripts/check.sh`: backend 72 tests; plugin lint (Obsidian's
