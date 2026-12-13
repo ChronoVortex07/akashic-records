@@ -5,7 +5,7 @@ import type { LocalChange, VaultAdapter } from './adapter';
 import type { VaultRole } from './contract';
 import { sha256Bytes } from './hash';
 import { classify } from './paths';
-import { isSharedBinding, type Binding, type LocalNode, type LocalStore } from './store';
+import { isSharedBinding, type Admission, type Binding, type LocalNode, type LocalStore, type UnsyncableRecord } from './store';
 
 export interface RescueNamespace {
   adapter: VaultAdapter;
@@ -318,16 +318,22 @@ export class RoleGate {
     await this.removeEntries(entries);
   }
 
+  /** The reset retained only writable admissions from this upgrade. A later viewer edit invalidates the receipt. */
+  retainedFileAdmission(row: LocalNode | UnsyncableRecord, stat?: { size: number; mtime: number } | null): Admission | undefined {
+    if (!this.binding?.upgradeReset || row.admission?.role === 'viewer'
+      || this.duringRestore.some((change) => change.path === row.path)) return undefined;
+    if ('id' in row) return this.retainedNodeIds.has(row.id) ? row.admission : undefined;
+    return row.disk && stat && row.disk.size === stat.size && row.disk.mtime === stat.mtime ? row.admission : undefined;
+  }
+
   async discardUntracked(): Promise<void> {
     const tracked = new Set([...this.deps.tree.trackedNodes().values()].map((node) => nameKey(node.path)));
-    // A retry can inventory a disk edit made after the previous writable hand-over.
-    // Its receipt applies only to this inventory, never to a viewer event or a remote create.
     const receipts = new Map(this.binding?.upgradeReset
-      ? (await this.deps.store.unsyncable()).map((row) => [row.path, row.disk]) : []);
+      ? (await this.deps.store.unsyncable()).map((row) => [row.path, row]) : []);
     const entries = (await this.adapter.list()).filter((entry) => {
       if (tracked.has(nameKey(entry.path))) return false;
-      const disk = receipts.get(entry.path);
-      return !disk || entry.kind !== 'file' || entry.size !== disk.size || entry.mtime !== disk.mtime;
+      const row = receipts.get(entry.path);
+      return !row || entry.kind !== 'file' || !this.retainedFileAdmission(row, entry);
     });
     await this.removeEntries(entries.sort((a, b) => b.path.length - a.path.length));
   }

@@ -952,15 +952,20 @@ class IndexedDbLocalStore implements LocalStore {
     const putPendingHooks = hooks.filter(writable);
     const putBindingJournal = journals.filter(writable);
     const keepTransfers = transfers.filter(writable);
-    // A size refusal has no shared identity. Never protect its ID or path.
-    // Only a retry of the same upgrade can have a newer editor disk receipt.
+    // A size refusal has no shared identity. Only the matching disk version
+    // can survive a retry of the same upgrade.
     const keepLocal = local.filter((row) => row.reason === 'preserved-local' ||
       writable(row) && (row.reason !== 'too-large' || row.disk));
-    for (const row of keepLocal) if (row.reason !== 'preserved-local' && row.reason !== 'too-large') retained.add(row.nodeId);
+    const pending = new Map([
+      ...keepLocal.filter((row) => row.reason !== 'preserved-local' && row.reason !== 'too-large'),
+      ...putPendingHooks, ...keepTransfers, ...uploads.filter(writable),
+    ].map((row) => [row.nodeId, row.admission]));
+    for (const id of pending.keys()) retained.add(id);
     for (const op of enqueueOps) retained.add(op.node_id);
-    for (const row of [...putPendingHooks, ...keepTransfers, ...uploads.filter(writable)]) retained.add(row.nodeId);
     for (const row of putBindingJournal) {
-      if (row.nodeId) retained.add(row.nodeId);
+      // A remote conflict's admission belongs to the copy. The server entry
+      // must still be restored before the writable hand-over.
+      if (row.nodeId && row.action !== 'remote') retained.add(row.nodeId);
       if (row.conflictNodeId) retained.add(row.conflictNodeId);
     }
     // Retain the shared baseline for each surviving edit. A single note can
@@ -975,7 +980,12 @@ class IndexedDbLocalStore implements LocalStore {
     for (const transfer of keepTransfers) transaction.objectStore(TRANSFERS).put(transfer);
     for (const upload of uploads) if (!writable(upload)) meta.delete(NOTE_UPLOAD_PREFIX + upload.nodeId);
     for (const node of nodes) {
-      if (retained.has(node.id)) continue;
+      if (retained.has(node.id)) {
+        // The pending work may be the only evidence a collision can carry to the new path.
+        const admission = pending.get(node.id);
+        if (admission && !writable(node)) transaction.objectStore(NODES).put({ ...node, admission });
+        continue;
+      }
       delete node.admission;
       delete node.diskBaseline;
       delete node.handoverBaseline;

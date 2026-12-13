@@ -139,7 +139,7 @@ export class SyncEngine {
   private readonly downloadModes: DownloadModeController;
   private readonly receipts = new MoveBackReceipts();
   private readonly pluginDeletes = new PluginDeleteReceipts();
-  private readonly routedWork = new Map<Promise<void>, Parameters<typeof routeChange>[0]>();
+  private readonly routedWork = new Map<Parameters<typeof routeChange>[0], number>();
   private readonly arrivals = new Map<Parameters<typeof routeChange>[0], number>();
   private arrivalSequence = 0;
   private readonly routingArrivals = new Set<Parameters<typeof routeChange>[0]>();
@@ -1681,11 +1681,10 @@ export class SyncEngine {
         // Include events in the delete quiet window and pending admissions. A status
         // read must never consume the live router's move-back receipts.
         const receipts = new MoveBackReceipts();
-        const delivered = takePending && new Set(this.routedWork.values());
         return [...this.arrivals.keys()].flatMap((change) => routeChange(change, this.index, receipts).flatMap((route) => {
           if ((route.type !== 'root' && route.type !== 'into') || route.rootId !== record.rootId) return [];
-          if (delivered) {
-            if (delivered.has(change)) return [];
+          if (takePending) {
+            if (this.routedWork.has(change)) return [];
             this.arrivals.delete(change);
           }
           return [route.change];
@@ -1988,7 +1987,7 @@ export class SyncEngine {
             }
             this.routingArrivals.add(change);
             await this.routeVaultChange(change);
-            if (![...this.routedWork.values()].includes(change)) this.arrivals.delete(change);
+            if (!this.routedWork.has(change)) this.arrivals.delete(change);
           } catch (error: unknown) {
             this.recordHostError(error);
           } finally {
@@ -2149,10 +2148,16 @@ export class SyncEngine {
   }
 
   private trackRoutedWork(work: Promise<void>, change: Parameters<typeof routeChange>[0]): void {
-    this.routedWork.set(work, change);
+    // A rename and its replacement download can share one status promise.
+    // Count deliveries per event so the restore drain cannot replay either echo.
+    this.routedWork.set(change, (this.routedWork.get(change) ?? 0) + 1);
     void work.catch(() => undefined).finally(() => {
-      this.routedWork.delete(work);
-      if (!this.routingArrivals.has(change) && ![...this.routedWork.values()].includes(change)) this.arrivals.delete(change);
+      const remaining = this.routedWork.get(change)! - 1;
+      if (remaining) this.routedWork.set(change, remaining);
+      else {
+        this.routedWork.delete(change);
+        if (!this.routingArrivals.has(change)) this.arrivals.delete(change);
+      }
     });
   }
 
