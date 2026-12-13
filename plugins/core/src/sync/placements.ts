@@ -1,5 +1,6 @@
 import { nameKey, validateName } from '@akashic-records/sync-shared';
 
+import { removalSegments } from './adapter';
 import { isAlwaysLocal, pathKey } from './paths';
 import type { PendingLocalItem, RootRecord } from './registry';
 
@@ -61,8 +62,29 @@ export class PlacementIndex {
   resolve(vaultPath: string): ResolvedPlacement | null {
     if (isAlwaysLocal(vaultPath, this.configDir)) return null;
     const vaultParts = pathParts(vaultPath, true);
-    if (vaultParts === null) return null;
+    return vaultParts === null ? null : this.resolveParts(vaultParts);
+  }
 
+  /** Physical listings and removal may encounter names that cannot be synced. */
+  physicalDescendant(rootId: string, rel: string, removing = false): string | null {
+    const placement = this.byRootId.get(rootId);
+    if (!rel || placement?.record.kind !== 'folder') return null;
+    const path = placement.record.path ? `${placement.record.path}/${rel}` : rel;
+    let parts: string[];
+    try {
+      parts = removalSegments(path, this.configDir);
+    } catch {
+      return null;
+    }
+    // A file placement resolves only at its top, even if it became a directory on disk.
+    for (let end = placement.parts.length; end <= parts.length; end++) {
+      const prefix = parts.slice(0, end);
+      if (isAlwaysLocal(prefix.join('/'), this.configDir) || this.resolveParts(prefix)?.rootId !== rootId) return null;
+    }
+    return removing && this.hasBoundary(parts) ? null : path;
+  }
+
+  private resolveParts(vaultParts: string[]): ResolvedPlacement | null {
     for (const placement of this.byDepth) {
       const { record, parts } = placement;
       if (!hasPrefix(vaultParts, parts)) continue;
@@ -138,7 +160,10 @@ export class PlacementIndex {
   }
 
   hasBoundariesWithin(path: string): boolean {
-    const prefix = checkedPath(path, true);
+    return this.hasBoundary(checkedPath(path, true));
+  }
+
+  private hasBoundary(prefix: string[]): boolean {
     return this.includes.some((item) => hasPrefix(item.parts, prefix)) ||
       this.localPaths.some((item) => hasPrefix(item, prefix)) || this.byDepth.some((placement) =>
       hasPrefix(placement.parts, prefix) || placement.localItems.some((item) =>

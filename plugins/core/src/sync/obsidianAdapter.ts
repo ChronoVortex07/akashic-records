@@ -15,7 +15,8 @@ function checkedSegments(path: string): string[] {
 export class ObsidianVaultAdapter implements RawVaultAdapter {
   private readonly revisions = new Map<string, number>();
   private readonly writing = new Map<string, number>();
-  private readonly removed = new WeakSet<TAbstractFile>();
+  private readonly removing = new WeakMap<TAbstractFile, string>();
+  private readonly removed = new WeakMap<TAbstractFile, string>();
 
   constructor(private readonly app: App) {}
 
@@ -191,16 +192,22 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     if (loaded !== vault.getAbstractFileByPath(path) || (loaded && (loaded.path !== path || !(loaded instanceof expected)))) {
       throw new Error(`Vault index disagrees at: ${path}`);
     }
-    // Vault.delete has no non-recursive option. A new child can arrive after the listing.
-    if (loaded instanceof TFile) {
-      const deletePermanently = vault.delete.bind(vault);
-      await this.write([path], () => deletePermanently(loaded));
-    } else {
-      await this.write([path], () => kind === 'folder' ? raw.rmdir(path, false) : raw.remove(path));
+    // Arm only for the verified object, after all asynchronous checks and immediately before mutation.
+    if (loaded) this.removing.set(loaded, path);
+    try {
+      // Vault.delete has no non-recursive option. A new child can arrive after the listing.
+      if (loaded instanceof TFile) {
+        const deletePermanently = vault.delete.bind(vault);
+        await this.write([path], () => deletePermanently(loaded));
+      } else {
+        await this.write([path], () => kind === 'folder' ? raw.rmdir(path, false) : raw.remove(path));
+      }
+    } finally {
+      if (loaded) this.removing.delete(loaded);
     }
     // A delayed echo belongs only to the removed object, never a new occupant of its path.
     const indexed = vault.getAbstractFileByPath(path);
-    if (loaded !== null && (indexed !== loaded || !await raw.exists(path))) this.removed.add(loaded);
+    if (loaded !== null && (indexed !== loaded || !await raw.exists(path))) this.removed.set(loaded, path);
     if (indexed !== null) throw new Error(`Vault path still indexed: ${path}`);
   }
 
@@ -267,7 +274,10 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
       vault.on('create', (file) => cb({ type: 'create', path: file.path, kind: kind(file) })),
       vault.on('modify', (file) => cb({ type: 'modify', path: file.path, kind: kind(file) })),
       vault.on('delete', (file) => {
-        if (!this.removed.has(file)) cb({ type: 'delete', path: file.path, kind: kind(file) });
+        if (this.removed.get(file) === file.path) return;
+        const change: LocalChange = { type: 'delete', path: file.path, kind: kind(file) };
+        if (this.removing.get(file) === file.path) change.permanentDeleteEcho = true;
+        cb(change);
       }),
       vault.on('rename', (file, oldPath) => cb({ type: 'rename', path: file.path, oldPath, kind: kind(file) })),
     ];

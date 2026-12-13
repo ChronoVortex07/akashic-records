@@ -49,7 +49,7 @@ export class PlacedRootAdapter implements VaultAdapter {
 
   async pathExists(path: string): Promise<boolean> {
     return this.readPlacement(() => {
-      const vaultPath = this.visibleVaultPath(path);
+      const vaultPath = this.physicalVaultPath(path);
       return vaultPath === null ? Promise.resolve(false) : this.adapter.pathExists(vaultPath);
     }, (exists) => !exists);
   }
@@ -64,16 +64,16 @@ export class PlacedRootAdapter implements VaultAdapter {
       if (path !== '') return { files: [], folders: [] };
       const slash = root.path.lastIndexOf('/');
       const parent = slash < 0 ? '' : root.path.slice(0, slash);
-      return this.translatedListing(await this.adapter.listPath(parent));
+      return this.translatedListing(await this.adapter.listPath(parent), parent);
     }
-    const vaultPath = this.visibleVaultPath(path);
+    const vaultPath = this.physicalVaultPath(path);
     if (vaultPath === null) return { files: [], folders: [] };
     // A new share has a placement before its first download creates that directory.
     // RoleGate lists the root at startup, and some adapters reject a missing directory.
     if (path === '' && vaultPath !== '' && !await this.adapter.pathExists(vaultPath)) {
       return { files: [], folders: [] };
     }
-    return this.translatedListing(await this.adapter.listPath(vaultPath));
+    return this.translatedListing(await this.adapter.listPath(vaultPath), vaultPath);
   }
 
   readText(path: string): Promise<string> {
@@ -108,18 +108,19 @@ export class PlacedRootAdapter implements VaultAdapter {
   async removePermanent(path: string, kind: LocalEntry['kind']): Promise<void> {
     if (!path) throw new Error('Cannot remove the placement folder');
     const version = this.placementVersion();
-    const vaultPath = this.requiredVaultPath(path);
+    const removalPath = () => {
+      const root = this.root();
+      if (root.kind === 'file') return kind === 'file' ? this.requiredVaultPath(path) : null;
+      return this.placements().physicalDescendant(root.rootId, path, true);
+    };
+    const vaultPath = removalPath();
+    if (vaultPath === null) throw new Error('Path is outside this root');
     const verify = () => {
       const root = this.root(), placements = this.placements();
       const indexed = placements.root(root.rootId);
       if (indexed?.path !== root.path || indexed.kind !== root.kind || version !== this.placementVersion() ||
-        this.requiredVaultPath(path) !== vaultPath || (root.kind === 'file' ? kind !== 'file'
-          : placements.hasBoundariesWithin(vaultPath))) {
+        removalPath() !== vaultPath) {
         throw new Error('Unverified root placement');
-      }
-      // A file placement only resolves its exact top, even if it has become a directory on disk.
-      for (let slash = path.indexOf('/'); slash >= 0; slash = path.indexOf('/', slash + 1)) {
-        this.requiredVaultPath(path.slice(0, slash));
       }
     };
     await this.placementSettled?.();
@@ -218,16 +219,25 @@ export class PlacedRootAdapter implements VaultAdapter {
     });
   }
 
-  private translatedListing(listing: LocalDirectoryListing): LocalDirectoryListing {
+  private physicalVaultPath(rel: string): string | null {
+    return this.visibleVaultPath(rel) ?? this.placements().physicalDescendant(this.root().rootId, rel);
+  }
+
+  private translatedListing(listing: LocalDirectoryListing, parent: string): LocalDirectoryListing {
+    const root = this.root();
+    const prefix = root.path ? `${root.path}/` : '';
+    const translate = (path: string): string[] => {
+      const slash = path.lastIndexOf('/');
+      if ((slash < 0 ? '' : path.slice(0, slash)) !== parent) return [];
+      const rel = this.visibleRel(path);
+      if (rel !== null) return this.hiddenTop(rel) ? [] : [rel];
+      if (root.kind !== 'folder' || !path.startsWith(prefix)) return [];
+      const raw = path.slice(prefix.length);
+      return this.placements().physicalDescendant(root.rootId, raw) === path ? [raw] : [];
+    };
     return {
-      files: listing.files.flatMap((path) => {
-        const rel = this.visibleRel(path);
-        return rel === null || this.hiddenTop(rel) ? [] : [rel];
-      }).sort((left, right) => left.localeCompare(right)),
-      folders: listing.folders.flatMap((path) => {
-        const rel = this.visibleRel(path);
-        return rel === null || this.hiddenTop(rel) ? [] : [rel];
-      }).sort((left, right) => left.localeCompare(right)),
+      files: listing.files.flatMap(translate).sort((left, right) => left.localeCompare(right)),
+      folders: listing.folders.flatMap(translate).sort((left, right) => left.localeCompare(right)),
     };
   }
 

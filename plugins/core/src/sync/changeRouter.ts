@@ -14,11 +14,13 @@ export type Routed =
 
 /** Vault-path receipts are consumed before any root-top deletion classification. */
 export class PluginDeleteReceipts {
-  private readonly pending = new Set<{ path: string; delayed: boolean }>();
+  private readonly pending = new Set<{ path: string }>();
 
   /** Only the existing trash and placeholder operations expect delayed path-based echoes. */
   async perform(path: string, action: () => Promise<void>, delayed = false): Promise<void> {
-    const receipt = { path: delayed ? pathKey(path) : path, delayed };
+    // Permanent removals identify their own echoes. A path receipt would cover verification too.
+    if (!delayed) return action();
+    const receipt = { path: pathKey(path) };
     this.pending.add(receipt);
     try {
       await action();
@@ -26,12 +28,12 @@ export class PluginDeleteReceipts {
       this.pending.delete(receipt);
       throw error;
     }
-    if (!delayed) this.pending.delete(receipt);
   }
 
   consume(change: LocalChange): boolean {
     if (change.type !== 'delete') return false;
-    const receipt = [...this.pending].find(({ path, delayed }) => path === (delayed ? pathKey(change.path) : change.path));
+    if (change.permanentDeleteEcho) return true;
+    const receipt = [...this.pending].find(({ path }) => path === pathKey(change.path));
     return receipt !== undefined && this.pending.delete(receipt);
   }
 }

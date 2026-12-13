@@ -193,7 +193,7 @@ export class MemoryVault implements RawVaultAdapter {
     verifyPlacement?.();
     if (kind === 'folder' && [...this.entries.keys(), ...this.hiddenEntries.keys()]
       .some((child) => child.startsWith(`${path}/`))) throw new Error(`Folder is not empty: ${path}`);
-    if (this.entries.delete(path)) this.emit({ type: 'delete', path, kind });
+    if (this.entries.delete(path)) this.emit({ type: 'delete', path, kind, permanentDeleteEcho: true });
     else {
       this.hiddenEntries.delete(path);
       this.changed(path);

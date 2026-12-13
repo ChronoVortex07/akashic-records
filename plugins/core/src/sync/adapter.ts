@@ -13,7 +13,9 @@ export interface LocalDirectoryListing {
 }
 
 export type LocalChange =
-  | { type: 'create' | 'modify' | 'delete'; path: string; kind: LocalEntry['kind'] }
+  | { type: 'create' | 'modify'; path: string; kind: LocalEntry['kind'] }
+  /** Only the physical adapter can identify an echo of its verified removal. */
+  | { type: 'delete'; path: string; kind: LocalEntry['kind']; permanentDeleteEcho?: true }
   | { type: 'rename'; path: string; oldPath: string; kind: LocalEntry['kind'] };
 
 /** The only vault surface used by the sync engine. */

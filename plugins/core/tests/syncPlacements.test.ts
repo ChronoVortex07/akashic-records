@@ -156,6 +156,62 @@ describe('placement index', () => {
 });
 
 describe('placed root adapter', () => {
+  it('removes an exact non-syncable child and empty directory beside a protected placement', async () => {
+    const parent = root(FIRST, 'A');
+    const adjacent = root(SECOND, 'A/Adjacent');
+    const mount = root(FILE, 'A/File.md', { kind: 'file', mount: { parentRootId: FIRST, mountNodeId: SECOND } });
+    const index = new PlacementIndex([parent, adjacent, mount], new Map([[FIRST, ['Private']]]), '.obsidian', ['A/Reserved']);
+    const child = '.cache?/.item*';
+    const protectedPaths = ['Adjacent', 'File.md', 'Private', 'Reserved'];
+    const vault = new MemoryVault({}, '.obsidian', {
+      [`A/${child}`]: 'remove', [`AB/${child}`]: 'keep',
+      ...Object.fromEntries(protectedPaths.map((path) => [`A/${path}/${child}`, 'keep'])),
+    });
+    const adapter = new PlacedRootAdapter(vault, parent, index);
+    for (const path of [...protectedPaths, '../AB', '.cache?/../Adjacent']) {
+      await expect(adapter.removePermanent(`${path}/${child}`, 'file')).rejects.toThrow();
+    }
+    expect(vault.calls.filter(({ method }) => method === 'removePermanent')).toEqual([]);
+    await expect(adapter.removePermanent('.cache?', 'folder')).rejects.toThrow('Folder is not empty');
+    await adapter.removePermanent(child, 'file');
+    expect(await adapter.pathExists('.cache?')).toBe(true);
+    await adapter.removePermanent('.cache?', 'folder');
+    expect(await vault.pathExists('A/.cache?')).toBe(false);
+    expect(await vault.readText(`AB/${child}`)).toBe('keep');
+    for (const path of protectedPaths) expect(await vault.readText(`A/${path}/${child}`)).toBe('keep');
+  });
+
+  it('lists physical names through owned ancestors without exposing another placement', async () => {
+    const parent = root(FIRST, 'A');
+    const index = new PlacementIndex([parent, root(SECOND, 'A/Adjacent')], new Map(), '.obsidian');
+    const vault = new MemoryVault({}, '.obsidian', {
+      'A/.cache?/.item*': 'own', 'A/Adjacent/.cache?/.item*': 'keep',
+    });
+    const adapter = new PlacedRootAdapter(vault, parent, index);
+    expect(await adapter.listPath('')).toEqual({ files: [], folders: ['.cache?'] });
+    expect(await adapter.listPath('.cache?')).toEqual({ files: ['.cache?/.item*'], folders: [] });
+    expect(await adapter.listPath('Adjacent/.cache?')).toEqual({ files: [], folders: [] });
+    expect(await adapter.pathExists('Adjacent/.cache?/.item*')).toBe(false);
+    expect(await adapter.pathExists('.cache?/.item*')).toBe(true);
+    expect(await adapter.list()).toEqual([]);
+    await expect(adapter.readText('.cache?/.item*')).rejects.toThrow('Path is outside this root');
+  });
+
+  it('rechecks ownership if a hidden child gains a protected ancestor during verification', async () => {
+    const parent = root(FIRST, 'A');
+    const child = 'Sub/.cache?/.item*';
+    const vault = new MemoryVault({}, '.obsidian', { [`A/${child}`]: 'keep' });
+    let index = new PlacementIndex([parent], new Map(), '.obsidian');
+    const adapter = new PlacedRootAdapter(vault, parent, () => index);
+    const remove = vault.removePermanent.bind(vault);
+    vi.spyOn(vault, 'removePermanent').mockImplementationOnce((...args) => {
+      index = new PlacementIndex([parent, root(SECOND, 'A/Sub')], new Map(), '.obsidian');
+      return remove(...args);
+    });
+    await expect(adapter.removePermanent(child, 'file')).rejects.toThrow('Unverified root placement');
+    expect(await vault.readText(`A/${child}`)).toBe('keep');
+  });
+
   it('a placed delete cannot cross its mount or placement', async () => {
     const parent = root(FIRST, 'A');
     const mount = root(SECOND, 'A/Mount', { mount: { parentRootId: FIRST, mountNodeId: FILE } });

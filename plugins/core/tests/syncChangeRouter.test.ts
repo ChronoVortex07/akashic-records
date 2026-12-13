@@ -1,5 +1,6 @@
 import { IDBFactory } from 'fake-indexeddb';
-import { describe, expect, it } from 'vitest';
+import { type App, Vault } from 'obsidian';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   MoveBackReceipts,
@@ -8,11 +9,13 @@ import {
   type Routed,
 } from '../src/sync/changeRouter';
 import type { LocalChange } from '../src/sync/adapter';
+import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
 import { PlacedRootAdapter } from '../src/sync/placedAdapter';
 import { PlacementIndex } from '../src/sync/placements';
 import type { RootRecord } from '../src/sync/registry';
 import { RoleGate } from '../src/sync/roleGate';
 import { openLocalStore } from '../src/sync/store';
+import { deferred } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const FIRST = '11111111111111111111111111111111';
@@ -53,6 +56,60 @@ function captureRoutes(
 }
 
 describe('change router', () => {
+  it.each(['stat', 'delete'] as const)('routes a genuine indexed top deletion once while plugin %s is paused', async (step) => {
+    const record = { ...root(FIRST, 'Placed.md'), kind: 'file' as const };
+    const index = placementIndex([record]);
+    const vault = new Vault();
+    const original = await vault.create(record.path, 'shared');
+    const paused = deferred<void>(), resume = deferred<void>();
+    const pause = async () => { paused.resolve(); await resume.promise; };
+    Object.assign(vault.adapter, {
+      list: async () => ({ files: [record.path], folders: [] }),
+      stat: async () => {
+        if (step === 'stat') await pause();
+        return { type: 'file' };
+      },
+    });
+    const userDelete = vault.delete.bind(vault);
+    const pluginDelete = vi.spyOn(vault, 'delete');
+    if (step === 'delete') pluginDelete.mockImplementationOnce(async () => {
+      await pause();
+      throw new Error('Original moved');
+    });
+    const raw = new ObsidianVaultAdapter({ vault } as App);
+    const deletes = new PluginDeleteReceipts(), moves = new MoveBackReceipts();
+    const routes: Routed[] = [];
+    raw.onChange((change) => {
+      if (!deletes.consume(change)) routes.push(...routeChange(change, index, moves));
+    });
+    const placed = new PlacedRootAdapter(raw, record, index, deletes);
+    const store = await openLocalStore('racing-delete', new IDBFactory());
+    const gate = new RoleGate({ adapter: placed, store, tree: { trackedNodes: () => new Map(), restore: async () => {} },
+      notice: () => {}, clock: { now: () => 0 } });
+    try {
+      await gate.initialize({ serviceUrl: 'https://example.test', vaultId: FIRST, userId: SECOND,
+        vaultName: 'Shared', boundAt: 0, role: 'editor' }, false);
+      const changes: LocalChange[] = [];
+      gate.adapter.onChange((change) => changes.push(change));
+      const removing = gate.adapter.removePermanent(record.path, 'file');
+      await paused.promise;
+      if (step === 'delete') {
+        await vault.rename(original, 'Moved.md');
+        await vault.create(record.path, 'replacement');
+      }
+      await userDelete(vault.getAbstractFileByPath(record.path)!);
+      resume.resolve();
+      await expect(removing).rejects.toThrow(step === 'stat' ? 'Vault index disagrees' : 'Original moved');
+      expect(pluginDelete).toHaveBeenCalledTimes(step === 'stat' ? 0 : 1);
+      expect(routes).toEqual([{ type: 'topDeleted', rootId: FIRST, mounted: false }]);
+      expect(changes).toHaveLength(1);
+      expect(await gate.admit(changes[0]!)).toBe('pass');
+    } finally {
+      gate.dispose();
+      store.close();
+    }
+  });
+
   it('a permanent plugin delete is consumed before top-deletion routing', async () => {
     const record = { ...root(FIRST, 'Inbox/Placed.md'), kind: 'file' as const };
     const index = placementIndex([record]);

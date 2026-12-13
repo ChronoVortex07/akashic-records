@@ -264,8 +264,8 @@ describe('ObsidianVaultAdapter', () => {
     expect(vault.trash).not.toHaveBeenCalled();
     expect(await adapter.list()).toEqual([]);
     expect(changes).toEqual([
-      { type: 'delete', path: note.path, kind: 'file' },
-      { type: 'delete', path: 'Shared', kind: 'folder' },
+      { type: 'delete', path: note.path, kind: 'file', permanentDeleteEcho: true },
+      { type: 'delete', path: 'Shared', kind: 'folder', permanentDeleteEcho: true },
     ]);
   });
 
@@ -372,6 +372,17 @@ describe('ObsidianVaultAdapter', () => {
     expect(await adapter.readText('Note.md')).toBe('replacement');
     expect(await adapter.readText('Moved.md')).toBe('old');
     expect(vault.delete).not.toHaveBeenCalled();
+  });
+
+  it('releases the verified object after a failed delete so its next deletion is genuine', async () => {
+    const { adapter, vault } = deletionFixture();
+    const file = await vault.create('Note.md', 'keep');
+    const changes: unknown[] = [];
+    adapter.onChange((change) => changes.push(change));
+    vi.mocked(vault.delete).mockRejectedValueOnce(new Error('Storage unavailable'));
+    await expect(adapter.removePermanent(file.path, 'file')).rejects.toThrow('Storage unavailable');
+    await vault.delete(file);
+    expect(changes).toEqual([{ type: 'delete', path: file.path, kind: 'file' }]);
   });
 
   it('propagates storage failures and leaves the original unindexed file in place', async () => {
@@ -511,7 +522,7 @@ describe('MemoryVault binary access', () => {
     await vault.removePermanent('A/.raw', 'folder');
     expect(changes).toEqual([]);
     await vault.removePermanent('A', 'folder');
-    expect(changes).toEqual([{ type: 'delete', path: 'A', kind: 'folder' }]);
+    expect(changes).toEqual([{ type: 'delete', path: 'A', kind: 'folder', permanentDeleteEcho: true }]);
   });
 
   it('creates and replaces binary files while firing Obsidian-shaped events', async () => {
