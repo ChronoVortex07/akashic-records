@@ -244,7 +244,7 @@ describe('sync registry', () => {
     a.close(); b.close();
   });
 
-  it('keeps verified rename evidence across stale writes and restricts later sources to carried lost roots', async () => {
+  it('keeps only reservations across stale writes and restricts nested sources to carried lost roots', async () => {
     const registry = await openRegistry(INSTALL_ID, new IDBFactory());
     const outer = { rootId: FILE_ID, from: 'Projects/Keep', to: 'Shared with me/Keep' };
     const inner = { rootId: NOTE_ID, from: `${outer.to}/Lost/Inner`, to: 'Shared with me/Inner' };
@@ -252,56 +252,60 @@ describe('sync registry', () => {
     const stale = { ...intent, roots, moves: [outer] };
     try {
       await registry.putCleanup(stale);
-      await expect(registry.putCleanup({ ...stale, moves: [outer, inner] })).rejects.toThrow();
-      const renamed = { ...outer, phase: 'renamed' as const };
-      await registry.putCleanup({ ...stale, moves: [renamed] });
+      await expect(registry.putCleanup({ ...stale, moves: [outer, { ...inner, from: `${outer.to}/Private` }] }))
+        .rejects.toThrow();
+      await expect(registry.putCleanup({ ...stale, moves: [outer, { ...inner, from: `${outer.from}/Lost/Inner` }] }))
+        .rejects.toThrow();
+      await registry.putCleanup({ ...stale, moves: [outer, inner] });
       await registry.putCleanup(stale);
-      expect((await registry.pendingCleanups())[0]!.moves).toEqual([renamed]);
-      await expect(registry.putCleanup({ ...stale, moves: [renamed, { ...inner, from: `${outer.to}/Private` }] }))
-        .rejects.toThrow();
-      await expect(registry.putCleanup({ ...stale, moves: [renamed, { ...inner, from: `${outer.from}/Lost/Inner` }] }))
-        .rejects.toThrow();
-      await registry.putCleanup({ ...stale, moves: [renamed, inner] });
-      expect((await registry.pendingCleanups())[0]!.moves).toEqual([renamed, inner]);
+      expect((await registry.pendingCleanups())[0]!.moves).toEqual([outer, inner]);
     } finally { registry.close(); }
   });
 
-  it('a contradicted rename survives stale evidence and blocks publication across registry connections', async () => {
+  it('reads pre-upgrade rename phases as reservations only', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = idb.open(`akashic-records-vault:${INSTALL_ID}`);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const move = intent.moves[0]!;
+      const old = { ...intent, moves: [{ ...move, phase: 'renamed' }] };
+      const tx = db.transaction('meta', 'readwrite');
+      tx.objectStore('meta').put({ key: 'cleanups', value: [old] });
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+      expect(await registry.pendingCleanups()).toEqual([intent]);
+      await expect(registry.rebasePaths(move.from, move.to)).rejects.toThrow('survivor rename');
+      await registry.putCleanup({ ...intent, cleared: [ROOT_ID] });
+      expect(await registry.pendingCleanups()).toEqual([{ ...intent, cleared: [ROOT_ID] }]);
+    } finally { db.close(); registry.close(); }
+  });
+
+  it('a reservation cannot publish a rename across connections, stale writes or reopen', async () => {
     const idb = new IDBFactory();
     const a = await openRegistry(INSTALL_ID, idb, scope);
     const b = await openRegistry(INSTALL_ID, idb, scope);
-    const outer = { rootId: FILE_ID, from: 'Projects/Keep', to: 'Shared with me/Keep', phase: 'renamed' as const };
-    const inner = { rootId: NOTE_ID, from: `${outer.to}/Lost/Inner`, to: 'Shared with me/Inner' };
-    const roots = [...intent.roots, { ...root, rootId: INSTALL_ID.repeat(2), path: 'Projects/Keep/Lost' }];
-    const survivor = { ...root, rootId: FILE_ID, path: outer.from };
-    const contradicted = { ...outer, phase: 'contradicted' as const };
+    const move = intent.moves[0]!;
+    const survivor = { ...root, rootId: move.rootId, path: move.from };
+    const updated = { ...survivor, path: move.to };
     try {
       await a.putRoot(survivor);
-      await a.putCleanup({ ...intent, roots, moves: [outer] });
+      await a.putCleanup(intent);
       const [stale] = await b.pendingCleanups();
-      const publish = () => b.rebasePaths(outer.from, outer.to, { ...survivor, path: outer.to });
-      await a.withRenameCheck(intent.id, [outer], async () => {
-        await b.putCleanup(stale!);
-        expect((await b.pendingCleanups())[0]!.moves[0]!.phase).toBe('checking');
-        await expect(b.withRenameCheck(intent.id, [outer], async () => true)).rejects.toThrow('checkpoint changed');
-        await expect(publish()).rejects.toThrow('survivor rename');
-      });
-      expect((await b.pendingCleanups())[0]!.moves).toEqual([outer]);
-      await a.putCleanup({ ...intent, roots, moves: [contradicted] });
       await b.putCleanup({ ...stale!, cleared: [ROOT_ID] });
-      await expect(publish()).rejects.toThrow('survivor rename');
+      await expect(b.rebasePaths(move.from, move.to, updated)).rejects.toThrow('survivor rename');
       expect(await a.roots()).toEqual([survivor]);
-      expect((await a.pendingCleanups())[0]).toMatchObject({ moves: [contradicted], cleared: [ROOT_ID] });
-
-      // A later contradiction must still be writable after a carried move was journaled.
-      const nested = { ...intent, id: FILE_ID, roots, moves: [outer, inner] };
-      await a.putCleanup(nested);
-      await b.putCleanup({ ...nested, moves: [contradicted, inner] });
-      await a.putCleanup(nested);
+      expect((await a.pendingCleanups())[0]).toMatchObject({ moves: [move], cleared: [ROOT_ID] });
     } finally { a.close(); b.close(); }
     const reopened = await openRegistry(INSTALL_ID, idb, scope);
     try {
-      expect((await reopened.pendingCleanups()).map((row) => row.moves)).toEqual([[contradicted], [contradicted, inner]]);
+      await expect(reopened.rebasePaths(move.from, move.to)).rejects.toThrow('survivor rename');
+      expect(await reopened.roots()).toEqual([survivor]);
     } finally { reopened.close(); }
   });
 
@@ -331,7 +335,8 @@ describe('sync registry', () => {
       { id: 'bad' }, { reason: 'trash' }, { leadRootId: '' }, { count: -1 }, { count: 0.1 },
       { roots: [] }, { roots: [root, root] }, { roots: [{ ...root, path: 'a/../b' }] },
       { roots: [{ ...root, leadRootId: 'bad' }] }, { cleared: [FILE_ID] }, { noticeClaimed: 0 },
-      ...[{ phase: 'unknown' }, { from: '' }, { from: 'Elsewhere' }, { to: '/bad' }, { to: move.from }, { to: 'Projects/Other' },
+      ...['unknown', 'renamed', 'renaming', 'checking', 'contradicted', 'restore'].map((phase) => ({ moves: [{ ...move, phase }] })),
+      ...[{ from: '' }, { from: 'Elsewhere' }, { to: '/bad' }, { to: move.from }, { to: 'Projects/Other' },
         { rootId: ROOT_ID }, { rootId: 'bad' }].map((patch) => ({ moves: [{ ...move, ...patch }] })),
       { moves: [move, move] }, { moves: [move, { ...move, rootId: NOTE_ID, to: 'Elsewhere.md' }] },
       { moves: [move, { ...move, rootId: NOTE_ID, from: 'Projects/Other.md' }] },

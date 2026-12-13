@@ -5,7 +5,7 @@ import type { ByteBudget } from './byteBudget';
 import type { PluginDeleteReceipts } from './changeRouter';
 import { sha256Bytes } from './hash';
 import { isAlwaysLocal } from './paths';
-import type { Registry, RootRecord, SurvivorMove } from './registry';
+import type { Registry, RootRecord } from './registry';
 import type { LocalNode } from './store';
 
 export interface SweepInput {
@@ -30,12 +30,14 @@ export function containedRoots(lost: RootRecord, records: readonly RootRecord[])
     containsPath(lost.path, root.path) && nameKey(lost.path) !== nameKey(root.path));
 }
 
-/** The journal keeps the original snapshot. Only an exact, verified move carries a lost child. */
-export function cleanupTarget(record: RootRecord, moves: readonly SurvivorMove[]): RootRecord {
-  for (const { from, to, phase } of moves) {
-    if (phase === 'renamed' && record.path.startsWith(`${from}/`)) {
-      record = { ...record, path: to + record.path.slice(from.length) };
-    }
+export function rebaseDescendant(record: RootRecord, from: string, to: string): RootRecord {
+  return record.path.startsWith(`${from}/`) ? { ...record, path: to + record.path.slice(from.length) } : record;
+}
+
+/** Only the placements published in this operation can carry a cleanup target. */
+export function cleanupTarget(record: RootRecord, published: ReadonlyMap<string, RootRecord>): RootRecord {
+  for (const [from, survivor] of published) {
+    if (!survivor.restorePending) record = rebaseDescendant(record, from, survivor.path);
   }
   return record;
 }

@@ -1282,7 +1282,6 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
   const memoryRegistry: Registry = {
     pendingCleanups: vi.fn(async () => []),
     putCleanup: vi.fn(async () => undefined),
-    withRenameCheck: (_id, _moves, check) => check(),
     completeCleanup: vi.fn(async () => undefined),
     claimCleanupNotice: vi.fn(async () => false),
     createdFolders: vi.fn(async () => []),

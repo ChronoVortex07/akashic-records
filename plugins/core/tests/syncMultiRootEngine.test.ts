@@ -1,5 +1,5 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
-import { IDBFactory, IDBObjectStore as FakeObjectStore } from 'fake-indexeddb';
+import { IDBFactory } from 'fake-indexeddb';
 import type { App, PluginManifest } from 'obsidian';
 import { Notice } from './stubs/obsidian';
 import * as Y from 'yjs';
@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import AkashicRecordsPlugin from '../src/main';
 import type { CapabilitiesV2 } from '../src/client/contract';
 import { AccountSync } from '../src/sync/accountSync';
-import { cleanupTarget, sweepPlacement } from '../src/sync/accessCleanup';
+import { sweepPlacement } from '../src/sync/accessCleanup';
 import * as adoption from '../src/sync/adoption';
 import { PluginDeleteReceipts } from '../src/sync/changeRouter';
 import { SyncApiError } from '../src/sync/api';
@@ -93,12 +93,12 @@ describe('SyncEngine multi-root core', () => {
     expect(retry!.moves).toHaveLength(2);
     failure.mockRestore();
     const remaining = await f.engine.relocateSurvivors(retry!, f.visible);
-    expect(await f.sweep(f.lost, remaining)).toMatchObject({ gone: true });
-    expect(await f.vault.readText('Shared with me/Me · Keep/Own.md')).toBe('own');
-    expect(await f.vault.readText('Shared with me/Me · Keep/Sub/Extra')).toBe('private');
+    expect(await f.engine.sweepLostPlacement(retry!, f.lost, [], remaining)).toMatchObject({ gone: false });
+    expect(await f.vault.readText('A/Keep/Own.md')).toBe('own');
+    expect(await f.vault.readText('A/Keep/Sub/Extra')).toBe('private');
   });
 
-  it('restart after survivor rename but before placement publication completes the same move', async () => {
+  it('restart after survivor rename but before placement publication protects both endpoints', async () => {
     const f = await cleanupFixture();
     await f.registry.reserveLocalPath('A/Shared/Private');
     const inner = { ...f.keep, rootId: ROOT_W, path: 'A/Shared/Inner', storeName: 'inner' };
@@ -114,10 +114,11 @@ describe('SyncEngine multi-root core', () => {
     await next.engine.startAll();
     const [retry] = await f.registry.pendingCleanups();
     const paths = await next.engine.relocateSurvivors(retry!, f.visible);
-    expect(await f.sweep(f.lost, paths)).toMatchObject({ gone: true });
-    expect(next.engine.rootRecord(ROOT_B)?.path).toBe(path);
-    expect(next.engine.rootRecord(ROOT_W)?.path).toBe(`${path}/Inner`);
-    expect(await f.registry.localPaths()).toContain(`${path}/Private`);
+    expect(paths).toEqual(expect.arrayContaining(['A/Shared', path]));
+    expect(await next.engine.sweepLostPlacement(retry!, f.lost, [], [])).toMatchObject({ gone: false });
+    expect(next.engine.rootRecord(ROOT_B)?.path).toBe('A/Shared');
+    expect(next.engine.rootRecord(ROOT_W)?.path).toBe('A/Shared/Inner');
+    expect(await f.registry.localPaths()).toContain('A/Shared/Private');
     expect(await f.vault.readText(`${path}/Inner/Own.md`)).toBe('inner');
     expect(await f.vault.pathExists(`${path} (2)`)).toBe(false);
     expect(f.vault.calls.filter((c) => c.method === 'rename' && c.from === 'A/Shared')).toHaveLength(1);
@@ -138,13 +139,59 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.pathExists(`${to} (2)`)).toBe(false);
   });
 
-  it.each([false, true])('rebases a lost child carried by an outer survivor, including after restart (crash: %s)', async (crash) => {
+  it('cannot claim the same reservation twice if another recovery wins during placement selection', async () => {
+    const f = await cleanupFixture(true);
+    f.visible.delete(ROOT_B);
+    const from = f.keep.path, to = 'Shared with me/Me · Keep';
+    const available = f.engine.placementAvailable.bind(f.engine);
+    vi.spyOn(f.engine, 'placementAvailable').mockImplementation(async (path, id) => {
+      const free = await available(path, id);
+      if (path === to && free) {
+        await f.registry.putCleanup({ ...f.intent, moves: [{ rootId: ROOT_OTHER, from, to }] });
+        await f.vault.rename(from, 'Elsewhere');
+        await f.vault.writeText(`${from}/Lost/Secret`, 'unrelated');
+      }
+      return free;
+    });
+    const [child] = await f.relocateAndSweep(f.intent.roots[1]!);
+    expect(child?.gone).toBe(false);
+    expect(await f.vault.readText(`${from}/Lost/Secret`)).toBe('unrelated');
+    expect(await f.vault.pathExists(to)).toBe(false);
+    expect(f.vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
+  });
+
+  it('another cleanup cannot move a replacement out of an interrupted reservation and sweep it', async () => {
+    const f = await cleanupFixture(true);
+    f.visible.delete(ROOT_B);
+    const from = f.keep.path, to = 'Shared with me/Me · Keep';
+    vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('publication failed'));
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    await f.vault.writeText(`${from}/Lost/Secret`, 'unrelated');
+    const next = { ...f.intent, id: UPLOAD_A, moves: [] };
+    await f.registry.putCleanup(next);
+    const { results } = await f.engine.relocateAndSweep(next, f.visible, new Map([[ROOT_W, []]]));
+    expect.soft(results.get(ROOT_W)?.gone).toBe(false);
+    expect.soft(f.vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
+    expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('lost');
+    expect(await f.vault.readText(`${from}/Lost/Secret`)).toBe('unrelated');
+  });
+
+  it('sweeps a carried lost child only in the operation that publishes its survivor', async () => {
+    const f = await cleanupFixture(true);
+    const [child, parent] = await f.relocateAndSweep(f.intent.roots[1]!, f.lost);
+    expect(child?.gone).toBe(true);
+    expect(parent?.gone).toBe(true);
+    expect(await f.vault.pathExists('Shared with me/Me · Keep/Lost')).toBe(false);
+    expect(await f.vault.readText('Shared with me/Me · Keep/Own.md')).toBe('own');
+  });
+
+  it.each([false, true])('restart cannot authorize a carried sweep after publication (crash: %s)', async (crash) => {
     const f = await cleanupFixture(true);
     if (crash) {
       const rebase = f.registry.rebasePaths.bind(f.registry);
-      vi.spyOn(f.registry, 'rebasePaths').mockImplementation(async (from, to, updated) => {
-        await rebase(from, to, updated);
-        if (from === 'A/Keep') throw new Error('crash with a rebased pending placement');
+      vi.spyOn(f.registry, 'rebasePaths').mockImplementation(async (...args) => {
+        await rebase(...args);
+        if (args[0] === 'A/Keep') throw new Error('crash with a rebased pending placement');
       });
     }
     await f.engine.relocateSurvivors(f.intent, f.visible);
@@ -154,22 +201,20 @@ describe('SyncEngine multi-root core', () => {
     await next.engine.startAll();
     const [retry] = await f.registry.pendingCleanups();
     const paths = await next.engine.relocateSurvivors(retry!, f.visible);
-    const target = cleanupTarget(retry!.roots[1]!, retry!.moves);
-    expect(target.path).toBe('Shared with me/Me · Keep/Lost');
-    expect(await next.engine.sweepLostPlacement(retry!, retry!.roots[1]!, [], paths)).toMatchObject({ gone: true });
-    expect(await f.vault.pathExists(`${target.path}/Secret`)).toBe(false);
-    expect(await f.vault.readText('Shared with me/Me · Keep/Own.md')).toBe('own');
-    expect(await f.sweep(f.lost, paths)).toMatchObject({ gone: true });
+    const to = 'Shared with me/Me · Keep';
+    expect(paths).toEqual(expect.arrayContaining([f.keep.path, to]));
+    expect(await next.engine.sweepLostPlacement(retry!, retry!.roots[1]!, [], [])).toMatchObject({ gone: false });
+    expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('lost');
+    expect(await f.vault.readText(`${to}/Own.md`)).toBe('own');
   });
 
   it('keeps a regranted child and its pending placement through relocation and an immediate sweep', async () => {
     const f = await cleanupFixture(true);
     const child = f.intent.roots[1]!, target = 'Shared with me/Me · Keep/Lost';
     f.visible.set(child.rootId, { ...f.visible.get(ROOT_OTHER)!, id: child.rootId, name: 'Lost' });
-    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
-    const result = await f.engine.sweepLostPlacement(f.intent, child, [], paths);
-    expect(result.gone).toBe(false);
-    expect(paths).toEqual(expect.arrayContaining([child.path, target]));
+    const { protectedPaths, results } = await f.engine.relocateAndSweep(f.intent, f.visible, new Map([[child.rootId, []]]));
+    expect(results.get(child.rootId)?.gone).toBe(false);
+    expect(protectedPaths).toEqual(expect.arrayContaining([child.path, target]));
     expect(f.engine.rootRecord(child.rootId)?.pendingPlacement?.path).toBe(target);
     expect(await f.vault.readText(`${target}/Secret`)).toBe('lost');
     expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path.startsWith(target))).toBe(false);
@@ -177,9 +222,11 @@ describe('SyncEngine multi-root core', () => {
 
   it('checks visibility again if a carried child is regranted between relocation and sweep', async () => {
     const f = await cleanupFixture(true);
-    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
-    f.visible.set(ROOT_W, { ...f.visible.get(ROOT_OTHER)!, id: ROOT_W });
-    expect(await f.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], paths)).toMatchObject({ gone: false });
+    f.api.listRoots = async () => {
+      expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe('Shared with me/Me · Keep');
+      return [...f.visible.values(), { ...f.visible.get(ROOT_OTHER)!, id: ROOT_W }];
+    };
+    expect(await f.relocateAndSweep(f.intent.roots[1]!)).toMatchObject([{ gone: false }]);
     expect(await f.vault.readText('Shared with me/Me · Keep/Lost/Secret')).toBe('lost');
   });
 
@@ -192,9 +239,8 @@ describe('SyncEngine multi-root core', () => {
     await f.registry.rebasePaths('A/Previous', f.keep.path, f.keep);
     const next = engineFixture(f);
     await next.engine.startAll();
-    const paths = await next.engine.relocateSurvivors(f.intent, f.visible);
-    const result = await next.engine.sweepLostPlacement(f.intent, child, [], paths);
-    expect(result.gone).toBe(false);
+    const { results } = await next.engine.relocateAndSweep(f.intent, f.visible, new Map([[child.rootId, []]]));
+    expect(results.get(child.rootId)?.gone).toBe(false);
     expect(next.engine.rootRecord(child.rootId)?.pendingPlacement?.path).toBe('Shared with me/Me · Keep/Lost');
     expect(await f.vault.readText('Shared with me/Me · Keep/Lost/Secret')).toBe('lost');
   });
@@ -246,49 +292,98 @@ describe('SyncEngine multi-root core', () => {
     expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path.startsWith(to))).toBe(false);
   });
 
-  it.each(['both endpoints absent', 'unexpected source', 'wrong destination kind', 'case conflict', 'disappearance at final check'])(
-    'never publishes a contradicted rename or sweeps a replacement after restart (%s)', async (conflict) => {
+  it('protects a replacement when the parent sweep sees a returned source after failed publication', async () => {
+    const f = await cleanupFixture(true);
+    const from = f.keep.path, to = 'Shared with me/Me · Keep', file = `${to}/Lost/Secret`;
+    f.visible.delete(ROOT_B);
+    const publish = vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('publication failed'));
+    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
+    expect(await f.vault.readText(file)).toBe('lost');
+    expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(from);
+    await f.vault.rename(to, from);
+    const list = vi.spyOn(f.vault, 'listPath');
+    expect(await f.engine.sweepLostPlacement(f.intent, f.lost, [], paths)).toMatchObject({ gone: false });
+    expect(list).toHaveBeenCalledWith('A');
+    expect(await f.vault.readText(`${from}/Lost/Secret`)).toBe('lost');
+
+    await f.vault.rename(from, 'Elsewhere');
+    await f.vault.writeText(file, 'unrelated');
+    publish.mockClear();
+    const retry = await f.engine.relocateSurvivors(f.intent, f.visible);
+    const result = await f.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], []);
+    expect.soft(await f.relocateAndSweep(f.intent.roots[1]!)).toMatchObject([{ gone: false }]);
+    expect.soft(publish).not.toHaveBeenCalled();
+    expect.soft(result.gone).toBe(false);
+    expect.soft(f.vault.calls.filter((c) => c.method === 'removePermanent' && c.path.startsWith(to))).toEqual([]);
+    expect.soft(retry).toEqual(expect.arrayContaining([from, to]));
+    expect.soft(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(from);
+    expect.soft(f.engine.rootRecord(ROOT_W)?.path).toBe(`${from}/Lost`);
+    expect(await f.vault.readText(file)).toBe('unrelated');
+  });
+
+  it('protects a replacement after the published destination becomes a file mid-walk', async () => {
+    const f = await cleanupFixture(true);
+    const child = f.intent.roots[1]!, to = 'Shared with me/Me · Keep', file = `${to}/Lost/Secret`;
+    const list = f.vault.listPath.bind(f.vault);
+    // Install the race at the sweep's authenticated refresh, after successful publication.
+    const refresh = f.api.listRoots!;
+    f.api.listRoots = async () => {
+      f.api.listRoots = refresh;
+      expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(to);
+      const listing = vi.spyOn(f.vault, 'listPath').mockImplementation(async (path) => {
+        const result = await list(path);
+        if (result.folders.includes(to)) {
+          listing.mockRestore();
+          await f.vault.rename(to, 'Elsewhere');
+          await f.vault.writeText(to, 'file');
+        }
+        return result;
+      });
+      return refresh();
+    };
+    await expect(f.relocateAndSweep(child)).rejects.toThrow('Unverified vault path');
+    expect(await f.vault.readText(to)).toBe('file');
+    await f.vault.trash(to);
+    await f.vault.writeText(file, 'unrelated');
+    const publish = vi.spyOn(f.registry, 'rebasePaths');
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    const result = await f.engine.sweepLostPlacement(f.intent, child, [], []);
+    expect.soft(await f.relocateAndSweep(child)).toMatchObject([{ gone: false }]);
+    expect(publish).not.toHaveBeenCalled();
+    expect.soft(result.gone).toBe(false);
+    expect.soft(f.vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
+    expect(await f.vault.readText(file)).toBe('unrelated');
+  });
+
+  it.each(['both endpoints absent', 'unexpected source', 'wrong destination kind', 'case conflict', 'no contradiction'])(
+    'never publishes an earlier attempt or sweeps a replacement after restart (%s)', async (conflict) => {
       const f = await cleanupFixture(true);
       const from = f.keep.path, to = 'Shared with me/Me · Keep', file = `${to}/Lost/Secret`;
       f.visible.delete(ROOT_B);
       vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('crash before publication'));
       await f.engine.relocateSurvivors(f.intent, f.visible);
-      const [verified] = await f.registry.pendingCleanups();
-      expect(verified!.moves).toContainEqual({ rootId: ROOT_OTHER, from, to, phase: 'renamed' });
+      const [attempt] = await f.registry.pendingCleanups();
+      expect(attempt!.moves).toEqual([{ rootId: ROOT_OTHER, from, to }]);
       expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(from);
       expect(await f.vault.readText(file)).toBe('lost');
 
-      if (conflict === 'disappearance at final check') {
-        const list = f.vault.listPath.bind(f.vault);
-        const listing = vi.spyOn(f.vault, 'listPath').mockImplementation(async (path) => {
-          const result = await list(path);
-          if (result.folders.includes(to)) {
-            listing.mockRestore();
-            await f.vault.rename(to, 'Elsewhere');
-          }
-          return result;
-        });
-      } else if (conflict === 'unexpected source') {
-        await f.vault.createFolder(from);
-      } else {
+      if (conflict === 'unexpected source') await f.vault.createFolder(from);
+      else if (conflict !== 'no contradiction') {
         await f.vault.rename(to, 'Elsewhere');
         if (conflict === 'wrong destination kind') await f.vault.writeText(to, 'file');
         if (conflict === 'case conflict') await f.vault.createFolder(to.replace('Keep', 'keep'));
       }
-      expect(await f.engine.relocateSurvivors(verified!, f.visible)).toEqual(expect.arrayContaining([from, to]));
-      const [observed] = await f.registry.pendingCleanups();
+      expect(await f.engine.relocateSurvivors(attempt!, f.visible)).toEqual(expect.arrayContaining([from, to]));
       await f.engine.stop();
-      if (conflict === 'unexpected source') {
-        await f.vault.trash(from);
-        await f.vault.rename(to, 'Elsewhere');
-      }
+      if (conflict === 'unexpected source') await f.vault.trash(from);
+      if (conflict === 'unexpected source' || conflict === 'no contradiction') await f.vault.rename(to, 'Elsewhere');
       if (conflict === 'wrong destination kind') await f.vault.trash(to);
       if (conflict === 'case conflict') await f.vault.trash(to.replace('Keep', 'keep'));
+      await f.registry.putCleanup(attempt!);
       await f.vault.writeText(file, 'unrelated');
       const next = engineFixture(f);
       await next.engine.startAll();
       const paths = await next.engine.relocateSurvivors(f.intent, f.visible);
-      // The persisted journal must protect the replacement even without the relocation vetoes.
       const result = await next.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], []);
       expect(result.gone).toBe(false);
       expect(await f.vault.readText(file)).toBe('unrelated');
@@ -296,64 +391,60 @@ describe('SyncEngine multi-root core', () => {
       expect(paths).toEqual(expect.arrayContaining([from, to]));
       expect(next.engine.rootRecord(ROOT_OTHER)?.path).toBe(from);
       expect(next.engine.rootRecord(ROOT_W)?.path).toBe('A/Keep/Lost');
-      expect(observed!.moves).toContainEqual({ rootId: ROOT_OTHER, from, to, phase: 'contradicted' });
     });
 
-  it('retries a failed listing when no contradiction was observed', async () => {
+  it('protects both endpoints after a failed listing during rename verification', async () => {
     const f = await cleanupFixture(true);
     f.visible.delete(ROOT_B);
-    vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('crash before publication'));
+    const to = 'Shared with me/Me · Keep';
+    const rename = f.vault.rename.bind(f.vault);
+    vi.spyOn(f.vault, 'rename').mockImplementationOnce(async (from, path) => {
+      await rename(from, path);
+      vi.spyOn(f.vault, 'listPath').mockRejectedValueOnce(new Error('temporary read error'));
+    });
     await f.engine.relocateSurvivors(f.intent, f.visible);
-    vi.spyOn(f.vault, 'listPath').mockRejectedValueOnce(new Error('temporary read error'));
-    expect(await f.engine.relocateSurvivors(f.intent, f.visible)).toContain(f.keep.path);
-    expect((await f.registry.pendingCleanups())[0]!.moves[0]!.phase).toBe('renamed');
-    await f.engine.relocateSurvivors(f.intent, f.visible);
-    expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe('Shared with me/Me · Keep');
+    expect(await f.engine.relocateSurvivors(f.intent, f.visible)).toEqual(expect.arrayContaining([f.keep.path, to]));
+    expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(f.keep.path);
+    expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('lost');
   });
 
-  it('never reuses the old rename if saving the contradiction fails', async () => {
+  it('interrupted publication needs no follow-up journal write to keep a replacement protected', async () => {
     const f = await cleanupFixture(true);
     const to = 'Shared with me/Me · Keep';
     f.visible.delete(ROOT_B);
     vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('crash before publication'));
     await f.engine.relocateSurvivors(f.intent, f.visible);
-    const [stale] = await f.registry.pendingCleanups();
-    expect(stale!.moves[0]!.phase).toBe('renamed');
     await f.vault.rename(to, 'Elsewhere');
-    const put = FakeObjectStore.prototype.put;
-    let failed = false;
-    const writes = vi.spyOn(FakeObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
-      if (value.key === 'cleanups' && value.value[0].moves[0].phase === 'contradicted') {
-        failed = true;
-        throw new Error('contradiction write failed');
-      }
-      return put.call(this, value, key);
-    });
+    const save = vi.spyOn(f.registry, 'putCleanup').mockRejectedValue(new Error('storage unavailable'));
     await f.engine.relocateSurvivors(f.intent, f.visible);
-    writes.mockRestore();
-    expect(failed).toBe(true);
-    await f.engine.stop();
-    await f.registry.putCleanup(stale!);
     await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
-    const next = engineFixture(f);
-    await next.engine.startAll();
-    await next.engine.relocateSurvivors(stale!, f.visible);
-    expect(await next.engine.sweepLostPlacement(stale!, stale!.roots[1]!, [], [])).toMatchObject({ gone: false });
-    expect(next.engine.rootRecord(ROOT_OTHER)?.path).toBe(f.keep.path);
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    expect(await f.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], [])).toMatchObject({ gone: false });
+    expect(save).not.toHaveBeenCalled();
+    expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(f.keep.path);
     expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
   });
 
-  it.each(['relocation', 'sweep'])('remembers a published destination missing during %s', async (step) => {
+  it.each(['relocation', 'sweep', 'no intervening check'])('protects a replacement after publication (%s)', async (step) => {
     const f = await cleanupFixture(true);
     const to = 'Shared with me/Me · Keep', child = f.intent.roots[1]!;
     await f.engine.relocateSurvivors(f.intent, f.visible);
     expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(to);
     await f.vault.rename(to, 'Elsewhere');
     if (step === 'relocation') await f.engine.relocateSurvivors(f.intent, f.visible);
-    else expect(await f.engine.sweepLostPlacement(f.intent, child, [], [])).toMatchObject({ gone: false });
+    if (step === 'sweep') expect(await f.engine.sweepLostPlacement(f.intent, child, [], [])).toMatchObject({ gone: false });
     await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
+    expect(await f.relocateAndSweep(child)).toMatchObject([{ gone: false }]);
     expect(await f.engine.sweepLostPlacement(f.intent, child, [], [])).toMatchObject({ gone: false });
     expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
+  });
+
+  it('can sweep the original parent when a missing survivor is placed for restore in the same operation', async () => {
+    const f = await cleanupFixture();
+    await f.vault.trash(f.keep.path);
+    expect(await f.relocateAndSweep(f.lost)).toMatchObject([{ gone: true }]);
+    expect(f.engine.rootRecord(ROOT_OTHER)).toMatchObject({ path: 'Shared with me/Me · Keep', restorePending: true });
+    expect(await f.vault.pathExists('Shared with me/Me · Keep')).toBe(false);
   });
 
   it('keeps an unproven restore destination protected if it appears during the checkpoint', async () => {
@@ -361,9 +452,9 @@ describe('SyncEngine multi-root core', () => {
     await f.vault.trash('A/Keep');
     const save = f.registry.putCleanup.bind(f.registry);
     const to = 'Shared with me/Me · Keep';
-    vi.spyOn(f.registry, 'putCleanup').mockImplementation(async (intent) => {
-      await save(intent);
-      if (intent.moves.some((m) => m.phase === 'restore' && m.to === to)) {
+    vi.spyOn(f.registry, 'putCleanup').mockImplementation(async (intent, claim) => {
+      await save(intent, claim);
+      if (intent.moves.some((m) => m.to === to)) {
         await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
       }
     });
@@ -374,14 +465,47 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
   });
 
-  it.each(['outer publication', 'inner rename'])(
-    'resumes alternating lost and surviving roots from the carried placement after restart at %s', async (crash) => {
+  it('protects the whole carrier after an interrupted nested rename in the same operation', async () => {
+    const f = await cleanupFixture(true);
+    const inner = { ...f.keep, rootId: NOTE_OWN, name: 'Inner', path: 'A/Keep/Lost/Inner', storeName: 'inner' };
+    await f.registry.putRoot(inner);
+    f.visible.set(inner.rootId, { ...f.visible.get(ROOT_OTHER)!, id: inner.rootId, name: inner.name });
+    await f.vault.writeText(`${inner.path}/Mine`, 'private');
+    const to = 'Shared with me/Me · Keep';
+    const save = f.registry.putCleanup.bind(f.registry);
+    vi.spyOn(f.registry, 'putCleanup').mockImplementation(async (...args) => {
+      await save(...args);
+      if (args[1] !== inner.rootId) return;
+      await f.vault.rename(to, 'Elsewhere');
+      await f.vault.writeText(to, 'file');
+    });
+    f.api.listRoots = async () => {
+      expect(await f.vault.readText(to)).toBe('file');
+      await f.vault.trash(to);
+      await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
+      return [...f.visible.values()];
+    };
+    expect(await f.relocateAndSweep(f.intent.roots[1]!)).toMatchObject([{ gone: false }]);
+    expect(f.vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
+    expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
+  });
+
+  it.each(['outer publication', 'inner rename', 'no interruption'])(
+    'sweeps alternating lost and surviving roots only without interruption (%s)', async (crash) => {
       const f = await cleanupFixture(true);
       const inner = { ...f.keep, rootId: NOTE_OWN, name: 'Inner', path: 'A/Keep/Lost/Inner', storeName: 'inner' };
       await f.registry.putRoot(inner);
       f.visible.set(inner.rootId, { ...f.visible.get(ROOT_OTHER)!, id: inner.rootId, name: inner.name });
       await f.vault.writeText(`${inner.path}/Mine`, 'private');
       const carried = 'Shared with me/Me · Keep/Lost/Inner', to = 'Shared with me/Me · Inner';
+      if (crash === 'no interruption') {
+        const [child, parent] = await f.relocateAndSweep(f.intent.roots[1]!, f.lost);
+        expect(child?.gone).toBe(true);
+        expect(parent?.gone).toBe(true);
+        expect(await f.vault.readText(`${to}/Mine`)).toBe('private');
+        expect(await f.vault.pathExists('Shared with me/Me · Keep/Lost')).toBe(false);
+        return;
+      }
       const rebase = f.registry.rebasePaths.bind(f.registry), rename = f.vault.rename.bind(f.vault);
       const failure = crash === 'outer publication'
         ? vi.spyOn(f.registry, 'rebasePaths').mockImplementation(async (...args) => {
@@ -404,13 +528,13 @@ describe('SyncEngine multi-root core', () => {
       await next.engine.startAll();
       const [retry] = await f.registry.pendingCleanups();
       const remaining = await next.engine.relocateSurvivors(retry!, f.visible);
+      expect(remaining).toContain('Shared with me/Me · Keep');
       for (const root of [retry!.roots[1]!, f.lost]) {
-        expect(await next.engine.sweepLostPlacement(retry!, root, [], remaining)).toMatchObject({ gone: true });
+        expect(await next.engine.sweepLostPlacement(retry!, root, [], [])).toMatchObject({ gone: false });
       }
-      expect((await f.registry.pendingCleanups())[0]!.moves).toContainEqual(expect.objectContaining({ from: carried, to }));
-      expect(await f.vault.readText(`${to}/Mine`)).toBe('private');
+      expect(await f.vault.readText(`${carried}/Mine`)).toBe('private');
       expect(await f.vault.readText('Shared with me/Me · Keep/Own.md')).toBe('own');
-      expect(await f.vault.pathExists('Shared with me/Me · Keep/Lost')).toBe(false);
+      expect(await f.vault.readText('Shared with me/Me · Keep/Lost/Secret')).toBe('lost');
     });
 
   it('revalidates an empty created folder replaced while fallback hashing is suspended', async () => {
@@ -465,25 +589,29 @@ describe('SyncEngine multi-root core', () => {
 
   it('rechecks both locations if the survivor source returns before sweeping a carried lost child', async () => {
     const f = await cleanupFixture(true);
-    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
     const child = f.intent.roots[1]!;
-    await f.vault.writeText('A/Keep/Unrelated', 'replacement');
+    f.api.listRoots = async () => {
+      await f.vault.writeText('A/Keep/Unrelated', 'replacement');
+      return [...f.visible.values()];
+    };
+    await expect(f.relocateAndSweep(child)).rejects.toThrow('Survivor placement changed');
     for (const root of [child, f.lost]) {
-      expect(await f.engine.sweepLostPlacement(f.intent, root, [], paths)).toMatchObject({ gone: false });
+      expect(await f.engine.sweepLostPlacement(f.intent, root, [], [])).toMatchObject({ gone: false });
     }
     expect(await f.vault.readText('A/Keep/Unrelated')).toBe('replacement');
     expect(await f.vault.readText('Shared with me/Me · Keep/Lost/Secret')).toBe('lost');
   });
 
-  it('can finish a carried lost child after the original parent was already cleared', async () => {
+  it('protects a carried lost child when the original parent was already cleared', async () => {
     const f = await cleanupFixture(true);
-    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
-    expect(await f.engine.sweepLostPlacement(f.intent, f.lost, [], paths)).toMatchObject({ gone: true });
+    const [parent] = await f.relocateAndSweep(f.lost);
+    expect(parent?.gone).toBe(true);
     await f.engine['deleteRootStorage'](f.lost, { placementGone: true });
     await f.registry.putCleanup({ ...f.intent, cleared: [ROOT_A] });
     const [retry] = await f.registry.pendingCleanups();
     const remaining = await f.engine.relocateSurvivors(retry!, f.visible);
-    expect(await f.engine.sweepLostPlacement(retry!, retry!.roots[1]!, [], remaining)).toMatchObject({ gone: true });
+    expect(await f.engine.sweepLostPlacement(retry!, retry!.roots[1]!, [], remaining)).toMatchObject({ gone: false });
+    expect(await f.vault.readText('Shared with me/Me · Keep/Lost/Secret')).toBe('lost');
     expect(await f.vault.readText('Shared with me/Me · Keep/Own.md')).toBe('own');
   });
 
@@ -4087,7 +4215,11 @@ async function cleanupFixture(withLostChild = false, reason: CleanupIntent['reas
       receipts: new PluginDeleteReceipts(), tracked: [], createdFolders: () => f.registry.createdFolders(),
       byteBudget: f.engine['byteBudget'], hostError: vi.fn() });
   };
-  return { ...f, visible, intent, lost, keep, sweep };
+  const relocateAndSweep = async (...targets: RootRecord[]) => {
+    const { results } = await f.engine.relocateAndSweep(intent, visible, new Map(targets.map((root) => [root.rootId, []])));
+    return [...results.values()];
+  };
+  return { ...f, visible, intent, lost, keep, sweep, relocateAndSweep };
 }
 
 async function twoRootFixture(options: { roleA?: RootRecord['role'] } = {}) {

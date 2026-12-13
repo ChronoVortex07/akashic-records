@@ -603,10 +603,16 @@ describe('split adoption', () => {
         expect(await f.engine.sweepLostPlacement(intent, intent.roots[0]!, [], [])).toMatchObject({ gone: false });
         expect(start).not.toHaveBeenCalled();
       }
-      await f.engine.relocateSurvivors(intent, new Map([[N, survivor]]));
-      expect(start).toHaveBeenCalledWith(expect.objectContaining({ path: 'Shared with me/Owner · Shared' }));
+      const paths = await f.engine.relocateSurvivors(intent, new Map([[N, survivor]]));
+      if (step === 'published') {
+        expect(paths).toEqual(expect.arrayContaining(['A/Shared', 'Shared with me/Owner · Shared']));
+        expect(start).not.toHaveBeenCalled();
+        expect(await f.registry.pendingAdoptions()).toEqual([expect.objectContaining({ rootId: N, step: 'copied' })]);
+      } else {
+        expect(start).toHaveBeenCalledWith(expect.objectContaining({ path: 'Shared with me/Owner · Shared' }));
+        expect(await f.registry.pendingAdoptions()).toEqual([]);
+      }
       expect(f.engine.rootRecord(N)?.restorePending).toBe(step === 'imported' ? true : undefined);
-      expect(await f.registry.pendingAdoptions()).toEqual([]);
       expect(await nested.noteUploads()).toEqual([{ nodeId: NOTE, uploadId: CREATE }]);
       expect(await f.parent.noteUploads()).toEqual([]);
       expect(await f.registry.localItems(N)).toEqual(['Private']);
