@@ -1,4 +1,7 @@
 import { IDBFactory } from 'fake-indexeddb';
+import * as Y from 'yjs';
+import { Notice } from './stubs/obsidian';
+import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import { describe, expect, it, vi } from 'vitest';
 
 import { containedRoots, prunePlacementParents, sweepPlacement, type SweepInput } from '../src/sync/accessCleanup';
@@ -6,8 +9,8 @@ import { ByteBudget } from '../src/sync/byteBudget';
 import { PluginDeleteReceipts } from '../src/sync/changeRouter';
 import { sha256Bytes } from '../src/sync/hash';
 import { openRegistry, type RootRecord } from '../src/sync/registry';
-import type { LocalNode } from '../src/sync/store';
-import { deferred } from './helpers';
+import { openLocalStore, type LocalNode } from '../src/sync/store';
+import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const lost: RootRecord = { rootId: '1'.repeat(32), name: 'Secret', ownerName: 'Owner', role: 'editor',
@@ -216,5 +219,167 @@ describe('access cleanup', () => {
       expect(sweep.hostError).toHaveBeenCalledTimes(changed === 'path' ? 1 : 0);
       expect(await vault.readText('A/Extra')).toBe('extra');
     }
+  });
+});
+
+
+async function coldHost() {
+  const idb = new IDBFactory();
+  const registry = await openRegistry('cold', idb);
+  const placement = 'Shared with me/Test vault';
+  const record = { ...lost, ownerName: 'Alex', name: 'Test vault', path: placement, state: 'active' as const };
+  await registry.putRoot(record);
+  const vault = new MemoryVault();
+  await vault.createFolderExclusive('Shared with me');
+  await vault.writeText(`${placement}/Note.md`, 'file');
+  await vault.writeText(`${placement}/image.png`, 'data');
+  const clock = new FakeClock();
+  const open = () => openLocalStore(record.storeName, idb);
+  const store = await open();
+  const userId = '3'.repeat(32), serviceUrl = 'https://service.test/';
+  await store.setBinding({ userId, serviceUrl, vaultId: record.rootId, vaultName: record.name,
+    role: record.role, ownerName: record.ownerName, boundAt: 1 });
+  const digest = (text: string) => sha256Bytes(new TextEncoder().encode(text));
+  const received = new Y.Doc();
+  received.getText('content').insert(0, 'newer');
+  await store.appendUpdate(note.id, Y.encodeStateAsUpdate(received));
+  received.destroy();
+  await store.mutate({ putNodes: [
+    { ...note, syncedSha256: await digest('newer'), fileBehind: [await digest('file')] },
+    { ...note, path: 'image.png', name: 'image.png', kind: 'file', id: '4'.repeat(32), syncedSha256: await digest('data') },
+  ] });
+  const listRoots = vi.fn(async () => [] as Awaited<ReturnType<NonNullable<SyncEngineApi['listRoots']>>>);
+  const create = () => new SyncEngine({
+    api: { listRoots } as unknown as SyncEngineApi, registry, adapter: vault, clock, userId, serviceUrl,
+    openStore: open, deviceName: 'test', deviceSessionId: '5'.repeat(32),
+    createThumbnailRenderer: () => ({ render: async () => null }),
+  });
+  const engine = create();
+  await registry.setCreatedFolder('Shared with me', true);
+  return { registry, record, store, vault, clock, engine, create, placement, listRoots };
+}
+
+describe('host cleanup recovery', () => {
+  it('received-only removal clears the complete placement and reports zero', async () => {
+    const { engine, registry, record, vault, placement, store } = await coldHost();
+    const start = Notice.messages.length;
+    try {
+      await engine.stopRoot(record.rootId, 'removed');
+      expect(await vault.pathExists(placement)).toBe(false);
+      expect(await vault.pathExists('Shared with me')).toBe(false);
+      expect(await vault.pathExists('Unsynced changes')).toBe(false);
+      expect(vault.calls.filter((c) => c.method === 'trash')).toEqual([]);
+      expect(await registry.roots()).toEqual([]);
+      expect(await registry.pendingCleanups()).toEqual([]);
+      expect(await store.updates(note.id)).toEqual([]);
+      expect(Notice.messages.slice(start)).toEqual(['Alex stopped sharing Test vault with you']);
+    } finally { await engine.stop(); store.close(); registry.close(); }
+  });
+
+  it('shutdown during a suspended physical check cannot remove the entry', async () => {
+    const { engine, registry, record, vault, placement, store } = await coldHost();
+    const remove = vault.removePermanent.bind(vault);
+    const entered = deferred<void>(), release = deferred<void>();
+    vi.spyOn(vault, 'removePermanent').mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+      await remove(...args);
+    });
+    const start = Notice.messages.length;
+    const cleanup = engine.stopRoot(record.rootId, 'removed');
+    try {
+      await entered.promise;
+      const stopping = engine.stop();
+      release.resolve();
+      await expect(cleanup).rejects.toThrow('retired');
+      await stopping;
+      expect(await vault.readText(`${placement}/Note.md`)).toBe('file');
+      expect(await vault.readText(`${placement}/image.png`)).toBe('data');
+      expect(await registry.pendingCleanups()).toHaveLength(1);
+      expect(Notice.messages.slice(start)).toEqual([]);
+    } finally { release.resolve(); await engine.stop(); store.close(); registry.close(); }
+  });
+
+  it('never re-enters a reused placement after clearing its store', async () => {
+    const { engine, registry, record, vault, placement, store, create } = await coldHost();
+    const next = create();
+    try {
+      vi.spyOn(registry, 'deleteRoot').mockRejectedValueOnce(new Error('interrupted'));
+      await expect(engine.stopRoot(record.rootId, 'removed')).rejects.toThrow('interrupted');
+      expect(await store.getBinding()).toBeNull();
+      await engine.stop();
+      await vault.writeText(`${placement}/Mine.md`, 'replacement');
+      await next.startAll();
+      expect(await vault.readText(`${placement}/Mine.md`)).toBe('replacement');
+      expect(await registry.pendingCleanups()).toHaveLength(1);
+    } finally { await engine.stop(); await next.stop(); store.close(); registry.close(); }
+  });
+
+  it('an old intent cannot clear a new binding at the same path and store', async () => {
+    const { engine, registry, record, vault, placement, store, create } = await coldHost();
+    const next = create();
+    try {
+      vi.spyOn(vault, 'removePermanent').mockRejectedValueOnce(new Error('interrupted'));
+      await expect(engine.stopRoot(record.rootId, 'removed')).rejects.toThrow('interrupted');
+      await engine.stop();
+      await store.setBinding({ ...(await store.getBinding())!, boundAt: 2 });
+      await vault.writeText(`${placement}/Note.md`, 'replacement');
+      await next.startAll();
+      expect(await vault.readText(`${placement}/Note.md`)).toBe('replacement');
+      expect((await store.getBinding())?.boundAt).toBe(2);
+    } finally { await engine.stop(); await next.stop(); store.close(); registry.close(); }
+  });
+
+  it.each(['intent', 'file', 'prune', 'store', 'root', 'before claim', 'after claim', 'after display'])(
+    'cleanup restarts after every durable boundary (%s)', async (point) => {
+    const { engine, registry, record, vault, placement, store, create } = await coldHost();
+    const start = Notice.messages.length;
+    await vault.writeText(`${placement}/Note.md`, 'offline');
+    await registry.deferVaultChanges([{ type: 'modify', path: `${placement}/Note.md`, kind: 'file' }]);
+    const crash = () => { throw new Error('interrupted'); };
+    const save = registry.putCleanup.bind(registry), remove = vault.removePermanent.bind(vault);
+    const claim = registry.claimCleanupNotice.bind(registry), drop = registry.deleteRoot.bind(registry);
+    if (point === 'intent') vi.spyOn(registry, 'putCleanup').mockImplementationOnce(async (...args) => {
+      await save(...args); crash();
+    });
+    if (point === 'file' || point === 'prune') {
+      let interrupted = false;
+      vi.spyOn(vault, 'removePermanent').mockImplementation(async (...args) => {
+        await remove(...args);
+        if (!interrupted && args[0] === (point === 'file' ? `${placement}/Note.md` : 'Shared with me')) {
+          interrupted = true;
+          crash();
+        }
+      });
+    }
+    if (point === 'root' || point === 'store') vi.spyOn(registry, 'deleteRoot').mockImplementationOnce(async (...args) => {
+      expect(await store.nodes()).toEqual([]);
+      if (point === 'root') await drop(...args);
+      crash();
+    });
+    if (point.endsWith('claim')) vi.spyOn(registry, 'claimCleanupNotice').mockImplementationOnce(async (id) => {
+      if (point === 'after claim') await claim(id);
+      return crash();
+    });
+    const complete = vi.spyOn(registry, 'completeCleanup');
+    if (point === 'after display') complete.mockRejectedValueOnce(new Error('interrupted'));
+    const next = create();
+    try {
+      await expect(engine.stopRoot(record.rootId, 'removed')).rejects.toThrow('interrupted');
+      expect(Notice.messages.slice(start)).toHaveLength(point === 'after display' ? 1 : 0);
+      const [intent] = await registry.pendingCleanups();
+      expect(intent).toMatchObject({ count: 1, noticeClaimed: ['after claim', 'after display'].includes(point) });
+      await engine.stop();
+      complete.mockClear();
+      await next.startAll();
+      await next.resumeCleanups();
+      expect(complete).toHaveBeenCalledExactlyOnceWith(intent!.id);
+      expect(await registry.pendingCleanups()).toEqual([]);
+      expect(await registry.roots()).toEqual([]);
+      expect(await registry.deferredVaultChanges()).toEqual([]);
+      expect(await vault.pathExists('Shared with me')).toBe(false);
+      expect(Notice.messages.slice(start)).toEqual(point === 'after claim' ? [] :
+        ['Alex stopped sharing Test vault with you · 1 unsent changes discarded']);
+    } finally { await engine.stop(); await next.stop(); store.close(); registry.close(); }
   });
 });

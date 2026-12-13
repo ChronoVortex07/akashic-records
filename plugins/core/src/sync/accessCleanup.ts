@@ -5,11 +5,42 @@ import type { ByteBudget } from './byteBudget';
 import type { PluginDeleteReceipts } from './changeRouter';
 import { sha256Bytes } from './hash';
 import { isAlwaysLocal } from './paths';
-import type { Registry, RootRecord } from './registry';
+import type { CleanupReason, Registry, RootRecord } from './registry';
 import type { LocalNode } from './store';
+
+// Resolve the whole missing component, regardless of which kick or account row arrived first.
+export function lossGroup(trigger: RootRecord, reason: CleanupReason, records: readonly RootRecord[],
+  visible: ReadonlyMap<string, unknown>) {
+  if (reason === 'stop') return { lead: trigger, roots: [trigger], reason };
+  const missing = records.filter((root) => !visible.has(root.rootId) &&
+    (root.role === 'owner') === (trigger.role === 'owner'));
+  const byId = new Map(missing.map((root) => [root.rootId, root]));
+  const folders = missing.filter((root) => root.kind === 'folder' && root.path)
+    .sort((a, b) => b.path.length - a.path.length);
+  const leadOf = (root: RootRecord) => {
+    const seen = new Set<string>();
+    while (true) {
+      if (seen.has(root.rootId)) throw new Error('Cyclic cleanup group');
+      seen.add(root.rootId);
+      const parent = byId.get(root.mount?.parentRootId ?? '') ?? byId.get(root.leadRootId ?? '')
+        ?? folders.find((other) => other.path.length < root.path.length && containsPath(other.path, root.path));
+      if (!parent) return root;
+      root = parent;
+    }
+  };
+  const lead = leadOf(trigger);
+  const roots = missing.filter((root) => leadOf(root).rootId === lead.rootId);
+  if (lead.role === 'owner') reason = 'owner-trash';
+  else if (lead.mount && visible.has(lead.mount.parentRootId)) reason = 'remote-delete';
+  else if (lead.state === 'leaving') reason = 'left';
+  return { lead, roots, reason };
+}
 
 export interface SweepInput {
   adapter: RawVaultAdapter;
+  signal?: AbortSignal;
+  /** Only the owner's files use Obsidian trash. Folders still require exact, empty removal. */
+  ownerTrash?: (path: string, verify: () => Promise<boolean>) => Promise<void>;
   record: RootRecord;
   current: () => Promise<RootRecord | null>;
   protectedPaths: readonly string[];
@@ -48,8 +79,9 @@ async function empty(adapter: VaultAdapter, path: string): Promise<boolean> {
 }
 
 async function removeEntry(adapter: Pick<RawVaultAdapter, 'removePermanent'>, receipts: PluginDeleteReceipts,
-  protectedPaths: readonly string[], path: string, kind: RootRecord['kind'], check?: () => boolean): Promise<void> {
+  protectedPaths: readonly string[], path: string, kind: RootRecord['kind'], check?: () => boolean, signal?: AbortSignal): Promise<void> {
   await receipts.perform(path, () => adapter.removePermanent(path, kind, () => {
+    signal?.throwIfAborted();
     if (overlaps(protectedPaths, path) || check?.() === false) throw new Error('Cleanup boundary changed');
   }));
 }
@@ -79,7 +111,9 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (await verify() && !overlaps(protectedPaths, path)) {
       if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
-      await removeEntry(adapter, receipts, protectedPaths, path, kind, check);
+      if (input.ownerTrash && kind === 'file') {
+        await input.ownerTrash(path, async () => await verify() && !overlaps(protectedPaths, path) && check?.() !== false);
+      } else await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
     }
   };
   const walk = async (path: string, kind: RootRecord['kind']): Promise<void> => {
@@ -144,7 +178,8 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
 }
 
 export async function prunePlacementParents(adapter: VaultAdapter, registry: Registry, path: string,
-  protectedPaths: readonly string[], receipts: PluginDeleteReceipts, verify?: () => Promise<boolean>): Promise<void> {
+  protectedPaths: readonly string[], receipts: PluginDeleteReceipts, verify?: () => Promise<boolean>,
+  signal?: AbortSignal): Promise<void> {
   if (!path) return;
   const parts = removalSegments(path, adapter.configDir);
   while (parts.length > 1) {
@@ -156,7 +191,7 @@ export async function prunePlacementParents(adapter: VaultAdapter, registry: Reg
     if (kind !== 'folder' || !(await registry.createdFolders()).includes(parent) ||
       !await empty(adapter, parent) || await verify?.() === false ||
       overlaps(protectedPaths, parent) || !(await registry.createdFolders()).includes(parent)) return;
-    await removeEntry(adapter, receipts, protectedPaths, parent, 'folder');
+    await removeEntry(adapter, receipts, protectedPaths, parent, 'folder', undefined, signal);
     await registry.setCreatedFolder(parent, false);
   }
 }

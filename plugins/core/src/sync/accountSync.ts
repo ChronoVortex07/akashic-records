@@ -181,10 +181,15 @@ export class AccountSync {
       return;
     }
     if (event.kind === 'root.removed') {
-      if (this.engine.rootRecord(event.rootId) !== null) {
-        await this.engine.stopRoot(event.rootId, 'removed');
+      const pending = this.coordinator.wait(event.rootId);
+      if (pending) {
+        await pending;
         this.checkpoint(generation);
       }
+      // A cold registry entry (including a mount) has no runtime yet. The host
+      // checks the current listing for both this hint and snapshot gaps.
+      await this.engine.stopRoot(event.rootId, 'removed');
+      this.checkpoint(generation);
       return;
     }
     if (event.placement !== null && this.engine.rootRecord(event.rootId) !== null &&

@@ -11,6 +11,18 @@ const FIRST = '11111111111111111111111111111111';
 const SECOND = '22222222222222222222222222222222';
 
 describe('AccountSync', () => {
+  it.each(['event', 'snapshot'])('hands a registry-only removal to the host before advancing the %s cursor', async (kind) => {
+    const f = setup([record(root('Cold', FIRST, 'editor'), 'Cold')], []);
+    f.engine.rootRecord = () => null;
+    f.api.getAccountFeed.mockResolvedValueOnce({ cursor: 1, reset: kind === 'snapshot',
+      events: kind === 'event' ? [{ seq: 1, kind: 'root.removed', rootId: FIRST, root: null, placement: null }] : [] })
+      .mockResolvedValue({ cursor: 1, reset: false, events: [] });
+    f.engine.stopRoot.mockImplementation(async () => { expect(await f.registry.accountCursor()).toBe(0); });
+    await f.sync.catchUp();
+    expect(f.engine.stopRoot).toHaveBeenCalledExactlyOnceWith(FIRST, 'removed');
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
   it('nested root of a held root is always held at its mount', async () => {
     const nested = { ...root('Nested', SECOND), parent: { rootId: FIRST, mountNodeId: '3'.repeat(32) } };
     const fixture = setup([record(root('Parent', FIRST), 'Parent')], [

@@ -6,6 +6,18 @@ export type AccessReason = 'feed' | 'refusal' | 'kick' | 'left' | 'reconnect';
 export type AccessResult = 'unchanged' | 'changed' | 'lost';
 export type CheckAccess = (reason: AccessReason) => Promise<AccessResult>;
 
+// Use the same authenticated inventory for monitor decisions and every host recheck.
+export async function listAccessRoots(api: Partial<Pick<SyncApi, 'listRoots' | 'listVaults'>>) {
+  if (api.listRoots) return api.listRoots();
+  if (!api.listVaults) throw new Error('Root listing is unavailable');
+  const listing = await api.listVaults({ includeShared: true });
+  return listing.vaults.map((vault) => ({ ...vault, kind: 'folder' as const, parent: null, leadRootId: null }));
+}
+
+export function accessLossMessage(reason: 'removed' | 'left', item: string, owner?: string): string {
+  return reason === 'left' ? `You left ${item}` : `${owner || 'The owner'} stopped sharing ${item} with you`;
+}
+
 interface AccessMonitorDeps {
   binding: Binding;
   api: Pick<SyncApi, 'listRoots'>;
@@ -160,9 +172,9 @@ export class AccessMonitor {
     this.lost = true;
     const binding = this.deps.binding;
     binding.accessLost = this.left ? 'left' : 'removed';
-    // Stop producers even if durable storage is temporarily unavailable.
-    this.deps.lost(this.left ? `You left ${binding.vaultName}`
-      : `${binding.ownerName ?? 'The owner'} stopped sharing ${binding.vaultName} with you`);
+    // This is only a hand-off. The host rechecks even persisted losses before cleanup.
+    // Close producer admission before the first storage wait.
+    this.deps.lost(accessLossMessage(binding.accessLost, binding.vaultName, binding.ownerName));
     await this.deps.persist();
     return 'lost';
   }

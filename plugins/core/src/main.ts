@@ -1826,7 +1826,11 @@ export default class AkashicRecordsPlugin extends Plugin {
         if (this.syncEngine === engine) this.recordRescueFolder(path, nonce);
       },
       onAccessLost: () => {
-        if (this.syncEngine !== engine) return;
+        if (this.syncEngine !== engine || generation !== this.syncGeneration || this.disposed) return;
+        if (this.syncBinding && engine.rootRecord(this.syncBinding.vaultId)) {
+          this.notifySyncUi();
+          return;
+        }
         this.closeSyncModals();
         this.filesSummaryNoticeShown = false;
         this.syncCacheGeneration++;
@@ -1973,7 +1977,7 @@ export default class AkashicRecordsPlugin extends Plugin {
     }
 
     if (
-      binding !== null
+      binding !== null && engine.rootRecord(binding.vaultId) !== null
       && binding.userId === state.user.id
       && serviceUrlIdentity(binding.serviceUrl) === serviceUrlIdentity(this.settings.serviceUrl)
     ) {

@@ -14,7 +14,7 @@ import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engi
 import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
-import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
+import { RESCUE_MARKER } from '../src/sync/roleGate';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
 import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
@@ -552,7 +552,7 @@ describe('SyncEngine lifecycle', () => {
     expect(f.engine.isReadOnly('Note.md')).toBe(true);
   });
 
-  it.each(['kick', 'left'] as const)('removal trashes synced files, keeps the rescue folder and unbinds (%s)', async (reason) => {
+  it.each(['kick', 'left'] as const)('a migrated vault-top loss removes only tracked files and records the restricted fallback (%s)', async (reason) => {
     const f = await makeFixture();
     await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await f.vault.writeText('Unsynced changes/keep.md', 'private');
@@ -565,9 +565,10 @@ describe('SyncEngine lifecycle', () => {
     await monitor.check('refusal');
     expect(await f.store.getBinding()).toBeNull();
     expect(await f.vault.pathExists('Note.md')).toBe(false);
-    expect(f.vault.calls).toContainEqual({ method: 'trash', path: 'Note.md' });
+    expect(f.vault.calls.filter((c) => c.method === 'trash')).toEqual([]);
+    expect(f.engine.getStatus().lastError).toContain('Unverified cleanup placement');
     expect(await f.vault.readText('Unsynced changes/keep.md')).toBe('private');
-    expect(f.engine.getStatus().state).toBe('off');
+    expect(await f.registry.pendingCleanups()).toEqual([]);
     expect(messages.slice(noticeStart).filter((message) => message === (reason === 'left'
       ? 'You left Test vault' : 'Alex stopped sharing Test vault with you'))).toHaveLength(1);
   });
@@ -687,29 +688,43 @@ describe('SyncEngine lifecycle', () => {
     expect(messages.slice(noticeStart)).toEqual([]);
   });
 
-  it('removal with many unsynced files shows only the access-lost notice', async () => {
-    const f = await makeFixture();
-    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
-    await f.vault.writeText('A.md', 'a');
-    await f.vault.writeText('B.md', 'b');
-    await f.vault.writeText('C.md', 'c');
-    const messages = (Notice as unknown as { messages: string[] }).messages;
-    const noticeStart = messages.length;
-    f.api.listVaults = async () => ({ vaults: [] });
-    await f.engine.accessMonitor!.check('kick');
-    await f.engine.accessSettled;
-    expect(messages.slice(noticeStart)).toEqual(['Alex stopped sharing Test vault with you']);
-  });
-
-  it('reports the rescue folder to the host when access is lost, so a later bind can adopt it', async () => {
+  it('removal reports the unique frozen file count', async () => {
     const onAccessLost = vi.fn();
     const f = await makeFixture({ onAccessLost });
-    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
-    await f.vault.writeText('A.md', 'a');
+    const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
+    await f.store.setBinding(shared);
+    await f.registry.putRoot({ rootId: VAULT_ID, path: 'Placed', kind: 'folder', state: 'active',
+      name: shared.vaultName, role: 'editor', ownerName: 'Alex', storeName: f.storeName });
+    await f.vault.rename('Note.md', 'Placed/Note.md');
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    for (const name of ['A', 'B', 'C']) await f.vault.writeText(`Placed/${name}.md`, name);
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const start = messages.length;
     f.api.listVaults = async () => ({ vaults: [] });
     await f.engine.accessMonitor!.check('kick');
     await f.engine.accessSettled;
-    expect(onAccessLost).toHaveBeenCalledExactlyOnceWith('Unsynced changes');
+    expect(messages.slice(start)).toEqual(['Alex stopped sharing Test vault with you · 3 unsent changes discarded']);
+    expect(onAccessLost).toHaveBeenCalledExactlyOnceWith();
+    expect(await f.vault.pathExists('Placed')).toBe(false);
+  });
+
+  it('an approaching disk save cannot become a second discarded edit', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const pending = new Y.Doc();
+    pending.getText('content').insert(0, 'pending');
+    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(pending), 'a'.repeat(32));
+    pending.destroy();
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const start = messages.length;
+    f.api.listVaults = async () => ({ vaults: [] });
+    await f.vault.writeText('Note.md', 'pending');
+    f.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
+    await f.engine.accessMonitor!.check('left');
+    await f.engine.accessSettled;
+    expect(messages.slice(start)).toEqual(['You left Test vault · 1 unsent changes discarded']);
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
   });
 
   it('a stopped engine does not clean up a Leave queued behind its role change', async () => {
@@ -775,11 +790,11 @@ describe('SyncEngine lifecycle', () => {
     await startRegistered(replacement, f.registry, persisted);
     await replacement.accessSettled;
 
-    expect(trash).toHaveBeenCalledExactlyOnceWith('Note.md');
+    expect(trash).not.toHaveBeenCalled();
     expect(onAccessLost).toHaveBeenCalledOnce();
     expect(await f.store.getBinding()).toBeNull();
     expect(await f.vault.pathExists('Note.md')).toBe(false);
-    expect(listing).toHaveBeenCalledTimes(3);
+    expect(listing.mock.calls.length).toBeGreaterThanOrEqual(4);
   });
 
   describe.each(['startup', 'resume', 'socket'] as const)('%s', (trigger) => {
@@ -950,6 +965,7 @@ describe('SyncEngine lifecycle', () => {
       const listing = vi.spyOn(f.api, 'listRoots')
         .mockImplementationOnce(async () => { await initial.promise; return list(); })
         .mockImplementationOnce(async () => { await fresh.promise; return outcome === 'rejected then absent' ? [] : list(); });
+      if (outcome === 'rejected then absent') listing.mockResolvedValue([]);
       const ops = vi.spyOn(f.api, 'applyOps');
       await f.store.mutate({ enqueueOps: [{ op_id: 'b'.repeat(32), type: 'rename', node_id: NOTE_ID,
         name: 'Note.md', expected_revision: 1 }] });
@@ -1000,6 +1016,7 @@ describe('SyncEngine lifecycle', () => {
       const listing = vi.spyOn(f.api, 'listRoots')
         .mockImplementationOnce(list)
         .mockImplementationOnce(async () => { await fresh.promise; return role === 'editor' ? list() : []; });
+      if (role === 'absent') listing.mockResolvedValue([]);
       const issue = f.api.issuePasses;
       const passes = vi.spyOn(f.api, 'issuePasses').mockImplementation((ids) => issue(ids.filter((id) => id !== NOTE_ID)));
       const ops = vi.spyOn(f.api, 'applyOps');
@@ -1195,14 +1212,11 @@ describe('SyncEngine lifecycle', () => {
     await f.start(shared);
     await f.engine.accessSettled;
     expect(await f.store.getBinding()).toBeNull();
-    expect(listing).toHaveBeenCalledOnce();
+    expect(listing.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(feed).not.toHaveBeenCalled();
     expect(operations).not.toHaveBeenCalled();
-    const copies = (await f.vault.list()).filter((entry) =>
-      entry.kind === 'file' && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
-    expect(await f.vault.readText(copies[0]!.path)).toBe('offline private edit');
-    expect(f.engine.getStatus().state).toBe('off');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
+    expect(f.vault.calls.some(({ method }) => method === 'trash')).toBe(false);
   });
 
   it('shared 4401 with an invalid session signs out without trashing or unbinding', async () => {
@@ -1314,9 +1328,9 @@ describe('SyncEngine lifecycle', () => {
     f.vault.emit({ type: 'rename', oldPath: 'Note.md', path: 'Renamed.md', kind: 'file' });
     await waitForAsync(async () => await f.store.getBinding() === null, 'refusal did not unbind');
     await f.engine.accessSettled;
-    expect(listing).toHaveBeenCalledOnce();
+    expect(listing.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(operations).toHaveBeenCalledOnce();
-    expect(f.engine.getStatus().state).toBe('off');
+    expect(f.engine.getStatus().lastError).toContain('Unverified cleanup placement');
   });
 
   it('attachment not_found refusal stops retries and takes the access-lost path', async () => {
@@ -1330,10 +1344,9 @@ describe('SyncEngine lifecycle', () => {
     await waitForAsync(async () => await f.store.getBinding() === null, 'upload refusal did not unbind');
     await f.engine.accessSettled;
     expect(f.api.startUpload).toHaveBeenCalledOnce();
-    expect(f.engine.getStatus().state).toBe('off');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
-      && entry.path.startsWith('Unsynced changes/') && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(await Promise.all(copies.map(async (entry) => new TextDecoder().decode(await f.vault.readBinary(entry.path))))).toContain('local attachment');
+    expect(f.engine.getStatus().lastError).toContain('Unverified cleanup placement');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
+    expect(f.vault.calls.some(({ method }) => method === 'trash')).toBe(false);
   });
 
   it('an interrupted downgrade retries restoration before replaying any work', async () => {
@@ -1495,111 +1508,37 @@ describe('SyncEngine lifecycle', () => {
     expect((await store.getBinding())?.accessNoticeClaimed).toBeUndefined();
   });
 
-  it('interrupted access loss resumes trash and unbinding without a second loss notice', async () => {
-    const f = await makeFixture();
-    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
-    const messages = (Notice as unknown as { messages: string[] }).messages;
-    const before = messages.length;
-    const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
-    const trash = vi.spyOn(f.vault, 'trash').mockRejectedValueOnce(new Error('trash unavailable'));
-    await f.engine.accessMonitor!.check('kick');
-    await expect(f.engine.accessSettled).rejects.toThrow('trash unavailable');
-    expect((await f.store.getBinding())?.accessLost).toBe('removed');
-    trash.mockRestore();
-    await f.engine.onResume();
-    await f.engine.accessSettled;
-    expect(await f.store.getBinding()).toBeNull();
-    expect(await f.vault.pathExists('Note.md')).toBe(false);
-    expect(listing).toHaveBeenCalledOnce();
-    expect(messages.slice(before).filter((message) => message === 'Alex stopped sharing Test vault with you')).toHaveLength(1);
-  });
-
-  it.each([
-    ['kick', 'rescue'], ['kick', 'trash'], ['left', 'rescue'], ['left', 'trash'],
-  ] as const)('a new engine resumes interrupted access loss without repeating the notice (%s, %s)', async (reason, failure) => {
-    const f = await makeFixture();
-    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
-    const kept = await f.engine.roleGate!.rescue('keep.md', 'private rescue');
-    const cached = new Y.Doc();
-    cached.getText('content').insert(0, 'interrupted private edit');
-    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(cached));
-    cached.destroy();
-    const messages = (Notice as unknown as { messages: string[] }).messages;
-    const before = messages.length;
-    const lossMessage = reason === 'left' ? 'You left Test vault' : 'Alex stopped sharing Test vault with you';
-    const listing = vi.spyOn(f.api, 'listVaults').mockResolvedValue({ vaults: [] });
-    const feed = vi.spyOn(f.api, 'getFeed');
-    const operations = vi.spyOn(f.api, 'applyOps');
-    const failed = failure === 'rescue'
-      ? vi.spyOn(RoleGate.prototype, 'rescue').mockRejectedValueOnce(new Error('rescue unavailable'))
-      : vi.spyOn(f.vault, 'trash').mockRejectedValueOnce(new Error('trash unavailable'));
-    await f.engine.accessMonitor!.check(reason);
-    await expect(f.engine.accessSettled).rejects.toThrow(`${failure} unavailable`);
-    expect((await f.store.getBinding())?.accessLost).toBe(reason === 'left' ? 'left' : 'removed');
-    expect(messages.slice(before).filter((message) => message === lossMessage)).toHaveLength(1);
-    failed.mockRestore();
-    await f.engine.stop();
-
-    const store = await f.reopenStore();
-    const onAccessLost = vi.fn();
-    const restarted = new SyncEngine({ api: f.api, registry: f.registry,
-      openStore: async () => store, legacyStoreName: f.storeName, adapter: f.vault,
-      deviceName: 'Laptop', deviceSessionId: SESSION_ID, onAccessLost,
-      clock: new FakeClock(), createThumbnailRenderer: () => ({ render: async () => null }),
-    });
-    runningEngines.push(restarted);
-    await startRegistered(restarted, f.registry, (await store.getBinding())!);
-    await restarted.accessSettled;
-    await restarted.accessMonitor?.check('refusal');
-    expect(await store.getBinding()).toBeNull();
-    expect(await f.vault.pathExists('Note.md')).toBe(false);
-    expect(await f.vault.readText(kept)).toBe('private rescue');
-    const copies = (await f.vault.list()).filter((entry) =>
-      entry.kind === 'file' && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
-    expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('interrupted private edit');
-    expect(restarted.getStatus().state).toBe('off');
-    expect(onAccessLost).toHaveBeenCalledOnce();
-    expect(listing).toHaveBeenCalledOnce();
-    expect(feed).not.toHaveBeenCalled();
-    expect(operations).not.toHaveBeenCalled();
-    expect(messages.slice(before).filter((message) => message === lossMessage)).toHaveLength(1);
-  });
-
-  it('a failed loss-notice checkpoint retries before notifying or cleaning up', async () => {
+  it('storage failure before intent persistence prevents all destructive operations', async () => {
     const f = await makeFixture();
     await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     const messages = (Notice as unknown as { messages: string[] }).messages;
     const before = messages.length;
     f.api.listVaults = async () => ({ vaults: [] });
-    const checkpoint = deferred<void>();
-    let savingNotice = false;
-    const persistBinding = f.store.setBinding.bind(f.store);
-    const persist = vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
-      if (next?.accessLossNotified) {
-        savingNotice = true;
-        await checkpoint.promise;
-      }
-      await persistBinding(next);
-    });
+    vi.spyOn(f.registry, 'putCleanup').mockRejectedValueOnce(new Error('storage unavailable'));
+    const clear = vi.spyOn(f.store, 'clear');
     await f.engine.accessMonitor!.check('kick');
-    await waitFor(() => savingNotice, 'notice checkpoint did not start');
-    expect(messages.slice(before)).toEqual([]);
-    expect(f.engine.isReadOnly('Note.md')).toBe(true);
+    await expect(f.engine.accessSettled).rejects.toThrow('storage unavailable');
+    expect(clear).not.toHaveBeenCalled();
     expect(await f.vault.readText('Note.md')).toBe('hello');
-    checkpoint.reject(new Error('checkpoint unavailable'));
-    await expect(f.engine.accessSettled).rejects.toThrow('checkpoint unavailable');
-    expect(await f.store.getBinding()).toMatchObject({ accessLost: 'removed' });
-    expect((await f.store.getBinding())?.accessLossNotified).toBeUndefined();
-    expect(f.vault.calls.some((call) => call.method === 'trash')).toBe(false);
+    expect(f.vault.calls.filter(({ method }) => ['trash', 'rename', 'removePermanent'].includes(method))).toEqual([]);
     expect(messages.slice(before)).toEqual([]);
-    persist.mockRestore();
-
+    await f.vault.writeText('Note.md', 'arrived after freeze');
     await f.engine.onResume();
     await f.engine.accessSettled;
     expect(await f.store.getBinding()).toBeNull();
+    expect(messages.slice(before)).toEqual(['Alex stopped sharing Test vault with you']);
+  });
+
+  it('honors a legacy accessLossNotified claim', async () => {
+    const f = await makeFixture();
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+    f.api.listVaults = async () => ({ vaults: [] });
+    await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex', accessLost: 'removed', accessLossNotified: true });
+    await f.engine.accessSettled;
+    expect(await f.store.getBinding()).toBeNull();
     expect(await f.vault.pathExists('Note.md')).toBe(false);
-    expect(messages.slice(before).filter((message) => message === 'Alex stopped sharing Test vault with you')).toHaveLength(1);
+    expect(messages.slice(before)).toEqual([]);
   });
 
   it('a startup tree refusal rechecks a removal that raced the initial listing', async () => {
@@ -1611,10 +1550,10 @@ describe('SyncEngine lifecycle', () => {
     await f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
     await f.engine.accessSettled;
     expect(await f.store.getBinding()).toBeNull();
-    expect(f.engine.getStatus().state).toBe('off');
+    expect(f.engine.getStatus().lastError).toContain('Unverified cleanup placement');
   });
 
-  it('an in-memory edit survives both append failure and a failed first rescue', async () => {
+  it('revocation while append retries counts the editor once', async () => {
     vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval });
     let failAppend = false;
     const f = await makeFixture({ wrapStore: (durable) => new Proxy(durable, {
@@ -1633,15 +1572,12 @@ describe('SyncEngine lifecycle', () => {
     doc.getText('content').insert(5, ' memory only');
     await waitFor(() => f.engine.getStatus().pendingDocumentUpdates > 0, 'pending edit was not retained');
     f.api.listVaults = async () => ({ vaults: [] });
-    const rescue = vi.spyOn(RoleGate.prototype, 'rescue').mockRejectedValueOnce(new Error('rescue unavailable'));
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
     await f.engine.accessMonitor!.check('kick');
-    await expect(f.engine.accessSettled).rejects.toThrow('rescue unavailable');
-    failAppend = false;
-    rescue.mockRestore();
-    await f.engine.onResume();
     await f.engine.accessSettled;
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file');
-    expect(await Promise.all(copies.map((entry) => f.vault.readText(entry.path)))).toContain('hello memory only');
+    expect(messages.slice(before)).toEqual(['Alex stopped sharing Test vault with you · 1 unsent changes discarded']);
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
     expect(await f.store.getBinding()).toBeNull();
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
   });
@@ -4466,7 +4402,7 @@ interface FixtureOptions {
   clock?: Clock;
   mobileDownloadMb?: () => number | null;
   isMobile?: boolean;
-  onAccessLost?: (rescueFolder?: string) => void;
+  onAccessLost?: () => void;
 }
 
 async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {

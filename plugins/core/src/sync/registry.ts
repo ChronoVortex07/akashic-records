@@ -79,7 +79,13 @@ export interface CleanupIntent {
   leadRootId: string;
   roots: RootRecord[];
   count: number;
+  /** An existing binding must still belong to the original installation on retry. */
+  boundAt?: Record<string, number>;
   moves: SurvivorMove[];
+  /** Never traverse a swept path again. Store retirement still requires a fresh absence check. */
+  swept?: string[];
+  /** Lost the registry row before confirmation. Never grant a whole-placement sweep. */
+  restricted?: true;
   cleared: string[];
   noticeClaimed: boolean;
 }
@@ -241,6 +247,7 @@ class IndexedDbRegistry implements Registry {
         if (!saved) moves.set(move.rootId, move);
       }
       const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
+      if (intent.swept) next.swept = [...new Set([...(previous.swept ?? []), ...intent.swept])];
       cleanupRecords([next], true);
       return next;
     });
@@ -1160,6 +1167,11 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
       !row.roots.every(isRootRecord) || !Array.isArray(row.moves) || !Array.isArray(row.cleared)) return false;
     const roots = row.roots;
     const ids = new Set(roots.map((root) => root.rootId));
+    if (row.restricted !== undefined && (row.restricted !== true || roots.length !== 1)) return false;
+    if (row.boundAt !== undefined && (!isObject(row.boundAt) ||
+      !Object.entries(row.boundAt).every(([id, time]) => ids.has(id) && isCursor(time)))) return false;
+    if (row.swept !== undefined && (!Array.isArray(row.swept) ||
+      !row.swept.every((id: unknown) => isId(id) && ids.has(id)))) return false;
     if (ids.size !== roots.length || new Set(roots.map((root) => pathKey(root.path))).size !== roots.length ||
       new Set(row.cleared).size !== row.cleared.length ||
       !row.cleared.every((id: unknown) => isId(id) && ids.has(id))) return false;
