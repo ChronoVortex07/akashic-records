@@ -30,6 +30,11 @@ describe('bundle rules', () => {
       'production bundle must not inline a source map',
     ]);
   });
+
+  it('allows a bundle just under the 900 KB guard and rejects one at it (owner ruling 2026-12-13)', () => {
+    expect(checkBundle('a'.repeat(899_999))).toEqual([]);
+    expect(checkBundle('a'.repeat(900_000))).toEqual(['bundle unexpectedly large (>=900 KB)']);
+  });
 });
 
 describe('third-party notices gate', () => {
