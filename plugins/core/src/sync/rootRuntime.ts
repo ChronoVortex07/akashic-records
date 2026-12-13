@@ -484,7 +484,10 @@ export class RootRuntime {
 
   /** Receives one already-classified root-relative event from the engine's sole vault listener. */
   handleChange(change: LocalChange): Promise<void> {
-    if (this.leaveBarrier) return this.leaveBarrier.released.then(() => this.handleChange(change));
+    if (this.leaveBarrier) {
+      this.leaveChanged?.();
+      return this.leaveBarrier.released.then(() => this.handleChange(change));
+    }
     this.adapter.emit(change);
     return this.routedChange?.(change) ?? this.refreshStatus();
   }
@@ -647,12 +650,13 @@ export class RootRuntime {
   }
 
   /** Leave and access loss need a fresh inventory even after the producers have stopped. */
-  uploadSnapshot(): Promise<UploadSnapshot> {
-    return this.collectCurrentUploads(this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus());
+  uploadSnapshot(verifyDisk = false): Promise<UploadSnapshot> {
+    return this.collectCurrentUploads(this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus(),
+      undefined, this.arrivingChanges(), verifyDisk);
   }
 
   private async collectCurrentUploads(files: FilesStatus, rows?: Awaited<ReturnType<typeof uploadRows>>,
-    arrivals = this.arrivingChanges()): Promise<UploadSnapshot> {
+    arrivals = this.arrivingChanges(), verifyDisk = false): Promise<UploadSnapshot> {
     const [deferred, adoptingMounts] = await Promise.all([
       this.treeHost?.pendingLocalChanges?.() ?? [], this.adoptingMounts(),
     ]);
@@ -665,7 +669,7 @@ export class RootRuntime {
       owns: (path) => this.owns(path) && !this.roleGate?.isRescuePath(path),
       pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
       refusals: this.tree?.recentRefusals() ?? this.stoppedRefusals,
-      byteBudget: this.byteBudget, maxFileBytes: this.maxFileBytes, hashes: this.hashes,
+      byteBudget: this.byteBudget, maxFileBytes: this.maxFileBytes, hashes: this.hashes, verifyDisk,
     }, rows);
   }
 

@@ -15,7 +15,17 @@ interface ClaimState {
 /** Coordinates account-feed echoes with actions from one plugin lifecycle only. */
 export class RootActionCoordinator {
   private readonly claims = new Map<string, ClaimState>();
+  private readonly lastChange = new Map<string, number>();
+  private revision = 0;
   private disposed = false;
+
+  /** A claim may begin and end entirely inside an account read. */
+  get version(): number { return this.revision; }
+  get isDisposed(): boolean { return this.disposed; }
+
+  changedSince(rootId: string, version: number): boolean {
+    return (this.lastChange.get(rootId) ?? 0) > version;
+  }
 
   claim(rootId: string): RootActionClaim {
     if (this.disposed) throw new Error('Root action coordinator is disposed');
@@ -27,6 +37,7 @@ export class RootActionCoordinator {
       resolve: (result) => resolve(result),
     };
     this.claims.set(rootId, state);
+    this.lastChange.set(rootId, ++this.revision);
     return {
       complete: () => this.settle(rootId, state, 'completed'),
       cancel: () => this.settle(rootId, state, 'cancelled'),
@@ -48,6 +59,7 @@ export class RootActionCoordinator {
 
   private settle(rootId: string, state: ClaimState, result: RootActionResult): void {
     if (state.result !== null) return;
+    this.lastChange.set(rootId, ++this.revision);
     state.result = result;
     state.resolve(result);
     if (result === 'completed') this.claims.delete(rootId);

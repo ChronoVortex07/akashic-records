@@ -2156,6 +2156,124 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
+  it.each(['vault', 'disk only', 'cached metadata', 'editor', 'during marker'])(
+    'Leave uploads a tracked edit after readiness while another cleanup holds the queue (%s)', async (source) => {
+      const f = await twoRootFixture({ roleA: 'editor' });
+      const server = await startTestServer();
+      const release = deferred<void>();
+      try {
+        configureRelay(f, server);
+        await f.engine.startAll(); await f.engine.rootsSettled();
+        const listing = vi.spyOn(f.api, 'listRoots').mockImplementationOnce(async () => {
+          await release.promise;
+          return f.visibleRoots;
+        });
+        const cleanup = f.engine.cleanupRoot(ROOT_B, 'removed');
+        await vi.waitFor(() => expect(listing).toHaveBeenCalled());
+        const action = actionFixture(f, async (request) => request.actions[0]!.id);
+        const queued = vi.spyOn(f.engine, 'postLeave');
+        const text = () => server.liveText(NOTE_A) ?? server.kapi.text(NOTE_A);
+        const atMarker: string[] = [], atPost: string[] = [];
+        const edited = source === 'cached metadata' ? 'ALPHA' : 'alpha edited';
+        let ingest: Promise<void> | undefined;
+        const edit = async () => {
+          if (source === 'editor') {
+            ingest = f.engine.runtime(ROOT_A)!.ingestDisk(NOTE_A, edited);
+            return;
+          }
+          if (source === 'cached metadata') {
+            // The loaded-file index and revision still describe the previous
+            // version. The same-length external write sent no callback.
+            const before = await f.vault.list();
+            const revision = f.vault.fileRevision('A/Note.md');
+            const read = f.vault.fileRevision.bind(f.vault);
+            vi.spyOn(f.vault, 'list').mockResolvedValue(before);
+            vi.spyOn(f.vault, 'fileRevision').mockImplementation((path) => path === 'A/Note.md' ? revision : read(path));
+          }
+          await f.vault.writeText('A/Note.md', edited);
+          if (source === 'vault' || source === 'during marker') {
+            f.vault.emit({ type: 'modify', kind: 'file', path: 'A/Note.md' });
+          }
+        };
+        const mark = f.registry.setLeavePending.bind(f.registry);
+        vi.spyOn(f.registry, 'setLeavePending').mockImplementation(async (id, pending) => {
+          if (pending) {
+            atMarker.push(text()!);
+            if (source === 'during marker' && atMarker.length === 1) await edit();
+          }
+          await mark(id, pending);
+        });
+        action.api.leave.mockImplementationOnce(async () => {
+          atPost.push(text()!);
+          f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+        });
+        const start = Notice.messages.length;
+        const leaving = action.actions.leave(ROOT_A);
+        await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce());
+        expect(f.engine.isReadOnly('A/Note.md')).toBe(true);
+        expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+        if (source !== 'during marker') await edit();
+        release.resolve();
+        await cleanup;
+        await expect(leaving).resolves.toBe('left');
+        expect(atPost).toEqual([edited]);
+        await ingest;
+        expect(atMarker).toEqual(source === 'during marker' ? ['alpha', edited] : [edited]);
+        expect(Notice.messages.slice(start)).toEqual(['You left A']);
+        expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+      } finally {
+        release.resolve();
+        await f.engine.stop(); await server.stop();
+      }
+    },
+  );
+
+  it('Leave surfaces unreadable physical bytes during preparation even with a clean cached hash', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const runtime = f.engine.runtime(ROOT_A)!;
+    expect((await runtime.uploadSnapshot()).entries).toEqual([]);
+    const stat = f.vault.stat.bind(f.vault);
+    vi.spyOn(f.vault, 'stat').mockImplementation(async (path, physical) => {
+      if (path === 'A/Note.md' && physical) throw new Error('Cannot inspect physical file');
+      return stat(path, physical);
+    });
+    try {
+      await expect(f.engine.prepareLeave(ROOT_A, vi.fn(), new AbortController().signal))
+        .resolves.toEqual({ state: 'blocked', count: 1 });
+    } finally { await f.engine.finishLeave(ROOT_A, false); }
+  });
+
+  it.each(['companion', 'same file'])('Leave renews discard consent when blocked work changes (%s)', async (change) => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const b = (await f.registry.roots()).find(({ rootId }) => rootId === ROOT_B)!;
+    await f.registry.putRoot({ ...b, kind: 'file', path: 'B/Note.md', role: 'editor', ownerName: 'Owner' });
+    let lead = ROOT_W;
+    f.api.listRoots = async () => [f.visibleRoots[0]!, { ...f.visibleRoots[0]!, id: ROOT_W, name: 'Independent' },
+      { ...f.visibleRoots[1]!, kind: 'file', role: 'editor', ownerName: 'Owner', leadRootId: lead }];
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    for (const [id, note] of [[ROOT_A, NOTE_A], [ROOT_B, NOTE_B]] as const) {
+      await f.engine.runtime(id)!.store.mutate({ putUnsyncable: [
+        { nodeId: note, kind: 'note', path: 'Note.md', reason: 'too-large' },
+      ] });
+    }
+    let warnings = 0;
+    const action = actionFixture(f, async (request) => {
+      if (request.actions[0]!.id !== 'leave-anyway') return request.actions[0]!.id;
+      if (++warnings === 2) return 'move-back';
+      if (change === 'companion') lead = ROOT_A;
+      else await f.vault.writeText('A/Note.md', 'changed while consenting');
+      return 'leave-anyway';
+    });
+    const mark = vi.spyOn(f.registry, 'setLeavePending');
+    await expect(action.actions.leave(ROOT_A)).resolves.toBe('kept');
+    expect(warnings).toBe(2);
+    expect(mark).not.toHaveBeenCalled();
+    expect(action.api.leave).not.toHaveBeenCalled();
+    expect(f.engine.isReadOnly('A/Note.md')).toBe(false);
+    expect(f.engine.isReadOnly('B/Note.md')).toBe(false);
+  });
+
   it.each(['top', 'panel'])('a membership kick before the HTTP reply still announces You left once (%s)', async (entry) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     await f.engine.startAll();

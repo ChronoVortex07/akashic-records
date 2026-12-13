@@ -8,7 +8,7 @@ import { defaultClock, type Clock } from '../client/connection';
 import { removalSegments, type LocalChange, type RawVaultAdapter } from './adapter';
 import { accessLossMessage, listAccessRoots } from './access';
 import { SyncApiError } from './api';
-import { discardSuffix } from './uploadStatus';
+import { discardSuffix, type UploadSnapshot } from './uploadStatus';
 import {
   containedRoots, containsPath, exactKind, lossGroup, overlaps, prunePlacementParents, samePlacement, sweepPlacement,
 } from './accessCleanup';
@@ -111,6 +111,13 @@ interface HeldRoot {
   offAwareness: () => void;
 }
 
+interface LeaveSession {
+  participants: HeldRoot[];
+  notify(change?: LocalChange): void;
+  finish(committed: boolean): void;
+  prepared?: (roots: RootInfo[], snapshots: UploadSnapshot[]) => boolean;
+}
+
 export interface EngineRootActions {
   onTopDeleted(rootId: string, mounted?: boolean): Promise<'left' | 'kept'>;
   placementMoved(rootId: string, to: string): Promise<void>;
@@ -203,7 +210,7 @@ export class SyncEngine {
   private readonly adoptingRoots = new Set<string>();
   private readonly pendingTopDeletes = new Set<string>();
   private readonly topDecisions = new Set<string>();
-  private readonly leaves = new Map<string, { participants: HeldRoot[]; notify(): void; finish(committed: boolean): void }>();
+  private readonly leaves = new Map<string, LeaveSession>();
   private readonly cleanupRequests = new Set<CleanupRequest>();
   private cleanupTail: Promise<void> = Promise.resolve();
   private cleanupRetry: unknown = null;
@@ -1253,6 +1260,12 @@ export class SyncEngine {
     });
   }
 
+  private sameLeaveScope(rootId: string, scope: HeldRoot[], roots: RootInfo[]): boolean {
+    const current = this.leaveScope(rootId, roots);
+    return current.length === scope.length && scope.every((held) => current.includes(held) &&
+      roots.some((r) => r.id === held.record.rootId && r.role === held.runtime.roleGate?.role()));
+  }
+
   /** The caller may itself be the top-delete route. Deliver later local work
    * directly, leaving unrelated events and boundary decisions to that route. */
   private async admitLeaveChanges(rootId: string, ids: ReadonlySet<string>): Promise<boolean> {
@@ -1290,7 +1303,12 @@ export class SyncEngine {
     const subscriptions: Array<() => void> = [];
     let closed = false, changed = false, finished = false;
     let wake: (() => void) | undefined;
-    const notify = () => { changed = true; wake?.(); };
+    const notify = (change?: LocalChange) => {
+      if (closed && change && !participants.some(({ record }) => containsPath(record.path, change.path) ||
+        change.type === 'rename' && containsPath(record.path, change.oldPath))) return;
+      changed = true;
+      wake?.();
+    };
     const barrier = (value: boolean) => {
       closed = value;
       for (const { runtime } of participants) runtime.setLeaveBarrier(value);
@@ -1312,7 +1330,8 @@ export class SyncEngine {
       if (closed) barrier(false);
       notify();
     };
-    this.leaves.set(rootId, { participants, notify, finish });
+    const session: LeaveSession = { participants, notify, finish };
+    this.leaves.set(rootId, session);
     signal.addEventListener('abort', abort);
     lifecycle.addEventListener('abort', abort);
 
@@ -1354,7 +1373,7 @@ export class SyncEngine {
       while (!finished) {
         changed = false;
         let admitting = !closed && await this.admitLeaveChanges(rootId, ids);
-        const snapshots = await Promise.all(scope.map(({ runtime }) => runtime.uploadSnapshot()));
+        const snapshots = await Promise.all(scope.map(({ runtime }) => runtime.uploadSnapshot(closed)));
         if (finished) return offline;
         let count = 0, folders = false;
         const blocked = new Set<string>();
@@ -1395,15 +1414,21 @@ export class SyncEngine {
           // Revalidate membership before the short, local-only final check.
           const current = await listAccessRoots(this.api);
           if (finished) return offline;
-          const finalScope = this.leaveScope(rootId, current);
-          if (finalScope.length !== scope.length || scope.some((held) => !finalScope.includes(held) ||
-            !current.some((r) => r.id === held.record.rootId && r.role === held.runtime.roleGate?.role()))) {
+          if (!this.sameLeaveScope(rootId, scope, current)) {
             throw new Error('Shared access changed during Leave. Try again.');
           }
           if (!changed) barrier(true);
           continue;
         }
         for (const key of refusals) blocked.add(key);
+        // Keep watching through consent and both queue waits. A disk-only edit
+        // can change the inventory without waking any of the subscriptions.
+        const placements = scope.map(({ record }) => record);
+        const inventory = JSON.stringify(snapshots);
+        session.prepared = (current, latest) => !finished && !changed && this.sameLeaveScope(rootId, scope, current) &&
+          scope.every(({ record, runtime }, i) => samePlacement(placements[i]!, record, record.pendingPlacement?.intentId) &&
+            !runtime.uploadOffline && !runtime.uploadAdmissionPending && !runtime.cleanupFrozen) &&
+          JSON.stringify(latest) === inventory;
         return { state: blocked.size ? 'blocked' : 'ready', count: blocked.size };
       }
       return offline;
@@ -1428,32 +1453,52 @@ export class SyncEngine {
       this.runtime(rootId)?.uploadOffline === false;
   }
 
-  async postLeave(rootId: string, send: () => Promise<void>): Promise<LeaveOutcome> {
-    let outcome: LeaveOutcome = 'left';
+  async postLeave(rootId: string, send: () => Promise<void>): Promise<LeaveOutcome | 'changed'> {
+    const session = this.leaves.get(rootId);
+    if (!session?.prepared) throw new Error('Leave is not prepared');
+    const prepared = session.prepared;
+    let outcome: LeaveOutcome | 'changed' = 'changed';
     // Kicks close admission synchronously. Their host cleanup and any companion
     // losses queue behind the POST, without joining the top-delete changeTail.
     await this.queueCleanup(async () => {
-      await this.queuePlacement(async () => {
+      const request: CleanupRequest = { rootId, reason: 'removed' };
+      const sent = await this.queuePlacement(async () => {
         const record = this.records.get(rootId);
         const current = (await this.registry.roots()).find((r) => r.rootId === rootId);
         this.checkActive();
         if (!record || !samePlacement(record, current, record.pendingPlacement?.intentId) ||
-          current?.state !== 'active' || !this.leaves.has(rootId) || !this.leaveOnline(rootId)) {
+          current?.state !== 'active' || this.leaves.get(rootId) !== session || !this.leaveOnline(rootId)) {
           throw new Error('Leave placement changed');
         }
+        const roots = await listAccessRoots(this.api);
+        const sample = () => Promise.all(session.participants.map(({ runtime }) => runtime.uploadSnapshot(true)));
+        if (!prepared(roots, await sample())) return false;
         await this.registry.setLeavePending(rootId, true);
         const pending = { ...current, state: 'leaving' as const };
         this.records.set(rootId, pending);
         this.held.get(rootId)!.record = pending;
+        // IndexedDB yielded while writing the decision. Recheck local work
+        // before sending, and undo the unsent decision on any invalidation.
+        let valid = false;
+        try {
+          valid = prepared(roots, await sample()) && this.leaveOnline(rootId);
+        } finally {
+          if (!valid) {
+            await this.registry.setLeavePending(rootId, false);
+            this.records.set(rootId, current);
+            this.held.get(rootId)!.record = current;
+          }
+        }
+        if (!valid) return false;
+        this.cleanupRequests.add(request);
+        try { await send(); }
+        catch { /* A lost reply and a failed flush require the same authenticated check. */ }
+        return true;
       });
-      this.checkActive();
-      const request: CleanupRequest = { rootId, reason: 'removed' };
-      this.cleanupRequests.add(request);
-      try { await send(); }
-      catch { /* A lost reply and a failed flush require the same authenticated check. */ }
+      if (!sent) return;
       this.checkActive();
       await this.processCleanupRequest(request);
-      if (this.records.get(rootId)?.state === 'active') outcome = 'kept';
+      outcome = this.records.get(rootId)?.state === 'active' ? 'kept' : 'left';
     });
     return outcome;
   }
@@ -2784,7 +2829,7 @@ export class SyncEngine {
       }
       this.arrivals.set(change, ++this.arrivalSequence);
       this.supersedeDeletes(change);
-      for (const leave of this.leaves.values()) leave.notify();
+      for (const leave of this.leaves.values()) leave.notify(change);
       this.pendingChanges.push(change);
       if (change.type === 'delete' && this.index.resolve(change.path) !== null) {
         this.resetDeleteQuietWindow();
@@ -3110,7 +3155,7 @@ export class SyncEngine {
       else {
         this.routedWork.delete(change);
         if (!this.routingArrivals.has(change)) this.arrivals.delete(change);
-        for (const leave of this.leaves.values()) leave.notify();
+        for (const leave of this.leaves.values()) leave.notify(change);
       }
     });
   }

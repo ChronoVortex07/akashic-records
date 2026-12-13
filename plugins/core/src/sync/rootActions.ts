@@ -37,7 +37,7 @@ export interface RootActionEngine extends CompanionEngine {
   prepareLeave(rootId: string, progress: (count: number) => void, signal: AbortSignal): Promise<LeaveReadiness>;
   finishLeave(rootId: string, committed: boolean): Promise<void>;
   leaveOnline(rootId: string): boolean;
-  postLeave(rootId: string, send: () => Promise<void>): Promise<LeaveOutcome>;
+  postLeave(rootId: string, send: () => Promise<void>): Promise<LeaveOutcome | 'changed'>;
   rollbackRootSetup(rootId: string): Promise<void>;
   placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
@@ -614,6 +614,7 @@ export class RootActions {
     while (proceed && !signal.aborted) {
       const result = await this.tryLeave(root, message, back);
       if (result === 'left' || result === 'kept') return result;
+      if (result === 'changed') continue;
       if (result === 'cancelled' || signal.aborted) break;
       // Retry may have resolved a lost reply before a new drain was needed.
       if (!this.engine.rootRecord(rootId)) return 'left';
@@ -660,7 +661,7 @@ export class RootActions {
   }
 
   private async tryLeave({ rootId, name }: RootRecord, message: string, back: RootActionChoice):
-    Promise<LeaveOutcome | 'cancelled' | 'offline' | 'failed'> {
+    Promise<LeaveOutcome | 'changed' | 'cancelled' | 'offline' | 'failed'> {
     const signal = this.lifecycle.signal;
     let readiness: LeaveReadiness | null;
     try { readiness = await this.waitForLeave(rootId, message, back); }
@@ -683,6 +684,7 @@ export class RootActions {
           await this.api.leave(rootId);
           acknowledged = true;
         });
+        if (outcome === 'changed') return outcome;
         committed = outcome === 'left';
         return committed || acknowledged ? outcome : 'failed';
       } catch (error) {

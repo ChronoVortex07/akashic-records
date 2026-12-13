@@ -23,6 +23,8 @@ export interface UploadEntry {
   kind: NodeKind;
   /** Stable disk difference for which no queue, hook or live producer has claimed work. */
   diskGeneration?: string;
+  /** Discard consent covers only the observed version, even if its badge stays the same. */
+  blockedVersion?: string;
 }
 
 export interface UploadSnapshot {
@@ -51,6 +53,8 @@ export interface UploadInventory {
   byteBudget: ByteBudget;
   maxFileBytes?: number;
   hashes?: UploadHashes;
+  /** An external write can precede the vault index and its change callback. */
+  verifyDisk?: boolean;
 }
 
 type Placement = Pick<UploadEntry, 'nodeId' | 'path' | 'kind'>;
@@ -101,17 +105,19 @@ async function diskEvidence(input: UploadInventory, file: LocalEntry, limit: num
   const { adapter, byteBudget, hashes } = input;
   const { path } = file;
   const cached = hashes?.get(path);
-  if (cached && cached.revision === adapter.fileRevision(path) &&
-      cached.size === file.size && cached.mtime === file.mtime) return cached.size > limit ? 'too-large' : cached;
+  if (!input.verifyDisk && cached && cached.revision === adapter.fileRevision(path) &&
+      cached.size === file.size && cached.mtime === file.mtime) return cached;
+  // A fresh hash may describe newer physical bytes than the index. Keep using
+  // the physical stat while admitting that edit on the next drain.
+  const physical = input.verifyDisk || cached?.revision === adapter.fileRevision(path);
   for (let attempt = 0; attempt < 3; attempt++) {
     const revision = adapter.fileRevision(path);
-    const stat = await adapter.stat(path);
+    const stat = await adapter.stat(path, physical);
     if (!stat || revision === null || adapter.fileRevision(path) !== revision) continue;
     const { size, mtime } = stat;
-    if (size > limit) return 'too-large';
-    if (!tracked) return { revision, size, mtime, hash: undefined };
+    if (size > limit || !tracked) return { revision, size, mtime, hash: undefined };
     const stable = async () => {
-      const current = await adapter.stat(path);
+      const current = await adapter.stat(path, physical);
       return current?.size === size && current.mtime === mtime && adapter.fileRevision(path) === revision;
     };
     const release = await byteBudget.read(size);
@@ -342,7 +348,12 @@ export async function collectUploads(
       const node = id && byId.get(id);
       const limit = kind === 'file' ? input.maxFileBytes ?? 268_435_456 : Infinity;
       const disk = await diskEvidence(input, file, limit, !!node);
-      if (disk === 'too-large') { add(item, 'too-large'); continue; }
+      if (disk.size > limit) add(item, 'too-large');
+      const blocked = work.get(id ?? key);
+      if (blocked && blocked.state !== 'pending' && blocked.state !== 'uploading') {
+        blocked.blockedVersion = [disk.revision, disk.mtime, disk.size, disk.hash].join('/');
+      }
+      if (disk.size > limit) continue;
       if (disk.size === 0 && placeholders.has(key)) continue;
       const addDisk = () => {
         const identity = id ?? key;

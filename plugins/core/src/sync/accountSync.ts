@@ -36,6 +36,7 @@ export class AccountSync {
   private target = 0;
   private running = false;
   private generation = 0;
+  private feedVersion = 0;
   private failures = 0;
   private retryTimer: unknown = null;
 
@@ -122,6 +123,7 @@ export class AccountSync {
   }
 
   private async runCatchUp(generation: number): Promise<void> {
+    const version = this.coordinator.version;
     let cursor = await this.registry.accountCursor();
     this.checkpoint(generation);
     while (true) {
@@ -143,24 +145,30 @@ export class AccountSync {
       }
       const previous = cursor;
       cursor = page.cursor;
-      if (cursor === previous) return;
+      if (cursor === previous) break;
       // The first catch-up has no WebSocket target yet, so an event-bearing page
       // must always be followed until the server returns an empty page.
-      if (page.events.length === 0 && cursor >= this.target) return;
+      if (page.events.length === 0 && cursor >= this.target) break;
     }
+    // Failed reads keep the old version so a retried page still reconciles.
+    this.feedVersion = version;
   }
 
   private async apply(event: AccountFeedEvent, generation: number): Promise<void> {
     this.checkpoint(generation);
     const pending = this.coordinator.wait(event.rootId);
     if (pending) {
-      const held = this.engine.rootRecord(event.rootId);
-      const result = await pending;
+      await pending;
       this.checkpoint(generation);
-      // A held root may have just been left or retained with a different role.
-      // Do not replay pre-decision metadata over the authenticated outcome.
-      if (event.kind !== 'root.removed' && (held || result === 'cancelled')) return;
     }
+    if (this.coordinator.isDisposed) return;
+    const stale = () => this.coordinator.changedSince(event.rootId, this.feedVersion);
+    if (!pending && !stale()) await this.applyEvent(event, generation, stale);
+    this.checkpoint(generation);
+    if (pending || stale()) await this.reconcileSnapshot(generation, event.rootId);
+  }
+
+  private async applyEvent(event: AccountFeedEvent, generation: number, stale: () => boolean): Promise<void> {
     if (event.kind === 'root.added') {
       if (event.root === null) return;
       if (event.root.parent !== null && this.engine.rootRecord(event.root.parent.rootId) !== null) {
@@ -175,7 +183,7 @@ export class AccountSync {
       }
       if (event.root.parent !== null || !await this.registry.autoAdd() || await this.registry.stopped(event.rootId)) return;
       this.checkpoint(generation);
-      await this.add(event.root, event.placement, generation);
+      await this.add(event.root, event.placement, generation, stale);
       this.checkpoint(generation);
       return;
     }
@@ -187,10 +195,8 @@ export class AccountSync {
       return;
     }
     if (event.kind === 'root.removed') {
-      // A cold registry entry (including a mount) has no runtime yet. The host
-      // checks the current listing for both this hint and snapshot gaps.
+      // The host authenticates loss, including for cold registry entries.
       await this.engine.stopRoot(event.rootId, 'removed');
-      this.checkpoint(generation);
       return;
     }
     if (event.placement !== null && this.engine.rootRecord(event.rootId) !== null &&
@@ -200,25 +206,37 @@ export class AccountSync {
     }
   }
 
-  private async reconcileSnapshot(generation: number): Promise<void> {
+  /** Both passes must use a listing taken after the last overlapping action.
+   * A single feed event only needs reconciliation for its own root. */
+  private async reconcileSnapshot(generation: number, only?: string): Promise<void> {
+    while (!this.coordinator.isDisposed) {
+      const version = this.coordinator.version;
+      const stale = () => this.coordinator.isDisposed || this.coordinator.version !== version;
+      await this.applySnapshot(generation, stale, only);
+      this.checkpoint(generation);
+      if (!stale()) return;
+    }
+  }
+
+  private async applySnapshot(generation: number, stale: () => boolean, only?: string): Promise<void> {
     const [roots, placements] = await Promise.all([
       this.api.listRoots(),
       this.api.listPlacements(),
     ]);
     this.checkpoint(generation);
+    if (stale()) return;
     const visible = new Map(roots.map((root) => [root.id, root]));
     const paths = new Map(placements.map(({ rootId, path }) => [rootId, path]));
     const heldRoots = await this.registry.roots();
-    const coordinated = new Set<string>();
     this.checkpoint(generation);
     for (const held of heldRoots) {
+      if (only !== undefined && held.rootId !== only) continue;
       const pending = this.coordinator.wait(held.rootId);
       if (pending !== null) {
-        coordinated.add(held.rootId);
         await pending;
         this.checkpoint(generation);
-        continue; // The snapshot's placement predates the coordinated action.
       }
+      if (stale()) return;
       const current = visible.get(held.rootId);
       if (current === undefined) {
         await this.engine.stopRoot(held.rootId, 'removed');
@@ -227,6 +245,7 @@ export class AccountSync {
       }
       await this.engine.updateRootFromAccount(current);
       this.checkpoint(generation);
+      if (stale()) return;
       const path = paths.get(held.rootId);
       if (current.parent === null && held.mount === undefined && path !== undefined && path !== held.path) {
         await this.engine.moveRootLocally(held.rootId, path);
@@ -236,23 +255,27 @@ export class AccountSync {
     const autoAdd = await this.registry.autoAdd();
     this.checkpoint(generation);
     for (const root of roots) {
-      if (coordinated.has(root.id)) continue;
+      if (only !== undefined && root.id !== only) continue;
       const pending = this.coordinator.wait(root.id);
-      if (pending !== null && await pending === 'cancelled') continue;
+      const cancelled = pending !== null && await pending === 'cancelled';
       this.checkpoint(generation);
+      if (stale()) return;
+      // A failed provisional owner setup explicitly cancels its auto-add echo.
+      if (cancelled && root.role === 'owner' && !this.engine.rootRecord(root.id)) continue;
       if (root.parent !== null) {
         if (this.engine.rootRecord(root.parent.rootId) !== null) await this.engine.mountRoot(root);
         continue;
       }
       if (!autoAdd) continue;
       if (this.engine.rootRecord(root.id) === null && !await this.registry.stopped(root.id)) {
-        await this.add(root, paths.get(root.id) ?? null, generation);
+        await this.add(root, paths.get(root.id) ?? null, generation, stale);
         this.checkpoint(generation);
       }
     }
   }
 
-  private async add(root: RootInfo, accountPath: string | null, generation: number): Promise<RootRecord> {
+  private async add(root: RootInfo, accountPath: string | null, generation: number, stale: () => boolean): Promise<void> {
+    if (stale()) return;
     const path = await selectPlacement(
       this.engine,
       accountPath ?? this.groupPath(root) ?? standalonePath(root),
@@ -260,10 +283,10 @@ export class AccountSync {
       root.id,
     );
     this.checkpoint(generation);
+    if (stale()) return;
     const record = this.engine.createRootRecord(root, path);
     await this.engine.startRoot(record);
     this.checkpoint(generation);
-    return record;
   }
 
   /** A shared file whose note is already held lands beside it, in the note's group folder. */

@@ -4,7 +4,7 @@ import { AccountSync, type AccountSyncEngine } from '../src/sync/accountSync';
 import type { FeedHub } from '../src/sync/feedHub';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import type { Registry, RootRecord } from '../src/sync/registry';
-import type { AccountFeedPage, RootInfo } from '../src/sync/rootsContract';
+import type { AccountFeedPage, Placement, RootInfo } from '../src/sync/rootsContract';
 import { deferred, FakeClock } from './helpers';
 
 const FIRST = '11111111111111111111111111111111';
@@ -27,8 +27,102 @@ describe('AccountSync', () => {
         await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(FIRST));
         expect(f.engine.updateRootFromAccount).not.toHaveBeenCalled();
         await f.registry.deleteRoot(FIRST);
+        f.api.listRoots.mockResolvedValue([]);
       } finally { claim.complete(); await catchingUp; }
       expect(f.engine.startRoot).not.toHaveBeenCalled();
+      expect(await f.registry.accountCursor()).toBe(1);
+    },
+  );
+
+  it('applies the current placement from another device after a failed Leave', async () => {
+    const coordinator = new RootActionCoordinator();
+    const claim = coordinator.claim(FIRST);
+    const shared = root('Shared', FIRST, 'editor');
+    const f = setup([record(shared, 'Old', 'leaving')], [
+      { seq: 1, kind: 'placement.changed', rootId: FIRST, root: null, placement: 'Intermediate' },
+    ], [], undefined, coordinator);
+    f.api.listRoots.mockResolvedValue([shared]);
+    f.api.listPlacements.mockResolvedValue([{ rootId: FIRST, path: 'Moved' }]);
+    const waiting = vi.spyOn(coordinator, 'wait');
+    const catchingUp = f.sync.catchUp();
+    try {
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(FIRST));
+      expect(await f.registry.accountCursor()).toBe(0);
+      await f.registry.putRoot(record(shared, 'Old'));
+    } finally { claim.complete(); await catchingUp; }
+    expect(f.engine.moveRootLocally).toHaveBeenCalledExactlyOnceWith(FIRST, 'Moved');
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
+  it('keeps the cursor until a placement refresh succeeds after the claim is gone', async () => {
+    const coordinator = new RootActionCoordinator();
+    const shared = root('Shared', FIRST, 'editor');
+    const f = setup([record(shared, 'Old')], [
+      { seq: 1, kind: 'placement.changed', rootId: FIRST, root: null, placement: 'Stale' },
+    ], [], undefined, coordinator);
+    f.api.listRoots.mockResolvedValue([shared]);
+    f.api.listPlacements.mockRejectedValueOnce(new Error('offline')).mockResolvedValue([{ rootId: FIRST, path: 'New' }]);
+    const claim = coordinator.claim(FIRST);
+    const catchingUp = f.sync.catchUp();
+    claim.complete();
+    await expect(catchingUp).rejects.toThrow('offline');
+    expect(await f.registry.accountCursor()).toBe(0);
+    await f.sync.catchUp();
+    expect(f.engine.moveRootLocally).toHaveBeenCalledExactlyOnceWith(FIRST, 'New');
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
+  it.each(['root.added', 'root.updated', 'root.removed'] as const)(
+    'applies a fresh grant or role after successful Leave (%s)', async (kind) => {
+      const coordinator = new RootActionCoordinator();
+      const claim = coordinator.claim(FIRST);
+      const shared = root('Shared', FIRST, 'editor');
+      const fresh = root('Regranted', FIRST, 'viewer');
+      const f = setup([record(shared, 'Old', 'leaving')], [
+        { seq: 1, kind, rootId: FIRST, root: kind === 'root.removed' ? null : shared, placement: 'Old' },
+      ], [], undefined, coordinator);
+      const waiting = vi.spyOn(coordinator, 'wait');
+      const catchingUp = f.sync.catchUp();
+      try {
+        await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(FIRST));
+        if (kind !== 'root.updated') await f.registry.deleteRoot(FIRST);
+        else await f.registry.putRoot(record(shared, 'Old'));
+        f.api.listRoots.mockResolvedValue([fresh]);
+        f.api.listPlacements.mockResolvedValue([{ rootId: FIRST, path: 'New' }]);
+      } finally { claim.complete(); await catchingUp; }
+      if (kind !== 'root.updated') {
+        expect(f.engine.startRoot).toHaveBeenCalledExactlyOnceWith(record(fresh, 'New'));
+      } else {
+        expect(f.engine.updateRootFromAccount).toHaveBeenCalledExactlyOnceWith(fresh);
+        expect(f.engine.moveRootLocally).toHaveBeenCalledExactlyOnceWith(FIRST, 'New');
+      }
+      expect(await f.registry.accountCursor()).toBe(1);
+    },
+  );
+
+  it.each(['during acquisition', 'between passes'] as const)(
+    'never re-adds a departed root when Leave starts %s of a snapshot', async (when) => {
+      const coordinator = new RootActionCoordinator();
+      const shared = root('Shared', FIRST, 'editor');
+      const f = setup([record(shared, 'Old')], [], [], undefined, coordinator);
+      f.api.getAccountFeed.mockResolvedValueOnce({ cursor: 1, reset: true, events: [] });
+      f.api.listRoots.mockResolvedValueOnce([shared]).mockResolvedValue([]);
+      const paused = deferred<void>(), release = deferred<void>();
+      const pause = async () => { paused.resolve(); await release.promise; };
+      if (when === 'during acquisition') {
+        f.api.listPlacements.mockImplementationOnce(async () => { await pause(); return []; });
+      } else {
+        vi.mocked(f.registry.autoAdd).mockImplementationOnce(async () => { await pause(); return true; });
+      }
+      const catchingUp = f.sync.catchUp();
+      await paused.promise;
+      const claim = coordinator.claim(FIRST);
+      await f.registry.deleteRoot(FIRST);
+      claim.complete();
+      release.resolve();
+      await catchingUp;
+      expect(f.engine.startRoot).not.toHaveBeenCalled();
+      expect(f.engine.rootRecord(FIRST)).toBeNull();
       expect(await f.registry.accountCursor()).toBe(1);
     },
   );
@@ -332,14 +426,14 @@ describe('AccountSync', () => {
     expect(await fixture.registry.accountCursor()).toBe(1);
   });
 
-  it('a disposed lifecycle unblocks its waiter without blocking a separate device coordinator', async () => {
+  it.each(['owner', 'editor'] as const)('a disposed lifecycle unblocks its waiter without blocking a separate device coordinator (%s)', async (role) => {
     const firstCoordinator = new RootActionCoordinator();
     firstCoordinator.claim(FIRST);
     const event = {
       seq: 1,
       kind: 'root.added' as const,
       rootId: FIRST,
-      root: root('First', FIRST),
+      root: root('First', FIRST, role),
       placement: 'First',
     };
     const stale = setup([], [event], [], undefined, firstCoordinator);
@@ -444,7 +538,7 @@ function setup(
       reset: false,
     })),
     listRoots: vi.fn(async () => events.flatMap((event) => event.root === null ? [] : [event.root])),
-    listPlacements: vi.fn(async () => []),
+    listPlacements: vi.fn(async (): Promise<Placement[]> => []),
   };
   const hub = {
     onAccount: vi.fn((listener: (seq: number) => void) => {
