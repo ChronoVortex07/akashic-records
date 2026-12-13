@@ -250,6 +250,17 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     }
   }
 
+  async placementKind(path: string): Promise<LocalEntry['kind'] | null> {
+    checkedSegments(path);
+    const vault = this.app.vault;
+    const kind = (await vault.adapter.stat(path))?.type ?? null;
+    const loaded = vault.getAbstractFileByPath(path);
+    if (loaded && (loaded.path !== path || (kind === 'folder' && !(loaded instanceof TFolder)))) {
+      throw new Error(`Vault index disagrees at: ${path}`);
+    }
+    return kind;
+  }
+
   async folderCreatedAt(path: string, claim = false): Promise<number | null> {
     checkedSegments(path);
     const vault = this.app.vault;

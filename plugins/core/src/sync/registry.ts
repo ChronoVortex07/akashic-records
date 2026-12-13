@@ -110,6 +110,7 @@ export function accountScopeKey(scope: AccountScope): string {
 
 export interface Registry {
   pendingCleanups(): Promise<CleanupIntent[]>;
+  /** Each cleanup has a fresh id. Later writes only append moves and cleared ids. */
   putCleanup(intent: CleanupIntent): Promise<void>;
   completeCleanup(id: string): Promise<void>;
   claimCleanupNotice(id: string): Promise<boolean>;
@@ -213,8 +214,18 @@ class IndexedDbRegistry implements Registry {
   async putCleanup(intent: CleanupIntent): Promise<void> {
     cleanupRecords([intent]);
     await this.changeCleanup(intent.id, (previous) => {
-      // A late progress write must never make a claimed notice available again.
-      return previous?.noticeClaimed ? { ...intent, noticeClaimed: true } : intent;
+      if (!previous) return intent;
+      // Recoveries may have seen different checkpoints. Keep the original snapshot
+      // and notice decision, and never redirect a move another recovery started.
+      const moves = new Map(previous.moves.map((move) => [move.rootId, move]));
+      for (const move of intent.moves) {
+        const saved = moves.get(move.rootId);
+        if (saved && (saved.from !== move.from || saved.to !== move.to)) throw new Error('Conflicting survivor move');
+        moves.set(move.rootId, move);
+      }
+      const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
+      cleanupRecords([next]);
+      return next;
     });
   }
 
@@ -245,9 +256,14 @@ class IndexedDbRegistry implements Registry {
     const rows = cleanupRecords(current?.value);
     const index = rows.findIndex((row) => row.id === id);
     const next = change(rows[index]);
-    if (next !== rows[index]) {
-      if (next === undefined) rows.splice(index, 1);
-      else rows[index < 0 ? rows.length : index] = next;
+    // Keep only the completed id, atomically with removal. An older recovery may
+    // write its copy even after every connection that saw completion has closed.
+    const completed = `${CLEANUPS}:${id}`;
+    if (next !== rows[index] && (index >= 0 || await requestResult(meta.getKey(completed)) === undefined)) {
+      if (next === undefined) {
+        rows.splice(index, 1);
+        meta.put({ key: completed, value: true });
+      } else rows[index < 0 ? rows.length : index] = next;
       meta.put({ key: CLEANUPS, value: rows });
     }
     await transactionDone(transaction);
@@ -592,7 +608,9 @@ class IndexedDbRegistry implements Registry {
 
   private async rebasePathsNow(from: string, to: string, updated?: RootRecord): Promise<void> {
     assertLocalPath(from);
-    assertLocalPath(to);
+    // The only new segments of any folder record are this prefix. Validate
+    // before even staging reservations. A vault-top move drops provenance.
+    assertPlacementPath(to, true);
     if (updated !== undefined && !isRootRecord(updated)) throw new Error('Invalid root registry record');
     // Never stage ownership at both ends. Only the final vault commit can move it.
     const moveFolders = (rows: CreatedFolder[]) => rows.flatMap((row) => {

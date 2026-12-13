@@ -191,6 +191,34 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.pathExists('Shared with me/Group')).toBe(true);
   });
 
+  it('a same-ctime replacement after restart can be pruned only when physically empty', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry('same-ctime', idb);
+    const f = engineFixture({ idb, registry, vault: new MemoryVault(), api: apiFixture(new Map()) });
+    const path = 'Shared with me';
+    await f.engine.startAll();
+    await f.engine.ensurePlacementParents(path, true);
+    await f.engine.stop();
+    removeCleanupEngine(f.engine);
+    registry.close();
+
+    // A replacement at the same path can have the very same physical creation time (T10-R).
+    const vault = new MemoryVault();
+    await vault.createFolder(path);
+    expect(await vault.folderCreatedAt(path)).toBe(await f.vault.folderCreatedAt(path));
+    vault.addHiddenFile(`${path}/.hidden`, 'user bytes');
+    const reopened = await openRegistry('same-ctime', idb);
+    registries.push(reopened);
+    const next = engineFixture({ ...f, registry: reopened, vault });
+    await next.engine.startAll();
+    expect(await reopened.createdFolders()).toEqual([path]);
+    await expect(vault.removePermanent(path, 'folder')).rejects.toThrow('Folder is not empty');
+    expect(await vault.readText(`${path}/.hidden`)).toBe('user bytes');
+    await vault.removePermanent(`${path}/.hidden`, 'file');
+    await vault.removePermanent(path, 'folder');
+    expect(await vault.pathExists(path)).toBe(false);
+  });
+
   it('fails closed when a recorded parent no longer has a usable creation time', async () => {
     const f = await twoRootFixture();
     await f.engine.startAll();
@@ -731,6 +759,54 @@ describe('SyncEngine multi-root core', () => {
     expect(deleteOps(f)).toEqual([]);
   });
 
+  it.each(['existing file', 'file wins mkdir'] as const)('keeps an empty deferred restore pending on collision (%s)', async (collision) => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry('deferred-restore', idb);
+    registries.push(registry);
+    const vault = new MemoryVault();
+    const path = 'Shared with me/Empty';
+    const record: RootRecord = { rootId: ROOT_B, path, name: 'Empty', kind: 'folder', storeName: 'empty',
+      role: 'owner', ownerName: 'Owner', state: 'active', restorePending: true };
+    await registry.putRoot(record);
+    await vault.createFolder('Shared with me');
+    if (collision === 'existing file') await vault.writeText(path, 'user bytes');
+    else vi.spyOn(vault, 'createFolderExclusive').mockImplementationOnce(async (target) => {
+      await vault.writeText(target, 'user bytes');
+      return false;
+    });
+    const { engine } = engineFixture({ idb, registry, vault, api: apiFixture(new Map([[ROOT_B, []]])) });
+    await expect(engine.startAll()).rejects.toThrow(`Expected a folder at vault path: ${path}`);
+    expect(engine.status().aggregate.state).toBe('error');
+    expect(engine.rootRecord(ROOT_B)?.restorePending).toBe(true);
+    expect(await registry.roots()).toEqual([record]);
+    expect(await registry.createdFolders()).toEqual([]);
+    expect(await vault.readText(path)).toBe('user bytes');
+
+    await vault.trash(path);
+    await engine.startRoot(record);
+    expect((await vault.listPath('Shared with me')).folders).toEqual([path]);
+    expect(engine.rootRecord(ROOT_B)).not.toHaveProperty('restorePending');
+    expect((await registry.roots())[0]).not.toHaveProperty('restorePending');
+    expect(engine.status().aggregate.state).not.toBe('error');
+  });
+
+  it('reports a blocked restore prefix alongside a healthy root without writing below the file', async () => {
+    const f = await twoRootFixture();
+    const record = (await f.registry.roots()).find(({ rootId }) => rootId === ROOT_A)!;
+    await f.registry.putRoot({ ...record, path: 'Blocked/Group/A', restorePending: true });
+    f.vault.addHiddenFile('Blocked', 'user bytes');
+    const create = vi.spyOn(f.vault, 'createFolderExclusive');
+    await f.engine.startAll();
+
+    expect(f.engine.status().roots.get(ROOT_A)).toMatchObject({
+      state: 'error', lastError: 'Expected a folder at vault path: Blocked',
+    });
+    expect(f.engine.status().roots.get(ROOT_B)?.state).toBe('live');
+    expect(f.engine.rootRecord(ROOT_A)?.restorePending).toBe(true);
+    expect(create).not.toHaveBeenCalled();
+    expect(await f.vault.readText('Blocked')).toBe('user bytes');
+  });
+
   it.each(['restart', 'startRoot', 'entry failure', 'startup retry', 'resume'] as const)('a failed survivor restore stays pending and retries on %s', async (retry) => {
     const f = await placedNestedFixture('', 'editor');
     await f.engine.startAll(); await f.engine.rootsSettled();
@@ -1111,6 +1187,23 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('A/Container/Own.md')).toBe('own text');
     expect(deleteOps(f)).toHaveLength(1);
     expect(f.engine.status().aggregate).toMatchObject({ state: 'error', lastError: 'disk busy' });
+  });
+
+  it('surfaces a file occupying an empty mounted folder during restoration', async () => {
+    const f = await nestedFixture(false, 'editor');
+    f.nodes.set(ROOT_B, []);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const path = 'A/Shared';
+    expect(f.engine.mountedPath(ROOT_B)).toBe(path);
+    expect(await f.engine.runtime(ROOT_B)!.store.nodes()).toEqual([]);
+    await f.vault.trash(path);
+    await f.vault.writeText(path, 'user bytes');
+
+    await f.engine.restoreRoot(ROOT_A);
+    expect(f.engine.status().aggregate).toMatchObject({
+      state: 'error', lastError: `Expected a folder at vault path: ${path}`,
+    });
+    expect(await f.vault.readText(path)).toBe('user bytes');
   });
 
   it('a refused delete brings back an empty mount nested inside the mounted root', async () => {

@@ -206,6 +206,55 @@ describe('sync registry', () => {
     reopened.close();
   });
 
+  it('stale progress cannot resurrect a completed cleanup, even after reopen', async () => {
+    const idb = new IDBFactory();
+    const a = await openRegistry(INSTALL_ID, idb, scope);
+    const b = await openRegistry(INSTALL_ID, idb, scope);
+    await a.putCleanup(intent);
+    const [stale] = await b.pendingCleanups();
+    expect(await a.claimCleanupNotice(intent.id)).toBe(true);
+    await a.completeCleanup(intent.id);
+    await b.putCleanup({ ...stale!, cleared: [ROOT_ID] });
+    expect(await b.pendingCleanups()).toEqual([]);
+    expect(await b.claimCleanupNotice(intent.id)).toBe(false);
+    a.close(); b.close();
+
+    const reopened = await openRegistry(INSTALL_ID, idb, scope);
+    await reopened.putCleanup(stale!);
+    expect(await reopened.pendingCleanups()).toEqual([]);
+    expect(await reopened.claimCleanupNotice(intent.id)).toBe(false);
+    await reopened.putCleanup({ ...intent, id: FILE_ID });
+    expect(await reopened.claimCleanupNotice(FILE_ID)).toBe(true);
+    reopened.close();
+  });
+
+  it('progress preserves the original cleanup snapshot, notice decision and durable checkpoints', async () => {
+    const idb = new IDBFactory();
+    const a = await openRegistry(INSTALL_ID, idb, scope);
+    const b = await openRegistry(INSTALL_ID, idb, scope);
+    await a.putCleanup({ ...intent, moves: [] });
+    const [stale] = await b.pendingCleanups();
+    await a.putCleanup(intent);
+    await b.putCleanup({ ...stale!, reason: 'stop', count: 0, leadRootId: FILE_ID, noticeClaimed: true,
+      roots: [{ ...root, path: 'Elsewhere', name: 'Changed', storeName: 'other-store' }], cleared: [ROOT_ID] });
+    expect(await a.pendingCleanups()).toEqual([{ ...intent, cleared: [ROOT_ID] }]);
+    await a.putCleanup(intent);
+    expect(await b.pendingCleanups()).toEqual([{ ...intent, cleared: [ROOT_ID] }]);
+    await expect(b.completeCleanup(intent.id)).rejects.toThrow('notice');
+    a.close(); b.close();
+  });
+
+  it('rejects conflicting survivor checkpoints against the original moves and placements', async () => {
+    const registry = await openRegistry(INSTALL_ID, new IDBFactory());
+    await registry.putCleanup(intent);
+    const move = intent.moves[0]!;
+    await expect(registry.putCleanup({ ...intent, moves: [{ ...move, to: 'Other.md' }] })).rejects.toThrow();
+    await expect(registry.putCleanup({ ...intent, roots: [{ ...root, path: 'Elsewhere' }],
+      moves: [{ rootId: binding.userId, from: 'Elsewhere/New.md', to: 'New.md' }] })).rejects.toThrow();
+    expect(await registry.pendingCleanups()).toEqual([intent]);
+    registry.close();
+  });
+
   it.each(['stop', 'remote-delete', 'owner-trash'] as const)('completes silent %s cleanup without a notice', async (reason) => {
     const registry = await openRegistry(INSTALL_ID, new IDBFactory());
     await registry.putCleanup({ ...intent, reason, cleared: [ROOT_ID] });
@@ -268,6 +317,36 @@ describe('sync registry', () => {
     expect(await other.createdFolders()).toEqual(['New/Group', 'Older']);
     await other.setCreatedFolder('New/Group', false);
     expect(await registry.createdFolders()).toEqual(['Older']);
+    registry.close(); other.close();
+  });
+
+  it.each([false, true])('rejects a rebase into .trash before publishing any boundaries (scoped=%s)', async (scoped) => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb, scoped ? scope : undefined);
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: FILE_ID });
+    const original = { ...root, path: 'Old/Group' };
+    await registry.putRoot(original);
+    await registry.setCreatedFolder(original.path, true);
+    await registry.addLocalItem(ROOT_ID, 'Private');
+    await registry.beginInclude(ROOT_ID, 'Private');
+    await registry.deferVaultChanges([{ type: 'create', kind: 'file', path: 'Old/Group/Note.md' }]);
+    const pending = await registry.deferredVaultChanges();
+
+    for (const to of ['.trash', '.TrAsH/Subfolder']) {
+      await expect(registry.rebasePaths('Old', to)).rejects.toThrow('Invalid placement path');
+      expect(await registry.roots()).toEqual([original]);
+      expect(await registry.deferredVaultChanges()).toEqual(pending);
+      expect(await other.localPaths()).toEqual(['Old/Group/Private']);
+      expect(await other.includePaths()).toEqual(['Old/Group/Private']);
+      expect(await other.createdFolders()).toEqual([original.path]);
+    }
+    await other.setCreatedFolder('Unrelated', true);
+    await registry.rebasePaths('Old', 'New');
+    expect(await other.createdFolders()).toEqual(['New/Group', 'Unrelated']);
+    expect(await other.localPaths()).toEqual(['New/Group/Private']);
+    expect(await other.includePaths()).toEqual(['New/Group/Private']);
+    expect((await registry.roots())[0]?.path).toBe('New/Group');
+    expect((await registry.deferredVaultChanges())[0]?.change.path).toBe('New/Group/Note.md');
     registry.close(); other.close();
   });
 

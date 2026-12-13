@@ -228,6 +228,10 @@ export class MemoryVault implements RawVaultAdapter {
     this.addParents(`${path}/child`);
   }
 
+  async placementKind(path: string): Promise<LocalEntry['kind'] | null> {
+    return (this.entries.get(path) ?? this.hiddenEntries.get(path))?.kind ?? null;
+  }
+
   async folderCreatedAt(path: string, claim = false): Promise<number | null> {
     const folder = this.entries.get(path);
     if (!folder || (claim && !this.created.delete(folder))) return null;

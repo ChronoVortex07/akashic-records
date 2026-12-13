@@ -86,6 +86,7 @@ export interface SyncEngineDeps {
 
 interface HeldRoot {
   record: RootRecord;
+  placementError?: string;
   runtime: RootRuntime;
   store: LocalStore;
   ownedStore: boolean;
@@ -699,9 +700,17 @@ export class SyncEngine {
     let folder = '';
     for (const part of parts) {
       folder = folder ? `${folder}/${part}` : part;
-      if (await this.adapter.pathExists(folder)) continue;
-      this.checkActive();
-      if (await this.adapter.createFolderExclusive(folder)) await this.registry.setCreatedFolder(folder, true);
+      let kind = await this.adapter.placementKind(folder);
+      if (kind === null) {
+        this.checkActive();
+        if (await this.adapter.createFolderExclusive(folder)) {
+          await this.registry.setCreatedFolder(folder, true);
+          continue;
+        }
+        // The winner of a concurrent creation may be a file.
+        kind = await this.adapter.placementKind(folder);
+      }
+      if (kind !== 'folder') throw new Error(`Expected a folder at vault path: ${folder}`);
     }
     this.checkActive();
   }
@@ -1070,7 +1079,9 @@ export class SyncEngine {
   status(): EngineStatus {
     const roots = new Map<string, SyncStatus>();
     for (const [rootId, held] of this.held) {
-      roots.set(rootId, this.translateStatus(rootId, held.runtime.getStatus()));
+      const status = this.translateStatus(rootId, held.runtime.getStatus());
+      roots.set(rootId, held.placementError === undefined ? status
+        : { ...status, state: 'error', lastError: held.placementError });
     }
     const aggregate = roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
       : aggregateStatus([...roots.values()]);
@@ -1371,12 +1382,24 @@ export class SyncEngine {
     await this.startPreparedRoot(await this.prepareRootRecord(record, bindingOverride, storeOverride));
   }
 
+  private async ensureRootPlacement(held: HeldRoot): Promise<void> {
+    try {
+      await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder');
+      delete held.placementError;
+    } catch (error) {
+      // Multi-root startup and resume settle each root independently.
+      held.placementError = error instanceof Error ? error.message : String(error);
+      this.emitStatus();
+      throw error;
+    }
+  }
+
   private async startPreparedRoot({ held, binding }: { held: HeldRoot; binding: Binding }): Promise<void> {
     await this.seedFileNode(held.record, held.store);
     this.checkActive();
     // Removal/sign-out can retire a root while its identity request is pending.
     if (this.held.get(held.record.rootId) !== held) return;
-    await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder');
+    await this.ensureRootPlacement(held);
     if (this.held.get(held.record.rootId) !== held) return;
     await held.runtime.start(binding, this.lifecycle.signal, held.record.restorePending);
     this.checkActive();
@@ -1385,7 +1408,7 @@ export class SyncEngine {
 
   private async restorePendingRoot(held: HeldRoot): Promise<void> {
     if (!held.record.restorePending) return;
-    await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder');
+    await this.ensureRootPlacement(held);
     let failure: Error | undefined;
     await held.runtime.restoreDeletedRoot((error) => {
       failure ??= error instanceof Error ? error : new Error('Root restore failed');

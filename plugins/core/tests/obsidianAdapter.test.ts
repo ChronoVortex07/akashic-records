@@ -236,6 +236,17 @@ describe('ObsidianVaultAdapter', () => {
     expect(changes).toEqual([{ type: 'delete', path: 'Placeholder.bin', kind: 'file' }]);
   });
 
+  it('checks placement folders on disk even when the vault index is stale or missing', async () => {
+    const { adapter, vault, hidden, raw } = deletionFixture();
+    await vault.createFolder('Shared');
+    hidden.set('Shared/Hidden', 'file');
+    expect(await adapter.placementKind('Shared')).toBe('folder');
+    expect(await adapter.placementKind('Shared/Hidden')).toBe('file');
+    expect(await adapter.placementKind('Shared/Missing')).toBeNull();
+    raw.stat.mockResolvedValueOnce({ type: 'file' });
+    expect(await adapter.placementKind('Shared')).toBe('file');
+  });
+
   it('permanent deletion removes indexed and hidden files and only an empty exact directory', async () => {
     const { adapter, vault, hidden, raw } = deletionFixture();
     await vault.createFolder('Shared');
