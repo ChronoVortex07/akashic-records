@@ -124,7 +124,12 @@ export interface FileManagerDeps {
 }
 
 interface HookJob { nodeId: string; kind: 'local' | 'remote' | 'removed' }
-interface Job { nodeId: string; direction: 'up' | 'down' }
+interface Job {
+  nodeId: string;
+  direction: 'up' | 'down';
+  /** A Move back download can outlive its caller on the retry queue. */
+  restoreCurrent?: () => boolean;
+}
 interface StartJob { dirty: boolean; waitForTransfers: boolean; promise: Promise<void> }
 interface DiskSnapshot { data: Uint8Array | null; sha256: string; size: number; mtime: number; path: string }
 // Stored with FileState (the store preserves extra fields). Older completed rows
@@ -837,13 +842,13 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     return this.downloadOrWait(nodeId, false).then(() => undefined);
   }
 
-  async restoreDeletedFile(node: LocalNode, deferDownload?: () => void): Promise<void> {
+  async restoreDeletedFile(node: LocalNode, deferDownload?: () => void, current?: () => boolean): Promise<void> {
     await this.load();
     const state = this.states.get(node.id);
     if (state && ownedPlaceholderPath(state) === node.path && !await this.deps.adapter.pathExists(node.path)) {
       await this.run(() => this.materializePlaceholder(node));
     } else if (deferDownload) deferDownload();
-    else await this.download(node.id);
+    else await this.downloadOrWait(node.id, false, current);
   }
 
   /** COMMIT reads local readiness without joining the transfer queue. */
@@ -876,11 +881,16 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     });
   }
 
-  private async downloadOrWait(nodeId: string, allowIncoming: boolean): Promise<'downloaded' | 'incoming'> {
+  private async downloadOrWait(nodeId: string, allowIncoming: boolean,
+    restoreCurrent?: () => boolean): Promise<'downloaded' | 'incoming'> {
     if (this.disposed) return 'downloaded';
     await this.runDemand(async () => {
       await this.pin(nodeId);
       await this.reconcile(nodeId, true);
+      if (restoreCurrent) {
+        const download = this.jobs.find((job) => job.direction === 'down' && job.nodeId === nodeId);
+        if (download) download.restoreCurrent = restoreCurrent;
+      }
       const node = this.node(nodeId);
       if (allowIncoming && node && contentOf(node) === null && node.incoming &&
           this.ownsPlaceholder(node) && !this.uploads.has(nodeId)) {
@@ -1696,7 +1706,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     try {
       signal.throwIfAborted();
       if (job.direction === 'up') await this.upload(job.nodeId);
-      else await this.fetchFile(job.nodeId);
+      else if (job.restoreCurrent?.() !== false) await this.fetchFile(job.nodeId);
       signal.throwIfAborted();
       if (this.disposed) return;
       this.removeJobs(job.nodeId, job.direction);
@@ -1706,6 +1716,10 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       if (signal.aborted) throw error;
       if (this.handedOver.has(job.nodeId)) return;
       if (this.disposed) return;
+      if (job.restoreCurrent?.() === false) {
+        this.removeJobs(job.nodeId, 'down');
+        return;
+      }
       // Upload mutations already rechecked this refusal in mutate().
       if (job.direction === 'down' && error instanceof SyncApiError && error.kind === 'not_found') {
         const access = await this.deps.checkAccess?.('refusal');
@@ -2056,6 +2070,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     const ownerPath = owner?.path;
     const check = (checkOwner = true): void => {
       if (this.disposed) throw new Error('File synchronization was disposed');
+      if (this.activeJob?.restoreCurrent?.() === false) throw new Error('Root changed during restoration');
       const current = this.node(nodeId);
       if (!current || current.path !== node.path || !sameContent(contentOf(current), content) ||
           ownership !== this.ownershipTail || checkOwner &&

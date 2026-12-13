@@ -44,6 +44,7 @@ export interface UploadInventory {
   topDeleted?: boolean;
   revokedNotes?: ReadonlySet<string>;
   adoptingMounts?: ReadonlySet<string>;
+  isMount?: (path: string) => boolean;
   observedPaths?: ObservedPaths;
   refusals?: readonly TreeRefusal[];
   owns: (path: string) => boolean;
@@ -177,9 +178,11 @@ export async function collectUploads(
     placed.delete(id);
   }
 
-  // A mount is a parent-owned tree boundary even when the placement index
-  // assigns the entire path and all content at that path to another root.
-  let folderPending = runnable.some((op) => mounts.has(op.node_id));
+  // A queued delete can outlive its node row. Only the exact mounted
+  // placement belongs to the parent, never the child's files below it.
+  const mountOperation = (id: string, path?: string) => mounts.has(id) ||
+    (!byId.has(id) && path !== undefined && input.isMount?.(path));
+  let folderPending = runnable.some((op) => mountOperation(op.node_id, op.originPath));
   // A folder operation dirties its files, never the folder badge or the file counts itself.
   const folders = new Set<string>();
   for (const id of pending) if (placed.get(id)?.kind === 'folder') folders.add(id);
@@ -274,7 +277,7 @@ export async function collectUploads(
   for (const refusal of input.refusals ?? []) {
     const item = placed.get(refusal.nodeId) ?? refusal;
     // The parent submits the operation on a mount itself. Its contents still belong to the child.
-    if (!mounts.has(refusal.nodeId) && !owns(item.path, refusal.nodeId)) continue;
+    if (!mountOperation(refusal.nodeId, item.path) && !owns(item.path, refusal.nodeId)) continue;
     if (refusal.error) add(item, 'blocked', refusal.error);
     else add(item, 'refused');
   }

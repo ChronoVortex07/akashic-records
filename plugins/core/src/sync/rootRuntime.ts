@@ -93,6 +93,7 @@ export interface RootRuntimeDeps {
   owns: (path: string) => boolean;
   arrivingChanges: (takePending?: boolean) => LocalChange[];
   adoptingMounts: () => Promise<ReadonlySet<string>>;
+  isMount: (path: string) => boolean;
   onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
@@ -142,6 +143,7 @@ export class RootRuntime {
   private readonly owns: RootRuntimeDeps['owns'];
   private readonly arrivingChanges: RootRuntimeDeps['arrivingChanges'];
   private readonly adoptingMounts: RootRuntimeDeps['adoptingMounts'];
+  private readonly isMount: RootRuntimeDeps['isMount'];
   private readonly observedPaths: ObservedPaths = new Map();
   private readonly hashes: UploadHashes = new Map();
   private uploadsByPath = new Map<string, UploadEntry>();
@@ -254,6 +256,7 @@ export class RootRuntime {
     this.owns = deps.owns;
     this.arrivingChanges = deps.arrivingChanges;
     this.adoptingMounts = deps.adoptingMounts;
+    this.isMount = deps.isMount;
     this.onNoteDocument = deps.onNoteDocument;
     this.treeHost = deps.treeHost;
     this.downloadMode = deps.downloadMode;
@@ -658,7 +661,7 @@ export class RootRuntime {
       topDeleted: this.topDeleted(),
       revokedNotes: new Set(this.docs?.getStatusSummary().failures.filter((failure) =>
         failure.kind === 'revoked').map((failure) => failure.nodeId)),
-      adoptingMounts, observedPaths: this.observedPaths,
+      adoptingMounts, isMount: this.isMount, observedPaths: this.observedPaths,
       owns: (path) => this.owns(path) && !this.roleGate?.isRescuePath(path),
       pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
       refusals: this.tree?.recentRefusals() ?? this.stoppedRefusals,
@@ -932,10 +935,12 @@ export class RootRuntime {
   }
 
   /** Restores what a refused or moved-back parent delete removed, from the tracked durable copy; no listing. */
-  async restoreDeletedRoot(failed: (error: unknown) => void, deferDownload?: (node: LocalNode) => void): Promise<void> {
+  async restoreDeletedRoot(failed: (error: unknown) => void, deferDownload?: (node: LocalNode) => void,
+    current = () => true): Promise<void> {
     await this.queueChange(async () => {
+      if (!current()) return;
       const tree = this.tree;
-      if (deferDownload) await this.restoreCachedRoot(failed, deferDownload);
+      if (deferDownload) await this.restoreCachedRoot(failed, deferDownload, current);
       else {
         if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
         const tracked = tree.trackedNodes();
@@ -951,27 +956,31 @@ export class RootRuntime {
 
   /** Offline startup may not have installed any producers yet. Never make
    * absence an empty edit, or claim an occupied path as a placeholder. */
-  private async restoreCachedRoot(failed: (error: unknown) => void, deferDownload: (node: LocalNode) => void): Promise<void> {
+  private async restoreCachedRoot(failed: (error: unknown) => void, deferDownload: (node: LocalNode) => void,
+    current: () => boolean): Promise<void> {
     const adapter = this.roleGate?.adapter ?? this.adapter;
     const states = new Map((await this.store.fileStates()).map((state) => [state.nodeId, state]));
     const deleting = new Set((await this.store.queued()).filter((op) => op.type === 'delete').map((op) => op.node_id));
     const nodes = ownedTreeNodes(await this.store.nodes()).sort((a, b) => a.path.length - b.path.length);
     for (const node of nodes) {
+      if (!current()) return;
       if (node.parentId && deleting.has(node.parentId)) deleting.add(node.id);
       if (this.frozen || deleting.has(node.id) || !this.owns(node.path)) continue;
       try {
         if (await adapter.pathExists(node.path)) continue;
-        if (node.kind === 'folder') await adapter.createFolder(node.path);
+        if (!current()) return;
+        if (node.kind === 'folder') await this.adapter.restoring(node.path, current, () => adapter.createFolder(node.path));
         else if (node.kind === 'note') {
           const updates = await this.store.updates(node.id);
           const text = this.docs?.pendingAccessText().get(node.id) ??
             (updates.length ? cachedText(updates) : node.diskBaseline ? cachedText([node.diskBaseline]) : undefined);
           if (text === undefined) deferDownload(node);
-          else await adapter.createTextFile(node.path, text);
+          else if (current()) await adapter.createTextFile(node.path, text);
         } else {
           const state = states.get(node.id);
           if (!state || ownedPlaceholderPath(state) !== node.path) deferDownload(node);
-          else if (this.files) await this.files.restoreDeletedFile(node, () => deferDownload(node));
+          else if (this.files) await this.adapter.restoring(node.path, current,
+            () => this.files!.restoreDeletedFile(node, () => deferDownload(node)));
           else await adapter.createEmptyFile(node.path);
         }
       } catch (error) { failed(error); }
@@ -980,17 +989,19 @@ export class RootRuntime {
 
   /** Transfer jobs can wait on the create callbacks of earlier restores.
    * Run them outside the change queue, with a fresh ownership check per file. */
-  async recoverDownloads(nodes: LocalNode[], failed: (error: unknown) => void): Promise<void> {
+  async recoverDownloads(nodes: LocalNode[], failed: (error: unknown) => void, current: () => boolean): Promise<void> {
     const generation = this.generation;
     for (const node of nodes) {
+      if (!current()) return;
       try {
         if (generation !== this.generation || this.uploadOffline || !this.docs || !this.files ||
             this.tree?.trackedPath(node.id) !== node.path || !this.owns(node.path)) {
           throw new Error('Root changed during restoration');
         }
         if (await this.adapter.pathExists(node.path)) continue;
-        if (node.kind === 'note') await this.docs.restoreSynced(node.id);
-        else await this.files.restoreDeletedFile(node);
+        if (!current()) return;
+        await this.adapter.restoring(node.path, current, () => node.kind === 'note'
+          ? this.docs!.restoreSynced(node.id) : this.files!.restoreDeletedFile(node, undefined, current));
         if (!await this.adapter.pathExists(node.path)) throw new Error('Root restore is incomplete');
       } catch (error) { failed(error); }
     }
@@ -2299,8 +2310,24 @@ export class RootRuntime {
 /** Local event bus over a placed adapter; it never registers another raw vault listener. */
 class RoutedRootAdapter implements VaultAdapter {
   private readonly listeners = new Set<(change: LocalChange) => void>();
+  private readonly restores = new Map<string, () => boolean>();
 
   constructor(private readonly delegate: VaultAdapter) {}
+
+  /** A download or placeholder can wait inside its producer after the top
+   * was deleted again. Recheck at the actual write, scoped to that path. */
+  async restoring(path: string, current: () => boolean, restore: () => Promise<void>): Promise<void> {
+    if (this.restores.has(path)) throw new Error('File restoration already in progress');
+    this.restores.set(path, current);
+    try { await restore(); }
+    finally { this.restores.delete(path); }
+  }
+
+  private destination(path: string): VaultAdapter {
+    const current = this.restores.get(path);
+    if (current && !current()) throw new Error('Root changed during restoration');
+    return this.delegate;
+  }
 
   get configDir(): string { return this.delegate.configDir; }
   fileRevision(path: string): number | null { return this.delegate.fileRevision(path); }
@@ -2314,18 +2341,18 @@ class RoutedRootAdapter implements VaultAdapter {
   readText(path: string): Promise<string> { return this.delegate.readText(path); }
   readBinary(path: string): Promise<Uint8Array> { return this.delegate.readBinary(path); }
   writeText(path: string, text: string): Promise<void> { return this.delegate.writeText(path, text); }
-  writeBinary(path: string, data: Uint8Array): Promise<void> { return this.delegate.writeBinary(path, data); }
-  createEmptyFile(path: string): Promise<boolean> { return this.delegate.createEmptyFile(path); }
-  createTextFile(path: string, text: string): Promise<boolean> { return this.delegate.createTextFile(path, text); }
+  writeBinary(path: string, data: Uint8Array): Promise<void> { return this.destination(path).writeBinary(path, data); }
+  createEmptyFile(path: string): Promise<boolean> { return this.destination(path).createEmptyFile(path); }
+  createTextFile(path: string, text: string): Promise<boolean> { return this.destination(path).createTextFile(path, text); }
   deleteFile(path: string, verify?: RemovalGuard): Promise<void> { return this.delegate.deleteFile(path, verify); }
   canRemoveFolder(path: string): boolean { return this.delegate.canRemoveFolder?.(path) ?? true; }
   removePermanent(path: string, kind: LocalEntry['kind'], verify?: RemovalGuard): Promise<void> {
     return this.delegate.removePermanent(path, kind, verify);
   }
   processText(path: string, fn: (current: string) => string): Promise<void> {
-    return this.delegate.processText(path, fn);
+    return this.destination(path).processText(path, fn);
   }
-  createFolder(path: string): Promise<void> { return this.delegate.createFolder(path); }
+  createFolder(path: string): Promise<void> { return this.destination(path).createFolder(path); }
   createFolderExclusive(path: string): Promise<boolean> { return this.delegate.createFolderExclusive(path); }
   rename(from: string, to: string): Promise<void> { return this.delegate.rename(from, to); }
   trash(path: string): Promise<void> { return this.delegate.trash(path); }
