@@ -21,6 +21,18 @@ import type { RoleGate } from './roleGate';
 const LOCAL_RELAY = Symbol('akashic-local-relay');
 const REMOTE_RELAY = Symbol('akashic-remote-relay');
 
+/** Hocuspocus drains its socket-wide queue even for detached sessions. Never
+ * put a provider frame there. On open, the state-vector exchange includes
+ * edits already persisted to networkDocument and rebroadcasts awareness. */
+class DocumentProvider extends HocuspocusProvider {
+  override send(...args: Parameters<HocuspocusProvider['send']>): void {
+    const socket = this.configuration.websocketProvider;
+    if (socket.webSocket?.readyState !== WebSocket.OPEN
+      || socket.configuration.providerMap.get(this.effectiveName) !== this) return;
+    super.send(...args);
+  }
+}
+
 interface CloseSignal {
   type: 'akashic-close';
   code: 4403 | 4408;
@@ -474,7 +486,7 @@ export class DocManager implements DocHooks {
     } else this.socket = null;
   }
 
-  async resume(nodeIds: Iterable<string>): Promise<void> {
+  async resume(nodeIds: Iterable<string>, retryRevoked = true): Promise<void> {
     this.ensureActive();
     const epoch = this.networkEpoch;
     await this.startup;
@@ -482,17 +494,19 @@ export class DocManager implements DocHooks {
     this.networkPaused = false;
     void this.retryPendingNotes().catch(() => undefined);
     const creates = new Set((await this.store.queued()).filter((op) => op.type === 'create').map((op) => op.node_id));
-    const requested = [...new Set(nodeIds)].filter((id) => !creates.has(id));
+    const requested = [...new Set(nodeIds)].filter((id) => !creates.has(id) && (retryRevoked || !this.isRevoked(id)));
     if (epoch !== this.networkEpoch || this.disposed) return;
     const grants = await this.passes.refresh(requested);
     if (epoch !== this.networkEpoch || this.disposed) return;
+    // One authenticated decision for the whole batch, before attaching even
+    // the granted siblings. A root recheck also invalidates these passes.
+    const missing = requested.filter((id) => !grants.has(id));
+    if (missing.length) {
+      await this.revokeMissingGrants(missing);
+      if (epoch !== this.networkEpoch || this.disposed) return;
+    }
     await Promise.all(requested.map(async (nodeId) => {
-      if (!grants.has(nodeId)) {
-        const loaded = this.states.get(nodeId);
-        if (loaded !== undefined) this.revokeState(loaded);
-        else this.workFor(nodeId).revoked = true;
-        return;
-      }
+      if (!grants.has(nodeId)) return;
       this.workFor(nodeId).revoked = false;
       const state = await this.stateForAttachment(nodeId);
       await this.enqueueLifecycle(state, async () => {
@@ -1234,6 +1248,22 @@ export class DocManager implements DocHooks {
     return this.runConnect(state);
   }
 
+  private async revokeMissingGrants(ids: string[]): Promise<void> {
+    if (this.checkAccess) {
+      const decision = this.checkAccess('refusal');
+      // The refusal pauses the network synchronously. A further reset
+      // while the listing is pending supersedes this per-note decision.
+      const epoch = this.networkEpoch;
+      if (await decision !== 'unchanged' || epoch !== this.networkEpoch || this.accessReady?.() === false) return;
+    }
+    if (this.disposed) return;
+    for (const id of ids) {
+      const state = this.states.get(id);
+      if (state) this.revokeState(state);
+      else this.workFor(id).revoked = true;
+    }
+  }
+
   private ensureTransport(state: ManagedDoc): void {
     this.ensureActive();
     if (this.networkPaused || state.work.retired || this.accessReady?.() === false) {
@@ -1260,10 +1290,7 @@ export class DocManager implements DocHooks {
     this.ensureTransport(state);
     if (epoch !== this.networkEpoch) throw new Error('Document transport was reset');
     if (!grants.has(state.nodeId)) {
-      if (this.checkAccess !== undefined) await this.checkAccess('refusal');
-      if (this.disposed) return;
-      this.revokeState(state);
-      return;
+      return this.revokeMissingGrants([state.nodeId]);
     }
     const synced = this.waitForSync(state);
     if (provider === null) {
@@ -1296,7 +1323,7 @@ export class DocManager implements DocHooks {
     let provider!: HocuspocusProvider;
     let exchanging = false;
     let submitted: string | undefined;
-    provider = new HocuspocusProvider({
+    provider = new DocumentProvider({
       name: state.nodeId,
       // Every provider has its own address on the shared socket: replies to a released provider
       // for this note (an update acknowledgement, the answer to its Close) must never reach its successor.
@@ -1463,9 +1490,7 @@ export class DocManager implements DocHooks {
     try {
       const grants = await this.passes.get([state.nodeId]);
       if (!grants.has(state.nodeId)) {
-        if (this.checkAccess !== undefined) await this.checkAccess('refusal');
-        if (this.disposed) return;
-        this.revokeState(state);
+        await this.revokeMissingGrants([state.nodeId]);
         return;
       }
     } catch (error) {

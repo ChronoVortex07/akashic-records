@@ -941,32 +941,148 @@ describe('SyncEngine lifecycle', () => {
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
   });
 
-  it('a kick during the startup listing keeps startup closed until the newer read succeeds', async () => {
-    const f = await makeFixture();
-    const initial = deferred<void>();
-    const fresh = deferred<void>();
-    const list = f.api.listRoots!;
-    const listing = vi.spyOn(f.api, 'listRoots')
-      .mockImplementationOnce(async () => { await initial.promise; return list(); })
-      .mockImplementationOnce(async () => { await fresh.promise; return list(); });
-    const ops = vi.spyOn(f.api, 'applyOps');
-    await f.store.mutate({ enqueueOps: [{ op_id: 'b'.repeat(32), type: 'rename', node_id: NOTE_ID,
-      name: 'Note.md', expected_revision: 1 }] });
-    const starting = f.start({ ...binding(f.server), role: 'editor' });
-    await waitFor(() => listing.mock.calls.length === 1, 'initial listing missing');
-    const kicked = runtimeOf(f.engine).checkAccess('kick');
-    const finished = Promise.allSettled([starting, kicked]);
-    initial.resolve();
-    try {
-      await waitFor(() => listing.mock.calls.length === 2, 'kick listing missing');
-      expect(ops).not.toHaveBeenCalled();
-    } finally {
-      fresh.resolve();
-    }
-    expect((await finished).map(({ status }) => status)).toEqual(['fulfilled', 'fulfilled']);
-    expect(ops).toHaveBeenCalledOnce();
-    expect(f.engine.getStatus().state).toBe('live');
-  });
+  it.each(['success', 'rejected then editor', 'rejected then absent'] as const)(
+    'a kick during the startup listing keeps startup closed until the newer read succeeds (%s)', async (outcome) => {
+      const f = await makeFixture();
+      const initial = deferred<void>();
+      const fresh = deferred<void>();
+      const list = f.api.listRoots!;
+      const listing = vi.spyOn(f.api, 'listRoots')
+        .mockImplementationOnce(async () => { await initial.promise; return list(); })
+        .mockImplementationOnce(async () => { await fresh.promise; return outcome === 'rejected then absent' ? [] : list(); });
+      const ops = vi.spyOn(f.api, 'applyOps');
+      await f.store.mutate({ enqueueOps: [{ op_id: 'b'.repeat(32), type: 'rename', node_id: NOTE_ID,
+        name: 'Note.md', expected_revision: 1 }] });
+      const starting = f.start({ ...binding(f.server), role: 'editor' });
+      await waitFor(() => listing.mock.calls.length === 1, 'initial listing missing');
+      const kicked = runtimeOf(f.engine).checkAccess('kick');
+      const finished = Promise.allSettled([starting, kicked]);
+      if (outcome === 'success') initial.resolve();
+      else initial.reject(new SyncApiError('network', 'superseded'));
+      try {
+        await waitFor(() => listing.mock.calls.length === 2, 'kick listing missing');
+        expect(ops).not.toHaveBeenCalled();
+      } finally {
+        fresh.resolve();
+      }
+      expect((await finished).map(({ status }) => status)).toEqual(['fulfilled', 'fulfilled']);
+      if (outcome === 'rejected then absent') {
+        await f.engine.accessSettled;
+        expect(await f.store.getBinding()).toBeNull();
+        expect(ops).not.toHaveBeenCalled();
+        return;
+      }
+      expect(ops).toHaveBeenCalledOnce();
+      expect(f.engine.getStatus().state).toBe('live');
+    });
+
+  it.each(['editor', 'absent'] as const)(
+    'an omitted resume grant rechecks access before revoking the note (%s)', async (role) => {
+      const clock = new FakeClock();
+      const f = await makeFixture({ clock });
+      const sibling = 'e'.repeat(32);
+      f.server.kapi.documents.set(sibling, f.server.kapi.documents.get(NOTE_ID)!);
+      await f.vault.writeText('Second.md', 'hello');
+      await f.store.mutate({ putNodes: [{ ...(await f.store.nodes())[0]!, id: sibling, path: 'Second.md', name: 'Second.md' }] });
+      const node = { ...nodeView(), text_sha256: await sha256('hello') };
+      f.api.getTree = async () => ({ seq: 0, nodes: [node, { ...node, id: sibling, name: 'Second.md' }] });
+      await f.start({ ...binding(f.server), role: 'editor' });
+      await f.engine.attach(NOTE_ID, 'live');
+      const other = await f.engine.attach(sibling, 'live');
+      const monitor = f.engine.accessMonitor!;
+      const list = f.api.listRoots!;
+      const fresh = deferred<void>();
+      const listing = vi.spyOn(f.api, 'listRoots')
+        .mockImplementationOnce(list)
+        .mockImplementationOnce(async () => { await fresh.promise; return role === 'editor' ? list() : []; });
+      const issue = f.api.issuePasses;
+      const passes = vi.spyOn(f.api, 'issuePasses').mockImplementation((ids) => issue(ids.filter((id) => id !== NOTE_ID)));
+      const ops = vi.spyOn(f.api, 'applyOps');
+      const revoked = () => f.engine.getStatus().documentFailures.some((failure) => failure.kind === 'revoked');
+      try {
+        await expect(monitor.check('kick')).resolves.toBe('unchanged');
+        await waitFor(() => listing.mock.calls.length === 2 || revoked(), 'no decision after omitted grant');
+        expect(listing).toHaveBeenCalledTimes(2);
+        expect(monitor.ready).toBe(false);
+        expect(revoked()).toBe(false);
+        expect(f.engine.awareness(sibling)).toBeNull();
+        await f.vault.createFolder('New');
+        f.vault.emit({ type: 'create', path: 'New', kind: 'folder' });
+        await routingSettled(f.engine);
+        expect(ops).not.toHaveBeenCalled();
+        expect(passes).toHaveBeenCalledOnce();
+      } finally {
+        fresh.resolve();
+      }
+      if (role === 'absent') {
+        await waitForAsync(async () => await f.store.getBinding() === null, 'loss was not confirmed');
+        await f.engine.accessSettled;
+        expect(ops).not.toHaveBeenCalled();
+        expect(passes).toHaveBeenCalledOnce();
+      } else {
+        await waitFor(revoked, 'moved note was not revoked');
+        await waitFor(() => ops.mock.calls.length === 1, 'other writes did not resume');
+        expect(monitor.ready).toBe(true);
+        expect(passes).toHaveBeenCalledOnce();
+        clock.advance(1_000);
+        await waitFor(() => f.engine.awareness(sibling) !== null, 'granted sibling did not resume');
+        other.getText('content').insert(5, ' sibling');
+        await waitFor(() => f.server.liveText(sibling) === 'hello sibling', 'granted sibling did not sync');
+        expect(passes).toHaveBeenCalledTimes(2);
+        expect(passes).toHaveBeenLastCalledWith([sibling], writeGuard);
+        expect(listing).toHaveBeenCalledTimes(2);
+        expect(f.engine.awareness(NOTE_ID)).toBeNull();
+      }
+    });
+
+  it.each(['editor', 'owner'] as const)(
+    'backs off repeated failed document handshakes until the relay responds (%s)', async (role) => {
+      const clock = new FakeClock();
+      class SilentSocket extends EventTarget {
+        readyState = WebSocket.OPEN;
+        send = vi.fn();
+        close() {}
+      }
+      let silent = false;
+      const sockets: HocuspocusProviderWebsocket[] = [];
+      const f = await makeFixture({ clock, createDocSocket: (url) => {
+        const socket = new HocuspocusProviderWebsocket({ url, maxAttempts: 1,
+          WebSocketPolyfill: silent ? SilentSocket : WebSocket });
+        sockets.push(socket);
+        return socket;
+      } });
+      await f.start({ ...binding(f.server), role });
+      await f.engine.attach(NOTE_ID, 'live');
+      const passes = vi.spyOn(f.api, 'issuePasses');
+      const listings = vi.spyOn(f.api, 'listRoots');
+      silent = true;
+      sockets[0]!.webSocket!.close();
+      const failHandshake = async (attempt: number, delay: number, recover = false) => {
+        await waitFor(() => sockets[attempt]?.configuration.providerMap.size === 1, 'no replacement provider');
+        const ws = sockets[attempt]!.webSocket!;
+        ws.dispatchEvent(new Event('open'));
+        await waitFor(() => vi.mocked(ws.send).mock.calls.length > 0, 'no handshake');
+        ws.dispatchEvent(Object.assign(new Event('close'), { code: 1006 }));
+        if (role === 'editor') expect(f.engine.accessMonitor!.ready).toBe(false);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        clock.advance(delay - 1);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(listings).toHaveBeenCalledTimes(role === 'editor' ? attempt : 0);
+        expect(passes).toHaveBeenCalledTimes(attempt);
+        expect(sockets).toHaveLength(attempt + 1);
+        silent = !recover;
+        clock.advance(1);
+      };
+      const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000];
+      for (const [i, delay] of delays.entries()) await failHandshake(i + 1, delay, i === delays.length - 1);
+      const recovered = delays.length + 1;
+      await waitFor(() => [...(sockets[recovered]?.configuration.providerMap.values() ?? [])].some((p) => p.synced),
+        'relay did not recover');
+      silent = true;
+      sockets[recovered]!.webSocket!.close();
+      await failHandshake(recovered + 1, 1_000);
+      await waitFor(() => sockets.length === recovered + 3, 'backoff did not reset after a successful handshake');
+    });
 
   it('retries a cold failed listing with the original queued work', async () => {
     const clock = new FakeClock();

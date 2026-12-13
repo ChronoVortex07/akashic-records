@@ -106,6 +106,8 @@ export interface EngineRootActions {
 }
 
 const DELETE_QUIET_WINDOW_MS = 250;
+const INITIAL_DOC_RETRY_MS = 1_000;
+const MAX_DOC_RETRY_MS = 60_000;
 
 /** Multi-root host. RootRuntime retains the mature one-root synchronization behavior. */
 export class SyncEngine {
@@ -159,6 +161,8 @@ export class SyncEngine {
   private offRevoked: (() => void) | null = null;
   private docSocket: HocuspocusProviderWebsocket | null = null;
   private docSocketUrl: string | null = null;
+  private docRetry: unknown = null;
+  private docRetryMs = INITIAL_DOC_RETRY_MS;
   private offVault: (() => void) | null = null;
   private changeTail: Promise<void> = Promise.resolve();
   private placementTail: Promise<void> = Promise.resolve();
@@ -1373,6 +1377,8 @@ export class SyncEngine {
 
   retire(): Promise<void> {
     this.lifecycle.abort(new Error('Sync engine is retired'));
+    if (this.docRetry !== null) this.clock.clearTimeout(this.docRetry);
+    this.docRetry = null;
     this.offVault?.();
     this.offVault = null;
     this.hub?.stop();
@@ -1763,6 +1769,7 @@ export class SyncEngine {
       onNoteDocument: (path, id, doc) => this.onNoteDocument?.(this.toVault(record.rootId, path), id, doc),
       registry: this.registry,
       docSocket: (url) => this.sharedDocSocket(url),
+      docRetryPending: () => this.docRetry !== null,
       deviceName: this.deviceName,
       deviceSessionId: this.deviceSessionId,
       createThumbnailRenderer: this.createThumbnailRenderer,
@@ -1940,12 +1947,30 @@ export class SyncEngine {
     const socket = this.createDocSocket(url);
     this.docSocket = socket;
     this.docSocketUrl = url;
+    // Hocuspocus emits connect on the first relay reply. A socket open or
+    // a successful HTTP listing alone says nothing about the handshake.
+    let connected = false;
+    socket.on('connect', () => {
+      if (this.docSocket !== socket) return;
+      connected = true;
+      this.docRetryMs = INITIAL_DOC_RETRY_MS;
+    });
     // Hocuspocus emits disconnect before scheduling its own reconnect. Never
     // let the old transport reattach providers or drain its outbound queue.
     socket.on('disconnect', ({ event }: { event: CloseEvent }) => {
       if (this.docSocket !== socket || this.lifecycle.signal.aborted) return;
       this.retireDocSocket();
       for (const { runtime } of this.held.values()) runtime.documentDisconnected(event.code);
+      if (event.code === 4401) return;
+      const reconnect = () => {
+        this.docRetry = null;
+        for (const { runtime } of this.held.values()) runtime.reconnectDocuments();
+      };
+      if (connected) reconnect();
+      else {
+        this.docRetry = this.clock.setTimeout(reconnect, this.docRetryMs);
+        this.docRetryMs = Math.min(MAX_DOC_RETRY_MS, this.docRetryMs * 2);
+      }
     });
     return socket;
   }

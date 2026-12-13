@@ -1,6 +1,7 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { startTestServer } from '@akashic-records/sync-server/testing';
 import { IDBFactory } from 'fake-indexeddb';
+import { createDecoder, readVarString, readVarUint } from 'lib0/decoding';
 import type { App, PluginManifest } from 'obsidian';
 import { Notice } from './stubs/obsidian';
 import * as Y from 'yjs';
@@ -3605,28 +3606,78 @@ describe('SyncEngine multi-root core', () => {
     expect(fixture.engine.status().aggregate.state).toBe('error');
   });
 
+  it('a root kick on a connecting socket cannot release retired frames through the owner handshake', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const server = await startTestServer();
+    const listing = deferred<RootInfo[]>();
+    const opened = deferred<HeldSocket>();
+    const frames: { address: string; type: number }[] = [];
+    class HeldSocket extends WebSocket {
+      private held = true;
+      constructor(url: string) {
+        super(url);
+        this.addEventListener('open', (event) => {
+          event.stopImmediatePropagation();
+          opened.resolve(this);
+        }, { once: true });
+      }
+      override get readyState() { return this.held ? WebSocket.CONNECTING : super.readyState; }
+      release() {
+        this.held = false;
+        this.dispatchEvent(new Event('open'));
+      }
+      override send(data: Parameters<WebSocket['send']>[0]): void {
+        if (data instanceof Uint8Array && data.length > 1) {
+          const decoder = createDecoder(data);
+          frames.push({ address: readVarString(decoder), type: readVarUint(decoder) });
+        }
+        super.send(data);
+      }
+    }
+    try {
+      const { a, shared, owner } = await attachTwoRoots(f, server);
+      vi.stubGlobal('WebSocket', HeldSocket);
+      const resuming = f.engine.onResume();
+      const physical = await opened.promise;
+      const socket = f.docSockets[1]!;
+      const sessions = socket.configuration.providerMap;
+      await waitFor(() => sessions.size === 2, 'both providers should share the opening socket');
+      const retired = [...sessions.values()].find((p) => p.configuration.name === NOTE_A)!;
+      const kept = [...sessions.values()].find((p) => p.configuration.name === NOTE_B)!;
+      shared.getText('content').insert(5, ' private');
+      owner.getText('content').insert(5, ' queued');
+      await waitFor(() => retired.document.getText('content').toString() === 'alpha private',
+        'durable edit did not reach the connecting provider');
+      await waitFor(() => kept.document.getText('content').toString() === 'bravo queued',
+        'owner edit did not reach the connecting provider');
+      expect(await a.store.noteUploads()).toHaveLength(1);
+      expect(physical.readyState).toBe(WebSocket.CONNECTING);
+      const list = vi.fn(() => listing.promise);
+      f.api.listRoots = list;
+      f.feedSockets.at(-1)!.message({ type: 'revoked', root_id: ROOT_A });
+      await waitFor(() => list.mock.calls.length > 0, 'no listing after kick');
+      expect(sessions.has(retired.effectiveName)).toBe(false);
+      physical.release();
+      await waitFor(() => kept.synced, 'owner handshake did not complete');
+      await resuming;
+      await waitFor(() => server.liveText(NOTE_B) === 'bravo queued', 'owner session lost its pending edit');
+      expect(frames.some(({ address }) => address === kept.effectiveName)).toBe(true);
+      expect(frames.filter(({ address }) => address === retired.effectiveName)).toEqual([]);
+      expect(a.accessMonitor!.ready).toBe(false);
+      expect(f.docSockets).toHaveLength(2);
+    } finally {
+      listing.resolve(f.visibleRoots.filter((root) => root.id !== ROOT_A));
+      await f.engine.stop();
+      await server.stop();
+    }
+  });
+
   it("a single root kick keeps the unrelated connected owner's session usable", async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const server = await startTestServer();
     const listing = deferred<RootInfo[]>();
     try {
-      for (const [id, value] of [[NOTE_A, 'alpha'], [NOTE_B, 'bravo']] as const) {
-        const doc = new Y.Doc();
-        doc.getText('content').insert(0, value);
-        server.kapi.documents.set(id, Y.encodeStateAsUpdate(doc));
-        doc.destroy();
-      }
-      f.api.capabilities = async () => ({ ...capabilities(), sync: { url: server.url } });
-      f.api.issuePasses = async (ids) => ({ passes: ids.map((id) => {
-        const now = Math.floor(Date.now() / 1000);
-        return { node_id: id, mode: 'edit' as const, expires_in: 300, pass: server.keys.mintPass({
-          sub: USER_ID, sid: SESSION_ID, doc: id, mode: 'edit', iat: now, exp: now + 300 }) };
-      }) });
-      await f.engine.startAll();
-      const a = f.engine.runtime(ROOT_A)!;
-      const b = f.engine.runtime(ROOT_B)!;
-      const shared = await a.attach(NOTE_A, 'live');
-      const owner = await b.attach(NOTE_B, 'live');
+      const { b, shared, owner } = await attachTwoRoots(f, server);
       const awareness = b.awareness(NOTE_B);
       f.api.listRoots = () => listing.promise;
       f.feedSockets[0]!.message({ type: 'revoked', root_id: ROOT_A });
@@ -4458,6 +4509,27 @@ async function twoRootFixture(options: { roleA?: RootRecord['role'] } = {}) {
   return { ...base, idb, registry, vault, api, nodes,
     get visibleRoots() { return visibleRoots; },
     set visibleRoots(value) { visibleRoots = value; } };
+}
+
+async function attachTwoRoots(f: Awaited<ReturnType<typeof twoRootFixture>>, server: Awaited<ReturnType<typeof startTestServer>>) {
+  for (const [id, value] of [[NOTE_A, 'alpha'], [NOTE_B, 'bravo']] as const) {
+    const doc = new Y.Doc();
+    doc.getText('content').insert(0, value);
+    server.kapi.documents.set(id, Y.encodeStateAsUpdate(doc));
+    doc.destroy();
+  }
+  f.api.capabilities = async () => ({ ...capabilities(), sync: { url: server.url } });
+  f.api.issuePasses = async (ids) => ({ passes: ids.map((id) => {
+    const now = Math.floor(Date.now() / 1000);
+    return { node_id: id, mode: 'edit' as const, expires_in: 300, pass: server.keys.mintPass({
+      sub: USER_ID, sid: SESSION_ID, doc: id, mode: 'edit', iat: now, exp: now + 300 }) };
+  }) });
+  await f.engine.startAll();
+  const a = f.engine.runtime(ROOT_A)!;
+  const b = f.engine.runtime(ROOT_B)!;
+  const shared = await a.attach(NOTE_A, 'live');
+  const owner = await b.attach(NOTE_B, 'live');
+  return { a, b, shared, owner };
 }
 
 function apiFixture(nodes: Map<string, NodeView[]>): SyncEngineApi {

@@ -112,6 +112,7 @@ export interface RootRuntimeDeps {
   storageReader: StorageReader;
   registry: Registry;
   docSocket: (url: string) => HocuspocusProviderWebsocket;
+  docRetryPending: () => boolean;
   deviceName: string;
   deviceSessionId: string;
   openNotes?: OpenNotesSource;
@@ -171,6 +172,7 @@ export class RootRuntime {
   private readonly storageReader: StorageReader;
   private readonly registry: Registry;
   private readonly docSocket: (url: string) => HocuspocusProviderWebsocket;
+  private readonly docRetryPending: () => boolean;
   private readonly openNotes?: OpenNotesSource;
   private readonly createDocSocket: NonNullable<RootRuntimeDeps['createDocSocket']>;
   private readonly now: () => number;
@@ -263,6 +265,7 @@ export class RootRuntime {
     this.storageReader = deps.storageReader;
     this.registry = deps.registry;
     this.docSocket = deps.docSocket;
+    this.docRetryPending = deps.docRetryPending;
     this.deviceName = deps.deviceName;
     this.deviceSessionId = deps.deviceSessionId;
     this.openNotes = deps.openNotes;
@@ -379,21 +382,27 @@ export class RootRuntime {
     if (code === 4401) {
       this.feed?.stop();
       this.feedStatus('signed-out');
-      return;
     }
-    if (this.status.state === 'signed-out') return;
-    if (this.accessMonitor) {
+  }
+
+  reconnectDocuments(): void {
+    if (this.status.state === 'signed-out' || this.lifecycleSignal?.aborted) return;
+    if (this.accessMonitor && !this.accessMonitor.ready) {
       void this.accessMonitor.confirmWrites().catch(() => undefined);
     } else this.restartDocuments();
   }
 
-  private restartDocuments(): void {
+  private restartDocuments(retryRevoked = true): void {
     const docs = this.docs;
     if (!docs) return;
     const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
-    this.reconnectingDocs = docs.resume(live);
-    void this.reconnectingDocs.catch(() => {
-      if (this.docs !== docs || !this.acceptingWork || this.accessMonitor?.ready === false) return;
+    const restarting = docs.resume(live, retryRevoked);
+    this.reconnectingDocs = restarting;
+    void restarting.catch(() => {
+      // A physical disconnect already owns the retry, including for owners
+      // without an access monitor. Never schedule a second pass batch for it.
+      if (this.reconnectingDocs !== restarting || this.docRetryPending()
+        || this.docs !== docs || !this.acceptingWork || this.accessMonitor?.ready === false) return;
       this.scheduleAccessRetry();
     });
   }
@@ -412,7 +421,7 @@ export class RootRuntime {
       if (!this.feed) void this.onResume().catch(() => undefined);
       else if (this.accessMonitor && !this.accessMonitor.ready) {
         void this.accessMonitor.confirmWrites().catch(() => undefined);
-      } else this.restartDocuments();
+      } else this.restartDocuments(false);
     }, this.accessRetryMs);
     this.accessRetryMs = Math.min(MAX_STORAGE_RETRY_MS, this.accessRetryMs * 2);
   }
@@ -1173,7 +1182,11 @@ export class RootRuntime {
       // A kick can supersede the initial read. Join its queued listing before
       // creating any producers, without reviving requests from the old epoch.
       while (monitor && !monitor.ready && generation === this.generation) {
-        await this.startupStep(monitor.check('reconnect'));
+        await this.startupStep(monitor.check('reconnect').catch((error: unknown) => {
+          // Only a current failure sets listingFailed. A superseded read
+          // leaves the gate closed so the loop joins the queued decision.
+          if (listingFailed || generation !== this.generation) throw error;
+        }));
       }
       if (generation !== this.generation) return { committed, connected: false };
       roleGate.restoring = roleGate.role() === 'viewer';
@@ -1490,7 +1503,11 @@ export class RootRuntime {
       this.lifecycleSignal?.throwIfAborted();
       const docs = new DocManager({
         onNoteDocument: this.onNoteDocument,
-        ...checkAccess,
+        ...(monitor && { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => {
+          if (reason === 'refusal') retryPass = true;
+          return monitor.check(reason);
+        } }),
+        accessReady: () => !this.docRetryPending() && (!monitor || monitor.ready),
         roleGate,
         api: { issuePasses: (ids) => produce((...guard) => this.api.issuePasses(ids, ...guard), 'pass') },
         store: this.store,
