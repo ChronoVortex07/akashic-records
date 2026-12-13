@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FeedEvent, NodeView, OpResult, TreeOp, TreeSnapshot } from '../src/sync/contract';
 import type { FileHooks } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
+import { RoleGate } from '../src/sync/roleGate';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync, type DocHooks, type TreeApi } from '../src/sync/tree';
 import { deferred } from './helpers';
@@ -1264,6 +1265,68 @@ describe('TreeSync remote reconciliation', () => {
     expect(await store.nodes()).toEqual([]);
     expect(await store.deferred()).toEqual([]);
   });
+
+  it.each(['feed', 'relist', 'interrupted child commit'])(
+    'protects a replacement at a cleared child path across shared folder replay (%s)', async (route) => {
+      const folder = localNode({ id: FOLDER_ID, kind: 'folder', name: 'Folder', path: 'Folder' });
+      const child = localNode({ parentId: FOLDER_ID, path: 'Folder/Note.md' });
+      const store = await makeStore();
+      await store.mutate({ putNodes: [folder, child] });
+      const adapter = new MemoryVault({ [child.path]: 'tracked' });
+      const roleGate = new RoleGate({ adapter, store, clock: { now: () => 0 }, notice: vi.fn(),
+        tree: { trackedNodes: () => new Map([[folder.id, folder], [child.id, child]]), restore: vi.fn() } });
+      await roleGate.initialize({ serviceUrl: 'https://example.test', vaultId: VAULT_ID, userId: CHILD_ID,
+        vaultName: 'Shared', boundAt: 0, role: 'editor' });
+      const docs = new RecordingDocs();
+      const openTree = () => new TreeSync({ store, adapter, roleGate, docs, files: new RecordingFiles(),
+        api: { getTree: async () => ({ seq: 2, nodes: [] }), applyOps: vi.fn() },
+        vaultId: VAULT_ID, deviceName: 'Phone', maxFileBytes: () => 268_435_456 });
+      const event: FeedEvent = { seq: 2, kind: 'node.removed', node_id: FOLDER_ID, node: null };
+      const first = openTree();
+      if (route === 'feed') {
+        // A failure before the first attempt leaves the original child retryable.
+        vi.spyOn(adapter, 'pathExists').mockRejectedValueOnce(new Error('lookup unavailable'));
+        await expect(first.applyRemotePage([event], false, 2)).rejects.toThrow('lookup unavailable');
+        expect((await store.nodes()).find((node) => node.id === child.id)).toEqual(child);
+      }
+      const interrupted = route === 'interrupted child commit';
+      const list = adapter.listPath.bind(adapter);
+      const mutate = store.mutate.bind(store);
+      const failure = interrupted
+        ? vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
+          if (mutation.deleteNodeIds?.includes(child.id)) throw new Error('commit unavailable');
+          await mutate(mutation);
+        })
+        : vi.spyOn(adapter, 'listPath').mockImplementation(async (path) => {
+          if (path === folder.path) throw new Error('listing unavailable');
+          return list(path);
+        });
+      await expect(route === 'relist' ? first.relist() : first.applyRemotePage([event], false, 2))
+        .rejects.toThrow(interrupted ? 'commit unavailable' : 'listing unavailable');
+      first.dispose();
+      failure.mockRestore();
+      expect(await adapter.pathExists(child.path)).toBe(false);
+      if (!interrupted) expect.soft(await store.nodes()).toEqual([folder]);
+      if (route !== 'relist') expect(await store.deferred()).toMatchObject([{ event }]);
+      await adapter.writeText(child.path, 'private replacement');
+      const restarted = openTree();
+      if (route === 'relist') await restarted.relist();
+      else if (interrupted) await expect.soft(restarted.applyRemotePage([], false, 2)).rejects.toThrow('Unverified');
+      else await restarted.applyRemotePage([], false, 2);
+      expect(adapter.calls.filter((c) => c.method === 'removePermanent' && c.path === child.path)).toHaveLength(1);
+      expect(await adapter.readText(child.path)).toBe('private replacement');
+      if (interrupted) {
+        expect(await store.deferred()).toMatchObject([{ event }]);
+        await adapter.rename(child.path, 'Private.md');
+        await restarted.applyRemotePage([], false, 2);
+        expect(await adapter.readText('Private.md')).toBe('private replacement');
+      }
+      expect(docs.removed.filter((id) => id === child.id)).toHaveLength(1);
+      expect(await store.nodes()).toEqual([]);
+      expect(await store.deferred()).toEqual([]);
+      restarted.dispose();
+      roleGate.dispose();
+    });
 
   it('keeps a rejected removal hook durable and completes it on retry', async () => {
     const store = await makeStore();

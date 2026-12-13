@@ -1075,9 +1075,12 @@ export class SyncEngine {
     const sealTop = async () => {
       if (sealed) return;
       this.checkActive();
-      (saved.sealed ??= []).push(rootId);
-      await this.registry.putCleanup(saved, undefined, rootId);
+      const cancel = await this.registry.putCleanup({ ...saved, sealed: [...saved.sealed ?? [], rootId] }, undefined, rootId);
       sealed = true;
+      if (cancel) return async () => {
+        await cancel();
+        sealed = false;
+      };
     };
     // Skip cleared children if they return, without relaxing live root or move protections.
     const skipped = [...vacated];

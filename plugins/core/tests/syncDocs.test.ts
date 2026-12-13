@@ -1914,6 +1914,22 @@ describe('DocManager', () => {
     expect(manager.ydoc(NOTE_ID)).toBeNull();
   });
 
+  it('distinguishes an uninitialized live claim from a local edit cleared back to empty', async () => {
+    const server = await serverWith([]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
+    vi.mocked(api.issuePasses).mockResolvedValue({ passes: [] });
+    const doc = await manager.attach(NOTE_ID, 'live');
+    expect(manager.ownerTrashText().has(NOTE_ID)).toBe(false);
+    const text = doc.getText('content');
+    text.insert(0, 'edit');
+    text.delete(0, text.length);
+    await vi.waitFor(async () => expect(await store.updates(NOTE_ID)).toHaveLength(2));
+    expect(manager.ownerTrashText().get(NOTE_ID)).toBe('');
+  });
+
   it('treats a node omitted from issuePasses after restart as revoked', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();
@@ -1925,6 +1941,7 @@ describe('DocManager', () => {
 
     const document = await manager.attach(NOTE_ID, 'live');
     expect(document.getText('content').toString()).toBe('hello');
+    expect(manager.ownerTrashText().get(NOTE_ID)).toBe('hello');
     expect(manager.getNoteState(NOTE_ID)?.kind).toBe('revoked');
     expect(sockets).toHaveLength(0);
     expect(api.issuePasses).toHaveBeenCalledOnce();

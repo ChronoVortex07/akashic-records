@@ -88,6 +88,8 @@ interface ManagedDoc {
   remoteRemoval?: true;
   work: NoteWork;
   document: Y.Doc;
+  /** A live claim can outlast a refused pass without ever receiving note content. */
+  initialized: boolean;
   networkDocument: Y.Doc;
   diskDocument: Y.Doc;
   handoverBaseline: Uint8Array | undefined;
@@ -353,7 +355,7 @@ export class DocManager implements DocHooks {
 
   private ownerText(id: string): string | undefined {
     const state = this.states.get(id);
-    if (state && (state.work.live?.attached || state.pendingUpdates.some((update) => update.uploadId !== undefined))) {
+    if (state?.initialized && (state.work.live?.attached || state.pendingUpdates.some((update) => update.uploadId !== undefined))) {
       return state.document.getText(TEXT_KEY).toJSON();
     }
     return this.notes.get(id)?.disk?.text;
@@ -1167,6 +1169,7 @@ export class DocManager implements DocHooks {
       nodeId,
       work: this.workFor(nodeId),
       document,
+      initialized: storedUpdates.length > 0,
       networkDocument,
       diskDocument,
       handoverBaseline: node?.handoverBaseline,
@@ -1197,6 +1200,7 @@ export class DocManager implements DocHooks {
       syncWaiters: new Set(),
       settledWaiters: new Set(),
       onDocumentUpdate: (update, origin) => {
+        state.initialized = true;
         if (origin === REMOTE_RELAY) return;
         this.retainUpdate(state, update, 'local');
       },
@@ -1401,7 +1405,11 @@ export class DocManager implements DocHooks {
         return grant.pass;
       },
       onSynced: () => {
-        if (state.provider === provider) this.resolveSyncWaiters(state);
+        if (state.provider !== provider) return;
+        // An empty server document can sync without an update. Otherwise wait
+        // for persistence to expose the network update to the editor.
+        if (!state.pendingUpdates.length) state.initialized = true;
+        this.resolveSyncWaiters(state);
       },
       onAuthenticationFailed: ({ reason }) => {
         if (state.provider !== provider) return;

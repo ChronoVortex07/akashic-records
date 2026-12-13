@@ -132,10 +132,13 @@ export function accountScopeKey(scope: AccountScope): string {
   return encodeURIComponent(JSON.stringify([serviceIdentity(scope.serviceUrl), scope.userId]));
 }
 
+/** Only the successful claimant can cancel, and only before calling the deletion adapter. */
+export type CancelUnusedSeal = () => Promise<void>;
+
 export interface Registry {
   pendingCleanups(): Promise<CleanupIntent[]>;
   /** Progress is idempotent. Move reservations and top removals each have a single claimant. */
-  putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void>;
+  putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void | CancelUnusedSeal>;
   completeCleanup(id: string): Promise<void>;
   claimCleanupNotice(id: string): Promise<boolean>;
   /** The host supplies the physical creation time for every ownership check. */
@@ -235,7 +238,7 @@ class IndexedDbRegistry implements Registry {
     return cleanupRecords(await this.readMeta(CLEANUPS));
   }
 
-  async putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void> {
+  async putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void | CancelUnusedSeal> {
     cleanupRecords([intent], true);
     await this.changeCleanup(intent.id, (previous) => {
       if (claimRootId && (!previous || previous.moves.some((m) => m.rootId === claimRootId))) {
@@ -255,12 +258,26 @@ class IndexedDbRegistry implements Registry {
         if (!saved) moves.set(move.rootId, move);
       }
       const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
-      for (const field of ['sealed', 'swept', 'retained'] as const) {
+      // Only a fresh claim can add a seal. A stale progress write may have
+      // observed a claim that was cancelled before the deletion attempt.
+      if (sealRootId) next.sealed = [...previous.sealed ?? [], sealRootId];
+      for (const field of ['swept', 'retained'] as const) {
         if (intent[field]) next[field] = [...new Set([...(previous[field] ?? []), ...intent[field]])];
       }
       cleanupRecords([next], true);
       return next;
     });
+    if (!sealRootId) return;
+    const id = intent.id;
+    let used = false;
+    return async () => {
+      if (used) return;
+      used = true;
+      await this.changeCleanup(id, (row) => {
+        if (!row?.sealed?.includes(sealRootId) || row.swept?.includes(sealRootId) || row.cleared.includes(sealRootId)) return row;
+        return { ...row, sealed: row.sealed.filter((root) => root !== sealRootId) };
+      });
+    };
   }
 
   async completeCleanup(id: string): Promise<void> {

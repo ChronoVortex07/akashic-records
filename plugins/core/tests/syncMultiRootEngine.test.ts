@@ -462,11 +462,12 @@ describe('SyncEngine multi-root core', () => {
     await f.vault.trash('A/Keep');
     const save = f.registry.putCleanup.bind(f.registry);
     const to = 'Shared with me/Me · Keep';
-    vi.spyOn(f.registry, 'putCleanup').mockImplementation(async (intent, claim) => {
-      await save(intent, claim);
-      if (intent.moves.some((m) => m.to === to)) {
+    vi.spyOn(f.registry, 'putCleanup').mockImplementation(async (...args) => {
+      const cancel = await save(...args);
+      if (args[0].moves.some((m) => m.to === to)) {
         await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
       }
+      return cancel;
     });
     const { protectedPaths: paths } = await f.sweepChildAndRelocate();
     expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe('A/Keep');
@@ -1869,6 +1870,27 @@ describe('SyncEngine multi-root core', () => {
       } finally { await f.engine.stop(); await server.stop(); }
     });
 
+  it.each(['individual', 'whole root'])('owner trash keeps an uncached note when the live grant is omitted (%s)', async (scope) => {
+    const f = await twoRootFixture();
+    f.api.issuePasses = vi.fn(async () => ({ passes: [] }));
+    await f.engine.startAll();
+    const a = f.engine.runtime(ROOT_A)!;
+    const live = await a.attach(NOTE_A, 'live');
+    expect(f.api.issuePasses).toHaveBeenCalledWith([NOTE_A]);
+    expect(live.getText('content').toString()).toBe('');
+    expect(await a.store.updates(NOTE_A)).toEqual([]);
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+    const trashed = captureTrash(f.vault);
+    if (scope === 'individual') {
+      await parentTree(f.engine).applyRemote([{ seq: 1, kind: 'node.removed', node_id: NOTE_A, node: null }]);
+    } else {
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+      await f.engine.stopRoot(ROOT_A, 'removed');
+    }
+    expect(trashed).toEqual(['alpha']);
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+  });
+
   it.each(['individual', 'whole root'])('owner trash keeps an acknowledged live edit before disk save (%s)', async (scope) => {
     const f = await twoRootFixture();
     const server = await startTestServer();
@@ -2145,33 +2167,48 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
-  it('Stop retries an unindexed file-root placeholder without sealing its placement', async () => {
-    const f = await twoRootFixture({ roleA: 'editor' });
-    const record = (await f.registry.roots()).find(({ rootId }) => rootId === ROOT_A)!;
-    const path = 'cold.bin';
-    await f.registry.putRoot({ ...record, kind: 'file', name: path, path });
-    const store = await openLocalStore('store-a', f.idb);
-    const digest = await hash('remote');
-    await store.mutate({ deleteNodeIds: [NOTE_A], putNodes: [{
-      ...localNode(FILE_A, path, 'file', digest, 6), contentVersionId: VERSION_A, contentSize: 6, contentSeq: 1,
-    }] });
-    await store.putFileState({ nodeId: FILE_A, status: 'placeholder', placeholderPath: path, versionId: VERSION_A,
-      size: 6, sha256: digest, mtime: 0, pinned: false });
-    store.close();
-    f.vault.addHiddenFile(path, '');
-    await f.engine.stopRoot(ROOT_A, 'stop');
-    const intents = await f.registry.pendingCleanups();
-    expect(intents).toHaveLength(1);
-    expect(intents[0]!.sealed ?? []).toEqual([]);
-    expect(await f.vault.pathExists(path)).toBe(true);
-    expect(f.vault.calls.some((c) => c.method === 'deleteFile' || c.method === 'removePermanent')).toBe(false);
-    f.vault.indexHiddenFile(path);
-    await f.engine.resumeCleanups();
-    expect(f.vault.calls.filter((c) => c.method === 'deleteFile')).toEqual([{ method: 'deleteFile', path }]);
-    expect(await f.vault.pathExists(path)).toBe(false);
-    expect(await f.registry.stopped(ROOT_A)).toBe(true);
-    expect(await f.registry.pendingCleanups()).toEqual([]);
-  });
+  it.each(['unindexed', 'second stat unavailable', 'stat unavailable during seal'])(
+    'Stop retries a file-root placeholder without sealing its placement (%s)', async (failure) => {
+      const f = await twoRootFixture({ roleA: 'editor' });
+      const record = (await f.registry.roots()).find(({ rootId }) => rootId === ROOT_A)!;
+      const path = 'cold.bin';
+      await f.registry.putRoot({ ...record, kind: 'file', name: path, path });
+      const store = await openLocalStore('store-a', f.idb);
+      const digest = await hash('remote');
+      await store.mutate({ deleteNodeIds: [NOTE_A], putNodes: [{
+        ...localNode(FILE_A, path, 'file', digest, 6), contentVersionId: VERSION_A, contentSize: 6, contentSeq: 1,
+      }] });
+      await store.putFileState({ nodeId: FILE_A, status: 'placeholder', placeholderPath: path, versionId: VERSION_A,
+        size: 6, sha256: digest, mtime: 0, pinned: false });
+      store.close();
+      f.vault.addHiddenFile(path, '');
+      if (failure !== 'unindexed') {
+        f.vault.indexHiddenFile(path);
+        const stat = f.vault.stat.bind(f.vault);
+        let reads = 0;
+        let failed = false;
+        vi.spyOn(f.vault, 'stat').mockImplementation(async (at, physical) => {
+          if (at === path && physical && !failed && (failure === 'second stat unavailable'
+            ? ++reads === 2 : (await f.registry.pendingCleanups())[0]?.sealed?.includes(ROOT_A))) {
+            failed = true;
+            return null;
+          }
+          return stat(at, physical);
+        });
+      }
+      await f.engine.stopRoot(ROOT_A, 'stop');
+      const intents = await f.registry.pendingCleanups();
+      expect(intents).toHaveLength(1);
+      expect(intents[0]!.sealed ?? []).toEqual([]);
+      expect(await f.vault.pathExists(path)).toBe(true);
+      expect(f.vault.calls.some((c) => c.method === 'deleteFile' || c.method === 'removePermanent')).toBe(false);
+      if (failure === 'unindexed') f.vault.indexHiddenFile(path);
+      await f.engine.resumeCleanups();
+      expect(f.vault.calls.filter((c) => c.method === 'deleteFile')).toEqual([{ method: 'deleteFile', path }]);
+      expect(await f.vault.pathExists(path)).toBe(false);
+      expect(await f.registry.stopped(ROOT_A)).toBe(true);
+      expect(await f.registry.pendingCleanups()).toEqual([]);
+    });
 
   it.each(['owner', 'editor'] as const)('whole-root removal retires only proven empty placeholders with deleteFile (%s)', async (role) => {
     const f = await twoRootFixture({ roleA: role });

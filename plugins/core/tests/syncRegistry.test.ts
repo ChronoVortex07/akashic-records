@@ -228,6 +228,25 @@ describe('sync registry', () => {
     reopened.close();
   });
 
+  it('a cancelled pre-delete seal stays cancelled across stale progress and cannot release a later claim', async () => {
+    const idb = new IDBFactory();
+    const a = await openRegistry(INSTALL_ID, idb, scope);
+    const b = await openRegistry(INSTALL_ID, idb, scope);
+    await a.putCleanup(intent);
+    const sealed = { ...intent, sealed: [ROOT_ID] };
+    const cancel = await a.putCleanup(sealed, undefined, ROOT_ID);
+    const [stale] = await b.pendingCleanups();
+    expect(cancel).toBeTypeOf('function');
+    if (!cancel) throw new Error('Missing seal cancellation');
+    await cancel();
+    await b.putCleanup(stale!);
+    expect((await b.pendingCleanups())[0]?.sealed ?? []).toEqual([]);
+    await b.putCleanup(sealed, undefined, ROOT_ID);
+    await cancel();
+    expect((await a.pendingCleanups())[0]?.sealed).toEqual([ROOT_ID]);
+    a.close(); b.close();
+  });
+
   it('progress preserves the original cleanup snapshot, notice decision and durable checkpoints', async () => {
     const idb = new IDBFactory();
     const a = await openRegistry(INSTALL_ID, idb, scope);

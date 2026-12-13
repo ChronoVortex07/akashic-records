@@ -60,6 +60,21 @@ describe('access cleanup', () => {
     expect(await vault.pathExists(path)).toBe(true);
   });
 
+  it('leaves a placeholder retryable when only the second physical stat throws', async () => {
+    const path = 'top.bin';
+    const vault = new MemoryVault({ [path]: '' });
+    const stat = vault.stat.bind(vault);
+    vi.spyOn(vault, 'stat').mockImplementationOnce(stat).mockRejectedValueOnce(new Error('stat unavailable'));
+    const sealTop = vi.fn();
+    const sweep = { ...input(vault, { ...lost, kind: 'file', path }), placeholders: new Set([path]), sealTop };
+    await expect(sweepPlacement(sweep)).rejects.toThrow('stat unavailable');
+    expect(sealTop).not.toHaveBeenCalled();
+    expect(await vault.pathExists(path)).toBe(true);
+    expect(await sweepPlacement(sweep)).toMatchObject({ gone: true });
+    expect(sealTop).toHaveBeenCalledOnce();
+    expect(vault.calls.filter((c) => c.method === 'deleteFile')).toEqual([{ method: 'deleteFile', path }]);
+  });
+
   it('never permanently deletes owner bytes that reach a placeholder during the seal', async () => {
     const path = 'top.bin';
     const vault = new MemoryVault({ [path]: '' });

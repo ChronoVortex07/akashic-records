@@ -317,9 +317,8 @@ describe('plugin account wiring', () => {
         used_bytes: 42, quota_bytes: 10 * 1024 ** 3, max_file_bytes: 1000, piece_bytes: 4, mobile_download_bytes: 20,
       });
       fire('online');
-      await flush();
+      await vi.waitFor(() => expect(storage).toHaveBeenCalledTimes(2));
       expect(section.textContent).toBe('Storage 42 B of 10 GB');
-      expect(storage).toHaveBeenCalledTimes(2);
     } finally { await panel.onClose(); plugin.onunload(); }
   });
 

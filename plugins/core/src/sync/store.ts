@@ -52,6 +52,8 @@ export function isSharedBinding(binding: Binding): boolean {
 }
 
 export interface LocalNode {
+  /** A shared child deletion may have reached disk before its tracking row was retired. */
+  removalAttempted?: true;
   /** A local create can leave the tree queue before its file manager has started. */
   admission?: Admission;
   mount?: NodeView['mount'];
@@ -1219,6 +1221,7 @@ function isBinding(value: unknown): value is Binding {
 
 function isLocalNode(value: unknown): value is LocalNode {
   return isObject(value) &&
+    (value.removalAttempted === undefined || value.removalAttempted === true) &&
     (value.admission === undefined || isAdmission(value.admission)) &&
     (value.mountSourcePath === undefined || typeof value.mountSourcePath === 'string') &&
     (value.mountRetainedNodeIds === undefined || Array.isArray(value.mountRetainedNodeIds) &&

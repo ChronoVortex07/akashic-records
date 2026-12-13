@@ -5,7 +5,7 @@ import type { ByteBudget } from './byteBudget';
 import type { PluginDeleteReceipts } from './changeRouter';
 import { sha256Bytes } from './hash';
 import { isAlwaysLocal } from './paths';
-import type { CleanupReason, Registry, RootRecord } from './registry';
+import type { CancelUnusedSeal, CleanupReason, Registry, RootRecord } from './registry';
 import type { LocalNode } from './store';
 
 // Resolve the whole missing component, regardless of which kick or account row arrived first.
@@ -41,7 +41,7 @@ export interface SweepInput {
   signal?: AbortSignal;
   /** A successful claim is good for this call only. On restart only absence can be checked. */
   sealed?: boolean;
-  sealTop?: () => Promise<void>;
+  sealTop?: () => Promise<void | CancelUnusedSeal>;
   placeholders?: ReadonlySet<string>;
   ownerTrash?: {
     pending: ReadonlyMap<string, LocalNode>;
@@ -124,10 +124,12 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     const trash = kind === 'file' && input.ownerTrash;
     const placeholder = kind === 'file' && input.placeholders?.has(path);
     let emptyPlaceholder = false;
+    const verified = async () => await stillOwned() && (!emptyPlaceholder || (await adapter.stat(path, true))?.size === 0);
+    const loadedFile = () => check() && adapter.loadedKind(path) === 'file';
     if (trash || placeholder) {
       if (await exactKind(adapter, path) !== 'file') return;
       const initialRevision = adapter.fileRevision(path);
-      if (initialRevision === null || !check() || adapter.loadedKind(path) !== 'file') { deferred = true; return; }
+      if (initialRevision === null || !loadedFile()) { deferred = true; return; }
       if (placeholder) {
         const stat = await adapter.stat(path, true);
         if (!stat || !Number.isSafeInteger(stat.size) || stat.size < 0) { deferred = true; return; }
@@ -136,26 +138,32 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
       const pending = trash && trash.pending.get(path);
       const prepared = pending ? await trash.prepare(pending, path, initialRevision, stillOwned) : initialRevision;
       if (prepared === null) { deferred = true; return; }
-      // processText invalidates the original proof. Check the verified revision
-      // on both sides of the irreversible top seal, including on restricted sweeps.
+      // processText invalidates the original proof. Finish physical verification
+      // against the prepared revision before claiming the top.
       revision = prepared;
-      if (await exactKind(adapter, path) !== 'file' || !await stillOwned() || adapter.loadedKind(path) !== 'file') {
+      if (await exactKind(adapter, path) !== 'file' || !await verified() || !loadedFile()) {
         deferred = true;
         return;
       }
     }
+    input.signal?.throwIfAborted();
     if (path === top) {
-      await input.sealTop?.();
-      if (!await stillOwned()) {
-        if (trash) deferred = true;
-        return;
+      const cancel = await input.sealTop?.();
+      let ready = false;
+      try {
+        // A save can reach disk during the journal write, before its vault
+        // event. A veto here is still provably before any removal attempt.
+        if (!await verified() || (trash || placeholder) && !loadedFile()) {
+          deferred = true;
+          return;
+        }
+        input.signal?.throwIfAborted();
+        ready = true;
+      } finally {
+        if (!ready) await cancel?.();
       }
     }
     if (emptyPlaceholder || trash) {
-      // An external save can reach disk during verification or sealing, before its vault event.
-      if (emptyPlaceholder && (await adapter.stat(path, true))?.size !== 0) { deferred = true; return; }
-      if (!check() || adapter.loadedKind(path) !== 'file') { deferred = true; return; }
-      input.signal?.throwIfAborted();
       await receipts.perform(path, () => emptyPlaceholder ? adapter.deleteFile(path) : adapter.trash(path), true);
     } else await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
   };
