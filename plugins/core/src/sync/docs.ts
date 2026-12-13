@@ -608,9 +608,15 @@ export class DocManager implements DocHooks {
     }
   }
 
-  private async reconcileStartup(): Promise<void> {
+  /** The read-only pass skipped the normal inventory for these writable admissions. */
+  async resumeAdmitted(ids: ReadonlySet<string>): Promise<void> {
+    await this.reconcileStartup(ids);
+    void this.retryPendingNotes().catch(() => undefined);
+  }
+
+  private async reconcileStartup(ids?: ReadonlySet<string>): Promise<void> {
     if (this.roleGate?.restoring) return;
-    const nodes = ownedTreeNodes(await this.store.nodes()).filter((node) => node.kind === 'note');
+    const nodes = ownedTreeNodes(await this.store.nodes()).filter((node) => node.kind === 'note' && (!ids || ids.has(node.id)));
     const uploads = new Map((await this.store.noteUploads()).map(({ nodeId, uploadId }) => [nodeId, uploadId]));
     const incoming = new Set((await this.store.pendingHooks())
       .filter((hook) => hook.kind === 'noteChangedRemotely').map((hook) => hook.nodeId));

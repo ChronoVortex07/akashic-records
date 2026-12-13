@@ -1,5 +1,6 @@
 import { validateName } from '@akashic-records/sync-shared';
 
+import { exactKind } from './accessCleanup';
 import type {
   LocalChange,
   LocalDirectoryListing,
@@ -56,6 +57,10 @@ export class PlacedRootAdapter implements VaultAdapter {
 
   async listPath(path: string): Promise<LocalDirectoryListing> {
     return this.readPlacement(() => this.listPathNow(path), () => true);
+  }
+
+  exactKind(path: string): Promise<LocalEntry['kind'] | null> {
+    return this.readPlacement(() => exactKind(this.adapter, this.requiredVaultPath(path, true)), () => true);
   }
 
   private async listPathNow(path: string): Promise<LocalDirectoryListing> {

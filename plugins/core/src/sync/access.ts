@@ -90,12 +90,15 @@ export class AccessMonitor {
     const root = roots.find((entry) => entry.id === binding.vaultId);
     if (root === undefined) return this.lose();
     if (root.role === binding.role) return 'unchanged';
+    binding.roleEpoch = (binding.roleEpoch ?? 0) + 1;
     if (root.role === 'viewer') {
       binding.accessReset = true;
       delete binding.upgradeReset;
+      delete binding.upgradeEpoch;
     } else if (binding.role === 'viewer') {
       // An unfinished downgrade still owns its discard count and notice claim.
       binding.upgradeReset = true;
+      binding.upgradeEpoch = binding.roleEpoch;
     }
     this.deps.roleGate.setRole(root.role);
     // Block old producers before persistence yields, including work on other nodes.

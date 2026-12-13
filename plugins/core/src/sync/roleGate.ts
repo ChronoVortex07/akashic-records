@@ -74,6 +74,8 @@ export class RoleGate {
   private disposed = false;
   private frozen = false;
   restoring = false;
+  /** Writable admissions held aside during the read-only retry of an interrupted upgrade. */
+  retainedNodeIds: ReadonlySet<string> = new Set();
   private readonly duringRestore: LocalChange[] = [];
   private lastNoticeAt: number | null = null;
 
@@ -291,7 +293,7 @@ export class RoleGate {
   private async visibleKind(path: string): Promise<'file' | 'folder' | null> {
     // The physical listing also sees hidden entries outside the loaded vault index.
     if (await this.adapter.stat(path) === null) return null;
-    return exactKind(this.adapter, path);
+    return this.adapter.exactKind?.(path) ?? exactKind(this.adapter, path);
   }
 
   /** Only remove visible, owned entries. The adapter rechecks placement and emptiness at deletion. */
@@ -318,7 +320,8 @@ export class RoleGate {
   private async removeEntries(entries: { path: string; kind: 'file' | 'folder' }[]): Promise<void> {
     if (!entries.length) return;
     const [local, nodes] = await Promise.all([this.deps.store.unsyncable(), this.deps.store.nodes()]);
-    const protectedPaths = [...local.filter((row) => row.reason === 'preserved-local'), ...nodes.filter((node) => node.mount)];
+    const protectedPaths = [...local.filter((row) => row.reason === 'preserved-local' ||
+      this.restoring && this.retainedNodeIds.has(row.nodeId)), ...nodes.filter((node) => node.mount)];
     for (const { path, kind } of entries) {
       const type = classify(path, kind, this.adapter.configDir);
       if (!path || this.frozen || type === 'excluded' || type === 'not-synced' || this.isRescuePath(path)

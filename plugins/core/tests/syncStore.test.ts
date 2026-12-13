@@ -80,6 +80,46 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it('keeps the writable admission epoch across reopen, retry and reset, until a new downgrade', async () => {
+    const idb = new IDBFactory();
+    const store = await openLocalStore('epochs', idb);
+    const upgrade: Binding = { ...binding, role: 'editor', roleEpoch: 4, upgradeReset: true, upgradeEpoch: 4 };
+    const editor = { role: 'editor', epoch: 4 } as const;
+    await store.setBinding(upgrade);
+    const viewerId = newId();
+    store.setAdmission({ role: 'viewer', epoch: 3 });
+    await store.mutate({ enqueueOps: [{ ...op, node_id: viewerId, op_id: newId() }],
+      putPendingHooks: [{ kind: 'upload', nodeId: viewerId }] });
+    await store.appendUpdate(viewerId, new Uint8Array([1]), newId());
+    await store.appendUpdate(node.id, new Uint8Array([1]), newId());
+    await store.putTransfer({ ...transfer, nodeId: viewerId });
+    store.setAdmission(editor);
+    await store.mutate({ enqueueOps: [op], putPendingHooks: [{ kind: 'upload', nodeId: node.id }],
+      appendUpdates: [{ nodeId: node.id, update: new Uint8Array([2]), uploadId: newId() }] });
+    await store.putTransfer(transfer);
+    store.close();
+
+    const reopened = await openLocalStore('epochs', idb);
+    const queued = await reopened.queued();
+    expect(queued.map((row) => row.admission)).toEqual([{ role: 'viewer', epoch: 3 }, editor]);
+    reopened.setAdmission({ role: 'manager', epoch: 5 });
+    const retry = { ...queued[1]!, retryCount: 1, op_id: newId() };
+    await reopened.mutate({ dequeueOpIds: [op.op_id], enqueueOps: [retry] });
+    await reopened.resetRefusedWork({ ...upgrade, role: 'manager', roleEpoch: 5 });
+    expect(await reopened.queued()).toEqual([{ ...retry, admission: editor }]);
+    expect(await reopened.pendingHooks()).toEqual([{ kind: 'upload', nodeId: node.id, admission: editor }]);
+    expect(await reopened.transfers()).toEqual([{ ...transfer, admission: editor }]);
+    expect(await reopened.noteUploads()).toMatchObject([{ nodeId: node.id, admission: editor }]);
+    expect(await reopened.updates(node.id)).toEqual([new Uint8Array([2])]);
+    expect(await reopened.updates(viewerId)).toEqual([]);
+    await reopened.resetRefusedWork({ ...binding, role: 'viewer', roleEpoch: 6, accessReset: true });
+    expect(await reopened.queued()).toEqual([]);
+    expect(await reopened.transfers()).toEqual([]);
+    expect(await reopened.noteUploads()).toEqual([]);
+    expect(await reopened.updates(node.id)).toEqual([]);
+    reopened.close();
+  });
+
   it('loads a legacy binding as owned and preserves optional shared-vault fields', async () => {
     const store = await openLocalStore('sharing-binding-fields', new IDBFactory());
 

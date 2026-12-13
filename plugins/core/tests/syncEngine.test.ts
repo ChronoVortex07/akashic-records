@@ -1599,6 +1599,157 @@ describe('SyncEngine lifecycle', () => {
     expect(f.engine.isReadOnly('Note.md')).toBe(false);
   });
 
+  it.each([false, true])('keeps a writable admission epoch deletion after relist (parent deleted: %s)', async (parent) => {
+    const folder = { ...fileNodeView(), name: 'Folder', kind: 'folder' as const };
+    const f = await makeFixture({
+      getTree: async () => ({ seq: 1, nodes: parent ? [folder, { ...nodeView(), parent_id: FILE_ID }] : [nodeView()] }),
+      applyOps: async (_server, _root, ops) => ({
+        results: ops.map(({ op_id }) => ({ op_id, status: 'ok' as const, node: null })),
+      }),
+    });
+    const apply = vi.spyOn(f.api, 'applyOps');
+    await f.vault.deleteFile('Note.md');
+    const nodeId = parent ? FILE_ID : NOTE_ID;
+    const path = parent ? 'Folder' : 'Note.md';
+    if (parent) await f.store.mutate({ putNodes: [
+      { ...(await f.store.nodes())[0]!, parentId: FILE_ID, path: 'Folder/Note.md' },
+      { id: FILE_ID, name: path, path, kind: 'folder', parentId: null, revision: 1, syncedSha256: null, size: 0, mtime: 1 },
+    ] });
+    f.store.setAdmission({ epoch: 2, role: 'editor' });
+    await f.store.mutate({ enqueueOps: [{ op_id: '7'.repeat(32), type: 'delete', node_id: nodeId,
+      expected_revision: 1, originPath: path }] });
+    await f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, upgradeReset: true });
+    expect(apply).toHaveBeenCalledExactlyOnceWith(VAULT_ID, [
+      { op_id: '7'.repeat(32), type: 'delete', node_id: nodeId, expected_revision: 1 },
+    ]);
+    expect(await f.vault.pathExists(path)).toBe(false);
+    expect(await f.store.nodes()).toEqual([]);
+  });
+
+  it('resumes an editor note and keeps a blocked attachment from the writable admission epoch', async () => {
+    const f = await makeFixture({ storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: 2,
+      piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 }) });
+    const text = 'hello editor';
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, f.server.kapi.documents.get(NOTE_ID)!);
+    doc.getText('content').insert(5, ' editor');
+    await f.vault.writeText('Note.md', text);
+    await f.vault.writeBinary('large.bin', new Uint8Array([1, 2, 3]));
+    await f.vault.writeBinary('viewer.bin', new Uint8Array([9]));
+    f.store.setAdmission({ epoch: 2, role: 'editor' });
+    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(doc), '7'.repeat(32));
+    doc.destroy();
+    await f.store.mutate({ putUnsyncable: [{ path: 'large.bin', reason: 'too-large', nodeId: FILE_ID, kind: 'file' }] });
+    await f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, upgradeReset: true });
+    await runtimeOf(f.engine).attachmentsReady();
+    await waitFor(() => (f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)) === text, 'note did not upload');
+    expect(await f.vault.readText('Note.md')).toBe(text);
+    expect(f.vault.binary('large.bin')).toEqual(new Uint8Array([1, 2, 3]));
+    expect(await f.vault.pathExists('viewer.bin')).toBe(false);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it.each(['queued', 'acknowledged', 'modified', 'transfer', 'admitted'] as const)(
+    'uploads an editor attachment admitted during a failed second upgrade save after restart (%s)', async (stage) => {
+      vi.stubGlobal('window', { setTimeout, clearTimeout });
+      const previous = { seq: 1, version_id: '6'.repeat(32), sha256: await sha256('old'), size: 3 };
+      let remote: NodeView | undefined = stage === 'modified'
+        ? { ...fileNodeView(), name: 'editor.bin', content: previous } : undefined;
+      let restarted = false;
+      const bytes = new TextEncoder().encode('editor bytes');
+      const content = { seq: 2, version_id: THUMBNAIL_VERSION, sha256: await sha256('editor bytes'), size: bytes.length };
+      const f = await makeFixture({
+        getTree: async () => ({ seq: 1, nodes: [nodeView(), ...(remote ? [remote] : [])] }),
+        applyOps: async (_server, _root, ops) => {
+          if (!restarted && stage === 'queued') throw new SyncApiError('network', 'offline');
+          return { results: ops.map((op) => {
+            remote = { ...fileNodeView(), id: op.node_id, name: op.name! };
+            return { op_id: op.op_id, status: 'ok' as const, node: remote };
+          }) };
+        },
+        startUpload: vi.fn(async () => ({ status: 'open' as const, upload_id: FILE_ID,
+          piece_bytes: 4_194_304, missing: [0], result: null })),
+      });
+      f.api.downloadRange = vi.fn(async () => new TextEncoder().encode('old'));
+      f.api.commitUpload = vi.fn(async () => ({
+        node: { ...remote!, content }, version_id: content.version_id, replaced: null,
+      }));
+      await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+      await runtimeOf(f.engine).attachmentsReady();
+      const save = f.store.setBinding.bind(f.store);
+      const relist = vi.spyOn(f.api, 'getTree');
+      const apply = vi.spyOn(f.api, 'applyOps');
+      const entered = deferred<void>(), release = deferred<void>();
+      const intentId = '7'.repeat(32);
+      const admitted = deferred<void>();
+      const writes = vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+        if (next?.role === 'editor' && relist.mock.calls.length) {
+          if (next.upgradeReset) {
+            await f.vault.writeBinary('viewer.bin', new Uint8Array([9]));
+            await routingSettled(f.engine);
+          } else {
+            entered.resolve();
+            await release.promise;
+            throw new Error('binding unavailable');
+          }
+        }
+        await save(next);
+      });
+      f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+      await f.engine.accessMonitor!.check('kick');
+      try {
+        await entered.promise;
+        expect(f.engine.isReadOnly('Note.md')).toBe(false);
+        expect(await f.vault.pathExists('viewer.bin')).toBe(false);
+        if (stage === 'admitted') {
+          const tree = (runtimeOf(f.engine) as unknown as { tree: TreeSync }).tree;
+          const onLocalChange = tree.onLocalChange.bind(tree);
+          const treeDisposed = vi.spyOn(tree, 'dispose');
+          vi.spyOn(tree, 'onLocalChange').mockImplementationOnce(async (change) => {
+            // The gate has admitted the editor change, but the tree has not persisted it yet.
+            admitted.resolve();
+            await waitFor(() => treeDisposed.mock.calls.length > 0, 'save failure did not stop tree');
+            await onLocalChange(change);
+          });
+        }
+        await f.vault.writeBinary('editor.bin', bytes);
+        if (stage === 'admitted') await admitted.promise;
+        else {
+          await routingSettled(f.engine);
+          expect(await f.store.queued()).toHaveLength(stage === 'queued' ? 1 : 0);
+          if (stage !== 'modified') expect(apply.mock.calls[0]?.[1]).toMatchObject([{ type: 'create', name: 'editor.bin' }]);
+          if (stage === 'transfer') await f.store.putTransfer({ nodeId: remote!.id, sha256: content.sha256,
+            size: bytes.length, queuedAt: 1, baseVersionId: null, uploadId: null, intentId });
+          expect(f.api.startUpload).not.toHaveBeenCalled();
+        }
+      } finally { release.resolve(); }
+      await expect(f.engine.accessSettled).rejects.toThrow('binding unavailable');
+      writes.mockRestore();
+      const reopened = await f.reopenStore();
+      const interrupted = (await reopened.getBinding())!;
+      expect(interrupted).toMatchObject({ role: 'editor', roleEpoch: 1, upgradeEpoch: 1, upgradeReset: true });
+      const queued = await reopened.queued();
+      reopened.close();
+      restarted = true;
+      await f.start(interrupted);
+      await runtimeOf(f.engine).attachmentsReady();
+      expect(f.vault.binary('editor.bin')).toEqual(bytes);
+      expect(await f.vault.pathExists('viewer.bin')).toBe(false);
+      expect(f.api.putPiece).toHaveBeenCalledWith(FILE_ID, 0, bytes, content.sha256);
+      expect(f.api.commitUpload).toHaveBeenCalledWith(FILE_ID);
+      if (stage === 'modified') expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
+        expect.objectContaining({ base_version_id: previous.version_id }));
+      if (stage === 'transfer') expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
+        expect.objectContaining({ intent_id: intentId }));
+      expect((await f.store.getBinding())?.upgradeReset).toBeUndefined();
+      expect(await f.store.queued()).toEqual([]);
+      if (stage === 'queued') {
+        expect(queued).toMatchObject([{ admission: { epoch: 1, role: 'editor' } }]);
+        expect(apply.mock.calls[1]?.[1]).toEqual(apply.mock.calls[0]?.[1]);
+      }
+      for (const [, ops] of apply.mock.calls) expect(ops[0]).not.toHaveProperty('admission');
+    });
+
   // Final review C3: startup took the editor role before reconciling viewer-era disk changes.
   it('an upgrade while stopped discards viewer-era note and attachment edits before going writable', async () => {
     const data = new TextEncoder().encode('shared file');

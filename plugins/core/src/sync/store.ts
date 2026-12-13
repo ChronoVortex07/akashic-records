@@ -11,6 +11,11 @@ import {
 import { ID_PATTERN } from '@akashic-records/sync-shared';
 import type { RootKind } from './rootsContract';
 
+export interface Admission {
+  readonly epoch: number;
+  readonly role: VaultRole;
+}
+
 export interface Binding {
   serviceUrl: string;
   vaultId: string;
@@ -18,6 +23,10 @@ export interface Binding {
   userId: string;
   boundAt: number;
   role?: VaultRole;
+  /** Local to this binding. Legacy bindings start in epoch zero. */
+  roleEpoch?: number;
+  /** First writable epoch after the last observed viewer role, until reconciliation commits. */
+  upgradeEpoch?: number;
   ownerName?: string;
   /** Resume server reconciliation before admitting any work after an interrupted access transition. */
   accessReset?: boolean;
@@ -43,6 +52,8 @@ export function isSharedBinding(binding: Binding): boolean {
 }
 
 export interface LocalNode {
+  /** A local create can leave the tree queue before its file manager has started. */
+  admission?: Admission;
   mount?: NodeView['mount'];
   /** Source of the captured adoption records; never a boundary for new content. */
   mountSourcePath?: string;
@@ -107,6 +118,7 @@ export interface PendingOperationCollision {
 }
 
 export type QueuedOp = TreeOp & {
+  admission?: Admission;
   retryCount?: number;
   originPath?: string;
   bindingConflict?: BindingConflictRetry;
@@ -120,6 +132,7 @@ export interface DeferredRemote {
 }
 
 export interface UnsyncableRecord {
+  admission?: Admission;
   placeholderArtifact?: boolean;
   path: string;
   reason: string;
@@ -128,6 +141,7 @@ export interface UnsyncableRecord {
 }
 
 export interface PendingHook {
+  admission?: Admission;
   kind: 'noteCreatedLocally' | 'noteChangedRemotely' | 'noteRemoved' | 'upload' |
     'fileCreatedLocally' | 'fileContentChanged' | 'fileRemoved';
   nodeId: string;
@@ -157,6 +171,7 @@ export interface ContentThumbnailRecord {
 }
 
 export interface Transfer {
+  admission?: Admission;
   intentId?: string;
   acknowledgedSeq?: number;
   quotaBlocked?: true;
@@ -169,6 +184,7 @@ export interface Transfer {
 }
 
 export interface NoteUpload {
+  admission?: Admission;
   nodeId: string;
   uploadId: string;
 }
@@ -184,6 +200,7 @@ export type BindingJournalStage =
 
 /** Durable binding work sufficient to resume even when a fresh plan classifies the path differently. */
 export interface BindingJournalEntry {
+  admission?: Admission;
   id: string;
   vaultId: string;
   action: BindingJournalAction;
@@ -209,6 +226,8 @@ export interface BindingJournalEntry {
 }
 
 export interface TreeMutation {
+  /** A disk edit admitted before the attachment manager can queue its transfer. */
+  admitFile?: string;
   putNodes?: readonly LocalNode[];
   /** Commit ingestion, its disk baseline and any local upload generation together. */
   appendUpdates?: ReadonlyArray<{ nodeId: string; update: Uint8Array; uploadId?: string }>;
@@ -249,6 +268,7 @@ export class LocalStoreError extends Error {
 }
 
 export interface LocalStore {
+  setAdmission(admission: Admission): void;
   exportSubtree(topNodeId: string, kind: RootKind): Promise<SubtreeExport>;
   importSubtree(data: SubtreeExport): Promise<void>;
   adoptionSource(): Promise<SubtreeIdentity | null>;
@@ -286,7 +306,7 @@ export interface LocalStore {
   updates(nodeId: string): Promise<Uint8Array[]>;
   compact(nodeId: string, state: Uint8Array): Promise<void>;
   deleteDoc(nodeId: string): Promise<void>;
-  resetRefusedWork(binding: Binding): Promise<void>;
+  resetRefusedWork(binding: Binding): Promise<ReadonlySet<string>>;
   clear(): Promise<void>;
 }
 
@@ -331,9 +351,11 @@ const HOOK_ID = 'hook_id';
 interface MetaRecord {
   key: string;
   value: unknown;
+  admission?: Admission;
 }
 
 interface QueueRecord {
+  admission?: Admission;
   sequence?: number;
   op_id: string;
   op: TreeOp;
@@ -347,6 +369,7 @@ interface QueueRecord {
 type DeferredRecord = DeferredRemote;
 
 interface UpdateRecord {
+  admission?: Admission;
   sequence?: number;
   node_id: string;
   update: Uint8Array;
@@ -366,6 +389,17 @@ export async function openLocalStore(name: string, idb: IDBFactory): Promise<Loc
 
 class IndexedDbLocalStore implements LocalStore {
   constructor(private readonly database: IDBDatabase) {}
+
+  private admission?: Admission;
+
+  /** RootRuntime switches writers only after draining the preceding role. */
+  setAdmission(admission: Admission): void {
+    this.admission = admission;
+  }
+
+  private stamp<T extends { admission?: Admission }>(row: T): T {
+    return row.admission || !this.admission ? row : { ...row, admission: this.admission };
+  }
 
   async exportSubtree(topNodeId: string, kind: RootKind): Promise<SubtreeExport> {
     const nodes = await this.nodes();
@@ -430,7 +464,7 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   async importSubtree(data: SubtreeExport): Promise<void> {
-    const uploads = data.noteUploads.map(({ nodeId, uploadId }) => noteUploadRecord(nodeId, uploadId));
+    const uploads = data.noteUploads.map(({ nodeId, uploadId, admission }) => noteUploadRecord(nodeId, uploadId, admission));
     // This destination has never run. The copying journal remains authoritative
     // across every await, including an interrupted clear or metadata write.
     await this.clear();
@@ -562,6 +596,10 @@ class IndexedDbLocalStore implements LocalStore {
         throw invalidStoredValue('operation queue');
       }
       const queued: QueuedOp = operation.value;
+      if (record.admission !== undefined) {
+        if (!isAdmission(record.admission)) throw invalidStoredValue('operation queue');
+        queued.admission = record.admission;
+      }
       if (record.retry_count !== undefined) queued.retryCount = record.retry_count;
       if (record.origin_path !== undefined) queued.originPath = record.origin_path;
       if (record.binding_conflict !== undefined) queued.bindingConflict = record.binding_conflict;
@@ -601,7 +639,7 @@ class IndexedDbLocalStore implements LocalStore {
     if (!Array.isArray(stored) || !stored.every(isPendingHook)) {
       throw invalidStoredValue('pending document hooks');
     }
-    return stored.map(({ kind, nodeId }) => ({ kind, nodeId }));
+    return stored.map(({ kind, nodeId, admission }) => ({ kind, nodeId, ...(admission && { admission }) }));
   }
 
   async bindingJournal(): Promise<BindingJournalEntry[]> {
@@ -661,7 +699,7 @@ class IndexedDbLocalStore implements LocalStore {
 
   async putTransfer(transfer: Transfer): Promise<void> {
     const transaction = this.database.transaction(TRANSFERS, 'readwrite');
-    transaction.objectStore(TRANSFERS).put(transfer);
+    transaction.objectStore(TRANSFERS).put(this.stamp(transfer));
     await transactionDone(transaction);
   }
 
@@ -699,7 +737,7 @@ class IndexedDbLocalStore implements LocalStore {
       throw new LocalStoreError('invalid_argument', 'Local sync cursor must be a non-negative safe integer');
     }
     const appends = (mutation.appendUpdates ?? []).map(({ nodeId, update, uploadId }) =>
-      prepareAppend(nodeId, update, uploadId));
+      prepareAppend(nodeId, update, uploadId, this.admission));
     await this.write(
       [META, NODES, QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES],
       (transaction) => this.queueMutation(transaction, mutation, appends),
@@ -716,11 +754,23 @@ class IndexedDbLocalStore implements LocalStore {
 
     for (const node of mutation.putNodes ?? []) nodes.put(node);
     for (const append of appends) queueAppend(transaction, append);
+    const admission = this.admission;
+    if (mutation.admitFile && admission) {
+      const request = nodes.get(mutation.admitFile);
+      request.onsuccess = () => {
+        const current: unknown = request.result;
+        if (isLocalNode(current) && current.kind === 'file') nodes.put({ ...current, admission });
+      };
+    }
+    const admitted = mutation.enqueueOps && new Map(mutation.enqueueOps.map((op) => [op.node_id, op.admission ?? admission]));
     for (const node of mutation.putTreeNodes ?? []) {
       const currentRequest = nodes.get(node.id);
       currentRequest.onsuccess = () => {
         const current: unknown = currentRequest.result;
         const next = treeOwnedNode(node);
+        const previous = isLocalNode(current) ? current : undefined;
+        const stamp = admitted?.get(node.id) ?? previous?.admission;
+        if (stamp) next.admission = stamp;
         if (isObject(current) && current.diskBaseline instanceof Uint8Array) {
           next.diskBaseline = current.diskBaseline;
         }
@@ -731,7 +781,7 @@ class IndexedDbLocalStore implements LocalStore {
         if (isObject(current) && Array.isArray(current.fileBehind)) {
           next.fileBehind = current.fileBehind as string[];
         }
-        nodes.put(withNewestFileContent(next, isLocalNode(current) ? current : undefined));
+        nodes.put(withNewestFileContent(next, previous));
       };
     }
     for (const { nodeId, file, ...receipt } of mutation.putNoteReceipts ?? []) {
@@ -761,8 +811,9 @@ class IndexedDbLocalStore implements LocalStore {
     for (const id of mutation.deleteNodeIds ?? []) nodes.delete(id);
     for (const opId of mutation.dequeueOpIds ?? []) deleteQueued(queue, opId);
     for (const operation of mutation.enqueueOps ?? []) {
-      const { retryCount, originPath, bindingConflict, pendingNameTaken, pendingCollision, ...op } = operation;
+      const { admission, retryCount, originPath, bindingConflict, pendingNameTaken, pendingCollision, ...op } = this.stamp(operation);
       const record: QueueRecord = { op_id: op.op_id, op };
+      if (admission) record.admission = admission;
       if (retryCount !== undefined) record.retry_count = retryCount;
       if (originPath !== undefined) record.origin_path = originPath;
       if (bindingConflict !== undefined) record.binding_conflict = bindingConflict;
@@ -772,11 +823,13 @@ class IndexedDbLocalStore implements LocalStore {
     }
     for (const record of mutation.putDeferred ?? []) deferred.put(record);
     for (const key of mutation.deleteDeferredKeys ?? []) deferred.delete(key);
-    for (const record of mutation.putUnsyncable ?? []) unsyncable.put(record);
+    for (const record of mutation.putUnsyncable ?? []) {
+      unsyncable.put(record.reason === 'preserved-local' ? record : this.stamp(record));
+    }
     for (const path of mutation.deleteUnsyncablePaths ?? []) unsyncable.delete(path);
-    for (const hook of mutation.putPendingHooks ?? []) pendingHooks.add(hook satisfies PendingHookRecord);
+    for (const hook of mutation.putPendingHooks ?? []) pendingHooks.add(this.stamp(hook));
     for (const hook of mutation.deletePendingHooks ?? []) deletePendingHook(pendingHooks, hook);
-    for (const entry of mutation.putBindingJournal ?? []) bindingJournal.put(entry);
+    for (const entry of mutation.putBindingJournal ?? []) bindingJournal.put(this.stamp(entry));
     for (const id of mutation.deleteBindingJournalIds ?? []) bindingJournal.delete(id);
     if (mutation.cursor !== undefined) {
       transaction.objectStore(META).put({
@@ -787,7 +840,7 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   async appendUpdate(nodeId: string, update: Uint8Array, uploadId?: string): Promise<void> {
-    const append = prepareAppend(nodeId, update, uploadId);
+    const append = prepareAppend(nodeId, update, uploadId, this.admission);
     const stores = append.upload === undefined ? [UPDATES] : [UPDATES, META];
     await this.write(stores, (transaction) => queueAppend(transaction, append));
   }
@@ -814,8 +867,10 @@ class IndexedDbLocalStore implements LocalStore {
       if (!isObject(row) || typeof row.key !== 'string') throw invalidStoredValue('metadata');
       if (!row.key.startsWith(NOTE_UPLOAD_PREFIX)) continue;
       const nodeId = row.key.slice(NOTE_UPLOAD_PREFIX.length);
-      if (!isId(nodeId) || !isId(row.value)) throw invalidStoredValue('note uploads');
-      uploads.push({ nodeId, uploadId: row.value });
+      if (!isId(nodeId) || !isId(row.value) || row.admission !== undefined && !isAdmission(row.admission)) {
+        throw invalidStoredValue('note uploads');
+      }
+      uploads.push({ nodeId, uploadId: row.value, ...(row.admission && { admission: row.admission }) });
     }
     return uploads;
   }
@@ -857,31 +912,74 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
-  /** Keep placement identities and mount fences until the server tree has been reconciled. */
-  async resetRefusedWork(binding: Binding): Promise<void> {
+  /** A new downgrade refuses all outstanding work. Retrying an upgrade must also
+   * protect writes admitted after its viewer drain, even across another role change. */
+  async resetRefusedWork(binding: Binding): Promise<ReadonlySet<string>> {
     if (!binding.accessReset && !binding.upgradeReset && binding.role !== 'viewer') throw invalidStoredValue('access reset');
-    const [nodes, local, uploads] = await Promise.all([this.nodes(), this.unsyncable(), this.noteUploads()]);
-    const transaction = this.clearWork();
+    const [nodes, local, uploads, queue, hooks, transfers, journals] = await Promise.all([
+      this.nodes(), this.unsyncable(), this.noteUploads(), this.queued(), this.pendingHooks(),
+      this.transfers(), this.bindingJournal(),
+    ]);
+    const writable = ({ admission }: { admission?: Admission }) => binding.upgradeReset === true && binding.role !== 'viewer'
+      && binding.upgradeEpoch !== undefined && admission !== undefined && admission.role !== 'viewer'
+      && admission.epoch >= binding.upgradeEpoch && admission.epoch <= (binding.roleEpoch ?? 0);
+    const retained = new Set(nodes.filter(writable).map(({ id }) => id));
+    const enqueueOps = queue.filter(writable);
+    const putPendingHooks = hooks.filter(writable);
+    const putBindingJournal = journals.filter(writable);
+    const keepTransfers = transfers.filter(writable);
+    for (const row of local) if (writable(row)) retained.add(row.nodeId);
+    for (const op of enqueueOps) retained.add(op.node_id);
+    for (const row of [...putPendingHooks, ...keepTransfers, ...uploads.filter(writable)]) retained.add(row.nodeId);
+    for (const row of putBindingJournal) {
+      if (row.nodeId) retained.add(row.nodeId);
+      if (row.conflictNodeId) retained.add(row.conflictNodeId);
+    }
+    // Retain the shared baseline for each surviving edit. A single note can
+    // have multiple local appends, so check each stamped update independently.
+    const keepState = (row: UpdateRecord | FileState) => {
+      if ('nodeId' in row) return retained.has(row.nodeId);
+      return retained.has(row.node_id) && (!row.admission || writable(row));
+    };
+    const transaction = this.clearWork(retained.size ? keepState : undefined);
     const meta = transaction.objectStore(META);
-    for (const { nodeId } of uploads) meta.delete(NOTE_UPLOAD_PREFIX + nodeId);
+    this.queueMutation(transaction, { enqueueOps, putPendingHooks, putBindingJournal }, []);
+    for (const transfer of keepTransfers) transaction.objectStore(TRANSFERS).put(transfer);
+    for (const upload of uploads) if (!writable(upload)) meta.delete(NOTE_UPLOAD_PREFIX + upload.nodeId);
     for (const node of nodes) {
+      if (retained.has(node.id)) continue;
+      delete node.admission;
       delete node.diskBaseline;
       delete node.handoverBaseline;
       delete node.fileBehind;
       delete node.noteUploadsTracked;
       transaction.objectStore(NODES).put(node);
     }
-    for (const row of local) if (row.reason === 'preserved-local') transaction.objectStore(UNSYNCABLE).put(row);
+    for (const row of local) {
+      if (row.reason === 'preserved-local' || retained.has(row.nodeId)) transaction.objectStore(UNSYNCABLE).put(row);
+    }
     meta.put({ key: 'relistRequired', value: true });
     await transactionDone(transaction);
+    return retained;
   }
 
-  private clearWork(): IDBTransaction {
+  private clearWork(keepState?: (row: UpdateRecord | FileState) => boolean): IDBTransaction {
     const work = [QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES,
       FILE_STATES, CONTENT_THUMBNAILS, TRANSFERS];
     if (this.database.objectStoreNames.contains(THUMBNAILS)) work.push(THUMBNAILS);
     const transaction = this.database.transaction([META, NODES, ...work], 'readwrite');
-    for (const name of work) transaction.objectStore(name).clear();
+    for (const name of work) {
+      const store = transaction.objectStore(name);
+      if (keepState && (name === UPDATES || name === FILE_STATES)) {
+        const request = store.openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return;
+          if (!keepState(cursor.value as UpdateRecord | FileState)) cursor.delete();
+          cursor.continue();
+        };
+      } else store.clear();
+    }
     return transaction;
   }
 
@@ -1031,18 +1129,18 @@ function isId(value: unknown): value is string {
   return typeof value === 'string' && ID_PATTERN.test(value);
 }
 
-function noteUploadRecord(nodeId: string, uploadId: string): MetaRecord {
+function noteUploadRecord(nodeId: string, uploadId: string, admission?: Admission): MetaRecord {
   if (!isId(nodeId) || !isId(uploadId)) {
     throw new LocalStoreError('invalid_argument', 'Invalid note or upload id');
   }
-  return { key: NOTE_UPLOAD_PREFIX + nodeId, value: uploadId };
+  return { key: NOTE_UPLOAD_PREFIX + nodeId, value: uploadId, ...(admission && { admission }) };
 }
 
-function prepareAppend(nodeId: string, update: Uint8Array, uploadId?: string): PreparedAppend {
+function prepareAppend(nodeId: string, update: Uint8Array, uploadId?: string, admission?: Admission): PreparedAppend {
   let upload: MetaRecord | undefined;
-  if (uploadId !== undefined) upload = noteUploadRecord(nodeId, uploadId);
+  if (uploadId !== undefined) upload = noteUploadRecord(nodeId, uploadId, admission);
   else if (!isId(nodeId)) throw new LocalStoreError('invalid_argument', 'Invalid note id');
-  return { record: { node_id: nodeId, update: update.slice() }, upload };
+  return { record: { node_id: nodeId, update: update.slice(), ...(upload && admission && { admission }) }, upload };
 }
 
 function queueAppend(transaction: IDBTransaction, { record, upload }: PreparedAppend): void {
@@ -1059,6 +1157,11 @@ function treeOwnedNode(node: LocalNode): LocalNode {
   return next;
 }
 
+function isAdmission(value: unknown): value is Admission {
+  return isObject(value) && isCursor(value.epoch) &&
+    (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer');
+}
+
 function isBinding(value: unknown): value is Binding {
   return isObject(value) &&
     typeof value.serviceUrl === 'string' &&
@@ -1066,6 +1169,9 @@ function isBinding(value: unknown): value is Binding {
     typeof value.vaultName === 'string' &&
     typeof value.userId === 'string' &&
     typeof value.boundAt === 'number' && Number.isFinite(value.boundAt) &&
+    (value.roleEpoch === undefined || isCursor(value.roleEpoch)) &&
+    (value.upgradeEpoch === undefined || isCursor(value.upgradeEpoch) && isCursor(value.roleEpoch)
+      && value.upgradeEpoch > 0 && value.upgradeEpoch <= value.roleEpoch) &&
     (value.role === undefined || value.role === 'owner' || value.role === 'manager' ||
       value.role === 'editor' || value.role === 'viewer') &&
     (value.ownerName === undefined || typeof value.ownerName === 'string') &&
@@ -1084,6 +1190,7 @@ function isBinding(value: unknown): value is Binding {
 
 function isLocalNode(value: unknown): value is LocalNode {
   return isObject(value) &&
+    (value.admission === undefined || isAdmission(value.admission)) &&
     (value.mountSourcePath === undefined || typeof value.mountSourcePath === 'string') &&
     (value.mountRetainedNodeIds === undefined || Array.isArray(value.mountRetainedNodeIds) &&
       value.mountRetainedNodeIds.every((id) => typeof id === 'string' && ID_PATTERN.test(id))) &&
@@ -1122,7 +1229,8 @@ function isLocalIncoming(value: unknown): value is LocalIncoming {
 }
 
 function isUpdateRecord(value: unknown): value is UpdateRecord {
-  return isObject(value) && typeof value.node_id === 'string' && value.update instanceof Uint8Array;
+  return isObject(value) && typeof value.node_id === 'string' && value.update instanceof Uint8Array
+    && (value.admission === undefined || isAdmission(value.admission));
 }
 
 function isDeferredRecord(value: unknown): value is DeferredRecord {
@@ -1140,6 +1248,7 @@ function storedNodeWire(value: unknown): unknown {
 
 function isUnsyncableRecord(value: unknown): value is UnsyncableRecord {
   return isObject(value) &&
+    (value.admission === undefined || isAdmission(value.admission)) &&
     typeof value.path === 'string' &&
     typeof value.reason === 'string' &&
     typeof value.nodeId === 'string' &&
@@ -1148,6 +1257,7 @@ function isUnsyncableRecord(value: unknown): value is UnsyncableRecord {
 
 function isPendingHook(value: unknown): value is PendingHookRecord {
   return isObject(value) &&
+    (value.admission === undefined || isAdmission(value.admission)) &&
     (value.kind === 'noteCreatedLocally' ||
       value.kind === 'noteChangedRemotely' ||
       value.kind === 'noteRemoved' ||
@@ -1189,6 +1299,7 @@ function contentThumbnailKey(nodeId: string, sha256: string): string {
 
 function isTransfer(value: unknown): value is Transfer {
   return isObject(value) &&
+    (value.admission === undefined || isAdmission(value.admission)) &&
     (value.quotaBlocked === undefined || value.quotaBlocked === true) &&
     (value.intentId === undefined || typeof value.intentId === 'string' && /^[0-9a-f]{32}$/.test(value.intentId)) &&
     (value.acknowledgedSeq === undefined || isContentSeq(value.acknowledgedSeq)) &&
@@ -1241,6 +1352,7 @@ function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
   if (!isObject(value)) return false;
   const node = value.node === undefined ? null : parseNodeView(storedNodeWire(value.node));
   return typeof value.id === 'string' &&
+    (value.admission === undefined || isAdmission(value.admission)) &&
     typeof value.vaultId === 'string' &&
     (value.action === 'folder' || value.action === 'server' ||
       value.action === 'local' || value.action === 'differ' || value.action === 'remote') &&

@@ -492,6 +492,16 @@ export class TreeSync {
       const path = change.type === 'rename' ? change.oldPath : change.path;
       return nameKey(node.path) === nameKey(path) || nameKey(node.path).startsWith(`${nameKey(path)}/`);
     })).map((node) => node.id));
+    if (this.roleGate?.restoring) {
+      // This snapshot predates the writable delete. Deferring the old upsert
+      // until the delete succeeds would recreate the entry during replay.
+      for (const op of queued) if (op.type === 'delete') {
+        for (const id of this.subtreeIds(op.node_id)) pendingIds.add(id);
+      }
+      const retained = this.roleGate.retainedNodeIds;
+      for (const id of retained) queuedIds.add(id);
+      if (pendingIds.size) this.roleGate.retainedNodeIds = new Set([...retained, ...pendingIds]);
+    }
     const blockedPaths = this.queuedPaths(queued);
     const snapshotById = new Map(snapshot.nodes.map((node) => [node.id, node]));
     const deferred: DeferredRemote[] = [];
@@ -524,6 +534,7 @@ export class TreeSync {
     // Refresh protection before classifying local nodes as absent from the snapshot.
     const queuedAfterUpserts = await this.store.queued();
     const protectedIds = new Set(queuedAfterUpserts.map((operation) => operation.node_id));
+    if (this.roleGate?.restoring) for (const id of this.roleGate.retainedNodeIds) protectedIds.add(id);
     for (const id of pendingIds) protectedIds.add(id);
     const remoteIds = new Set(snapshot.nodes.map((node) => node.id));
     const missingIds = new Set([...this.localNodes.values()]
@@ -1910,6 +1921,7 @@ export class TreeSync {
     try {
       while (true) {
         const hooks = (await this.store.pendingHooks()).filter((hook) => {
+          if (this.roleGate?.restoring && this.roleGate.retainedNodeIds.has(hook.nodeId)) return false;
           const node = this.localNodes.get(hook.nodeId);
           return node === undefined || node.mount == null && !this.belowMount(node.path, node.id);
         });
@@ -2179,6 +2191,7 @@ function incomingMatches(
 
 function wireOperation(operation: QueuedOp): TreeOp {
   const {
+    admission: _admission,
     retryCount: _retryCount,
     originPath: _originPath,
     bindingConflict: _bindingConflict,

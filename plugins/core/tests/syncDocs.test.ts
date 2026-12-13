@@ -2520,6 +2520,7 @@ function storeWithOverrides(
   overrides: Partial<Pick<LocalStore, 'appendUpdate' | 'updates' | 'compact'>>,
 ): LocalStore {
   return {
+    setAdmission: (admission) => store.setAdmission(admission),
     exportSubtree: (id, kind) => store.exportSubtree(id, kind),
     importSubtree: (data) => store.importSubtree(data),
     adoptionSource: () => store.adoptionSource(),

@@ -2,6 +2,8 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { LocalChange } from '../src/sync/adapter';
+import { PlacedRootAdapter } from '../src/sync/placedAdapter';
+import { PlacementIndex } from '../src/sync/placements';
 import { RESCUE_MARKER, RoleGate, chooseRescueFolder } from '../src/sync/roleGate';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
@@ -28,6 +30,26 @@ async function fixture(role: Binding['role'] = 'viewer') {
 }
 
 describe('RoleGate', () => {
+  it('restores a visible viewer edit under .trash inside a placed root', async () => {
+    const f = await fixture();
+    const binding = (await f.store.getBinding())!;
+    const root = { rootId: binding.vaultId, path: 'Akashic', name: 'Shared', ownerName: 'Owner',
+      role: 'viewer', storeName: 'gate', kind: 'folder', state: 'active' } as const;
+    const adapter = new PlacedRootAdapter(f.vault, root, new PlacementIndex([root], new Map(), f.vault.configDir));
+    const node = [...f.nodes.values()][0]!;
+    node.path = '.trash/Kept.md';
+    node.name = 'Kept.md';
+    await f.vault.writeText('Akashic/.trash/Kept.md', 'private edit');
+    await f.vault.writeText('.trash/Kept.md', 'vault trash');
+    const gate = new RoleGate({ adapter, store: f.store, clock: { now: () => 0 }, notice: f.notice,
+      tree: { trackedNodes: () => f.nodes, restore: (entry) => adapter.writeText(entry.path, 'shared') } });
+    await gate.initialize(binding);
+    expect(await gate.admit({ type: 'modify', path: node.path, kind: 'file' })).toBe('handled');
+    expect(await f.vault.readText('Akashic/.trash/Kept.md')).toBe('shared');
+    expect(await f.vault.readText('.trash/Kept.md')).toBe('vault trash');
+    gate.dispose();
+  });
+
   it('viewer edit is discarded and the shared note restored', async () => {
     const f = await fixture();
     await f.vault.writeText('Note.md', 'private');

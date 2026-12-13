@@ -559,7 +559,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   fileCreatedLocally(nodeId: string): Promise<void> { return this.enqueueHook(nodeId, 'local'); }
 
-  localChanged(nodeId: string): Promise<void> {
+  async localChanged(nodeId: string): Promise<void> {
+    // Until start(), the hook is only in memory and no transfer can carry this admission yet.
+    if (!this.started && !this.disposed) await this.mutate(() => this.deps.store.mutate({ admitFile: nodeId }));
     return this.enqueueHook(nodeId, 'local');
   }
 
@@ -1001,7 +1003,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
           this.scheduleQuotaRetry();
         }
       }
-      this.addJob(transfer.nodeId, 'up');
+      // A read-only restore drains downloads. Let the writable start enqueue
+      // retained uploads, or the viewer check would revoke their intent IDs.
+      if (!this.deps.roleGate?.restoring) this.addJob(transfer.nodeId, 'up');
     }
     this.loaded = true;
     this.initialDeletes.length = 0;
@@ -1066,6 +1070,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   private async reconcile(nodeId: string, remote: boolean): Promise<void> {
+    if (this.deps.roleGate?.restoring && this.deps.roleGate.retainedNodeIds.has(nodeId)) return;
     await this.flushOwnership();
     const node = this.node(nodeId);
     if (!node || this.disposed) return;

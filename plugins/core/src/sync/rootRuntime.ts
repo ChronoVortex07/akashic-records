@@ -10,6 +10,7 @@ import { formatBytes } from '../ui/format';
 import type { VaultAdapter } from './adapter';
 import type { LocalChange, LocalDirectoryListing, LocalEntry } from './adapter';
 import { AccessMonitor } from './access';
+import { exactKind } from './accessCleanup';
 import { sha256Bytes } from './hash';
 import { SyncApiError, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
@@ -921,7 +922,7 @@ export class RootRuntime {
     if (generation !== this.generation) return;
     for (const node of tree.trackedNodes().values()) {
       if (generation !== this.generation) return;
-      if (node.kind === 'note' && (reset || !await this.adapter.pathExists(node.path)
+      if (node.kind === 'note' && !gate.retainedNodeIds.has(node.id) && (reset || !await this.adapter.pathExists(node.path)
         || !await this.noteFileUnchanged(node.path, node))) {
         await this.startupStep(this.docs!.restoreSynced(node.id));
       }
@@ -1017,6 +1018,7 @@ export class RootRuntime {
   ): Promise<InitialBindResult> {
     this.lifecycleSignal?.throwIfAborted();
     let committed = initial === undefined;
+    let retryReset: Partial<Binding> | undefined;
     await this.startupStep(this.stopComponents());
     await this.startupStep(this.drainRetiredFiles());
     if (generation !== this.generation) return { committed, connected: false };
@@ -1095,6 +1097,13 @@ export class RootRuntime {
       await this.startupStep<unknown>(monitor?.check('feed') ?? Promise.resolve());
       if (generation !== this.generation) return { committed, connected: false };
       roleGate.restoring = roleGate.role() === 'viewer';
+      if (binding.upgradeReset && binding.upgradeEpoch === undefined) {
+        // A legacy reset has no stamped work. Reserve an epoch for its first hand-over.
+        binding.roleEpoch = (binding.roleEpoch ?? 0) + 1;
+        binding.upgradeEpoch = binding.roleEpoch;
+      }
+      this.store.setAdmission({ role: roleGate.role(), epoch: binding.upgradeEpoch === undefined
+        ? binding.roleEpoch ?? 0 : binding.upgradeEpoch - 1 });
       if (roleGate.restoring) {
         if (initial !== undefined) await initial.beforeApply?.();
         if (binding.accessReset && binding.accessDiscardCount === undefined) {
@@ -1106,7 +1115,7 @@ export class RootRuntime {
           (await this.store.noteUploads()).length || (await this.store.transfers()).length ||
           (await this.store.pendingHooks()).some((hook) => hook.kind === 'upload' || hook.kind.endsWith('Locally')) ||
           (await this.store.bindingJournal()).some(({ action }) => action !== 'server' && action !== 'folder')) {
-          await this.startupStep(this.store.resetRefusedWork(binding));
+          roleGate.retainedNodeIds = await this.startupStep(this.store.resetRefusedWork(binding));
           this.observedPaths.clear();
           this.pendingAccessSnapshots.clear();
           await this.announceAccessChange(binding);
@@ -1513,22 +1522,28 @@ export class RootRuntime {
       if (restoring) {
         roleGate.restoring = false;
         if (binding.accessReset || binding.upgradeReset) {
-          const { accessReset, upgradeReset, accessNoticeClaimed, accessDiscardCount } = binding;
+          const { accessReset, upgradeReset, upgradeEpoch, accessNoticeClaimed, accessDiscardCount } = binding;
           delete binding.accessReset;
           delete binding.upgradeReset;
+          delete binding.upgradeEpoch;
           delete binding.accessNoticeClaimed;
           delete binding.accessDiscardCount;
-          try {
-            // Only retire the durable reset after the writable handler has taken over.
-            await this.saveAccess(binding);
-          } catch (error) {
-            // An in-place resume must retry just like a cold restart.
-            if (generation === this.generation) {
-              Object.assign(binding, { accessReset, upgradeReset, accessNoticeClaimed, accessDiscardCount });
-            }
-            throw error;
-          }
+          this.store.setAdmission({ role: roleGate.role(), epoch: binding.roleEpoch ?? 0 });
+          // Only retire the durable reset after the writable handler has taken over.
+          retryReset = { accessReset, upgradeReset, upgradeEpoch, accessNoticeClaimed, accessDiscardCount };
+          await this.saveAccess(binding);
+          retryReset = undefined;
           if (generation !== this.generation) return { committed, connected: false };
+          if (roleGate.retainedNodeIds.size) {
+            // Serialize replay with new vault events that arrived during the binding save.
+            await this.queueChange(async () => {
+              if (generation !== this.generation) return;
+              await docs.resumeAdmitted(roleGate.retainedNodeIds);
+              await tree.flush();
+              roleGate.retainedNodeIds = new Set();
+            });
+            if (generation !== this.generation) return { committed, connected: false };
+          }
         }
       }
       if (this.openNotes !== undefined) {
@@ -1692,7 +1707,13 @@ export class RootRuntime {
       }
       if (initial !== undefined) this.binding = null;
       this.acceptingWork = false;
-      await this.startupStep(this.stopComponents(state === 'offline' && initial === undefined && this.localFilesStatus !== null));
+      try {
+        await this.startupStep(this.stopComponents(state === 'offline' && initial === undefined && this.localFilesStatus !== null));
+      } finally {
+        // Retiring handlers must finish in their admission epoch. Restore the retry
+        // obligation for an in-place resume only once those handlers have drained.
+        if (retryReset && generation === this.generation) Object.assign(binding, retryReset);
+      }
       await this.startupStep(this.refreshStatus(state, message));
       throw error;
     }
@@ -2087,6 +2108,9 @@ class RoutedRootAdapter implements VaultAdapter {
   list(): Promise<LocalEntry[]> { return this.delegate.list(); }
   pathExists(path: string): Promise<boolean> { return this.delegate.pathExists(path); }
   listPath(path: string): Promise<LocalDirectoryListing> { return this.delegate.listPath(path); }
+  exactKind(path: string): Promise<LocalEntry['kind'] | null> {
+    return this.delegate.exactKind?.(path) ?? exactKind(this.delegate, path);
+  }
   readText(path: string): Promise<string> { return this.delegate.readText(path); }
   readBinary(path: string): Promise<Uint8Array> { return this.delegate.readBinary(path); }
   writeText(path: string, text: string): Promise<void> { return this.delegate.writeText(path, text); }
