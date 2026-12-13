@@ -299,6 +299,65 @@ describe('SyncEngine multi-root core', () => {
     expect(deleteOps(f)).toHaveLength(1);
   });
 
+  it('a deferred delete cannot remove a recreated mounted note on retry', async () => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const path = 'A/Shared/Note.md';
+    const nested = f.engine.runtime(ROOT_B)!;
+    const delivered = vi.spyOn(nested, 'handleChange');
+    const stat = f.vault.stat.bind(f.vault);
+    let unavailable = false, recreateDuringRetry = false;
+    vi.spyOn(f.vault, 'stat').mockImplementation(async (target, physical) => {
+      if (target === 'A' && unavailable) throw new Error('ancestor unavailable');
+      if (target === 'A' && recreateDuringRetry) {
+        recreateDuringRetry = false;
+        await f.vault.writeText(path, 'recreated');
+      }
+      return stat(target, physical);
+    });
+    for (const replacement of ['create', 'disk only', 'during retry', 'rename']) {
+      delivered.mockClear();
+      unavailable = true;
+      await f.vault.trash(path);
+      emitDeletes(f.vault, [path]);
+      f.clock.advance(250);
+      await f.engine['changeTail'];
+      expect(f.engine.status().aggregate.lastError).toBe('ancestor unavailable');
+
+      if (replacement === 'rename') {
+        const oldPath = 'A/Shared/New.md';
+        await f.vault.writeText(oldPath, 'recreated');
+        await f.vault.rename(oldPath, path);
+        f.vault.emit({ type: 'rename', oldPath, path, kind: 'file' });
+      } else if (replacement === 'during retry') {
+        recreateDuringRetry = true;
+      } else {
+        await f.vault.writeText(path, 'recreated');
+        if (replacement === 'create') f.vault.emit({ type: 'create', path, kind: 'file' });
+      }
+      await f.engine['changeTail'];
+      await nested['changeTail'];
+      // A rename-in supersedes the old delete even when its replacement
+      // disappears before retry and the new delete callback comes later.
+      if (replacement === 'rename') await f.vault.trash(path);
+      unavailable = false;
+      f.clock.advance(1_000);
+      await f.engine['changeTail'];
+      await nested['changeTail'];
+      expect(deleteOps(f)).toEqual([]);
+      const expected = replacement === 'create' || replacement === 'rename' ? [replacement] : [];
+      expect(delivered.mock.calls.map(([event]) => event.type)).toEqual(expected);
+      expect(await nested.nodeIdForPath('Note.md')).toBe(NOTE_B);
+      if (replacement !== 'rename') expect(await f.vault.readText(path)).toBe('recreated');
+      expect(f.engine.status().aggregate.lastError).not.toBe('ancestor unavailable');
+    }
+    emitDeletes(f.vault, [path]);
+    f.clock.advance(250);
+    await f.engine['changeTail'];
+    await nested['changeTail'];
+    expect(deleteOps(f)).toMatchObject([{ rootId: ROOT_B, operation: { node_id: NOTE_B } }]);
+  });
+
   it('Leave waits for captured bytes during the initial upload announcement', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const bytes = new TextEncoder().encode('sent');
@@ -543,16 +602,21 @@ describe('SyncEngine multi-root core', () => {
     await deleteDuringMoveBack('download');
   });
 
-  async function deleteDuringMoveBack(waitFor: 'listing' | 'download') {
-    const f = await twoRootFixture({ roleA: 'editor' });
+  async function startWithMoveBackFile(f: Awaited<ReturnType<typeof twoRootFixture>>, rootId: string) {
     const store = await openLocalStore('store-a', f.idb);
     await seedSyncedNote(store, NOTE_A, 'alpha');
     store.close();
     const bytes = new TextEncoder().encode('data');
     const content = { seq: 1, version_id: VERSION_A, size: bytes.length, sha256: await sha256Bytes(bytes) };
-    f.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'Data.bin', 'file', null, content));
+    f.nodes.get(rootId)!.push(nodeView(FILE_A, 'Data.bin', 'file', null, content));
     f.api.downloadRange = vi.fn(async () => bytes);
     await f.engine.startAll(); await f.engine.rootsSettled();
+    return bytes;
+  }
+
+  async function deleteDuringMoveBack(waitFor: 'listing' | 'download') {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const bytes = await startWithMoveBackFile(f, ROOT_A);
     const release = deferred<void>(), second = deferred<void>();
     const pending = waitFor === 'listing'
       ? vi.spyOn(f.api, 'listRoots').mockImplementation(async () => {
@@ -594,6 +658,92 @@ describe('SyncEngine multi-root core', () => {
       expect((await f.registry.roots()).find((root) => root.rootId === ROOT_A)?.restorePending).toBe(true);
     } finally { release.resolve(); second.resolve(); }
   }
+
+  it('a sibling callback invalidates nested Move back before the delete quiet window closes', async () => {
+    await deleteDuringNestedListing(ROOT_A);
+    await deleteDuringNestedListing(ROOT_B);
+  });
+
+  async function deleteDuringNestedListing(restored: string) {
+    const f = await placedNestedFixture('', 'editor');
+    await startWithMoveBackFile(f, ROOT_B);
+    const release = deferred<void>();
+    const list = f.api.listRoots!;
+    const listing = vi.spyOn(f.api, 'listRoots').mockImplementation(async () => {
+      await release.promise;
+      return list();
+    });
+    const recovery = vi.fn(f.engine['recoverMovedBackRoot'].bind(f.engine));
+    f.engine['recoverMovedBackRoot'] = recovery;
+    const decision = vi.fn(async (id: string) => {
+      if (decision.mock.calls.length === 1 && restored === ROOT_A) await f.engine.restoreRoot(id);
+      return 'kept' as const;
+    });
+    f.engine.setRootActions({ placementMoved: vi.fn(), onTopDeleted: decision });
+    try {
+      if (restored === ROOT_A) {
+        await f.vault.trash('A');
+        emitDeletes(f.vault, ['A']);
+        f.clock.advance(250);
+        await f.engine['changeTail'];
+      } else {
+        await f.vault.trash('A/Shared');
+        await f.engine.restoreRoot(ROOT_B);
+      }
+      await vi.waitFor(() => expect(listing).toHaveBeenCalled());
+      expect(f.engine.rootRecord(ROOT_A)?.restorePending).toBeUndefined();
+      expect(f.engine.rootRecord(ROOT_B)?.restorePending).toBe(true);
+      expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+
+      await f.vault.trash('A');
+      emitDeletes(f.vault, ['A/Note.md']);
+      release.resolve();
+      await recovery.mock.results[0]!.value;
+      expect(await f.vault.pathExists('A')).toBe(false);
+      expect((await f.registry.roots()).find((root) => root.rootId === ROOT_B)?.restorePending).toBe(true);
+      f.clock.advance(250);
+      await f.engine['changeTail'];
+      expect(decision).toHaveBeenNthCalledWith(restored === ROOT_A ? 2 : 1, ROOT_A, false);
+      expect(deleteOps(f)).toEqual([]);
+    } finally { release.resolve(); }
+  }
+
+  it('a second Move back restores the file while the first download is held', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const bytes = await startWithMoveBackFile(f, ROOT_A);
+    const release = deferred<void>();
+    const download = vi.mocked(f.api.downloadRange).mockClear().mockImplementationOnce(async () => {
+      await release.promise;
+      return bytes;
+    });
+    const runtime = f.engine.runtime(ROOT_A)!;
+    const restoring = vi.spyOn(runtime['adapter'], 'restoring');
+    const recovery = vi.fn(f.engine['recoverMovedBackRoot'].bind(f.engine));
+    f.engine['recoverMovedBackRoot'] = recovery;
+    f.engine.setRootActions({ placementMoved: vi.fn(), onTopDeleted: async (id) => {
+      await f.engine.restoreRoot(id);
+      return 'kept';
+    } });
+    try {
+      for (const attempt of [1, 2]) {
+        await f.vault.trash('A');
+        emitDeletes(f.vault, ['A']);
+        f.clock.advance(250);
+        await f.engine['changeTail'];
+        await vi.waitFor(() => {
+          expect(restoring.mock.calls.filter(([path]) => path === 'Data.bin')).toHaveLength(attempt);
+          expect(download).toHaveBeenCalledTimes(1);
+        });
+        expect(f.engine.rootRecord(ROOT_A)?.restorePending).toBe(true);
+      }
+      release.resolve();
+      await Promise.all(recovery.mock.results.map((result) => result.value));
+      await runtime['files']!.settled();
+      expect(f.vault.binary('A/Data.bin')).toEqual(bytes);
+      expect((await f.registry.roots()).find((root) => root.rootId === ROOT_A)?.restorePending).toBeUndefined();
+      expect(f.engine.status().aggregate.lastError).toBeUndefined();
+    } finally { release.resolve(); }
+  });
 
   it('Move back works from durable state without a listing', async () => {
     const f = await placedNestedFixture('Group', 'editor');

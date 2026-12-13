@@ -994,14 +994,17 @@ export class RootRuntime {
     for (const node of nodes) {
       if (!current()) return;
       try {
-        if (generation !== this.generation || this.uploadOffline || !this.docs || !this.files ||
-            this.tree?.trackedPath(node.id) !== node.path || !this.owns(node.path)) {
-          throw new Error('Root changed during restoration');
-        }
-        if (await this.adapter.pathExists(node.path)) continue;
+        await this.adapter.restoring(node.path, current, async () => {
+          // A previous generation can finish while we wait for this path.
+          if (await this.adapter.pathExists(node.path) || !current()) return;
+          if (generation !== this.generation || this.uploadOffline || !this.docs || !this.files ||
+              this.tree?.trackedPath(node.id) !== node.path || !this.owns(node.path)) {
+            throw new Error('Root changed during restoration');
+          }
+          if (node.kind === 'note') await this.docs.restoreSynced(node.id);
+          else await this.files.restoreDeletedFile(node, undefined, current);
+        });
         if (!current()) return;
-        await this.adapter.restoring(node.path, current, () => node.kind === 'note'
-          ? this.docs!.restoreSynced(node.id) : this.files!.restoreDeletedFile(node, undefined, current));
         if (!await this.adapter.pathExists(node.path)) throw new Error('Root restore is incomplete');
       } catch (error) { failed(error); }
     }
@@ -2310,22 +2313,31 @@ export class RootRuntime {
 /** Local event bus over a placed adapter; it never registers another raw vault listener. */
 class RoutedRootAdapter implements VaultAdapter {
   private readonly listeners = new Set<(change: LocalChange) => void>();
-  private readonly restores = new Map<string, () => boolean>();
+  private readonly restores = new Map<string, { current: () => boolean; settled: Promise<void> }>();
 
   constructor(private readonly delegate: VaultAdapter) {}
 
   /** A download or placeholder can wait inside its producer after the top
    * was deleted again. Recheck at the actual write, scoped to that path. */
   async restoring(path: string, current: () => boolean, restore: () => Promise<void>): Promise<void> {
-    if (this.restores.has(path)) throw new Error('File restoration already in progress');
-    this.restores.set(path, current);
+    const previous = this.restores.get(path);
+    if (previous) {
+      if (previous.current()) throw new Error('File restoration already in progress');
+      // Keep the stale write veto in place until its producer has retired the
+      // old job. Otherwise it could write through the new generation's guard.
+      await previous.settled;
+      if (!current()) return;
+    }
+    let release!: () => void;
+    const settled = new Promise<void>((resolve) => { release = resolve; });
+    this.restores.set(path, { current, settled });
     try { await restore(); }
-    finally { this.restores.delete(path); }
+    finally { this.restores.delete(path); release(); }
   }
 
   private destination(path: string): VaultAdapter {
-    const current = this.restores.get(path);
-    if (current && !current()) throw new Error('Root changed during restoration');
+    const restore = this.restores.get(path);
+    if (restore && !restore.current()) throw new Error('Root changed during restoration');
     return this.delegate;
   }
 
