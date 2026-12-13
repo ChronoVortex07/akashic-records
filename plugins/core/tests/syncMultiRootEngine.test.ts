@@ -1,4 +1,5 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import { startTestServer } from '@akashic-records/sync-server/testing';
 import { IDBFactory } from 'fake-indexeddb';
 import type { App, PluginManifest } from 'obsidian';
 import { Notice } from './stubs/obsidian';
@@ -3602,6 +3603,45 @@ describe('SyncEngine multi-root core', () => {
     await waitFor(() => fixture.engine.status().aggregate.lastError === 'placement persistence failed',
       'host failure was not surfaced');
     expect(fixture.engine.status().aggregate.state).toBe('error');
+  });
+
+  it("a single root kick keeps the unrelated connected owner's session usable", async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const server = await startTestServer();
+    const listing = deferred<RootInfo[]>();
+    try {
+      for (const [id, value] of [[NOTE_A, 'alpha'], [NOTE_B, 'bravo']] as const) {
+        const doc = new Y.Doc();
+        doc.getText('content').insert(0, value);
+        server.kapi.documents.set(id, Y.encodeStateAsUpdate(doc));
+        doc.destroy();
+      }
+      f.api.capabilities = async () => ({ ...capabilities(), sync: { url: server.url } });
+      f.api.issuePasses = async (ids) => ({ passes: ids.map((id) => {
+        const now = Math.floor(Date.now() / 1000);
+        return { node_id: id, mode: 'edit' as const, expires_in: 300, pass: server.keys.mintPass({
+          sub: USER_ID, sid: SESSION_ID, doc: id, mode: 'edit', iat: now, exp: now + 300 }) };
+      }) });
+      await f.engine.startAll();
+      const a = f.engine.runtime(ROOT_A)!;
+      const b = f.engine.runtime(ROOT_B)!;
+      const shared = await a.attach(NOTE_A, 'live');
+      const owner = await b.attach(NOTE_B, 'live');
+      const awareness = b.awareness(NOTE_B);
+      f.api.listRoots = () => listing.promise;
+      f.feedSockets[0]!.message({ type: 'revoked', root_id: ROOT_A });
+      shared.getText('content').insert(5, ' private');
+      owner.getText('content').insert(5, ' owner');
+      await waitFor(() => server.liveText(NOTE_B) === 'bravo owner', 'owner session stalled');
+      expect(f.docSockets).toHaveLength(1);
+      expect(b.awareness(NOTE_B)).toBe(awareness);
+      expect(f.docSockets[0]!.configuration.providerMap.size).toBe(1);
+      expect(server.liveText(NOTE_A) ?? server.kapi.text(NOTE_A)).toBe('alpha');
+    } finally {
+      listing.resolve(f.visibleRoots.filter((root) => root.id !== ROOT_A));
+      await f.engine.stop();
+      await server.stop();
+    }
   });
 
   it('one socket for all roots', async () => {

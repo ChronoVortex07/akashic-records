@@ -109,6 +109,7 @@ interface ManagedDoc {
 export interface DocManagerDeps {
   onNoteDocument?: (path: string, nodeId: string, doc: Y.Doc) => void;
   checkAccess?: CheckAccess;
+  accessReady?: () => boolean;
   roleGate?: RoleGate;
   api: PassApi;
   store: LocalStore;
@@ -131,6 +132,8 @@ const FILE_BEHIND_LIMIT = 32;
 export class DocManager implements DocHooks {
   private readonly onNoteDocument: DocManagerDeps['onNoteDocument'];
   private readonly checkAccess?: CheckAccess;
+  private readonly accessReady?: () => boolean;
+  private networkEpoch = 0;
   private readonly roleGate: RoleGate | undefined;
   private readonly store: LocalStore;
   private readonly adapter: VaultAdapter;
@@ -158,6 +161,7 @@ export class DocManager implements DocHooks {
   constructor(deps: DocManagerDeps) {
     this.onNoteDocument = deps.onNoteDocument;
     this.checkAccess = deps.checkAccess;
+    this.accessReady = deps.accessReady;
     this.roleGate = deps.roleGate;
     this.store = deps.store;
     this.adapter = deps.adapter;
@@ -452,12 +456,12 @@ export class DocManager implements DocHooks {
   }
 
   /** Synchronously cancels stale network waits. Durable update persistence keeps running. */
-  resetNetwork(nodeIds?: Iterable<string>): void {
+  resetNetwork(): void {
+    this.networkEpoch++;
     this.networkPaused = true;
     this.cancelRetries();
+    this.passes.clear();
     const error = new Error('Document transport was reset');
-    const requested = nodeIds ?? [...this.notes.values()].filter((work) => work.live).map((work) => work.id);
-    for (const nodeId of requested) this.passes.invalidate(nodeId);
     for (const state of this.states.values()) {
       this.cancelRenewal(state);
       this.rejectSyncWaiters(state, error);
@@ -472,12 +476,16 @@ export class DocManager implements DocHooks {
 
   async resume(nodeIds: Iterable<string>): Promise<void> {
     this.ensureActive();
+    const epoch = this.networkEpoch;
     await this.startup;
+    if (this.disposed || epoch !== this.networkEpoch || this.accessReady?.() === false) return;
     this.networkPaused = false;
     void this.retryPendingNotes().catch(() => undefined);
     const creates = new Set((await this.store.queued()).filter((op) => op.type === 'create').map((op) => op.node_id));
     const requested = [...new Set(nodeIds)].filter((id) => !creates.has(id));
+    if (epoch !== this.networkEpoch || this.disposed) return;
     const grants = await this.passes.refresh(requested);
+    if (epoch !== this.networkEpoch || this.disposed) return;
     await Promise.all(requested.map(async (nodeId) => {
       if (!grants.has(nodeId)) {
         const loaded = this.states.get(nodeId);
@@ -488,6 +496,7 @@ export class DocManager implements DocHooks {
       this.workFor(nodeId).revoked = false;
       const state = await this.stateForAttachment(nodeId);
       await this.enqueueLifecycle(state, async () => {
+        if (epoch !== this.networkEpoch || this.disposed) return;
         this.setStatus(state, 'connecting');
         await this.connect(state);
         await this.awaitDurable(state);
@@ -1227,17 +1236,21 @@ export class DocManager implements DocHooks {
 
   private ensureTransport(state: ManagedDoc): void {
     this.ensureActive();
-    if (this.networkPaused || state.work.retired) throw new Error('Document transport was reset');
+    if (this.networkPaused || state.work.retired || this.accessReady?.() === false) {
+      throw new Error('Document transport was reset');
+    }
   }
 
   private async runConnect(state: ManagedDoc): Promise<void> {
     this.ensureTransport(state);
+    const epoch = this.networkEpoch;
     let provider = state.provider;
     if (provider?.synced === true) {
       void this.sharedSocket().connect();
       return;
     }
     if (await this.queuedCreate(state.nodeId)) throw new Error('Document creation is still queued');
+    if (epoch !== this.networkEpoch) throw new Error('Document transport was reset');
     this.ensureTransport(state);
     // The pass request can outlive this manager. Retiring a closed-note replay
     // must free its lifecycle even if the transport never answers.
@@ -1245,6 +1258,7 @@ export class DocManager implements DocHooks {
     const grants = await Promise.race([this.passes.get([state.nodeId]), cancelled])
       .finally(() => { state.cancelPassWait = undefined; });
     this.ensureTransport(state);
+    if (epoch !== this.networkEpoch) throw new Error('Document transport was reset');
     if (!grants.has(state.nodeId)) {
       if (this.checkAccess !== undefined) await this.checkAccess('refusal');
       if (this.disposed) return;
@@ -1290,7 +1304,10 @@ export class DocManager implements DocHooks {
       document: state.networkDocument,
       websocketProvider: this.sharedSocket(),
       token: async () => {
+        this.ensureTransport(state);
         const current = await this.passes.get([state.nodeId]);
+        this.ensureTransport(state);
+        if (state.provider !== provider) throw new Error('Document provider was retired');
         const grant = current.get(state.nodeId);
         if (grant === undefined) throw new Error('No sync pass was issued for this note');
         return grant.pass;
@@ -1360,7 +1377,7 @@ export class DocManager implements DocHooks {
   }
 
   private observeSocket(socket: HocuspocusProviderWebsocket): void {
-    if (this.observedSocket === socket) return;
+    if (this.sharedSocketSource || this.observedSocket === socket) return;
     this.observedSocket = socket;
     socket.on('close', ({ event }: { event: CloseEvent }) => {
       if (this.disposed || event.code !== 4403) return;
@@ -1388,6 +1405,11 @@ export class DocManager implements DocHooks {
 
   private queueRevocation(state: ManagedDoc, provider: HocuspocusProvider): void {
     if (state.provider !== provider) return;
+    if (this.accessReady && this.checkAccess) {
+      // The runtime pauses every provider for this root and owns the single restart.
+      void this.checkAccess('kick').catch(() => undefined);
+      return;
+    }
     if (this.checkAccess !== undefined) {
       this.cancelRenewal(state);
       this.rejectSyncWaiters(state, new Error('Document access is being checked'));
@@ -1411,7 +1433,8 @@ export class DocManager implements DocHooks {
 
   private queueRenewal(state: ManagedDoc, provider: HocuspocusProvider | null): void {
     if (
-      state.renewalQueued
+      this.networkPaused || this.accessReady?.() === false
+      || state.renewalQueued
       || state.renewalRetryTimer !== null
       || this.disposed
       || this.isRevoked(state.nodeId)
@@ -1476,7 +1499,7 @@ export class DocManager implements DocHooks {
 
   private renewalFailed(state: ManagedDoc, error: Error): void {
     if (
-      this.disposed
+      this.disposed || this.networkPaused
       || this.isRevoked(state.nodeId)
       || this.states.get(state.nodeId) !== state
       || state.renewalRetryTimer !== null
@@ -1499,6 +1522,8 @@ export class DocManager implements DocHooks {
   private destroyProvider(state: ManagedDoc, provider: HocuspocusProvider): void {
     if (state.provider !== provider) return;
     state.provider = null;
+    // destroy() flushes buffered document updates. Detach first on invalidation.
+    if (this.networkPaused || this.disposed) provider.detach();
     provider.destroy();
     const socket = this.socket;
     if (this.ownsSocket && socket !== null && socket.configuration.providerMap.size === 0) {

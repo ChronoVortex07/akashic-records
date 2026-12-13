@@ -239,6 +239,24 @@ describe('FeedClient WebSocket lifecycle', () => {
     client.stop();
   });
 
+  it('a 4401 follows session refresh and sign-out without treating it as a membership kick', async () => {
+    const store = await makeStore();
+    const api = apiWith();
+    api.onUnauthorized.mockResolvedValue(null);
+    const socket = new FakeSocket();
+    const checkAccess = vi.fn(async () => 'unchanged' as const);
+    const client = new FeedClient({ api, store, checkAccess, vaultId: VAULT_ID,
+      wsUrl: 'wss://service.test/feed/ws', openSocket: () => socket,
+      onEvents: commitPage(store), now: () => 1_000 });
+    client.start();
+    await tick();
+    socket.serverClose(4401);
+    await tick();
+    expect(checkAccess).not.toHaveBeenCalledWith('kick');
+    expect(client.status).toBe('signed-out');
+    client.stop();
+  });
+
   it('refreshes on one 4401 then reports signed-out on a second consecutive 4401', async () => {
     const store = await makeStore();
     const api = apiWith();

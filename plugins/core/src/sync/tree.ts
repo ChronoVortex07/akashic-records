@@ -1,6 +1,6 @@
 import type { CheckAccess } from './access';
 import type { RootKind } from './rootsContract';
-import { SyncApiError } from './api';
+import { SyncApiError, type ShareGuard } from './api';
 import { nameKey, newId } from '@akashic-records/sync-shared';
 
 import type { LocalChange, VaultAdapter } from './adapter';
@@ -58,7 +58,7 @@ export const NOOP_FILE_HOOKS: FileHooks = {
 
 export interface TreeApi {
   getTree(vaultId: string): Promise<TreeSnapshot>;
-  applyOps(vaultId: string, ops: TreeOp[]): Promise<ApplyOpsResponse>;
+  applyOps(vaultId: string, ops: TreeOp[], guard?: ShareGuard): Promise<ApplyOpsResponse>;
 }
 
 export interface TreeSyncHost {
@@ -82,6 +82,7 @@ interface TreeSyncDeps {
   host?: TreeSyncHost;
   onQueueChange?: () => void;
   checkAccess?: CheckAccess;
+  accessReady?: () => boolean;
   roleGate?: RoleGate;
   api: TreeApi;
   store: LocalStore;
@@ -119,6 +120,7 @@ export class TreeSync {
   private readonly onQueueChange?: () => void;
   private readonly announcedMounts = new Set<string>();
   private readonly checkAccess?: CheckAccess;
+  private readonly accessReady: () => boolean;
   private readonly roleGate: RoleGate | undefined;
   private readonly api: TreeApi;
   private readonly store: LocalStore;
@@ -152,6 +154,7 @@ export class TreeSync {
     this.host = deps.host;
     this.onQueueChange = deps.onQueueChange;
     this.checkAccess = deps.checkAccess;
+    this.accessReady = deps.accessReady ?? (() => true);
     this.roleGate = deps.roleGate;
     this.api = deps.api;
     this.store = deps.store;
@@ -481,6 +484,11 @@ export class TreeSync {
   async linkBindingServer(node: NodeView, localSha256?: string): Promise<void> {
     await this.ensureReady();
     await this.applyUpsert(node, undefined, true, undefined, localSha256);
+  }
+
+  /** A refusal check inside flush leaves retry timing to that same flush. */
+  resumeAfterAccess(): void {
+    if (!this.flushing && !this.disposed) void this.runChange(() => this.flush()).catch(() => undefined);
   }
 
   flush(afterAwait?: AwaitCheckpoint): Promise<void> {
@@ -813,7 +821,7 @@ export class TreeSync {
     await this.ensureReady();
     while (true) {
       const queued = await this.runnableQueued();
-      if (this.disposed || this.roleGate?.role() === 'viewer' && queued.length > 0) return;
+      if (this.disposed || !this.accessReady() || this.roleGate?.role() === 'viewer' && queued.length > 0) return;
       if (queued.length === 0) {
         this.clearRetry();
         await this.drainDeferred();
@@ -839,7 +847,7 @@ export class TreeSync {
       } catch (error) {
         if (error instanceof SyncApiError && error.kind === 'not_found') {
           const access = await this.checkAccess?.('refusal');
-          if (this.disposed) return;
+          if (this.disposed || !this.accessReady()) return;
           // applyOps rejects the whole batch. An authenticated editor can write but cannot restore trash.
           if (access === 'unchanged' && this.roleGate?.role() === 'editor') {
             const denied = batch.filter((op) => op.type === 'restore');
@@ -855,6 +863,13 @@ export class TreeSync {
       if (response.results.length !== batch.length) {
         this.scheduleRetry();
         return;
+      }
+      // Check a refusal before even a successful sibling can start a document
+      // or file hook. Moves and mounted deletes have their own recovery paths.
+      if (this.checkAccess && response.results.some(({ status }, i) => status !== 'ok' && status !== 'moved'
+        && !(status === 'nested_root' && batch[i]!.type === 'delete'))) {
+        const access = await this.checkAccess('refusal');
+        if (access !== 'unchanged' || this.disposed || !this.accessReady()) return;
       }
       let madeProgress = false;
       for (let index = 0; index < batch.length; index++) {
@@ -920,10 +935,6 @@ export class TreeSync {
       this.roleGate?.refusedDelete(mounts[0]?.name ?? local.name);
       if (this.awaitingDeleteResults.has(operation.op_id)) this.refusedDeletes.add(operation.op_id);
       return true;
-    }
-    if (result.status !== 'ok' && this.checkAccess !== undefined) {
-      const access = await this.checkAccess('refusal');
-      if (access !== 'unchanged' || this.disposed) return false;
     }
     if (result.status === 'ok') {
       await this.acceptSuccess(operation, result.node);
@@ -1520,6 +1531,7 @@ export class TreeSync {
       const heldNodes = new Set<string>();
       const records = await this.store.deferred();
       for (const record of records) {
+        if (this.disposed || !this.accessReady()) return;
         const event = record.event;
         if (event.node?.mount != null) {
           await this.applyMount(event.node, record.key);
@@ -1992,7 +2004,7 @@ export class TreeSync {
         for (const hook of hooks) {
           // A retiring runtime can still commit an admitted change. Leave
           // its hooks for the next manager instead of acknowledging a no-op.
-          if (this.disposed) return;
+          if (this.disposed || !this.accessReady()) return;
           if (hook.kind === 'noteCreatedLocally') {
             await this.docs.noteCreatedLocally(hook.nodeId);
           } else if (hook.kind === 'noteChangedRemotely') {

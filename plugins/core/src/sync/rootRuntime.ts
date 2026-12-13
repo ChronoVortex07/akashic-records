@@ -12,7 +12,7 @@ import type { LocalChange, LocalDirectoryListing, LocalEntry } from './adapter';
 import { AccessMonitor } from './access';
 import { exactKind } from './accessCleanup';
 import { sha256Bytes } from './hash';
-import { SyncApiError, type SyncApi } from './api';
+import { SyncApiError, type ShareGuard, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { resolveDownloadMode, type DownloadModeTarget } from './downloadModes';
@@ -222,6 +222,9 @@ export class RootRuntime {
   private binding: Binding | null = null;
   private acceptingWork = false;
   private resuming = false;
+  private accessRetry: unknown = null;
+  private accessRetryMs = INITIAL_STORAGE_RETRY_MS;
+  private reconnectingDocs: Promise<void> = Promise.resolve();
   private editorBindingToken: object = {};
   private filesSummary: string | null = null;
   private maxFileBytes = DEFAULT_MAX_FILE_BYTES;
@@ -365,8 +368,58 @@ export class RootRuntime {
     });
   }
 
+  /** Called before the engine yields to an in-flight vault event or socket reconnect. */
+  pauseNetwork(): void {
+    if (this.accessMonitor) this.accessMonitor.invalidate();
+    else this.docs?.resetNetwork();
+  }
+
+  documentDisconnected(code: number): void {
+    this.pauseNetwork();
+    if (code === 4401) {
+      this.feed?.stop();
+      this.feedStatus('signed-out');
+      return;
+    }
+    if (this.status.state === 'signed-out') return;
+    if (this.accessMonitor) {
+      void this.accessMonitor.confirmWrites().catch(() => undefined);
+    } else this.restartDocuments();
+  }
+
+  private restartDocuments(): void {
+    const docs = this.docs;
+    if (!docs) return;
+    const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
+    this.reconnectingDocs = docs.resume(live);
+    void this.reconnectingDocs.catch(() => {
+      if (this.docs !== docs || !this.acceptingWork || this.accessMonitor?.ready === false) return;
+      this.scheduleAccessRetry();
+    });
+  }
+
+  private clearAccessRetry(): void {
+    if (this.accessRetry !== null) this.clock.clearTimeout(this.accessRetry);
+    this.accessRetry = null;
+  }
+
+  private scheduleAccessRetry(): void {
+    if (this.accessRetry !== null || this.lifecycleSignal?.aborted || this.status.state === 'signed-out') return;
+    const generation = this.generation;
+    this.accessRetry = this.clock.setTimeout(() => {
+      this.accessRetry = null;
+      if (generation !== this.generation || this.status.state === 'signed-out') return;
+      if (!this.feed) void this.onResume().catch(() => undefined);
+      else if (this.accessMonitor && !this.accessMonitor.ready) {
+        void this.accessMonitor.confirmWrites().catch(() => undefined);
+      } else this.restartDocuments();
+    }, this.accessRetryMs);
+    this.accessRetryMs = Math.min(MAX_STORAGE_RETRY_MS, this.accessRetryMs * 2);
+  }
+
   onResume(): Promise<void> {
     this.lifecycleSignal?.throwIfAborted();
+    this.pauseNetwork();
     const requestedGeneration = this.generation;
     return this.enqueueLifecycle(async () => {
       if (requestedGeneration !== this.generation) return;
@@ -383,18 +436,15 @@ export class RootRuntime {
       const generation = this.generation;
       this.resuming = true;
       try {
-        await this.accessMonitor?.check('feed');
+        await this.accessMonitor?.confirmWrites();
         if (generation !== this.generation) return;
-        const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
         await this.refreshStatus('starting');
         feed.stop();
-        docs.resetNetwork(live);
         await this.changeTail;
+        if (generation !== this.generation) return;
         feed.start();
-        await Promise.all([
-          feed.catchUp(),
-          docs.resume(live),
-        ]);
+        if (!this.accessMonitor) this.restartDocuments();
+        await Promise.all([feed.catchUp(), this.reconnectingDocs]);
         if (generation !== this.generation || this.feed !== feed) return;
         await this.refreshCurrentStorage?.(true);
         await this.retryFilesStart?.();
@@ -1019,6 +1069,7 @@ export class RootRuntime {
     this.lifecycleSignal?.throwIfAborted();
     let committed = initial === undefined;
     let retryReset: Partial<Binding> | undefined;
+    let listingFailed = false;
     await this.startupStep(this.stopComponents());
     await this.startupStep(this.drainRetiredFiles());
     if (generation !== this.generation) return { committed, connected: false };
@@ -1077,8 +1128,30 @@ export class RootRuntime {
       this.lifecycleSignal?.throwIfAborted();
       roleGate.subscribe(() => { for (const listener of this.listeners) listener(); });
       let accessReady = false;
+      let retryPass = false;
       let roleChangeGeneration: number | null = null;
-      const monitor = isSharedBinding(binding) ? new AccessMonitor({ binding, roleGate,
+      const monitor: AccessMonitor | null = isSharedBinding(binding) ? new AccessMonitor({ binding, roleGate,
+        invalidated: () => {
+          if (this.accessMonitor === monitor) this.docs?.resetNetwork();
+        },
+        failed: () => {
+          listingFailed = true;
+          this.scheduleAccessRetry();
+        },
+        admitted: () => {
+          listingFailed = false;
+          this.clearAccessRetry();
+          this.accessRetryMs = INITIAL_STORAGE_RETRY_MS;
+          if (!accessReady || !this.docs) return;
+          // A refused pass can belong to one moved note. Back off instead
+          // of immediately requesting the same missing pass in a loop.
+          if (retryPass) {
+            retryPass = false;
+            this.scheduleAccessRetry();
+          } else this.restartDocuments();
+          this.files?.resumeUploads();
+          this.tree?.resumeAfterAccess();
+        },
         api: { listRoots: () => this.listRoots() },
         active: () => generation === this.generation,
         roleChangeActive: () => roleChangeGeneration === this.generation && this.binding !== null
@@ -1093,8 +1166,15 @@ export class RootRuntime {
         lost: (message) => this.changeAccess(binding, roleGate, message),
       }) : null;
       this.accessMonitor = monitor;
-      const checkAccess = monitor === null ? {} : { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason) };
-      await this.startupStep<unknown>(monitor?.check('feed') ?? Promise.resolve());
+      const checkAccess = monitor === null ? {} : {
+        checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason),
+        accessReady: () => monitor.ready,
+      };
+      // A kick can supersede the initial read. Join its queued listing before
+      // creating any producers, without reviving requests from the old epoch.
+      while (monitor && !monitor.ready && generation === this.generation) {
+        await this.startupStep(monitor.check('reconnect'));
+      }
       if (generation !== this.generation) return { committed, connected: false };
       roleGate.restoring = roleGate.role() === 'viewer';
       if (binding.upgradeReset && binding.upgradeEpoch === undefined) {
@@ -1126,9 +1206,35 @@ export class RootRuntime {
       accessReady = true;
       const adapter = isSharedBinding(binding) ? roleGate.adapter : this.adapter;
       const byteBudget = this.byteBudget;
-      const postThumbnail = async (post: () => Promise<void>) => {
+      const produce = async <T>(send: (...guards: [] | [ShareGuard]) => Promise<T>,
+        kind: 'write' | 'pass' | 'thumbnail' = 'write'): Promise<T> => {
+        if (!monitor) return send();
+        const guard = monitor.writeGuard();
+        guard.check();
+        if (kind !== 'pass' && roleGate.role() === 'viewer') throw new Error('Write access is required');
+        try {
+          return await send(guard);
+        } catch (error) {
+          if (generation === this.generation && error instanceof SyncApiError) {
+            if (error.kind === 'network' || error.kind === 'auth') {
+              monitor.invalidate();
+              this.scheduleAccessRetry();
+            } else if (error.kind === 'not_found' && kind !== 'write') {
+              // TreeSync and FileManager own their operation-specific refusals.
+              if (kind === 'pass') retryPass = true;
+              await monitor.check('refusal');
+            }
+          }
+          throw error;
+        }
+      };
+      const postThumbnail = async (post: (...guards: [] | [ShareGuard]) => Promise<void>) => {
         if (generation !== this.generation || roleGate.role() === 'viewer') return;
-        const write = post();
+        if (monitor && !monitor.ready) {
+          if (this.status.state === 'signed-out') return;
+          await monitor.confirmWrites();
+        }
+        const write = produce(post, 'thumbnail');
         this.thumbnailWrites.add(write);
         try { await write; } finally { this.thumbnailWrites.delete(write); }
       };
@@ -1139,8 +1245,10 @@ export class RootRuntime {
         api: {
           getContentThumbnail: (...args) => this.api.getContentThumbnail(...args),
           getVersionThumbnail: (...args) => this.api.getVersionThumbnail(...args),
-          putContentThumbnail: (...args) => postThumbnail(() => this.api.putContentThumbnail(...args)),
-          putVersionThumbnail: (...args) => postThumbnail(() => this.api.putVersionThumbnail(...args)),
+          putContentThumbnail: (id, hash, data, type) =>
+            postThumbnail((...guard) => this.api.putContentThumbnail(id, hash, data, type, ...guard)),
+          putVersionThumbnail: (id, version, data, type) =>
+            postThumbnail((...guard) => this.api.putVersionThumbnail(id, version, data, type, ...guard)),
         },
         store: this.store,
         renderer: this.createThumbnailRenderer(),
@@ -1264,7 +1372,7 @@ export class RootRuntime {
         },
         startUpload: async (vaultId, request) => {
           try {
-            const result = await this.api.startUpload(vaultId, request);
+            const result = await produce((...guard) => this.api.startUpload(vaultId, request, ...guard));
             if (result.status === 'committed') refreshStorageAfterCommit();
             return result;
           } catch (error: unknown) {
@@ -1272,12 +1380,12 @@ export class RootRuntime {
             throw error;
           }
         },
-        cancelUpload: (uploadId) => this.api.cancelUpload(uploadId),
-        cancelUploadIntent: (intentId) => this.api.cancelUploadIntent(intentId),
-        putPiece: (uploadId, index, data, sha256) => this.api.putPiece(uploadId, index, data, sha256),
+        cancelUpload: (uploadId) => produce((...guard) => this.api.cancelUpload(uploadId, ...guard)),
+        cancelUploadIntent: (intentId) => produce((...guard) => this.api.cancelUploadIntent(intentId, ...guard)),
+        putPiece: (uploadId, index, data, sha256) => produce((...guard) => this.api.putPiece(uploadId, index, data, sha256, ...guard)),
         commitUpload: async (uploadId) => {
           try {
-            const result = await this.api.commitUpload(uploadId);
+            const result = await produce((...guard) => this.api.commitUpload(uploadId, ...guard));
             refreshStorageAfterCommit();
             return result;
           } catch (error: unknown) {
@@ -1384,7 +1492,7 @@ export class RootRuntime {
         onNoteDocument: this.onNoteDocument,
         ...checkAccess,
         roleGate,
-        api: this.api,
+        api: { issuePasses: (ids) => produce((...guard) => this.api.issuePasses(ids, ...guard), 'pass') },
         store: this.store,
         adapter,
         syncUrl,
@@ -1410,7 +1518,10 @@ export class RootRuntime {
         },
         ...checkAccess,
         roleGate,
-        api: this.api,
+        api: {
+          getTree: (id) => this.api.getTree(id),
+          applyOps: (id, ops) => produce((...guard) => this.api.applyOps(id, ops, ...guard)),
+        },
         store: this.store,
         adapter,
         vaultId: binding.vaultId,
@@ -1629,6 +1740,11 @@ export class RootRuntime {
       let startingFeed = false;
       const feed = new RootFeed({
         ...checkAccess,
+        invalidateAccess: () => {
+          if (!monitor) return;
+          monitor.invalidate();
+          this.scheduleAccessRetry();
+        },
         api: this.api,
         store: this.store,
         rootId: binding.vaultId,
@@ -1713,6 +1829,7 @@ export class RootRuntime {
         if (retryReset && generation === this.generation) Object.assign(binding, retryReset);
       }
       await this.startupStep(this.refreshStatus(state, message));
+      if (listingFailed && initial === undefined && generation === this.generation) this.scheduleAccessRetry();
       throw error;
     }
   }
@@ -1743,6 +1860,8 @@ export class RootRuntime {
 
   /** Stops producers synchronously; their already-running work is drained by stopComponents. */
   private quiesceComponents(keepLocalAttachments = false): void {
+    this.clearAccessRetry();
+    this.accessMonitor?.invalidate();
     this.presence?.dispose();
     this.presence = null;
     this.clearIncomingProgress();
@@ -1908,6 +2027,7 @@ export class RootRuntime {
     }
     else if (status === 'offline') this.setState('offline');
     else if (status === 'signed-out') {
+      this.clearAccessRetry();
       this.acceptingWork = false;
       this.setState('signed-out');
     }

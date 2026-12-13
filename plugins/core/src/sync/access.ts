@@ -1,8 +1,8 @@
-import type { SyncApi } from './api';
+import type { ShareGuard, SyncApi } from './api';
 import type { RoleGate } from './roleGate';
 import { isSharedBinding, type Binding } from './store';
 
-export type AccessReason = 'feed' | 'refusal' | 'kick' | 'left';
+export type AccessReason = 'feed' | 'refusal' | 'kick' | 'left' | 'reconnect';
 export type AccessResult = 'unchanged' | 'changed' | 'lost';
 export type CheckAccess = (reason: AccessReason) => Promise<AccessResult>;
 
@@ -16,68 +16,98 @@ interface AccessMonitorDeps {
   persist(): Promise<void>;
   /** Stop producers synchronously; drain them outside the caller's work queue. */
   changed(): void;
+  invalidated?(): void;
+  admitted?(): void;
+  failed?(error: unknown): void;
   /** Stop producers and resume loss cleanup, including when accessLost was persisted. */
   lost(message: string): void;
 }
 
 /** An authenticated root listing distinguishes root access from session authentication. */
 export class AccessMonitor {
-  private flight: Promise<AccessResult> | null = null;
-  private kickFlight: Promise<AccessResult> | null = null;
-  private leftFlight: Promise<AccessResult> | null = null;
+  private flight?: { epoch: number; reason: AccessReason; started: boolean; result: Promise<AccessResult> };
+  private epoch = 0;
+  private confirmed = false;
   private lost = false;
   private left = false;
 
   constructor(private readonly deps: AccessMonitorDeps) {}
 
+  invalidate(): void {
+    this.epoch++;
+    this.confirmed = false;
+    this.deps.invalidated?.();
+  }
+
+  get ready(): boolean {
+    return this.deps.active() && !this.lost && (this.confirmed || !isSharedBinding(this.deps.binding));
+  }
+
+  async confirmWrites(): Promise<void> {
+    const guard = this.writeGuard();
+    if (!this.ready) await this.check('reconnect');
+    guard.check();
+  }
+
+  /** Captured before requesting credentials. A later admission cannot revive this request. */
+  writeGuard(): ShareGuard {
+    const epoch = this.epoch;
+    const check = () => {
+      if (epoch !== this.epoch || !this.ready) throw new Error('Shared access must be confirmed');
+    };
+    return { verify: async () => check(), check };
+  }
+
   check(reason: AccessReason): Promise<AccessResult> {
-    if (reason === 'kick') {
-      if (this.kickFlight !== null) return this.kickFlight;
-      const preceding = this.leftFlight ?? this.flight;
-      const run = preceding === null
-        ? this.startCheck()
-        : preceding.then(
-          () => this.startCheck(),
-          () => this.startCheck(),
-        );
-      const kickFlight = run.finally(() => {
-        if (this.kickFlight === kickFlight) this.kickFlight = null;
-      });
-      this.kickFlight = kickFlight;
-      return kickFlight;
-    }
-    if (reason === 'left') {
-      this.left = true;
-      if (this.leftFlight !== null) return this.leftFlight;
-      const preceding = this.kickFlight ?? this.flight;
-      const run = preceding === null
-        ? this.startCheck(true)
-        : preceding.then(
-          () => this.startCheck(true),
-          () => this.startCheck(true),
-        );
-      const leftFlight = run.finally(() => {
-        if (this.leftFlight === leftFlight) this.leftFlight = null;
-      });
-      this.leftFlight = leftFlight;
-      return leftFlight;
-    }
-    return this.startCheck();
-  }
-
-  private startCheck(honourLeft = false): Promise<AccessResult> {
-    if (this.flight !== null) return this.flight;
     if (this.lost) return Promise.resolve('lost');
-    if (!isSharedBinding(this.deps.binding) || !this.active(honourLeft)) {
-      return Promise.resolve('unchanged');
+    // settleAccess joins the decision that retired it to observe persistence failures.
+    if (reason === 'feed' && this.flight && !this.deps.active()) return this.flight.result;
+    const leaving = reason === 'left';
+    if (!isSharedBinding(this.deps.binding) || !this.active(leaving)) return Promise.resolve('unchanged');
+    const previous = this.flight;
+    if (previous?.epoch === this.epoch) {
+      if (reason === 'feed' || reason === 'reconnect' ||
+        previous.reason === reason && (!previous.started || leaving)) return previous.result;
+      // A refusal can share a read which has not yet gone on the wire.
+      if (reason === 'refusal' && !previous.started) {
+        this.invalidate();
+        previous.epoch = this.epoch;
+        return previous.result;
+      }
     }
-    this.flight = Promise.resolve().then(() => this.read(honourLeft)).finally(() => { this.flight = null; });
-    return this.flight;
+    if (leaving) this.left = true;
+    const urgent = reason === 'kick' || leaving || reason === 'refusal';
+    if (urgent) this.invalidate();
+    const run = async (): Promise<AccessResult> => {
+      // A queued Leave starts after role-change retirement has closed the
+      // previous generation. Its listing still belongs to the same binding.
+      if (leaving && this.deps.roleChangeActive()) flight.epoch = this.epoch;
+      flight.started = true;
+      try {
+        return await this.read(leaving, flight.epoch);
+      } catch (error) {
+        if (flight.epoch === this.epoch && this.deps.active() && !this.lost) {
+          this.invalidate();
+          this.deps.failed?.(error);
+        }
+        throw error;
+      } finally {
+        if (this.flight === flight) this.flight = undefined;
+      }
+    };
+    // Kick and Leave each need their own read after the preceding decision (even on failure).
+    const flight = {
+      epoch: this.epoch, reason, started: false,
+      result: urgent && previous ? previous.result.then(run, run) : Promise.resolve().then(run),
+    };
+    this.flight = flight;
+    return flight.result;
   }
 
-  private async read(honourLeft: boolean): Promise<AccessResult> {
+  private async read(honourLeft: boolean, epoch: number): Promise<AccessResult> {
     // SyncApi refreshes a rejected session once. Only a successful response proves loss.
     const binding = this.deps.binding;
+    if (this.lost) return 'lost';
     if (!this.active(honourLeft)) return 'unchanged';
     if (binding.accessLost !== undefined) {
       this.left ||= binding.accessLost === 'left';
@@ -88,8 +118,15 @@ export class AccessMonitor {
     // change retired its engine generation while the Leave check was queued.
     if (!this.active(honourLeft)) return 'unchanged';
     const root = roots.find((entry) => entry.id === binding.vaultId);
+    // Preserve a role transition preceding Leave. Only Leave's own read may
+    // establish loss, and no superseded response can reopen the write gate.
+    if (epoch !== this.epoch && !(this.left && root && root.role !== binding.role)) return 'unchanged';
     if (root === undefined) return this.lose();
-    if (root.role === binding.role) return 'unchanged';
+    if (root.role === binding.role) {
+      this.admit(epoch);
+      return 'unchanged';
+    }
+    if (this.confirmed) this.invalidate();
     binding.roleEpoch = (binding.roleEpoch ?? 0) + 1;
     if (root.role === 'viewer') {
       binding.accessReset = true;
@@ -104,7 +141,15 @@ export class AccessMonitor {
     // Block old producers before persistence yields, including work on other nodes.
     this.deps.changed();
     await this.deps.persist();
+    // At startup no producers exist yet. Live role changes retire the generation instead.
+    this.admit(epoch);
     return 'changed';
+  }
+
+  private admit(epoch: number): void {
+    if (epoch !== this.epoch || this.confirmed || !this.deps.active() || this.lost) return;
+    this.confirmed = true;
+    this.deps.admitted?.();
   }
 
   private active(honourLeft: boolean): boolean {

@@ -66,6 +66,7 @@ export type FileManagerStartState =
 export interface FileManagerDeps {
   onMoved?: (rootId: string) => void;
   checkAccess?: CheckAccess;
+  accessReady?: () => boolean;
   roleGate?: RoleGate;
   byteBudget: ByteBudget;
   /** The root inventory may already have disproved a matching mtime and size at startup. */
@@ -575,6 +576,17 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     this.hooks.push({ nodeId, kind });
     if (this.started) void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
     return Promise.resolve();
+  }
+
+  /** Wake queued work immediately after re-admission. Quota has its own park and timer. */
+  resumeUploads(): void {
+    if (this.disposed || !this.started || this.deps.accessReady?.() === false) return;
+    if (this.needsReconciliation && !this.startJob) {
+      void this.start().catch(() => undefined);
+      return;
+    }
+    if (this.retryTimer !== null) this.updateStart('clear');
+    void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
   }
 
   private async flushHooks(): Promise<void> {
@@ -1325,6 +1337,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private async announce(nodeId: string, disk: DiskSnapshot): Promise<StartUploadResponse | null> {
     const node = this.node(nodeId);
     if (!node || this.disposed || !await this.mayUploadEmpty(node, disk)) return null;
+    if (this.deps.accessReady?.() === false) throw new Error('Attachment upload is waiting for access');
     const transfer = this.uploads.get(nodeId);
     if (!transfer?.intentId || transfer.sha256 !== disk.sha256) throw invalidResponse();
     // Keep an admission slot for every earlier unannounced job. Otherwise a
@@ -1532,7 +1545,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (this.disposed || this.retryTimer !== null) return;
     for (const job of [...this.jobs]) {
       if (this.handedOver.has(job.nodeId)) continue;
-      if (job.direction === 'up' && this.quotaBlocked !== null) continue;
+      if (job.direction === 'up' && (this.quotaBlocked !== null || this.deps.accessReady?.() === false)) continue;
       const key = this.jobKey(job);
       if (this.laneJobs.has(key)) continue;
       const node = this.node(job.nodeId);
@@ -1566,7 +1579,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   private async executeJob(job: Job, signal: TransferSignal): Promise<void> {
     if (this.disposed || this.retryTimer !== null || this.handedOver.has(job.nodeId)) return;
-    if (job.direction === 'up' && this.quotaBlocked !== null) return;
+    if (job.direction === 'up' && (this.quotaBlocked !== null || this.deps.accessReady?.() === false)) return;
     await this.waitForLocalCreates();
     signal.throwIfAborted();
     const node = this.node(job.nodeId);
@@ -1595,7 +1608,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       if (signal.aborted) throw error;
       if (this.handedOver.has(job.nodeId)) return;
       if (this.disposed) return;
-      if (error instanceof SyncApiError && error.kind === 'not_found') {
+      // Upload mutations already rechecked this refusal in mutate().
+      if (job.direction === 'down' && error instanceof SyncApiError && error.kind === 'not_found') {
         const access = await this.deps.checkAccess?.('refusal');
         if (access === 'changed' || access === 'lost') return;
       }
@@ -2059,6 +2073,10 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       this.retryTimer = null;
     } else if (retry === 'arm' && !this.disposed && this.retryTimer === null) {
       this.retryTimer = this.deps.clock.setTimeout(() => {
+        if (this.deps.accessReady?.() === false) {
+          this.updateStart('clear');
+          return;
+        }
         // A new attempt clears the fired timer while publishing starting. A
         // joined attempt already reports starting but still must release the handle.
         if (this.started && this.needsReconciliation) {

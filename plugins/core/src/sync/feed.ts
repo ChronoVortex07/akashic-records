@@ -59,6 +59,7 @@ interface FeedClientDeps {
 
 interface RootFeedDeps {
   checkAccess?: CheckAccess;
+  invalidateAccess?: () => void;
   api: FeedApi;
   store: LocalStore;
   rootId: string;
@@ -194,7 +195,10 @@ export class FeedClient {
       this.socket = null;
       const code = typeof event === 'number' ? event : event.code;
       if (code === 4401) void this.handleUnauthorized();
-      else this.connectionFailed();
+      else {
+        if (code === 4403) void this.checkAccess?.('kick').catch(() => undefined);
+        this.connectionFailed();
+      }
     };
     socket.onerror = () => {
       if (!this.running || this.socket !== socket) return;
@@ -206,22 +210,6 @@ export class FeedClient {
 
   private async handleUnauthorized(): Promise<void> {
     if (!this.running) return;
-    if (this.checkAccess !== undefined) {
-      try {
-        const result = await this.checkAccess('kick');
-        if (result === 'lost' || !this.running) return;
-        this.token = await this.api.getAccessToken();
-        this.unauthorizedCloses = 0;
-        await this.connect();
-        return;
-      } catch (error) {
-        if (!(error instanceof SyncApiError) || error.kind !== 'auth') {
-          this.connectionFailed();
-          return;
-        }
-        // Invalid sessions retain the existing one-refresh/sign-out path.
-      }
-    }
     if (this.unauthorizedCloses >= 1 || this.token === null) {
       this.signedOut();
       return;
@@ -443,9 +431,11 @@ export class RootFeed {
       this.setStatus('connected');
       void this.catchUp().catch(() => undefined);
     } else if (status === 'offline') {
+      this.deps.invalidateAccess?.();
       this.setStatus('offline');
       this.startPolling();
     } else if (status === 'signed-out') {
+      this.deps.invalidateAccess?.();
       this.running = false;
       this.clearCatchUpRetry();
       this.stopPolling();

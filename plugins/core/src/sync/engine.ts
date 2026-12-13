@@ -1408,9 +1408,7 @@ export class SyncEngine {
     this.hubServiceUrl = null;
     this.offRevoked?.();
     this.offRevoked = null;
-    this.docSocket?.destroy();
-    this.docSocket = null;
-    this.docSocketUrl = null;
+    this.retireDocSocket();
     this.editorBindingToken = {};
     this.emitStatus();
   }
@@ -1421,19 +1419,27 @@ export class SyncEngine {
     if (rootId !== undefined) await this.stopRoot(rootId, 'stop');
   }
 
+  private pauseNetwork(): void {
+    for (const { runtime } of this.held.values()) runtime.pauseNetwork();
+    this.retireDocSocket();
+  }
+
+  private retireDocSocket(): void {
+    const socket = this.docSocket;
+    this.docSocket = null;
+    this.docSocketUrl = null;
+    socket?.destroy();
+  }
+
   async onResume(): Promise<void> {
+    this.pauseNetwork();
     await this.changeTail;
     this.hub?.reconnect();
     this.readAccountStorage(true);
-    const staleDocSocket = this.docSocket;
-    this.docSocket = null;
-    this.docSocketUrl = null;
-    staleDocSocket?.disconnect();
     await Promise.allSettled([...this.held.values()].map(async (held) => {
       if (held.record.restorePending) await this.startRoot(held.record);
       await held.runtime.onResume();
     }));
-    staleDocSocket?.destroy();
   }
 
   /** A held file root can still be waiting for its identity, without a running storage reader. */
@@ -1896,7 +1902,14 @@ export class SyncEngine {
       return this.hub;
     }
     const hub = new FeedHub({
-      api: this.api,
+      api: {
+        getAccessToken: () => this.api.getAccessToken(),
+        onUnauthorized: (token) => {
+          // The hub waits for credentials before publishing a new status.
+          for (const { runtime } of this.held.values()) runtime.accessMonitor?.invalidate();
+          return this.api.onUnauthorized(token);
+        },
+      },
       wsUrl: feedHubUrl(serviceUrl),
       openSocket: (url, protocols) => { this.checkActive(); return this.openFeedSocket(url, protocols); },
       ...(this.random === undefined ? {} : { random: this.random }),
@@ -1909,7 +1922,7 @@ export class SyncEngine {
   private activateHub(hub: FeedHub): void {
     this.checkActive();
     this.offRevoked ??= hub.onRevoked((rootId) => {
-      void this.held.get(rootId)?.runtime.checkAccess('kick');
+      void this.held.get(rootId)?.runtime.checkAccess('kick').catch(() => undefined);
     });
   }
 
@@ -1924,9 +1937,17 @@ export class SyncEngine {
       if (this.docSocketUrl !== url) throw new Error('All roots must use the same document service');
       return this.docSocket;
     }
-    this.docSocket = this.createDocSocket(url);
+    const socket = this.createDocSocket(url);
+    this.docSocket = socket;
     this.docSocketUrl = url;
-    return this.docSocket;
+    // Hocuspocus emits disconnect before scheduling its own reconnect. Never
+    // let the old transport reattach providers or drain its outbound queue.
+    socket.on('disconnect', ({ event }: { event: CloseEvent }) => {
+      if (this.docSocket !== socket || this.lifecycle.signal.aborted) return;
+      this.retireDocSocket();
+      for (const { runtime } of this.held.values()) runtime.documentDisconnected(event.code);
+    });
+    return socket;
   }
 
   private rootOpenNotes(rootId: string): OpenNotesSource {
@@ -1943,6 +1964,9 @@ export class SyncEngine {
   private ensureVaultListener(): void {
     this.checkActive();
     if (this.offVault !== null) return;
+    if (typeof window !== 'undefined') {
+      window.addEventListener?.('offline', () => this.pauseNetwork(), { signal: this.lifecycle.signal });
+    }
     this.offVault = this.adapter.onChange((change) => {
       if (change.kind === 'folder' && change.type === 'delete' &&
         nameKey(change.path.split('/')[0]!) !== '.trash' && change.path.split('/').every((part) => validateName(part) === null)) {

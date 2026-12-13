@@ -23,6 +23,7 @@ import type { TreeSync } from '../src/sync/tree';
 import { deferred, flush } from './helpers';
 import { MemoryVault } from './memoryVault';
 
+const writeGuard = expect.objectContaining({ check: expect.any(Function), verify: expect.any(Function) });
 const R = '1'.repeat(32), N = '2'.repeat(32), M = '3'.repeat(32), NOTE = '4'.repeat(32);
 const FILE = '5'.repeat(32), USER = '6'.repeat(32), SESSION = '7'.repeat(32), VERSION = '8'.repeat(32);
 const CREATE = '9'.repeat(32), RENAME_OP = 'a'.repeat(32), CREATE_OP = 'b'.repeat(32), LOCAL = 'c'.repeat(32);
@@ -563,7 +564,9 @@ describe('split adoption', () => {
     expect(saved.getText('content').toString()).toBe('base only in the survivor');
     expect(Y.encodeStateVector(saved)).toEqual(Y.encodeStateVector(edit));
     expect(await f.registry.downloadMode(N, FILE)).toBe('available-offline');
-    expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([N, [expect.objectContaining({ op_id: CREATE_OP, node_id: CREATE })]]);
+    expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
+      N, [expect.objectContaining({ op_id: CREATE_OP, node_id: CREATE })], writeGuard,
+    ]);
     const attached = await f.engine.attach(NOTE, 'live');
     await vi.waitFor(() => expect(f.server.liveText(NOTE)).toBe('base only in the survivor'));
     expect(attached.getText('content').toString()).toBe('base only in the survivor');
@@ -658,7 +661,7 @@ describe('split adoption', () => {
     f.vault.emit({ type: 'rename', kind: 'file', oldPath: `${path}/Note.md`, path: `${path}/After.md` });
 
     await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
-      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'After.md' })],
+      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'After.md' })], writeGuard,
     ]));
     await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
   });
@@ -680,7 +683,7 @@ describe('split adoption', () => {
     await f.engine.stopRoot(R, 'left');
 
     await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
-      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'Deferred.md' })],
+      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'Deferred.md' })], writeGuard,
     ]));
     await vi.waitFor(async () => expect(await f.registry.deferredVaultChanges()).toEqual([]));
   });
@@ -702,7 +705,7 @@ describe('split adoption', () => {
     await f.vault.rename(`${path}/Note.md`, `${path}/After.md`);
     f.vault.emit({ type: 'rename', kind: 'file', oldPath: `${path}/Note.md`, path: `${path}/After.md` });
     await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
-      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'After.md' })],
+      N, [expect.objectContaining({ type: 'rename', node_id: NOTE, name: 'After.md' })], writeGuard,
     ]));
   });
 

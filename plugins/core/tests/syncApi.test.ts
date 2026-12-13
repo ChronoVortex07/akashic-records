@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { NetworkError, type HttpResponse, type HttpTransport } from '../src/client/transport';
+import { deferred } from './helpers';
 import {
   CLIENT_REVISION,
   CLIENT_REVISION_HEADER,
@@ -721,6 +722,45 @@ describe('SyncApi', () => {
       ['POST', `https://service.test/base/v2/invitations/${'3'.repeat(32)}/decline`, undefined],
     ]);
   });
+
+  it.each(['getAccessToken', 'onUnauthorized'] as const)(
+    "a token refresh cannot release a retired generation's request (%s)", async (method) => {
+      const auth = authSource();
+      const token = deferred<string>();
+      const waiting = deferred<void>();
+      let retired = false;
+      const guard = {
+        verify: async () => undefined,
+        check: () => { if (retired) throw new Error('retired'); },
+      };
+      const transport = vi.fn(async () => response(401, {}));
+      const api = new SyncApi(transport, auth, 'https://service.test', 1_000);
+      const data = new Uint8Array([1, 2, 3]);
+      const calls = [
+        () => api.applyOps(vaultId, [], guard),
+        () => api.issuePasses([nodeId], guard),
+        () => api.startUpload(vaultId, { intent_id: uploadId, node_id: nodeId, sha256: fileSha256,
+          size: 3, base_version_id: null }, guard),
+        () => api.putPiece(uploadId, 0, data, pieceSha256, guard),
+        () => api.commitUpload(uploadId, guard),
+        () => api.cancelUpload(uploadId, guard),
+        () => api.cancelUploadIntent(uploadId, guard),
+        () => api.putContentThumbnail(nodeId, fileSha256, data, 'image/jpeg', guard),
+        () => api.putVersionThumbnail(nodeId, versionId, data, 'image/jpeg', guard),
+      ];
+      let count = 0;
+      auth[method].mockImplementation(() => {
+        if (++count === calls.length) waiting.resolve();
+        return token.promise;
+      });
+      const requests = Promise.allSettled(calls.map((call) => call()));
+      await waiting.promise;
+      retired = true;
+      token.resolve('refreshed');
+      const results = await requests;
+      expect(transport).toHaveBeenCalledTimes(method === 'getAccessToken' ? 0 : calls.length);
+      for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: new Error('retired') });
+    });
 
   it.each(['getAccessToken', 'onUnauthorized'] as const)('stops if the sign-in changes during %s', async (method) => {
     const auth = { ...authSource(), accountGeneration: 1 };

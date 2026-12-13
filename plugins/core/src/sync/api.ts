@@ -271,30 +271,31 @@ export class SyncApi {
     return this.request('/v2/storage', 'GET', undefined, parseStorageInfo);
   }
 
-  startUpload(vaultId: string, request: StartUploadRequest): Promise<StartUploadResponse> {
+  startUpload(vaultId: string, request: StartUploadRequest, guard?: ShareGuard): Promise<StartUploadResponse> {
     return this.request(
       `/v2/vaults/${segment(vaultId)}/uploads`,
       'POST',
       request,
       parseStartUploadResponse,
+      this.timeoutMs, guard,
     );
   }
 
-  async cancelUpload(uploadId: string): Promise<void> {
+  async cancelUpload(uploadId: string, guard?: ShareGuard): Promise<void> {
     const response = await this.authenticatedResponse(
-      `/v2/uploads/${segment(uploadId)}`, 'DELETE', { timeoutMs: this.timeoutMs },
+      `/v2/uploads/${segment(uploadId)}`, 'DELETE', { timeoutMs: this.timeoutMs, guard },
     );
     if (response.status !== 204) throw responseError(response);
   }
 
-  async cancelUploadIntent(intentId: string): Promise<void> {
+  async cancelUploadIntent(intentId: string, guard?: ShareGuard): Promise<void> {
     const response = await this.authenticatedResponse(
-      `/v2/upload-intents/${segment(intentId)}`, 'DELETE', { timeoutMs: this.timeoutMs },
+      `/v2/upload-intents/${segment(intentId)}`, 'DELETE', { timeoutMs: this.timeoutMs, guard },
     );
     if (response.status !== 204) throw responseError(response);
   }
 
-  putPiece(uploadId: string, index: number, data: Uint8Array, sha256: string): Promise<PieceResponse> {
+  putPiece(uploadId: string, index: number, data: Uint8Array, sha256: string, guard?: ShareGuard): Promise<PieceResponse> {
     return this.requestWithOptions(
       `/v2/uploads/${segment(uploadId)}/pieces/${encodeURIComponent(String(index))}`,
       'PUT',
@@ -304,19 +305,19 @@ export class SyncApi {
           'Content-Type': 'application/octet-stream',
           'X-Piece-Sha256': sha256,
         },
-        timeoutMs: this.transferTimeoutMs,
+        timeoutMs: this.transferTimeoutMs, guard,
       },
       parsePieceResponse,
     );
   }
 
-  commitUpload(uploadId: string): Promise<CommitResponse> {
+  commitUpload(uploadId: string, guard?: ShareGuard): Promise<CommitResponse> {
     return this.request(
       `/v2/uploads/${segment(uploadId)}/commit`,
       'POST',
       {},
       parseCommitResponse,
-      this.transferTimeoutMs,
+      this.transferTimeoutMs, guard,
     );
   }
 
@@ -346,22 +347,23 @@ export class SyncApi {
     sha256: string,
     data: Uint8Array,
     type: ThumbnailType,
+    guard?: ShareGuard,
   ): Promise<void> {
-    return this.putThumbnailAt(`/v2/files/${segment(nodeId)}/thumbnails/${segment(sha256)}`, data, type);
+    return this.putThumbnailAt(`/v2/files/${segment(nodeId)}/thumbnails/${segment(sha256)}`, data, type, guard);
   }
 
-  putVersionThumbnail(nodeId: string, versionId: string, data: Uint8Array, type: ThumbnailType): Promise<void> {
-    return this.putThumbnailAt(`/v2/files/${segment(nodeId)}/versions/${segment(versionId)}/thumbnail`, data, type);
+  putVersionThumbnail(nodeId: string, versionId: string, data: Uint8Array, type: ThumbnailType, guard?: ShareGuard): Promise<void> {
+    return this.putThumbnailAt(`/v2/files/${segment(nodeId)}/versions/${segment(versionId)}/thumbnail`, data, type, guard);
   }
 
-  private async putThumbnailAt(path: string, data: Uint8Array, type: ThumbnailType): Promise<void> {
+  private async putThumbnailAt(path: string, data: Uint8Array, type: ThumbnailType, guard?: ShareGuard): Promise<void> {
     const response = await this.authenticatedResponse(
       path,
       'PUT',
       {
         body: Uint8Array.from(data).buffer,
         headers: { 'Content-Type': type },
-        timeoutMs: this.timeoutMs,
+        timeoutMs: this.timeoutMs, guard,
       },
     );
     if (response.status < 200 || response.status >= 300) throw responseError(response);
@@ -413,16 +415,16 @@ export class SyncApi {
     return this.request(`/v2/vaults/${segment(vaultId)}/tree`, 'GET', undefined, parseTreeSnapshot);
   }
 
-  applyOps(vaultId: string, ops: TreeOp[]): Promise<ApplyOpsResponse> {
-    return this.request(`/v2/vaults/${segment(vaultId)}/ops`, 'POST', { ops }, parseApplyOpsResponse);
+  applyOps(vaultId: string, ops: TreeOp[], guard?: ShareGuard): Promise<ApplyOpsResponse> {
+    return this.request(`/v2/vaults/${segment(vaultId)}/ops`, 'POST', { ops }, parseApplyOpsResponse, this.timeoutMs, guard);
   }
 
   getFeed(vaultId: string, after: number): Promise<FeedPage> {
     return this.request(`/v2/vaults/${segment(vaultId)}/feed?after=${encodeURIComponent(String(after))}`, 'GET', undefined, parseFeedPage);
   }
 
-  issuePasses(nodeIds: string[]): Promise<PassesResponse> {
-    return this.request('/v2/passes', 'POST', { node_ids: nodeIds }, parsePassesResponse);
+  issuePasses(nodeIds: string[], guard?: ShareGuard): Promise<PassesResponse> {
+    return this.request('/v2/passes', 'POST', { node_ids: nodeIds }, parsePassesResponse, this.timeoutMs, guard);
   }
 
   listVersions(nodeId: string): Promise<VersionsResponse> {

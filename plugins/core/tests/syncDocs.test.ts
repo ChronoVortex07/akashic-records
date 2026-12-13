@@ -1513,6 +1513,35 @@ describe('DocManager', () => {
     );
   });
 
+  it('reset drops a closed note’s cached pass and late grants from the old connection', async () => {
+    const server = await serverWith([[NOTE_ID, 'hello']]);
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault, NOTE_ID, 'Note.md');
+    const { manager, api } = makeManager(server, store, vault, [NOTE_ID]);
+    await manager.attach(NOTE_ID, 'once');
+    const issue = vi.mocked(api.issuePasses);
+    issue.mockClear();
+    manager.resetNetwork();
+    await manager.resume([]);
+    await manager.attach(NOTE_ID, 'once');
+    expect(issue).toHaveBeenCalledOnce();
+
+    const late = deferred<Awaited<ReturnType<PassApi['issuePasses']>>>();
+    const old = issue.getMockImplementation()!;
+    manager.resetNetwork();
+    await manager.resume([]);
+    issue.mockClear().mockReturnValueOnce(late.promise);
+    const interrupted = manager.attach(NOTE_ID, 'once').catch(() => undefined);
+    await waitFor(() => issue.mock.calls.length === 1, 'pass did not start');
+    manager.resetNetwork();
+    await interrupted;
+    await manager.resume([]);
+    late.resolve(await old([NOTE_ID]));
+    await manager.attach(NOTE_ID, 'once');
+    expect(issue).toHaveBeenCalledTimes(2);
+  });
+
   it('resume with expired pass renews and sends edits made while disconnected', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
     const store = await makeStore();

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CapabilitiesV2 } from '../src/client/contract';
 import type { Clock } from '../src/client/connection';
-import { SyncApiError } from '../src/sync/api';
+import { SyncApi, SyncApiError } from '../src/sync/api';
 import type { BindingPlan } from '../src/sync/binding';
 import type { FeedPage, NodeView, TreeOp } from '../src/sync/contract';
 import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engine';
@@ -32,6 +32,7 @@ const SESSION_ID = '44444444444444444444444444444444';
 const THUMBNAIL_VERSION = '55555555555555555555555555555555';
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0x01]);
 
+const writeGuard = expect.objectContaining({ check: expect.any(Function), verify: expect.any(Function) });
 const runningServers: TestServer[] = [];
 const runningEngines: SyncEngine[] = [];
 const runningRegistries: Registry[] = [];
@@ -304,7 +305,7 @@ describe('SyncEngine lifecycle', () => {
     await f.engine.accessSettled;
     expect(f.engine.isReadOnly('Note.md')).toBe(false);
     expect(f.docSockets.length).toBe(sockets);
-    expect(passes).toHaveBeenCalledWith([NOTE_ID]);
+    expect(passes).toHaveBeenCalledWith([NOTE_ID], writeGuard);
     const doc = await f.engine.attach(NOTE_ID, 'live');
     doc.getText('content').insert(5, ' editable');
     await waitFor(() => f.server.liveText(NOTE_ID) === 'hello editable', 'upgraded edit did not sync');
@@ -473,7 +474,7 @@ describe('SyncEngine lifecycle', () => {
     ] });
     await tree.flush();
     expect(listing).toHaveBeenCalledOnce();
-    expect(apply).toHaveBeenLastCalledWith(VAULT_ID, [expect.objectContaining({ node_id: NOTE_ID })]);
+    expect(apply).toHaveBeenLastCalledWith(VAULT_ID, [expect.objectContaining({ node_id: NOTE_ID })], writeGuard);
     expect(await f.store.queued()).toEqual([]);
     expect(f.engine.roleGate?.role()).toBe('editor');
     expect(await f.vault.readText('Note.md')).toBe('hello');
@@ -781,6 +782,260 @@ describe('SyncEngine lifecycle', () => {
     expect(listing).toHaveBeenCalledTimes(3);
   });
 
+  describe.each(['startup', 'resume', 'socket'] as const)('%s', (trigger) => {
+    it.each(['absent', 'viewer', 'editor'] as const)(
+      'no shared producer sends before fresh listing on startup, resume or ordinary socket reconnect (%s)', async (role) => {
+        const clock = new FakeClock();
+        const f = await makeFixture({ clock,
+          getTree: async () => ({ seq: 0, nodes: [{ ...nodeView(), text_sha256: await sha256('hello') }, fileNodeView()] }),
+          startUpload: vi.fn(async () => { throw new SyncApiError('unavailable', 'try later'); }),
+        });
+        const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
+        await putFile(f.store, f.vault);
+        await f.start(shared);
+        const runtime = runtimeOf(f.engine);
+        await runtime.attachmentsReady();
+        const doc = await f.engine.attach(NOTE_ID, 'live');
+        const old = f.docSockets.at(-1)!;
+        old.webSocket!.send = vi.fn();
+        doc.getText('content').insert(5, ' queued');
+        await waitForAsync(async () => (await f.store.noteUploads()).length === 1, 'edit was not durable');
+        expect(await f.store.transfers()).toHaveLength(1);
+        const folder = 'c'.repeat(32);
+        await f.store.mutate({ enqueueOps: [{ op_id: 'd'.repeat(32), type: 'create', node_id: folder,
+          parent_id: null, name: 'Pending', kind: 'folder' }] });
+        if (trigger === 'startup') await f.engine.stop();
+
+        const api = f.api;
+        api.applyOps = vi.fn(async (_id: string, ops: TreeOp[]) => ({ results: ops.map((op) => ({
+          op_id: op.op_id, status: 'ok' as const, node: { ...nodeView(), id: folder, kind: 'folder' as const, name: 'Pending' },
+        })) }));
+        api.startUpload = vi.fn(async () => ({ status: 'open' as const, upload_id: FILE_ID,
+          piece_bytes: 4_194_304, missing: [0], result: null }));
+        const content = { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('local attachment'), size: 16 };
+        api.commitUpload = vi.fn(async () => ({ node: { ...fileNodeView(), content },
+          version_id: content.version_id, replaced: null }));
+        const passes = vi.spyOn(api, 'issuePasses');
+        const listing = deferred<void>();
+        const list = vi.fn(async () => {
+          await listing.promise;
+          return role === 'absent' ? [] : [{ id: VAULT_ID, name: 'Test vault', kind: 'folder' as const,
+            role, ownerName: 'Alex', parent: null, leadRootId: null }];
+        });
+        api.listRoots = list;
+        const work: Promise<unknown>[] = [];
+        if (trigger === 'startup') work.push(f.start(shared));
+        else {
+          const { tree, thumbnails } = runtime as unknown as { tree: TreeSync,
+            thumbnails: { deps: { api: Pick<SyncEngineApi, 'putContentThumbnail' | 'putVersionThumbnail'> } } };
+          if (trigger === 'resume') work.push(f.engine.onResume());
+          else old.webSocket!.close();
+          await waitFor(() => list.mock.calls.length > 0 || f.server.liveText(NOTE_ID) === 'hello queued',
+            'disconnect did not request access');
+          work.push(tree.flush(), thumbnails.deps.api.putContentThumbnail(FILE_ID, content.sha256, JPEG, 'image/jpeg'),
+            thumbnails.deps.api.putVersionThumbnail(FILE_ID, THUMBNAIL_VERSION, JPEG, 'image/jpeg'));
+          clock.advance(2_000);
+        }
+        const done = Promise.allSettled(work);
+        try {
+          await waitFor(() => list.mock.calls.length > 0, 'missing access check', 500);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          expect(api.applyOps).not.toHaveBeenCalled();
+          expect(api.startUpload).not.toHaveBeenCalled();
+          expect(api.putPiece).not.toHaveBeenCalled();
+          expect(api.commitUpload).not.toHaveBeenCalled();
+          expect(api.putContentThumbnail).not.toHaveBeenCalled();
+          expect(api.putVersionThumbnail).not.toHaveBeenCalled();
+          expect(passes).not.toHaveBeenCalled();
+          const relayText = f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID);
+          expect(relayText).toBe('hello');
+        } finally {
+          listing.resolve();
+          await done;
+        }
+        if (role === 'editor') {
+          await waitFor(() => f.server.liveText(NOTE_ID) === 'hello queued' || f.server.kapi.text(NOTE_ID) === 'hello queued',
+            'pending note did not resume');
+          await waitForAsync(async () => !(await f.store.transfers()).length && !(await f.store.queued()).length,
+            'pending file and create did not resume');
+          expect(api.applyOps).toHaveBeenCalledOnce();
+          expect(api.putPiece).toHaveBeenCalledOnce();
+          expect(api.commitUpload).toHaveBeenCalledOnce();
+          if (trigger !== 'startup') {
+            expect(api.putContentThumbnail).toHaveBeenCalledExactlyOnceWith(FILE_ID, content.sha256, JPEG, 'image/jpeg', writeGuard);
+            expect(api.putVersionThumbnail).toHaveBeenCalledExactlyOnceWith(FILE_ID, THUMBNAIL_VERSION, JPEG, 'image/jpeg', writeGuard);
+          }
+          expect(passes).toHaveBeenCalled();
+        } else {
+          await waitForAsync(async () => role === 'absent' ? (await f.store.getBinding()) === null
+            : (await f.store.getBinding())?.role === 'viewer', 'access change was not applied');
+          await f.engine.accessSettled;
+          if (role === 'viewer') expect(await f.vault.readText('Note.md')).toBe('hello');
+          expect(api.applyOps).not.toHaveBeenCalled();
+          expect(api.startUpload).not.toHaveBeenCalled();
+          expect(api.putContentThumbnail).not.toHaveBeenCalled();
+          expect(api.putVersionThumbnail).not.toHaveBeenCalled();
+          expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+        }
+      });
+  });
+
+  it('a new admission cannot release either cancellation waiting for credentials', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const token = deferred<string>();
+    const transport = vi.fn(async () => ({ status: 204, headers: {}, text: '' }));
+    const auth = { getAccessToken: vi.fn(() => token.promise), onUnauthorized: async () => null };
+    const api = new SyncApi(transport, auth, 'https://service.test', 1_000);
+    f.api.cancelUpload = api.cancelUpload.bind(api);
+    f.api.cancelUploadIntent = api.cancelUploadIntent.bind(api);
+    const files = (runtimeOf(f.engine) as unknown as { files: { deps: FileManagerDeps } }).files;
+    const pending = Promise.allSettled([
+      files.deps.api.cancelUpload(FILE_ID), files.deps.api.cancelUploadIntent(FILE_ID),
+    ]);
+    expect(auth.getAccessToken).toHaveBeenCalledTimes(2);
+    await f.engine.accessMonitor!.check('kick');
+    token.resolve('current');
+    expect((await pending).map(({ status }) => status)).toEqual(['rejected', 'rejected']);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('reconnecting a shared socket cannot replay its old provider queue', async () => {
+    const outbound = vi.fn();
+    let recording = false;
+    class RecordingSocket extends WebSocket {
+      override send(data: Parameters<WebSocket['send']>[0]): void {
+        if (recording) outbound(data);
+        super.send(data);
+      }
+    }
+    let socket!: HocuspocusProviderWebsocket;
+    const f = await makeFixture({ createDocSocket: (url) => {
+      socket = new HocuspocusProviderWebsocket({ url, WebSocketPolyfill: RecordingSocket,
+        delay: 10, minDelay: 10, maxDelay: 20, jitter: false });
+      return socket;
+    } });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const doc = await f.engine.attach(NOTE_ID, 'live');
+    const old = socket;
+    const held = vi.spyOn(old.webSocket!, 'send').mockImplementation(() => undefined);
+    doc.getText('content').insert(5, ' rejected');
+    await waitFor(() => held.mock.calls.length > 0, 'no delayed frame');
+    await waitForAsync(async () => (await f.store.noteUploads()).length === 1, 'missing pending upload');
+    const listing = deferred<never[]>();
+    f.api.listRoots = () => listing.promise;
+    recording = true;
+    old.webSocket!.close();
+    await waitFor(() => old.webSocket === null || old.identifier > 1, 'physical socket did not close');
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(outbound).not.toHaveBeenCalled();
+      expect(old.configuration.providerMap.size).toBe(0);
+      expect(old.shouldConnect).toBe(false);
+    } finally {
+      listing.resolve([]);
+    }
+    await waitForAsync(async () => await f.store.getBinding() === null, 'loss was not confirmed');
+    await f.engine.accessSettled;
+    expect(outbound).not.toHaveBeenCalled();
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+  });
+
+  it('a kick during the startup listing keeps startup closed until the newer read succeeds', async () => {
+    const f = await makeFixture();
+    const initial = deferred<void>();
+    const fresh = deferred<void>();
+    const list = f.api.listRoots!;
+    const listing = vi.spyOn(f.api, 'listRoots')
+      .mockImplementationOnce(async () => { await initial.promise; return list(); })
+      .mockImplementationOnce(async () => { await fresh.promise; return list(); });
+    const ops = vi.spyOn(f.api, 'applyOps');
+    await f.store.mutate({ enqueueOps: [{ op_id: 'b'.repeat(32), type: 'rename', node_id: NOTE_ID,
+      name: 'Note.md', expected_revision: 1 }] });
+    const starting = f.start({ ...binding(f.server), role: 'editor' });
+    await waitFor(() => listing.mock.calls.length === 1, 'initial listing missing');
+    const kicked = runtimeOf(f.engine).checkAccess('kick');
+    const finished = Promise.allSettled([starting, kicked]);
+    initial.resolve();
+    try {
+      await waitFor(() => listing.mock.calls.length === 2, 'kick listing missing');
+      expect(ops).not.toHaveBeenCalled();
+    } finally {
+      fresh.resolve();
+    }
+    expect((await finished).map(({ status }) => status)).toEqual(['fulfilled', 'fulfilled']);
+    expect(ops).toHaveBeenCalledOnce();
+    expect(f.engine.getStatus().state).toBe('live');
+  });
+
+  it('retries a cold failed listing with the original queued work', async () => {
+    const clock = new FakeClock();
+    const f = await makeFixture({ clock });
+    const op = { op_id: 'b'.repeat(32), type: 'rename' as const, node_id: NOTE_ID, name: 'Note.md', expected_revision: 1 };
+    await f.store.mutate({ enqueueOps: [op] });
+    vi.spyOn(f.api, 'listRoots').mockRejectedValueOnce(new SyncApiError('network', 'offline'));
+    const apply = vi.spyOn(f.api, 'applyOps');
+    await expect(f.start({ ...binding(f.server), role: 'editor' })).rejects.toThrow('offline');
+    expect(apply).not.toHaveBeenCalled();
+    expect(await f.store.queued()).toMatchObject([op]);
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    clock.advance(2_000);
+    await waitFor(() => f.engine.getStatus().state === 'live', 'cold access retry did not recover');
+    expect(apply).toHaveBeenCalledOnce();
+    expect(await f.store.queued()).toEqual([]);
+  });
+
+  it.each([1006, 4401, 4403])('feed close %s immediately retires document and transfer access', async (code) => {
+    const refreshing = deferred<string | null>();
+    const f = await makeFixture({ onUnauthorized: () => refreshing.promise });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const doc = await f.engine.attach(NOTE_ID, 'live');
+    const old = f.engine.accessMonitor!.writeGuard();
+    old.check();
+    f.feedSockets.at(-1)!.serverClose(code);
+    expect(() => old.check()).toThrow();
+    expect(f.engine.awareness(NOTE_ID)).toBeNull();
+    doc.getText('content').insert(5, ' offline');
+    await waitForAsync(async () => (await f.store.noteUploads()).length === 1, 'missing offline edit');
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+    if (code === 4401) {
+      refreshing.resolve(null);
+      await waitFor(() => f.engine.getStatus().state === 'signed-out', 'session did not sign out');
+    } else {
+      await f.engine.onResume();
+      await waitFor(() => f.server.liveText(NOTE_ID) === 'hello offline', 'note did not resume');
+    }
+  });
+
+  it('an unchanged listing after an ordinary not_found preserves the tree retry backoff', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const apply = vi.spyOn(f.api, 'applyOps').mockRejectedValueOnce(new SyncApiError('not_found', 'missing'));
+    const listing = vi.spyOn(f.api, 'listRoots');
+    await f.vault.createFolder('New');
+    f.vault.emit({ type: 'create', path: 'New', kind: 'folder' });
+    await routingSettled(f.engine);
+    expect(listing).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledOnce();
+    expect(await f.store.queued()).toHaveLength(1);
+  });
+
+  it('keeps the pending generation and retries a failed authenticated listing without another kick', async () => {
+    const clock = new FakeClock();
+    const f = await makeFixture({ clock });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const doc = await f.engine.attach(NOTE_ID, 'live');
+    const list = vi.spyOn(f.api, 'listRoots').mockRejectedValueOnce(new SyncApiError('rate_limited', 'later'));
+    await expect(f.engine.accessMonitor!.check('kick')).rejects.toThrow('later');
+    doc.getText('content').insert(5, ' pending');
+    await waitForAsync(async () => (await f.store.noteUploads()).length === 1, 'edit was lost');
+    expect(await f.store.getBinding()).not.toBeNull();
+    expect(await f.vault.pathExists('Note.md')).toBe(true);
+    clock.advance(2_000);
+    await waitFor(() => list.mock.calls.length === 2, 'access did not retry');
+    await waitFor(() => f.server.liveText(NOTE_ID) === 'hello pending', 'edit did not resume');
+  });
+
   it('an offline device takes the access-lost path on its next contact without a refusal loop', async () => {
     const f = await makeFixture();
     const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
@@ -895,7 +1150,7 @@ describe('SyncEngine lifecycle', () => {
     await waitFor(() => f.engine.roleGate?.role() === 'editor', 'document kick did not check access');
     await f.engine.accessSettled;
     expect(f.engine.getStatus().documentFailures).toEqual([]);
-    expect(passes).toHaveBeenCalledWith([NOTE_ID]);
+    expect(passes).toHaveBeenCalledWith([NOTE_ID], writeGuard);
     const doc = await f.engine.attach(NOTE_ID, 'live');
     doc.getText('content').insert(5, ' after kick');
     await waitFor(() => f.server.liveText(NOTE_ID) === 'hello after kick', 'document did not reconnect');
@@ -1621,7 +1876,7 @@ describe('SyncEngine lifecycle', () => {
     await f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, upgradeReset: true });
     expect(apply).toHaveBeenCalledExactlyOnceWith(VAULT_ID, [
       { op_id: '7'.repeat(32), type: 'delete', node_id: nodeId, expected_revision: 1 },
-    ]);
+    ], writeGuard);
     expect(await f.vault.pathExists(path)).toBe(false);
     expect(await f.store.nodes()).toEqual([]);
   });
@@ -1833,8 +2088,8 @@ describe('SyncEngine lifecycle', () => {
     const starts = vi.mocked(f.api.startUpload).mock.calls.map(([, request]) => request);
     expect(new Set(starts.map((request) => request.node_id))).toEqual(new Set([created!.id]));
     expect(new Set(starts.map((request) => request.intent_id)).size).toBe(1);
-    expect(f.api.putPiece).toHaveBeenCalledExactlyOnceWith(FILE_ID, 0, editor, content.sha256);
-    expect(f.api.commitUpload).toHaveBeenCalledExactlyOnceWith(FILE_ID);
+    expect(f.api.putPiece).toHaveBeenCalledExactlyOnceWith(FILE_ID, 0, editor, content.sha256, writeGuard);
+    expect(f.api.commitUpload).toHaveBeenCalledExactlyOnceWith(FILE_ID, writeGuard);
     expect(await f.store.queued()).toEqual([]);
   });
 
@@ -1964,14 +2219,14 @@ describe('SyncEngine lifecycle', () => {
       }]);
       expect(await f.store.pendingHooks()).toEqual([]);
       expect(await f.vault.pathExists('viewer.bin')).toBe(false);
-      expect(f.api.putPiece).toHaveBeenCalledWith(FILE_ID, 0, bytes, content.sha256);
-      expect(f.api.commitUpload).toHaveBeenCalledWith(FILE_ID);
+      expect(f.api.putPiece).toHaveBeenCalledWith(FILE_ID, 0, bytes, content.sha256, writeGuard);
+      expect(f.api.commitUpload).toHaveBeenCalledWith(FILE_ID, writeGuard);
       if (stage === 'name_taken') expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
-        expect.objectContaining({ node_id: FILE_ID, base_version_id: null }));
+        expect.objectContaining({ node_id: FILE_ID, base_version_id: null }), writeGuard);
       if (tracked) expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
-        expect.objectContaining({ base_version_id: previous.version_id }));
+        expect.objectContaining({ base_version_id: previous.version_id }), writeGuard);
       if (stage === 'transfer') expect(f.api.startUpload).toHaveBeenCalledWith(VAULT_ID,
-        expect.objectContaining({ intent_id: intentId }));
+        expect.objectContaining({ intent_id: intentId }), writeGuard);
       expect((await f.store.getBinding())?.upgradeReset).toBeUndefined();
       expect(await f.store.queued()).toEqual([]);
       if (stage === 'queued') {

@@ -26,6 +26,49 @@ function fixture(role: Binding['role'] = 'editor') {
 }
 
 describe('AccessMonitor', () => {
+  it('a kick arriving during a stale successful listing queues a fresh read', async () => {
+    const f = fixture();
+    const roots = await f.listRoots();
+    const stale = deferred<RootInfo[]>();
+    const fresh = deferred<RootInfo[]>();
+    f.listRoots.mockClear().mockReturnValueOnce(stale.promise).mockReturnValueOnce(fresh.promise);
+    expect(() => f.monitor.writeGuard().check()).toThrow();
+    const checking = f.monitor.check('reconnect');
+    await Promise.resolve();
+    const kick = f.monitor.check('kick');
+    const guard = f.monitor.writeGuard();
+    const joining = f.monitor.confirmWrites();
+    stale.resolve(roots);
+    await checking;
+    expect(() => guard.check()).toThrow();
+    fresh.resolve(roots);
+    await Promise.all([kick, joining]);
+    expect(f.listRoots).toHaveBeenCalledTimes(2);
+    guard.check();
+    f.monitor.invalidate();
+    await Promise.all([f.monitor.confirmWrites(), f.monitor.confirmWrites()]);
+    expect(f.listRoots).toHaveBeenCalledTimes(3);
+    expect(() => guard.check()).toThrow();
+    f.monitor.writeGuard().check();
+    f.setActive(false);
+    expect(() => f.monitor.writeGuard().check()).toThrow();
+  });
+
+  it.each(['network', 'auth', 'rate_limited', 'quota_exceeded', 'unavailable'] as const)(
+    'offline, expired session, 429, quota and 5xx never confirm loss (%s)', async (kind) => {
+      const f = fixture();
+      await f.monitor.confirmWrites();
+      const old = f.monitor.writeGuard();
+      f.listRoots.mockRejectedValueOnce(new SyncApiError(kind, kind));
+      await expect(f.monitor.check('refusal')).rejects.toThrow(kind);
+      expect(() => old.check()).toThrow();
+      expect(() => f.monitor.writeGuard().check()).toThrow();
+      expect(f.lost).not.toHaveBeenCalled();
+      expect(f.binding.accessLost).toBeUndefined();
+      await f.monitor.confirmWrites();
+      expect(() => old.check()).toThrow();
+    });
+
   it('role re-read on every feed reconnect', async () => {
     const f = fixture();
     await expect(f.monitor.check('feed')).resolves.toBe('unchanged');
@@ -117,6 +160,7 @@ describe('AccessMonitor', () => {
     f.changed.mockImplementation(() => {
       f.setActive(false);
       f.setRoleChangeActive(true);
+      f.monitor.invalidate(); // RootRuntime.quiesceComponents retires this generation.
     });
     const checking = f.monitor.check('feed');
     const leaving = f.monitor.check('left');
