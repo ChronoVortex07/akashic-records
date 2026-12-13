@@ -1932,8 +1932,13 @@ export class RootRuntime {
     for (const nodeId of previous) {
       if (!next.has(nodeId) && !this.explicitLive.has(nodeId)) docs.detach(nodeId);
     }
-    await Promise.all([...next].filter((nodeId) => attachExisting || !previous.has(nodeId))
-      .map((nodeId) => docs.attach(nodeId, 'live').then(() => undefined)));
+    const opened = [...next].filter((nodeId) => attachExisting || !previous.has(nodeId));
+    if (this.docRetryPending()) {
+      // The engine timer restarts all held roots from their current workspaceLive sets.
+      for (const nodeId of opened) docs.deferLive(nodeId);
+      return;
+    }
+    await Promise.all(opened.map((nodeId) => docs.attach(nodeId, 'live')));
   }
 
   private async resolveOpenNotes(): Promise<Set<string>> {

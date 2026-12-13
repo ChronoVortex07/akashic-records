@@ -976,19 +976,24 @@ describe('SyncEngine lifecycle', () => {
       expect(f.engine.getStatus().state).toBe('live');
     });
 
+  async function twoLiveNotes() {
+    const clock = new FakeClock();
+    const f = await makeFixture({ clock });
+    const sibling = 'e'.repeat(32);
+    f.server.kapi.documents.set(sibling, f.server.kapi.documents.get(NOTE_ID)!);
+    await f.vault.writeText('Second.md', 'hello');
+    await f.store.mutate({ putNodes: [{ ...(await f.store.nodes())[0]!, id: sibling, path: 'Second.md', name: 'Second.md' }] });
+    const node = { ...nodeView(), text_sha256: await sha256('hello') };
+    f.api.getTree = async () => ({ seq: 0, nodes: [node, { ...node, id: sibling, name: 'Second.md' }] });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.attach(NOTE_ID, 'live');
+    const other = await f.engine.attach(sibling, 'live');
+    return { f, clock, sibling, other };
+  }
+
   it.each(['editor', 'absent'] as const)(
     'an omitted resume grant rechecks access before revoking the note (%s)', async (role) => {
-      const clock = new FakeClock();
-      const f = await makeFixture({ clock });
-      const sibling = 'e'.repeat(32);
-      f.server.kapi.documents.set(sibling, f.server.kapi.documents.get(NOTE_ID)!);
-      await f.vault.writeText('Second.md', 'hello');
-      await f.store.mutate({ putNodes: [{ ...(await f.store.nodes())[0]!, id: sibling, path: 'Second.md', name: 'Second.md' }] });
-      const node = { ...nodeView(), text_sha256: await sha256('hello') };
-      f.api.getTree = async () => ({ seq: 0, nodes: [node, { ...node, id: sibling, name: 'Second.md' }] });
-      await f.start({ ...binding(f.server), role: 'editor' });
-      await f.engine.attach(NOTE_ID, 'live');
-      const other = await f.engine.attach(sibling, 'live');
+      const { f, clock, sibling, other } = await twoLiveNotes();
       const monitor = f.engine.accessMonitor!;
       const list = f.api.listRoots!;
       const fresh = deferred<void>();
@@ -1034,6 +1039,33 @@ describe('SyncEngine lifecycle', () => {
         expect(f.engine.awareness(NOTE_ID)).toBeNull();
       }
     });
+
+  it('a previously revoked sibling gets a fresh pass after a mixed resume grant', async () => {
+    const { f, clock, sibling, other } = await twoLiveNotes();
+    const runtime = runtimeOf(f.engine);
+    const issue = f.api.issuePasses;
+    const passes = vi.spyOn(f.api, 'issuePasses').mockResolvedValueOnce({ passes: [] })
+      .mockImplementation((ids) => issue(ids.filter((id) => id === sibling)));
+    const checks = vi.spyOn(runtime.accessMonitor!, 'check');
+    await runtime.onResume();
+    await waitFor(() => runtime.getStatus().documentFailures.filter(({ kind }) => kind === 'revoked').length === 2,
+      'both notes should initially be revoked');
+
+    await runtime.onResume();
+    expect(passes).toHaveBeenCalledTimes(2);
+    expect(passes).toHaveBeenLastCalledWith([NOTE_ID, sibling], writeGuard);
+    expect(checks.mock.calls.filter(([reason]) => reason === 'refusal')).toHaveLength(2);
+    expect(runtime.accessMonitor!.ready).toBe(true);
+    expect(runtime.awareness(sibling)).toBeNull();
+    clock.advance(1_000);
+    await vi.waitFor(() => expect(passes).toHaveBeenCalledTimes(3));
+    expect(passes).toHaveBeenLastCalledWith([sibling], writeGuard);
+    await waitFor(() => runtime.awareness(sibling) !== null, 'previously revoked sibling did not resume');
+    other.getText('content').insert(5, ' restored');
+    await waitFor(() => f.server.liveText(sibling) === 'hello restored', 'restored sibling did not sync');
+    expect(runtime.awareness(NOTE_ID)).toBeNull();
+    expect(runtime.getStatus().documentFailures).toMatchObject([{ nodeId: NOTE_ID, kind: 'revoked' }]);
+  });
 
   it.each(['editor', 'owner'] as const)(
     'backs off repeated failed document handshakes until the relay responds (%s)', async (role) => {

@@ -999,6 +999,37 @@ describe('DocManager', () => {
     expect(await f.vault.readText('Note.md')).toBe('shared');
   });
 
+  it('a superseded refusal cannot write an empty uncached viewer restoration', async () => {
+    const f = await viewerFixture();
+    await f.vault.trash('Note.md');
+    const create = vi.spyOn(f.vault, 'createTextFile');
+    const process = vi.spyOn(f.vault, 'processText');
+    const listing = deferred<'unchanged'>();
+    const check = vi.fn<CheckAccess>();
+    const { manager, api } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate, check);
+    vi.mocked(api.issuePasses).mockResolvedValueOnce({ passes: [] });
+    check.mockImplementation(() => {
+      manager.resetNetwork();
+      return listing.promise;
+    });
+
+    const restoring = manager.restoreSynced(NOTE_ID);
+    await waitFor(() => check.mock.calls.length === 1, 'missing pass did not trigger a listing');
+    expect(check).toHaveBeenCalledWith('refusal');
+    manager.resetNetwork(); // A newer kick supersedes the refusal listing.
+    listing.resolve('unchanged');
+    await expect.soft(restoring).rejects.toThrow('Document transport was reset');
+    expect(create).not.toHaveBeenCalled();
+    expect(process).not.toHaveBeenCalled();
+    expect((await f.store.nodes())[0]!.diskBaseline).toBeUndefined();
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+
+    await manager.resume([]);
+    await manager.retryPendingNotes();
+    expect(create).toHaveBeenCalledExactlyOnceWith('Note.md', 'shared');
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+  });
+
   it('viewer startup and deletion restore durable synced text without a network connection', async () => {
     const f = await viewerFixture();
     await f.store.appendUpdate(NOTE_ID, encodedText('shared'));

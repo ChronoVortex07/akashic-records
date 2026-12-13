@@ -201,6 +201,12 @@ export class DocManager implements DocHooks {
     return work;
   }
 
+  /** Keep workspace ownership until the engine resumes the current set of open notes. */
+  deferLive(nodeId: string): void {
+    this.ensureActive();
+    this.workFor(nodeId).live ??= { attaching: 0, attached: true };
+  }
+
   async attach(nodeId: string, mode: 'live' | 'once'): Promise<Y.Doc> {
     this.ensureActive();
     const work = this.workFor(nodeId);
@@ -433,12 +439,8 @@ export class DocManager implements DocHooks {
       if (node === null || await this.adapter.stat(node.path) === null) return;
       const work = this.workFor(nodeId);
       work.retired = false;
-      if (this.isRevoked(nodeId)) {
-        const grants = await this.passes.refresh([nodeId]);
-        if (!grants.has(nodeId)) throw new Error('Document access has not been restored');
-        work.revoked = false;
-        const state = this.states.get(nodeId);
-        if (state !== undefined && state.status.kind === 'revoked') this.setStatus(state, 'inactive');
+      if (this.isRevoked(nodeId) && !await this.refreshRevocation(nodeId)) {
+        throw new Error('Document access has not been restored');
       }
       let state = await this.stateForAttachment(nodeId);
       while (state.once !== null) {
@@ -498,21 +500,21 @@ export class DocManager implements DocHooks {
     if (epoch !== this.networkEpoch || this.disposed) return;
     const grants = await this.passes.refresh(requested);
     if (epoch !== this.networkEpoch || this.disposed) return;
-    // One authenticated decision for the whole batch, before attaching even
-    // the granted siblings. A root recheck also invalidates these passes.
+    // A refusal resets the whole pass cache. Preserve each grant's eligibility
+    // for the delayed retry without attaching anyone before the root recheck.
+    for (const id of grants.keys()) this.clearRevocation(id);
     const missing = requested.filter((id) => !grants.has(id));
     if (missing.length) {
       await this.revokeMissingGrants(missing);
       if (epoch !== this.networkEpoch || this.disposed) return;
     }
-    await Promise.all(requested.map(async (nodeId) => {
-      if (!grants.has(nodeId)) return;
-      this.workFor(nodeId).revoked = false;
+    await Promise.all([...grants.keys()].map(async (nodeId) => {
       const state = await this.stateForAttachment(nodeId);
       await this.enqueueLifecycle(state, async () => {
         if (epoch !== this.networkEpoch || this.disposed) return;
         this.setStatus(state, 'connecting');
         await this.connect(state);
+        if (this.isRevoked(nodeId)) return;
         await this.awaitDurable(state);
         await this.alignDiskBaseline(state);
         this.setStatus(state, 'live');
@@ -1254,9 +1256,11 @@ export class DocManager implements DocHooks {
       // The refusal pauses the network synchronously. A further reset
       // while the listing is pending supersedes this per-note decision.
       const epoch = this.networkEpoch;
-      if (await decision !== 'unchanged' || epoch !== this.networkEpoch || this.accessReady?.() === false) return;
+      if (await decision !== 'unchanged' || epoch !== this.networkEpoch || this.accessReady?.() === false) {
+        throw new Error('Document transport was reset');
+      }
     }
-    if (this.disposed) return;
+    this.ensureActive();
     for (const id of ids) {
       const state = this.states.get(id);
       if (state) this.revokeState(state);
@@ -1850,10 +1854,14 @@ export class DocManager implements DocHooks {
   private async refreshRevocation(nodeId: string): Promise<boolean> {
     const grants = await this.passes.refresh([nodeId]);
     if (!grants.has(nodeId)) return false;
+    this.clearRevocation(nodeId);
+    return true;
+  }
+
+  private clearRevocation(nodeId: string): void {
     this.workFor(nodeId).revoked = false;
     const state = this.states.get(nodeId);
     if (state !== undefined && state.status.kind === 'revoked') this.setStatus(state, 'inactive');
-    return true;
   }
 
   private revokeState(state: ManagedDoc): void {

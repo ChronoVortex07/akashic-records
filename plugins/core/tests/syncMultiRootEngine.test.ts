@@ -3606,6 +3606,49 @@ describe('SyncEngine multi-root core', () => {
     expect(fixture.engine.status().aggregate.state).toBe('error');
   });
 
+  it('a root starting with an open note during another root’s handshake backoff joins the timed retry', async () => {
+    const f = await twoRootFixture({ openPaths: ['B/Note.md'] });
+    const server = await startTestServer();
+    try {
+      configureRelay(f, server);
+      const records = await f.registry.roots();
+      await f.engine.startRoot(records.find(({ rootId }) => rootId === ROOT_A)!);
+      await f.engine.attach(NOTE_A, 'live');
+      // Drop the replacement handshake before the relay can reply.
+      vi.stubGlobal('WebSocket', class extends WebSocket {
+        override send(): void { this.close(); }
+      });
+      f.docSockets[0]!.webSocket!.close();
+      await waitFor(() => f.docSockets[1]?.shouldConnect === false, 'replacement handshake did not fail');
+      vi.unstubAllGlobals();
+
+      const passes = vi.spyOn(f.api, 'issuePasses');
+      await f.engine.startRoot(records.find(({ rootId }) => rootId === ROOT_B)!);
+      const owner = f.engine.runtime(ROOT_B)!;
+      expect(owner.canHandleChanges()).toBe(true);
+      f.clock.advance(999);
+      expect(owner.awareness(NOTE_B)).toBeNull();
+      expect(passes).not.toHaveBeenCalled();
+      expect(f.docSockets).toHaveLength(2);
+
+      f.clock.advance(1);
+      await waitFor(() => [...(f.docSockets[2]?.configuration.providerMap.values() ?? [])]
+        .filter((provider) => provider.synced).length === 2, 'both roots should sync on the same retry');
+      expect(passes).toHaveBeenCalledWith([NOTE_B]);
+      expect(f.docSockets).toHaveLength(3);
+      const doc = owner.ydoc(NOTE_B)!;
+      expect(doc.getText('content').toString()).toBe('bravo');
+      // A subsequent one-shot exchange must leave the workspace's live claim intact.
+      await owner.attach(NOTE_B, 'once');
+      expect(owner.ydoc(NOTE_B)).toBe(doc);
+      doc.getText('content').insert(5, ' resumed');
+      await waitFor(() => server.liveText(NOTE_B) === 'bravo resumed', 'open note did not sync after backoff');
+    } finally {
+      await f.engine.stop();
+      await server.stop();
+    }
+  });
+
   it('a root kick on a connecting socket cannot release retired frames through the owner handshake', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const server = await startTestServer();
@@ -4389,6 +4432,7 @@ interface FixtureOptions {
   isMobile?: boolean;
   scope?: { serviceUrl: string; userId: string };
   defaultClock?: boolean;
+  openPaths?: string[];
 }
 
 function engineFixture(options: FixtureOptions) {
@@ -4411,6 +4455,7 @@ function engineFixture(options: FixtureOptions) {
     userId: options.scope?.userId ?? USER_ID,
     deviceName: 'Laptop',
     deviceSessionId: SESSION_ID,
+    ...(options.openPaths && { openNotes: { current: () => options.openPaths!, onChange: () => () => undefined } }),
     openFeedSocket: () => {
       const socket = new Socket();
       feedSockets.push(socket);
@@ -4478,7 +4523,7 @@ async function cleanupFixture(withLostChild = false, reason: CleanupIntent['reas
   return { ...f, visible, intent, lost, keep, sweep, relocateAndSweep, sweepChildAndRelocate };
 }
 
-async function twoRootFixture(options: { roleA?: RootRecord['role'] } = {}) {
+async function twoRootFixture(options: { roleA?: RootRecord['role']; openPaths?: string[] } = {}) {
   const idb = new IDBFactory();
   const registry = await openRegistry(`roots-${Math.random()}`, idb);
   registries.push(registry);
@@ -4505,13 +4550,13 @@ async function twoRootFixture(options: { roleA?: RootRecord['role'] } = {}) {
   let visibleRoots = records.map((record) => ({ id: record.rootId, name: record.name,
     role: record.role, ownerName: record.ownerName, kind: record.kind, parent: null, leadRootId: null }));
   api.listRoots = async () => visibleRoots;
-  const base = engineFixture({ idb, registry, vault, api });
+  const base = engineFixture({ idb, registry, vault, api, ...(options.openPaths && { openPaths: options.openPaths }) });
   return { ...base, idb, registry, vault, api, nodes,
     get visibleRoots() { return visibleRoots; },
     set visibleRoots(value) { visibleRoots = value; } };
 }
 
-async function attachTwoRoots(f: Awaited<ReturnType<typeof twoRootFixture>>, server: Awaited<ReturnType<typeof startTestServer>>) {
+function configureRelay(f: Awaited<ReturnType<typeof twoRootFixture>>, server: Awaited<ReturnType<typeof startTestServer>>) {
   for (const [id, value] of [[NOTE_A, 'alpha'], [NOTE_B, 'bravo']] as const) {
     const doc = new Y.Doc();
     doc.getText('content').insert(0, value);
@@ -4524,6 +4569,10 @@ async function attachTwoRoots(f: Awaited<ReturnType<typeof twoRootFixture>>, ser
     return { node_id: id, mode: 'edit' as const, expires_in: 300, pass: server.keys.mintPass({
       sub: USER_ID, sid: SESSION_ID, doc: id, mode: 'edit', iat: now, exp: now + 300 }) };
   }) });
+}
+
+async function attachTwoRoots(f: Awaited<ReturnType<typeof twoRootFixture>>, server: Awaited<ReturnType<typeof startTestServer>>) {
+  configureRelay(f, server);
   await f.engine.startAll();
   const a = f.engine.runtime(ROOT_A)!;
   const b = f.engine.runtime(ROOT_B)!;
