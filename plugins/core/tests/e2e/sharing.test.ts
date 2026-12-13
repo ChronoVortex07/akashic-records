@@ -15,7 +15,10 @@ import { migrateLegacyBinding, openRegistry, type Registry } from '../../src/syn
 import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
 import { MemoryVault } from '../memoryVault';
 import { deferred } from '../helpers';
-import { accessNotices, ensureActiveMember, persistedText, signInDevice, waitFor as poll, type SignedInDevice } from './support';
+import {
+  captureNotices, deviceWebSocket, ensureActiveMember, onDevice, persistedText, signInDevice,
+  waitFor as poll, type SignedInDevice,
+} from './support';
 
 const URL_ = process.env.KAPI_E2E_URL;
 const OWNER_EMAIL = 'e2e-owner@example.com';
@@ -59,6 +62,7 @@ interface SocketRecord<T> {
 }
 
 interface Runtime {
+  id: string;
   auth: SignedInDevice;
   vault: MemoryVault;
   store: LocalStore;
@@ -100,7 +104,7 @@ beforeAll(async () => {
     ownedBinding(owner, shared.vault.id, shared.vault.name),
   );
   sharedNoteId = await noteId(owner.api, sharedVaultId, SHARED_PATH);
-  await ownerShared.engine.attach(sharedNoteId, 'live');
+  await onDevice(ownerShared.id, () => ownerShared.engine.attach(sharedNoteId, 'live'));
 
   ownVaultId = newId();
   const own = await friend.api.createVault(ownVaultId, OWN_VAULT_NAME);
@@ -110,7 +114,7 @@ beforeAll(async () => {
     ownedBinding(friend, own.vault.id, own.vault.name),
   );
   ownNoteId = await noteId(friend.api, ownVaultId, OWN_PATH);
-  await friendOwn.engine.attach(ownNoteId, 'live');
+  await onDevice(friendOwn.id, () => friendOwn.engine.attach(ownNoteId, 'live'));
   await waitFor(() => openRawSockets(friendOwn).length === 1, 'friend own-vault document socket did not open');
   friendOwnSocket = openRawSockets(friendOwn)[0]!;
 }, TEST_TIMEOUT);
@@ -167,7 +171,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
       role: accepted.vault.role,
       ownerName: accepted.vault.ownerName,
     });
-    const friendDoc = await friendShared.engine.attach(sharedNoteId, 'live');
+    const friendDoc = await onDevice(friendShared.id, () => friendShared.engine.attach(sharedNoteId, 'live'));
     await waitFor(() => docText(friendDoc) === INITIAL_TEXT, 'accepted shared note did not reach the empty vault');
     expect(await friendShared.vault.readText(SHARED_PATH)).toBe(INITIAL_TEXT);
     await appendOwn(OWN_MARKERS[0]);
@@ -209,8 +213,8 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
 
     const ownerDoc = requireDoc(ownerShared, sharedNoteId);
     const friendDoc = requireDoc(friendShared, sharedNoteId);
-    ownerDoc.getText(TEXT_KEY).insert(0, `${OWNER_EDIT} `);
-    friendDoc.getText(TEXT_KEY).insert(friendDoc.getText(TEXT_KEY).length, ` ${FRIEND_EDIT}`);
+    onDevice(ownerShared.id, () => ownerDoc.getText(TEXT_KEY).insert(0, `${OWNER_EDIT} `));
+    appendText(friendShared, friendDoc, ` ${FRIEND_EDIT}`);
     sharedAcceptedText = `${OWNER_EDIT} ${INITIAL_TEXT} ${FRIEND_EDIT}`;
     await waitFor(() => docText(ownerDoc) === sharedAcceptedText && docText(friendDoc) === sharedAcceptedText,
       'owner and friend concurrent edits did not converge exactly');
@@ -220,8 +224,8 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
   }, TEST_TIMEOUT);
 
   it(DOWNGRADE_SCENARIO, async () => {
-    const messages = accessNotices(friendShared.engine.runtime(sharedVaultId)!.accessMonitor!);
-    const start = messages.length;
+    const messages = captureNotices();
+    const notice = `${SHARED_VAULT_NAME} is now view-only for you · 1 unsent changes discarded`;
     const kickedConnections = openConnections(friendShared);
     expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
     expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
@@ -258,7 +262,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
       await accessStarted.promise;
 
       const lateDoc = requireDoc(friendShared, sharedNoteId);
-      lateDoc.getText(TEXT_KEY).insert(lateDoc.getText(TEXT_KEY).length, ` ${LATE_EDIT}`);
+      appendText(friendShared, lateDoc, ` ${LATE_EDIT}`);
       expect(docText(lateDoc)).toContain(LATE_EDIT);
       releaseAccess.resolve();
       await waitFor(() => friendShared.engine.isReadOnly(SHARED_PATH),
@@ -283,9 +287,7 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(await friendShared.vault.pathExists('Unsynced changes')).toBe(false);
     expect(await friendShared.vault.readText(SHARED_PATH)).toBe(sharedAcceptedText);
 
-    expect(messages.slice(start)).toEqual([
-      `${SHARED_VAULT_NAME} is now view-only for you · 1 unsent changes discarded`,
-    ]);
+    expect(messages(friendShared.id)).toEqual([notice]);
 
     // Reconnected read-only: the pass the plugin's reconnect used is a read pass, and a write
     // transmitted on a connection admitted with that exact pass is refused by the sync server,
@@ -298,14 +300,15 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     'the viewer did not receive the owner edit made after the downgrade');
     expect(friendOwnSocket.socket.readyState).toBe(WebSocket.OPEN);
     await appendOwn(OWN_MARKERS[2]);
+    expect(messages(friendShared.id)).toEqual([notice]);
   }, TEST_TIMEOUT);
 
   it(REMOVAL_SCENARIO, async () => {
+    const messages = captureNotices();
     const kickedConnections = openConnections(friendShared);
     expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
     expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
 
-    const messages = accessNotices(friendShared.engine.runtime(sharedVaultId)!.accessMonitor!);
     const requestSentAt = performance.now();
     await owner.api.removePerson(sharedVaultId, friend.capabilities.auth.user.id);
     const responseAt = performance.now();
@@ -329,11 +332,11 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(await persistedText(sharedNoteId)).toBe(sharedAcceptedText);
     expect(docText(requireDoc(ownerShared, sharedNoteId))).toBe(sharedAcceptedText);
     expect(sharedAcceptedText).not.toContain(LATE_EDIT);
-    expect(messages).toEqual([`E2E Owner stopped sharing ${SHARED_VAULT_NAME} with you`]);
     expect((await friend.api.listVaults({ includeShared: true })).vaults
       .some(({ id }) => id === sharedVaultId)).toBe(false);
     expect(friendOwnSocket.socket.readyState).toBe(WebSocket.OPEN);
     await appendOwn(OWN_MARKERS[3]);
+    expect(messages(friendShared.id)).toEqual([`E2E Owner stopped sharing ${SHARED_VAULT_NAME} with you`]);
   }, TEST_TIMEOUT);
 
   it(OWN_VAULT_SCENARIO, async () => {
@@ -373,7 +376,8 @@ async function bindRuntime(
   const registry = await openRegistry(installId, idb);
   const feedSockets: Runtime['feedSockets'] = [];
   const rawDocSockets: Runtime['rawDocSockets'] = [];
-  class InstrumentedDocWebSocket extends WebSocket {
+  const DeviceSocket = deviceWebSocket(installId);
+  class InstrumentedDocWebSocket extends DeviceSocket {
     constructor(url: string | URL, protocols?: string | string[]) {
       super(url, protocols);
       const record: SocketRecord<WebSocket> = { path: `document:${new URL(url).pathname}`, socket: this };
@@ -392,7 +396,7 @@ async function bindRuntime(
     deviceSessionId: auth.capabilities.auth.device_session_id,
     createThumbnailRenderer: () => ({ render: async () => null }),
     openFeedSocket: (url, protocols) => {
-      const socket = new WebSocket(url, protocols);
+      const socket = new DeviceSocket(url, protocols);
       const record: SocketRecord<WebSocket> = { path: `feed:${new URL(url).pathname}`, socket };
       feedSockets.push(record);
       socket.addEventListener('open', () => { record.openedAt = performance.now(); });
@@ -409,7 +413,7 @@ async function bindRuntime(
     }),
   });
   const engine = createEngine();
-  const runtime = { auth, vault, store, engine, registry, binding, feedSockets, rawDocSockets };
+  const runtime = { id: installId, auth, vault, store, engine, registry, binding, feedSockets, rawDocSockets };
   runtimes.push(runtime);
   const plan = planBinding(
     await inventoryLocalNotes(vault),
@@ -422,7 +426,7 @@ async function bindRuntime(
   await registry.deleteRoot(binding.vaultId);
   await migrateLegacyBinding(registry, store, installId, async () => undefined);
   runtime.engine = createEngine();
-  await runtime.engine.startAll();
+  await onDevice(installId, () => runtime.engine.startAll());
   await waitFor(async () => await store.filesReconciledAt() !== null,
     'migrated sharing root did not finish first reconciliation');
   return runtime;
@@ -468,6 +472,11 @@ function requireAwareness(runtime: Runtime, nodeId: string) {
 
 function docText(document: Y.Doc): string {
   return document.getText(TEXT_KEY).toString();
+}
+
+function appendText(runtime: Runtime, document: Y.Doc, text: string): void {
+  const body = document.getText(TEXT_KEY);
+  onDevice(runtime.id, () => body.insert(body.length, text));
 }
 
 function openRawSockets(runtime: Runtime): Array<SocketRecord<WebSocket>> {
@@ -542,7 +551,7 @@ async function assertWriteRefused(pass: string): Promise<void> {
     expect(probe.hasUnsyncedChanges).toBe(true);
     // Positive control on the same document, sent after the refused write.
     const ownerDoc = requireDoc(ownerShared, sharedNoteId);
-    ownerDoc.getText(TEXT_KEY).insert(ownerDoc.getText(TEXT_KEY).length, ` ${OWNER_AFTER_DOWNGRADE}`);
+    appendText(ownerShared, ownerDoc, ` ${OWNER_AFTER_DOWNGRADE}`);
     sharedAcceptedText = `${sharedAcceptedText} ${OWNER_AFTER_DOWNGRADE}`;
     await waitFor(async () => await persistedText(sharedNoteId) === sharedAcceptedText,
       'the owner edit after the downgrade did not reach Python persistence');
@@ -562,7 +571,7 @@ async function assertWriteRefused(pass: string): Promise<void> {
 
 async function appendOwn(marker: string): Promise<void> {
   const document = requireDoc(friendOwn, ownNoteId);
-  document.getText(TEXT_KEY).insert(document.getText(TEXT_KEY).length, ` ${marker}`);
+  appendText(friendOwn, document, ` ${marker}`);
   ownExpectedText += ` ${marker}`;
   await waitFor(async () => await persistedText(ownNoteId) === ownExpectedText,
     'friend own-vault edit did not reach Python persistence');

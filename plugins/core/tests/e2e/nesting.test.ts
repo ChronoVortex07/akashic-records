@@ -29,9 +29,11 @@ import { openLocalStore, type LocalStore } from '../../src/sync/store';
 import { deferred } from '../helpers';
 import { MemoryVault } from '../memoryVault';
 import {
-  accessNotices,
+  captureNotices,
+  deviceWebSocket,
   ensureActiveMember,
   fetchTransport,
+  onDevice,
   persistedText,
   serverSyncObservations,
   signInDevice,
@@ -238,7 +240,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
   it('C sees only the sub-folder under Shared with me and edits converge', async () => {
     const invitation = (await deviceC.api.myInvitations()).invitations.find(({ vaultId }) => vaultId === sharedId);
     expect(invitation).toMatchObject({ vaultName: SHARED, fromName: OWNER_NAME, role: 'editor', companions: [] });
-    await c.actions.acceptInvitation(invitation!.id);
+    await acceptOnC(invitation!.id);
     const placed = `Shared with me/${OWNER_NAME} · ${SHARED}`;
     await waitForRootFile(c, sharedId, `${placed}/${SHARED_NOTE}`, SHARED_NOTE_TEXT);
     await waitForBinary(c.vault, `${placed}/${SHARED_FILE}`, SHARED_BYTES, TEST_TIMEOUT);
@@ -378,7 +380,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     await deviceA.api.invite(outerId, FRIEND_EMAIL, 'editor');
     const invitation = (await deviceC.api.myInvitations()).invitations.find(({ vaultId }) => vaultId === outerId);
     expect(invitation).toMatchObject({ vaultName: OUTER, role: 'editor' });
-    await c.actions.acceptInvitation(invitation!.id);
+    await acceptOnC(invitation!.id);
     const outerPath = `Shared with me/${OWNER_NAME} · ${OUTER}`;
     await waitFor(() => c.engine.rootRecord(outerId)?.path === outerPath, 'C did not hold the outer folder');
     // The sub-folder C already held moves to its mount; the other nested roots arrive mounted.
@@ -409,7 +411,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
       'C was not view-only on the nested root it reaches through the outer folder');
 
     // C's own editor grant on the first sub-folder is untouched by the outer folder's change.
-    await c.account.catchUp();
+    await onDevice(c.id, () => c.account.catchUp());
     await c.engine.accessSettled;
     await c.engine.rootsSettled();
     expect(revokedSince(c, feedReceived)).not.toContain(sharedId);
@@ -481,6 +483,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
   }, TEST_TIMEOUT);
 
   it("removing C from the sub-folder closes C's connections within 5 s", async () => {
+    const messages = captureNotices();
     const standalone = `Shared with me/${OWNER_NAME} · ${SHARED}`;
     const path = `${standalone}/${SHARED_NOTE}`;
     const noteId = await nodeIdIn(sharedId, SHARED_NOTE);
@@ -490,7 +493,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     await waitFor(() => subscribed(c, sharedId), 'C is not subscribed to the sub-folder');
     const feedReceived = c.feedSockets.map(({ received }) => received.length);
     const notice = `${OWNER_NAME} stopped sharing ${SHARED} with you`;
-    const messages = accessNotices(c.engine);
+    expect(messages(c.id)).toEqual([]);
 
     const requestSentAt = performance.now();
     await deviceA.api.removePerson(sharedId, deviceC.capabilities.auth.user.id);
@@ -503,7 +506,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     await expectGone(c, standalone);
     expect(await c.vault.pathExists('Shared with me')).toBe(false);
     expect((await deviceC.api.listRoots()).some(({ id }) => id === sharedId)).toBe(false);
-    expect(messages).toEqual([notice]);
+    expect(messages(c.id)).toEqual([notice]);
     // The owner's devices keep the sub-folder.
     expect(a.engine.rootForPath(`${OUTER}/${SHARED}/${SHARED_NOTE}`)?.rootId).toBe(sharedId);
   }, TEST_TIMEOUT);
@@ -531,7 +534,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     embedImageId = invitation!.companions[0]!.rootId;
     expect(invitations.some(({ vaultId }) => vaultId === embedImageId)).toBe(false);
 
-    await c.actions.acceptInvitation(invitation!.id);
+    await acceptOnC(invitation!.id);
     const folder = `Shared with me/${groupFolderName(OWNER_NAME, noteBasename(EMBED_NOTE))}`;
     await waitForRootFile(c, embedNoteId, `${folder}/${EMBED_NOTE}`, EMBED_TEXT);
     await waitFor(() => c.engine.rootRecord(embedImageId) !== null, 'the embedded image root did not reach C');
@@ -555,9 +558,11 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
   }, TEST_TIMEOUT);
 
   it('owner deletes the shared sub-folder → C gets one notice; restoring brings it back', async () => {
-    deletedId = await a.actions.shareItem(target(DELETED, 'folder'), { email: FRIEND_EMAIL, role: 'editor', withRoots: [] });
+    const messages = captureNotices();
+    deletedId = await onDevice(a.id, () => a.actions.shareItem(target(DELETED, 'folder'),
+      { email: FRIEND_EMAIL, role: 'editor', withRoots: [] }));
     const invitation = (await deviceC.api.myInvitations()).invitations.find(({ vaultId }) => vaultId === deletedId);
-    await c.actions.acceptInvitation(invitation!.id);
+    await acceptOnC(invitation!.id);
     const placed = `Shared with me/${OWNER_NAME} · ${DELETED}`;
     await waitForRootFile(c, deletedId, `${placed}/${DELETED_NOTE}`, DELETED_TEXT);
     await waitForMounted(a, deletedId, outerId, `${OUTER}/${DELETED}`);
@@ -566,20 +571,22 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     expect((await store.updates(noteId)).length).toBeGreaterThan(0);
     expect(await store.noteUploads()).toEqual([]);
     const notice = `${OWNER_NAME} stopped sharing ${DELETED} with you`;
-    const messages = accessNotices(c.engine);
 
     const folder = `${OUTER}/${DELETED}`;
     const entries = (await a.vault.list()).filter(({ path }) => path === folder || path.startsWith(`${folder}/`))
       .sort((left, right) => right.path.length - left.path.length);
+    expect(messages(c.id)).toEqual([]);
     await a.vault.trash(folder);
-    for (const entry of entries) a.vault.emit({ type: 'delete', path: entry.path, kind: entry.kind });
+    onDevice(a.id, () => {
+      for (const entry of entries) a.vault.emit({ type: 'delete', path: entry.path, kind: entry.kind });
+    });
 
     await waitFor(() => c.engine.rootRecord(deletedId) === null, 'C still holds the deleted sub-folder', 30_000);
     await waitFor(async () => await c.vault.stat(`${placed}/${DELETED_NOTE}`) === null,
       "the deleted sub-folder's files stayed on C's disk");
     await c.engine.accessSettled;
     await expectGone(c, placed);
-    expect(messages).toEqual([notice]);
+    expect(messages(c.id)).toEqual([notice]);
     const trash = await deviceA.api.listTrash(outerId);
     const entry = trash.entries.find(({ name }) => name === DELETED);
     expect(entry).toBeDefined();
@@ -598,7 +605,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     // The owner's other device holds the restored sub-folder at its mount again.
     await waitForMounted(b, deletedId, outerId, folder, TEST_TIMEOUT);
     await waitForRootFile(b, deletedId, `${folder}/${DELETED_NOTE}`, DELETED_TEXT);
-    expect(messages).toEqual([notice]);
+    expect(messages(c.id)).toEqual([notice]);
   }, 180_000);
 
   it('0.6 client is refused and deletes nothing', async () => {
@@ -641,34 +648,35 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
   }, TEST_TIMEOUT);
 
   it('removing C from a note removes the invited image with one notice', async () => {
+    const messages = captureNotices();
     const group = `Shared with me/${groupFolderName(OWNER_NAME, noteBasename(EMBED_NOTE))}`;
     const notePath = `${group}/${EMBED_NOTE}`, imagePath = `${group}/${EMBED_IMAGE}`;
     expect(await c.vault.readText(notePath)).toBe(EMBED_TEXT);
     expect(equalBytes(await c.vault.readBinary(imagePath), IMAGE_BYTES)).toBe(true);
-    const messages = accessNotices(c.engine);
+    expect(messages(c.id)).toEqual([]);
     await deviceA.api.removePerson(embedNoteId, deviceC.capabilities.auth.user.id);
     expect((await deviceC.api.listRoots()).some((r) =>
       r.id === embedNoteId || r.id === embedImageId)).toBe(false);
     await waitFor(() => !c.engine.rootRecord(embedNoteId) && !c.engine.rootRecord(embedImageId),
       'C kept an invited root');
-    await c.account.catchUp();
+    await onDevice(c.id, () => c.account.catchUp());
     await c.engine.accessSettled;
     expect(await c.vault.pathExists(notePath)).toBe(false);
     expect(await c.vault.pathExists(imagePath)).toBe(false);
     await expectGone(c, group);
-    expect(messages).toEqual([`${OWNER_NAME} stopped sharing ${EMBED_NOTE} with you`]);
     for (const { vault } of [a, b]) {
       expect(await vault.readText(`${OUTER}/${EMBED_NOTE}`)).toBe(EMBED_TEXT);
       expect(equalBytes(await vault.readBinary(`${OUTER}/${EMBED_IMAGE}`), IMAGE_BYTES)).toBe(true);
     }
+    expect(messages(c.id)).toEqual([`${OWNER_NAME} stopped sharing ${EMBED_NOTE} with you`]);
   }, TEST_TIMEOUT);
 
   it('Leave waits for the last upload and stores relay-acknowledged note text before 204', async () => {
+    const messages = captureNotices();
     const { rootId, noteId, placed } = await shareFreshFolder(LEAVE);
     // Keep the document loaded through C's kick. Otherwise disconnecting the
     // last provider can store it on unload even when Leave skips its flush.
     const ownerDoc = await attachLive(a, noteId);
-    const messages = accessNotices(c.engine);
     const progress = deferred<string>(), committing = deferred<void>(), release = deferred<void>();
     c.hooks.progress = progress.resolve;
     const commit = deviceC.api.commitUpload.bind(deviceC.api);
@@ -706,20 +714,21 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
       posts.push({ committed: uploaded, before, status: response.status, after });
       return response;
     };
-    const { view, close } = await openEditor(c, `${placed}/${PENDING_NOTE}`);
+    const { view, close } = await onDevice(c.id, () => openEditor(c, `${placed}/${PENDING_NOTE}`));
     try {
       await waitFor(() => c.engine.awareness(noteId) !== null, 'Leave editor did not bind');
       const path = `${placed}/${PENDING_FILE}`;
       await c.vault.writeBinary(path, LEAVE_BYTES);
-      c.vault.emit({ type: 'create', path, kind: 'file' });
+      onDevice(c.id, () => c.vault.emit({ type: 'create', path, kind: 'file' }));
       await within(committing.promise, 15_000, 'attachment commit was never reached');
-      view.dispatch({ changes: { from: view.state.doc.length, insert: ` ${LEAVE_EDIT}` } });
+      onDevice(c.id, () => view.dispatch({ changes: { from: view.state.doc.length, insert: ` ${LEAVE_EDIT}` } }));
       const expected = `${PENDING_TEXT} ${LEAVE_EDIT}`;
       expect(view.state.doc.toString()).toBe(expected);
       await within(acknowledged.promise, 15_000, 'relay did not acknowledge the live edit');
       expect(docText(c.engine.ydoc(noteId)!)).toBe(expected);
       await waitFor(() => docText(ownerDoc) === expected, 'the relay did not send the live edit to A');
-      const leaving = c.actions.leave(rootId);
+      expect(messages(c.id)).toEqual([]);
+      const leaving = onDevice(c.id, () => c.actions.leave(rootId));
       let outcome;
       try {
         const first = await within(Promise.race([progress.promise, posted.promise.then(() => 'POST'), leaving]),
@@ -737,14 +746,15 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
       expect(posts[0]!.before, 'Leave must encounter an unstored edit').toBe(PENDING_TEXT);
       expect(posts[0]!.status).toBe(204);
       expect(posts[0]!.after, 'Python text immediately after 204').toBe(expected);
-      expect(messages).toEqual([`You left ${LEAVE}`]);
+      expect(messages(c.id)).toEqual([`You left ${LEAVE}`]);
       await expectGone(c, placed);
       await waitForBinary(a.vault, `${LEAVE}/${PENDING_FILE}`, LEAVE_BYTES, TEST_TIMEOUT);
     } finally {
       release.resolve();
-      a.engine.detach(noteId);
-      await close();
+      onDevice(a.id, () => a.engine.detach(noteId));
+      await onDevice(c.id, close);
     }
+    expect(messages(c.id)).toEqual([`You left ${LEAVE}`]);
   }, TEST_TIMEOUT);
 
   it('offline recipient cleans up before sending on reconnect', async () => {
@@ -756,9 +766,13 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
   }, TEST_TIMEOUT);
 });
 
+function acceptOnC(invitationId: string) {
+  return onDevice(c.id, () => c.actions.acceptInvitation(invitationId));
+}
+
 async function shareFreshFolder(name: string) {
   await a.vault.writeText(`${name}/${PENDING_NOTE}`, PENDING_TEXT);
-  const root = await a.actions.makeAkashic(name, 'folder');
+  const root = await onDevice(a.id, () => a.actions.makeAkashic(name, 'folder'));
   if (!root) throw new Error('Fresh root setup cancelled');
   const { rootId } = root;
   extraRoots.push(rootId);
@@ -767,18 +781,19 @@ async function shareFreshFolder(name: string) {
     15_000, SERVER_POLL_MS);
   await deviceA.api.invite(rootId, FRIEND_EMAIL, 'editor');
   const invitation = (await deviceC.api.myInvitations()).invitations.find(({ vaultId }) => vaultId === rootId);
-  const { path: placed } = await c.actions.acceptInvitation(invitation!.id);
+  const { path: placed } = await acceptOnC(invitation!.id);
   await waitForRootFile(c, rootId, `${placed}/${PENDING_NOTE}`, PENDING_TEXT);
   await c.engine.rootsSettled();
   return { rootId, noteId, placed };
 }
 
 async function offlineLoss(name: string, withFile: boolean) {
+  const messages = captureNotices();
   const { rootId, noteId, placed } = await shareFreshFolder(name);
   const d = await createRuntime('D', deviceD);
   let storeName: string;
   try {
-    await d.actions.addRoots([rootId]);
+    await onDevice(d.id, () => d.actions.addRoots([rootId]));
     await waitForRootFile(d, rootId, `${placed}/${PENDING_NOTE}`, PENDING_TEXT);
     await d.engine.rootsSettled();
     const doc = await attachLive(d, noteId);
@@ -786,12 +801,14 @@ async function offlineLoss(name: string, withFile: boolean) {
     const runtime = d.engine.runtime(rootId)!;
     storeName = d.engine.rootRecord(rootId)!.storeName;
     transportD = async () => { throw new NetworkError('offline'); };
-    runtime.pauseNetwork();
-    doc.getText(TEXT_KEY).insert(0, OFFLINE_EDIT);
+    onDevice(d.id, () => {
+      runtime.pauseNetwork();
+      doc.getText(TEXT_KEY).insert(0, OFFLINE_EDIT);
+    });
     if (withFile) {
       const path = `${placed}/${PENDING_FILE}`;
       await d.vault.writeBinary(path, LEAVE_BYTES);
-      d.vault.emit({ type: 'create', path, kind: 'file' });
+      onDevice(d.id, () => d.vault.emit({ type: 'create', path, kind: 'file' }));
     }
     await waitFor(async () => (await runtime.store.noteUploads()).some((row) => row.nodeId === noteId)
       && (!withFile || (await runtime.store.queued()).some((op) => op.type === 'create' && op.name === PENDING_FILE)),
@@ -806,13 +823,16 @@ async function offlineLoss(name: string, withFile: boolean) {
     if (withFile) expect(await saved.queued()).toMatchObject([{ type: 'create', name: PENDING_FILE }]);
   } finally { saved.close(); }
 
-  const initiating = accessNotices(c.engine);
+  expect(messages(c.id)).toEqual([]);
   if (withFile) await deviceA.api.removePerson(rootId, deviceC.capabilities.auth.user.id);
-  else expect(await c.actions.leave(rootId)).toBe('left');
+  else expect(await onDevice(c.id, () => c.actions.leave(rootId))).toBe('left');
   await waitFor(() => c.engine.rootRecord(rootId) === null, 'C still holds the root');
   await c.engine.accessSettled;
   const removed = `${OWNER_NAME} stopped sharing ${name} with you`;
-  expect(initiating).toEqual([withFile ? removed : `You left ${name}`]);
+  const initiating = withFile ? removed : `You left ${name}`;
+  const discarded = `${removed} · ${withFile ? 2 : 1} unsent changes discarded`;
+  expect(messages(c.id)).toEqual([initiating]);
+  expect(messages(d.id)).toEqual([]);
   const writes: string[] = [];
   let listings = 0;
   transportD = async (request) => {
@@ -822,8 +842,7 @@ async function offlineLoss(name: string, withFile: boolean) {
     if (path === '/v2/roots' && response.status === 200) listings++;
     return response;
   };
-  let messages: string[] = [];
-  const restarted = await createRuntime('D', deviceD, d, (engine) => { messages = accessNotices(engine); });
+  const restarted = await createRuntime('D', deviceD, d);
   try {
     await restarted.engine.accessSettled;
     await restarted.engine.rootsSettled();
@@ -832,13 +851,15 @@ async function offlineLoss(name: string, withFile: boolean) {
     expect(restarted.docSockets).toHaveLength(0);
     expect(restarted.engine.rootRecord(rootId)).toBeNull();
     expect(await restarted.registry.roots()).toEqual([]);
-    expect(messages).toEqual([`${removed} · ${withFile ? 2 : 1} unsent changes discarded`]);
+    expect(messages(restarted.id)).toEqual([discarded]);
     await expectGone(restarted, placed);
     expect(await restarted.vault.list()).toEqual([]);
     expect(await persistedText(noteId)).toBe(PENDING_TEXT);
     expect(await a.vault.readText(`${name}/${PENDING_NOTE}`)).toBe(PENDING_TEXT);
     expect((await deviceA.api.getTree(rootId)).nodes.map(({ id }) => id)).toEqual([noteId]);
   } finally { await stopRuntime(restarted); }
+  expect(messages(c.id)).toEqual([initiating]);
+  expect(messages(d.id)).toEqual([discarded]);
 }
 
 async function openEditor(runtime: Runtime, path: string) {
@@ -868,8 +889,7 @@ function target(rel: string, kind: 'folder' | 'file'): ShareTarget {
   return { rootId: outerId, rel, name: rel, kind };
 }
 
-async function createRuntime(label: string, auth: SignedInDevice, previous?: Runtime,
-  observe?: (engine: SyncEngine) => void): Promise<Runtime> {
+async function createRuntime(label: string, auth: SignedInDevice, previous?: Runtime): Promise<Runtime> {
   const id = previous?.id ?? `nesting-e2e-${installSequence++}`;
   const idb = previous?.idb ?? new IDBFactory();
   const vault = previous?.vault ?? new MemoryVault();
@@ -879,7 +899,8 @@ async function createRuntime(label: string, auth: SignedInDevice, previous?: Run
   const docSockets: DocSocketRecord[] = [];
   const hooks: Runtime['hooks'] = {};
   const steps: string[] = [];
-  class InstrumentedDocWebSocket extends WebSocket {
+  const DeviceSocket = deviceWebSocket(id);
+  class InstrumentedDocWebSocket extends DeviceSocket {
     constructor(url: string | URL, protocols?: string | string[]) {
       super(url, protocols);
       const record: DocSocketRecord = { socket: this, openedAt: performance.now(), documentClosedAt: new Map() };
@@ -911,7 +932,7 @@ async function createRuntime(label: string, auth: SignedInDevice, previous?: Run
     createThumbnailRenderer: () => ({ render: async () => null }),
     onAdoptionStep: async (step) => { steps.push(step); await hooks.adoption?.(step); },
     openFeedSocket: (url, protocols) => {
-      const socket = new WebSocket(url, protocols);
+      const socket = new DeviceSocket(url, protocols);
       const record: FeedSocketRecord = { path: new URL(url).pathname, protocols: [...protocols], socket, sent: [], received: [] };
       feedSockets.push(record);
       return observedSocket(record);
@@ -959,18 +980,21 @@ async function createRuntime(label: string, auth: SignedInDevice, previous?: Run
   engine.setRootActions(actions);
   const account = new AccountSync(engine, registry, auth.api, engine.accountFeedHub(), coordinator);
   const runtime: Runtime = { id, idb, label, auth, vault, registry, engine, actions, account, stores, feedSockets, docSockets, hooks, steps };
-  observe?.(engine);
-  if (!previous) await account.prime();
-  await engine.startAll();
-  actions.start();
-  await account.start();
+  await onDevice(id, async () => {
+    if (!previous) await account.prime();
+    await engine.startAll();
+    actions.start();
+    await account.start();
+  });
   return runtime;
 }
 
 async function stopRuntime(runtime: Runtime): Promise<void> {
-  await runtime.account.stop();
-  runtime.actions.stop();
-  await runtime.engine.stop();
+  await onDevice(runtime.id, async () => {
+    await runtime.account.stop();
+    runtime.actions.stop();
+    await runtime.engine.stop();
+  });
   for (const store of runtime.stores) store.close();
   runtime.registry.close();
 }
@@ -1167,7 +1191,7 @@ async function attachLive(runtime: Runtime, nodeId: string): Promise<Y.Doc> {
   const attached: { doc?: Y.Doc } = {};
   await waitFor(async () => {
     try {
-      attached.doc = await runtime.engine.attach(nodeId, 'live');
+      attached.doc = await onDevice(runtime.id, () => runtime.engine.attach(nodeId, 'live'));
       return true;
     } catch (error: unknown) {
       if (!(error instanceof Error) || error.message !== 'Sync engine is not running') throw error;

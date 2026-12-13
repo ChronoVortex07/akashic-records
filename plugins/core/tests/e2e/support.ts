@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 
 import { TEXT_KEY } from '@akashic-records/sync-shared';
-import { vi } from 'vitest';
+import { expect, vi } from 'vitest';
 import * as Y from 'yjs';
 
 import { SessionManager, type SecretStore } from '../../src/account/session';
@@ -11,8 +11,6 @@ import { SignInFlow } from '../../src/account/signin';
 import type { CapabilitiesV2 } from '../../src/client/contract';
 import type { Clock } from '../../src/client/connection';
 import { NetworkError, type HttpTransport } from '../../src/client/transport';
-import type { AccessMonitor } from '../../src/sync/access';
-import type { SyncEngine } from '../../src/sync/engine';
 import { SyncApi } from '../../src/sync/api';
 import { Notice } from '../stubs/obsidian';
 
@@ -139,31 +137,41 @@ export interface SignedInDevice {
   capabilities: CapabilitiesV2;
 }
 
-const noticeScope = new AsyncLocalStorage<string[]>();
+// Two vaults can share a login. The installation ID distinguishes them and survives restart.
+const activeDevice = new AsyncLocalStorage<string>();
+
+export function onDevice<T>(id: string, operation: () => T): T {
+  return activeDevice.run(id, operation);
+}
+
+/** Feed and document callbacks enter the receiving device, including on reconnect. */
+export function deviceWebSocket(id: string): typeof WebSocket {
+  return class extends WebSocket {
+    override dispatchEvent(event: Event): boolean {
+      return onDevice(id, () => super.dispatchEvent(event));
+    }
+  };
+}
 
 /**
- * Obsidian's test Notice log is process-wide. Attribute its actual pushes to the
- * device running the access decision, even when another device runs concurrently.
- * Install before the trigger. The suites restore spies after each scenario.
+ * Read the full stub log delta on each assertion, sharing one start position
+ * across devices. Exclude only notices from known other installations. Any
+ * missing attribution fails the test, even if the expected notice also arrived.
+ * The suites restore the push spy after each scenario.
  */
-export function accessNotices(source: SyncEngine | AccessMonitor): string[] {
-  const messages: string[] = [];
+export function captureNotices(): (id: string) => string[] {
+  const start = Notice.messages.length;
+  const devices: Array<string | undefined> = [];
   vi.spyOn(Notice.messages, 'push').mockImplementation((...items) => {
-    noticeScope.getStore()?.push(...items);
+    const offset = Notice.messages.length - start;
+    items.forEach((_, i) => { devices[offset + i] = activeDevice.getStore(); });
     return Array.prototype.push.apply(Notice.messages, items);
   });
-  if ('check' in source) {
-    const check = source.check.bind(source);
-    vi.spyOn(source, 'check').mockImplementation((reason) => noticeScope.run(messages, check, reason));
-  } else {
-    const cleanup = source.cleanupRoot.bind(source);
-    const resume = source.resumeCleanups.bind(source);
-    const post = source.postLeave.bind(source);
-    vi.spyOn(source, 'cleanupRoot').mockImplementation((...args) => noticeScope.run(messages, cleanup, ...args));
-    vi.spyOn(source, 'resumeCleanups').mockImplementation(() => noticeScope.run(messages, resume));
-    vi.spyOn(source, 'postLeave').mockImplementation((...args) => noticeScope.run(messages, post, ...args));
-  }
-  return messages;
+  return (id) => {
+    const delta = Notice.messages.slice(start);
+    expect(delta.filter((_, i) => devices[i] === undefined), 'Unattributed notices').toEqual([]);
+    return delta.filter((_, i) => devices[i] === id);
+  };
 }
 
 /** Signs one device in through the browser flow; each call spends one sign-in code for `address`. */
