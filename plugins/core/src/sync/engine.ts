@@ -7,7 +7,7 @@ import type * as Y from 'yjs';
 import { defaultClock, type Clock } from '../client/connection';
 import { removalSegments, type RawVaultAdapter } from './adapter';
 import {
-  cleanupTarget, containedRoots, containsPath, exactKind, overlaps, prunePlacementParents, samePlacement, sweepPlacement,
+  containedRoots, containsPath, exactKind, overlaps, prunePlacementParents, samePlacement, sweepPlacement,
 } from './accessCleanup';
 import { adoptSubtree, transferAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
@@ -478,8 +478,8 @@ export class SyncEngine {
     return (await this.relocateAndSweep(intent, visible, new Map())).protectedPaths;
   }
 
-  /** Sweep requested roots in order before releasing the placement lock. Only this
-   * call can follow the moves it publishes. The journal only reserves endpoints. */
+  /** Process the original placement tree bottom-up under one lock. A move can
+   * vacate a source for its parent, but can never supply a new sweep target. */
   async relocateAndSweep(intent: CleanupIntent, visible: ReadonlyMap<string, RootInfo>,
     tracked: ReadonlyMap<string, readonly LocalNode[]>) {
     const protectedPaths = new Set<string>();
@@ -488,18 +488,19 @@ export class SyncEngine {
       this.checkActive();
       const journals = await this.registry.pendingCleanups();
       const saved = journals.find((row) => row.id === intent.id);
-      if (!saved) throw new Error('Cleanup is no longer pending');
-      const published = new Map<string, RootRecord>();
+      const remaining = saved?.roots.filter((root) => !saved.cleared.includes(root.rootId));
+      if (!saved || !remaining || [...tracked.keys()].some((id) => !remaining.some((r) => r.rootId === id))) {
+        throw new Error('Cleanup is no longer pending');
+      }
       const reservations = journals.flatMap((row) => row.moves.flatMap(({ from, to }) => [from, to]));
-      const cleanup: CleanupRebase = { intent: saved, staged: new Set(), reservations };
+      const vacated: string[] = [];
       const records = await this.registry.roots();
       const registered = new Map(records.map((root) => [root.rootId, root]));
       const lost = new Set(saved.roots.map((root) => root.rootId));
       const protect = (...paths: string[]) => { for (const path of paths) protectedPaths.add(path); };
       const protectedAt = (path: string) => [...protectedPaths].some((p) => containsPath(p, path));
-      const remaining = saved.roots.filter((root) => !saved.cleared.includes(root.rootId));
+      const regranted = (root: RootRecord) => saved.reason !== 'stop' && visible.has(root.rootId);
       for (const move of saved.moves) protect(move.from, move.to);
-      const targets = () => remaining.map((root) => cleanupTarget(root, published));
       const relevant = (path: string) => remaining.some((r) => containsPath(r.path, path));
       for (const root of this.records.values()) {
         const current = registered.get(root.rootId);
@@ -509,81 +510,60 @@ export class SyncEngine {
         }
       }
       for (const root of records) if (!this.records.has(root.rootId)) this.records.set(root.rootId, root);
-      const protectLive = () => {
-        for (const root of remaining) {
-          const target = cleanupTarget(root, published);
-          if (saved.reason !== 'stop' && visible.has(root.rootId) ||
-            [...this.records.values()].some((other) => other.rootId !== root.rootId && pathKey(other.path) === pathKey(target.path))) {
-            protect(root.path, target.path, this.records.get(root.rootId)?.path ?? root.path);
-          }
-        }
-      };
-      protectLive();
-      // Never supersede uploads already present when this operation began.
-      const carried = (root: RootRecord) => {
-        const pending = root.pendingPlacement;
-        return pending && cleanup.staged.has(pending.intentId) && pending.path === root.path && pending.name === undefined &&
-          [...published.values()].some(({ path, restorePending }) => !restorePending && root.path.startsWith(`${path}/`));
-      };
-      const retireCarried = async (root: RootRecord) => {
+      const owners = new Map<string, RootRecord>();
+      for (const root of [...this.records.values(), ...remaining]) {
+        if (!relevant(root.path)) continue;
+        const key = pathKey(root.path), other = owners.get(key);
+        if (other && other.rootId !== root.rootId) protect(other.path, root.path);
+        owners.set(key, root);
+      }
+      for (const root of remaining) {
         const current = this.records.get(root.rootId);
-        if (current && carried(current) && !protectedAt(root.path)) {
-          const updated = { ...current };
-          delete updated.pendingPlacement;
-          if (samePlacement(root, updated)) await this.updateRootRecord(updated);
-        }
-      };
-      // Move outer survivors first. A carried survivor may still have a lost parent.
-      const depth = (root: RootRecord) => root.path.split('/').length;
-      const candidates = remaining.flatMap((root) => containedRoots(root, records)).sort((a, b) => depth(a) - depth(b));
-      for (const rootId of new Set(candidates.map((r) => r.rootId))) {
-        if (lost.has(rootId) || saved.moves.some((m) => m.rootId === rootId)) continue;
-        const child = this.records.get(rootId)!;
-        const survivor = visible.get(rootId);
-        const parents = targets().filter((r) => r.path && containedRoots(r, [child]).length);
-        if (!parents.length) continue;
-        try {
-          if ((!survivor && saved.reason !== 'stop') || protectedAt(child.path) || overlaps(reservations, child.path) ||
-            child.pendingPlacement && !carried(child)) {
-            throw new Error('Unverified survivor placement');
-          }
-          for (const parent of parents) await retireCarried(parent);
-          if (!parents.some((parent) => samePlacement(parent, this.records.get(parent.rootId)))) {
-            throw new Error('Unverified survivor parent');
-          }
-          published.set(child.path, await this.moveSurvivor(child, survivor ?? child, cleanup));
-          protectLive();
-          if (child.state === 'active' && survivor) moved.push(child);
-        } catch (error) {
-          // A nested move can fail because its carrier changed. Continue with safe
-          // siblings, but never follow a publication from before the interruption.
-          for (const [from, { path }] of published) protect(from, path);
-          published.clear();
-          const pending = saved.moves.find((m) => m.rootId === child.rootId);
-          protect(child.path);
-          if (pending) protect(pending.from, pending.to);
-          this.recordHostError(error);
+        if (regranted(root) || current && !samePlacement(root, current)) {
+          protect(root.path, current?.path ?? root.path);
         }
       }
-      // rebasePaths stages a placement upload for every descendant. A carried lost root
-      // must never publish it. Match the original snapshot and the committed move first.
+
+      const sweeps = new Map<string, Awaited<ReturnType<typeof sweepPlacement>>>();
+      const depth = (root: RootRecord) => root.path.split('/').length;
+      for (const parent of remaining.sort((a, b) => depth(b) - depth(a))) {
+        // Only direct survivors move here. A deeper survivor either moved while
+        // processing its own lost parent or stays inside a surviving ancestor.
+        const children = containedRoots(parent, records);
+        for (const child of children) {
+          if (lost.has(child.rootId) ||
+            children.some((other) => other !== child && containsPath(other.path, child.path))) continue;
+          const survivor = visible.get(child.rootId);
+          if (saved.moves.some((move) => move.rootId === child.rootId) ||
+            containedRoots(child, remaining).some((root) => !regranted(root) && !vacated.includes(root.path))) {
+            protect(child.path);
+            continue;
+          }
+          try {
+            if (!parent.path || !samePlacement(parent, this.records.get(parent.rootId)) ||
+              !survivor && saved.reason !== 'stop' || protectedAt(child.path) || overlaps(reservations, child.path) ||
+              child.pendingPlacement) throw new Error('Unverified survivor placement');
+            await this.moveSurvivor(child, survivor ?? child, { intent: saved, parentPath: parent.path, vacated, reservations });
+            vacated.push(child.path);
+            if (child.state === 'active' && survivor) moved.push(child);
+          } catch (error) {
+            const pending = saved.moves.find((m) => m.rootId === child.rootId);
+            protect(child.path);
+            if (pending) protect(pending.from, pending.to);
+            this.recordHostError(error);
+          }
+        }
+        const nodes = tracked.get(parent.rootId);
+        if (nodes) {
+          const result = await this.sweepLostPlacementNow(saved.id, parent.rootId, nodes, protectedPaths, vacated);
+          sweeps.set(parent.rootId, result);
+          if (result.gone) vacated.push(parent.path);
+        }
+      }
       for (const root of remaining) {
-        const target = cleanupTarget(root, published);
-        if (target !== root) await retireCarried(target);
-        const current = this.records.get(root.rootId);
-        if (protectedAt(target.path) || (current || target !== root) && !samePlacement(target, current)) {
-          protect(root.path, target.path, current?.path ?? root.path);
-        }
-        if (target === root) continue;
-        for (const child of containedRoots(target, [...this.records.values()])) {
-          if (!lost.has(child.rootId)) protect(child.path, root.path + child.path.slice(target.path.length));
-        }
+        if (regranted(root)) protect(this.records.get(root.rootId)?.path ?? root.path);
       }
       intent.moves = saved.moves;
-      const sweeps = new Map<string, Awaited<ReturnType<typeof sweepPlacement>>>();
-      for (const [rootId, nodes] of [...tracked]) {
-        sweeps.set(rootId, await this.sweepLostPlacementNow(saved.id, rootId, nodes, protectedPaths, published));
-      }
       return sweeps;
     });
     for (const child of moved) {
@@ -616,9 +596,12 @@ export class SyncEngine {
         await this.registry.putCleanup(intent, rootId);
       }
       const source = await exactKind(this.adapter, from);
-      if (source && source !== child.kind || await exactKind(this.adapter, to)) throw new Error('Ambiguous survivor move');
-      if (!samePlacement(child, (await this.registry.roots()).find((r) => r.rootId === rootId),
-        intent && child.pendingPlacement?.intentId)) {
+      if (source && source !== child.kind || await exactKind(this.adapter, to) ||
+        !source && cleanup && nestedLoss(cleanup.intent, cleanup.parentPath) &&
+          await exactKind(this.adapter, cleanup.parentPath) !== 'folder') {
+        throw new Error('Ambiguous survivor move');
+      }
+      if (!samePlacement(child, (await this.registry.roots()).find((r) => r.rootId === rootId))) {
         throw new Error('Survivor placement changed');
       }
       const pending = (await this.registry.pendingAdoptions()).find((row) => row.rootId === rootId);
@@ -663,7 +646,6 @@ export class SyncEngine {
       this.adoptingRoots.delete(rootId);
       this.editorBindingToken = {};
       if (child.adoptionNeeded || pending) await this.registry.completeAdoption(rootId);
-      return updated;
     });
   }
 
@@ -676,19 +658,19 @@ export class SyncEngine {
 
   /** A separate sweep has no authority to follow a journaled move. */
   sweepLostPlacement(intent: CleanupIntent, lost: RootRecord, tracked: readonly LocalNode[], paths: readonly string[]) {
-    return this.queuePlacement(() => this.sweepLostPlacementNow(intent.id, lost.rootId, tracked, paths, new Map()));
+    return this.queuePlacement(() => this.sweepLostPlacementNow(intent.id, lost.rootId, tracked, paths));
   }
 
   private async sweepLostPlacementNow(id: string, rootId: string, tracked: readonly LocalNode[],
-    paths: Iterable<string>, published: ReadonlyMap<string, RootRecord>) {
+    paths: Iterable<string>, vacated: readonly string[] = []) {
     const saved = (await this.registry.pendingCleanups()).find((row) => row.id === id);
-    const snapshot = saved?.roots.find((root) => root.rootId === rootId);
-    if (!saved || !snapshot || saved.cleared.includes(rootId)) throw new Error('Cleanup is no longer pending');
-    const record = cleanupTarget(snapshot, published);
+    const record = saved?.roots.find((root) => root.rootId === rootId);
+    if (!saved || !record || saved.cleared.includes(rootId)) throw new Error('Cleanup is no longer pending');
     const visible = saved.reason === 'stop' ? [] : await this.api.listRoots?.();
     if (!visible) throw new Error('Root listing is unavailable');
     const protectedPaths: string[] = [];
     const blocked = new Set(paths);
+    const nested = nestedLoss(saved, record.path);
     const current = async (pruning = false) => {
       this.checkActive();
       const [journals, roots, adoptions] = await Promise.all([
@@ -700,30 +682,26 @@ export class SyncEngine {
         if (adoption.fromRootId === rootId) blocked.add(record.path);
       }
       for (const root of active.roots) {
-        if (visible.some(({ id }) => id === root.rootId)) {
-          blocked.add(root.path).add(cleanupTarget(root, published).path);
+        if (visible.some(({ id }) => id === root.rootId) ||
+          root.rootId !== rootId && containsPath(record.path, root.path) && !vacated.includes(root.path)) {
+          blocked.add(root.path);
         }
       }
       for (const journal of journals) {
-        for (const { rootId, from, to } of journal.moves) {
-          if (!pruning && !overlaps([from, to], record.path)) continue;
-          const survivor = published.get(from);
-          if (journal !== active || survivor?.rootId !== rootId || survivor.path !== to) {
-            blocked.add(from).add(to);
-            continue;
-          }
-          if (!samePlacement(survivor, roots.find((root) => root.rootId === rootId)) ||
-            !samePlacement(survivor, this.records.get(rootId)) ||
-            containsPath(to, record.path) && (survivor.restorePending || survivor.kind !== 'folder') ||
-            await exactKind(this.adapter, from) ||
-            await exactKind(this.adapter, to) !== (survivor.restorePending ? null : survivor.kind)) {
-            throw new Error('Survivor placement changed');
+        for (const { from, to } of journal.moves) {
+          blocked.add(to);
+          if (journal !== active || !vacated.includes(from)) {
+            blocked.add(from);
+            // An interrupted inner move can mean the containing survivor vanished.
+            // A replacement at the original nested path is no safer on retry.
+            if (nested && containsPath(record.path, from)) blocked.add(record.path);
           }
         }
       }
       for (const root of [...roots, ...this.records.values()]) {
-        if (root.pendingPlacement) blocked.add(root.pendingPlacement.path);
-        if (root.rootId !== rootId && (pruning || containsPath(record.path, root.path))) blocked.add(root.path);
+        if (root.pendingPlacement) blocked.add(root.path).add(root.pendingPlacement.path);
+        if (root.rootId !== rootId && (pruning || containsPath(record.path, root.path)) &&
+          !(vacated.includes(root.path) && active.roots.some((r) => samePlacement(r, root)))) blocked.add(root.path);
       }
       protectedPaths.splice(0, protectedPaths.length, ...blocked);
       this.checkActive();
@@ -731,7 +709,7 @@ export class SyncEngine {
       if (held && !samePlacement(record, held)) return held;
       return roots.find((root) => root.rootId === rootId) ?? null;
     };
-    const result = await sweepPlacement({ record, current, tracked, protectedPaths, adapter: this.adapter,
+    const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated, adapter: this.adapter,
       receipts: this.pluginDeletes, createdFolders: () => this.registry.createdFolders(), byteBudget: this.byteBudget,
       hostError: (error) => this.recordHostError(error) });
     if (result.gone) {
@@ -2388,6 +2366,10 @@ function fileName(path: string): string {
 function parentPath(path: string): string {
   const slash = path.lastIndexOf('/');
   return slash < 0 ? '' : path.slice(0, slash);
+}
+
+function nestedLoss(intent: CleanupIntent, path: string): boolean {
+  return intent.roots.some((root) => root.path !== path && containsPath(root.path, path));
 }
 
 function pathContains(parent: string, child: string): boolean {

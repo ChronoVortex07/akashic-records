@@ -1,6 +1,6 @@
 import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-shared';
 
-import { overlaps, rebaseDescendant } from './accessCleanup';
+import { containsPath, overlaps } from './accessCleanup';
 import { pathKey } from './paths';
 import type { LocalChange, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
@@ -68,7 +68,8 @@ export interface SurvivorMove {
 /** Exists only for the current locked relocation. Never written to the registry. */
 export interface CleanupRebase {
   intent: CleanupIntent;
-  staged: Set<string>;
+  vacated: readonly string[];
+  parentPath: string;
   reservations: string[];
 }
 
@@ -240,7 +241,7 @@ class IndexedDbRegistry implements Registry {
         if (!saved) moves.set(move.rootId, move);
       }
       const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
-      cleanupRecords([next]);
+      cleanupRecords([next], true);
       return next;
     });
   }
@@ -628,10 +629,18 @@ class IndexedDbRegistry implements Registry {
     // before even staging reservations. A vault-top move drops provenance.
     assertPlacementPath(to, true);
     if (updated !== undefined && !isRootRecord(updated)) throw new Error('Invalid root registry record');
+    // Only live descendants travel. A swept root and its reservations stay at
+    // their original addresses until the caller retires its store.
+    const vacated = (path: string) => cleanup?.vacated.some((source) => containsPath(source, path));
+    const rebase = (path: string) => {
+      const rel = relativePath(path, from);
+      return rel === null || vacated(path) ? path : joinPath(to, rel);
+    };
     // Never stage ownership at both ends. Only the final vault commit can move it.
     const moveFolders = (rows: CreatedFolder[]) => rows.flatMap((row) => {
       if (relativePath(row.path, from) === null) return relativePath(row.path, to) === null ? [row] : [];
-      if (!from || !to || updated?.restorePending || !(row.path === from || row.path.startsWith(`${from}/`))) return [];
+      if (!from || !to || vacated(row.path) || updated?.restorePending ||
+        !(row.path === from || row.path.startsWith(`${from}/`))) return [];
       return [{ ...row, path: to + row.path.slice(from.length) }];
     });
     if (this.vaultDatabase !== this.database) {
@@ -642,9 +651,9 @@ class IndexedDbRegistry implements Registry {
       const meta = staging.objectStore(META);
       const stored = await requestResult(meta.get(LOCAL_PATHS)) as MetaRecord | undefined;
       const paths = localPathsValue(stored?.value);
-      meta.put({ key: LOCAL_PATHS, value: [...new Set([...paths, ...paths.map((path) => rebasePath(path, from, to))])] });
+      meta.put({ key: LOCAL_PATHS, value: [...new Set([...paths, ...paths.map(rebase)])] });
       const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
-      meta.put({ key: INCLUDE_PATHS, value: [...new Set([...includes, ...includes.map((path) => rebasePath(path, from, to))])] });
+      meta.put({ key: INCLUDE_PATHS, value: [...new Set([...includes, ...includes.map(rebase)])] });
       await transactionDone(staging);
     }
     const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, META], 'readwrite');
@@ -673,13 +682,10 @@ class IndexedDbRegistry implements Registry {
     }
     const before = new Map(storedRoots.map((record) => [record.rootId, record]));
     const after = new Map(storedRoots.map((record) => {
-      const path = rebasePath(record.path, from, to);
       if (record.rootId === updated?.rootId) return [record.rootId, updated] as const;
+      const path = rebase(record.path);
       if (path === record.path) return [record.rootId, record] as const;
       const pendingPlacement = { ...record.pendingPlacement, intentId: newId(), path };
-      if (cleanup && (!record.pendingPlacement || cleanup.staged.has(record.pendingPlacement.intentId))) {
-        cleanup.staged.add(pendingPlacement.intentId);
-      }
       return [record.rootId, { ...record, path, pendingPlacement }] as const;
     }));
     if (new Set([...after.values()].map(({ path }) => pathKey(path))).size !== after.size) {
@@ -687,13 +693,13 @@ class IndexedDbRegistry implements Registry {
       throw new Error('Two roots cannot have the same placement');
     }
     const paths = localPathsValue((storedPaths as MetaRecord | undefined)?.value)
-      .map((path) => rebasePath(path, from, to));
+      .map(rebase);
     for (const item of storedItems) {
       const oldRoot = before.get(item.rootId);
       const newRoot = after.get(item.rootId);
       if (oldRoot === undefined || newRoot === undefined) continue;
       const absolute = oldRoot.kind === 'file' ? oldRoot.path : joinPath(oldRoot.path, item.rel);
-      const moved = rebasePath(absolute, from, to);
+      const moved = rebase(absolute);
       const rel = newRoot.kind === 'file' ? item.rel : relativePath(moved, newRoot.path);
       if (rel === null) {
         // An excluded item moved outside its old root remains vault-local.
@@ -708,14 +714,14 @@ class IndexedDbRegistry implements Registry {
     // Deferred events belong to the placement: publish their new addresses with the root record.
     const changes = ((storedChanges as MetaRecord | undefined)?.value ?? []) as DeferredVaultChange[];
     meta.put({ key: DEFERRED_VAULT_CHANGES, value: changes.map(({ id, change }) => ({ id, change: {
-      ...change, path: rebasePath(change.path, from, to),
-      ...(change.type === 'rename' ? { oldPath: rebasePath(change.oldPath, from, to) } : {}),
+      ...change, path: rebase(change.path),
+      ...(change.type === 'rename' ? { oldPath: rebase(change.oldPath) } : {}),
     } })) });
     if (this.vaultDatabase === this.database) {
       await changeFoldersIn(meta, moveFolders);
       meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
       const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
-      meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map((path) => rebasePath(path, from, to)))] });
+      meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map(rebase))] });
     }
     await transactionDone(transaction);
     if (this.vaultDatabase !== this.database) {
@@ -723,9 +729,9 @@ class IndexedDbRegistry implements Registry {
       const meta = finish.objectStore(META);
       await changeFoldersIn(meta, moveFolders);
       const stored = await requestResult(meta.get(LOCAL_PATHS)) as MetaRecord | undefined;
-      meta.put({ key: LOCAL_PATHS, value: [...new Set(localPathsValue(stored?.value).map((path) => rebasePath(path, from, to)))] });
+      meta.put({ key: LOCAL_PATHS, value: [...new Set(localPathsValue(stored?.value).map(rebase))] });
       const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
-      meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map((path) => rebasePath(path, from, to)))] });
+      meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map(rebase))] });
       await transactionDone(finish);
     }
   }
@@ -1104,11 +1110,6 @@ function relativePath(path: string, parent: string): string | null {
     ? parts.slice(prefix.length).join('/') : null;
 }
 
-function rebasePath(path: string, from: string, to: string): string {
-  const rel = relativePath(path, from);
-  return rel === null ? path : joinPath(to, rel);
-}
-
 function isCursor(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -1167,7 +1168,6 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
       if (root.pendingPlacement) assertPlacementPath(root.pendingPlacement.path, root.kind === 'folder');
     }
     const sources: string[] = [], destinations: string[] = [];
-    let targets = roots;
     return row.moves.every((move) => {
       if (!isObject(move) || !isId(move.rootId) || ids.has(move.rootId) ||
         writing && move.phase !== undefined ||
@@ -1177,13 +1177,17 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
       const { rootId, from, to } = move;
       assertPlacementPath(from);
       assertPlacementPath(to);
-      if (overlaps(sources, from) || overlaps(destinations, to) ||
-        relativePath(to, from) !== null || relativePath(from, to) !== null ||
-        !targets.some((root) => root.kind === 'folder' && !!relativePath(from, root.path)) ||
-        [...roots, ...targets].some((root) => pathKey(root.path) === pathKey(from) ||
-          relativePath(to, root.path) !== null || relativePath(root.path, to) !== null)) return false;
-      // Check where a later nested source could lie, without assuming the move succeeded.
-      targets = targets.map((root) => rebaseDescendant(root, from, to));
+      // Accept an old destination-relative source only when reading a veto.
+      const original = roots.some((root) => root.kind === 'folder' && relativePath(from, root.path));
+      if (!original && (writing || !destinations.some((path) => relativePath(from, path)))) return false;
+      // Nested sources must be recorded inner first, with a lost folder between them.
+      for (const source of sources) {
+        if (containsPath(source, from)) return false;
+        if (containsPath(from, source) && !roots.some((root) => root.kind === 'folder' &&
+          relativePath(root.path, from) && relativePath(source, root.path))) return false;
+      }
+      if (overlaps([...destinations, from], to) ||
+        roots.some((root) => pathKey(root.path) === pathKey(from) || overlaps([root.path], to))) return false;
       ids.add(rootId);
       sources.push(from);
       destinations.push(to);

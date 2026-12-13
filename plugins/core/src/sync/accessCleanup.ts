@@ -13,6 +13,8 @@ export interface SweepInput {
   record: RootRecord;
   current: () => Promise<RootRecord | null>;
   protectedPaths: readonly string[];
+  /** Never enter a returned source. Its absence still permits removing an empty parent. */
+  vacated?: readonly string[];
   tracked: readonly LocalNode[];
   createdFolders: Registry['createdFolders'];
   byteBudget: ByteBudget;
@@ -28,18 +30,6 @@ export function containsPath(parent: string, path: string): boolean {
 export function containedRoots(lost: RootRecord, records: readonly RootRecord[]): RootRecord[] {
   return lost.kind === 'file' ? [] : records.filter((root) => root.rootId !== lost.rootId &&
     containsPath(lost.path, root.path) && nameKey(lost.path) !== nameKey(root.path));
-}
-
-export function rebaseDescendant(record: RootRecord, from: string, to: string): RootRecord {
-  return record.path.startsWith(`${from}/`) ? { ...record, path: to + record.path.slice(from.length) } : record;
-}
-
-/** Only the placements published in this operation can carry a cleanup target. */
-export function cleanupTarget(record: RootRecord, published: ReadonlyMap<string, RootRecord>): RootRecord {
-  for (const [from, survivor] of published) {
-    if (!survivor.restorePending) record = rebaseDescendant(record, from, survivor.path);
-  }
-  return record;
 }
 
 export function samePlacement(record: RootRecord, current?: RootRecord | null, pendingId?: string): boolean {
@@ -73,6 +63,7 @@ export function exactKind(adapter: VaultAdapter, path: string): Promise<RootReco
 export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean; protectedPaths: string[] }> {
   const { adapter, protectedPaths, receipts, current } = input;
   const record = { ...input.record }, top = record.path;
+  const vacated = (path: string) => input.vacated?.some((other) => containsPath(other, path));
   const initial = await current();
   const missing = !initial && !record.pendingPlacement;
   const fallback = !top || !samePlacement(record, initial);
@@ -92,7 +83,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     }
   };
   const walk = async (path: string, kind: RootRecord['kind']): Promise<void> => {
-    if (invalid || protectedPaths.some((other) => containsPath(other, path))) return;
+    if (invalid || vacated(path) || protectedPaths.some((other) => containsPath(other, path))) return;
     if (kind === 'folder') {
       const { files, folders } = await adapter.listPath(path);
       if (!await verify()) return;
@@ -118,7 +109,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     // Without a registry row require an independent content match at a tracked address.
     if (missing || samePlacement(record, initial)) {
       const safe = (path: string) => path.split('/').every((part) => validateName(part) === null) &&
-        !isAlwaysLocal(path, adapter.configDir) && !overlaps(protectedPaths, path);
+        !vacated(path) && !isAlwaysLocal(path, adapter.configDir) && !overlaps(protectedPaths, path);
       for (const node of input.tracked) {
         const path = record.kind === 'file' ? top : top ? `${top}/${node.path}` : node.path;
         if (node.kind === 'folder' || node.mount || !safe(path)) continue;

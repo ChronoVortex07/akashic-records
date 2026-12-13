@@ -244,21 +244,22 @@ describe('sync registry', () => {
     a.close(); b.close();
   });
 
-  it('keeps only reservations across stale writes and restricts nested sources to carried lost roots', async () => {
+  it('reserves nested moves deepest first at original sources and rejects rebased sources', async () => {
     const registry = await openRegistry(INSTALL_ID, new IDBFactory());
     const outer = { rootId: FILE_ID, from: 'Projects/Keep', to: 'Shared with me/Keep' };
-    const inner = { rootId: NOTE_ID, from: `${outer.to}/Lost/Inner`, to: 'Shared with me/Inner' };
+    const inner = { rootId: NOTE_ID, from: `${outer.from}/Lost/Inner`, to: 'Shared with me/Inner' };
     const roots = [...intent.roots, { ...root, rootId: INSTALL_ID.repeat(2), path: 'Projects/Keep/Lost' }];
-    const stale = { ...intent, roots, moves: [outer] };
+    const stale = { ...intent, roots, moves: [inner] };
     try {
-      await registry.putCleanup(stale);
-      await expect(registry.putCleanup({ ...stale, moves: [outer, { ...inner, from: `${outer.to}/Private` }] }))
+      await expect(registry.putCleanup({ ...stale, moves: [outer, { ...inner, from: `${outer.to}/Lost/Inner` }] }))
         .rejects.toThrow();
-      await expect(registry.putCleanup({ ...stale, moves: [outer, { ...inner, from: `${outer.from}/Lost/Inner` }] }))
+      await expect(registry.putCleanup({ ...stale, moves: [outer, inner] })).rejects.toThrow();
+      await expect(registry.putCleanup({ ...stale, moves: [{ ...inner, from: `${outer.from}/Private` }, outer] }))
         .rejects.toThrow();
-      await registry.putCleanup({ ...stale, moves: [outer, inner] });
       await registry.putCleanup(stale);
-      expect((await registry.pendingCleanups())[0]!.moves).toEqual([outer, inner]);
+      await registry.putCleanup({ ...stale, moves: [inner, outer] });
+      await registry.putCleanup(stale);
+      expect((await registry.pendingCleanups())[0]!.moves).toEqual([inner, outer]);
     } finally { registry.close(); }
   });
 
