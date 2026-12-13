@@ -1076,7 +1076,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       return nameKey(node.path) === nameKey(path) || nameKey(node.path).startsWith(`${nameKey(path)}/`);
     })) return;
     if (this.deps.roleGate?.role() === 'viewer' && this.uploads.has(nodeId)) {
-      if (await this.deps.adapter.pathExists(node.path)) await this.deps.roleGate.discard(node.path, 'file');
+      await this.deps.roleGate.discard(node.path);
       await this.deleteUpload(nodeId);
       await this.queueDownloadInternal(node, true);
       return;
@@ -1132,7 +1132,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     }
     if (stat.size > this.maxBytes()) {
       if (this.deps.roleGate?.role() === 'viewer') {
-        await this.deps.roleGate.discard(node.path, 'file');
+        await this.deps.roleGate.discard(node.path);
         await this.queueDownloadInternal(node, true);
         return;
       }
@@ -1249,7 +1249,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   private async split(node: LocalNode, localOnly?: boolean): Promise<void> {
     if (this.deps.roleGate?.role() === 'viewer') {
-      await this.deps.roleGate.discard(node.path, 'file');
+      await this.deps.roleGate.discard(node.path);
       return;
     }
     // Pending creation proves intent, not ownership. An empty occupant may be our
@@ -1276,7 +1276,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (this.deps.roleGate?.role() === 'viewer') {
       const node = this.node(nodeId);
       if (node) {
-        await this.deps.roleGate.discard(node.path, 'file');
+        await this.deps.roleGate.discard(node.path);
         await this.deleteUpload(nodeId);
         await this.queueDownloadInternal(node, true);
       }

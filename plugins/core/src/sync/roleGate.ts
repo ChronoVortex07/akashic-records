@@ -1,5 +1,6 @@
 import { nameKey, newId } from '@akashic-records/sync-shared';
 
+import { exactKind } from './accessCleanup';
 import type { LocalChange, VaultAdapter } from './adapter';
 import type { VaultRole } from './contract';
 import { sha256Bytes } from './hash';
@@ -250,7 +251,7 @@ export class RoleGate {
       if (await this.adapter.pathExists(change.path)) {
         if (!await this.adapter.pathExists(source.path)) await this.adapter.rename(change.path, source.path);
         else if (nameKey(change.path) !== nameKey(source.path) && !this.at(change.path)) {
-          await this.discard(change.path, change.kind);
+          await this.discard(change.path);
         }
       }
       await this.restore(source);
@@ -272,20 +273,36 @@ export class RoleGate {
         this.refusedWrite(node.path);
         await this.restore(node);
       }
-    } else if (await this.adapter.pathExists(change.path)) {
-      if (change.kind === 'file' && node?.kind === 'note' && node.syncedSha256 != null
+    } else {
+      // Relisting may already have replaced the event's occupant with the shared entry.
+      const kind = await this.visibleKind(change.path);
+      if (kind === null) return 'handled';
+      if (kind === 'file' && node?.kind === 'note' && node.syncedSha256 != null
         && await sha256Bytes(await this.adapter.readBinary(change.path)) === node.syncedSha256) return 'handled';
       this.refusedWrite(change.path);
-      if (node === undefined || node.kind === 'file' || (node.kind === 'folder') !== (change.kind === 'folder')) {
-        await this.discard(change.path, change.kind);
+      if (node === undefined || node.kind === 'file' || (node.kind === 'folder') !== (kind === 'folder')) {
+        await this.discardOccupant(change.path, kind);
       }
       if (node !== undefined) await this.restore(node);
     }
     return 'handled';
   }
 
+  private async visibleKind(path: string): Promise<'file' | 'folder' | null> {
+    // The physical listing also sees hidden entries outside the loaded vault index.
+    if (await this.adapter.stat(path) === null) return null;
+    return exactKind(this.adapter, path);
+  }
+
   /** Only remove visible, owned entries. The adapter rechecks placement and emptiness at deletion. */
-  async discard(path: string, kind?: 'file' | 'folder'): Promise<void> {
+  async discard(path: string): Promise<void> {
+    const type = classify(path, 'file', this.adapter.configDir);
+    if (this.frozen || type === 'excluded' || type === 'not-synced') return;
+    const kind = await this.visibleKind(path);
+    if (kind !== null) await this.discardOccupant(path, kind);
+  }
+
+  private async discardOccupant(path: string, kind: 'file' | 'folder'): Promise<void> {
     if (this.frozen) return;
     const entries = kind === 'file' ? [{ path, kind }] : (await this.adapter.list())
       .filter((entry) => within(entry.path, path)).sort((a, b) => b.path.length - a.path.length);

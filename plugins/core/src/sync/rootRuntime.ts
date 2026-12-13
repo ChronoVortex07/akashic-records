@@ -1457,28 +1457,18 @@ export class RootRuntime {
 
       if (restoring) {
         await this.restoreSharedState(binding, generation);
-        const fields = ['accessReset', 'upgradeReset', 'accessNoticeClaimed', 'accessDiscardCount'] as const;
-        let saved = false;
-        // The reset commit can suspend while both the gate and the vault's quiet window
-        // collect more events. Switch admission in the same turn as the last empty check.
+        if (generation !== this.generation) return { committed, connected: false };
+        // Checkpoint the restored binding with the retry obligation intact. Events
+        // arriving during this write still belong to the viewer.
+        if (binding.upgradeReset) await this.saveAccess({ ...binding });
         for (;;) {
           if (generation !== this.generation) return { committed, connected: false };
           for (const change of this.arrivingChanges(true)) this.adapter.emit(change);
-          if (roleGate.pendingRestore) {
-            // Keep a failed late drain retryable on the next start.
-            if (saved) await this.saveAccess(binding);
-            saved = false;
-            await roleGate.drainRestore();
-          } else if (!saved && (binding.accessReset || binding.upgradeReset)) {
-            const complete = { ...binding };
-            for (const field of fields) delete complete[field];
-            await this.saveAccess(complete);
-            saved = true;
-          } else break;
+          if (!roleGate.pendingRestore) break;
+          await roleGate.drainRestore();
         }
-        for (const field of fields) delete binding[field];
-        roleGate.restoring = false;
       }
+      // No await between the last empty check and installing normal admission.
       this.routedChange = (change) => {
         if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return Promise.resolve();
         const creating = change.type === 'create';
@@ -1520,6 +1510,27 @@ export class RootRuntime {
         }
         return changing;
       };
+      if (restoring) {
+        roleGate.restoring = false;
+        if (binding.accessReset || binding.upgradeReset) {
+          const { accessReset, upgradeReset, accessNoticeClaimed, accessDiscardCount } = binding;
+          delete binding.accessReset;
+          delete binding.upgradeReset;
+          delete binding.accessNoticeClaimed;
+          delete binding.accessDiscardCount;
+          try {
+            // Only retire the durable reset after the writable handler has taken over.
+            await this.saveAccess(binding);
+          } catch (error) {
+            // An in-place resume must retry just like a cold restart.
+            if (generation === this.generation) {
+              Object.assign(binding, { accessReset, upgradeReset, accessNoticeClaimed, accessDiscardCount });
+            }
+            throw error;
+          }
+          if (generation !== this.generation) return { committed, connected: false };
+        }
+      }
       if (this.openNotes !== undefined) {
         this.lifecycleSignal?.throwIfAborted();
         this.offOpenNotes = this.openNotes.onChange(() => {

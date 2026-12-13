@@ -143,6 +143,20 @@ describe('RoleGate', () => {
     expect(await f.vault.pathExists('Note.md/sub')).toBe(false);
   });
 
+  it('ignores the stale folder kind when a shared note already occupies the path', async () => {
+    const f = await fixture();
+    await f.gate.admit({ type: 'create', kind: 'folder', path: 'Note.md' });
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent')).toEqual([]);
+  });
+
+  it('keeps a hidden occupant outside viewer discard even when the physical listing sees it', async () => {
+    const f = await fixture();
+    f.vault.addHiddenFile('Hidden.bin', 'local');
+    await f.gate.discard('Hidden.bin');
+    expect(await f.vault.readText('Hidden.bin')).toBe('local');
+  });
+
   it('restores an occupied source without keeping either viewer version', async () => {
     const f = await fixture();
     await f.vault.rename('Note.md', 'Moved.md');

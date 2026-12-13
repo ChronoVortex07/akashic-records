@@ -357,12 +357,11 @@ describe('SyncEngine lifecycle', () => {
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
 
-  it('downgrade keeps preserved-local children under a rejected rename when the authoritative folder is occupied', async () => {
+  async function rejectedRenameFixture() {
     const f = await makeFixture();
     const id = 'b'.repeat(32);
     await f.vault.writeText('Renamed/local.bin', 'keep me');
     await f.vault.writeText('Renamed/refused.md', 'discard me');
-    await f.vault.createFolder('Shared');
     const exclusion = { nodeId: 'd'.repeat(32), path: 'Renamed/local.bin', kind: 'file', reason: 'preserved-local' } as const;
     await f.store.mutate({
       putNodes: [{ id, name: 'Renamed', path: 'Renamed', parentId: null, kind: 'folder',
@@ -372,10 +371,69 @@ describe('SyncEngine lifecycle', () => {
     });
     f.api.getTree = async () => ({ seq: 1, nodes: [nodeView(), { ...nodeView(), id, kind: 'folder', name: 'Shared' }] });
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
-    await f.start({ ...binding(f.server), role: 'editor' });
+    const moved = { ...exclusion, path: 'Shared/local.bin' };
+    const editor = { ...binding(f.server), role: 'editor' as const };
+    return { f, id, editor, exclusion, moved };
+  }
+
+  it('downgrade keeps preserved-local children under a rejected rename when the authoritative folder is occupied', async () => {
+    const { f, id, editor, exclusion } = await rejectedRenameFixture();
+    await f.vault.createFolder('Shared');
+    await f.start(editor);
     expect(await f.vault.readText('Renamed/local.bin')).toBe('keep me');
     expect(await f.store.unsyncable()).toEqual([exclusion]);
     expect(await f.vault.pathExists('Renamed/refused.md')).toBe(false);
+    expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Shared' }));
+  });
+
+  it('downgrade keeps preserved-local children in place if destination protection cannot be saved', async () => {
+    const { f, editor, exclusion, moved } = await rejectedRenameFixture();
+    const rename = vi.spyOn(f.vault, 'rename');
+    const mutate = f.store.mutate.bind(f.store);
+    vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
+      if (mutation.putUnsyncable?.some(({ path }) => path === moved.path)) throw new Error('cannot protect destination');
+      await mutate(mutation);
+    });
+    await expect(f.start(editor)).rejects.toThrow('cannot protect destination');
+    expect(rename).not.toHaveBeenCalled();
+    expect(await f.vault.readText(exclusion.path)).toBe('keep me');
+    expect(await f.store.unsyncable()).toEqual([exclusion]);
+  });
+
+  it('downgrade keeps preserved-local children protected if the rename cannot be observed', async () => {
+    const { f, editor, exclusion, moved } = await rejectedRenameFixture();
+    vi.spyOn(f.vault, 'rename').mockResolvedValueOnce(undefined);
+    await expect(f.start(editor)).rejects.toThrow('Could not verify rename');
+    expect(await f.store.unsyncable()).toEqual([exclusion, moved]);
+    expect(await f.vault.readText(exclusion.path)).toBe('keep me');
+    await f.start((await f.store.getBinding())!);
+    expect(await f.vault.readText(moved.path)).toBe('keep me');
+    expect(await f.store.unsyncable()).toEqual([moved]);
+  });
+
+  it.each([false, true])('downgrade keeps preserved-local children after moving a folder (exclusion write fails: %s)', async (fail) => {
+    const { f, id, editor, exclusion, moved } = await rejectedRenameFixture();
+    const rename = f.vault.rename.bind(f.vault);
+    vi.spyOn(f.vault, 'rename').mockImplementationOnce(async (from, to) => {
+      expect.soft(await f.store.unsyncable()).toEqual([exclusion, moved]);
+      await rename(from, to);
+    });
+    if (fail) {
+      const mutate = f.store.mutate.bind(f.store);
+      const fault = vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
+        if (mutation.deleteUnsyncablePaths?.includes(exclusion.path)) throw new Error('cannot retire exclusion');
+        await mutate(mutation);
+      });
+      await expect(f.start(editor)).rejects.toThrow('cannot retire exclusion');
+      fault.mockRestore();
+      expect(await f.vault.readText(moved.path)).toBe('keep me');
+      expect.soft(await f.store.unsyncable()).toEqual([exclusion, moved]);
+      expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Renamed' }));
+      await f.start((await f.store.getBinding())!);
+    } else await f.start(editor);
+    expect(await f.vault.readText(moved.path)).toBe('keep me');
+    expect(await f.store.unsyncable()).toEqual(fail ? [exclusion, moved] : [moved]);
+    expect(await f.vault.pathExists('Shared/refused.md')).toBe(false);
     expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Shared' }));
   });
 
@@ -1366,6 +1424,23 @@ describe('SyncEngine lifecycle', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  it('drains a stale file creation after relist has restored the authoritative folder', async () => {
+    const f = await makeFixture();
+    f.api.getTree = async () => {
+      await f.vault.writeBinary('Shared', new Uint8Array([1, 2, 3]));
+      await routingSettled(f.engine);
+      return { seq: 1, nodes: [nodeView(), { ...nodeView(), id: FILE_ID, name: 'Shared', kind: 'folder' }] };
+    };
+    const apply = vi.spyOn(f.api, 'applyOps');
+    await f.start({ ...binding(f.server), role: 'viewer' });
+    expect(await f.vault.placementKind('Shared')).toBe('folder');
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent')).toEqual([
+      { method: 'removePermanent', path: 'Shared', kind: 'file' },
+    ]);
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
   // Final review C1: the remote create replaced a note created after the tree's directory inventory.
   it('viewer startup discards a note created between the tree inventory and the remote create', async () => {
     const other = 'f'.repeat(32);
@@ -1467,21 +1542,29 @@ describe('SyncEngine lifecycle', () => {
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
 
-  it.each(['routed', 'quiet window', 'retry'] as const)('discards an attachment created during the final upgrade binding save (%s)', async (route) => {
+  it.each([
+    'routed', 'quiet window', 'retry', 'stop', 'second save fails',
+  ] as const)('discards an attachment created during the final upgrade binding save (%s)', async (route) => {
     const f = await makeFixture();
     await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
     const saving = deferred<void>(), release = deferred<void>();
     const save = f.store.setBinding.bind(f.store);
-    vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
-      if (next?.role === 'editor' && !next.upgradeReset) {
-        saving.resolve();
-        await release.promise;
+    const relist = vi.spyOn(f.api, 'getTree');
+    const saves: { reset?: boolean; readOnly: boolean; late: boolean }[] = [];
+    const writes = vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+      if (next?.role === 'editor' && relist.mock.calls.length) {
+        saves.push({ reset: next.upgradeReset, readOnly: f.engine.isReadOnly('Note.md'), late: await f.vault.pathExists('late.bin') });
+        if (saves.length === 1) {
+          saving.resolve();
+          await release.promise;
+        } else if (route === 'second save fails') throw new Error('binding unavailable');
       }
       await save(next);
     });
     const apply = vi.spyOn(f.api, 'applyOps');
     f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
     await f.engine.accessMonitor!.check('kick');
+    let stopping: Promise<void> | undefined;
     try {
       await saving.promise;
       expect(f.engine.isReadOnly('Note.md')).toBe(true);
@@ -1489,16 +1572,27 @@ describe('SyncEngine lifecycle', () => {
       await f.vault.writeBinary('late.bin', new Uint8Array([1, 2, 3]));
       if (route !== 'quiet window') await routingSettled(f.engine);
       if (route === 'retry') vi.spyOn(f.vault, 'removePermanent').mockRejectedValueOnce(new Error('disk busy'));
+      if (route === 'stop') stopping = f.engine.stop();
     } finally { release.resolve(); }
-    if (route === 'retry') {
-      await expect(f.engine.accessSettled).rejects.toThrow('disk busy');
+    if (route === 'retry' || route === 'stop' || route === 'second save fails') {
+      if (route === 'stop') await stopping;
+      else await expect(f.engine.accessSettled).rejects.toThrow(route === 'retry' ? 'disk busy' : 'binding unavailable');
+      writes.mockRestore();
       const interrupted = (await f.store.getBinding())!;
-      expect(interrupted.upgradeReset).toBe(true);
+      expect.soft(interrupted.upgradeReset).toBe(true);
+      if (route === 'second save fails') expect(f.engine.isReadOnly('Note.md')).toBe(true);
       await f.start(interrupted);
+      expect(relist).toHaveBeenCalledTimes(2);
     } else await f.engine.accessSettled;
+    expect(saves).toEqual([
+      { reset: true, readOnly: true, late: false },
+      ...(['stop', 'retry'].includes(route) ? [] : [{ reset: undefined, readOnly: false, late: false }]),
+    ]);
     if (route === 'quiet window') advanceDeleteWindow(f);
     await routingSettled(f.engine);
     expect(await f.vault.pathExists('late.bin')).toBe(false);
+    expect((await f.store.nodes()).map((node) => node.path)).toEqual(['Note.md']);
+    expect((await f.store.getBinding())?.upgradeReset).toBeUndefined();
     expect(await f.vault.readText('Note.md')).toBe('hello');
     expect(apply).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();

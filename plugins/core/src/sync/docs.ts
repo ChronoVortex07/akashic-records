@@ -371,7 +371,7 @@ export class DocManager implements DocHooks {
           const node = await this.note(state.nodeId);
           if (node && await this.adapter.stat(node.path) &&
             await sha256(await this.adapter.readText(node.path)) !== node.syncedSha256) {
-            await this.roleGate.discard(node.path, 'file');
+            await this.roleGate.discard(node.path);
           }
         }
         throw error;

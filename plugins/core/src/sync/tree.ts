@@ -375,13 +375,38 @@ export class TreeSync {
     } finally { this.awaitingDeleteResults.delete(operation.op_id); }
   }
 
-  private async updatePreservedPaths(from: string, to: string | null): Promise<void> {
+  private preservedMove(from: string, to: string | null) {
     const preserved = [...this.unsyncableByPath.values()].filter((record) => record.reason === 'preserved-local' &&
       (record.path === from || record.path.startsWith(`${from}/`)));
-    if (preserved.length === 0) return;
     const moved = to === null ? [] : preserved.map((record) => ({ ...record, path: to + record.path.slice(from.length) }));
-    await this.store.mutate({ deleteUnsyncablePaths: preserved.map((record) => record.path), putUnsyncable: moved });
-    for (const record of preserved) this.unsyncableByPath.delete(record.path);
+    return { previous: preserved.map((record) => record.path), moved };
+  }
+
+  /** A rename can reach disk even if it rejects. Protect both locations before touching the vault. */
+  private async renameProtected(from: string, to: string, fileReceipt?: string): Promise<void> {
+    const { moved } = this.preservedMove(from, to);
+    if (moved.length) {
+      await this.store.mutate({ putUnsyncable: moved });
+      for (const record of moved) this.unsyncableByPath.set(record.path, record);
+    }
+    if (fileReceipt !== undefined) await this.renameFileWithReceipt(fileReceipt, from, to);
+    else await this.adapter.rename(from, to);
+    if (moved.length && (!await this.adapter.pathExists(to) ||
+      nameKey(from) !== nameKey(to) && await this.adapter.pathExists(from))) {
+      throw new Error(`Could not verify rename from ${from} to ${to}`);
+    }
+  }
+
+  /** Retire source protection in the same transaction that records the observed placement. */
+  private async updatePreservedPaths(from: string | undefined, to: string | null, placement?: TreeMutation): Promise<void> {
+    const { previous, moved } = from === undefined ? { previous: [], moved: [] } : this.preservedMove(from, to);
+    if (!previous.length) {
+      if (placement) await this.store.mutate(placement);
+      return;
+    }
+    await this.store.mutate({ ...placement, deleteUnsyncablePaths: [...(placement?.deleteUnsyncablePaths ?? []), ...previous],
+      putUnsyncable: [...(placement?.putUnsyncable ?? []), ...moved] });
+    for (const path of previous) this.unsyncableByPath.delete(path);
     for (const record of moved) this.unsyncableByPath.set(record.path, record);
   }
 
@@ -1036,10 +1061,10 @@ export class TreeSync {
       await this.store.mutate({ dequeueOpIds: [operation.op_id] });
       return;
     }
+    const movedFrom = await this.ensureServerPlacement(local, server, serverPath);
     if (operation.type === 'delete') {
-      await this.ensureServerPlacement(local, server, serverPath);
       const restored = await this.localFromView(server, serverPath);
-      await this.store.mutate({
+      await this.updatePreservedPaths(movedFrom, serverPath, {
         putTreeNodes: [restored],
         dequeueOpIds: [operation.op_id],
         putPendingHooks: changedHooks(restored),
@@ -1050,7 +1075,6 @@ export class TreeSync {
       return;
     }
 
-    await this.ensureServerPlacement(local, server, serverPath);
     const adopted = await this.localFromView(server, serverPath);
     const localPath = operation.originPath ?? local?.path ?? serverPath;
     const status: UnsyncableRecord = {
@@ -1059,7 +1083,7 @@ export class TreeSync {
       nodeId: server.id,
       kind: server.kind,
     };
-    await this.store.mutate({
+    await this.updatePreservedPaths(movedFrom, serverPath, {
       putTreeNodes: [adopted],
       dequeueOpIds: [operation.op_id],
       putUnsyncable: [status],
@@ -1167,22 +1191,19 @@ export class TreeSync {
       afterAwait?.('conflict-tree-name-target-checked');
       if (target === null) {
         if (source === null) throw new Error(`Could not recover conflict note: ${pending.fromPath}`);
-        if (local.kind === 'file') {
-          await this.renameFileWithReceipt(`name-taken:${active.op_id}`, pending.fromPath, local.path);
-        } else await this.adapter.rename(pending.fromPath, local.path);
+        await this.renameProtected(pending.fromPath, local.path,
+          local.kind === 'file' ? `name-taken:${active.op_id}` : undefined);
         afterAwait?.('conflict-tree-name-local-renamed');
       } else if (source !== null) {
         throw new Error(`Conflict-copy path became occupied: ${local.path}`);
       }
-
-      await this.updatePreservedPaths(pending.fromPath, local.path);
 
       const recorded: QueuedOp = {
         ...active,
         op_id: newId(),
         pendingNameTaken: { ...pending, stage: 'local-renamed' },
       };
-      await this.store.mutate({
+      await this.updatePreservedPaths(pending.fromPath, local.path, {
         dequeueOpIds: [active.op_id],
         enqueueOps: [recorded],
       });
@@ -1273,20 +1294,18 @@ export class TreeSync {
       afterAwait?.('operation-collision-target-checked');
       if (target === null) {
         if (source === null) throw new Error(`Could not recover local item: ${pending.fromPath}`);
-        if (local.kind === 'file') {
-          await this.renameFileWithReceipt(`name-taken:${active.op_id}`, pending.fromPath, local.path);
-        } else await this.adapter.rename(pending.fromPath, local.path);
+        await this.renameProtected(pending.fromPath, local.path,
+          local.kind === 'file' ? `name-taken:${active.op_id}` : undefined);
         afterAwait?.('operation-collision-local-renamed');
       } else if (source !== null) {
         throw new Error(`Conflict-copy path became occupied: ${local.path}`);
       }
-      await this.updatePreservedPaths(pending.fromPath, local.path);
       const recorded: QueuedOp = {
         ...active,
         op_id: newId(),
         pendingCollision: { ...pending, stage: 'local-renamed' },
       };
-      await this.store.mutate({
+      await this.updatePreservedPaths(pending.fromPath, local.path, {
         dequeueOpIds: [active.op_id],
         enqueueOps: [recorded],
       });
@@ -1528,6 +1547,7 @@ export class TreeSync {
       }
     }
     let repathed: LocalNode[] = [];
+    let movedFrom: string | undefined;
     let contentMissing = false;
     let linkedFile = false;
     let uploadAdoptedFile = false;
@@ -1535,9 +1555,8 @@ export class TreeSync {
     if (existing !== undefined && existing.path !== desiredPath) {
       const sourceExists = knownPaths?.has(existing.path) ?? await this.adapter.stat(existing.path) !== null;
       if (sourceExists && (!occupied || nameKey(existing.path) === nameKey(desiredPath))) {
-        await this.adapter.rename(existing.path, desiredPath);
-        // Exclusions follow the physical move, even before Obsidian delivers its rename event.
-        await this.updatePreservedPaths(existing.path, desiredPath);
+        await this.renameProtected(existing.path, desiredPath);
+        movedFrom = existing.path;
         occupied = true;
         for (const [path, kind] of [...(knownPaths ?? [])]) {
           if (path === existing.path || path.startsWith(`${existing.path}/`)) {
@@ -1585,7 +1604,7 @@ export class TreeSync {
         ? changedHooks(local) : [];
     const mutation: TreeMutation = { putTreeNodes: [local, ...repathed], putPendingHooks: hooks };
     if (deferredKey !== undefined) mutation.deleteDeferredKeys = [deferredKey];
-    await this.store.mutate(mutation);
+    await this.updatePreservedPaths(movedFrom, desiredPath, mutation);
     if (linkedFile) this.linkedFiles++;
     this.applyNode(local);
     for (const descendant of repathed) this.applyNode(descendant);
@@ -1604,11 +1623,12 @@ export class TreeSync {
     const path = existing !== undefined && (node.revision < existing.revision || queued)
       ? existing.path : this.pathForNode(node);
     if (path === null) return;
+    let movedFrom: string | undefined;
     if (existing !== undefined && existing.path !== path) {
       if (await this.adapter.stat(existing.path) !== null) {
         if (await this.adapter.stat(path) !== null && pathKey(path) !== pathKey(existing.path)) return;
-        await this.adapter.rename(existing.path, path);
-        await this.updatePreservedPaths(existing.path, path);
+        await this.renameProtected(existing.path, path);
+        movedFrom = existing.path;
       }
     }
     const updated = existing !== undefined && (node.revision < existing.revision || queued)
@@ -1617,7 +1637,7 @@ export class TreeSync {
     // path for future local creates or remote upserts.
     const local = retainMountNodes(updated, existing, this.localNodes, unsyncable);
     // Commit the boundary before publishing it or starting any nested producer.
-    await this.store.mutate({ putTreeNodes: [local] });
+    await this.updatePreservedPaths(movedFrom, path, { putTreeNodes: [local] });
     this.applyNode(local);
     await this.announceMount(local);
     await this.host?.mountPathChanged?.(node.mount.rootId);
@@ -1702,13 +1722,13 @@ export class TreeSync {
       const target = await this.adapter.stat(journal.conflictPath);
       if (target === null) {
         if (source === null) throw new Error(`Could not recover occupied local item: ${journal.node.id}`);
-        if (journal.node.kind === 'file') await this.renameFileForSplit(journal);
-        else await this.adapter.rename(journal.path, journal.conflictPath);
+        await this.renameProtected(journal.path, journal.conflictPath,
+          journal.node.kind === 'file' ? `${journal.id}:rename:${journal.conflictNodeId}` : undefined);
       } else if (source !== null) {
         throw new Error(`Conflict-copy path became occupied: ${journal.conflictPath}`);
       }
       journal = requireRemoteConflict({ ...journal, stage: 'local-renamed' });
-      await this.store.mutate({ putBindingJournal: [journal] });
+      await this.updatePreservedPaths(journal.path, journal.conflictPath, { putBindingJournal: [journal] });
     }
 
     if (journal.stage === 'local-renamed') {
@@ -1762,10 +1782,6 @@ export class TreeSync {
       throw error;
     }
     return true;
-  }
-
-  private async renameFileForSplit(journal: RemoteConflictJournal): Promise<void> {
-    await this.renameFileWithReceipt(`${journal.id}:rename:${journal.conflictNodeId}`, journal.path, journal.conflictPath);
   }
 
   private async renameFileWithReceipt(id: string, from: string, to: string): Promise<void> {
@@ -1944,18 +1960,18 @@ export class TreeSync {
     local: LocalNode | undefined,
     server: NodeView,
     serverPath: string,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     if (local !== undefined && local.path !== serverPath && await this.adapter.stat(local.path) !== null) {
       if (await this.adapter.stat(serverPath) === null || nameKey(local.path) === nameKey(serverPath)) {
-        await this.adapter.rename(local.path, serverPath);
-        await this.updatePreservedPaths(local.path, serverPath);
-        return;
+        await this.renameProtected(local.path, serverPath);
+        return local.path;
       }
     }
     if (await this.adapter.stat(serverPath) === null) await this.createRemoteEntry(server.kind, serverPath);
     else if (local !== undefined && local.path !== serverPath && await this.adapter.stat(local.path) === null) {
-      await this.updatePreservedPaths(local.path, serverPath);
+      return local.path;
     }
+    return undefined;
   }
 
   /**
