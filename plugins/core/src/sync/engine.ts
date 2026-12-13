@@ -2,7 +2,7 @@ import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { nameKey, newId, validateName } from '@akashic-records/sync-shared';
 import { Notice, Platform } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
-import * as Y from 'yjs';
+import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
 import { removalSegments, type LocalChange, type RawVaultAdapter } from './adapter';
@@ -16,6 +16,7 @@ import { adoptSubtree, transferAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { MoveBackReceipts, PluginDeleteReceipts, routeChange } from './changeRouter';
+import { cachedText } from './docs';
 import { DownloadModeController } from './downloadModes';
 import { folderChain } from './downloadModes';
 import { selectPlacement } from './accountSync';
@@ -673,11 +674,14 @@ export class SyncEngine {
       (intent.retained ??= []).push(root.id);
       await this.registry.putCleanup(intent);
     }
-    const stopping = [...this.cleanupRequests].some((r) => r.rootId === root.id && r.reason === 'stop');
-    if (!this.recovering && !stopping && retained.state === 'active' && !retained.adoptionNeeded) {
+    if (!this.recovering && !this.stopQueued(root.id) && retained.state === 'active' && !retained.adoptionNeeded) {
       await this.startRoot(retained);
       if (record.role !== root.role) await this.runtime(root.id)?.checkAccess('feed');
     }
+  }
+
+  private stopQueued(rootId: string): boolean {
+    return [...this.cleanupRequests].some((r) => r.rootId === rootId && r.reason === 'stop');
   }
 
   /** Read and validate the store even when there is no runtime (including a cold mount). */
@@ -1023,6 +1027,7 @@ export class SyncEngine {
   }
 
   private async startSurvivor(child: RootRecord): Promise<void> {
+    if (this.stopQueued(child.rootId)) return;
     const updated = this.records.get(child.rootId)!;
     await this.startRoot(updated);
     void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
@@ -1040,7 +1045,17 @@ export class SyncEngine {
     const record = saved?.roots.find((root) => root.rootId === rootId);
     if (!saved || !record || saved.cleared.includes(rootId) || saved.swept?.includes(rootId)) throw new Error('Cleanup is no longer pending');
     const visible = await this.visibleRoots(saved.reason);
-    if (saved.boundAt) await this.withCleanupStore(saved, record, async () => undefined);
+    let ownerNotes: Map<string, LocalNode> | undefined;
+    if (saved.reason === 'owner-trash' && record.role === 'owner') {
+      const uploads = await this.withCleanupStore(saved, record, (store) => store.noteUploads());
+      const pending = new Set(uploads.map((row) => row.nodeId));
+      ownerNotes = new Map();
+      for (const node of tracked) {
+        if (node.kind !== 'note' || !pending.has(node.id) && !this.runtime(rootId)?.ownerEdit(node.id)) continue;
+        const path = record.kind === 'file' ? record.path : record.path ? `${record.path}/${node.path}` : node.path;
+        ownerNotes.set(path, node);
+      }
+    } else if (saved.boundAt) await this.withCleanupStore(saved, record, async () => undefined);
     const protectedPaths: string[] = [];
     const blocked = new Set(paths);
     const nested = nestedLoss(saved, record.path);
@@ -1104,8 +1119,8 @@ export class SyncEngine {
     };
     const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated: skipped, adapter: this.adapter,
       sealed, sealTop,
-      ...(saved.reason === 'owner-trash' && record.role === 'owner' && { ownerTrash: (path, verify, beforeTrash) =>
-        this.trashOwnerFile(saved, record, tracked, path, verify, beforeTrash) }),
+      ...(ownerNotes && { ownerTrash: { pending: ownerNotes, prepare: (node, path, revision, verify) =>
+        this.prepareOwnerNote(saved, record, node, path, revision, verify) } }),
       signal: this.lifecycle.signal, receipts: this.pluginDeletes, createdFolders: () => this.registry.createdFolders(), byteBudget: this.byteBudget,
       hostError: (error) => this.recordHostError(error) });
     if (result.gone) {
@@ -1116,54 +1131,61 @@ export class SyncEngine {
     return result;
   }
 
-  private async trashOwnerFile(intent: CleanupIntent, root: RootRecord, tracked: readonly LocalNode[],
-    path: string, verify: () => Promise<boolean>, beforeTrash: () => Promise<boolean>): Promise<boolean> {
-    if (await exactKind(this.adapter, path) !== 'file') return true;
-    const node = tracked.find((n) => root.kind === 'file' || (root.path ? `${root.path}/${n.path}` : n.path) === path);
-    if (node?.kind === 'note' && !await this.prepareOwnerNote(intent, root, node, path, verify)) return false;
-    if (await exactKind(this.adapter, path) === 'file') {
-      if (!await beforeTrash()) return false;
-      this.checkActive();
-      await this.pluginDeletes.perform(path, () => this.adapter.trash(path), true);
-    }
-    return true;
+  /** Never wait for a transfer while holding the placement queue. Each read owns its own lease. */
+  private async readOwnerNote(path: string, revision: number, hash: boolean) {
+    const stat = await this.adapter.stat(path, true);
+    if (!stat || !Number.isSafeInteger(stat.size) || stat.size < 0 || this.adapter.fileRevision(path) !== revision) return null;
+    const release = this.byteBudget.tryRead(stat.size);
+    if (!release) return null;
+    try {
+      const bytes = await this.adapter.readBinary(path);
+      if (bytes.length !== stat.size) return null;
+      const digest = hash ? await sha256Bytes(bytes) : undefined;
+      if (this.adapter.fileRevision(path) !== revision) return null;
+      return { text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), digest, ...stat };
+    } finally { release(); }
   }
 
-  /** False defers trash. Never wait for a transfer while holding the placement queue. */
+  /** A replacement earns a new revision only after a stable read of the exact text we wrote. */
   private async prepareOwnerNote(intent: CleanupIntent, root: RootRecord, node: LocalNode,
-    path: string, verify: () => Promise<boolean>): Promise<boolean> {
+    path: string, revision: number, verify: () => Promise<boolean>): Promise<number | null> {
     const live = this.runtime(root.rootId)?.ownerEdit(node.id);
     return this.withCleanupStore(intent, root, async (store) => {
-      if (!live && !(await store.noteUploads()).some((row) => row.nodeId === node.id)) return true;
-      const revision = this.adapter.fileRevision(path);
-      if (revision === null) return false;
-      if (live && live.revision !== revision) return true;
-      const stat = await this.adapter.stat(path, true);
-      if (!stat || !Number.isSafeInteger(stat.size) || stat.size < 0 || this.adapter.fileRevision(path) !== revision) return false;
-      const release = this.byteBudget.tryRead(stat.size);
-      if (!release) return false;
-      try {
-        const bytes = await this.adapter.readBinary(path);
-        if (bytes.length !== stat.size || this.adapter.fileRevision(path) !== revision) return false;
-        const hash = await sha256Bytes(bytes);
-        // Only replace a known baseline. An independent disk edit goes to trash unchanged.
-        if (hash !== node.syncedSha256 && !node.fileBehind?.includes(hash)) return true;
-        let text = live?.text;
-        if (text === undefined) {
-          const updates = await store.updates(node.id);
-          if (!updates.length) return true;
-          const doc = new Y.Doc();
-          try {
-            for (const update of updates) Y.applyUpdate(doc, update);
-            text = doc.getText('content').toJSON();
-          } finally { doc.destroy(); }
+      const disk = await this.readOwnerNote(path, revision, !node.diskBaseline || !!node.fileBehind);
+      if (!disk) return null;
+      // The synced hash can lag an ingest, or match a later revert. Y3 also
+      // recognizes older saves while the file is catching up with the editor.
+      const behind = disk.digest && node.fileBehind?.includes(disk.digest);
+      if (!behind && node.diskBaseline) {
+        if (disk.text !== cachedText([node.diskBaseline])) return revision;
+      } else if (!behind) {
+        // Legacy rows have no exact baseline. Require corroborating disk evidence.
+        if (live && live.revision !== revision) return live.revision === null ? null : revision;
+        if (disk.digest !== node.syncedSha256) {
+          const changed = disk.size !== node.size || disk.mtime !== node.mtime;
+          return !live && node.syncedSha256 && changed ? revision : null;
         }
-        if (!await verify() || this.adapter.fileRevision(path) !== revision) return false;
-        const baseline = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-        const replacement = text;
-        await this.adapter.processText(path, (current) => current === baseline ? replacement : current);
-        return true;
-      } finally { release(); }
+        if (disk.size !== node.size) return null;
+      }
+      let text = live?.text;
+      if (text === undefined) {
+        const updates = await store.updates(node.id);
+        if (!updates.length) return null;
+        text = cachedText(updates);
+      }
+      if (disk.text === text) return revision;
+      if (!await verify() || this.adapter.fileRevision(path) !== revision) return null;
+      const replacement = text;
+      let applied = false;
+      await this.adapter.processText(path, (current) => {
+        applied = current === disk.text;
+        return applied ? replacement : current;
+      });
+      if (!applied) return null;
+      const written = this.adapter.fileRevision(path);
+      if (written === null) return null;
+      const actual = await this.readOwnerNote(path, written, false);
+      return actual?.text === replacement ? written : null;
     });
   }
 

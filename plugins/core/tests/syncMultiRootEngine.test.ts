@@ -1672,6 +1672,32 @@ describe('SyncEngine multi-root core', () => {
     expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you']);
   });
 
+  it('keeps a child Stop queued during the group regrant listing through relocation', async () => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    const listing = deferred<RootInfo[]>();
+    const regrant = [{ ...f.nested, parent: null }];
+    f.api.listRoots = vi.fn().mockResolvedValueOnce([]).mockReturnValueOnce(listing.promise).mockResolvedValue(regrant);
+    const requests = vi.spyOn(f.engine, 'cleanupRoot');
+    const start = vi.spyOn(f.engine, 'startRoot');
+    const removal = f.engine.stopRoot(ROOT_A, 'removed');
+    await vi.waitFor(() => expect(f.api.listRoots).toHaveBeenCalledTimes(2));
+    expect(f.engine.runtime(ROOT_B)?.cleanupFrozen).toBe(true);
+    const stop = f.engine.stopRoot(ROOT_B, 'stop');
+    try { await vi.waitFor(() => expect(requests).toHaveBeenCalledWith(ROOT_B, 'stop')); }
+    finally { listing.resolve(regrant); }
+    await Promise.all([removal, stop]);
+    expect(await f.registry.stopped(ROOT_B)).toBe(true);
+    expect(start).not.toHaveBeenCalledWith(expect.objectContaining({ rootId: ROOT_B }));
+    expect(f.vault.calls).toContainEqual({ method: 'rename', from: 'A/Shared', to: 'Shared with me/Owner · Shared' });
+    expect(await f.vault.pathExists('Shared with me/Owner · Shared')).toBe(false);
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(f.engine.runtime(ROOT_B)).toBeNull();
+    expect(await f.registry.roots()).toEqual([]);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
   it('retries every frozen participant after a failed group intent and trigger regrant', async () => {
     const f = await nestedFixture(true, 'editor');
     await f.engine.startAll();
@@ -1751,6 +1777,33 @@ describe('SyncEngine multi-root core', () => {
     expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 1 unsent changes discarded']);
   });
 
+  it('owner trash keeps a live edit when the synced hash lags the exact disk baseline', async () => {
+    const f = await twoRootFixture();
+    const server = await startTestServer();
+    try {
+      const { b, owner } = await attachTwoRoots(f, server);
+      f.docSockets[0]!.webSocket!.send = vi.fn();
+      const diskBaseline = Y.encodeStateAsUpdate(owner);
+      owner.getText('content').insert(5, ' latest edit');
+      await vi.waitFor(async () => expect(await b.store.noteUploads()).toHaveLength(1));
+      const node = (await b.store.nodes())[0]!;
+      const syncedSha256 = await hash('before bravo');
+      await b.store.mutate({ putNodes: [{ ...node, diskBaseline, syncedSha256, fileBehind: undefined }] });
+      const put = f.registry.putCleanup.bind(f.registry);
+      vi.spyOn(f.registry, 'putCleanup').mockImplementationOnce(async (intent) => {
+        expect(b.ownerEdit(NOTE_B)).toEqual({ text: 'bravo latest edit', revision: f.vault.fileRevision('B/Note.md') });
+        expect(await f.vault.readText('B/Note.md')).toBe('bravo');
+        expect((await b.store.nodes())[0]).toMatchObject({ diskBaseline, syncedSha256, fileBehind: undefined });
+        await put(intent);
+      });
+      const trashed = captureTrash(f.vault);
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_B);
+      await f.engine.stopRoot(ROOT_B, 'removed');
+      expect(trashed).toEqual(['bravo latest edit']);
+      expect(await f.registry.pendingCleanups()).toEqual([]);
+    } finally { await f.engine.stop(); await server.stop(); }
+  });
+
   it('owner trash preserves a disk save after a live editor freezes', async () => {
     const f = await twoRootFixture();
     // A newly auto-added owner root has no prior binding or shared access monitor.
@@ -1770,16 +1823,86 @@ describe('SyncEngine multi-root core', () => {
         await put(intent);
         await f.vault.writeText('B/Note.md', 'newer disk save');
       });
-      const trash = f.vault.trash.bind(f.vault);
-      const trashed: string[] = [];
-      vi.spyOn(f.vault, 'trash').mockImplementation(async (path) => {
-        trashed.push(await f.vault.readText(path));
-        await trash(path);
-      });
+      const trashed = captureTrash(f.vault);
       f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_B);
       await f.engine.stopRoot(ROOT_B, 'removed');
       expect(trashed).toEqual(['newer disk save']);
     } finally { await f.engine.stop(); await server.stop(); }
+  });
+
+  it.each(['none', 'before', 'after'])('restricted owner file rechecks written text before sealing (replacement %s)', async (replacement) => {
+    const f = await fileRootFixture();
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    const store = f.engine.runtime(ROOT_A)!.store;
+    const doc = new Y.Doc();
+    doc.getText('content').insert(0, 'alpha pending');
+    await store.appendUpdate(NOTE_A, Y.encodeStateAsUpdate(doc), OP_A);
+    doc.destroy();
+    await f.registry.deleteRoot(ROOT_A, { placementGone: true });
+    const process = f.vault.processText.bind(f.vault);
+    vi.spyOn(f.vault, 'processText').mockImplementationOnce(async (path, change) => {
+      // An identical replacement before the callback is not our verified write.
+      if (replacement === 'before') await f.vault.writeText(path, 'alpha pending');
+      await process(path, change);
+      expect(await f.vault.readText(path)).toBe('alpha pending');
+      if (replacement === 'after') await f.vault.writeText(path, 'private bytes');
+    });
+    const trashed = captureTrash(f.vault);
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    await f.engine.stopRoot(ROOT_A, 'removed');
+    expect(f.vault.processText).toHaveBeenCalledOnce();
+    if (replacement !== 'none') {
+      const expected = replacement === 'before' ? 'alpha pending' : 'private bytes';
+      expect(trashed).toEqual([]);
+      expect(await f.vault.readText('Note.md')).toBe(expected);
+      const intents = await f.registry.pendingCleanups();
+      expect(intents).toHaveLength(1);
+      expect(intents[0]!.sealed ?? []).toEqual([]);
+      expect(await store.noteUploads()).toHaveLength(1);
+      await f.engine.resumeCleanups();
+      expect(await f.registry.pendingCleanups()).toHaveLength(1);
+      expect(await store.noteUploads()).toHaveLength(1);
+      expect(await f.vault.readText('Note.md')).toBe(expected);
+      expect(trashed).toEqual([]);
+      return;
+    }
+    expect(trashed).toEqual(['alpha pending']);
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    expect(await f.registry.localPaths()).toContain('Note.md');
+    expect(f.engine.runtime(ROOT_A)).toBeNull();
+  });
+
+  it.each(['reverted', 'behind', 'unknown'] as const)('owner trash checks the exact disk baseline (%s)', async (state) => {
+    const f = await twoRootFixture();
+    const store = await openLocalStore('store-a', f.idb);
+    const node = (await store.nodes())[0]!;
+    const doc = new Y.Doc();
+    doc.getText('content').insert(0, 'changed');
+    const diskBaseline = Y.encodeStateAsUpdate(doc);
+    doc.getText('content').insert(7, ' pending');
+    await store.appendUpdate(NOTE_A, Y.encodeStateAsUpdate(doc), OP_A);
+    doc.destroy();
+    // A revert can match the old synced hash. Only a recorded older save is behind.
+    await store.mutate({ putNodes: [{
+      ...node, diskBaseline: state === 'unknown' ? undefined : diskBaseline,
+      syncedSha256: state === 'reverted' ? await hash('alpha') : null,
+      fileBehind: state === 'behind' ? [await hash('older'), await hash('alpha')] : undefined,
+    }] });
+    store.close();
+    const trashed = captureTrash(f.vault);
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    await f.engine.stopRoot(ROOT_A, 'removed');
+    if (state === 'unknown') {
+      expect(trashed).toEqual([]);
+      expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+      expect(await f.registry.pendingCleanups()).toHaveLength(1);
+      expect(f.deleted).toEqual([]);
+    } else {
+      expect(trashed).toEqual([state === 'behind' ? 'changed pending' : 'alpha']);
+      expect(await f.registry.pendingCleanups()).toEqual([]);
+    }
   });
 
   it.each(['A', ''])('owner comparison defers without reading until the shared byte budget is available (top "%s")', async (top) => {
@@ -1831,12 +1954,7 @@ describe('SyncEngine multi-root core', () => {
     doc.destroy();
     store.close();
     if (ahead) await f.vault.writeText('A/Note.md', 'newer disk edit');
-    const trash = f.vault.trash.bind(f.vault);
-    const trashed: string[] = [];
-    vi.spyOn(f.vault, 'trash').mockImplementation(async (path) => {
-      trashed.push(await f.vault.readText(path));
-      await trash(path);
-    });
+    const trashed = captureTrash(f.vault);
     const start = Notice.messages.length;
     f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
     await f.engine.stopRoot(ROOT_A, 'removed');
@@ -5107,6 +5225,17 @@ function capabilities(): CapabilitiesV2 {
 }
 
 async function hash(text: string): Promise<string> { return sha256Bytes(new TextEncoder().encode(text)); }
+
+function captureTrash(vault: MemoryVault): string[] {
+  const trash = vault.trash.bind(vault);
+  const trashed: string[] = [];
+  vi.spyOn(vault, 'trash').mockImplementation(async (path) => {
+    trashed.push(await vault.readText(path));
+    await trash(path);
+  });
+  return trashed;
+}
+
 async function tick(): Promise<void> { await Promise.resolve(); await Promise.resolve(); }
 
 function actionFixture(

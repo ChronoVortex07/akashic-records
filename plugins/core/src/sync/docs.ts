@@ -1945,7 +1945,7 @@ function mergeHandoverText(base: Y.Doc, ours: Y.Doc, theirs: string): string {
   return merged.join('');
 }
 
-function cachedText(updates: readonly Uint8Array[]): string {
+export function cachedText(updates: readonly Uint8Array[]): string {
   const cached = new Y.Doc();
   try {
     for (const update of updates) Y.applyUpdate(cached, update);

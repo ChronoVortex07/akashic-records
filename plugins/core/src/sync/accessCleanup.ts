@@ -41,8 +41,11 @@ export interface SweepInput {
   /** A successful claim is good for this call only. On restart only absence can be checked. */
   sealed?: boolean;
   sealTop?: () => Promise<void>;
-  /** Only the owner's files use Obsidian trash. Folders still require exact, empty removal. */
-  ownerTrash?: (path: string, verify: () => Promise<boolean>, beforeTrash: () => Promise<boolean>) => Promise<boolean>;
+  ownerTrash?: {
+    pending: ReadonlyMap<string, LocalNode>;
+    /** Return the verified file revision for Obsidian trash, or null to defer. */
+    prepare(node: LocalNode, path: string, revision: number, verify: () => Promise<boolean>): Promise<number | null>;
+  };
   record: RootRecord;
   current: () => Promise<RootRecord | null>;
   protectedPaths: readonly string[];
@@ -110,21 +113,37 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     invalid = true;
     return false;
   };
-  const remove = async (path: string, kind: RootRecord['kind'], check?: () => boolean) => {
+  const remove = async (path: string, kind: RootRecord['kind'], revision?: number) => {
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
-    if (await verify() && !overlaps(protectedPaths, path)) {
-      if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
-      const stillOwned = async () => await verify() && !overlaps(protectedPaths, path) && check?.() !== false;
-      const beforeRemoval = async () => {
-        if (path === top) await input.sealTop?.();
-        return stillOwned();
-      };
-      if (input.ownerTrash && kind === 'file') {
-        if (!await input.ownerTrash(path, stillOwned, beforeRemoval)) deferred = true;
-      } else if (path !== top || await beforeRemoval()) {
-        await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
+    if (!await verify() || overlaps(protectedPaths, path)) return;
+    if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
+    const check = () => revision === undefined || adapter.fileRevision(path) === revision;
+    const stillOwned = async () => await verify() && !overlaps(protectedPaths, path) && check();
+    const trash = kind === 'file' && input.ownerTrash;
+    if (trash) {
+      if (await exactKind(adapter, path) !== 'file') return;
+      const initialRevision = adapter.fileRevision(path);
+      if (initialRevision === null || !check()) { deferred = true; return; }
+      const pending = trash.pending.get(path);
+      const prepared = pending ? await trash.prepare(pending, path, initialRevision, stillOwned) : initialRevision;
+      if (prepared === null) { deferred = true; return; }
+      // processText invalidates the original proof. Check the verified revision
+      // on both sides of the irreversible top seal, including on restricted sweeps.
+      revision = prepared;
+      if (await exactKind(adapter, path) !== 'file' || !await stillOwned()) { deferred = true; return; }
+    }
+    if (path === top) {
+      await input.sealTop?.();
+      if (!await stillOwned()) {
+        if (trash) deferred = true;
+        return;
       }
     }
+    if (trash) {
+      if (!check()) { deferred = true; return; }
+      input.signal?.throwIfAborted();
+      await receipts.perform(path, () => adapter.trash(path), true);
+    } else await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
   };
   const walk = async (path: string, kind: RootRecord['kind']): Promise<void> => {
     if (invalid || vacated(path) || protectedPaths.some((other) => containsPath(other, path))) return;
@@ -176,8 +195,13 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
             const data = await adapter.readBinary(path);
             if (data.length !== stat.size || await sha256Bytes(data) !== node.syncedSha256) continue;
           } finally { release(); }
-          await remove(path, 'file', () => adapter.fileRevision(path) === revision);
+          await remove(path, 'file', revision);
         }
+      }
+      // A retry may find different bytes after an interrupted owner write.
+      // Skipping an unproven file must not retire the pending edit with its store.
+      for (const path of input.ownerTrash?.pending.keys() ?? []) {
+        if (!safe(path) || await adapter.pathExists(path)) deferred = true;
       }
       for (const path of (await input.createdFolders()).sort((a, b) => b.length - a.length)) {
         if (record.kind === 'folder' && (!top || path === top || path.startsWith(`${top}/`)) &&
