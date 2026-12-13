@@ -39,7 +39,8 @@ export interface FileHooks {
   fileCreatedLocally(nodeId: string): Promise<void>;
   fileContentChanged(nodeId: string): Promise<void>;
   fileRemoved(nodeId: string): Promise<void>;
-  beforeRemoteRemoval(nodeId: string, mode: 'permanent' | 'trash'): Promise<void>;
+  beforeRemoteRemoval(nodeId: string, mode: 'permanent' | 'trash',
+    beforePlaceholderDelete?: () => Promise<void>): Promise<void | 'placeholder-removed'>;
 }
 
 export type FileNotice =
@@ -150,6 +151,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private readonly stopOwnershipTracking: () => void;
   private readonly uploads = new Map<string, Transfer>();
   private readonly removing = new Set<string>();
+  private readonly localWrites = new Map<string, Promise<unknown>>();
   private readonly uploadEpochs = new Map<string, number>();
   private readonly announced = new Set<string>();
   private readonly jobs: Job[] = [];
@@ -681,7 +683,8 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     this.deps.onStatus();
   }
 
-  async beforeRemoteRemoval(nodeId: string, _mode: 'permanent' | 'trash'): Promise<void> {
+  async beforeRemoteRemoval(nodeId: string, _mode: 'permanent' | 'trash',
+    beforePlaceholderDelete?: () => Promise<void>): Promise<void | 'placeholder-removed'> {
     if (this.disposed) throw new Error('File synchronization was disposed');
     // This is owned by the tree queue, never FileManager's transfer/announcement queue.
     const node = this.deps.nodes().get(nodeId);
@@ -690,13 +693,17 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     this.uploadEpochs.set(nodeId, (this.uploadEpochs.get(nodeId) ?? 0) + 1);
     this.transferLane.cancel(this.laneScope, new Set([nodeId]));
     this.removeJobs(nodeId);
+    // Cancellation prevents the next write, but the adapter may already be
+    // creating the file. Wait only for that local call, never the transfer.
+    await this.localWrites.get(nodeId);
     await this.load();
     this.removeJobs(nodeId); // Cold metadata can reintroduce a durable upload.
     // Both modes leave real bytes at the tracked path for TreeSync. Only the
     // plugin's own still-empty placeholder is disposable in either mode.
-    await this.deleteEmptyPlaceholder(node);
+    const removed = await this.deleteEmptyPlaceholder(node, false, beforePlaceholderDelete);
     // fileRemoved queues retryable cancellation after tree commit, off the tree queue.
     if (this.disposed) throw new Error('File synchronization was disposed');
+    if (removed) return 'placeholder-removed';
   }
 
   /** Available synchronously so another file's hash or a token wait cannot hide a changed version. */
@@ -740,22 +747,32 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     } finally { release(); }
   }
 
-  private async deleteEmptyPlaceholder(node: LocalNode, abandonedIncoming = false): Promise<boolean> {
+  private async deleteEmptyPlaceholder(node: LocalNode, abandonedIncoming = false,
+    beforeDelete?: () => Promise<void>): Promise<boolean> {
     if (!this.ownsPlaceholder(node)) return false;
-    const stat = await this.deps.adapter.stat(node.path);
+    const { adapter } = this.deps;
+    const revision = adapter.fileRevision(node.path);
+    const stat = await adapter.stat(node.path);
+    if (revision === null || revision !== adapter.fileRevision(node.path)) throw new Error('Unverified placeholder');
     const current = this.deps.nodes().get(node.id);
     if (stat?.size !== 0 || current?.path !== node.path || !this.ownsPlaceholder(node)) return false;
     // A commit or a new announcement can supersede incoming cleanup during stat.
     if (abandonedIncoming && (contentOf(current) !== null || current.incoming)) return false;
-    // No awaited operation between the empty-file guard and permanent deletion.
+    if (beforeDelete) {
+      await this.mutate(beforeDelete);
+      if (revision !== adapter.fileRevision(node.path) || !this.ownsPlaceholder(node)) {
+        throw new Error('Unverified child removal');
+      }
+    }
+    // No awaited operation between the final ownership guard and deletion.
     // Any abandoned transfer is cancelled by the durable removal hook afterward.
     this.placeholderDeletes.add(node.path);
     try {
-      await this.mutate(() => this.deps.adapter.deleteFile(node.path));
+      await this.mutate(() => adapter.deleteFile(node.path));
     } catch (error: unknown) {
       // A failed deletion must not swallow a later user delete. If the call
       // did reach disk, retain its receipt for a delayed vault event.
-      if (await this.deps.adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
+      if (await adapter.stat(node.path) !== null) this.placeholderDeletes.delete(node.path);
       throw error;
     }
     this.removeJobs(node.id);
@@ -971,6 +988,13 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     return result;
   }
 
+  private async writeLocalFile<T>(nodeId: string, write: () => Promise<T>): Promise<T> {
+    const pending = this.mutate(write);
+    this.localWrites.set(nodeId, pending);
+    try { return await pending; }
+    finally { this.localWrites.delete(nodeId); }
+  }
+
   private async load(): Promise<void> {
     if (this.loaded) return;
     this.loading ??= this.loadState().catch((error: unknown) => { this.loading = null; throw error; });
@@ -1023,7 +1047,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private node(nodeId: string): LocalNode | null {
     if (this.removing.has(nodeId)) return null;
     const node = this.deps.nodes().get(nodeId);
-    return node?.kind === 'file' ? node : null;
+    return node?.kind === 'file' && !node.removalAttempted ? node : null;
   }
 
   private async preserveDetachedPlaceholder(nodeId: string): Promise<void> {
@@ -1486,7 +1510,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     const owner = { path: node.path };
     this.placeholderOwners.set(node.id, owner);
     let created: boolean;
-    try { created = await this.mutate(() => this.deps.adapter.createEmptyFile(node.path)); }
+    try { created = await this.writeLocalFile(node.id, () => this.deps.adapter.createEmptyFile(node.path)); }
     catch (error: unknown) { this.placeholderOwners.delete(node.id); throw error; }
     if (created) {
       await this.saveState({ ...descriptor, status: 'placeholder' });
@@ -2012,7 +2036,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         throw new DownloadChanged();
       };
       try {
-        await this.mutate(() => this.deps.adapter.writeBinary(node.path, data!));
+        await this.writeLocalFile(nodeId, () => this.deps.adapter.writeBinary(node.path, data!));
         data = null; // Release the destination before allocating the verification read.
         this.downloadBufferHeld = false;
         if (this.disposed) return;

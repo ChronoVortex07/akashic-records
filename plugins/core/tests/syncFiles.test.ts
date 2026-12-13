@@ -1903,6 +1903,159 @@ describe('FileManager', () => {
       } finally { tree.dispose(); gate.dispose(); }
     });
 
+  async function sharedFolderRemoval(placeholder = false) {
+    const f = await fixture({ remote: 'shared', mode: placeholder ? 'notes-downloaded' : 'available-offline' });
+    const folder: LocalNode = { id: OTHER, kind: 'folder', parentId: null, path: 'Shared', name: 'Shared',
+      revision: 1, mtime: 0, size: 0, syncedSha256: null };
+    const path = 'Shared/asset.bin';
+    f.nodes.set(OTHER, folder);
+    f.nodes.set(FILE, { ...f.nodes.get(FILE)!, parentId: OTHER, path });
+    await f.store.mutate({ putTreeNodes: [...f.nodes.values()] });
+    await f.vault.createFolder(folder.path);
+    const gate = await gateFor(f, 'editor');
+    const tree = new TreeSync({
+      api: { getTree: vi.fn(), applyOps: vi.fn() }, store: f.store, adapter: f.vault, roleGate: gate,
+      vaultId: VAULT, deviceName: 'iPad', files: f.manager, maxFileBytes: () => 100,
+      docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() },
+    });
+    await tree.start();
+    f.deps.nodes = () => tree.trackedNodes();
+    if (placeholder) await f.manager.start();
+    const event = { seq: 2, kind: 'node.removed' as const, node_id: OTHER, node: null };
+    return { ...f, path, event, remove: () => tree.applyRemotePage([event], false, 2),
+      replay: () => tree.applyRemotePage([], false, 2), close: () => { tree.dispose(); gate.dispose(); } };
+  }
+
+  it.each(['metadata read', 'placeholder stat'])('retries shared folder removal after a failed hook %s', async (failure) => {
+    const placeholder = failure === 'placeholder stat';
+    const f = await sharedFolderRemoval(placeholder);
+    try {
+      if (placeholder) vi.spyOn(f.vault, 'stat').mockRejectedValueOnce(new Error(failure));
+      else {
+        await f.vault.writeBinary(f.path, bytes('shared'));
+        vi.spyOn(f.store, 'fileStates').mockRejectedValueOnce(new Error(failure));
+      }
+      await expect(f.remove()).rejects.toThrow(failure);
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes(placeholder ? '' : 'shared'));
+      expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+      expect.soft((await f.store.nodes()).find((n) => n.id === FILE)).toEqual(f.nodes.get(FILE));
+      await f.replay();
+      await idle(f.manager);
+      expect(f.vault.calls.filter((c) => c.method === (placeholder ? 'deleteFile' : 'removePermanent') &&
+        c.path === f.path)).toHaveLength(1);
+      expect(await f.vault.pathExists(f.path)).toBe(false);
+      expect(await f.store.nodes()).toEqual([]);
+      expect(await f.store.deferred()).toEqual([]);
+    } finally { f.close(); }
+  });
+
+  it.each([false, true])('removes a shared download that finishes during the removal hook (delayed=%s)', async (delayed) => {
+    const f = await sharedFolderRemoval();
+    const writing = deferred<void>();
+    const finish = deferred<void>();
+    const write = f.vault.writeBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'writeBinary').mockImplementationOnce(async (path, data) => {
+      writing.resolve();
+      await finish.promise;
+      // In the slower case the adapter doesn't finish until another local
+      // transaction has completed. Cancelling the job cannot stop this write.
+      if (delayed) expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+      await write(path, data);
+    });
+    const before = f.manager.beforeRemoteRemoval.bind(f.manager);
+    vi.spyOn(f.manager, 'beforeRemoteRemoval').mockImplementation(async (...args) => {
+      finish.resolve();
+      return before(...args);
+    });
+    const downloading = f.manager.start();
+    try {
+      await writing.promise;
+      expect(await f.vault.pathExists(f.path)).toBe(false);
+      await f.remove();
+      await downloading;
+      await idle(f.manager);
+      expect(f.vault.calls).toContainEqual({ method: 'writeBinary', path: f.path, data: bytes('shared') });
+      expect(await f.store.nodes()).toEqual([]);
+      expect(await f.store.deferred()).toEqual([]);
+      expect(await f.vault.pathExists(f.path)).toBe(false);
+      expect(f.vault.calls).toContainEqual({ method: 'removePermanent', path: f.path, kind: 'file' });
+    } finally { finish.resolve(); await downloading; f.close(); }
+  });
+
+  it('defers shared removal if the file changes during the absence check', async () => {
+    const f = await sharedFolderRemoval();
+    const exists = f.vault.pathExists.bind(f.vault);
+    vi.spyOn(f.vault, 'pathExists').mockImplementationOnce(async (path) => {
+      const present = await exists(path);
+      await f.vault.writeBinary(path, bytes('racing write'));
+      return present;
+    });
+    try {
+      await expect(f.remove()).rejects.toThrow('Unverified');
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes('racing write'));
+      expect(await f.store.nodes()).toContainEqual(f.nodes.get(FILE));
+      expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+    } finally { f.close(); }
+  });
+
+  it('retries shared folder removal after an unstable placeholder stat', async () => {
+    const f = await sharedFolderRemoval(true);
+    const stat = f.vault.stat.bind(f.vault);
+    vi.spyOn(f.vault, 'stat').mockImplementationOnce(async (path) => {
+      const empty = await stat(path);
+      await f.vault.writeBinary(path, bytes('filled'));
+      return empty;
+    });
+    try {
+      await expect(f.remove()).rejects.toThrow('Unverified');
+      expect(await f.store.nodes()).toContainEqual(f.nodes.get(FILE));
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes('filled'));
+      await f.replay();
+      expect(f.vault.calls).not.toContainEqual({ method: 'deleteFile', path: f.path });
+      expect(f.vault.calls).toContainEqual({ method: 'removePermanent', path: f.path, kind: 'file' });
+      expect(await f.store.deferred()).toEqual([]);
+    } finally { f.close(); }
+  });
+
+  it.each([true, false])('protects a replacement after an ambiguous shared placeholder deletion (throws=%s)', async (throws) => {
+    const f = await sharedFolderRemoval(true);
+    const remove = f.vault.deleteFile.bind(f.vault);
+    vi.spyOn(f.vault, 'deleteFile').mockImplementationOnce(async (path) => {
+      await remove(path);
+      await f.vault.writeBinary(path, bytes('private'));
+      if (throws) throw new Error('unknown deletion result');
+    });
+    try {
+      await expect(f.remove()).rejects.toThrow(throws ? 'unknown deletion result' : 'Unverified');
+      await expect(f.replay()).rejects.toThrow('Unverified');
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes('private'));
+      expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id: FILE, removalAttempted: true }));
+      expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+      expect(f.vault.deleteFile).toHaveBeenCalledTimes(1);
+    } finally { f.close(); }
+  });
+
+  it('cannot restart a shared download after an interrupted child deletion', async () => {
+    const f = await sharedFolderRemoval();
+    await f.vault.writeBinary(f.path, bytes('shared'));
+    const remove = f.vault.removePermanent.bind(f.vault);
+    vi.spyOn(f.vault, 'removePermanent').mockImplementationOnce(async (...args) => {
+      await remove(...args);
+      throw new Error('unknown deletion result');
+    });
+    try {
+      await expect(f.remove()).rejects.toThrow('unknown deletion result');
+      await idle(f.manager);
+      f.manager.dispose();
+      const tracked = new Map((await f.store.nodes()).map((n) => [n.id, n]));
+      f.deps.nodes = () => tracked;
+      await f.makeManager().start();
+      expect(f.api.downloadRange).not.toHaveBeenCalled();
+      expect(await f.vault.pathExists(f.path)).toBe(false);
+      expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+    } finally { f.close(); }
+  });
+
   it.each(['permanent', 'trash'] as const)('beforeRemoteRemoval deletes a still-empty placeholder outright without a transfer (%s)', async (mode) => {
     const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
     await f.manager.start();

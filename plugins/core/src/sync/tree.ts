@@ -1943,27 +1943,27 @@ export class TreeSync {
       .map((id) => this.localNodes.get(id))
       .filter((node): node is LocalNode => node !== undefined);
     const mode = (this.roleGate?.role() ?? 'owner') === 'owner' ? 'trash' : 'permanent';
-    await removeSyncedEntries(this.adapter, ownedTreeNodes(nodes), mode, async (id) => {
+    // Disk and IndexedDB cannot commit together. Only checkpoint a child
+    // once preparation has succeeded and its deletion is about to start.
+    const markAttempt = async (id: string) => {
+      if (id === nodeId) return;
+      const marked = { ...this.localNodes.get(id)!, removalAttempted: true as const };
+      await this.store.mutate({ putTreeNodes: [marked] });
+      this.applyNode(marked);
+    };
+    await removeSyncedEntries(this.adapter, ownedTreeNodes(nodes), mode, (id) => {
       const node = this.localNodes.get(id)!;
-      if (mode === 'permanent' && id !== nodeId) {
-        // Disk and IndexedDB cannot commit together. Mark the child before
-        // even the hook, which can itself delete an empty placeholder.
-        const revision = this.adapter.fileRevision(node.path);
-        if (revision === null) throw new Error('Child removal waiting for a stable file');
-        const marked = { ...node, removalAttempted: true as const };
-        await this.store.mutate({ putTreeNodes: [marked] });
-        this.applyNode(marked);
-        if (revision !== this.adapter.fileRevision(node.path)) throw new Error('Unverified child removal');
-      }
-      if (node.kind === 'file') await this.files.beforeRemoteRemoval(id, mode);
-      else await this.docs.beforeRemoteRemoval?.(id, mode);
+      if (node.kind !== 'file') return this.docs.beforeRemoteRemoval?.(id, mode) ?? Promise.resolve();
+      return mode === 'permanent' && id !== nodeId
+        ? this.files.beforeRemoteRemoval(id, mode, () => markAttempt(id))
+        : this.files.beforeRemoteRemoval(id, mode);
     }, async (id) => {
       // Only the final commit consumes the parent's deferred event. A later
       // failure must never let its replay target a cleared child path again.
       if (id === nodeId) return;
       await this.commitRemoval(id, undefined, this.localNodes.get(id)?.kind !== 'folder', undefined, new Set([id]));
       ids.delete(id);
-    });
+    }, markAttempt);
     return ids;
   }
 
@@ -2433,8 +2433,10 @@ function orderParentsFirst(nodes: NodeView[]): NodeView[] {
 
 /** Retire content before its tree row. An empty placeholder may disappear in the hook. */
 export async function removeSyncedEntries(
-  adapter: VaultAdapter, nodes: LocalNode[], mode: 'permanent' | 'trash', beforeRemoval?: (id: string) => Promise<void>,
+  adapter: VaultAdapter, nodes: LocalNode[], mode: 'permanent' | 'trash',
+  beforeRemoval?: (id: string) => Promise<void | 'placeholder-removed'>,
   afterRemoval?: (id: string) => Promise<void>,
+  markAttempt?: (id: string) => Promise<void>,
 ): Promise<void> {
   const matches = async (path: string, kind: 'file' | 'folder') => {
     // Permanent removal rechecks the physical kind itself, even for entries
@@ -2447,22 +2449,22 @@ export async function removeSyncedEntries(
   const files = nodes.filter((node) => node.kind !== 'folder')
     .sort((left, right) => right.path.length - left.path.length);
   for (const file of files) {
-    if (file.removalAttempted) {
-      // The previous attempt may have succeeded. Absence is safe to commit,
-      // but a present occupant cannot prove that it is still the same file.
-      if (await adapter.pathExists(file.path)) throw new Error('Unverified child removal');
-    } else if (mode === 'permanent') {
-      // Verify presence before recording an attempt. The hook may remove a
-      // placeholder, in which case a new occupant must not be removed too.
+    // Quiesce transfers before checking even an apparently absent path.
+    // Never run a destructive hook again after an interrupted attempt.
+    const removed = file.removalAttempted || await beforeRemoval?.(file.id) === 'placeholder-removed';
+    if (removed || mode === 'permanent') {
       const revision = adapter.fileRevision(file.path);
       const present = await adapter.pathExists(file.path);
-      await beforeRemoval?.(file.id);
-      if (present && revision === adapter.fileRevision(file.path)) await adapter.removePermanent(file.path, 'file');
-      else if (present && await adapter.pathExists(file.path)) throw new Error('Unverified file removal');
-    } else {
-      await beforeRemoval?.(file.id);
-      if (await matches(file.path, 'file')) await adapter.trash(file.path);
-    }
+      if (revision === null || revision !== adapter.fileRevision(file.path)) throw new Error('Unverified file removal');
+      // A new occupant after placeholder deletion or a previous attempt
+      // cannot prove that it is still the same file.
+      if (present && removed) throw new Error('Unverified child removal');
+      if (present) {
+        await markAttempt?.(file.id);
+        if (revision !== adapter.fileRevision(file.path)) throw new Error('Unverified child removal');
+        await adapter.removePermanent(file.path, 'file');
+      }
+    } else if (await matches(file.path, 'file')) await adapter.trash(file.path);
     await afterRemoval?.(file.id);
   }
   const folders = nodes.filter((node) => node.kind === 'folder')
