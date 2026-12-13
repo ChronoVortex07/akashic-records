@@ -2390,6 +2390,47 @@ describe('FileManager', () => {
     expect((await inventory(f, restarted)).entries).toEqual([]);
   });
 
+  it('acknowledgement recovery hands the original intent and later revert to the new root after a split', async () => {
+    const f = await fixture({ local: 'A', remote: 'A' });
+    await f.baseline('A', { seq: 1 });
+    await f.vault.writeText('asset.bin', 'B');
+    f.recordCommitted.mockRejectedValueOnce(networkError());
+    await changed(f.manager, FILE);
+    const original = f.api.committed[0]!;
+    const checkpoint = await f.store.transfers();
+    expect(checkpoint).toMatchObject([{ intentId: original.request.intent_id, acknowledgedSeq: 2 }]);
+    f.manager.dispose();
+    await f.vault.writeText('asset.bin', 'A');
+
+    const onMoved = vi.fn();
+    const parent = new FileManager({ ...f.deps, onMoved });
+    managers.push(parent);
+    f.api.startUpload.mockClear().mockRejectedValueOnce(new SyncApiError('moved', 'Moved', { rootId: OTHER }));
+    await parent.start();
+    await idle(parent);
+    expect(onMoved).toHaveBeenCalledExactlyOnceWith(OTHER);
+    f.clock.advance(60_000);
+    await idle(parent);
+    expect(f.api.startUpload.mock.calls).toEqual([[VAULT, original.request]]);
+    expect(await f.store.transfers()).toEqual(checkpoint);
+
+    await parent.handOver([FILE]);
+    const child = await fixture({ local: 'A', remote: 'A' });
+    child.manager.dispose();
+    await child.store.importSubtree(await f.store.exportSubtree(FILE, 'file'));
+    await f.store.forgetNodes([FILE]);
+    const nested = new FileManager({ ...child.deps, vaultId: OTHER, api: f.api });
+    managers.push(nested);
+    await nested.start();
+    await idle(nested);
+    expect(f.api.startUpload.mock.calls[1]).toEqual([OTHER, original.request]);
+    expect(f.api.startUpload.mock.calls.slice(1).every(([root]) => root === OTHER)).toBe(true);
+    expect(f.api.committed.map(({ data }) => data)).toEqual([bytes('B'), bytes('A')]);
+    expect(f.api.committed[1]!.request.base_version_id).toBe(original.result.version_id);
+    expect(await child.store.transfers()).toEqual([]);
+    expect((await inventory(child, nested)).entries).toEqual([]);
+  });
+
   it('a lost acknowledgement resumes its original intent after an intervening winner', async () => {
     const f = await fixture({ local: 'A' });
     f.recordCommitted.mockRejectedValueOnce(networkError());

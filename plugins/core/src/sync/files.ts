@@ -1296,13 +1296,27 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     }
   }
 
-  /** Single upload entry, including early announcements and resumed intents. */
+  /** Every start, including a lookup of a committed intent, can discover a root split. */
+  private async startIntent(transfer: Transfer): Promise<StartUploadResponse> {
+    const { nodeId, intentId, sha256, size, baseVersionId } = transfer;
+    if (!intentId) throw invalidResponse();
+    return this.uploadMutation(nodeId, () => this.deps.api.startUpload(this.deps.vaultId, {
+      intent_id: intentId, node_id: nodeId, sha256, size, base_version_id: baseVersionId,
+    })).catch((error: unknown) => {
+      if (error instanceof SyncApiError && error.kind === 'moved' && error.details && 'rootId' in error.details) {
+        this.handedOver.add(nodeId);
+        this.removeJobs(nodeId);
+        this.deps.onMoved?.(error.details.rootId);
+      }
+      throw error;
+    });
+  }
+
   private async announce(nodeId: string, disk: DiskSnapshot): Promise<StartUploadResponse | null> {
     const node = this.node(nodeId);
     if (!node || this.disposed || !await this.mayUploadEmpty(node, disk)) return null;
     const transfer = this.uploads.get(nodeId);
-    const intentId = transfer?.intentId;
-    if (!intentId || transfer.sha256 !== disk.sha256) throw invalidResponse();
+    if (!transfer?.intentId || transfer.sha256 !== disk.sha256) throw invalidResponse();
     // Keep an admission slot for every earlier unannounced job. Otherwise a
     // transient failure at the head lets later reservations consume all eight.
     const ahead = [...this.uploads.values()].filter((item) => item.queuedAt < transfer.queuedAt && item.uploadId === null);
@@ -1319,17 +1333,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         this.uploads.set(later.nodeId, fresh);
       }
     }
-    const started = await this.uploadMutation(nodeId, () => this.deps.api.startUpload(this.deps.vaultId, {
-      intent_id: intentId,
-      node_id: nodeId, sha256: disk.sha256, size: disk.size, base_version_id: transfer.baseVersionId,
-    })).catch((error: unknown) => {
-      if (error instanceof SyncApiError && error.kind === 'moved' && error.details && 'rootId' in error.details) {
-        this.handedOver.add(nodeId);
-        this.removeJobs(nodeId);
-        this.deps.onMoved?.(error.details.rootId);
-      }
-      throw error;
-    });
+    const started = await this.startIntent(transfer);
     if (started.status === 'committed') {
       if (started.result === null) throw invalidResponse();
     } else {
@@ -1738,12 +1742,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         disk.data = null;
         // Finish the committed intent before comparing a newer edit with the old receipt.
         // This also gives the replacement its correct base version across another retry.
-        const intentId = checkpoint.intentId;
-        if (!intentId) throw invalidResponse();
-        const recovered = await this.uploadMutation(nodeId, () => this.deps.api.startUpload(this.deps.vaultId, {
-          intent_id: intentId, node_id: nodeId, sha256: checkpoint.sha256, size: checkpoint.size,
-          base_version_id: checkpoint.baseVersionId,
-        }));
+        const recovered = await this.startIntent(checkpoint);
         if (recovered.status !== 'committed' || recovered.result?.node.content?.seq !== checkpoint.acknowledgedSeq) {
           throw invalidResponse();
         }

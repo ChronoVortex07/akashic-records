@@ -74,6 +74,50 @@ it('one id with an edit, rename, move and upload counts once', async () => {
   expect(snapshot.discardCount).toBe(6);
 });
 
+it('a deferred rename then delete follows the tracked identity, leaving an older delete at the reused path', async () => {
+  const input = await inventory();
+  await input.store.mutate({
+    putNodes: [node('1', 'A.md')],
+    enqueueOps: [{ op_id: id('a'), node_id: id('2'), type: 'delete', originPath: 'A.md' }],
+  });
+  input.changes = [
+    { type: 'rename', oldPath: 'A.md', path: 'B.md', kind: 'file' },
+    { type: 'rename', oldPath: 'B.md', path: 'C.md', kind: 'file' },
+    { type: 'delete', path: 'C.md', kind: 'file' },
+  ];
+  const both = await collectUploads(input);
+  expect(both.entries.map((entry) => [entry.nodeId, entry.path]).sort()).toEqual([
+    [id('1'), 'C.md'], [id('2'), 'A.md'],
+  ]);
+  expect(both).toMatchObject({ notUploaded: 2, progressing: 2, discardCount: 2 });
+  await input.store.mutate({ dequeueOpIds: [id('a')] });
+  expect(await collectUploads(input)).toMatchObject({
+    entries: [{ nodeId: id('1'), path: 'C.md', state: 'pending' }], notUploaded: 1, discardCount: 1,
+  });
+});
+
+it('only a queued delete of the observed identity takes over its pending status', async () => {
+  const input = await inventory();
+  input.observedPaths = new Map();
+  await input.store.mutate({
+    putNodes: [node('1', 'B.md'), node('3', 'never-downloaded.bin')],
+    enqueueOps: [{ op_id: id('a'), node_id: id('2'), type: 'delete', originPath: 'B.md' }],
+  });
+  input.changes = [{ type: 'delete', path: 'B.md', kind: 'file' }];
+  expect((await collectUploads(input)).entries.map((entry) => entry.nodeId).sort()).toEqual([id('1'), id('2')]);
+  input.changes = [];
+  await input.store.mutate({ dequeueOpIds: [id('a')] });
+  expect(await collectUploads(input)).toMatchObject({
+    entries: [{ nodeId: id('1'), path: 'B.md', state: 'pending' }], notUploaded: 1, discardCount: 1,
+  });
+  await input.store.mutate({
+    enqueueOps: [{ op_id: id('b'), node_id: id('1'), type: 'delete', originPath: 'B.md' }],
+  });
+  expect(await collectUploads(input)).toMatchObject({ notUploaded: 1, discardCount: 1 });
+  await input.store.mutate({ dequeueOpIds: [id('b')] });
+  expect((await collectUploads(input)).entries).toEqual([]);
+});
+
 it('an empty folder independently holds Leave until acknowledgement, without a file count', async () => {
   const input = await inventory();
   await input.store.mutate({

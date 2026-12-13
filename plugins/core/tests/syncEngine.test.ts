@@ -94,10 +94,18 @@ describe('SyncEngine lifecycle', () => {
     expect((await runtime.uploadSnapshot()).discardCount).toBe(1);
   });
 
-  it('a delete rejected by local queue storage remains in the inventory until replay', async () => {
-    const f = await makeFixture();
+  it.each([false, true])('a failed delete enqueue stays pending after routing (queued rename to B.md: %s)', async (rename) => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await makeFixture({ applyOps: async () => { throw new SyncApiError('network', 'offline'); } });
     await f.start(binding(f.server));
     const runtime = runtimeOf(f.engine);
+    const path = rename ? 'B.md' : 'Note.md';
+    if (rename) {
+      await f.vault.rename('Note.md', path);
+      f.vault.emit({ type: 'rename', oldPath: 'Note.md', path, kind: 'file' });
+      await routingSettled(f.engine);
+      expect(await f.store.queued()).toMatchObject([{ type: 'rename', node_id: NOTE_ID, originPath: path }]);
+    }
     const mutate = runtime.store.mutate.bind(runtime.store);
     let failed = false;
     vi.spyOn(runtime.store, 'mutate').mockImplementation(async (mutation) => {
@@ -107,44 +115,88 @@ describe('SyncEngine lifecycle', () => {
       }
       return mutate(mutation);
     });
-    await f.vault.deleteFile('Note.md');
+    await f.vault.deleteFile(path);
     advanceDeleteWindow(f);
-    const routing = f.engine as unknown as { changeTail: Promise<void>; arrivals: Map<unknown, number> };
-    await routing.changeTail;
-    await waitFor(() => failed && routing.arrivals.size === 0, 'routing did not settle');
-    expect(await runtime.uploadSnapshot()).toMatchObject({ notUploaded: 1, discardCount: 1 });
-    f.api.applyOps = vi.fn<SyncEngineApi['applyOps']>(async (_root, ops) => ({
-      results: ops.map(({ op_id }) => ({ op_id, status: 'ok' as const, node: null })),
-    }));
-    await f.engine.onResume();
-    expect(f.api.applyOps).toHaveBeenCalledOnce();
+    await routingSettled(f.engine);
+    expect(failed).toBe(true);
+    if (rename) {
+      const renamed = { ...nodeView(), name: path, revision: 2, text_sha256: await sha256('hello') };
+      f.api.applyOps = async (_root, ops) => ({
+        results: ops.map(({ op_id }) => ({ op_id, status: 'ok', node: renamed })),
+      });
+      await (runtime as unknown as { tree: TreeSync }).tree.flush();
+    }
+    expect(await f.store.queued()).toEqual([]);
+    await waitFor(() => runtime.getStatus().queued === 0, 'rename acknowledgement was not published');
+    expect(runtime.getStatus().notUploaded).toBe(1);
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: NOTE_ID, path, state: 'pending' }], notUploaded: 1, discardCount: 1,
+    });
+    expect(await f.registry.deferredVaultChanges()).toEqual([]);
+    await f.vault.writeText(path, 'hello');
     expect((await runtime.uploadSnapshot()).entries).toEqual([]);
   });
 
-  it.each([false, true])('a cold offline deletion survives the routing window through admission on resume (journal failure: %s)', async (failure) => {
-    vi.stubGlobal('window', { setTimeout, clearTimeout });
-    const f = await makeFixture({ applyOps: async () => { throw new SyncApiError('network', 'offline'); } });
-    const capabilities = f.api.capabilities;
+  it('a trailing refresh retains a failed delete when another status request arrives after routing', async () => {
+    const f = await makeFixture();
+    await f.start(binding(f.server));
+    const runtime = runtimeOf(f.engine);
+    const status = runtime as unknown as { refreshStatus(): Promise<void> };
+    const listing = deferred<void>(), release = deferred<void>();
+    const list = f.vault.list.bind(f.vault);
+    vi.spyOn(f.vault, 'list').mockImplementationOnce(async () => {
+      listing.resolve();
+      await release.promise;
+      return list();
+    });
+    const mutate = runtime.store.mutate.bind(runtime.store);
+    vi.spyOn(runtime.store, 'mutate').mockImplementation(async (mutation) => {
+      if (mutation.enqueueOps?.some((op) => op.type === 'delete')) throw new Error('queue busy');
+      return mutate(mutation);
+    });
+    const reading = status.refreshStatus();
+    try {
+      await listing.promise;
+      await f.vault.deleteFile('Note.md');
+      advanceDeleteWindow(f);
+      const routing = f.engine as unknown as { arrivals: Map<unknown, number> };
+      await waitFor(() => routing.arrivals.size === 0, 'delete was not routed');
+      void status.refreshStatus();
+    } finally { release.resolve(); }
+    await reading;
+    expect(runtime.getStatus().lastError).toContain('queue busy');
+    expect(await runtime.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: NOTE_ID, path: 'Note.md', state: 'pending' }], notUploaded: 1, discardCount: 1,
+    });
+  });
+
+  it.each([false, true])('a cold offline deletion stays visible after routing without new deferral (renamed: %s)', async (rename) => {
+    const f = await makeFixture();
     f.api.capabilities = async () => { throw new SyncApiError('network', 'offline'); };
     await f.start(binding(f.server)).catch(() => undefined);
     const runtime = runtimeOf(f.engine);
     expect(runtime.canHandleChanges()).toBe(false);
-    if (failure) vi.spyOn(f.registry, 'deferVaultChanges').mockRejectedValueOnce(new Error('journal busy'));
-    await f.vault.deleteFile('Note.md');
+    const journal = vi.spyOn(f.registry, 'deferVaultChanges');
+    const path = rename ? 'B.md' : 'Note.md';
+    if (rename) {
+      await f.vault.rename('Note.md', path);
+      f.vault.emit({ type: 'rename', oldPath: 'Note.md', path, kind: 'file' });
+      await routingSettled(f.engine);
+      expect((await runtime.uploadSnapshot()).entries).toMatchObject([{ nodeId: NOTE_ID, path }]);
+    }
+    await f.vault.deleteFile(path);
     advanceDeleteWindow(f);
-    const routing = f.engine as unknown as { changeTail: Promise<void>; arrivals: Map<unknown, number> };
-    await routing.changeTail;
-    await waitFor(() => routing.arrivals.size === 0, 'routing did not settle');
+    await routingSettled(f.engine);
     expect(await f.store.queued()).toEqual([]);
     expect(await runtime.uploadSnapshot()).toMatchObject({
-      entries: [{ nodeId: NOTE_ID, state: 'pending' }], notUploaded: 1, discardCount: 1,
+      entries: [{ nodeId: NOTE_ID, path, state: 'pending' }], notUploaded: 1, discardCount: 1,
     });
-    f.api.capabilities = capabilities;
+    expect(f.engine.getStatus().notUploaded).toBe(1);
+    expect(journal).not.toHaveBeenCalled();
     await f.engine.onResume();
-    await waitForAsync(async () => (await f.store.queued()).length === 1, 'offline delete was never admitted');
-    expect(await f.registry.deferredVaultChanges()).toEqual([]);
-    expect(await f.vault.pathExists('Note.md')).toBe(false);
-    expect((await runtime.uploadSnapshot()).discardCount).toBe(1);
+    expect((await runtime.uploadSnapshot()).entries).toMatchObject([{ nodeId: NOTE_ID, path }]);
+    await f.vault.writeText('Note.md', 'hello');
+    expect((await runtime.uploadSnapshot()).entries).toEqual([]);
   });
 
   it('a rejected rename requires consent while independent text on the same note counts once', async () => {
@@ -3579,6 +3631,13 @@ async function waitForAsync(check: () => Promise<boolean>, message: string, time
 function advanceDeleteWindow(fixture: Pick<Fixture, 'clock'>): void {
   if (!(fixture.clock instanceof FakeClock)) throw new Error('Delete-window test requires a manual clock');
   fixture.clock.advance(250);
+}
+
+async function routingSettled(engine: SyncEngine): Promise<void> {
+  const routing = engine as unknown as { changeTail: Promise<void>; arrivals: Map<unknown, number> };
+  await routing.changeTail;
+  await waitFor(() => routing.arrivals.size === 0, 'routing did not settle');
+  await (runtimeOf(engine) as unknown as { changeTail: Promise<void> }).changeTail;
 }
 
 it('a real downgrade does not rescue the known stale file (Y3)', async () => {

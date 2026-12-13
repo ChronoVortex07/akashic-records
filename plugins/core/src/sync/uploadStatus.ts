@@ -35,6 +35,8 @@ export interface UploadInventory {
   pendingNotes: ReadonlySet<string>;
   files: FilesStatus;
   changes: readonly LocalChange[];
+  adoptingMounts?: ReadonlySet<string>;
+  observedPaths?: ObservedPaths;
   refusals?: readonly TreeRefusal[];
   owns: (path: string) => boolean;
   byteBudget: ByteBudget;
@@ -44,6 +46,8 @@ export interface UploadInventory {
 
 type Placement = Pick<UploadEntry, 'nodeId' | 'path' | 'kind'>;
 export type UploadHashes = Map<string, { revision: number; mtime: number; size: number; hash: string }>;
+/** Last unresolved placement per tracked identity, for status only. Never an input to sync. */
+export type ObservedPaths = Map<string, { path: string; deleted: boolean }>;
 
 /** Share these reads with the runtime's other status fields. */
 export async function uploadRows(store: LocalStore) {
@@ -144,7 +148,8 @@ export async function collectUploads(
   const { adapter, files, changes } = input;
   const { nodes, queued, unsyncable, hooks, notes, states, transfers } = rows ?? await uploadRows(input.store);
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  const mounts = new Map(nodes.filter((node) => node.mount != null).map((node) => [node.id, node]));
+  const mounts = new Map(nodes.filter((node) => node.mount != null || input.adoptingMounts?.has(node.id))
+    .map((node) => [node.id, node]));
   const reserved = new Set(unsyncable.filter((row) => row.reason === 'preserved-local').map((row) => pathKey(row.path)));
   const placeholders = new Set([...files.incoming, ...files.placeholders].map((file) => pathKey(file.path)));
   for (const state of states) {
@@ -181,9 +186,28 @@ export async function collectUploads(
     }
   }
 
-  // Deferred events precede tree admission. Carry the identity through each rename, including descendants.
-  const unadmitted = new Map<string, Placement>();
+  const listing = await adapter.list();
+  const deleting = new Set(queued.filter((op) => op.type === 'delete').map((op) => op.node_id));
   const priorPaths = new Map<string, Placement>();
+  // Routing can end without a queue row (offline startup or a failed enqueue). Remember
+  // only observed changes to missing tracked paths, never infer a delete from absence.
+  const observed = input.observedPaths;
+  const present = new Set(observed && (observed.size || changes.length) ? listing.map(({ path }) => pathKey(path)) : []);
+  for (const [id, last] of observed ?? []) {
+    const item = placed.get(id);
+    const reconciled = last.deleted ? present.has(pathKey(last.path)) : item?.path === last.path;
+    if (!item || !byId.has(id) || deleting.has(id) || !owns(last.path, id) || reconciled || present.has(pathKey(item.path))) {
+      observed?.delete(id);
+      continue;
+    }
+    priorPaths.set(pathKey(item.path), item);
+    item.path = last.path;
+    pending.add(id);
+    if (item.kind === 'folder') folderPending = true;
+  }
+
+  // Deferred events precede live arrivals. Carry the identity through each rename, including descendants.
+  const unadmitted = new Map<string, Placement>();
   for (const change of changes) {
     const from = change.type === 'rename' ? change.oldPath : change.path;
     if (!owns(from) || !owns(change.path) || change.type === 'modify') continue;
@@ -194,6 +218,8 @@ export async function collectUploads(
       continue;
     }
     for (const item of [...placed.values(), ...unadmitted.values()]) {
+      // A delete for a previous owner of this path must not follow the next occupant's rename.
+      if (item.nodeId && deleting.has(item.nodeId)) continue;
       if (pathKey(item.path) !== pathKey(from) && !(change.kind === 'folder' && under(item.path, from))) continue;
       if (item.nodeId) pending.add(item.nodeId);
       else unadmitted.delete(pathKey(item.path));
@@ -201,6 +227,12 @@ export async function collectUploads(
         priorPaths.set(pathKey(item.path), item);
         item.path = [change.path, ...item.path.split('/').slice(from.split('/').length)].join('/');
         if (!item.nodeId) unadmitted.set(pathKey(item.path), item);
+      }
+      if (observed && item.nodeId) {
+        const node = byId.get(item.nodeId);
+        if (node && !present.has(pathKey(node.path))) {
+          observed.set(node.id, { path: item.path, deleted: change.type === 'delete' });
+        }
       }
     }
   }
@@ -271,7 +303,6 @@ export async function collectUploads(
     if (active && (!active.nodeId || !acknowledged.has(active.nodeId))) add(active, quota ? 'quota' : 'uploading');
   }
 
-  const listing = await adapter.list();
   if (input.hashes) {
     const paths = new Set(listing.map((entry) => entry.path));
     for (const path of input.hashes.keys()) if (!paths.has(path)) input.hashes.delete(path);

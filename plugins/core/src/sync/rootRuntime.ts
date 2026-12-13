@@ -30,7 +30,7 @@ import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
 import { RoleGate, type RescueNamespace } from './roleGate';
 import { TreeSync, ownedTreeNodes, trashSyncedEntries, type TreeApi, type TreeRefusal, type TreeSyncHost } from './tree';
-import { collectUploads, uploadRows, type UploadEntry, type UploadHashes, type UploadSnapshot } from './uploadStatus';
+import { collectUploads, uploadRows, type ObservedPaths, type UploadEntry, type UploadHashes, type UploadSnapshot } from './uploadStatus';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
 const DEFAULT_PIECE_BYTES = 4_194_304;
@@ -90,6 +90,7 @@ export interface OpenNotesSource {
 export interface RootRuntimeDeps {
   owns: (path: string) => boolean;
   arrivingChanges: () => LocalChange[];
+  adoptingMounts: () => Promise<ReadonlySet<string>>;
   onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
@@ -134,13 +135,15 @@ interface AttachmentsReadyState {
 export class RootRuntime {
   private readonly owns: RootRuntimeDeps['owns'];
   private readonly arrivingChanges: RootRuntimeDeps['arrivingChanges'];
+  private readonly adoptingMounts: RootRuntimeDeps['adoptingMounts'];
+  private readonly observedPaths: ObservedPaths = new Map();
   private readonly hashes: UploadHashes = new Map();
   private uploadsByPath = new Map<string, UploadEntry>();
   private stoppedRefusals: TreeRefusal[] = [];
   private stoppedPendingNotes: ReadonlySet<string> = new Set();
   private refreshing: Promise<void> | null = null;
   private stateBeforeInventoryError?: SyncStatus['state'];
-  private requestedRefresh?: { state?: SyncStatus['state']; lastError?: string };
+  private requestedRefresh?: { state?: SyncStatus['state']; lastError?: string; failedArrivals?: LocalChange[] };
   private readonly onNoteDocument: RootRuntimeDeps['onNoteDocument'];
   private readonly treeHost?: TreeSyncHost;
   private readonly downloadMode?: (chain: string[]) => Promise<DownloadMode>;
@@ -205,7 +208,7 @@ export class RootRuntime {
   }>();
   private thumbnails: ThumbnailService | null = null;
   private feed: RootFeed | null = null;
-  private routedChange: ((change: LocalChange, defer?: () => Promise<void>) => Promise<void>) | null = null;
+  private routedChange: ((change: LocalChange) => Promise<void>) | null = null;
   private offOpenNotes: (() => void) | null = null;
   private changeTail: Promise<void> = Promise.resolve();
   private lifecycleTail: Promise<void> = Promise.resolve();
@@ -239,6 +242,7 @@ export class RootRuntime {
   constructor(deps: RootRuntimeDeps) {
     this.owns = deps.owns;
     this.arrivingChanges = deps.arrivingChanges;
+    this.adoptingMounts = deps.adoptingMounts;
     this.onNoteDocument = deps.onNoteDocument;
     this.treeHost = deps.treeHost;
     this.downloadMode = deps.downloadMode;
@@ -410,13 +414,9 @@ export class RootRuntime {
   }
 
   /** Receives one already-classified root-relative event from the engine's sole vault listener. */
-  handleChange(change: LocalChange, defer?: () => Promise<void>): Promise<void> {
+  handleChange(change: LocalChange): Promise<void> {
     this.adapter.emit(change);
-    if (this.routedChange) return this.routedChange(change, defer);
-    // Access cleanup may still emit local-only rescue events after the handler stops.
-    if (!this.binding || this.roleGate?.isRescuePath(change.path) ||
-        change.type === 'rename' && this.roleGate?.isRescuePath(change.oldPath)) return Promise.resolve();
-    return defer ? defer().then(() => this.refreshStatus()) : this.refreshStatus();
+    return this.routedChange?.(change) ?? this.refreshStatus();
   }
 
   /** The engine already consumed the vault-path receipt; retire inner receipts too. */
@@ -489,10 +489,14 @@ export class RootRuntime {
     return this.collectCurrentUploads(this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus());
   }
 
-  private async collectCurrentUploads(files: FilesStatus, rows?: Awaited<ReturnType<typeof uploadRows>>): Promise<UploadSnapshot> {
-    const deferred = await this.treeHost?.pendingLocalChanges?.() ?? [];
+  private async collectCurrentUploads(files: FilesStatus, rows?: Awaited<ReturnType<typeof uploadRows>>,
+    arrivals = this.arrivingChanges()): Promise<UploadSnapshot> {
+    const [deferred, adoptingMounts] = await Promise.all([
+      this.treeHost?.pendingLocalChanges?.() ?? [], this.adoptingMounts(),
+    ]);
     return collectUploads({
-      store: this.store, adapter: this.adapter, files, changes: [...deferred, ...this.arrivingChanges()],
+      store: this.store, adapter: this.adapter, files, changes: [...deferred, ...arrivals],
+      adoptingMounts, observedPaths: this.observedPaths,
       owns: (path) => this.owns(path) && !this.roleGate?.isRescuePath(path),
       pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
       refusals: this.tree?.recentRefusals() ?? this.stoppedRefusals,
@@ -1491,7 +1495,7 @@ export class RootRuntime {
         }
       }
 
-      this.routedChange = (change, defer) => {
+      this.routedChange = (change) => {
         if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return Promise.resolve();
         const creating = change.type === 'create';
         if (creating && pendingCreates++ === 0) {
@@ -1501,10 +1505,7 @@ export class RootRuntime {
           const activeTree = this.tree;
           const activeDocs = this.docs;
           const activeFiles = this.files;
-          if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) {
-            await defer?.();
-            return;
-          }
+          if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
           if (await roleGate.admit(change) === 'handled') return;
           const trackedFile = [...activeTree.trackedNodes().values()]
             .find((node) => node.kind === 'file' && node.path === change.path);
@@ -1526,14 +1527,6 @@ export class RootRuntime {
           if (treeChanged) this.notifyNodes();
           await this.reconcileOpenNotes();
           await this.refreshStatus();
-        }).catch(async (error: unknown) => {
-          // A failed local admission can leave no disk path to rediscover. A failed
-          // flush, on the other hand, already has a durable operation for replay.
-          if (defer && (change.type === 'delete' || change.type === 'rename')) {
-            const queued = await this.store.queued().catch(() => []);
-            if (!queued.some((op) => op.originPath === change.path)) await defer();
-          }
-          throw error;
         });
         if (creating) {
           const finished = () => {
@@ -1931,7 +1924,11 @@ export class RootRuntime {
 
   /** A burst of progress/receipt events needs one trailing read, never overlapping inventories. */
   private refreshStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
-    this.requestedRefresh = { state: state ?? this.requestedRefresh?.state, lastError: lastError ?? this.requestedRefresh?.lastError };
+    // A failed enqueue can leave the arrival window before a trailing refresh starts.
+    // Keep that snapshot with the error when progress notifications coalesce.
+    this.requestedRefresh = { state: state ?? this.requestedRefresh?.state,
+      lastError: lastError ?? this.requestedRefresh?.lastError,
+      failedArrivals: lastError ? this.arrivingChanges() : this.requestedRefresh?.failedArrivals };
     this.refreshing ??= this.runRefresh();
     return this.refreshing;
   }
@@ -1939,11 +1936,11 @@ export class RootRuntime {
   private async runRefresh(): Promise<void> {
     try {
       while (this.requestedRefresh) {
-        const { state, lastError } = this.requestedRefresh;
+        const { state, lastError, failedArrivals } = this.requestedRefresh;
         this.requestedRefresh = undefined;
         const generation = this.generation;
         try {
-          await this.readStatus(state, lastError);
+          await this.readStatus(state, lastError, failedArrivals);
         } catch (error) {
           // A store/list failure has no per-file scope. Keep the previous inventory and
           // drain any request that arrived during this read. Explicit snapshots still reject.
@@ -1963,7 +1960,7 @@ export class RootRuntime {
     return failed && requested !== 'off' && requested !== 'signed-out' ? 'error' : requested;
   }
 
-  private async readStatus(state?: SyncStatus['state'], lastError?: string): Promise<void> {
+  private async readStatus(state?: SyncStatus['state'], lastError?: string, failedArrivals?: LocalChange[]): Promise<void> {
     const generation = this.generation;
     const rows = await uploadRows(this.store);
     const { queued, unsyncable, nodes } = rows;
@@ -1979,7 +1976,7 @@ export class RootRuntime {
     await this.refreshLocalFiles();
     const startError = this.filesStartError ?? this.filesPreparationError;
     const managerFiles = this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus();
-    const uploads = this.binding === null ? null : await this.collectCurrentUploads(managerFiles, rows);
+    const uploads = this.binding === null ? null : await this.collectCurrentUploads(managerFiles, rows, failedArrivals);
     if (generation !== this.generation) return;
     const failed = uploads?.entries.find((entry) => entry.error);
     const inventoryError = failed && `Could not check ${failed.path} — ${failed.error}`;

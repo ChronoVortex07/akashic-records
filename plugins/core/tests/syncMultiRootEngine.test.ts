@@ -1043,6 +1043,61 @@ describe('SyncEngine multi-root core', () => {
     expect(action.api.leave).not.toHaveBeenCalled();
   });
 
+  it('a mounted top deletion with a ready child and offline parent cannot start a resume replay loop', async () => {
+    const f = await nestedFixture(true);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const parent = f.engine.runtime(ROOT_A)!;
+    const child = f.engine.runtime(ROOT_B)!;
+    vi.spyOn(f.api, 'capabilities').mockRejectedValue(new SyncApiError('network', 'offline'));
+    await expect(parent.start(rootBinding(ROOT_A, 'A'), new AbortController().signal)).rejects.toThrow('offline');
+    expect(parent.canHandleChanges()).toBe(false);
+    expect(child.canHandleChanges()).toBe(true);
+    const delivered = vi.spyOn(parent, 'handleChange');
+    await f.vault.trash('A/Shared');
+    f.vault.emit({ type: 'delete', path: 'A/Shared', kind: 'folder' });
+    f.clock.advance(250);
+    const routing = f.engine as unknown as { changeTail: Promise<void>; arrivals: Map<unknown, number> };
+    await routing.changeTail;
+    await waitFor(() => routing.arrivals.size === 0, 'mounted delete did not settle');
+    expect(delivered).toHaveBeenCalledOnce();
+    expect(delivered.mock.calls[0]![0]).toEqual({ type: 'delete', path: 'Shared', kind: 'folder' });
+    expect(await f.registry.deferredVaultChanges()).toEqual([]);
+    await f.engine.onResume();
+    expect(delivered).toHaveBeenCalledOnce();
+    expect(deleteOps(f)).toEqual([]);
+  });
+
+  it('a pending adoption attributes a deferred rename then delete to the child alone', async () => {
+    const f = await nestedFixture(true);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const adoption = { rootId: ROOT_B, fromRootId: ROOT_A, mountNodeId: REMOTE_FOLDER,
+      kind: 'folder', step: 'copied' } as const;
+    await f.registry.beginAdoption(adoption);
+    await f.vault.trash('A/Shared/Note.md');
+    await f.registry.deferVaultChanges([
+      { type: 'rename', oldPath: 'A/Shared/Note.md', path: 'A/Shared/B.md', kind: 'file' },
+      { type: 'delete', path: 'A/Shared/B.md', kind: 'file' },
+    ], true);
+    const deferred = await f.registry.deferredVaultChanges();
+    expect(await f.engine.runtime(ROOT_B)!.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: NOTE_B, path: 'B.md', state: 'pending' }], notUploaded: 1, discardCount: 1,
+    });
+    expect((await f.engine.runtime(ROOT_A)!.uploadSnapshot()).entries).toEqual([]);
+    expect(await f.registry.deferredVaultChanges()).toEqual(deferred);
+    expect(await f.registry.pendingAdoptions()).toEqual([adoption]);
+    expect(deleteOps(f)).toEqual([]);
+
+    // Replay can retire an absent rename destination before handling the delete.
+    await f.registry.completeVaultChange(deferred[0]!.id);
+    const child = f.engine.runtime(ROOT_B)!;
+    expect(await child.uploadSnapshot()).toMatchObject({
+      entries: [{ nodeId: NOTE_B, path: 'B.md', state: 'pending' }], notUploaded: 1, discardCount: 1,
+    });
+    await child.store.mutate({ deleteNodeIds: [NOTE_B] });
+    await f.registry.completeVaultChange(deferred[1]!.id);
+    expect((await child.uploadSnapshot()).entries).toEqual([]);
+  });
+
   it('owner deleting a mounted top sends one parent delete', async () => {
     const f = await nestedFixture(true);
     await f.engine.startAll(); await f.engine.rootsSettled();
