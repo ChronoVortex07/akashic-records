@@ -72,6 +72,213 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it('Leave waits for an acknowledged note, the nested file commit and queued tree operations', async () => {
+    await drainDeletedTop('complete');
+  });
+
+  it('a user-deleted top does not turn missing upload bytes into a successful upload', async () => {
+    await drainDeletedTop('missing');
+  });
+
+  it('Leave retains a captured upload refused as too large after deleting the top', async () => {
+    await drainDeletedTop('refused');
+  });
+
+  async function drainDeletedTop(scenario: 'complete' | 'missing' | 'refused') {
+    const missing = scenario === 'missing';
+    const f = await nestedFixture(true, 'editor');
+    const server = await startTestServer();
+    const ack = deferred<void>(), apply = deferred<void>(), piece = deferred<void>(), commit = deferred<void>();
+    const cancel = new AbortController();
+    try {
+      configureRelay(f, server);
+      const bytes = new TextEncoder().encode('sent');
+      const content = { seq: 1, version_id: VERSION_A, size: bytes.length, sha256: await sha256Bytes(bytes) };
+      const file = nodeView(FILE_A, 'Sent.bin', 'file');
+      f.nodes.get(ROOT_B)!.push(file);
+      if (missing) f.nodes.get(ROOT_B)!.push(nodeView(PLACEHOLDER_A, 'Gone.bin', 'file'));
+      f.api.startUpload = vi.fn(async () => ({ status: 'open' as const, upload_id: UPLOAD_A,
+        piece_bytes: 4_194_304, missing: [0], result: null }));
+      f.api.putPiece = vi.fn(async () => { await piece.promise; return { missing: [] }; });
+      f.api.commitUpload = vi.fn(async () => {
+        await commit.promise;
+        if (scenario === 'refused') throw new SyncApiError('file_too_large', 'limit', { maxFileBytes: 2 });
+        return { node: { ...file, content }, version_id: VERSION_A, replaced: null };
+      });
+      await f.engine.startAll();
+      await f.engine.rootsSettled();
+      const a = f.engine.runtime(ROOT_A)!, b = f.engine.runtime(ROOT_B)!;
+      const doc = await a.attach(NOTE_A, 'live');
+      const acknowledge = a.store.acknowledgeNote.bind(a.store);
+      const checkpoint = vi.spyOn(a.store, 'acknowledgeNote').mockImplementation(async (...args) => {
+        await ack.promise;
+        return acknowledge(...args);
+      });
+      doc.getText('content').insert(5, ' edited');
+      await vi.waitFor(() => expect(checkpoint).toHaveBeenCalled());
+      await f.vault.writeBinary('A/Shared/Sent.bin', bytes);
+      if (missing) await f.vault.writeBinary('A/Shared/Gone.bin', new TextEncoder().encode('gone'));
+      await vi.waitFor(() => expect(f.api.putPiece).toHaveBeenCalled());
+      if (missing) {
+        await vi.waitFor(async () => expect(await b.store.transfers()).toHaveLength(2));
+      } else {
+        piece.resolve();
+        await vi.waitFor(() => expect(f.api.commitUpload).toHaveBeenCalled());
+      }
+      vi.mocked(f.api.applyOps).mockImplementation(async (_root, ops) => {
+        await apply.promise;
+        return { results: ops.map(({ op_id }) => ({ op_id, status: 'ok' as const, node: null })) };
+      });
+      await a.store.mutate({ enqueueOps: [{ op_id: OP_A, node_id: NOTE_OWN, type: 'delete', originPath: 'Gone.md' }] });
+      const { progress, prepared, settled } = await prepareFromDelete(f, cancel.signal, missing);
+      await vi.waitFor(() => expect(progress).toHaveBeenCalledWith(3));
+      expect(settled).not.toHaveBeenCalled();
+      if (missing) emitDeletes(f.vault, ['A/Shared/Note.md']);
+      ack.resolve();
+      await vi.waitFor(() => expect(progress).toHaveBeenLastCalledWith(2));
+      apply.resolve();
+      await vi.waitFor(() => expect(progress).toHaveBeenLastCalledWith(1));
+      expect(settled).not.toHaveBeenCalled();
+      piece.resolve();
+      await vi.waitFor(() => expect(f.api.commitUpload).toHaveBeenCalled());
+      commit.resolve();
+      await expect(prepared).resolves.toEqual(scenario === 'complete' ? { state: 'ready', count: 0 } : { state: 'blocked', count: 1 });
+      expect(server.liveText(NOTE_A)).toBe('alpha edited');
+      if (missing) expect(await b.store.transfers()).toContainEqual(expect.objectContaining({ nodeId: PLACEHOLDER_A }));
+      expect(deleteOps(f).map(({ operation }) => operation.node_id)).toEqual([NOTE_OWN]);
+      expect(f.vault.calls.some((c) => 'path' in c && c.path.startsWith('.trash'))).toBe(false);
+      expect(f.engine.isReadOnly('A/Shared/Note.md')).toBe(true);
+      await f.engine.finishLeave(ROOT_A, false);
+      expect(f.engine.isReadOnly('A/Shared/Note.md')).toBe(false);
+    } finally {
+      cancel.abort();
+      ack.resolve(); apply.resolve(); piece.resolve(); commit.resolve();
+      await f.engine.stop();
+      await server.stop();
+    }
+  }
+
+  async function prepareFromDelete(f: ReturnType<typeof engineFixture>, signal: AbortSignal, childrenOnly = false) {
+    const progress = vi.fn(), settled = vi.fn();
+    const result = deferred<Awaited<ReturnType<SyncEngine['prepareLeave']>>>();
+    f.engine.setRootActions({
+      placementMoved: vi.fn(),
+      onTopDeleted: async (id) => {
+        try {
+          const readiness = await f.engine.prepareLeave(id, progress, signal);
+          settled(readiness);
+          result.resolve(readiness);
+        } catch (error) { result.reject(error); }
+        return 'kept';
+      },
+    });
+    await f.vault.trash('A');
+    emitDeletes(f.vault, childrenOnly ? ['A/Shared/Note.md', 'A/Note.md'] : ['A/Note.md', 'A']);
+    f.clock.advance(250);
+    const prepared = result.promise;
+    await Promise.race([prepared, vi.waitFor(() => expect(progress).toHaveBeenCalled())]);
+    return { progress, settled, prepared };
+  }
+
+  it('a new local edit while draining is included before Leave', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const server = await startTestServer();
+    const first = deferred<void>(), second = deferred<void>(), cancel = new AbortController();
+    try {
+      const b = (await f.registry.roots()).find((root) => root.rootId === ROOT_B)!;
+      await f.registry.putRoot({ ...b, kind: 'file', path: 'B/Note.md', role: 'editor' });
+      f.api.listRoots = async () => [f.visibleRoots[0]!,
+        { ...f.visibleRoots[1]!, kind: 'file', role: 'editor', leadRootId: ROOT_A }];
+      configureRelay(f, server);
+      await f.engine.startAll();
+      await f.engine.rootsSettled();
+      const lead = f.engine.runtime(ROOT_A)!, companion = f.engine.runtime(ROOT_B)!;
+      const doc = await lead.attach(NOTE_A, 'live');
+      const ackA = lead.store.acknowledgeNote.bind(lead.store);
+      const ackB = companion.store.acknowledgeNote.bind(companion.store);
+      const one = vi.spyOn(lead.store, 'acknowledgeNote').mockImplementation(async (...args) => {
+        await first.promise;
+        return ackA(...args);
+      });
+      const two = vi.spyOn(companion.store, 'acknowledgeNote').mockImplementation(async (...args) => {
+        await second.promise;
+        return ackB(...args);
+      });
+      doc.getText('content').insert(5, '!');
+      await vi.waitFor(() => expect(one).toHaveBeenCalled());
+      const { prepared, progress, settled } = await prepareFromDelete(f, cancel.signal);
+      await f.vault.writeText('B/Note.md', 'bravo!');
+      f.vault.emit({ path: 'B/Note.md', type: 'modify', kind: 'file' });
+      await vi.waitFor(() => expect(progress).toHaveBeenCalledWith(2));
+      first.resolve();
+      await vi.waitFor(() => expect(two).toHaveBeenCalled());
+      await vi.waitFor(() => expect(progress).toHaveBeenLastCalledWith(1));
+      expect(settled).not.toHaveBeenCalled();
+      second.resolve();
+      await expect(prepared).resolves.toEqual({ state: 'ready', count: 0 });
+      expect(f.engine.isReadOnly('B/Note.md')).toBe(true);
+      await f.engine.finishLeave(ROOT_A, false);
+      expect(f.engine.isReadOnly('B/Note.md')).toBe(false);
+    } finally {
+      cancel.abort(); first.resolve(); second.resolve();
+      await f.engine.stop(); await server.stop();
+    }
+  });
+
+  it.each(['A/Private', 'AB/Private'])('Leave includes separately held roots by path segment (%s)', async (path) => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const b = (await f.registry.roots()).find((root) => root.rootId === ROOT_B)!;
+    await f.registry.putRoot({ ...b, path });
+    await f.vault.rename('B', path);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    await f.engine.runtime(ROOT_B)!.store.mutate({ putUnsyncable: [
+      { nodeId: FILE_A, kind: 'file', path: 'Large.bin', reason: 'too-large' },
+    ] });
+    const nested = path === 'A/Private';
+    const result = await f.engine.prepareLeave(ROOT_A, vi.fn(), new AbortController().signal);
+    expect(result).toEqual(nested ? { state: 'blocked', count: 1 } : { state: 'ready', count: 0 });
+    expect(f.engine.isReadOnly(path + '/Note.md')).toBe(nested);
+    await f.engine.finishLeave(ROOT_A, false);
+  });
+
+  it('Move back works from durable state without a listing', async () => {
+    const f = await placedNestedFixture('Group', 'editor');
+    const cached = await openLocalStore('store-a', f.idb);
+    await seedSyncedNote(cached, NOTE_A, 'alpha');
+    cached.close();
+    const sha256 = await hash('data');
+    const content = { seq: 1, version_id: VERSION_A, size: 4, sha256 };
+    f.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'Data.bin', 'file', null, content),
+      nodeView(PLACEHOLDER_A, 'Cold.bin', 'file', null, content));
+    f.nodes.get(ROOT_B)!.push(nodeView(NOTE_KEEP, 'Empty', 'folder'));
+    f.api.downloadRange = vi.fn(async () => new TextEncoder().encode('data'));
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const a = f.engine.runtime(ROOT_A)!;
+    await f.registry.setDownloadMode(ROOT_A, '', 'notes-downloaded');
+    await a.downloadModeTarget()!.replaceWithPlaceholder(PLACEHOLDER_A);
+    expect(f.engine.isPlaceholder('Group/A/Cold.bin')).toBe(true);
+    await f.vault.trash('Group');
+    const tree = vi.spyOn(f.api, 'getTree').mockRejectedValue(new SyncApiError('network', 'offline'));
+    const roots = vi.spyOn(f.api, 'listRoots').mockRejectedValue(new SyncApiError('network', 'offline'));
+    vi.mocked(f.api.downloadRange).mockRejectedValue(new SyncApiError('network', 'offline'));
+    await f.engine.restoreRoot(ROOT_A);
+    expect(tree).not.toHaveBeenCalled();
+    expect(roots).not.toHaveBeenCalled();
+    expect(await f.vault.readText('Group/A/Note.md')).toBe('alpha');
+    expect(await f.vault.readText('Group/A/Shared/Note.md')).toBe('bravo');
+    expect(await f.vault.pathExists('Group/A/Shared/Empty')).toBe(true);
+    expect((await f.vault.stat('Group/A/Cold.bin'))?.size).toBe(0);
+    expect(await f.vault.pathExists('Group/A/Data.bin')).toBe(false);
+    expect((await f.registry.roots()).find((r) => r.rootId === ROOT_A)?.restorePending).toBe(true);
+    await f.engine.stop();
+    tree.mockRestore(); roots.mockRestore();
+    vi.mocked(f.api.downloadRange).mockResolvedValue(new TextEncoder().encode('data'));
+    const next = engineFixture(f);
+    await next.engine.startAll(); await next.engine.rootsSettled();
+    expect(f.vault.binary('Group/A/Data.bin')).toEqual(new TextEncoder().encode('data'));
+    expect(next.engine.rootRecord(ROOT_A)?.restorePending).toBeUndefined();
+  });
+
   it('a failed separately held survivor move protects its whole path and ancestors', async () => {
     const f = await cleanupFixture();
     const rename = f.vault.rename.bind(f.vault);
@@ -2854,6 +3061,9 @@ describe('SyncEngine multi-root core', () => {
 
   it('moving back a deleted parent top brings back its mounted root\'s files', async () => {
     const f = await placedNestedFixture('', 'editor');
+    const cached = await openLocalStore('store-a', f.idb);
+    await seedSyncedNote(cached, NOTE_A, 'alpha');
+    cached.close();
     await f.engine.startAll(); await f.engine.rootsSettled();
     const prompt = vi.fn(async () => 'move-back');
     const action = actionFixture(f, prompt);
@@ -2866,7 +3076,7 @@ describe('SyncEngine multi-root core', () => {
     await vi.waitFor(async () => expect(await f.vault.pathExists('A/Shared/Note.md')).toBe(true));
     await delay(40);
 
-    expect(await f.vault.pathExists('A/Note.md')).toBe(true);
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
     expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
     expect(deleteOps(f)).toEqual([]);
     expect(action.api.leave).not.toHaveBeenCalled();

@@ -85,6 +85,7 @@ export type FileManagerStartState =
   | { state: 'started' };
 
 export interface FileManagerDeps {
+  topDeleted?: () => boolean;
   onMoved?: (rootId: string) => void;
   checkAccess?: CheckAccess;
   accessReady?: () => boolean;
@@ -616,6 +617,11 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     void this.run(() => this.flushHooks()).catch(() => this.scheduleRetry());
   }
 
+  async retryUpload(nodeId: string): Promise<void> {
+    if (this.quotaBlocked || this.uploads.has(nodeId) || this.hooks.some((hook) => hook.nodeId === nodeId)) return;
+    await this.localChanged(nodeId);
+  }
+
   private async flushHooks(): Promise<void> {
     if (this.transferActive) return;
     await this.serviceHooks();
@@ -829,6 +835,15 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   download(nodeId: string): Promise<void> {
     return this.downloadOrWait(nodeId, false).then(() => undefined);
+  }
+
+  async restoreDeletedFile(node: LocalNode, deferDownload?: () => void): Promise<void> {
+    await this.load();
+    const state = this.states.get(node.id);
+    if (state && ownedPlaceholderPath(state) === node.path && !await this.deps.adapter.pathExists(node.path)) {
+      await this.run(() => this.materializePlaceholder(node));
+    } else if (deferDownload) deferDownload();
+    else await this.download(node.id);
   }
 
   /** COMMIT reads local readiness without joining the transfer queue. */
@@ -1708,8 +1723,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
           const stat = await this.deps.adapter.stat(node.path);
           if (this.disposed) return;
           const refused = this.uploads.get(node.id);
-          if (stat === null) await this.deleteUpload(node.id, true);
-          else if (stat.size <= this.maxBytes()) {
+          if (stat === null) {
+            if (!this.deps.topDeleted?.()) await this.deleteUpload(node.id, true);
+          } else if (stat.size <= this.maxBytes()) {
             const disk = await this.readDisk(node.id);
             if (this.disposed) return;
             if (disk && disk.sha256 !== refused?.sha256) await this.queueUpload(node.id, disk);
@@ -1833,11 +1849,17 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       const node = this.node(nodeId);
       if (!node) return;
       const stat = await this.deps.adapter.stat(node.path);
-      if (stat === null) { await this.deleteUpload(nodeId, true); return; }
+      if (stat === null) {
+        if (!this.deps.topDeleted?.()) await this.deleteUpload(nodeId, true);
+        return;
+      }
       if (stat.size > this.maxBytes()) { await this.markTooLarge(node, stat); return; }
       const disk = await this.readDisk(nodeId, this.maxBytes(), true);
       if (this.disposed) return;
-      if (!disk) { await this.deleteUpload(nodeId, true); return; }
+      if (!disk) {
+        if (!this.deps.topDeleted?.()) await this.deleteUpload(nodeId, true);
+        return;
+      }
       const previous = this.stateFor(node);
       if (!await this.mayUploadEmpty(node, disk)) {
         await this.deleteUpload(nodeId);
@@ -1870,7 +1892,11 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       if (sent === null) continue;
       if (typeof sent === 'string') {
         // sendUpload released the original payload and its piece views before this reread.
-        const latest = await this.readDisk(nodeId);
+        // Deleting the placement is a Leave decision, not a content delete.
+        // All pieces of this exact snapshot are already on the server.
+        const current = await this.readDisk(nodeId);
+        const latest = current ?? (this.deps.topDeleted?.() && this.node(nodeId)?.path === disk.path &&
+          !await this.deps.adapter.pathExists(disk.path) ? disk : null);
         if (this.disposed) return;
         if (!latest) { await this.deleteUpload(nodeId, true); return; }
         if (latest.sha256 !== disk.sha256) continue;
@@ -1878,7 +1904,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         if (this.disposed) return;
         await this.finishUpload(nodeId, latest, committed);
       } else await this.finishUpload(nodeId, disk, sent);
-      if (this.disposed) return;
+      if (this.disposed || this.deps.topDeleted?.()) return;
       await this.reconcile(nodeId, true);
       if (!this.uploads.has(nodeId)) return;
     }
@@ -1928,7 +1954,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         if (this.disposed) return null;
         const current = this.node(nodeId);
         const currentStat = current ? await this.deps.adapter.stat(current.path) : null;
-        if (currentStat === null || current?.path !== disk.path || !sameStat(currentStat, disk)) return null;
+        if (current?.path !== disk.path || (currentStat === null ? !this.deps.topDeleted?.() : !sameStat(currentStat, disk))) return null;
         const piece = disk.data.subarray(index * pieceBytes, Math.min((index + 1) * pieceBytes, disk.size));
         const hash = await sha256Bytes(piece);
         if (this.disposed) return null;

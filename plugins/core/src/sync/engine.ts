@@ -31,6 +31,7 @@ import {
   type CleanupIntent, type CleanupReason, type CleanupRebase, type DownloadMode, type PendingPlacement, type Registry, type RootRecord,
   type RootState,
 } from './registry';
+import type { LeaveReadiness } from './rootActions';
 import type { RootInfo, RootKind } from './rootsContract';
 import {
   RootRuntime,
@@ -196,6 +197,7 @@ export class SyncEngine {
   private readonly mountDiscoveries = new Map<string, Promise<void>>();
   private readonly adoptingRoots = new Set<string>();
   private readonly topDecisions = new Map<string, Promise<'left' | 'kept'>>();
+  private readonly leaves = new Map<string, { participants: HeldRoot[]; notify(): void; finish(committed: boolean): void }>();
   private readonly cleanupRequests = new Set<CleanupRequest>();
   private cleanupTail: Promise<void> = Promise.resolve();
   private cleanupRetry: unknown = null;
@@ -1213,6 +1215,172 @@ export class SyncEngine {
     await this.stopRootNow(rootId, mode);
   }
 
+  private leaveScope(rootId: string, roots: readonly RootInfo[]): HeldRoot[] {
+    const lead = this.held.get(rootId);
+    if (!lead) throw new Error('Root is not running');
+    const ids = new Set([rootId, ...containedRoots(lead.record, [...this.records.values()]).map((r) => r.rootId)]);
+    // The authenticated projection follows current companion coverage, including
+    // a changed supplier. Placement alone cannot find a loose companion.
+    let size: number;
+    do {
+      size = ids.size;
+      for (const root of roots) {
+        if (root.leadRootId && ids.has(root.leadRootId) || root.parent && ids.has(root.parent.rootId)) ids.add(root.id);
+      }
+    } while (ids.size !== size);
+    return [...this.held.values()].filter(({ record }) => ids.has(record.rootId));
+  }
+
+  /** The caller may itself be the top-delete route. Deliver later local work
+   * directly, leaving unrelated events and boundary decisions to that route. */
+  private async admitLeaveChanges(rootId: string, ids: ReadonlySet<string>): Promise<boolean> {
+    let pending = false;
+    const receipts = new MoveBackReceipts();
+    for (const change of [...this.arrivals.keys()]) {
+      const routes = routeChange(change, this.index, receipts);
+      if (!routes.some((r) => (r.type === 'root' || r.type === 'into') && ids.has(r.rootId))) continue;
+      pending = true;
+      if (!this.topDecisions.has(rootId) || this.routingArrivals.has(change) || this.routedWork.has(change)) continue;
+      if (routes.some((r) => r.type !== 'root' && r.type !== 'into') || this.adoptingChange(change)) {
+        throw new Error('Root placement changed during Leave');
+      }
+      this.routingArrivals.add(change);
+      try {
+        await this.routeVaultChange(change);
+      } finally {
+        this.routingArrivals.delete(change);
+        if (!this.routedWork.has(change)) this.arrivals.delete(change);
+      }
+    }
+    return pending;
+  }
+
+  async prepareLeave(rootId: string, progress: (count: number) => void, signal: AbortSignal): Promise<LeaveReadiness> {
+    this.checkActive();
+    signal.throwIfAborted();
+    if (this.leaves.has(rootId)) throw new Error('Leave is already in progress');
+    const lifecycle = this.lifecycle.signal;
+    const offline = { state: 'offline', count: 0 } as const;
+    const participants: HeldRoot[] = [];
+    const subscriptions: Array<() => void> = [];
+    let closed = false, changed = false, finished = false;
+    let wake: (() => void) | undefined;
+    const notify = () => { changed = true; wake?.(); };
+    const barrier = (value: boolean) => {
+      closed = value;
+      for (const { runtime } of participants) runtime.setLeaveBarrier(value);
+    };
+    let interrupt!: (reason: unknown) => void;
+    const interrupted = new Promise<never>((_, reject) => { interrupt = reject; });
+    const abort = () => {
+      interrupt(signal.reason ?? lifecycle.reason);
+      void this.finishLeave(rootId, false);
+    };
+    const finish = (committed: boolean) => {
+      if (finished) return;
+      finished = true;
+      this.leaves.delete(rootId);
+      signal.removeEventListener('abort', abort);
+      lifecycle.removeEventListener('abort', abort);
+      for (const off of subscriptions) off();
+      if (committed) participants.find(({ record }) => record.rootId === rootId)?.runtime.pauseNetwork();
+      if (closed) barrier(false);
+      notify();
+    };
+    this.leaves.set(rootId, { participants, notify, finish });
+    signal.addEventListener('abort', abort);
+    lifecycle.addEventListener('abort', abort);
+
+    const drain = async (): Promise<LeaveReadiness> => {
+      const roots = await listAccessRoots(this.api).catch(() => null);
+      if (!roots || finished) return offline;
+      const scope = this.leaveScope(rootId, roots);
+      if ([...this.leaves.values()].some((other) => scope.some((root) => other.participants.includes(root)))) {
+        throw new Error('Leave is already in progress');
+      }
+      participants.push(...scope);
+      const ids = new Set(scope.map(({ record }) => record.rootId));
+      const refusals = new Set<string>();
+      for (const { record, runtime } of scope) {
+        const current = roots.find((r) => r.id === record.rootId);
+        if (!current || runtime.cleanupFrozen) return offline;
+        subscriptions.push(runtime.watchUploads((refusedId) => {
+          if (refusedId) refusals.add(record.rootId + '/' + refusedId);
+          notify();
+        }));
+        if (runtime.accessMonitor && (!runtime.accessMonitor.ready || current.role !== runtime.roleGate?.role())) {
+          if (current.role === 'viewer' && runtime.roleGate?.role() !== 'viewer') {
+            for (const entry of (await runtime.uploadSnapshot()).entries) refusals.add(record.rootId + '/' + entry.key);
+          }
+          if (await runtime.checkAccess('feed') === 'lost') return offline;
+          await runtime.accessSettled;
+        }
+        if (finished || !runtime.canHandleChanges()) return offline;
+      }
+      const retried = new Set<RootRuntime>();
+      let lastCount = 0;
+      while (!finished) {
+        changed = false;
+        let admitting = !closed && await this.admitLeaveChanges(rootId, ids);
+        const snapshots = await Promise.all(scope.map(({ runtime }) => runtime.uploadSnapshot()));
+        if (finished) return offline;
+        let count = 0, folders = false;
+        const blocked = new Set<string>();
+        for (const [index, snapshot] of snapshots.entries()) {
+          const { record, runtime } = scope[index]!;
+          if (this.runtime(record.rootId) !== runtime || runtime.cleanupFrozen || runtime.uploadOffline) return offline;
+          admitting ||= runtime.uploadAdmissionPending;
+          count += snapshot.progressing;
+          folders ||= snapshot.folderPending;
+          for (const entry of snapshot.entries) {
+            const key = record.rootId + '/' + entry.key;
+            if (entry.state === 'refused') refusals.add(key);
+            if (entry.state !== 'pending' && entry.state !== 'uploading') blocked.add(key);
+          }
+          if (!closed && !retried.has(runtime) && (snapshot.progressing || snapshot.folderPending)) {
+            retried.add(runtime);
+            void runtime.retryUploads().then(notify, interrupt);
+          }
+        }
+        if (count > 0 && count !== lastCount) progress(count);
+        lastCount = count;
+        if (count || folders || admitting || changed) {
+          if (closed) { barrier(false); continue; }
+          if (!changed) await new Promise<void>((resolve) => { wake = resolve; });
+          continue;
+        }
+        if (!closed) {
+          // Revalidate membership before the short, local-only final check.
+          const current = await listAccessRoots(this.api).catch(() => null);
+          if (!current || finished) return offline;
+          const finalScope = this.leaveScope(rootId, current);
+          if (finalScope.length !== scope.length || scope.some((held) => !finalScope.includes(held) ||
+            !current.some((r) => r.id === held.record.rootId && r.role === held.runtime.roleGate?.role()))) {
+            throw new Error('Shared access changed during Leave. Try again.');
+          }
+          if (!changed) barrier(true);
+          continue;
+        }
+        for (const key of refusals) blocked.add(key);
+        return { state: blocked.size ? 'blocked' : 'ready', count: blocked.size };
+      }
+      return offline;
+    };
+    try {
+      const readiness = await Promise.race([drain(), interrupted]);
+      if (readiness.state === 'offline') finish(false);
+      return readiness;
+    } catch (error) {
+      if (!finished) finish(false);
+      if (!signal.aborted && error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'auth')) return offline;
+      throw error;
+    }
+  }
+
+  async finishLeave(rootId: string, committed: boolean): Promise<void> {
+    this.leaves.get(rootId)?.finish(committed);
+  }
+
   setLeaving(rootId: string, leaving: boolean): Promise<void> {
     return this.queuePlacement(async () => {
       const record = this.records.get(rootId);
@@ -1496,14 +1664,19 @@ export class SyncEngine {
   async restoreRoot(rootId: string): Promise<void> {
     const held = this.held.get(rootId);
     if (held === undefined) throw new Error('Root is not running');
-    // Move back of a parent top: its mounted roots received no deletes and restore their own local copies,
-    // also when the parent's listing fails.
-    try {
-      await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder');
-      await held.runtime.restoreRoot();
-    } finally {
-      await this.restoreMountedDelete([...this.records.values()].flatMap((record) =>
-        record.mount?.parentRootId === rootId ? [record.rootId] : []));
+    const roots = [held.record, ...containedRoots(held.record, [...this.records.values()])];
+    // Journal every missing placement before creating any of its parents. A
+    // partial restore (for example an offline download) retries on resume/start.
+    await this.queuePlacement(async () => {
+      for (const record of roots) {
+        const current = this.records.get(record.rootId);
+        if (!current || current.path !== record.path) throw new Error('Root placement changed');
+        await this.updateRootRecord({ ...current, restorePending: true });
+      }
+    });
+    for (const record of roots) {
+      const root = this.held.get(record.rootId);
+      if (root) await this.restorePendingRoot(root, true).catch((error: unknown) => this.recordHostError(error));
     }
   }
 
@@ -2111,14 +2284,16 @@ export class SyncEngine {
     await this.restorePendingRoot(held);
   }
 
-  private async restorePendingRoot(held: HeldRoot): Promise<void> {
+  private async restorePendingRoot(held: HeldRoot, localOnly = false): Promise<void> {
     if (!held.record.restorePending || held.runtime.cleanupFrozen) return;
     await this.ensureRootPlacement(held);
     let failure: Error | undefined;
+    let download = false;
     await held.runtime.restoreDeletedRoot((error) => {
       failure ??= error instanceof Error ? error : new Error('Root restore failed');
-    });
+    }, localOnly ? () => { download = true; } : undefined);
     if (failure !== undefined) throw failure;
+    if (download) return;
     this.checkActive();
     await this.queuePlacement(async () => {
       const current = this.records.get(held.record.rootId);
@@ -2162,6 +2337,12 @@ export class SyncEngine {
     const hub = this.ensureHub(this.serviceUrl ?? binding.serviceUrl);
     let held!: HeldRoot;
     const runtime = new RootRuntime({
+      topDeleted: () => {
+        const path = held.record.path;
+        return !!path && (this.coveredByTopDecision(path) || [...this.arrivals.keys()].some((event) =>
+          event.type === 'delete' && (containsPath(event.path, path) ||
+            containsPath(path, event.path) && !this.adapter.loadedKind(path))));
+      },
       adoptingMounts: async () => new Set((await this.registry.pendingAdoptions())
         .filter(({ fromRootId }) => fromRootId === record.rootId).map(({ mountNodeId }) => mountNodeId)),
       arrivingChanges: (takePending) => {
@@ -2456,6 +2637,14 @@ export class SyncEngine {
     };
   }
 
+  private coveredByTopDecision(path: string): boolean {
+    for (const id of this.topDecisions.keys()) {
+      const top = this.records.get(id);
+      if (top?.path && containsPath(top.path, path)) return true;
+    }
+    return false;
+  }
+
   private ensureVaultListener(): void {
     this.checkActive();
     if (this.offVault !== null) return;
@@ -2468,7 +2657,9 @@ export class SyncEngine {
         void this.registry.setCreatedFolder(change.path, false).catch((error: unknown) => this.recordHostError(error));
       }
       if (this.consumePluginDelete(change)) return;
+      if (change.type === 'delete' && this.coveredByTopDecision(change.path)) return;
       this.arrivals.set(change, ++this.arrivalSequence);
+      for (const leave of this.leaves.values()) leave.notify();
       this.pendingChanges.push(change);
       if (change.type === 'delete' && this.index.resolve(change.path) !== null) {
         this.resetDeleteQuietWindow();
@@ -2499,6 +2690,7 @@ export class SyncEngine {
         const routed = this.withoutCoveredDeletes(batch);
         const deletedRoots = await this.deletedRoots(batch);
         for (const change of routed) {
+          if (!this.arrivals.has(change) || this.routingArrivals.has(change) || this.routedWork.has(change)) continue;
           try {
             if (change.type === 'delete' && deletedRoots.has(this.index.resolve(change.path)?.rootId ?? '')) {
               this.arrivals.delete(change);
@@ -2555,18 +2747,11 @@ export class SyncEngine {
       candidates.set(resolved.rootId, (candidates.get(resolved.rootId) ?? false) || resolved.rel === '');
     }
     const deleted = new Set<string>();
+    const mounts: RootRecord[] = [];
     for (const [rootId, topEvent] of candidates) {
       const record = this.records.get(rootId);
       if (record === undefined) continue;
-      if (record.mount !== undefined) {
-        const covered = batch.some((change) => change.type === 'delete' && pathContains(change.path, record.path));
-        try {
-          if (!covered && await this.adapter.stat(record.path) === null) {
-            await this.routeVaultChange({ type: 'delete', path: record.path, kind: record.kind }, true);
-          }
-        } catch (error: unknown) { this.recordHostError(error); }
-        continue;
-      }
+      if (record.mount !== undefined) { mounts.push(record); continue; }
       try {
         if (topEvent || record.path !== '' && await this.adapter.stat(record.path) === null) deleted.add(rootId);
       } catch (error: unknown) {
@@ -2574,7 +2759,28 @@ export class SyncEngine {
         continue;
       }
     }
+    // The user's top deletion is the decision itself. Neither the collector
+    // nor the per-root tree may mistake its descendants for queued deletions.
+    const tops = [...deleted].flatMap((id) => this.records.get(id)?.path || []);
+    // Child callbacks can arrive first, even without a corresponding top event.
+    // Only synthesize a mount delete after checking all missing placements.
+    for (const record of mounts) {
+      if (tops.some((path) => containsPath(path, record.path)) ||
+          batch.some((change) => change.type === 'delete' && pathContains(change.path, record.path))) continue;
+      try {
+        if (await this.adapter.stat(record.path) === null) {
+          await this.routeVaultChange({ type: 'delete', path: record.path, kind: record.kind }, true);
+        }
+      } catch (error: unknown) { this.recordHostError(error); }
+    }
+    for (const change of batch) {
+      if (change.type === 'delete' && tops.some((path) => containsPath(path, change.path))) {
+        this.arrivals.delete(change);
+      }
+    }
     for (const rootId of deleted) {
+      const record = this.records.get(rootId);
+      if (!record || tops.some((path) => path !== record.path && containsPath(path, record.path))) continue;
       try {
         await this.handleTopDeleted(rootId, false);
       } catch (error: unknown) {
@@ -2683,6 +2889,7 @@ export class SyncEngine {
       else {
         this.routedWork.delete(change);
         if (!this.routingArrivals.has(change)) this.arrivals.delete(change);
+        for (const leave of this.leaves.values()) leave.notify();
       }
     });
   }

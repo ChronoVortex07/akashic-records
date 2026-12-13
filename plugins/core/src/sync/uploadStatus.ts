@@ -39,6 +39,8 @@ export interface UploadInventory {
   pendingNotes: ReadonlySet<string>;
   files: FilesStatus;
   changes: readonly LocalChange[];
+  topDeleted?: boolean;
+  revokedNotes?: ReadonlySet<string>;
   adoptingMounts?: ReadonlySet<string>;
   observedPaths?: ObservedPaths;
   refusals?: readonly TreeRefusal[];
@@ -196,8 +198,10 @@ export async function collectUploads(
   // Routing can end without a queue row (offline startup or a failed enqueue). Remember
   // only observed changes to missing tracked paths, never infer a delete from absence.
   const observed = input.observedPaths;
-  const present = new Set(observed && (observed.size || changes.length) ? listing.map(({ path }) => pathKey(path)) : []);
+  const present = new Set(input.topDeleted || observed && (observed.size || changes.length)
+    ? listing.map(({ path }) => pathKey(path)) : []);
   for (const [id, last] of observed ?? []) {
+    if (input.topDeleted && last.deleted) { observed?.delete(id); continue; }
     const item = placed.get(id);
     const reconciled = last.deleted ? present.has(pathKey(last.path)) : item?.path === last.path;
     if (!item || !byId.has(id) || deleting.has(id) || !owns(last.path, id) || reconciled || present.has(pathKey(item.path))) {
@@ -275,7 +279,7 @@ export async function collectUploads(
   for (const id of pending) add(placed.get(id), 'pending');
   for (const [key, item] of unadmitted) if (!byPath.has(key) && !placeholders.has(key)) add(item, 'pending');
   const pendingNotes = new Set([...input.pendingNotes, ...notes.map((note) => note.nodeId)]);
-  for (const id of pendingNotes) add(localWork(id, 'note'), 'pending');
+  for (const id of pendingNotes) add(localWork(id, 'note'), input.revokedNotes?.has(id) ? 'blocked' : 'pending');
 
   const receipts = new Map(states.map((state) => [state.nodeId, state]));
   const acknowledged = new Map<string, Transfer>();
@@ -284,6 +288,8 @@ export async function collectUploads(
     transfer.quotaBlocked && transfer.acknowledgedSeq === undefined && placed.has(transfer.nodeId));
   const addContent = (item: Placement | undefined) => {
     if (item?.nodeId && unsyncableIds.has(item.nodeId)) add(item, 'blocked');
+    else if (input.topDeleted && item?.kind === 'file' && !present.has(pathKey(item.path)) &&
+      !(files.transfer?.direction === 'up' && files.transfer.path === item.path)) add(item, 'blocked');
     else add(item, item?.kind === 'file' && parkedUploads ? 'quota' : 'pending');
   };
   for (const transfer of transfers) {
@@ -293,7 +299,12 @@ export async function collectUploads(
   const incomingNotes = new Set<string>();
   for (const hook of hooks) {
     if (hook.kind === 'noteChangedRemotely') incomingNotes.add(hook.nodeId);
-    if (hook.kind === 'upload' || hook.kind === 'noteCreatedLocally') addContent(localWork(hook.nodeId, 'note'));
+    if (hook.kind === 'upload' || hook.kind === 'noteCreatedLocally') {
+      const note = localWork(hook.nodeId, 'note');
+      if (input.revokedNotes?.has(hook.nodeId) || (input.topDeleted && note && hook.kind === 'noteCreatedLocally' &&
+          !present.has(pathKey(note.path)) && !pendingNotes.has(hook.nodeId))) add(note, 'blocked');
+      else addContent(note);
+    }
     if (hook.kind === 'fileCreatedLocally' && !acknowledged.has(hook.nodeId)) addContent(localWork(hook.nodeId, 'file'));
   }
   for (const state of states) if (state.status === 'too-large') add(placed.get(state.nodeId), 'too-large');
@@ -351,7 +362,10 @@ export async function collectUploads(
 
   const entries = [...work.values()];
   const notUploaded = entries.filter((entry) => entry.state === 'pending').length;
-  const progressing = notUploaded + entries.filter((entry) => entry.state === 'uploading').length;
+  // Parking content does not park a rename or other independent tree write.
+  // Keep the file's badge while counting that identity once during the drain.
+  const progressing = notUploaded + entries.filter((entry) => entry.state === 'uploading' ||
+    ((entry.state === 'quota' || entry.state === 'too-large') && pending.has(entry.key))).length;
   // A refusal can require Leave consent after the write has already been undone.
   const discardCount = entries.filter((entry) => entry.kind !== 'folder' && entry.state !== 'refused').length;
   return { entries, notUploaded, progressing, blocked: entries.length - progressing, discardCount, folderPending };

@@ -420,7 +420,7 @@ describe('RootActions', () => {
     }
   });
 
-  it('P3c F18rr restore relisting waits for the runtime change queue', async () => {
+  it('P3c F18rr durable restore waits for the runtime change queue without relisting', async () => {
     const f = await realStopFixture(true);
     const gate = deferred<void>();
     let restoring: Promise<void> | undefined;
@@ -430,11 +430,13 @@ describe('RootActions', () => {
       const inner = runtime as unknown as { tree: TreeSync; queueChange(task: () => Promise<void>): Promise<void> };
       const relist = vi.spyOn(inner.tree, 'relist');
       void inner.queueChange(() => gate.promise);
-      restoring = runtime.restoreRoot();
+      const restored = vi.fn();
+      restoring = runtime.restoreDeletedRoot((error) => { throw error; }).then(restored);
       await Promise.resolve();
-      expect(relist).not.toHaveBeenCalled();
+      expect(restored).not.toHaveBeenCalled();
       gate.resolve(); await restoring;
-      expect(relist).toHaveBeenCalledOnce();
+      expect(restored).toHaveBeenCalledOnce();
+      expect(relist).not.toHaveBeenCalled();
     } finally {
       gate.resolve(); await restoring;
       f.actions.stop(); await f.engine.stop(); f.otherStore.close(); f.registry.close();
@@ -1378,6 +1380,8 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
     setLeaving: vi.fn(async (_rootId: string, _leaving: boolean) => undefined),
+    prepareLeave: vi.fn<RootActionEngine['prepareLeave']>(async () => ({ state: 'ready', count: 0 })),
+    finishLeave: vi.fn<RootActionEngine['finishLeave']>(),
     mountRoot: vi.fn(async (_root: RootInfo) => undefined),
     stopRoot: vi.fn(async () => undefined),
     rollbackRootSetup: vi.fn(async (rootId: string) => {

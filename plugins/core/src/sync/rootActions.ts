@@ -16,6 +16,8 @@ import type { PendingPlacement, Registry, RootRecord, RootState } from './regist
 import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
+export type LeaveReadiness = { state: 'ready' | 'blocked' | 'offline'; count: number };
+
 export interface RootActionEngine extends CompanionEngine {
   pendingMount(rootId: string): Promise<void> | undefined;
   fileContentCommitted(path: string, nodeId: string): Promise<boolean>;
@@ -31,6 +33,8 @@ export interface RootActionEngine extends CompanionEngine {
   /** Mounts a nested root of a held root at its mount node (C10). */
   mountRoot(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
+  prepareLeave(rootId: string, progress: (count: number) => void, signal: AbortSignal): Promise<LeaveReadiness>;
+  finishLeave(rootId: string, committed: boolean): Promise<void>;
   setLeaving(rootId: string, leaving: boolean): Promise<void>;
   rollbackRootSetup(rootId: string): Promise<void>;
   placeholderCount(rootId: string): number;

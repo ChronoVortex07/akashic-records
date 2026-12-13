@@ -82,7 +82,8 @@ export interface TreeRefusal {
 
 interface TreeSyncDeps {
   host?: TreeSyncHost;
-  onQueueChange?: () => void;
+  onQueueChange?: (refusedId?: string) => void;
+  topDeleted?: () => boolean;
   checkAccess?: CheckAccess;
   accessReady?: () => boolean;
   roleGate?: RoleGate;
@@ -119,7 +120,8 @@ type AwaitCheckpoint = (completed: string) => void;
 /** Reconciles vault paths with one durable tree-state mutation boundary. */
 export class TreeSync {
   private readonly host?: TreeSyncHost;
-  private readonly onQueueChange?: () => void;
+  private readonly onQueueChange?: TreeSyncDeps['onQueueChange'];
+  private readonly topDeleted?: () => boolean;
   private readonly announcedMounts = new Set<string>();
   private readonly checkAccess?: CheckAccess;
   private readonly accessReady: () => boolean;
@@ -155,6 +157,7 @@ export class TreeSync {
   constructor(deps: TreeSyncDeps) {
     this.host = deps.host;
     this.onQueueChange = deps.onQueueChange;
+    this.topDeleted = deps.topDeleted;
     this.checkAccess = deps.checkAccess;
     this.accessReady = deps.accessReady ?? (() => true);
     this.roleGate = deps.roleGate;
@@ -861,7 +864,9 @@ export class TreeSync {
           if (access === 'unchanged' && this.roleGate?.role() === 'editor') {
             const denied = batch.filter((op) => op.type === 'restore');
             if (denied.length) {
+              for (const op of denied) this.onQueueChange?.(op.node_id);
               await this.store.mutate({ dequeueOpIds: denied.map((op) => op.op_id) });
+              this.onQueueChange?.();
               continue;
             }
           }
@@ -904,6 +909,7 @@ export class TreeSync {
       kind: local?.kind ?? operation.kind ?? 'file',
       error: error ?? (local ? undefined : 'Could not verify the local copy after the server rejected the change.'),
     });
+    this.onQueueChange?.(nodeId);
   }
 
   private async handleResult(
@@ -2074,10 +2080,18 @@ export class TreeSync {
           return node === undefined || node.mount == null && !this.belowMount(node.path, node.id);
         });
         if (hooks.length === 0) return;
+        let progressed = false;
         for (const hook of hooks) {
           // A retiring runtime can still commit an admitted change. Leave
           // its hooks for the next manager instead of acknowledging a no-op.
           if (this.disposed || !this.accessReady()) return;
+          // A create hook is the last durable evidence of bytes that were
+          // never captured. Keep it through a top deletion and service siblings.
+          if (this.topDeleted?.() && (hook.kind === 'fileCreatedLocally' || hook.kind === 'noteCreatedLocally')) {
+            const node = this.localNodes.get(hook.nodeId);
+            if (node && !await this.adapter.pathExists(node.path) &&
+              (node.kind === 'file' || !(await this.store.updates(node.id)).length)) continue;
+          }
           if (hook.kind === 'noteCreatedLocally') {
             await this.docs.noteCreatedLocally(hook.nodeId);
           } else if (hook.kind === 'noteChangedRemotely') {
@@ -2097,7 +2111,9 @@ export class TreeSync {
           }
           if (this.disposed) return;
           await this.store.mutate({ deletePendingHooks: [hook] });
+          progressed = true;
         }
+        if (!progressed) return;
       }
     } catch (error) {
       this.scheduleRetry();

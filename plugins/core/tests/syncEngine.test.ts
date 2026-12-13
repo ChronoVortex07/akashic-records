@@ -47,6 +47,214 @@ afterEach(async () => {
 });
 
 describe('SyncEngine lifecycle', () => {
+  it('Leave retries a durable pending note without its deleted disk file', async () => {
+    const f = await makeFixture();
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, f.server.kapi.documents.get(NOTE_ID)!);
+    doc.getText('content').insert(5, ' queued');
+    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(doc), 'a'.repeat(32));
+    doc.destroy();
+    const retry = vi.spyOn(DocManager.prototype, 'retryPendingNotes').mockResolvedValueOnce(undefined);
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.rootsSettled();
+    retry.mockClear();
+    await f.vault.trash('Note.md');
+    expect(await f.store.noteUploads()).toHaveLength(1);
+    const progress = vi.fn();
+    await expect(f.engine.prepareLeave(VAULT_ID, progress, new AbortController().signal))
+      .resolves.toEqual({ state: 'ready', count: 0 });
+    expect(progress).toHaveBeenCalledWith(1);
+    expect(retry).toHaveBeenCalledOnce();
+    expect(await f.store.noteUploads()).toEqual([]);
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello queued');
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    await f.engine.finishLeave(VAULT_ID, false);
+  });
+
+  it.each(['vault', 'editor'])('Leave reopens admission for a new edit during the final check (%s)', async (source) => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.rootsSettled();
+    const runtime = runtimeOf(f.engine);
+    const read = runtime.uploadSnapshot.bind(runtime);
+    let injected = false;
+    let ingest: Promise<void> | undefined;
+    vi.spyOn(runtime, 'uploadSnapshot').mockImplementation(async () => {
+      const snapshot = await read();
+      if (!injected && f.engine.isReadOnly('Note.md')) {
+        injected = true;
+        if (source === 'editor') ingest = runtime.ingestDisk(NOTE_ID, 'hello again');
+        else {
+          await f.vault.writeText('Note.md', 'hello again');
+          f.vault.emit({ type: 'modify', kind: 'file', path: 'Note.md' });
+        }
+      }
+      return snapshot;
+    });
+    const abort = new AbortController();
+    const progress = vi.fn();
+    await expect(f.engine.prepareLeave(VAULT_ID, progress, abort.signal)).resolves.toEqual({ state: 'ready', count: 0 });
+    expect(injected).toBe(true);
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello again');
+    await ingest;
+    expect(f.engine.isReadOnly('Note.md')).toBe(true);
+    abort.abort();
+    expect(f.engine.isReadOnly('Note.md')).toBe(false);
+  });
+
+  it('Leave returns offline on a network outage while draining a queued delete', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    f.api.applyOps = vi.fn(async () => { throw new SyncApiError('network', 'connection lost'); });
+    await f.store.mutate({ enqueueOps: [{ type: 'delete', node_id: 'd'.repeat(32),
+      op_id: 'e'.repeat(32), originPath: 'Gone.md' }] });
+    await expect(f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal))
+      .resolves.toEqual({ state: 'offline', count: 0 });
+    expect(await f.store.queued()).toHaveLength(1);
+    expect(f.api.applyOps).toHaveBeenCalledOnce();
+    expect(f.engine.isReadOnly('Note.md')).toBe(false);
+  });
+
+  it('Leave waits for the access check confirming a refusal during the drain', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.rootsSettled();
+    const listing = await f.api.listVaults();
+    const confirmation = deferred<typeof listing>();
+    const requests = vi.spyOn(f.api, 'listVaults').mockResolvedValueOnce(listing).mockReturnValueOnce(confirmation.promise);
+    f.api.applyOps = vi.fn(async () => { throw new SyncApiError('not_found', 'restore denied'); });
+    await f.store.mutate({ enqueueOps: [{ type: 'restore', node_id: NOTE_ID,
+      op_id: 'b'.repeat(32), originPath: 'Note.md' }] });
+    const settled = vi.fn();
+    const prepared = f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal).then(settled);
+    try {
+      await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
+      expect(settled).not.toHaveBeenCalled();
+    } finally { confirmation.resolve(listing); }
+    await prepared;
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ state: 'blocked', count: 1 });
+    expect(await f.store.queued()).toEqual([]);
+    expect((await runtimeOf(f.engine).uploadSnapshot()).discardCount).toBe(0);
+    await f.engine.finishLeave(VAULT_ID, false);
+  });
+
+  it('quota, too-large and confirmed refusal offer a blocked result only after uploadable work drains', async () => {
+    const f = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+      startUpload: vi.fn(async () => {
+        throw new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
+      }),
+      applyOps: async (_server, _root, ops) => ({
+        results: ops.map(({ op_id }) => ({ op_id, status: 'invalid_name', node: null })),
+      }),
+    });
+    await putFile(f.store, f.vault);
+    await f.store.mutate({ enqueueOps: [{ type: 'rename', node_id: NOTE_ID,
+      op_id: 'b'.repeat(32), originPath: 'Note.md', name: 'Note.md' }] });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await waitFor(() => !!f.engine.getStatus().files.quotaBlocked, 'attachment was not quota blocked');
+    const attempts = vi.mocked(f.api.startUpload).mock.calls.length;
+    const answer = deferred<void>();
+    f.api.applyOps = vi.fn<SyncEngineApi['applyOps']>(async (_root, ops) => {
+      await answer.promise;
+      return { results: ops.map(({ op_id }) => ({ op_id, status: 'ok' as const, node: null })) };
+    });
+    await f.store.mutate({
+      putUnsyncable: [{ nodeId: 'c'.repeat(32), path: 'big.bin', reason: 'too-large', kind: 'file' }],
+      enqueueOps: [{ type: 'delete', node_id: 'd'.repeat(32), op_id: 'e'.repeat(32), originPath: 'Gone.md' }],
+    });
+    const progress = vi.fn(), settled = vi.fn();
+    const prepared = f.engine.prepareLeave(VAULT_ID, progress, new AbortController().signal).then(settled);
+    try {
+      await vi.waitFor(() => expect(progress).toHaveBeenCalledWith(1));
+      expect(settled).not.toHaveBeenCalled();
+    } finally { answer.resolve(); }
+    await prepared;
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ state: 'blocked', count: 3 });
+    expect(f.api.startUpload).toHaveBeenCalledTimes(attempts);
+    expect((await runtimeOf(f.engine).uploadSnapshot()).discardCount).toBe(2);
+    await f.engine.finishLeave(VAULT_ID, false);
+  });
+
+  it('Leave counts a second pending upload parked behind the root quota', async () => {
+    const f = await makeFixture({
+      getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }),
+      startUpload: vi.fn(async () => {
+        throw new SyncApiError('quota_exceeded', 'full', { usedBytes: 100, quotaBytes: 100, owner: 'you' });
+      }),
+    });
+    await putFile(f.store, f.vault);
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await waitFor(() => !!f.engine.getStatus().files.quotaBlocked, 'quota did not park');
+    const attempts = vi.mocked(f.api.startUpload).mock.calls.length;
+    await f.vault.writeText('second.bin', 'pending');
+    const progress = vi.fn();
+    await expect(f.engine.prepareLeave(VAULT_ID, progress, new AbortController().signal))
+      .resolves.toEqual({ state: 'blocked', count: 2 });
+    expect(progress).not.toHaveBeenCalled();
+    expect(f.api.startUpload).toHaveBeenCalledTimes(attempts);
+    await f.engine.finishLeave(VAULT_ID, false);
+
+    // The same quota-parked identity can still have a runnable tree mutation.
+    f.api.applyOps = vi.fn<SyncEngineApi['applyOps']>(async (_root, ops) => ({
+      results: ops.map(({ op_id }) => ({ op_id, status: 'ok', node: fileNodeView() })),
+    }));
+    await f.store.mutate({ enqueueOps: [{ type: 'rename', node_id: FILE_ID, name: 'scan.pdf',
+      originPath: 'old.pdf', op_id: 'b'.repeat(32) }] });
+    await expect(f.engine.prepareLeave(VAULT_ID, progress, new AbortController().signal))
+      .resolves.toEqual({ state: 'blocked', count: 2 });
+    expect(await f.store.queued()).toEqual([]);
+    expect(f.api.startUpload).toHaveBeenCalledTimes(attempts);
+    await f.engine.finishLeave(VAULT_ID, false);
+  });
+
+  it('offline returns move-back readiness and retains all pending work', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const op = { type: 'delete' as const, node_id: 'd'.repeat(32), op_id: 'e'.repeat(32), originPath: 'Gone.md' };
+    await f.store.mutate({ enqueueOps: [op] });
+    f.api.listVaults = vi.fn(async () => { throw new SyncApiError('network', 'offline'); });
+    await expect(f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal))
+      .resolves.toEqual({ state: 'offline', count: 0 });
+    expect(f.api.listVaults).toHaveBeenCalled();
+    expect(await f.store.queued()).toMatchObject([op]);
+    expect(f.engine.isReadOnly('Note.md')).toBe(false);
+  });
+
+  it.each([true, false])('Leave waits for folder-only work without counting files (abort: %s)', async (abort) => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const answer = deferred<void>();
+    f.api.applyOps = vi.fn<SyncEngineApi['applyOps']>(async (_root, ops) => {
+      await answer.promise;
+      return { results: ops.map(({ op_id }) => ({ op_id, status: 'ok' as const, node: null })) };
+    });
+    await f.store.mutate({ enqueueOps: [{ type: 'delete', node_id: 'd'.repeat(32),
+      op_id: 'e'.repeat(32), kind: 'folder', originPath: 'Empty' }] });
+    const progress = vi.fn(), settled = vi.fn(), cancel = new AbortController();
+    const prepared = f.engine.prepareLeave(VAULT_ID, progress, cancel.signal);
+    void prepared.then(settled, settled);
+    try {
+      await vi.waitFor(() => expect(f.api.applyOps).toHaveBeenCalled());
+      expect(progress).not.toHaveBeenCalled();
+      expect(settled).not.toHaveBeenCalled();
+      if (abort) {
+        cancel.abort();
+        await expect(prepared).rejects.toMatchObject({ name: 'AbortError' });
+        expect(f.engine.isReadOnly('Note.md')).toBe(false);
+        expect(await f.store.queued()).toHaveLength(1);
+      }
+    } finally { answer.resolve(); }
+    if (!abort) {
+      await expect(prepared).resolves.toEqual({ state: 'ready', count: 0 });
+      expect(f.engine.isReadOnly('Note.md')).toBe(true);
+      await f.engine.finishLeave(VAULT_ID, false);
+    }
+    await vi.waitFor(async () => expect(await f.store.queued()).toEqual([]));
+    expect(f.engine.isReadOnly('Note.md')).toBe(false);
+  });
+
   it('one badge wins and restarts preserve its meaning', async () => {
     const f = await makeFixture();
     expect(f.engine.getStatus().notUploaded).toBe(0);

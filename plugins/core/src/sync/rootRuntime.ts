@@ -16,10 +16,10 @@ import { SyncApiError, type ShareGuard, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { resolveDownloadMode, type DownloadModeTarget } from './downloadModes';
-import { DocManager, type DocManagerDeps } from './docs';
+import { cachedText, DocManager, type DocManagerDeps } from './docs';
 import { RootFeed, type FeedApi, type FeedClientStatus } from './feed';
 import type { FeedHub } from './feedHub';
-import { FileManager, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileManagerStartState, type FileNotice, type FilesApi, type FilesStatus } from './files';
+import { FileManager, ownedPlaceholderPath, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileManagerStartState, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
 import { Presence } from './presence';
 import { PathIndex } from './paths';
@@ -89,6 +89,7 @@ export interface OpenNotesSource {
 }
 
 export interface RootRuntimeDeps {
+  topDeleted: () => boolean;
   owns: (path: string) => boolean;
   arrivingChanges: (takePending?: boolean) => LocalChange[];
   adoptingMounts: () => Promise<ReadonlySet<string>>;
@@ -133,6 +134,11 @@ interface AttachmentsReadyState {
 
 /** Composes one root's tree, feed, document, role and transfer lifecycles. */
 export class RootRuntime {
+  private readonly topDeleted: () => boolean;
+  private leaveBarrier?: { released: Promise<void>; release(): void };
+  private leaveChanged?: (refusedId?: string) => void;
+  private refusalChecks = 0;
+  private ingesting = 0;
   private readonly owns: RootRuntimeDeps['owns'];
   private readonly arrivingChanges: RootRuntimeDeps['arrivingChanges'];
   private readonly adoptingMounts: RootRuntimeDeps['adoptingMounts'];
@@ -244,6 +250,7 @@ export class RootRuntime {
   private readonly mobileDownloadMb: () => number | null;
 
   constructor(deps: RootRuntimeDeps) {
+    this.topDeleted = deps.topDeleted;
     this.owns = deps.owns;
     this.arrivingChanges = deps.arrivingChanges;
     this.adoptingMounts = deps.adoptingMounts;
@@ -278,7 +285,7 @@ export class RootRuntime {
   }
 
   isReadOnly(path: string): boolean {
-    return this.frozen || this.binding !== null && (this.roleGate?.role() ?? this.binding.role) === 'viewer'
+    return this.frozen || !!this.leaveBarrier || this.binding !== null && (this.roleGate?.role() ?? this.binding.role) === 'viewer'
       && !this.roleGate?.isRescuePath(path);
   }
 
@@ -374,6 +381,7 @@ export class RootRuntime {
   pauseNetwork(): void {
     if (this.accessMonitor) this.accessMonitor.invalidate();
     else this.docs?.resetNetwork();
+    this.leaveChanged?.();
   }
 
   documentDisconnected(code: number): void {
@@ -473,6 +481,7 @@ export class RootRuntime {
 
   /** Receives one already-classified root-relative event from the engine's sole vault listener. */
   handleChange(change: LocalChange): Promise<void> {
+    if (this.leaveBarrier) return this.leaveBarrier.released.then(() => this.handleChange(change));
     this.adapter.emit(change);
     return this.routedChange?.(change) ?? this.refreshStatus();
   }
@@ -491,6 +500,7 @@ export class RootRuntime {
   closeForCleanup(ownerTrash = false): void {
     if (this.frozen) return;
     this.frozen = true;
+    this.leaveChanged?.();
     this.roleGate?.freeze();
     this.frozenFiles = this.files?.status() ?? this.localFilesStatus ?? undefined;
     this.frozenChanges = this.arrivingChanges();
@@ -567,6 +577,70 @@ export class RootRuntime {
 
   get rootId(): string { return this.binding?.vaultId ?? ''; }
 
+  /** A completion can precede the coalesced status read or replace an item
+   * without changing the count. Wake Leave directly at those boundaries too. */
+  watchUploads(changed: (refusedId?: string) => void): () => void {
+    this.leaveChanged = changed;
+    const off = this.subscribe(changed);
+    return () => { off(); this.leaveChanged = undefined; };
+  }
+
+  setLeaveBarrier(closed: boolean): void {
+    if (closed === !!this.leaveBarrier) return;
+    if (closed) {
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      this.leaveBarrier = { released, release };
+    } else {
+      this.leaveBarrier?.release();
+      this.leaveBarrier = undefined;
+    }
+    for (const listener of this.listeners) listener();
+  }
+
+  get uploadOffline(): boolean {
+    return !this.canHandleChanges() || this.status.state === 'offline' || this.status.state === 'signed-out'
+      || this.accessMonitor?.ready === false && !this.refusalChecks;
+  }
+
+  get uploadAdmissionPending(): boolean {
+    return this.refusalChecks > 0 || this.ingesting > 0;
+  }
+
+  private producerAccess(monitor: AccessMonitor, reason: Parameters<AccessMonitor['check']>[0]) {
+    if (reason !== 'refusal') return monitor.check(reason);
+    // The monitor closes its write gate while authenticating a refusal. This
+    // temporary closure alone is not evidence that the device went offline.
+    this.refusalChecks++;
+    this.leaveChanged?.();
+    return monitor.check(reason).finally(() => {
+      this.refusalChecks--;
+      this.leaveChanged?.();
+    });
+  }
+
+  /** Wake each producer once. Their own timers retain control of backoff and quota. */
+  async retryUploads(): Promise<void> {
+    const docs = this.docs, files = this.files, tree = this.tree;
+    if (!tree || !docs || !files || !this.acceptingWork || this.roleGate?.role() === 'viewer') return;
+    files.resumeUploads();
+    await Promise.all([docs.retryPendingNotes(), this.queueChange(async () => {
+      if (tree !== this.tree) return;
+      await tree.flush();
+      // A disk difference need not have a vault event (for example an edit
+      // made while offline). Reuse the ordinary admission and ingestion paths.
+      const { entries } = await this.uploadSnapshot();
+      for (const { nodeId, state, path, kind } of entries) {
+        if (tree !== this.tree) return;
+        if (state !== 'pending' || !await this.adapter.stat(path)) continue;
+        if (!nodeId) await tree.onLocalChange({ type: 'create', path, kind: 'file' });
+        else if (kind === 'note' && !docs.pendingNoteIds().has(nodeId)) await docs.ingestDisk(nodeId);
+        else if (kind === 'file') await files.retryUpload(nodeId);
+      }
+      await this.refreshStatus();
+    })]);
+  }
+
   /** Leave and access loss need a fresh inventory even after the producers have stopped. */
   uploadSnapshot(): Promise<UploadSnapshot> {
     return this.collectCurrentUploads(this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus());
@@ -579,6 +653,9 @@ export class RootRuntime {
     ]);
     return collectUploads({
       store: this.store, adapter: this.adapter, files, changes: [...deferred, ...arrivals],
+      topDeleted: this.topDeleted(),
+      revokedNotes: new Set(this.docs?.getStatusSummary().failures.filter((failure) =>
+        failure.kind === 'revoked').map((failure) => failure.nodeId)),
       adoptingMounts, observedPaths: this.observedPaths,
       owns: (path) => this.owns(path) && !this.roleGate?.isRescuePath(path),
       pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
@@ -726,9 +803,17 @@ export class RootRuntime {
   }
 
   async ingestDisk(nodeId: string, text: string, baseline?: Y.Doc): Promise<void> {
-    const docs = this.docs;
-    if (!this.acceptingWork || docs === null) throw new Error('Sync engine is not running');
-    await docs.ingestDisk(nodeId, text, baseline);
+    this.ingesting++;
+    this.leaveChanged?.();
+    try {
+      while (this.leaveBarrier) await this.leaveBarrier.released;
+      const docs = this.docs;
+      if (!this.acceptingWork || docs === null) throw new Error('Sync engine is not running');
+      await docs.ingestDisk(nodeId, text, baseline);
+    } finally {
+      this.ingesting--;
+      this.leaveChanged?.();
+    }
   }
 
   async downloadFile(nodeId: string): Promise<void> {
@@ -844,29 +929,51 @@ export class RootRuntime {
     return accepted;
   }
 
-  async restoreRoot(): Promise<void> {
+  /** Restores what a refused or moved-back parent delete removed, from the tracked durable copy; no listing. */
+  async restoreDeletedRoot(failed: (error: unknown) => void, deferDownload?: () => void): Promise<void> {
     await this.queueChange(async () => {
       const tree = this.tree;
-      if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
-      await tree.relist();
+      if (deferDownload) await this.restoreCachedRoot(failed, deferDownload);
+      else {
+        if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
+        const tracked = tree.trackedNodes();
+        for (const node of tracked.values()) {
+          if (node.parentId !== null && tracked.has(node.parentId)) continue;
+          await this.roleGate?.restoreDeletedSubtree(node, [], failed);
+        }
+      }
       this.notifyNodes();
       await this.refreshStatus();
     });
   }
 
-  /** Restores what a refused or moved-back parent delete removed, from the tracked durable copy; no listing. */
-  async restoreDeletedRoot(failed: (error: unknown) => void): Promise<void> {
-    await this.queueChange(async () => {
-      const tree = this.tree;
-      if (!this.acceptingWork || tree === null) throw new Error('Sync engine is not running');
-      const tracked = tree.trackedNodes();
-      for (const node of tracked.values()) {
-        if (node.parentId !== null && tracked.has(node.parentId)) continue;
-        await this.roleGate?.restoreDeletedSubtree(node, [], failed);
-      }
-      this.notifyNodes();
-      await this.refreshStatus();
-    });
+  /** Offline startup may not have installed any producers yet. Never make
+   * absence an empty edit, or claim an occupied path as a placeholder. */
+  private async restoreCachedRoot(failed: (error: unknown) => void, deferDownload: () => void): Promise<void> {
+    const adapter = this.roleGate?.adapter ?? this.adapter;
+    const states = new Map((await this.store.fileStates()).map((state) => [state.nodeId, state]));
+    const deleting = new Set((await this.store.queued()).filter((op) => op.type === 'delete').map((op) => op.node_id));
+    const nodes = ownedTreeNodes(await this.store.nodes()).sort((a, b) => a.path.length - b.path.length);
+    for (const node of nodes) {
+      if (node.parentId && deleting.has(node.parentId)) deleting.add(node.id);
+      if (this.frozen || deleting.has(node.id) || !this.owns(node.path)) continue;
+      try {
+        if (await adapter.pathExists(node.path)) continue;
+        if (node.kind === 'folder') await adapter.createFolder(node.path);
+        else if (node.kind === 'note') {
+          const updates = await this.store.updates(node.id);
+          const text = this.docs?.pendingAccessText().get(node.id) ??
+            (updates.length ? cachedText(updates) : node.diskBaseline ? cachedText([node.diskBaseline]) : undefined);
+          if (text === undefined) deferDownload();
+          else await adapter.createTextFile(node.path, text);
+        } else {
+          const state = states.get(node.id);
+          if (!state || ownedPlaceholderPath(state) !== node.path) deferDownload();
+          else if (this.files) await this.files.restoreDeletedFile(node, deferDownload);
+          else await adapter.createEmptyFile(node.path);
+        }
+      } catch (error) { failed(error); }
+    }
   }
 
   private retryPendingDownloads(): void {
@@ -1059,7 +1166,7 @@ export class RootRuntime {
         owns: this.owns,
         tree: { trackedNodes: nodes, restore: async (node) => {
           if (node.kind === 'note') await this.docs!.restoreSynced(node.id);
-          else await files.download(node.id);
+          else await files.restoreDeletedFile(node);
         } },
       });
       await this.startupStep(roleGate.initialize(binding, initial === undefined));
@@ -1111,7 +1218,7 @@ export class RootRuntime {
       }) : null;
       this.accessMonitor = monitor;
       const checkAccess = monitor === null ? {} : {
-        checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason),
+        checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => this.producerAccess(monitor, reason),
         accessReady: () => monitor.ready,
       };
       // A kick can supersede the initial read. Join its queued listing before
@@ -1165,11 +1272,12 @@ export class RootRuntime {
           if (generation === this.generation && error instanceof SyncApiError) {
             if (error.kind === 'network' || error.kind === 'auth') {
               monitor.invalidate();
+              this.leaveChanged?.();
               this.scheduleAccessRetry();
             } else if (error.kind === 'not_found' && kind !== 'write') {
               // TreeSync and FileManager own their operation-specific refusals.
               if (kind === 'pass') retryPass = true;
-              await monitor.check('refusal');
+              await this.producerAccess(monitor, 'refusal');
             }
           }
           throw error;
@@ -1344,6 +1452,7 @@ export class RootRuntime {
           this.api.downloadRange(nodeId, versionId, start, end),
       };
       files = new FileManager({
+        topDeleted: this.topDeleted,
         knownDiskHash: (path, stat) => {
           const cached = this.hashes.get(path);
           return cached && cached.revision === this.adapter.fileRevision(path) &&
@@ -1387,6 +1496,7 @@ export class RootRuntime {
         onNotice: (notice) => new Notice(fileNoticeText(notice, limits.maxFileBytes)),
         onStatus: () => {
           if (generation === this.generation && this.files === files) {
+            this.leaveChanged?.();
             void this.refreshStatus().catch(() => undefined);
           }
         },
@@ -1436,7 +1546,7 @@ export class RootRuntime {
         onNoteDocument: this.onNoteDocument,
         ...(monitor && { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => {
           if (reason === 'refusal') retryPass = true;
-          return monitor.check(reason);
+          return this.producerAccess(monitor, reason);
         } }),
         accessReady: () => !this.docRetryPending() && (!monitor || monitor.ready),
         roleGate,
@@ -1449,6 +1559,7 @@ export class RootRuntime {
         now: this.now,
         onStatusChange: () => {
           if (generation === this.generation) {
+            this.leaveChanged?.();
             void this.refreshStatus(this.transportState()).catch(() => undefined);
           }
         },
@@ -1461,8 +1572,11 @@ export class RootRuntime {
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       tree = new TreeSync({
         host: this.treeHost,
-        onQueueChange: () => {
-          if (generation === this.generation) void this.refreshStatus().catch(() => undefined);
+        topDeleted: this.topDeleted,
+        onQueueChange: (refusedId) => {
+          if (generation !== this.generation) return;
+          this.leaveChanged?.(refusedId);
+          void this.refreshStatus().catch(() => undefined);
         },
         ...checkAccess,
         roleGate,
