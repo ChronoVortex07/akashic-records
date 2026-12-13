@@ -5,6 +5,15 @@ after someone has performed it on that device. Never record tokens in this file 
 
 ## 1. Automated (run on cvms02, in containers)
 
+No-trace access, Task 19 (2026-12-14). A feed revocation can detach the last document provider before
+the relay finds it. The engine closes the empty WebSocket synchronously while the new access listing is pending.
+Both focused tests passed with the guard in place.
+
+| Kick handling mutation | Failing regression | Result |
+|---|---|---|
+| Leave the empty engine socket open after feed revocation (`c6b2a8d`) | `syncEngine.test.ts` → `a feed kick closes the last document socket before the access listing settles` | 1 failed, 1 control passed. The provider map was empty but the physical socket was still OPEN. |
+| Close the document socket on every feed revocation, even with a remaining provider | `syncMultiRootEngine.test.ts` → `a single root kick keeps the unrelated connected owner's session usable` | 1 failed, 1 control passed. The owner's edit stalled. |
+
 CI hang H1 / 0.7.0-beta.2 (2026-12-12): live `sync.test.ts` tests timed out at 30 s with no `waitFor` message
 (offline merge, p95, retried create, sign-out). Every document provider was addressed by the bare note id on the
 engine's shared document socket. When a note synced again right after a one-shot sync released its provider, the

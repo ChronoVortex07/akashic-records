@@ -2772,6 +2772,10 @@ export class SyncEngine {
     this.checkActive();
     this.offRevoked ??= hub.onRevoked((rootId) => {
       void this.held.get(rootId)?.runtime.checkAccess('kick').catch(() => undefined);
+      // The kick synchronously detaches this root's providers. Their Close
+      // frames can beat the relay kick, leaving it no route to close. Retire
+      // the empty socket now, keeping other roots' providers connected.
+      if (this.docSocket?.configuration.providerMap.size === 0) this.retireDocSocket();
     });
   }
 

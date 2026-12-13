@@ -1550,6 +1550,36 @@ describe('SyncEngine lifecycle', () => {
     expect(f.vault.calls.some((call) => call.method === 'trash')).toBe(false);
   });
 
+  it('a feed kick closes the last document socket before the access listing settles', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.attach(NOTE_ID, 'live');
+    const transport = f.docSockets.at(-1)!;
+    const physical = transport.webSocket!;
+    expect(physical.readyState).toBe(WebSocket.OPEN);
+    const feed = f.feedSockets.at(-1)!;
+    const roots = await f.api.listVaults();
+    const listing = deferred<typeof roots>();
+    const list = vi.spyOn(f.api, 'listVaults').mockReturnValue(listing.promise);
+    const passes = vi.spyOn(f.api, 'issuePasses');
+    try {
+      // The feed wins the race. Detaching the provider can leave the relay
+      // with no document route to kick, so no server close will follow.
+      feed.message({ type: 'revoked', root_id: VAULT_ID });
+      expect(feed.readyState).toBe(WebSocket.CLOSED);
+      expect(transport.configuration.providerMap.size).toBe(0);
+      expect(physical.readyState).toBeGreaterThanOrEqual(WebSocket.CLOSING);
+      await waitFor(() => physical.readyState === WebSocket.CLOSED, 'document socket stayed open');
+      expect(list).toHaveBeenCalled();
+      expect(passes).not.toHaveBeenCalled();
+    } finally {
+      listing.resolve(roots);
+    }
+    await waitFor(() => [...f.docSockets.at(-1)!.configuration.providerMap.values()].some((p) => p.synced),
+      'confirmed access did not restore the document');
+    expect(f.docSockets.at(-1)).not.toBe(transport);
+  });
+
   it('settles a simultaneous document kick and mux revocation during a delayed downgrade check', async () => {
     const f = await makeFixture({ openPaths: ['Note.md'] });
     f.server.kapi.vaults.set(NOTE_ID, VAULT_ID);
