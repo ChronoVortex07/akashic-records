@@ -619,22 +619,24 @@ export class RootRuntime {
     });
   }
 
-  /** Wake each producer once. Their own timers retain control of backoff and quota. */
-  async retryUploads(): Promise<void> {
+  /** Wake producers once per Leave. Later disk discoveries must not reset their timers. */
+  async retryUploads(attempted = new Map<string, string>(), wakeProducers = true): Promise<void> {
     const docs = this.docs, files = this.files, tree = this.tree;
     if (!tree || !docs || !files || !this.acceptingWork || this.roleGate?.role() === 'viewer') return;
-    files.resumeUploads();
-    await Promise.all([docs.retryPendingNotes(), this.queueChange(async () => {
+    if (wakeProducers) files.resumeUploads();
+    await Promise.all([wakeProducers && docs.retryPendingNotes(), this.queueChange(async () => {
       if (tree !== this.tree) return;
-      await tree.flush();
+      if (wakeProducers) await tree.flush();
       // A disk difference need not have a vault event (for example an edit
       // made while offline). Reuse the ordinary admission and ingestion paths.
       const { entries } = await this.uploadSnapshot();
-      for (const { nodeId, state, path, kind } of entries) {
+      for (const { key, nodeId, diskGeneration, path, kind } of entries) {
         if (tree !== this.tree) return;
-        if (state !== 'pending' || !await this.adapter.stat(path)) continue;
+        if (!diskGeneration || attempted.get(key) === diskGeneration || !await this.adapter.stat(path)) continue;
+        if (nodeId && kind === 'note' && docs.pendingNoteIds().has(nodeId)) continue;
+        attempted.set(key, diskGeneration);
         if (!nodeId) await tree.onLocalChange({ type: 'create', path, kind: 'file' });
-        else if (kind === 'note' && !docs.pendingNoteIds().has(nodeId)) await docs.ingestDisk(nodeId);
+        else if (kind === 'note') await docs.ingestDisk(nodeId);
         else if (kind === 'file') await files.retryUpload(nodeId);
       }
       await this.refreshStatus();
@@ -930,7 +932,7 @@ export class RootRuntime {
   }
 
   /** Restores what a refused or moved-back parent delete removed, from the tracked durable copy; no listing. */
-  async restoreDeletedRoot(failed: (error: unknown) => void, deferDownload?: () => void): Promise<void> {
+  async restoreDeletedRoot(failed: (error: unknown) => void, deferDownload?: (node: LocalNode) => void): Promise<void> {
     await this.queueChange(async () => {
       const tree = this.tree;
       if (deferDownload) await this.restoreCachedRoot(failed, deferDownload);
@@ -949,7 +951,7 @@ export class RootRuntime {
 
   /** Offline startup may not have installed any producers yet. Never make
    * absence an empty edit, or claim an occupied path as a placeholder. */
-  private async restoreCachedRoot(failed: (error: unknown) => void, deferDownload: () => void): Promise<void> {
+  private async restoreCachedRoot(failed: (error: unknown) => void, deferDownload: (node: LocalNode) => void): Promise<void> {
     const adapter = this.roleGate?.adapter ?? this.adapter;
     const states = new Map((await this.store.fileStates()).map((state) => [state.nodeId, state]));
     const deleting = new Set((await this.store.queued()).filter((op) => op.type === 'delete').map((op) => op.node_id));
@@ -964,14 +966,32 @@ export class RootRuntime {
           const updates = await this.store.updates(node.id);
           const text = this.docs?.pendingAccessText().get(node.id) ??
             (updates.length ? cachedText(updates) : node.diskBaseline ? cachedText([node.diskBaseline]) : undefined);
-          if (text === undefined) deferDownload();
+          if (text === undefined) deferDownload(node);
           else await adapter.createTextFile(node.path, text);
         } else {
           const state = states.get(node.id);
-          if (!state || ownedPlaceholderPath(state) !== node.path) deferDownload();
-          else if (this.files) await this.files.restoreDeletedFile(node, deferDownload);
+          if (!state || ownedPlaceholderPath(state) !== node.path) deferDownload(node);
+          else if (this.files) await this.files.restoreDeletedFile(node, () => deferDownload(node));
           else await adapter.createEmptyFile(node.path);
         }
+      } catch (error) { failed(error); }
+    }
+  }
+
+  /** Transfer jobs can wait on the create callbacks of earlier restores.
+   * Run them outside the change queue, with a fresh ownership check per file. */
+  async recoverDownloads(nodes: LocalNode[], failed: (error: unknown) => void): Promise<void> {
+    const generation = this.generation;
+    for (const node of nodes) {
+      try {
+        if (generation !== this.generation || this.uploadOffline || !this.docs || !this.files ||
+            this.tree?.trackedPath(node.id) !== node.path || !this.owns(node.path)) {
+          throw new Error('Root changed during restoration');
+        }
+        if (await this.adapter.pathExists(node.path)) continue;
+        if (node.kind === 'note') await this.docs.restoreSynced(node.id);
+        else await this.files.restoreDeletedFile(node);
+        if (!await this.adapter.pathExists(node.path)) throw new Error('Root restore is incomplete');
       } catch (error) { failed(error); }
     }
   }

@@ -647,6 +647,27 @@ def test_an_ending_companion_cannot_keep_its_own_attachment_active(invitation_gr
     assert case.rows("SELECT count(*) FROM audit_events WHERE action = 'share.removed'") == [(3,)]
 
 
+def test_projection_reaches_reciprocal_companions_from_their_only_support(invitation_group_case):
+    case = invitation_group_case
+    # The first placement link predates Ana's grant. Preferring it would
+    # project Image <-> Brief and hide both losses from Note's Leave.
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    make_share(case.database, LEAD, ANA, "editor")
+    case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+
+    projected = {r.id: r.lead_root_id for r in case.roots.list_roots(ANA, 7)}
+    assert projected == {LEAD: None, IMAGE: LEAD, ATTACHMENT: IMAGE}
+    case.roots.trash_root(OWNER, SESSION, OUTER)
+    assert {r.id: r.lead_root_id for r in case.roots.list_roots(ANA, 7)} == {
+        IMAGE: None, ATTACHMENT: None,
+    }
+    case.roots.restore_root(OWNER, SESSION, OUTER)
+    case.shares.leave(ANA, SESSION, LEAD)
+    assert case.roots.list_roots(ANA, 7) == []
+
+
 @pytest.mark.parametrize("external_supplier", [False, True])
 def test_reciprocal_companions_need_a_surviving_supplier(invitation_group_case, external_supplier):
     case = invitation_group_case

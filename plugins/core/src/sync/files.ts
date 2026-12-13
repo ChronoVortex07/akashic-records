@@ -1840,12 +1840,21 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       }
       throw error;
     } finally {
-      if (release) { this.activeJob = null; release(); }
+      if (release) {
+        this.activeJob = null;
+        this.progress = null;
+        release();
+        this.deps.onStatus();
+      }
     }
   }
 
   private async uploadAttempt(nodeId: string): Promise<void> {
     while (!this.disposed) {
+      if (this.progress) {
+        this.progress = null;
+        this.deps.onStatus();
+      }
       const node = this.node(nodeId);
       if (!node) return;
       const stat = await this.deps.adapter.stat(node.path);
@@ -1860,6 +1869,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         if (!this.deps.topDeleted?.()) await this.deleteUpload(nodeId, true);
         return;
       }
+      // The sender owns the bytes now, including while persisting or announcing
+      // a new intent. Keep that evidence until commit or abandonment.
+      this.setProgress(disk.path, 'up', 0, disk.size);
       const previous = this.stateFor(node);
       if (!await this.mayUploadEmpty(node, disk)) {
         await this.deleteUpload(nodeId);
@@ -1933,7 +1945,6 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       const transfer = this.uploads.get(nodeId);
       if (transfer?.sha256 !== disk.sha256 || !transfer.intentId) await this.queueUpload(nodeId, disk);
       if (this.disposed) return null;
-      this.setProgress(disk.path, 'up', 0, disk.size);
       const started = await this.announce(nodeId, disk);
       if (started === null || this.disposed) return null;
       if (started.status === 'committed') {

@@ -821,12 +821,7 @@ export class TreeSync {
   }
 
   private async runnableQueued(): Promise<QueuedOp[]> {
-    return (await this.store.queued()).filter((operation) => {
-      const node = this.localNodes.get(operation.node_id);
-      const parent = operation.parent_id == null ? undefined : this.localNodes.get(operation.parent_id);
-      return !(node !== undefined && this.belowMount(node.path, node.id)) &&
-        !(parent !== undefined && (parent.mount != null || this.belowMount(parent.path, parent.id)));
-    });
+    return (await this.store.queued()).filter((op) => ownsTreeOperation(op, this.localNodes, this.mounts));
   }
 
   private async runFlush(afterAwait?: AwaitCheckpoint): Promise<void> {
@@ -2298,6 +2293,15 @@ export function ownedTreeNodes(nodes: LocalNode[]): LocalNode[] {
   if (mounts.size === 0) return nodes;
   const byId = new Map(nodes.map((node) => [node.id, node]));
   return nodes.filter((node) => node.mount == null && !belowMount(node.path, node.id, byId, mounts));
+}
+
+/** The parent submits mutations of the mount itself, never its contents. */
+export function ownsTreeOperation(op: QueuedOp, nodes: ReadonlyMap<string, LocalNode>,
+  mounts: ReadonlyMap<string, LocalNode>): boolean {
+  const node = nodes.get(op.node_id);
+  const parent = op.parent_id == null ? undefined : nodes.get(op.parent_id);
+  return !(node && belowMount(node.path, node.id, nodes, mounts)) &&
+    !(parent && (mounts.has(parent.id) || belowMount(parent.path, parent.id, nodes, mounts)));
 }
 
 export function belowMount(path: string, nodeId: string | undefined, nodes: ReadonlyMap<string, LocalNode>,

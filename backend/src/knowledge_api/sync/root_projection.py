@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import deque
 from typing import cast
 
 from .models import Root, RootKind, RootParent
@@ -15,24 +16,36 @@ def _visible_covering_lead(
     root_id: str,
     first_lead_id: str | None,
 ) -> str | None:
-    # Coverage supplies the candidates. The invitation only orders them for
-    # placement, even when acceptance merged its lead into a different share.
-    suppliers = conn.execute(
-        """SELECT lead.vault_id
-           FROM vault_shares AS member
-           JOIN companion_coverage AS c ON c.companion_share_id = member.id
-           JOIN vault_shares AS lead ON lead.id = c.lead_share_id
-           LEFT JOIN vault_shares AS invitation ON invitation.id = member.group_id
-           WHERE member.vault_id = ? AND member.user_id = ?
-             AND member.status = 'active' AND member.grant_origin = 'companion'
-             AND lead.user_id = member.user_id AND lead.status = 'active'
-           ORDER BY (lead.vault_id = invitation.vault_id) DESC,
-                    (lead.vault_id = ?) DESC, lead.created_at, lead.vault_id""",
-        (root_id, user_id, first_lead_id),
-    )
-    for supplier in suppliers:
-        if vault_role(conn, user_id, supplier["vault_id"]) is not None:
-            return supplier["vault_id"]
+    # Walk incoming coverage breadth first. Every projected edge decreases
+    # the distance to a visible non-companion grant, so even independently
+    # projected rows cannot form a cycle. Placement preferences break ties.
+    pending: deque[tuple[str, str | None]] = deque([(root_id, None)])
+    seen = {root_id}
+    while pending:
+        member, first_hop = pending.popleft()
+        suppliers = conn.execute(
+            """SELECT lead.vault_id, lead.grant_origin
+               FROM vault_shares AS member
+               JOIN companion_coverage AS c ON c.companion_share_id = member.id
+               JOIN vault_shares AS lead ON lead.id = c.lead_share_id
+               LEFT JOIN vault_shares AS invitation ON invitation.id = member.group_id
+               WHERE member.vault_id = ? AND member.user_id = ?
+                 AND member.status = 'active' AND member.grant_origin = 'companion'
+                 AND lead.user_id = member.user_id AND lead.status = 'active'
+               ORDER BY (lead.vault_id = invitation.vault_id) DESC,
+                        (lead.vault_id = ?) DESC, lead.created_at, lead.vault_id""",
+            (member, user_id, first_lead_id),
+        )
+        for supplier in suppliers:
+            lead = supplier["vault_id"]
+            if lead in seen:
+                continue
+            seen.add(lead)
+            if vault_role(conn, user_id, lead) is None:
+                continue
+            if supplier["grant_origin"] != "companion":
+                return first_hop or lead
+            pending.append((lead, first_hop or lead))
     return None
 
 
@@ -58,9 +71,8 @@ def project_root(
     lead_root_id = None
     if kind == "file" and role is not VaultRole.OWNER:
         lead_root_id = _visible_covering_lead(conn, user_id, root_id, first_lead_id)
-    if (
-        lead_root_id is None
-        and first_lead_id is not None
+    elif (
+        first_lead_id is not None
         and vault_role(conn, user_id, first_lead_id) is not None
     ):
         lead_root_id = first_lead_id

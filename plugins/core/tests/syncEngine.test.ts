@@ -209,6 +209,85 @@ describe('SyncEngine lifecycle', () => {
     await f.engine.finishLeave(VAULT_ID, false);
   });
 
+  it('Leave drains a rename while missing attachment bytes require consent', async () => {
+    const f = await makeFixture({ getTree: async () => ({ seq: 0, nodes: [nodeView(), fileNodeView()] }) });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.rootsSettled();
+    const runtime = runtimeOf(f.engine);
+    vi.spyOn(runtime as unknown as { topDeleted(): boolean }, 'topDeleted').mockReturnValue(true);
+    await f.store.putTransfer({ nodeId: FILE_ID, sha256: await sha256('gone'), uploadId: null, queuedAt: 1,
+      size: 4, baseVersionId: null });
+    await f.store.mutate({ enqueueOps: [{ type: 'rename', node_id: FILE_ID, name: 'scan.pdf',
+      originPath: 'old.pdf', op_id: 'b'.repeat(32) }] });
+    const answer = deferred<void>(), settled = vi.fn(), progress = vi.fn();
+    f.api.applyOps = vi.fn<SyncEngineApi['applyOps']>(async (_root, ops) => {
+      await answer.promise;
+      return { results: ops.map(({ op_id }) => ({ op_id, status: 'ok', node: fileNodeView() })) };
+    });
+    const prepared = f.engine.prepareLeave(VAULT_ID, progress, new AbortController().signal).then(settled);
+    try {
+      await vi.waitFor(() => expect(f.api.applyOps).toHaveBeenCalled());
+      expect(progress).toHaveBeenCalledWith(1);
+      expect(settled).not.toHaveBeenCalled();
+    } finally { answer.resolve(); }
+    await prepared;
+    expect(await f.store.queued()).toEqual([]);
+    expect(await f.store.transfers()).toHaveLength(1);
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ state: 'blocked', count: 1 });
+    await f.engine.finishLeave(VAULT_ID, false);
+  });
+
+  it('Leave admits a second disk-only edit after the first retry pass', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.rootsSettled();
+    const cancel = new AbortController();
+    await f.vault.writeText('Note.md', 'hello first');
+    const listing = await f.api.listVaults();
+    const retry = vi.spyOn(runtimeOf(f.engine), 'retryUploads');
+    vi.spyOn(f.api, 'listVaults').mockResolvedValueOnce(listing).mockImplementationOnce(async () => {
+      // The first generation is acknowledged. No vault callback for the next one.
+      expect(retry).toHaveBeenCalledOnce();
+      expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello first');
+      await f.vault.writeText('Note.md', 'hello second');
+      return listing;
+    });
+    const settled = vi.fn();
+    const prepared = f.engine.prepareLeave(VAULT_ID, vi.fn(), cancel.signal);
+    void prepared.then(settled, settled);
+    try {
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledExactlyOnceWith({ state: 'ready', count: 0 }));
+      expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello second');
+      expect(await f.store.noteUploads()).toEqual([]);
+      await f.engine.finishLeave(VAULT_ID, false);
+    } finally { cancel.abort(); }
+  });
+
+  it('Leave propagates unexpected listing errors and releases admission at either check', async () => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.rootsSettled();
+    const listing = await f.api.listVaults();
+    const requests = vi.spyOn(f.api, 'listVaults');
+    for (const final of [false, true]) {
+      for (const error of [new SyncApiError('invalid_response', 'bad listing'),
+        new SyncApiError('unavailable', 'server failed'), new Error('unexpected')]) {
+        if (final) requests.mockResolvedValueOnce(listing);
+        requests.mockRejectedValueOnce(error);
+        await expect(f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal)).rejects.toBe(error);
+        expect(f.engine.isReadOnly('Note.md')).toBe(false);
+      }
+      if (final) requests.mockResolvedValueOnce(listing);
+      requests.mockRejectedValueOnce(new SyncApiError('auth', 'signed out'));
+      await expect(f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal))
+        .resolves.toEqual({ state: 'offline', count: 0 });
+      expect(f.engine.isReadOnly('Note.md')).toBe(false);
+    }
+    await expect(f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal))
+      .resolves.toEqual({ state: 'ready', count: 0 });
+    await f.engine.finishLeave(VAULT_ID, false);
+  });
+
   it('offline returns move-back readiness and retains all pending work', async () => {
     const f = await makeFixture();
     await f.start({ ...binding(f.server), role: 'editor' });

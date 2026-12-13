@@ -196,6 +196,7 @@ export class SyncEngine {
   private readonly mountFlights = new Map<string, Promise<void>>();
   private readonly mountDiscoveries = new Map<string, Promise<void>>();
   private readonly adoptingRoots = new Set<string>();
+  private readonly pendingTopDeletes = new Set<string>();
   private readonly topDecisions = new Map<string, Promise<'left' | 'kept'>>();
   private readonly leaves = new Map<string, { participants: HeldRoot[]; notify(): void; finish(committed: boolean): void }>();
   private readonly cleanupRequests = new Set<CleanupRequest>();
@@ -1219,16 +1220,29 @@ export class SyncEngine {
     const lead = this.held.get(rootId);
     if (!lead) throw new Error('Root is not running');
     const ids = new Set([rootId, ...containedRoots(lead.record, [...this.records.values()]).map((r) => r.rootId)]);
-    // The authenticated projection follows current companion coverage, including
-    // a changed supplier. Placement alone cannot find a loose companion.
+    // Resolve even unheld intermediate grants. A cycle, a missing supplier or
+    // a lost link for a known companion cannot prove it survives this Leave.
+    const byId = new Map(roots.map((root) => [root.id, root]));
+    const suppliers = new Set(roots.map((root) => root.leadRootId));
+    const resolved = new Set(roots.filter((root) => !root.leadRootId && !this.records.get(root.id)?.leadRootId)
+      .map((root) => root.id));
     let size: number;
     do {
-      size = ids.size;
+      size = ids.size + resolved.size;
       for (const root of roots) {
+        if (root.leadRootId && resolved.has(root.leadRootId)) resolved.add(root.id);
         if (root.leadRootId && ids.has(root.leadRootId) || root.parent && ids.has(root.parent.rootId)) ids.add(root.id);
       }
-    } while (ids.size !== size);
-    return [...this.held.values()].filter(({ record }) => ids.has(record.rootId));
+    } while (ids.size + resolved.size !== size);
+    return [...this.held.values()].filter(({ record }) => {
+      if (ids.has(record.rootId)) return true;
+      const root = byId.get(record.rootId);
+      if (!root) return !!record.leadRootId;
+      // Revision 7 cannot distinguish an isolated share from a companion
+      // with no visible supporting path. Include that file conservatively.
+      return !resolved.has(root.id) || (root.kind === 'file' && root.role !== 'owner' &&
+        !root.leadRootId && !suppliers.has(root.id));
+    });
   }
 
   /** The caller may itself be the top-delete route. Deliver later local work
@@ -1292,8 +1306,8 @@ export class SyncEngine {
     lifecycle.addEventListener('abort', abort);
 
     const drain = async (): Promise<LeaveReadiness> => {
-      const roots = await listAccessRoots(this.api).catch(() => null);
-      if (!roots || finished) return offline;
+      const roots = await listAccessRoots(this.api);
+      if (finished) return offline;
       const scope = this.leaveScope(rootId, roots);
       if ([...this.leaves.values()].some((other) => scope.some((root) => other.participants.includes(root)))) {
         throw new Error('Leave is already in progress');
@@ -1317,7 +1331,8 @@ export class SyncEngine {
         }
         if (finished || !runtime.canHandleChanges()) return offline;
       }
-      const retried = new Set<RootRuntime>();
+      const attempts = new Map<RootRuntime, Map<string, string>>();
+      const retrying = new Set<RootRuntime>();
       let lastCount = 0;
       while (!finished) {
         changed = false;
@@ -1329,17 +1344,27 @@ export class SyncEngine {
         for (const [index, snapshot] of snapshots.entries()) {
           const { record, runtime } = scope[index]!;
           if (this.runtime(record.rootId) !== runtime || runtime.cleanupFrozen || runtime.uploadOffline) return offline;
-          admitting ||= runtime.uploadAdmissionPending;
-          count += snapshot.progressing;
-          folders ||= snapshot.folderPending;
+          admitting ||= runtime.uploadAdmissionPending || retrying.has(runtime);
+          const viewer = runtime.roleGate?.role() === 'viewer';
           for (const entry of snapshot.entries) {
             const key = record.rootId + '/' + entry.key;
             if (entry.state === 'refused') refusals.add(key);
-            if (entry.state !== 'pending' && entry.state !== 'uploading') blocked.add(key);
+            if (viewer || entry.state !== 'pending' && entry.state !== 'uploading') blocked.add(key);
           }
-          if (!closed && !retried.has(runtime) && (snapshot.progressing || snapshot.folderPending)) {
-            retried.add(runtime);
-            void runtime.retryUploads().then(notify, interrupt);
+          if (viewer) continue;
+          count += snapshot.progressing;
+          folders ||= snapshot.folderPending;
+          if (!closed && !retrying.has(runtime) && (snapshot.progressing || snapshot.folderPending)) {
+            const previous = attempts.get(runtime);
+            if (previous && !snapshot.entries.some(({ key, diskGeneration }) =>
+              diskGeneration && previous.get(key) !== diskGeneration)) continue;
+            const attempted = previous ?? new Map<string, string>();
+            attempts.set(runtime, attempted);
+            retrying.add(runtime);
+            void runtime.retryUploads(attempted, !previous).then(() => {
+              retrying.delete(runtime);
+              notify();
+            }, interrupt);
           }
         }
         if (count > 0 && count !== lastCount) progress(count);
@@ -1351,8 +1376,8 @@ export class SyncEngine {
         }
         if (!closed) {
           // Revalidate membership before the short, local-only final check.
-          const current = await listAccessRoots(this.api).catch(() => null);
-          if (!current || finished) return offline;
+          const current = await listAccessRoots(this.api);
+          if (finished) return offline;
           const finalScope = this.leaveScope(rootId, current);
           if (finalScope.length !== scope.length || scope.some((held) => !finalScope.includes(held) ||
             !current.some((r) => r.id === held.record.rootId && r.role === held.runtime.roleGate?.role()))) {
@@ -1666,7 +1691,7 @@ export class SyncEngine {
     if (held === undefined) throw new Error('Root is not running');
     const roots = [held.record, ...containedRoots(held.record, [...this.records.values()])];
     // Journal every missing placement before creating any of its parents. A
-    // partial restore (for example an offline download) retries on resume/start.
+    // partial restore keeps its obligation across resume and restart.
     await this.queuePlacement(async () => {
       for (const record of roots) {
         const current = this.records.get(record.rootId);
@@ -1676,8 +1701,25 @@ export class SyncEngine {
     });
     for (const record of roots) {
       const root = this.held.get(record.rootId);
-      if (root) await this.restorePendingRoot(root, true).catch((error: unknown) => this.recordHostError(error));
+      if (root) await this.restorePendingRoot(root, 'local').catch((error: unknown) => this.recordHostError(error));
     }
+    // Never hold the Move back decision on a listing or a transfer. Once all
+    // cached content is in place, authenticate each outstanding recovery.
+    for (const { rootId } of roots) {
+      const root = this.held.get(rootId);
+      if (root?.record.restorePending && !root.runtime.uploadOffline) {
+        void this.recoverMovedBackRoot(root).catch((error: unknown) => this.recordHostError(error));
+      }
+    }
+  }
+
+  private async recoverMovedBackRoot(held: HeldRoot): Promise<void> {
+    const { record, runtime } = held;
+    if (await runtime.checkAccess('feed') === 'lost') return;
+    await runtime.accessSettled;
+    if (this.lifecycle.signal.aborted || runtime.uploadOffline || this.held.get(record.rootId) !== held ||
+        held.record.path !== record.path) return;
+    await this.restorePendingRoot(held, 'online');
   }
 
   private async prepareNestedDeleteUndo(rootId: string, rel: string): Promise<void> {
@@ -2284,20 +2326,24 @@ export class SyncEngine {
     await this.restorePendingRoot(held);
   }
 
-  private async restorePendingRoot(held: HeldRoot, localOnly = false): Promise<void> {
+  private async restorePendingRoot(held: HeldRoot, moveBack?: 'local' | 'online'): Promise<void> {
     if (!held.record.restorePending || held.runtime.cleanupFrozen) return;
+    const record = held.record;
     await this.ensureRootPlacement(held);
     let failure: Error | undefined;
-    let download = false;
-    await held.runtime.restoreDeletedRoot((error) => {
+    const downloads: LocalNode[] = [];
+    const failed = (error: unknown) => {
       failure ??= error instanceof Error ? error : new Error('Root restore failed');
-    }, localOnly ? () => { download = true; } : undefined);
+    };
+    await held.runtime.restoreDeletedRoot(failed, moveBack ? (node) => downloads.push(node) : undefined);
+    if (moveBack === 'online') await held.runtime.recoverDownloads(downloads, failed);
     if (failure !== undefined) throw failure;
-    if (download) return;
+    if (moveBack === 'local' && downloads.length) return;
     this.checkActive();
     await this.queuePlacement(async () => {
-      const current = this.records.get(held.record.rootId);
-      if (current === undefined) return;
+      const current = this.records.get(record.rootId);
+      if (!current?.restorePending || this.held.get(record.rootId) !== held || current.path !== record.path ||
+          held.runtime.cleanupFrozen) return;
       const restored = { ...current };
       delete restored.restorePending;
       await this.updateRootRecord(restored);
@@ -2638,6 +2684,7 @@ export class SyncEngine {
   }
 
   private coveredByTopDecision(path: string): boolean {
+    for (const top of this.pendingTopDeletes) if (containsPath(top, path)) return true;
     for (const id of this.topDecisions.keys()) {
       const top = this.records.get(id);
       if (top?.path && containsPath(top.path, path)) return true;
@@ -2687,9 +2734,8 @@ export class SyncEngine {
           continue;
         }
         const batch = this.pendingChanges.splice(0).filter((change) => this.arrivals.has(change));
-        const routed = this.withoutCoveredDeletes(batch);
         const deletedRoots = await this.deletedRoots(batch);
-        for (const change of routed) {
+        for (const change of this.withoutCoveredDeletes(batch)) {
           if (!this.arrivals.has(change) || this.routingArrivals.has(change) || this.routedWork.has(change)) continue;
           try {
             if (change.type === 'delete' && deletedRoots.has(this.index.resolve(change.path)?.rootId ?? '')) {
@@ -2746,26 +2792,51 @@ export class SyncEngine {
       if (resolved === null) continue;
       candidates.set(resolved.rootId, (candidates.get(resolved.rootId) ?? false) || resolved.rel === '');
     }
-    const deleted = new Set<string>();
+    // A mounted descendant may be the only callback for a missing standalone
+    // ancestor. Check each placement once, regardless of the number of files.
     const mounts: RootRecord[] = [];
+    for (const id of candidates.keys()) {
+      const mount = this.records.get(id);
+      if (mount?.mount) {
+        mounts.push(mount);
+        for (const record of this.records.values()) {
+          if (!record.mount && record.path && containsPath(record.path, mount.path) &&
+              !candidates.has(record.rootId)) candidates.set(record.rootId, false);
+        }
+      }
+    }
+    const deleted = new Set<string>();
+    const missing: RootRecord[] = [];
+    const uncertain: string[] = [];
     for (const [rootId, topEvent] of candidates) {
       const record = this.records.get(rootId);
-      if (record === undefined) continue;
-      if (record.mount !== undefined) { mounts.push(record); continue; }
+      if (!record || record.mount || !record.path) continue;
       try {
-        if (topEvent || record.path !== '' && await this.adapter.stat(record.path) === null) deleted.add(rootId);
+        if (topEvent || await this.adapter.stat(record.path) === null) {
+          deleted.add(rootId);
+          missing.push(record);
+        }
       } catch (error: unknown) {
+        uncertain.push(record.path);
         this.recordHostError(error);
-        continue;
       }
     }
     // The user's top deletion is the decision itself. Neither the collector
     // nor the per-root tree may mistake its descendants for queued deletions.
-    const tops = [...deleted].flatMap((id) => this.records.get(id)?.path || []);
+    const tops = missing.filter((record) => !missing.some((other) =>
+      other !== record && containsPath(other.path, record.path)));
+    // Keep every placement protected from the moment we consume its events
+    // through its own decision, including while an earlier prompt is open.
+    for (const top of tops) this.pendingTopDeletes.add(top.path);
+    const covered = (path: string) => tops.some((top) => containsPath(top.path, path)) ||
+      uncertain.some((ancestor) => containsPath(ancestor, path));
+    for (const change of batch) {
+      if (change.type === 'delete' && covered(change.path)) this.arrivals.delete(change);
+    }
     // Child callbacks can arrive first, even without a corresponding top event.
     // Only synthesize a mount delete after checking all missing placements.
     for (const record of mounts) {
-      if (tops.some((path) => containsPath(path, record.path)) ||
+      if (covered(record.path) ||
           batch.some((change) => change.type === 'delete' && pathContains(change.path, record.path))) continue;
       try {
         if (await this.adapter.stat(record.path) === null) {
@@ -2773,19 +2844,12 @@ export class SyncEngine {
         }
       } catch (error: unknown) { this.recordHostError(error); }
     }
-    for (const change of batch) {
-      if (change.type === 'delete' && tops.some((path) => containsPath(path, change.path))) {
-        this.arrivals.delete(change);
-      }
-    }
-    for (const rootId of deleted) {
-      const record = this.records.get(rootId);
-      if (!record || tops.some((path) => path !== record.path && containsPath(path, record.path))) continue;
+    for (const { rootId, path } of tops) {
       try {
-        await this.handleTopDeleted(rootId, false);
+        if (this.records.get(rootId)?.path === path) await this.handleTopDeleted(rootId, false);
       } catch (error: unknown) {
         this.recordHostError(error);
-      }
+      } finally { this.pendingTopDeletes.delete(path); }
     }
     return deleted;
   }

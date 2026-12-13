@@ -72,6 +72,164 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it('Leave protects separately placed companions in an unsupported cycle', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;
+    await f.registry.putRoot({ ...b, kind: 'file', path: 'B/Note.md', role: 'editor' });
+    await f.registry.putRoot({ ...b, rootId: ROOT_OTHER, storeName: 'store-c', name: 'C',
+      kind: 'file', path: 'C/Note.md', role: 'editor' });
+    await f.vault.writeText('C/Note.md', 'charlie');
+    const store = await openLocalStore('store-c', f.idb);
+    await store.setBinding(rootBinding(ROOT_OTHER, 'C', 'editor', 'Owner'));
+    await store.mutate({ putNodes: [localNode(NOTE_KEEP, 'Note.md', 'note', await hash('charlie'), 7)] });
+    store.close();
+    f.nodes.set(ROOT_OTHER, [nodeView(NOTE_KEEP, 'Note.md', 'note', await hash('charlie'))]);
+    const companion = { ...f.visibleRoots[1]!, kind: 'file' as const, role: 'editor' as const };
+    let lead: string | null = ROOT_OTHER;
+    f.api.listRoots = async () => [f.visibleRoots[0]!,
+      { ...companion, id: ROOT_OTHER, name: 'C', leadRootId: lead === null ? null : ROOT_B },
+      { ...companion, leadRootId: lead }];
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    for (const id of [ROOT_B, ROOT_OTHER]) {
+      await f.engine.runtime(id)!.store.mutate({ putUnsyncable: [
+        { nodeId: id === ROOT_B ? NOTE_B : NOTE_KEEP, kind: 'note', path: 'Note.md', reason: 'too-large' },
+      ] });
+    }
+    // A stale cycle, a dangling link, the corrected projection and no visible support.
+    for (lead of [ROOT_OTHER, ROOT_W, ROOT_A, null]) {
+      await expect(f.engine.prepareLeave(ROOT_A, vi.fn(), new AbortController().signal))
+        .resolves.toEqual({ state: 'blocked', count: 2 });
+      await f.engine.finishLeave(ROOT_A, false);
+    }
+    // A different visible supplier outside the placement proves the chain survives.
+    lead = ROOT_W;
+    const list = f.api.listRoots;
+    f.api.listRoots = async () => [...await list(), { ...companion, id: ROOT_W, name: 'Other' }];
+    await expect(f.engine.prepareLeave(ROOT_A, vi.fn(), new AbortController().signal))
+      .resolves.toEqual({ state: 'ready', count: 0 });
+    await f.engine.finishLeave(ROOT_A, false);
+  });
+
+  it('Leave waits for the parent to acknowledge a mount rename', async () => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const reply = deferred<void>(), settled = vi.fn(), progress = vi.fn();
+    const apply = f.api.applyOps;
+    f.api.applyOps = vi.fn(async (...args: Parameters<SyncEngineApi['applyOps']>) => {
+      await reply.promise;
+      return apply(...args);
+    });
+    const store = f.engine.runtime(ROOT_A)!.store;
+    await store.mutate({ enqueueOps: [{ type: 'rename', node_id: REMOTE_FOLDER, name: 'Shared',
+      op_id: OP_A, originPath: 'Old', kind: 'folder' }] });
+    const prepared = f.engine.prepareLeave(ROOT_A, progress, new AbortController().signal).then(settled);
+    try {
+      await vi.waitFor(() => expect(f.api.applyOps).toHaveBeenCalled());
+      expect(vi.mocked(f.api.applyOps).mock.calls[0]![0]).toBe(ROOT_A);
+      expect(progress).not.toHaveBeenCalled();
+      expect(settled).not.toHaveBeenCalled();
+    } finally { reply.resolve(); }
+    await prepared;
+    expect(await store.queued()).toEqual([]);
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ state: 'ready', count: 0 });
+    await f.engine.finishLeave(ROOT_A, false);
+  });
+
+  it('Leave protects a sibling upload while the first deleted top waits for a decision', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    f.visibleRoots[1]!.role = 'editor';
+    const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;
+    await f.registry.putRoot({ ...b, role: 'editor', ownerName: 'Owner' });
+    const store = await openLocalStore(b.storeName, f.idb);
+    await store.setBinding(rootBinding(ROOT_B, 'B', 'editor', 'Owner'));
+    store.close();
+    f.nodes.get(ROOT_B)!.push(nodeView(FILE_A, 'Gone.bin', 'file'));
+    f.api.startUpload = vi.fn(async () => ({ status: 'open' as const, upload_id: UPLOAD_A,
+      piece_bytes: 4_194_304, missing: [0], result: null }));
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const runtime = f.engine.runtime(ROOT_B)!;
+    const release = await f.engine['byteBudget'].beginTransfer();
+    const first = deferred<void>(), decision = vi.fn(), ready = vi.fn();
+    f.engine.setRootActions({ placementMoved: vi.fn(), onTopDeleted: async (id) => {
+      decision(id);
+      if (id === ROOT_A) await first.promise;
+      else {
+        ready(await f.engine.prepareLeave(id, vi.fn(), new AbortController().signal));
+        await f.engine.finishLeave(id, false);
+      }
+      return 'kept';
+    } });
+    try {
+      await f.vault.writeBinary('B/Gone.bin', new TextEncoder().encode('gone'));
+      await vi.waitFor(() => expect(runtime.getStatus().files.queued).toBe(1));
+      expect(await runtime.store.transfers()).toHaveLength(1);
+      await f.vault.trash('A'); await f.vault.trash('B');
+      emitDeletes(f.vault, ['A', 'B']);
+      f.clock.advance(250);
+      await vi.waitFor(() => expect(decision).toHaveBeenCalledExactlyOnceWith(ROOT_A));
+      release();
+      await runtime['files']!['waitForLaneJobs']();
+      expect(await runtime.store.transfers()).toHaveLength(1);
+    } finally { release(); first.resolve(); }
+    await vi.waitFor(() => expect(ready).toHaveBeenCalledExactlyOnceWith({ state: 'blocked', count: 1 }));
+  });
+
+  it('Leave handles exclusively mounted descendants before a delayed parent delete', async () => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const reply = deferred<void>(), decision = vi.fn();
+    f.engine.setRootActions({ placementMoved: vi.fn(), onTopDeleted: async (id, mounted) => {
+      decision(id, mounted);
+      await reply.promise;
+      return 'kept';
+    } });
+    await f.vault.trash('A');
+    emitDeletes(f.vault, ['A/Shared/Note.md']);
+    f.clock.advance(250);
+    try {
+      await vi.waitFor(() => expect(decision).toHaveBeenCalled());
+      emitDeletes(f.vault, ['A']);
+      f.clock.advance(250);
+      expect(deleteOps(f)).toEqual([]);
+    } finally { reply.resolve(); }
+    await f.engine['changeTail'];
+    expect(decision).toHaveBeenCalledExactlyOnceWith(ROOT_A, false);
+    expect(deleteOps(f)).toEqual([]);
+  });
+
+  it('Leave waits for captured bytes during the initial upload announcement', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const bytes = new TextEncoder().encode('sent');
+    const content = { seq: 1, version_id: VERSION_A, size: bytes.length, sha256: await sha256Bytes(bytes) };
+    const file = nodeView(FILE_A, 'Sent.bin', 'file');
+    f.nodes.get(ROOT_A)!.push(file);
+    await f.vault.writeBinary('A/Sent.bin', bytes);
+    const store = await openLocalStore('store-a', f.idb);
+    await store.mutate({ putNodes: [localNode(FILE_A, 'Sent.bin', 'file', null, bytes.length)] });
+    // An intent-less queued transfer needs an initial announcement in the sender itself.
+    await store.putTransfer({ nodeId: FILE_A, uploadId: null, queuedAt: 1, sha256: content.sha256,
+      size: bytes.length, baseVersionId: null });
+    store.close();
+    const announce = deferred<void>(), cancel = new AbortController();
+    f.api.startUpload = vi.fn(async () => {
+      await announce.promise;
+      return { status: 'open' as const, upload_id: UPLOAD_A, piece_bytes: 4_194_304, missing: [0], result: null };
+    });
+    f.api.commitUpload = vi.fn(async () => ({ node: { ...file, content }, version_id: VERSION_A, replaced: null }));
+    try {
+      await f.engine.startAll();
+      await vi.waitFor(() => expect(f.api.startUpload).toHaveBeenCalled());
+      const { progress, prepared, settled } = await prepareFromDelete(f, cancel.signal);
+      expect(settled).not.toHaveBeenCalled();
+      expect(progress).toHaveBeenCalledWith(1);
+      announce.resolve();
+      await expect(prepared).resolves.toEqual({ state: 'ready', count: 0 });
+      expect(f.api.commitUpload).toHaveBeenCalledOnce();
+      expect(vi.mocked(f.api.putPiece).mock.calls[0]![2]).toEqual(bytes);
+      await f.engine.finishLeave(ROOT_A, false);
+    } finally { announce.resolve(); cancel.abort(); }
+  });
+
   it('Leave waits for an acknowledged note, the nested file commit and queued tree operations', async () => {
     await drainDeletedTop('complete');
   });
@@ -241,6 +399,43 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.finishLeave(ROOT_A, false);
   });
 
+  it('online Move back recovers an uncached note and binary without resume', async () => {
+    const f = await placedNestedFixture('', 'editor');
+    const server = await startTestServer();
+    const access = deferred<void>();
+    try {
+      configureRelay(f, server);
+      const bytes = new TextEncoder().encode('data');
+      const content = { seq: 1, version_id: VERSION_A, size: 4, sha256: await sha256Bytes(bytes) };
+      f.nodes.get(ROOT_A)!.push(nodeView(FILE_A, 'Data.bin', 'file', null, content));
+      f.api.downloadRange = vi.fn(async () => bytes);
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      expect(await f.engine.runtime(ROOT_A)!.store.updates(NOTE_A)).toHaveLength(0);
+      await f.vault.trash('A');
+      const list = f.api.listRoots!;
+      const listing = vi.spyOn(f.api, 'listRoots').mockImplementation(async () => {
+        await access.promise;
+        return list();
+      });
+      vi.mocked(f.api.downloadRange).mockClear();
+      await f.engine.restoreRoot(ROOT_A);
+      expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+      expect(f.engine.rootRecord(ROOT_A)?.restorePending).toBe(true);
+      await vi.waitFor(() => expect(listing).toHaveBeenCalled());
+      expect(f.api.downloadRange).not.toHaveBeenCalled();
+      access.resolve();
+      await vi.waitFor(() => expect(f.engine.rootRecord(ROOT_A)?.restorePending).toBeUndefined());
+      expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+      expect(f.vault.binary('A/Data.bin')).toEqual(bytes);
+
+      await f.vault.trash('A');
+      vi.mocked(f.api.downloadRange).mockRejectedValueOnce(new SyncApiError('network', 'download interrupted'));
+      await f.engine.restoreRoot(ROOT_A);
+      await vi.waitFor(() => expect(f.engine.status().aggregate.lastError).toBe('download interrupted'));
+      expect((await f.registry.roots()).find((root) => root.rootId === ROOT_A)?.restorePending).toBe(true);
+    } finally { access.resolve(); await f.engine.stop(); await server.stop(); }
+  });
+
   it('Move back works from durable state without a listing', async () => {
     const f = await placedNestedFixture('Group', 'editor');
     const cached = await openLocalStore('store-a', f.idb);
@@ -258,6 +453,7 @@ describe('SyncEngine multi-root core', () => {
     await a.downloadModeTarget()!.replaceWithPlaceholder(PLACEHOLDER_A);
     expect(f.engine.isPlaceholder('Group/A/Cold.bin')).toBe(true);
     await f.vault.trash('Group');
+    a.pauseNetwork();
     const tree = vi.spyOn(f.api, 'getTree').mockRejectedValue(new SyncApiError('network', 'offline'));
     const roots = vi.spyOn(f.api, 'listRoots').mockRejectedValue(new SyncApiError('network', 'offline'));
     vi.mocked(f.api.downloadRange).mockRejectedValue(new SyncApiError('network', 'offline'));

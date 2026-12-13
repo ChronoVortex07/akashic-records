@@ -8,7 +8,7 @@ import type { FilesStatus } from './files';
 import { sha256Bytes } from './hash';
 import { classify, pathKey } from './paths';
 import type { FileState, LocalNode, LocalStore, QueuedOp, Transfer } from './store';
-import { belowMount, type TreeRefusal } from './tree';
+import { belowMount, ownsTreeOperation, type TreeRefusal } from './tree';
 
 export function discardSuffix(count: number): string {
   return count > 0 ? ` · ${count} unsent changes discarded` : '';
@@ -21,6 +21,8 @@ export interface UploadEntry {
   state: 'pending' | 'uploading' | 'quota' | 'too-large' | 'refused' | 'blocked';
   error?: string;
   kind: NodeKind;
+  /** Stable disk difference for which no queue, hook or live producer has claimed work. */
+  diskGeneration?: string;
 }
 
 export interface UploadSnapshot {
@@ -106,7 +108,7 @@ async function diskEvidence(input: UploadInventory, file: LocalEntry, limit: num
     if (!stat || revision === null || adapter.fileRevision(path) !== revision) continue;
     const { size, mtime } = stat;
     if (size > limit) return 'too-large';
-    if (!tracked) return { size, mtime, hash: undefined };
+    if (!tracked) return { revision, size, mtime, hash: undefined };
     const stable = async () => {
       const current = await adapter.stat(path);
       return current?.size === size && current.mtime === mtime && adapter.fileRevision(path) === revision;
@@ -167,15 +169,18 @@ export async function collectUploads(
     && !(id && mounts.has(id)) && !belowMount(path, id, byId, mounts);
   const placed = placements(nodes, queued);
   for (const row of unsyncable) if (!placed.has(row.nodeId)) placed.set(row.nodeId, { ...row });
-  const pending = new Set(queued.map((op) => op.node_id));
+  const runnable = queued.filter((op) => ownsTreeOperation(op, byId, mounts));
+  const pending = new Set(runnable.map((op) => op.node_id));
   const excluded = new Set<string>();
   for (const [id, item] of placed) if (!owns(item.path, id)) {
     excluded.add(id);
     placed.delete(id);
   }
 
+  // A mount is a parent-owned tree boundary even when the placement index
+  // assigns the entire path and all content at that path to another root.
+  let folderPending = runnable.some((op) => mounts.has(op.node_id));
   // A folder operation dirties its files, never the folder badge or the file counts itself.
-  let folderPending = false;
   const folders = new Set<string>();
   for (const id of pending) if (placed.get(id)?.kind === 'folder') folders.add(id);
   if (folders.size) {
@@ -336,7 +341,16 @@ export async function collectUploads(
       const disk = await diskEvidence(input, file, limit, !!node);
       if (disk === 'too-large') { add(item, 'too-large'); continue; }
       if (disk.size === 0 && placeholders.has(key)) continue;
-      if (!id || !node || disk.hash === undefined) { addContent(item); continue; }
+      const addDisk = () => {
+        const identity = id ?? key;
+        const owned = work.get(identity)?.state === 'pending';
+        addContent(item);
+        const entry = work.get(identity);
+        if (!owned && entry?.state === 'pending') {
+          entry.diskGeneration = [disk.revision, disk.mtime, disk.size, disk.hash].join('/');
+        }
+      };
+      if (!id || !node || disk.hash === undefined) { addDisk(); continue; }
       const receipt = receipts.get(id);
       if (disk.size === 0 && (receipt?.status === 'placeholder' || receipt?.status === 'placeholder-pending'
         || node.incoming || incomingNotes.has(id))) continue;
@@ -353,7 +367,7 @@ export async function collectUploads(
         // A pending generation above still counts independently of the disk comparison.
         if (node.noteUploadsTracked && !pendingNotes.has(id) && await matchesText(await input.store.updates(id), hash)) continue;
       }
-      addContent(item);
+      addDisk();
     } catch (error) {
       input.hashes?.delete(file.path);
       add(item, 'blocked', error instanceof Error && error.message || 'Could not check the local file.');
@@ -364,8 +378,8 @@ export async function collectUploads(
   const notUploaded = entries.filter((entry) => entry.state === 'pending').length;
   // Parking content does not park a rename or other independent tree write.
   // Keep the file's badge while counting that identity once during the drain.
-  const progressing = notUploaded + entries.filter((entry) => entry.state === 'uploading' ||
-    ((entry.state === 'quota' || entry.state === 'too-large') && pending.has(entry.key))).length;
+  const progressing = entries.filter((entry) => entry.state === 'pending' || entry.state === 'uploading' ||
+    (entry.kind !== 'folder' && placed.has(entry.key) && pending.has(entry.key))).length;
   // A refusal can require Leave consent after the write has already been undone.
   const discardCount = entries.filter((entry) => entry.kind !== 'folder' && entry.state !== 'refused').length;
   return { entries, notUploaded, progressing, blocked: entries.length - progressing, discardCount, folderPending };
