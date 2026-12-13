@@ -54,6 +54,8 @@ export interface VaultAdapter {
 
 /** The physical adapter can recheck placement ownership after its asynchronous disk checks. */
 export interface RawVaultAdapter extends VaultAdapter {
+  /** For a new claim, require the exact object returned by exclusive creation. */
+  folderCreatedAt?(path: string, claim?: boolean): Promise<number | null>;
   removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void>;
 }
 

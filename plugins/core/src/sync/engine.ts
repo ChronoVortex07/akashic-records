@@ -1,11 +1,11 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
-import { nameKey, newId } from '@akashic-records/sync-shared';
+import { nameKey, newId, validateName } from '@akashic-records/sync-shared';
 import { Notice, Platform } from 'obsidian';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
-import type { VaultAdapter } from './adapter';
+import { removalSegments, type RawVaultAdapter } from './adapter';
 import { adoptSubtree, finishCopiedAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
@@ -66,7 +66,7 @@ export interface SyncEngineDeps {
   onStoreReleased?: (storeName: string) => void;
   /** The migrated 0.5 database retained by setup UI until Task 8 removes that UI. */
   legacyStoreName?: string;
-  adapter: VaultAdapter;
+  adapter: RawVaultAdapter;
   serviceUrl?: string;
   userId?: string;
   deviceName: string;
@@ -112,7 +112,7 @@ export class SyncEngine {
   private readonly deleteStore?: (storeName: string) => Promise<void>;
   private readonly onStoreReleased: (storeName: string) => void;
   private readonly legacyStoreName?: string;
-  private readonly adapter: VaultAdapter;
+  private readonly adapter: RawVaultAdapter;
   private readonly serviceUrl?: string;
   private readonly accountUserId?: string;
   readonly deviceName: string;
@@ -195,6 +195,7 @@ export class SyncEngine {
     this.onStoreReleased = deps.onStoreReleased ?? (() => undefined);
     this.legacyStoreName = deps.legacyStoreName;
     this.adapter = deps.adapter;
+    this.registry.folderCreatedAt = deps.adapter.folderCreatedAt?.bind(deps.adapter) ?? (async () => null);
     this.serviceUrl = deps.serviceUrl;
     this.accountUserId = deps.userId;
     this.deviceName = deps.deviceName;
@@ -369,7 +370,7 @@ export class SyncEngine {
         if (!await this.moveRootLocallyNow(root.id, path)) throw new Error('Mount placement is occupied');
       }
       const record: RootRecord = { ...(this.records.get(root.id) ?? this.createRootRecord(root, path)),
-        path, name: root.name, role: root.role, ownerName: root.ownerName,
+        path, name: root.name, role: root.role, ownerName: root.ownerName, leadRootId: root.leadRootId,
         mount: { parentRootId: parent.rootId, mountNodeId: root.parent!.mountNodeId } };
       if (adoptionNeeded || pending !== undefined) record.adoptionNeeded = true;
       else delete record.adoptionNeeded;
@@ -478,14 +479,14 @@ export class SyncEngine {
             const store = await this.openStore(child.storeName);
             try { await store.clear(); } finally { store.close(); }
           } else if (await this.adapter.stat(child.path) !== null) {
-            this.receipts.record(child.path, path);
-            await this.adapter.rename(child.path, path);
+            await this.renamePlacement(child.path, path);
           } else {
             // The mount folder went with a deleted parent top; its deletes were never sent, so the tracked copy
             // comes back at the new placement.
             restore = true;
           }
-          const updated = { ...child, path, name: surviving.name, role: surviving.role, ownerName: surviving.ownerName };
+          const updated = { ...child, path, name: surviving.name, role: surviving.role, ownerName: surviving.ownerName,
+            leadRootId: surviving.leadRootId };
           delete updated.mount;
           delete updated.adoptionNeeded;
           if (restore) updated.restorePending = true;
@@ -643,6 +644,7 @@ export class SyncEngine {
     await this.seedFileNode(record, store.store);
     this.checkActive();
     const held = this.createHeld(record, store.store, store.owned, binding);
+    await this.ensurePlacementParents(record.path, record.kind === 'folder');
     const result = await held.runtime.bind(binding, this.lifecycle.signal, plan, onProgress);
     this.checkActive();
     if (result.committed) {
@@ -679,11 +681,35 @@ export class SyncEngine {
       kind: root.kind,
       role: root.role,
       ownerName: root.ownerName,
+      leadRootId: root.leadRootId,
       storeName: `${storePrefix}:${this.serviceUrl === undefined || this.accountUserId === undefined ? ''
         : `${accountScopeKey({ serviceUrl: this.serviceUrl, userId: this.accountUserId })}:`}${root.id}`,
       path,
       state,
     };
+  }
+
+  /** Claim only a successful exclusive mkdir, before writes can implicitly create parents. */
+  async ensurePlacementParents(path: string, includeTop: boolean): Promise<void> {
+    this.checkActive();
+    if (!path) return;
+    const parts = removalSegments(path, this.adapter.configDir);
+    if (parts.some((part) => validateName(part) !== null)) throw new Error('Invalid placement path');
+    if (!includeTop) parts.pop();
+    let folder = '';
+    for (const part of parts) {
+      folder = folder ? `${folder}/${part}` : part;
+      if (await this.adapter.pathExists(folder)) continue;
+      this.checkActive();
+      if (await this.adapter.createFolderExclusive(folder)) await this.registry.setCreatedFolder(folder, true);
+    }
+    this.checkActive();
+  }
+
+  private async renamePlacement(from: string, to: string): Promise<void> {
+    await this.ensurePlacementParents(to, false);
+    this.receipts.record(from, to);
+    await this.adapter.rename(from, to);
   }
 
   async placementAvailable(path: string, rootId?: string): Promise<boolean> {
@@ -810,12 +836,14 @@ export class SyncEngine {
   }
 
   async restoreRoot(rootId: string): Promise<void> {
-    const runtime = this.held.get(rootId)?.runtime;
-    if (runtime === undefined) throw new Error('Root is not running');
+    const held = this.held.get(rootId);
+    if (held === undefined) throw new Error('Root is not running');
     // Move back of a parent top: its mounted roots received no deletes and restore their own local copies,
     // also when the parent's listing fails.
-    try { await runtime.restoreRoot(); }
-    finally {
+    try {
+      await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder');
+      await held.runtime.restoreRoot();
+    } finally {
       await this.restoreMountedDelete([...this.records.values()].flatMap((record) =>
         record.mount?.parentRootId === rootId ? [record.rootId] : []));
     }
@@ -850,7 +878,7 @@ export class SyncEngine {
       const record = this.records.get(rootId);
       try {
         // An empty mounted root has no entry whose restore would bring its folder back.
-        if (record?.kind === 'folder') await this.adapter.createFolder(record.path);
+        if (record) await this.ensurePlacementParents(record.path, record.kind === 'folder');
         await this.held.get(rootId)?.runtime.restoreDeletedRoot((error) => this.recordHostError(error));
       } catch (error: unknown) { this.recordHostError(error); }
     }
@@ -925,7 +953,13 @@ export class SyncEngine {
     }
     // A replay snapshot taken before this transaction no longer has current addresses.
     this.replayGeneration++;
-    await this.registry.rebasePaths(from, to, updated);
+    try { await this.registry.rebasePaths(from, to, updated); }
+    catch (error) {
+      // Publication may have failed on either side of a cross-database commit.
+      if (from) await this.registry.setCreatedFolder(from, false);
+      if (to) await this.registry.setCreatedFolder(to, false);
+      throw error;
+    }
     for (const record of await this.registry.roots()) {
       this.records.set(record.rootId, record);
       const held = this.held.get(record.rootId);
@@ -981,8 +1015,7 @@ export class SyncEngine {
     // current local placement instead of flattening or collecting unrelated files.
     if (record.kind === 'folder' && (record.path === '' || to === '')) return false;
     await this.withPlacementChange(record.path, async () => {
-      this.receipts.record(record.path, to);
-      await this.adapter.rename(record.path, to);
+      await this.renamePlacement(record.path, to);
       await this.updatePlacementNow(rootId, to);
     });
     return true;
@@ -1010,8 +1043,7 @@ export class SyncEngine {
       const parent = parentPath(record.path);
       const target = parent === '' ? root.name : `${parent}/${root.name}`;
       if (await this.placementAvailable(target, root.id)) {
-        this.receipts.record(record.path, target);
-        await this.adapter.rename(record.path, target);
+        await this.renamePlacement(record.path, target);
         path = target;
       }
     }
@@ -1022,6 +1054,7 @@ export class SyncEngine {
       kind: root.kind,
       role: root.role,
       ownerName: root.ownerName,
+      leadRootId: root.leadRootId,
     });
   }
 
@@ -1343,6 +1376,8 @@ export class SyncEngine {
     this.checkActive();
     // Removal/sign-out can retire a root while its identity request is pending.
     if (this.held.get(held.record.rootId) !== held) return;
+    await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder');
+    if (this.held.get(held.record.rootId) !== held) return;
     await held.runtime.start(binding, this.lifecycle.signal, held.record.restorePending);
     this.checkActive();
     await this.restorePendingRoot(held);
@@ -1350,8 +1385,7 @@ export class SyncEngine {
 
   private async restorePendingRoot(held: HeldRoot): Promise<void> {
     if (!held.record.restorePending) return;
-    const folder = held.record.kind === 'folder' ? held.record.path : parentPath(held.record.path);
-    if (folder !== '' && !await this.adapter.pathExists(folder)) await this.adapter.createFolder(folder);
+    await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder');
     let failure: Error | undefined;
     await held.runtime.restoreDeletedRoot((error) => {
       failure ??= error instanceof Error ? error : new Error('Root restore failed');
@@ -1523,13 +1557,12 @@ export class SyncEngine {
     this.emitStatus();
   }
 
-  private async deleteRootStorage(record: RootRecord): Promise<void> {
-    // Keep the root record available for retry if DB removal fails. Both writes
-    // use the registry's reservation writer; deleteRoot enforces LR for all callers.
-    await this.registry.reserveLocalPath(record.path);
+  private async deleteRootStorage(record: RootRecord, options?: { placementGone?: boolean }): Promise<void> {
+    // Preserve both retry metadata and retained bytes if DB removal fails.
+    if (options?.placementGone !== true) await this.registry.reserveLocalPath(record.path);
     this.onStoreReleased(record.storeName);
     await this.deleteStore?.(record.storeName);
-    await this.registry.deleteRoot(record.rootId);
+    await this.registry.deleteRoot(record.rootId, options);
     this.records.delete(record.rootId);
     await this.refreshIndex();
   }
@@ -1645,6 +1678,10 @@ export class SyncEngine {
     this.checkActive();
     if (this.offVault !== null) return;
     this.offVault = this.adapter.onChange((change) => {
+      if (change.kind === 'folder' && change.type === 'delete' &&
+        nameKey(change.path.split('/')[0]!) !== '.trash' && change.path.split('/').every((part) => validateName(part) === null)) {
+        void this.registry.setCreatedFolder(change.path, false).catch((error: unknown) => this.recordHostError(error));
+      }
       if (this.consumePluginDelete(change)) return;
       this.arrivals.set(change, ++this.arrivalSequence);
       this.pendingChanges.push(change);

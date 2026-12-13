@@ -25,7 +25,7 @@ export type MemoryVaultCall =
   | { method: 'stat'; path: string }
   | { method: 'onChange' };
 
-type StoredEntry = LocalEntry & { text?: string; binary?: Uint8Array };
+type StoredEntry = LocalEntry & { text?: string; binary?: Uint8Array; ctime?: number };
 
 const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
 
@@ -35,6 +35,8 @@ export class MemoryVault implements RawVaultAdapter {
   private readonly hiddenEntries = new Map<string, StoredEntry>();
   private readonly listeners = new Set<(change: LocalChange) => void>();
   private nextMtime = 1;
+  private nextCtime = 1;
+  private readonly created = new WeakSet<StoredEntry>();
   private readonly revisions = new Map<string, number>();
 
   fileRevision(path: string): number { return this.revisions.get(path) ?? 0; }
@@ -224,14 +226,19 @@ export class MemoryVault implements RawVaultAdapter {
     const existing = this.entries.get(path);
     if (existing?.kind === 'file') throw new Error(`Expected a folder at vault path: ${path}`);
     this.addParents(`${path}/child`);
-    this.entries.set(path, { path, kind: 'folder', mtime: 0, size: 0 });
+  }
+
+  async folderCreatedAt(path: string, claim = false): Promise<number | null> {
+    const folder = this.entries.get(path);
+    if (!folder || (claim && !this.created.delete(folder))) return null;
+    return folder.ctime ?? null;
   }
 
   async createFolderExclusive(path: string): Promise<boolean> {
     this.calls.push({ method: 'createFolder', path });
     if (this.entries.has(path) || this.hiddenEntries.has(path)) return false;
     this.addParents(`${path}/child`);
-    this.entries.set(path, { path, kind: 'folder', mtime: 0, size: 0 });
+    this.created.add(this.entries.get(path)!);
     this.emit({ type: 'create', path, kind: 'folder' });
     return true;
   }
@@ -313,7 +320,8 @@ export class MemoryVault implements RawVaultAdapter {
       }
       if (existing === undefined) {
         if (!hidden) this.hiddenEntries.delete(parent);
-        (hidden ? this.hiddenEntries : this.entries).set(parent, { path: parent, kind: 'folder', mtime: 0, size: 0 });
+        (hidden ? this.hiddenEntries : this.entries).set(parent,
+          { path: parent, kind: 'folder', mtime: 0, size: 0, ctime: this.nextCtime++ });
       }
     }
   }

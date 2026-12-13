@@ -15,6 +15,7 @@ function checkedSegments(path: string): string[] {
 export class ObsidianVaultAdapter implements RawVaultAdapter {
   private readonly revisions = new Map<string, number>();
   private readonly writing = new Map<string, number>();
+  private readonly created = new WeakSet<TFolder>();
   private readonly removals = new WeakMap<TAbstractFile, { path: string; done: Promise<void> }>();
   private readonly deleteReceipts = new WeakMap<TAbstractFile, { path: string; late: boolean }>();
 
@@ -249,6 +250,16 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     }
   }
 
+  async folderCreatedAt(path: string, claim = false): Promise<number | null> {
+    checkedSegments(path);
+    const vault = this.app.vault;
+    const folder = vault.getAbstractFileByPath(path);
+    if (!(folder instanceof TFolder) || folder.path !== path || (claim && !this.created.delete(folder))) return null;
+    const stat = await vault.adapter.stat(path);
+    return stat?.type === 'folder' && Number.isFinite(stat.ctime) && stat.ctime > 0 &&
+      folder === vault.getAbstractFileByPath(path) && folder.path === path ? stat.ctime : null;
+  }
+
   async createFolderExclusive(path: string): Promise<boolean> {
     const parts = checkedSegments(path);
     if (this.app.vault.getAbstractFileByPath(path) !== null || await this.app.vault.adapter.exists(path)) return false;
@@ -257,7 +268,7 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     if (parent !== '') await this.createFolder(parent);
     const target = parent === '' ? name : `${parent}/${name}`;
     try {
-      await this.app.vault.createFolder(target);
+      this.created.add(await this.app.vault.createFolder(target));
       return true;
     } catch (error) {
       if (this.app.vault.getAbstractFileByPath(target) !== null || await this.app.vault.adapter.exists(target)) {

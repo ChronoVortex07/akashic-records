@@ -33,8 +33,19 @@ describe('AccountSync', () => {
     fixture.engine.placementAvailable.mockResolvedValue(true);
     await fixture.sync.catchUp();
     expect(fixture.engine.startRoot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      rootId: FIRST, path: 'Shared with me/Alex · Plan/img.png',
+      rootId: FIRST, path: 'Shared with me/Alex · Plan/img.png', leadRootId: LEAD,
     }));
+  });
+
+  it('refreshes the lead on a held standalone companion even when its parent is not held', async () => {
+    const image = { ...root('Image.png', FIRST, 'viewer'), kind: 'file' as const, leadRootId: SECOND,
+      parent: { rootId: '4'.repeat(32), mountNodeId: '5'.repeat(32) } };
+    const f = setup([record({ ...image, leadRootId: null }, 'Image.png')], [
+      { seq: 1, kind: 'root.added', rootId: FIRST, root: image, placement: null },
+    ]);
+    await f.sync.catchUp();
+    expect(f.engine.updateRootFromAccount).toHaveBeenCalledExactlyOnceWith(image);
+    expect(f.engine.mountRoot).not.toHaveBeenCalled();
   });
 
   it('keeps the basename when an inherited recipient holds the lead as a mounted note', async () => {
@@ -326,6 +337,12 @@ function setup(
   let accountListener: ((seq: number) => void) | null = null;
   let accountError: string | null = null;
   const registry: Registry = {
+    pendingCleanups: vi.fn(async () => []),
+    putCleanup: vi.fn(async () => undefined),
+    completeCleanup: vi.fn(async () => undefined),
+    claimCleanupNotice: vi.fn(async () => false),
+    createdFolders: vi.fn(async () => []),
+    setCreatedFolder: vi.fn(async () => undefined),
     pendingAdoptions: vi.fn(async () => []),
     beginAdoption: vi.fn(async () => undefined),
     markAdoptionCopied: vi.fn(async () => undefined),
@@ -430,6 +447,7 @@ function record(info: RootInfo, path: string, state: RootRecord['state'] = 'acti
     kind: info.kind,
     role: info.role,
     ownerName: info.ownerName,
+    leadRootId: info.leadRootId,
     storeName: `akashic-records-sync:test:${info.id}`,
     path,
     state,

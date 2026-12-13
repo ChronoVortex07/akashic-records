@@ -1,7 +1,7 @@
 import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-shared';
 
 import { pathKey } from './paths';
-import type { LocalChange } from './adapter';
+import type { LocalChange, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
 import { openLocalStore, type Binding, type LocalStore, type SubtreeIdentity } from './store';
 
@@ -18,6 +18,8 @@ const LOCAL_PATHS = 'localPaths';
 const INCLUDE_PATHS = 'includePaths';
 const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
 const ADOPTIONS = 'adoptions';
+const CLEANUPS = 'cleanups';
+const CREATED_FOLDERS = 'createdFolders';
 const REGISTRY_PREFIX = 'akashic-records-vault:';
 const LEGACY_STORE_PREFIX = 'akashic-records-sync:';
 const BACKUP_FOLDER = 'Akashic Records backups';
@@ -43,6 +45,7 @@ export interface RootRecord {
   kind: RootKind;
   role: RootRole;
   ownerName: string;
+  leadRootId?: string | null;
   storeName: string;
   path: string;
   state: RootState;
@@ -53,6 +56,21 @@ export interface RootRecord {
   restorePending?: true;
   pendingPlacement?: PendingPlacement;
 }
+
+export type CleanupReason = 'removed' | 'left' | 'stop' | 'remote-delete' | 'owner-trash';
+export interface SurvivorMove { rootId: string; from: string; to: string }
+export interface CleanupIntent {
+  id: string;
+  reason: CleanupReason;
+  leadRootId: string;
+  roots: RootRecord[];
+  count: number;
+  moves: SurvivorMove[];
+  cleared: string[];
+  noticeClaimed: boolean;
+}
+
+interface CreatedFolder { path: string; ctime: number | null }
 
 export interface PendingPlacement {
   intentId: string;
@@ -91,6 +109,14 @@ export function accountScopeKey(scope: AccountScope): string {
 }
 
 export interface Registry {
+  pendingCleanups(): Promise<CleanupIntent[]>;
+  putCleanup(intent: CleanupIntent): Promise<void>;
+  completeCleanup(id: string): Promise<void>;
+  claimCleanupNotice(id: string): Promise<boolean>;
+  /** The host supplies the physical creation time for every ownership check. */
+  folderCreatedAt?: RawVaultAdapter['folderCreatedAt'];
+  createdFolders(): Promise<string[]>;
+  setCreatedFolder(path: string, created: boolean): Promise<void>;
   pendingAdoptions(): Promise<Adoption[]>;
   beginAdoption(adoption: Adoption): Promise<void>;
   markAdoptionCopied(rootId: string): Promise<void>;
@@ -102,7 +128,7 @@ export interface Registry {
   close(): void;
   roots(): Promise<RootRecord[]>;
   putRoot(record: RootRecord): Promise<void>;
-  deleteRoot(rootId: string): Promise<void>;
+  deleteRoot(rootId: string, options?: { placementGone?: boolean }): Promise<void>;
   localItems(rootId: string): Promise<string[]>;
   prepareLocalItem(rootId: string, rel: string): Promise<void>;
   addLocalItem(rootId: string, rel: string): Promise<void>;
@@ -166,6 +192,7 @@ interface MigrationRegistry extends Registry {
 
 class IndexedDbRegistry implements Registry {
   private boundaryTail: Promise<unknown> = Promise.resolve();
+  folderCreatedAt?: Registry['folderCreatedAt'];
 
   constructor(
     private readonly database: IDBDatabase,
@@ -177,6 +204,53 @@ class IndexedDbRegistry implements Registry {
     const result = this.boundaryTail.then(task);
     this.boundaryTail = result.catch(() => undefined);
     return result;
+  }
+
+  async pendingCleanups(): Promise<CleanupIntent[]> {
+    return cleanupRecords(await this.readMeta(CLEANUPS));
+  }
+
+  async putCleanup(intent: CleanupIntent): Promise<void> {
+    cleanupRecords([intent]);
+    await this.changeCleanup(intent.id, (previous) => {
+      // A late progress write must never make a claimed notice available again.
+      return previous?.noticeClaimed ? { ...intent, noticeClaimed: true } : intent;
+    });
+  }
+
+  async completeCleanup(id: string): Promise<void> {
+    await this.changeCleanup(id, (intent) => {
+      if (intent && (intent.reason === 'removed' || intent.reason === 'left') && !intent.noticeClaimed) {
+        throw new Error('Cleanup notice decision pending');
+      }
+      return undefined;
+    });
+  }
+
+  async claimCleanupNotice(id: string): Promise<boolean> {
+    let claimed = false;
+    await this.changeCleanup(id, (intent) => {
+      if (!intent || intent.noticeClaimed) return intent;
+      claimed = true;
+      return { ...intent, noticeClaimed: true };
+    });
+    return claimed;
+  }
+
+  private async changeCleanup(id: string, change: (intent?: CleanupIntent) => CleanupIntent | undefined): Promise<void> {
+    assertRootId(id);
+    const transaction = this.database.transaction(META, 'readwrite');
+    const meta = transaction.objectStore(META);
+    const current = await requestResult(meta.get(CLEANUPS)) as MetaRecord | undefined;
+    const rows = cleanupRecords(current?.value);
+    const index = rows.findIndex((row) => row.id === id);
+    const next = change(rows[index]);
+    if (next !== rows[index]) {
+      if (next === undefined) rows.splice(index, 1);
+      else rows[index < 0 ? rows.length : index] = next;
+      meta.put({ key: CLEANUPS, value: rows });
+    }
+    await transactionDone(transaction);
   }
 
   async pendingAdoptions(): Promise<Adoption[]> {
@@ -248,13 +322,13 @@ class IndexedDbRegistry implements Registry {
     await transactionDone(transaction);
   }
 
-  deleteRoot(rootId: string): Promise<void> {
-    return this.queueBoundary(() => this.deleteRootNow(rootId));
+  deleteRoot(rootId: string, options?: { placementGone?: boolean }): Promise<void> {
+    return this.queueBoundary(() => this.deleteRootNow(rootId, options?.placementGone === true));
   }
 
-  private async deleteRootNow(rootId: string): Promise<void> {
+  private async deleteRootNow(rootId: string, placementGone: boolean): Promise<void> {
     assertRootId(rootId);
-    if (this.vaultDatabase !== this.database) {
+    if (!placementGone && this.vaultDatabase !== this.database) {
       const record = (await this.roots()).find((root) => root.rootId === rootId);
       if (record !== undefined) await this.reserveLocalPath(record.path);
     }
@@ -263,7 +337,9 @@ class IndexedDbRegistry implements Registry {
     if (record !== undefined) {
       if (!isRootRecord(record)) throw new Error('Invalid root registry record');
       // A scoped boundary is removed only after the vault reservation commits.
-      if (this.vaultDatabase === this.database) await reserveLocalPathIn(transaction.objectStore(META), record.path);
+      if (!placementGone && this.vaultDatabase === this.database) {
+        await reserveLocalPathIn(transaction.objectStore(META), record.path);
+      }
     }
     transaction.objectStore(ROOTS).delete(rootId);
     deleteByRoot(transaction.objectStore(LOCAL_ITEMS), rootId);
@@ -460,6 +536,41 @@ class IndexedDbRegistry implements Registry {
     await transactionDone(transaction);
   }
 
+  createdFolders(): Promise<string[]> {
+    return this.queueBoundary(async () => {
+      const rows = folderRecords(await this.readMeta(CREATED_FOLDERS, this.vaultDatabase));
+      const read = this.folderCreatedAt;
+      if (!read) return rows.map(({ path }) => path);
+      // Paths and loaded TFolder identities do not establish continuity across restarts.
+      // Do physical checks outside IDB, then invalidate only the observations we read.
+      const stale = new Map<string, number | null>();
+      for (const { path, ctime } of rows) {
+        if (ctime === null || await read(path) !== ctime) stale.set(path, ctime);
+      }
+      if (stale.size) await this.changeFolders((current) => current.filter(({ path, ctime }) => stale.get(path) !== ctime));
+      return rows.filter(({ path }) => !stale.has(path)).map(({ path }) => path);
+    });
+  }
+
+  setCreatedFolder(path: string, created: boolean): Promise<void> {
+    return this.queueBoundary(async () => {
+      assertPlacementPath(path);
+      const ctime = created && this.folderCreatedAt ? await this.folderCreatedAt(path, true) : null;
+      await this.changeFolders((rows) => {
+        if (!created) return rows.filter((row) => relativePath(row.path, path) === null);
+        const next = rows.filter((row) => pathKey(row.path) !== pathKey(path));
+        if (ctime !== null || !this.folderCreatedAt) next.push({ path, ctime });
+        return next;
+      });
+    });
+  }
+
+  private async changeFolders(change: (rows: CreatedFolder[]) => CreatedFolder[]): Promise<void> {
+    const transaction = this.vaultDatabase.transaction(META, 'readwrite');
+    await changeFoldersIn(transaction.objectStore(META), change);
+    await transactionDone(transaction);
+  }
+
   async reserveLocalPath(path: string): Promise<void> {
     assertLocalPath(path);
     const transaction = this.vaultDatabase.transaction(META, 'readwrite');
@@ -483,6 +594,12 @@ class IndexedDbRegistry implements Registry {
     assertLocalPath(from);
     assertLocalPath(to);
     if (updated !== undefined && !isRootRecord(updated)) throw new Error('Invalid root registry record');
+    // Never stage ownership at both ends. Only the final vault commit can move it.
+    const moveFolders = (rows: CreatedFolder[]) => rows.flatMap((row) => {
+      if (relativePath(row.path, from) === null) return relativePath(row.path, to) === null ? [row] : [];
+      if (!from || !to || updated?.restorePending || !(row.path === from || row.path.startsWith(`${from}/`))) return [];
+      return [{ ...row, path: to + row.path.slice(from.length) }];
+    });
     if (this.vaultDatabase !== this.database) {
       // Cross-database commits cannot be atomic. Reserve destinations first and
       // retain sources until the scoped placement transaction has committed.
@@ -546,6 +663,7 @@ class IndexedDbRegistry implements Registry {
       ...(change.type === 'rename' ? { oldPath: rebasePath(change.oldPath, from, to) } : {}),
     } })) });
     if (this.vaultDatabase === this.database) {
+      await changeFoldersIn(meta, moveFolders);
       meta.put({ key: LOCAL_PATHS, value: [...new Set(paths)] });
       const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
       meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map((path) => rebasePath(path, from, to)))] });
@@ -554,6 +672,7 @@ class IndexedDbRegistry implements Registry {
     if (this.vaultDatabase !== this.database) {
       const finish = this.vaultDatabase.transaction(META, 'readwrite');
       const meta = finish.objectStore(META);
+      await changeFoldersIn(meta, moveFolders);
       const stored = await requestResult(meta.get(LOCAL_PATHS)) as MetaRecord | undefined;
       meta.put({ key: LOCAL_PATHS, value: [...new Set(localPathsValue(stored?.value).map((path) => rebasePath(path, from, to)))] });
       const includes = localPathsValue((await requestResult(meta.get(INCLUDE_PATHS)) as MetaRecord | undefined)?.value);
@@ -879,6 +998,29 @@ function assertLocalPath(path: string): void {
   }
 }
 
+function assertPlacementPath(path: string, allowTop = false): void {
+  if (typeof path !== 'string' || (!path && !allowTop) || nameKey(path.split('/')[0]!) === '.trash') {
+    throw new Error('Invalid placement path');
+  }
+  assertLocalPath(path);
+}
+
+function folderRecords(value: unknown): CreatedFolder[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((row): row is CreatedFolder => isObject(row) &&
+    typeof row.path === 'string' && (row.ctime === null || typeof row.ctime === 'number' &&
+      Number.isFinite(row.ctime) && row.ctime > 0))) throw new Error('Invalid created folders');
+  for (const { path } of value) assertPlacementPath(path);
+  return value;
+}
+
+async function changeFoldersIn(store: IDBObjectStore, change: (rows: CreatedFolder[]) => CreatedFolder[]): Promise<void> {
+  const previous = await requestResult(store.get(CREATED_FOLDERS)) as MetaRecord | undefined;
+  const current = folderRecords(previous?.value);
+  const next = change(current);
+  if (current.length || next.length) store.put({ key: CREATED_FOLDERS, value: next });
+}
+
 async function reserveLocalPathIn(store: IDBObjectStore, path: string, key = LOCAL_PATHS): Promise<void> {
   assertLocalPath(path);
   const current = await requestResult(store.get(key)) as MetaRecord | undefined;
@@ -948,6 +1090,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function isRootRecord(value: unknown): value is RootRecord {
   return isObject(value) && isId(value.rootId) && typeof value.name === 'string' &&
+    (value.leadRootId == null || isId(value.leadRootId)) &&
     (value.kind === 'folder' || value.kind === 'file') &&
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer') &&
     typeof value.ownerName === 'string' && typeof value.storeName === 'string' && typeof value.path === 'string' &&
@@ -956,6 +1099,44 @@ function isRootRecord(value: unknown): value is RootRecord {
     (value.adoptionNeeded === undefined || value.adoptionNeeded === true) &&
     (value.restorePending === undefined || value.restorePending === true) &&
     (value.pendingPlacement === undefined || isPendingPlacement(value.pendingPlacement));
+}
+
+function cleanupRecords(value: unknown): CleanupIntent[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((row): row is CleanupIntent => {
+    if (!isObject(row) || !isId(row.id) || !isId(row.leadRootId) || !isCursor(row.count) ||
+      !['removed', 'left', 'stop', 'remote-delete', 'owner-trash'].includes(row.reason as string) ||
+      typeof row.noticeClaimed !== 'boolean' || !Array.isArray(row.roots) || !row.roots.length ||
+      !row.roots.every(isRootRecord) || !Array.isArray(row.moves) || !Array.isArray(row.cleared)) return false;
+    const roots = row.roots;
+    const ids = new Set(roots.map((root) => root.rootId));
+    if (ids.size !== roots.length || new Set(roots.map((root) => pathKey(root.path))).size !== roots.length ||
+      new Set(row.cleared).size !== row.cleared.length ||
+      !row.cleared.every((id: unknown) => isId(id) && ids.has(id))) return false;
+    for (const root of roots) {
+      assertPlacementPath(root.path, root.kind === 'folder');
+      if (root.pendingPlacement) assertPlacementPath(root.pendingPlacement.path, root.kind === 'folder');
+    }
+    const sources = new Set<string>();
+    const destinations = new Set<string>();
+    return row.moves.every((move) => {
+      if (!isObject(move) || !isId(move.rootId) || ids.has(move.rootId) ||
+        typeof move.from !== 'string' || typeof move.to !== 'string') return false;
+      const { rootId, from, to } = move;
+      assertPlacementPath(from);
+      assertPlacementPath(to);
+      if (sources.has(pathKey(from)) || destinations.has(pathKey(to)) ||
+        relativePath(to, from) !== null || relativePath(from, to) !== null ||
+        !roots.some((root) => root.kind === 'folder' && !!relativePath(from, root.path)) ||
+        roots.some((root) => pathKey(root.path) === pathKey(from) ||
+          relativePath(to, root.path) !== null || relativePath(root.path, to) !== null)) return false;
+      ids.add(rootId);
+      sources.add(pathKey(from));
+      destinations.add(pathKey(to));
+      return true;
+    });
+  })) throw new Error('Invalid cleanup journal');
+  return value;
 }
 
 function adoptionRecords(value: unknown): Adoption[] {

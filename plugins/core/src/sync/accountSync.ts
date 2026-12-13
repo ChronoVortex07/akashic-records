@@ -157,8 +157,8 @@ export class AccountSync {
       const pending = this.coordinator.wait(event.rootId);
       if (pending !== null && await pending === 'cancelled') return;
       this.checkpoint(generation);
-      if (event.root.parent !== null) {
-        if (this.engine.rootRecord(event.root.parent.rootId) !== null) await this.engine.mountRoot(event.root);
+      if (event.root.parent !== null && this.engine.rootRecord(event.root.parent.rootId) !== null) {
+        await this.engine.mountRoot(event.root);
         return;
       }
       const held = this.engine.rootRecord(event.rootId);
@@ -167,7 +167,7 @@ export class AccountSync {
         this.checkpoint(generation);
         return;
       }
-      if (!await this.registry.autoAdd() || await this.registry.stopped(event.rootId)) return;
+      if (event.root.parent !== null || !await this.registry.autoAdd() || await this.registry.stopped(event.rootId)) return;
       this.checkpoint(generation);
       await this.add(event.root, event.placement, generation);
       this.checkpoint(generation);

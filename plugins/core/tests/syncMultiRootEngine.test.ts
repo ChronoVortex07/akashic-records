@@ -67,6 +67,166 @@ afterEach(async () => {
 });
 
 describe('SyncEngine multi-root core', () => {
+  it.each([false, true])('only verified removal drops a placement reservation through the host (scoped=%s)', async (scoped) => {
+    const idb = new IDBFactory();
+    const scope = scoped ? { serviceUrl: SERVICE_URL, userId: USER_ID } : undefined;
+    const registry = await openRegistry('cleanup-host', idb, scope);
+    registries.push(registry);
+    const vault = new MemoryVault();
+    const f = engineFixture({ idb, registry, vault, api: apiFixture(new Map()),
+      deleteStore: (name) => deleteDatabase(idb, name) });
+    const record: RootRecord = { rootId: ROOT_A, path: 'Shared', name: 'Shared', ownerName: 'Owner',
+      role: 'viewer', kind: 'folder', state: 'leaving', storeName: 'shared-store' };
+    await registry.putRoot(record);
+    await registry.putRoot({ ...record, rootId: ROOT_B, path: 'Retained', storeName: 'retained-store' });
+    await f.engine.startAll();
+    await vault.createFolder(record.path);
+    await vault.removePermanent(record.path, 'folder');
+    expect(await vault.pathExists(record.path)).toBe(false);
+    // The cleanup executor supplies this proof only after verifying physical absence.
+    await f.engine['deleteRootStorage'](record, { placementGone: true });
+    await f.engine.stopRoot(ROOT_B, 'stop');
+    expect(await registry.roots()).toEqual([]);
+    expect(await registry.localPaths()).toEqual(['Retained']);
+    const other = await openRegistry('cleanup-host', idb, { serviceUrl: SERVICE_URL, userId: ROOT_OTHER });
+    expect(await other.localPaths()).toEqual(['Retained']);
+    other.close();
+  });
+
+  it('two auto-placed files share one durable, exclusively created group folder', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.vault.createFolder('Shared with me');
+    const folder = 'Shared with me/Owner · Plan';
+    const lead: RootInfo = { id: ROOT_OTHER, name: 'Plan.md', kind: 'file', role: 'editor', ownerName: 'Owner',
+      parent: null, leadRootId: null };
+    const image = { ...lead, id: ROOT_W, name: 'Map.png', leadRootId: lead.id };
+    f.api.listRoots = async () => [...f.visibleRoots, lead, image];
+    const account = new AccountSync(f.engine, f.registry, {
+      getAccountFeed: async (after) => ({ reset: false, cursor: 2, events: after ? [] : [
+        { seq: 1, kind: 'root.added', rootId: lead.id, root: lead, placement: `${folder}/Plan.md` },
+        { seq: 2, kind: 'root.added', rootId: image.id, root: image, placement: null },
+      ] }),
+      listRoots: async () => [], listPlacements: async () => [],
+    }, { onAccount: () => () => undefined }, new RootActionCoordinator(), f.clock);
+    const create = vi.spyOn(f.vault, 'createFolderExclusive');
+    await account.catchUp();
+    expect(f.engine.rootRecord(image.id)).toMatchObject({ path: `${folder}/Map.png`, leadRootId: lead.id });
+    expect(create).toHaveBeenCalledExactlyOnceWith(folder);
+    expect(await f.registry.createdFolders()).toEqual([folder]);
+    await f.engine.stop();
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    expect(next.engine.rootRecord(image.id)?.leadRootId).toBe(lead.id);
+    expect(await f.registry.createdFolders()).toEqual([folder]);
+    await next.engine.updateRootFromAccount({ ...image, leadRootId: null });
+    expect((await f.registry.roots()).find((root) => root.rootId === image.id)?.leadRootId).toBeNull();
+  });
+
+  it('never claims a pre-existing Shared with me, group folder or create race winner', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    const group = 'Shared with me/Owner · Plan';
+    await f.vault.createFolder(group);
+    const track = vi.spyOn(f.registry, 'setCreatedFolder');
+    await f.engine.ensurePlacementParents(`${group}/Note.md`, false);
+    expect(track).not.toHaveBeenCalled();
+    expect(await f.registry.createdFolders()).toEqual([]);
+    vi.spyOn(f.vault, 'createFolderExclusive').mockImplementationOnce(async (path) => {
+      await f.vault.createFolder(path);
+      return false;
+    });
+    await f.engine.ensurePlacementParents('Shared with me/Raced/Image.png', false);
+    expect(await f.registry.createdFolders()).toEqual([]);
+    expect(track).not.toHaveBeenCalled();
+  });
+
+  it('does not claim a replacement arriving between exclusive creation and the ownership write', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    const create = f.vault.createFolderExclusive.bind(f.vault);
+    vi.spyOn(f.vault, 'createFolderExclusive').mockImplementationOnce(async (path) => {
+      const created = await create(path);
+      await f.vault.trash(path);
+      f.vault.emit({ type: 'delete', path, kind: 'folder' });
+      await f.vault.createFolder(path);
+      f.vault.emit({ type: 'create', path, kind: 'folder' });
+      return created;
+    });
+    await f.engine.ensurePlacementParents('Shared with me/Note.md', false);
+    expect(await f.registry.createdFolders()).toEqual([]);
+    expect(await f.vault.pathExists('Shared with me')).toBe(true);
+  });
+
+  it('plugin-made parents follow moves and disappear on user replacement', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.engine.ensurePlacementParents('A/Group/Note.md', false);
+    await f.engine.moveRootLocally(ROOT_A, 'New/Place/A');
+    expect((await f.registry.createdFolders()).sort()).toEqual(['New', 'New/Place', 'New/Place/A/Group']);
+    await f.vault.trash('New/Place/A/Group');
+    f.vault.emit({ type: 'delete', path: 'New/Place/A/Group', kind: 'folder' });
+    await f.vault.createFolder('New/Place/A/Group');
+    f.vault.emit({ type: 'create', path: 'New/Place/A/Group', kind: 'folder' });
+    f.clock.advance(250);
+    await vi.waitFor(async () => expect(await f.registry.createdFolders()).toEqual(['New', 'New/Place']));
+  });
+
+  it('rejects an offline replacement at the same path while retaining an unchanged parent after restart', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry('replace', idb);
+    const f = engineFixture({ idb, registry, vault: new MemoryVault(), api: apiFixture(new Map()) });
+    await f.engine.startAll();
+    await f.engine.ensurePlacementParents('Shared with me/Group/Note.md', false);
+    await f.engine.stop();
+    removeCleanupEngine(f.engine);
+    registry.close();
+    await f.vault.trash('Shared with me/Group');
+    await f.vault.createFolder('Shared with me/Group');
+    const reopened = await openRegistry('replace', idb);
+    registries.push(reopened);
+    const next = engineFixture({ ...f, registry: reopened });
+    await next.engine.startAll();
+    expect(await reopened.createdFolders()).toEqual(['Shared with me']);
+    expect(await f.vault.pathExists('Shared with me/Group')).toBe(true);
+  });
+
+  it('fails closed when a recorded parent no longer has a usable creation time', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.engine.ensurePlacementParents('Shared with me/Note.md', false);
+    expect(await f.registry.createdFolders()).toEqual(['Shared with me']);
+    await f.engine.stop();
+    vi.spyOn(f.vault, 'folderCreatedAt').mockResolvedValue(null);
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    expect(await f.registry.createdFolders()).toEqual([]);
+  });
+
+  it('an interrupted move never transfers ownership to an ambiguous source or destination', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll();
+    await f.engine.ensurePlacementParents('A/Group', true);
+    vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('interrupted'));
+    await expect(f.engine.moveRootLocally(ROOT_A, 'Moved')).rejects.toThrow('interrupted');
+    await f.vault.createFolder('A/Group');
+    expect(await f.registry.createdFolders()).toEqual([]);
+  });
+
+  it('mount discovery and account refresh preserve the current lead through restart', async () => {
+    const f = await nestedFixture(true);
+    f.nested.leadRootId = ROOT_OTHER;
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.engine.rootRecord(ROOT_B)?.leadRootId).toBe(ROOT_OTHER);
+    f.nested.leadRootId = ROOT_W;
+    await f.engine.updateRootFromAccount(f.nested);
+    expect((await f.registry.roots()).find(({ rootId }) => rootId === ROOT_B)?.leadRootId).toBe(ROOT_W);
+    await f.engine.stop();
+    const next = engineFixture(f);
+    await next.engine.startAll(); await next.engine.rootsSettled();
+    expect(next.engine.rootRecord(ROOT_B)?.leadRootId).toBe(ROOT_W);
+  });
+
   it('fresh bind of a split root places the nested root at its mount', async () => {
     const f = await nestedFixture(false);
     f.nodes.set(ROOT_A, [f.mount]);
@@ -288,6 +448,7 @@ describe('SyncEngine multi-root core', () => {
     f.api.listRoots = async () => [{ ...f.nested, parent: null, role: 'viewer' }];
     await f.engine.stopRoot(ROOT_A, 'removed');
     expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ role: 'viewer', path: 'Shared with me/Owner · Shared' });
+    expect(await f.registry.createdFolders()).toEqual(['Shared with me']);
     expect(f.engine.runtime(ROOT_B)!.roleGate!.role()).toBe('viewer');
     expect(f.engine.isReadOnly('Shared with me/Owner · Shared/Note.md')).toBe(true);
   });
@@ -638,6 +799,7 @@ describe('SyncEngine multi-root core', () => {
     expect(next.engine.rootRecord(ROOT_B)).not.toHaveProperty('restorePending');
     expect((await f.registry.roots()).find(({ rootId }) => rootId === ROOT_B)).not.toHaveProperty('restorePending');
     expect(getTree).not.toHaveBeenCalled();
+    expect(await f.registry.createdFolders()).toEqual(['Shared with me', path]);
     expect(deleteOps(next)).toEqual([]);
   });
 

@@ -1,10 +1,13 @@
 import { IDBFactory } from 'fake-indexeddb';
+import { type App, Vault } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
+import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
 import {
   migrateLegacyBinding,
   accountScopeKey,
   openRegistry,
+  type CleanupIntent,
   type MigrationBackupWriter,
   type RootRecord,
 } from '../src/sync/registry';
@@ -149,6 +152,147 @@ async function putRawRoot(idb: IDBFactory, record: RootRecord): Promise<void> {
 }
 
 describe('sync registry', () => {
+  const scope = { serviceUrl: binding.serviceUrl, userId: binding.userId };
+  const intent: CleanupIntent = {
+    id: NOTE_ID, reason: 'removed', leadRootId: ROOT_ID,
+    roots: [{ ...root, role: 'viewer', ownerName: 'Alex', leadRootId: null }],
+    count: 2, moves: [{ rootId: FILE_ID, from: 'Projects/Note.md', to: 'Shared with me/Note.md' }],
+    cleared: [], noticeClaimed: false,
+  };
+
+  it('cleanup survives root deletion, store deletion and registry reopen', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb, scope);
+    await registry.putRoot(intent.roots[0]!);
+    const store = await openLocalStore(root.storeName, idb);
+    await store.setBinding(binding);
+    store.close();
+    await registry.putCleanup(intent);
+    await registry.deleteRoot(ROOT_ID, { placementGone: true });
+    await new Promise<void>((resolve, reject) => {
+      const request = idb.deleteDatabase(root.storeName);
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+    });
+    registry.close();
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: FILE_ID });
+    expect(await other.pendingCleanups()).toEqual([]);
+    other.close();
+    const reopened = await openRegistry(INSTALL_ID, idb, scope);
+    expect(await reopened.roots()).toEqual([]);
+    expect(await reopened.pendingCleanups()).toEqual([intent]);
+    expect(await reopened.localPaths()).not.toContain(root.path);
+    expect((await idb.databases()).filter(({ name }) => name?.startsWith('akashic-records-vault:'))
+      .every(({ version }) => version === 1)).toBe(true);
+    reopened.close();
+  });
+
+  it('a notice claim commits once across competing recoveries', async () => {
+    const idb = new IDBFactory();
+    const a = await openRegistry(INSTALL_ID, idb, scope);
+    const b = await openRegistry(INSTALL_ID, idb, scope);
+    await a.putCleanup(intent);
+    await expect(a.completeCleanup(intent.id)).rejects.toThrow('notice');
+    const claims = await Promise.all([a.claimCleanupNotice(intent.id), b.claimCleanupNotice(intent.id)]);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    await b.putCleanup({ ...intent, cleared: [ROOT_ID] }); // stale recovery cannot undo the claim
+    a.close(); b.close();
+    const reopened = await openRegistry(INSTALL_ID, idb, scope);
+    expect(await reopened.pendingCleanups()).toEqual([{ ...intent, cleared: [ROOT_ID], noticeClaimed: true }]);
+    expect(await reopened.claimCleanupNotice(intent.id)).toBe(false);
+    await reopened.completeCleanup(intent.id);
+    expect(await reopened.pendingCleanups()).toEqual([]);
+    expect(await reopened.claimCleanupNotice(intent.id)).toBe(false);
+    reopened.close();
+  });
+
+  it.each(['stop', 'remote-delete', 'owner-trash'] as const)('completes silent %s cleanup without a notice', async (reason) => {
+    const registry = await openRegistry(INSTALL_ID, new IDBFactory());
+    await registry.putCleanup({ ...intent, reason, cleared: [ROOT_ID] });
+    await registry.completeCleanup(intent.id);
+    expect(await registry.pendingCleanups()).toEqual([]);
+    registry.close();
+  });
+
+  it('rejects malformed journal entries, paths and inconsistent survivor moves', async () => {
+    const registry = await openRegistry(INSTALL_ID, new IDBFactory());
+    const move = intent.moves[0]!;
+    for (const invalid of [
+      { id: 'bad' }, { reason: 'trash' }, { leadRootId: '' }, { count: -1 }, { count: 0.1 },
+      { roots: [] }, { roots: [root, root] }, { roots: [{ ...root, path: 'a/../b' }] },
+      { roots: [{ ...root, leadRootId: 'bad' }] }, { cleared: [FILE_ID] }, { noticeClaimed: 0 },
+      ...[{ from: '' }, { from: 'Elsewhere' }, { to: '/bad' }, { to: move.from }, { to: 'Projects/Other' },
+        { rootId: ROOT_ID }, { rootId: 'bad' }].map((patch) => ({ moves: [{ ...move, ...patch }] })),
+      { moves: [move, move] }, { moves: [move, { ...move, rootId: NOTE_ID, to: 'Elsewhere.md' }] },
+      { moves: [move, { ...move, rootId: NOTE_ID, from: 'Projects/Other.md' }] },
+      { moves: [{ ...move, to: '.trash/Note.md' }] },
+    ]) await expect(registry.putCleanup({ ...intent, ...invalid } as CleanupIntent)).rejects.toThrow();
+    await expect(registry.putRoot({ ...root, leadRootId: 'bad' })).rejects.toThrow();
+    await expect(registry.claimCleanupNotice('')).rejects.toThrow();
+    await expect(registry.completeCleanup('bad')).rejects.toThrow();
+    await expect(registry.setCreatedFolder('', true)).rejects.toThrow();
+    await expect(registry.setCreatedFolder('a//b', true)).rejects.toThrow();
+    expect(await registry.pendingCleanups()).toEqual([]);
+    registry.close();
+  });
+
+  it.each([false, true])('only verified removal drops a placement reservation (scoped=%s)', async (scoped) => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb, scoped ? scope : undefined);
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: FILE_ID });
+    await registry.putRoot(root);
+    await registry.addLocalItem(ROOT_ID, 'Private');
+    await registry.beginInclude(ROOT_ID, 'Private');
+    await registry.deleteRoot(ROOT_ID, { placementGone: true });
+    expect(await other.localPaths()).toEqual(['Projects/Private']);
+    expect(await other.includePaths()).toEqual(['Projects/Private']);
+    await registry.putRoot(root);
+    await registry.deleteRoot(ROOT_ID);
+    expect(await other.localPaths()).toContain(root.path);
+    await registry.putRoot(root);
+    await registry.deleteRoot(ROOT_ID, { placementGone: true });
+    expect(await other.localPaths()).toContain(root.path);
+    registry.close(); other.close();
+  });
+
+  it.each([false, true])('serializes vault-wide folder ownership with boundary moves (scoped=%s)', async (scoped) => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb, scoped ? scope : undefined);
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: FILE_ID });
+    await Promise.all([
+      registry.setCreatedFolder('Old/Group', true),
+      registry.setCreatedFolder('Old/Group', true),
+      registry.setCreatedFolder('Older', true),
+      registry.rebasePaths('Old', 'New'),
+    ]);
+    expect(await other.createdFolders()).toEqual(['New/Group', 'Older']);
+    await other.setCreatedFolder('New/Group', false);
+    expect(await registry.createdFolders()).toEqual(['Older']);
+    registry.close(); other.close();
+  });
+
+  it('checks Obsidian folder identity during a claim and creation time across adapter restart', async () => {
+    const registry = await openRegistry(INSTALL_ID, new IDBFactory());
+    const vault = new Vault();
+    const adapter = new ObsidianVaultAdapter({ vault } as App);
+    registry.folderCreatedAt = adapter.folderCreatedAt.bind(adapter);
+    let ctime = 100;
+    Object.assign(vault.adapter, { stat: async () => ({ type: 'folder', ctime }) });
+    await adapter.createFolderExclusive('Original');
+    await adapter.createFolderExclusive('Raced');
+    await vault.delete(vault.getAbstractFileByPath('Raced')!);
+    await vault.createFolder('Raced');
+    await registry.setCreatedFolder('Original', true);
+    await registry.setCreatedFolder('Raced', true);
+    expect(await registry.createdFolders()).toEqual(['Original']);
+    const next = new ObsidianVaultAdapter({ vault } as App);
+    registry.folderCreatedAt = next.folderCreatedAt.bind(next);
+    expect(await registry.createdFolders()).toEqual(['Original']);
+    ctime++;
+    expect(await registry.createdFolders()).toEqual([]);
+    registry.close();
+  });
+
   it('persists a pending root restore across registry reopen and validates its marker', async () => {
     const idb = new IDBFactory();
     const registry = await openRegistry(INSTALL_ID, idb);
