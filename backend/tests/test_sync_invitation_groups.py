@@ -67,8 +67,15 @@ class InvitationGroupCase:
 
     def uncovered(self, lead_share_id: str) -> list[str]:
         with self.database.connect() as conn:
-            rows = self.shares._uncovered_companions(conn, lead_share_id)
-            return [row["vault_id"] for row in rows]
+            lead = conn.execute(
+                "SELECT * FROM vault_shares WHERE id = ? AND status = 'active'", (lead_share_id,),
+            ).fetchone()
+            if lead is None:
+                return []
+            return [
+                row["vault_id"] for row, role in self.shares._membership_changes(conn, lead)[1:]
+                if role is None
+            ]
 
 
 @pytest.fixture
@@ -285,7 +292,7 @@ def test_invite_skips_a_companion_already_held_at_the_lead_role(
         (IMAGE,),
     ) == [(existing_id, "manager")]
     assert case.rows("SELECT * FROM companions") == []
-    assert case.rows("SELECT * FROM companion_coverage") == [(lead_id, existing_id)]
+    assert case.rows("SELECT * FROM companion_coverage") == [(lead_id, existing_id, "editor")]
     assert case.uncovered(lead_id) == []
     assert case.rows("SELECT * FROM account_feed_events") == []
 
@@ -389,7 +396,7 @@ def test_a_group_member_used_as_a_lead_records_its_own_selection(invitation_grou
     assert case.coverage() == [
         (invitation.id, IMAGE), (image_share, ATTACHMENT),
     ]
-    assert case.uncovered(invitation.id) == [IMAGE]
+    assert case.uncovered(invitation.id) == [IMAGE, ATTACHMENT]
     assert case.uncovered(image_share) == [ATTACHMENT]
 
 
@@ -418,7 +425,7 @@ def test_colliding_member_keeps_its_own_companions_on_the_surviving_share(
 
     (companion_id,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (companion,))
     assert case.rows("SELECT * FROM companion_coverage ORDER BY 1, 2") == sorted([
-        (invitation.id, survivor), (survivor, companion_id),
+        (invitation.id, survivor, "editor"), (survivor, companion_id, "editor"),
     ])
     assert case.rows(
         """SELECT vault_id, role, grant_origin FROM vault_shares
@@ -456,7 +463,7 @@ def test_colliding_member_keeps_the_origin_of_overlapping_selections(
         edges.append((invitation.id, shared))
     assert sorted(case.coverage()) == sorted(edges)
     assert case.uncovered(invitation.id) == []
-    assert case.uncovered(survivor) == [ATTACHMENT]
+    assert case.uncovered(survivor) == ([ATTACHMENT] if shared_by_lead else [ATTACHMENT, shared])
     assert case.uncovered(attachment_id) == []
     case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
     assert case.uncovered(survivor) == ([] if shared_by_lead else [shared])
@@ -647,6 +654,115 @@ def test_an_ending_companion_cannot_keep_its_own_attachment_active(invitation_gr
     assert case.rows("SELECT count(*) FROM audit_events WHERE action = 'share.removed'") == [(3,)]
 
 
+def test_coverage_assertions_follow_the_production_cascade_through_a_cycle(invitation_group_case):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, invitation.id)
+    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+
+    predicted = case.uncovered(invitation.id)
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    ended = case.rows(
+        "SELECT vault_id FROM vault_shares WHERE status = 'removed' AND id <> ? ORDER BY vault_id",
+        (invitation.id,),
+    )
+    assert predicted == [root for root, in ended] == [IMAGE, ATTACHMENT]
+
+
+@pytest.mark.parametrize("operation", ["remove", "leave"])
+@pytest.mark.parametrize("manager_first", [True, False])
+@pytest.mark.parametrize("independent", [None, "editor", "manager"])
+def test_ending_a_higher_role_selection_recomputes_the_surviving_role(
+    invitation_group_case, operation, manager_first, independent,
+):
+    case = invitation_group_case
+    if independent:
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", independent)
+        direct, = case.shares.my_invitations(ANA)
+        case.shares.accept(ANA, SESSION, direct.id)
+    leads = [(LEAD, "manager"), (ATTACHMENT, "viewer")]
+    for root, role in (leads if manager_first else reversed(leads)):
+        case.shares.invite(OWNER, SESSION, root, "ana@example.com", role, [IMAGE])
+        invitation, = case.shares.my_invitations(ANA)
+        case.shares.accept(ANA, SESSION, invitation.id)
+    (image_share, before), = case.rows(
+        "SELECT id, role FROM vault_shares WHERE vault_id = ? AND status = 'active'", (IMAGE,),
+    )
+    assert before == "manager"
+    cursor = case.feed.page(ANA, 0).cursor
+    (kick,), = case.rows("SELECT coalesce(max(id), 0) FROM kick_outbox")
+    (audit,), = case.rows("SELECT max(seq) FROM audit_events")
+
+    if operation == "remove":
+        case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    else:
+        case.shares.leave(ANA, SESSION, LEAD)
+
+    expected = independent or "viewer"
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)} == {
+        ATTACHMENT: "viewer", IMAGE: expected,
+    }
+    changed = expected != "manager"
+    assert case.rows(
+        """SELECT action, json_extract(details_json, '$.old_role'), json_extract(details_json, '$.role')
+           FROM audit_events WHERE seq > ? AND target_id = ?""", (audit, image_share),
+    ) == ([("share.role_changed", "manager", expected)] if changed else [])
+    events = [e for e in case.feed.page(ANA, cursor).events if e.root_id == IMAGE]
+    assert [(e.kind, e.root.role) for e in events] == ([("root.updated", expected)] if changed else [])
+    assert case.rows(
+        "SELECT kind FROM kick_outbox WHERE id > ? AND target_id = ?", (kick, f"{ANA}:{IMAGE}"),
+    ) == ([("user_root",)] if changed else [])
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)} == (
+        {IMAGE: independent} if independent else {}
+    )
+
+
+@pytest.mark.parametrize("downgrade", [True, False])
+def test_surviving_selection_cannot_regain_a_role_it_never_had_or_lost(
+    invitation_group_case, downgrade,
+):
+    case = invitation_group_case
+    make_share(case.database, LEAD, ANA, "manager" if downgrade else "viewer")
+    case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    if downgrade:
+        case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    else:
+        # Raising the note later does not offer a higher role on its image.
+        case.shares.set_role(OWNER, SESSION, LEAD, ANA, "manager")
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)}[IMAGE] == "viewer"
+    make_share(case.database, ATTACHMENT, ANA, "manager")
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)}[IMAGE] == "manager"
+
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)}[IMAGE] == "viewer"
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roots.list_roots(ANA, 7) == []
+
+
+@pytest.mark.parametrize("operation", ["invite", "grant_companions"])
+def test_a_cycle_cannot_keep_a_departed_suppliers_manager_role(invitation_group_case, operation):
+    case = invitation_group_case
+    make_share(case.database, LEAD, ANA, "manager")
+    make_share(case.database, OUTER, ANA, "viewer")
+    for lead, member in ((LEAD, IMAGE), (IMAGE, ATTACHMENT), (ATTACHMENT, IMAGE), (OUTER, IMAGE)):
+        if operation == "invite":
+            case.shares.invite(OWNER, SESSION, lead, "ana@example.com", "viewer", [member])
+        else:
+            case.shares.grant_companions(OWNER, SESSION, lead, [member])
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)}[ATTACHMENT] == "manager"
+
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)} == {
+        OUTER: "viewer", LEAD: "viewer", IMAGE: "viewer", ATTACHMENT: "viewer",
+    }
+
+
 def test_projection_reaches_reciprocal_companions_from_their_only_support(invitation_group_case):
     case = invitation_group_case
     # The first placement link predates Ana's grant. Preferring it would
@@ -687,10 +803,12 @@ def test_reciprocal_companions_need_a_surviving_supplier(invitation_group_case, 
 
     case.shares.remove(OWNER, SESSION, LEAD, ANA)
 
+    updates = []
     if external_supplier:
         assert {r.id for r in case.roots.list_roots(ANA, 7)} == {second, IMAGE, ATTACHMENT}
+        updates = [("root.updated", IMAGE), ("root.updated", ATTACHMENT)]
         assert [(e.kind, e.root_id) for e in case.feed.page(ANA, cursor).events] == [
-            ("root.removed", LEAD),
+            ("root.removed", LEAD), *updates,
         ]
         assert case.rows("SELECT target_id FROM kick_outbox") == [(f"{ANA}:{LEAD}",)]
         case.shares.remove(OWNER, SESSION, second, ANA)
@@ -698,7 +816,7 @@ def test_reciprocal_companions_need_a_surviving_supplier(invitation_group_case, 
     assert case.roots.list_roots(ANA, 7) == []
     lost = [LEAD, IMAGE, ATTACHMENT] + ([second] if external_supplier else [])
     assert [(e.kind, e.root_id) for e in case.feed.page(ANA, cursor).events] == [
-        ("root.removed", root) for root in lost
+        ("root.removed", LEAD), *updates, *(("root.removed", root) for root in lost[1:]),
     ]
     assert case.rows("SELECT target_id FROM kick_outbox ORDER BY id") == [
         (f"{ANA}:{root}",) for root in lost
@@ -921,7 +1039,7 @@ def test_accepting_a_standalone_file_keeps_it_independent_when_the_note_is_remov
     case.shares.accept(ANA, SESSION, standalone.id)
 
     # The note still covers the file after the recipient accepts it independently.
-    assert case.rows("SELECT * FROM companion_coverage") == [(note.id, survivor)]
+    assert case.rows("SELECT * FROM companion_coverage") == [(note.id, survivor, "editor")]
     assert case.rows(
         """SELECT id, grant_origin, role FROM vault_shares
            WHERE vault_id = ? AND user_id = ? AND status = 'active'""", (IMAGE, ANA),
@@ -929,8 +1047,8 @@ def test_accepting_a_standalone_file_keeps_it_independent_when_the_note_is_remov
     assert case.uncovered(note.id) == []
     case.shares.remove(OWNER, SESSION, LEAD, ANA)
     assert case.rows(
-        "SELECT id, vault_id FROM vault_shares WHERE user_id = ? AND status = 'active'", (ANA,),
-    ) == [(survivor, IMAGE)]
+        "SELECT id, vault_id, role FROM vault_shares WHERE user_id = ? AND status = 'active'", (ANA,),
+    ) == [(survivor, IMAGE, "viewer")]
 
 
 def test_accepting_a_standalone_file_preserves_its_existing_companion(invitation_group_case):
@@ -1166,13 +1284,14 @@ def test_second_note_keeps_the_image_until_the_last_covering_grant_ends(
 
     case.shares.remove(OWNER, SESSION, first, ANA)
     assert case.rows("SELECT status FROM vault_shares WHERE id = ?", (image_share,)) == [("active",)]
-    assert image_changes() == (0, 0, [])
+    updates = ["root.updated"] if original_first else []
+    assert image_changes() == (0, 0, updates)
     roots = {root.id: root for root in case.roots.list_roots(ANA, 7)}
     assert roots[IMAGE].lead_root_id == last
 
     case.shares.remove(OWNER, SESSION, last, ANA)
     assert case.rows("SELECT status FROM vault_shares WHERE id = ?", (image_share,)) == [("removed",)]
-    assert image_changes() == (1, 1, ["root.removed"])
+    assert image_changes() == (1, 1, [*updates, "root.removed"])
     assert case.roots.list_roots(ANA, 7) == []
 
 
@@ -1377,6 +1496,72 @@ def test_withdrawing_the_lead_withdraws_the_group_and_allows_reinvite(
         (IMAGE, "withdrawn"),
         (ATTACHMENT, "active"),
     ]
+
+
+@pytest.mark.parametrize("operation", ["remove", "leave"])
+@pytest.mark.parametrize("other_path", [False, True])
+def test_withdrawing_an_intermediate_invitation_reconciles_its_dependents(
+    invitation_group_case, operation, other_path,
+):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    if other_path:
+        case.invite(with_roots=[ATTACHMENT])
+    (middle,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (IMAGE,))
+    case.shares.withdraw(OWNER, SESSION, IMAGE, middle)
+    invitation, = case.shares.my_invitations(ANA)
+    listed = [item.root_id for item in invitation.companions]
+    case.shares.accept(ANA, SESSION, invitation.id)
+    active = {r.id for r in case.roots.list_roots(ANA, 7)}
+
+    if operation == "remove":
+        case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    else:
+        case.shares.leave(ANA, SESSION, LEAD)
+
+    assert case.roots.list_roots(ANA, 7) == []
+    assert listed == ([ATTACHMENT] if other_path else [])
+    assert active == ({LEAD, ATTACHMENT} if other_path else {LEAD})
+    assert case.rows(
+        "SELECT count(*) FROM audit_events WHERE action = 'share.withdrawn'"
+    ) == [(1 if other_path else 2,)]
+
+
+def test_withdrawal_keeps_only_the_role_backed_by_an_active_outside_selection(invitation_group_case):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    make_share(case.database, OUTER, ANA, "viewer")
+    case.shares.invite(OWNER, SESSION, OUTER, "ana@example.com", "viewer", [ATTACHMENT])
+    (middle,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (IMAGE,))
+    case.shares.withdraw(OWNER, SESSION, IMAGE, middle)
+    invitation, = case.shares.my_invitations(ANA)
+    assert [item.root_id for item in invitation.companions] == [ATTACHMENT]
+    case.shares.accept(ANA, SESSION, invitation.id)
+    case.shares.leave(ANA, SESSION, LEAD)
+
+    assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)} == {
+        LEAD: "viewer", OUTER: "viewer", ATTACHMENT: "viewer",
+    }
+    case.shares.leave(ANA, SESSION, OUTER)
+    assert case.roots.list_roots(ANA, 7) == []
+
+
+def test_accept_excludes_an_already_disconnected_waiting_cycle(invitation_group_case):
+    case = invitation_group_case
+    case.invite(with_roots=[IMAGE])
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "editor", [IMAGE])
+    invitation, = case.shares.my_invitations(ANA)
+    # Simulate a group already missing the path through its intermediate member.
+    with case.database.connect() as conn:
+        conn.execute("DELETE FROM companion_coverage WHERE lead_share_id = ?", (invitation.id,))
+
+    case.shares.accept(ANA, SESSION, invitation.id)
+
+    assert [root.id for root in case.roots.list_roots(ANA, 7)] == [LEAD]
+    assert case.rows("SELECT count(*) FROM vault_shares WHERE status = 'withdrawn'") == [(2,)]
 
 
 def test_companion_must_share_the_owner(invitation_group_case):

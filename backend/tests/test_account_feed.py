@@ -13,8 +13,10 @@ from knowledge_api.sync.account_feed import AccountFeed, AccountFeedCoordinator
 from knowledge_api.sync.blobs import LocalBlobStore
 from knowledge_api.sync.feed_notify import FeedNotifier
 from knowledge_api.sync.maintenance import run_maintenance
+from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.shares import ShareService
+from knowledge_api.sync.tree import TreeService
 from tests.conftest import FakeClock, make_share
 from tests.test_accounts import insert_user
 from tests.test_api_sync import FakeSyncClient
@@ -323,6 +325,63 @@ def test_remove_and_leave_emit_root_removed_only_for_the_affected_user(
     )
 
 
+@pytest.mark.parametrize("selection", ["grant", "invite", "accept"])
+def test_incremental_feed_reparents_reciprocal_companions_without_kicking_them(
+    account_case: AccountCase, selection: str,
+) -> None:
+    case = account_case
+    x, y = "23" * 16, "24" * 16
+    for root in (TOP_LEVEL_ID, x, y):
+        case.roots.create_root(OWNER_ID, SESSION_ID, root_id=root, name=f"{root}.md", kind="file")
+    tree = TreeService(case.database, AuditLog(case.database, case.clock), case.clock, case.notifier)
+    node = "25" * 16
+    result, = tree.apply_ops(OWNER_ID, SESSION_ID, x, [
+        TreeOp(node, "create", node, name=f"{x}.md", kind="note"),
+    ])
+    assert result.status == "ok"
+    make_share(case.database, ROOT_ID, MEMBER_ID, "editor")
+    for lead, target in ((ROOT_ID, x), (x, y), (y, x)):
+        case.shares.grant_companions(OWNER_ID, SESSION_ID, lead, [target])
+    cursor = case.feed.page(MEMBER_ID, 0).cursor
+    cached = {r.id: r.lead_root_id for r in case.roots.list_roots(MEMBER_ID, 7)}
+    assert cached == {ROOT_ID: None, x: ROOT_ID, y: x}
+
+    def consume():
+        nonlocal cursor
+        page = case.feed.page(MEMBER_ID, cursor)
+        cursor = page.cursor
+        for event in page.events:
+            if event.kind == "root.removed":
+                del cached[event.root_id]
+            else:
+                cached[event.root_id] = event.root.lead_root_id
+        return [(e.root_id, e.kind) for e in page.events if e.root_id in (x, y)]
+
+    if selection != "accept":
+        make_share(case.database, TOP_LEVEL_ID, MEMBER_ID, "editor")
+        cached[TOP_LEVEL_ID] = None
+    if selection == "grant":
+        case.shares.grant_companions(OWNER_ID, SESSION_ID, TOP_LEVEL_ID, [y])
+    else:
+        case.shares.invite(OWNER_ID, SESSION_ID, TOP_LEVEL_ID, "member@example.com", "editor", [y])
+        if selection == "accept":
+            invitation, = case.shares.my_invitations(MEMBER_ID)
+            case.shares.accept(MEMBER_ID, SESSION_ID, invitation.id)
+    added = consume()
+    case.shares.remove(OWNER_ID, SESSION_ID, ROOT_ID, MEMBER_ID)
+    removed = consume()
+    case.roots.rename_root(OWNER_ID, x, "Renamed.md")
+    assert consume() == [(x, "root.updated")]
+    assert cached == {TOP_LEVEL_ID: None, x: y, y: TOP_LEVEL_ID}
+    assert added == [(y, "root.updated")]
+    assert removed == [(x, "root.updated")]
+    with case.database.connect() as conn:
+        assert [r[0] for r in conn.execute("SELECT target_id FROM kick_outbox")] == [f"{MEMBER_ID}:{ROOT_ID}"]
+    case.shares.remove(OWNER_ID, SESSION_ID, TOP_LEVEL_ID, MEMBER_ID)
+    assert consume() == [(x, "root.removed"), (y, "root.removed")]
+    assert cached == {}
+
+
 def test_feed_reprojects_a_companion_using_only_currently_visible_suppliers(account_case: AccountCase) -> None:
     case = account_case
     image = "23" * 16
@@ -332,9 +391,14 @@ def test_feed_reprojects_a_companion_using_only_currently_visible_suppliers(acco
         make_share(case.database, lead, MEMBER_ID, "editor")
         case.shares.grant_companions(OWNER_ID, SESSION_ID, lead, [image])
 
+    cursor = 0
+
     def image_lead():
-        event, = [e for e in case.feed.page(MEMBER_ID, 0).events if e.root_id == image]
-        assert event.kind == "root.added"
+        nonlocal cursor
+        page = case.feed.page(MEMBER_ID, cursor)
+        event, = [e for e in page.events if e.root_id == image]
+        assert event.kind == ("root.added" if cursor == 0 else "root.updated")
+        cursor = page.cursor
         return event.root.lead_root_id
 
     assert image_lead() == ROOT_ID

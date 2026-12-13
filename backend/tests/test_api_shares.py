@@ -187,6 +187,37 @@ def test_leave_flushes_live_nested_notes_before_membership_and_kicks(share_api):
         }
 
 
+@pytest.mark.parametrize("change_during_flush", [False, True])
+def test_leave_flushes_a_downgraded_companion_and_rechecks_its_role(share_api, change_during_flush):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    second, companion, note = "11" * 16, "12" * 16, "20" * 16
+    for root in (second, companion):
+        app.root_service.create_root(OWNER, session, root_id=root, name=f"{root}.md", kind="file")
+    _notes(app, session, companion, note)
+    for root, role in ((VAULT, "manager"), (second, "viewer")):
+        make_share(app.database, root, FRIEND, role)
+        app.share_service.grant_companions(OWNER, session, root, [companion])
+
+    def change_selection(ids, timeout):
+        # Same two membership ids and note scope, different surviving contribution.
+        app.share_service.set_role(OWNER, session, second, FRIEND, "editor")
+        app.share_service.grant_companions(OWNER, session, second, [companion])
+
+    if change_during_flush:
+        app.sync_client.on_flush_dirty = change_selection
+    response = client.post(f"/v2/vaults/{VAULT}/leave", headers=_auth(pairs[FRIEND].access_token))
+
+    assert [ids for ids, _ in app.sync_client.flush_dirty_calls] == [(note,)]
+    roles = {r.id: r.role for r in app.root_service.list_roots(FRIEND, 7)}
+    if change_during_flush:
+        _error(response, 503, "sync_unavailable")
+        assert roles == {VAULT: "manager", second: "editor", companion: "manager"}
+    else:
+        assert response.status_code == 204
+        assert roles == {second: "viewer", companion: "viewer"}
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "timeout", "malformed"])
 def test_leave_store_failure_keeps_membership_and_all_companions(share_api, monkeypatch, tmp_path, failure):
     app, client, _, pairs = share_api

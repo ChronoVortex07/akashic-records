@@ -606,8 +606,8 @@ on confirmed loss. Deleting the top yourself may already have created a copy per
 
 - A historical second selection may be unknowable. An inherited-only selection has no direct edge. Losing that
   folder and then the note that supplied a direct image can remove the image despite another note's selection.
-- Task 6b was reverted. DocManager persistence hardening is deferred. Failed initial receipts followed by rename,
-  failed ingestion baselines or restart after a failed merged write-back receipt can duplicate text. A reset during
+- Task 6b was reverted. Ordinary disk ingestion now commits the edit and baseline together. A failed initial
+  receipt followed by rename or a restart after a failed merged write-back receipt can duplicate text. A reset during
   acknowledgement can leave a closed file stale. Typing in an empty placeholder after a failed initial download
   write and restarting can delete remote text.
 - Failed enqueue, offline path reuse and case-only rename chains can undercount. A failed removal retry after
@@ -615,9 +615,10 @@ on confirmed loss. Deleting the top yourself may already have created a copy per
   A recreated empty parent with identical creation time can be pruned.
 - Interrupted survivor moves or missing-top recovery can leave protected paths pending indefinitely. A recreated
   nested loss can travel with a survivor. A superseded startup refusal can stall a root until restart.
-- Viewer replacements can publish after an identical-size/mtime oversized replacement and limit increase, or
-  after a crash between a conflict rename and its checkpoint followed by external replacement. Recreating the
-  source too can stall upgrade. An old pre-rename preservation journal can block an attachment and reset.
+- During an interrupted viewer upgrade, a retained oversized attachment needs matching bytes before writable
+  recovery. An unchanged-size file without a digest (including oversized files above the 20 MiB read budget)
+  can stall recovery. A replaced tracked conflict copy or a recreated conflict source can also stall upgrade.
+  An old pre-rename preservation journal can block an attachment and reset.
 - Owner trash can capture the frozen edit before a later revert. Byte-budget contention can stall restricted owner
   cleanup or skip a missing-registration check. A download crossing initial lookup can leave shared bytes.
   An unindexed replacement during checkpointing can be deleted if stat fails through verification and recovery.

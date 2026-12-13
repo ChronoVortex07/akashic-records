@@ -10,7 +10,7 @@ from .models import Root, RootKind, RootParent
 from .policy import VaultRole, vault_role
 
 
-def _visible_covering_lead(
+def visible_covering_lead(
     conn: sqlite3.Connection,
     user_id: str,
     root_id: str,
@@ -70,7 +70,7 @@ def project_root(
     first_lead_id = cast(str | None, row["lead_root_id"])
     lead_root_id = None
     if kind == "file" and role is not VaultRole.OWNER:
-        lead_root_id = _visible_covering_lead(conn, user_id, root_id, first_lead_id)
+        lead_root_id = visible_covering_lead(conn, user_id, root_id, first_lead_id)
     elif (
         first_lead_id is not None
         and vault_role(conn, user_id, first_lead_id) is not None

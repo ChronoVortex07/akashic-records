@@ -1,11 +1,15 @@
 -- NULL leaves unproven legacy grants protected and pending leads unanswered.
 ALTER TABLE vault_shares ADD COLUMN grant_origin TEXT
     CHECK (grant_origin IN ('independent', 'companion'));
+-- Keep the standalone role separate from the maximum materialized in role.
+ALTER TABLE vault_shares ADD COLUMN independent_role TEXT
+    CHECK (independent_role IN ('viewer', 'editor', 'manager'));
 
 -- A new grant on the same file must never pick up an earlier grant's suppliers.
 CREATE TABLE companion_coverage (
     lead_share_id TEXT NOT NULL REFERENCES vault_shares(id) ON DELETE CASCADE,
     companion_share_id TEXT NOT NULL REFERENCES vault_shares(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('viewer', 'editor', 'manager')),
     PRIMARY KEY (lead_share_id, companion_share_id)
 );
 
@@ -35,5 +39,8 @@ WHERE id IN (
       )
 );
 
-INSERT INTO companion_coverage(lead_share_id, companion_share_id)
-SELECT group_id, id FROM vault_shares WHERE grant_origin = 'companion';
+UPDATE vault_shares SET independent_role = role
+WHERE status = 'active' AND grant_origin IS NOT 'companion';
+
+INSERT INTO companion_coverage(lead_share_id, companion_share_id, role)
+SELECT group_id, id, role FROM vault_shares WHERE grant_origin = 'companion';

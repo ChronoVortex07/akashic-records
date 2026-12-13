@@ -235,6 +235,29 @@ checkpoints with a single locked operation and an in-place sweep. Combined mutat
 | 19.2 Add unattributed duplicate and separate installation probe | Downgrade attribution | 1 failed, unattributed notice. Other installation stayed separate | 5 sharing passed |
 | 20 Replace Android pending result with a dash | §14 exact device table comparison against brief | Exit 1, Stop syncing row differed | Exit 0, all eight rows match |
 
+**Area B final review (2026-12-14).** Each mutation ran separately in Docker. After the final
+restoration all 1,248 tests in the ten covering suites passed, including the multi-root Leave cases.
+
+| Mutation | Failing regression selector | Observed RED |
+|---|---|---|
+| B1 Ignore a confirmed baseline when the update log is empty | `independent insertions` | 1 failed, only the local insertion reached the relay |
+| B2 Skip missing captured text | `captured disk text` | 2 failed, the verified edit stalled and the unverifiable one lacked a blocker |
+| B2 Accept captured text without a baseline | `captured disk text` | 1 failed, the relay accepted the unverified edit |
+| B3 Derive transfer progress from the winning badge | `held commit as progressing` | 1 failed, zero progressing during the commit |
+| B4 Keep stale size refusals after disk verification | `smaller replacement without` | 2 failed, both replacements stayed too large |
+| B4 Apply the attachment limit to notes | `keeps a note refusal` | 1 failed, the blocker disappeared before consent |
+| B5 Authorize overwrite by size and mtime alone | `same-stat modification reported` | 1 failed, remote bytes replaced the edit |
+| B5 Omit the comparison before allocating the download buffer | `no read fits beside` | 1 failed, the download never replaced the unchanged destination |
+| B6 Accept a read pass for writable startup | `rechecks a downgrade during startup` | 1 failed, the relay saw a pass before the recheck |
+| B6 Ignore the relay's read-only scope | `rechecks a downgrade during startup` | 1 failed, the role stayed editor |
+| B7 Omit the closed note blocker | `blocks a refused closed upload` | 1 failed, the refused generation counted as progressing |
+| T6/6b-C(b) Append before the receipt transaction | `failed ingestion baseline` | 3 failed, two partial commits and a doubled suffix after restart |
+| T12 Skip the oversized receipt digest comparison | `binds an oversized admission` | 1 failed, two upload starts for viewer bytes |
+| T12 Accept an oversized receipt without a digest | `only metadata survived` | 1 failed, the interrupted upgrade completed without proof |
+| T12 Sweep before the viewer checkpoint | `silent replacement`, `rejects a viewer replacement at` | 2 failed, silent replacements reached writable admission |
+| T12 Recreate a conflict copy directly during viewer recovery | `rejects a viewer replacement at` | 3 failed, smaller, same-stat and checkpoint replacements survived or started uploading |
+| T12 Skip the tracked conflict destination check | `editor file when a remote create` | 1 failed, recovery accepted a replaced tracked copy |
+
 No-trace access, Task 19 (2026-12-14). A feed revocation can detach the last document provider before
 the relay finds it. The engine closes the empty WebSocket synchronously while the new access listing is pending.
 Both focused tests passed with the guard in place.
