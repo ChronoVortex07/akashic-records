@@ -1,5 +1,6 @@
 import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-shared';
 
+import { cleanupTarget, overlaps } from './accessCleanup';
 import { pathKey } from './paths';
 import type { LocalChange, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
@@ -58,7 +59,13 @@ export interface RootRecord {
 }
 
 export type CleanupReason = 'removed' | 'left' | 'stop' | 'remote-delete' | 'owner-trash';
-export interface SurvivorMove { rootId: string; from: string; to: string }
+export interface SurvivorMove {
+  rootId: string;
+  from: string;
+  to: string;
+  /** A reservation alone proves nothing about either occupant. */
+  phase?: 'renaming' | 'renamed' | 'restore';
+}
 export interface CleanupIntent {
   id: string;
   reason: CleanupReason;
@@ -76,6 +83,8 @@ export interface PendingPlacement {
   intentId: string;
   path: string;
   name?: string;
+  /** Only an upload staged by this cleanup's own rename can be superseded by it. */
+  cleanupId?: string;
 }
 
 export interface PendingLocalItem {
@@ -110,7 +119,7 @@ export function accountScopeKey(scope: AccountScope): string {
 
 export interface Registry {
   pendingCleanups(): Promise<CleanupIntent[]>;
-  /** Each cleanup has a fresh id. Later writes only append moves and cleared ids. */
+  /** Each cleanup has a fresh id. Later writes only advance moves and append cleared ids. */
   putCleanup(intent: CleanupIntent): Promise<void>;
   completeCleanup(id: string): Promise<void>;
   claimCleanupNotice(id: string): Promise<boolean>;
@@ -221,7 +230,10 @@ class IndexedDbRegistry implements Registry {
       for (const move of intent.moves) {
         const saved = moves.get(move.rootId);
         if (saved && (saved.from !== move.from || saved.to !== move.to)) throw new Error('Conflicting survivor move');
-        moves.set(move.rootId, move);
+        if (saved?.phase && move.phase && (saved.phase === 'restore') !== (move.phase === 'restore')) {
+          throw new Error('Conflicting survivor checkpoint');
+        }
+        if (!saved?.phase || move.phase === 'renamed') moves.set(move.rootId, move);
       }
       const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
       cleanupRecords([next]);
@@ -635,20 +647,24 @@ class IndexedDbRegistry implements Registry {
     const roots = transaction.objectStore(ROOTS);
     const items = transaction.objectStore(LOCAL_ITEMS);
     const meta = transaction.objectStore(META);
-    const [storedRoots, storedItems, storedPaths, storedChanges] = await Promise.all([
+    const [storedRoots, storedItems, storedPaths, storedChanges, cleanups] = await Promise.all([
       requestResult(roots.getAll()), requestResult(items.getAll()), requestResult(meta.get(LOCAL_PATHS)),
-      requestResult(meta.get(DEFERRED_VAULT_CHANGES)),
+      requestResult(meta.get(DEFERRED_VAULT_CHANGES)), requestResult(meta.get(CLEANUPS)),
     ]);
     if (!Array.isArray(storedRoots) || !storedRoots.every(isRootRecord) ||
       !Array.isArray(storedItems) || !storedItems.every(isLocalItemRecord)) {
       transaction.abort();
       throw new Error('Invalid root registry records');
     }
+    // Bind staged uploads to the rename in the same transaction as publication.
+    const cleanupId = cleanupRecords((cleanups as MetaRecord | undefined)?.value).find((row) => row.moves.some((m) =>
+      m.phase === 'renamed' && m.rootId === updated?.rootId && m.from === from && m.to === to))?.id;
     const before = new Map(storedRoots.map((record) => [record.rootId, record]));
     const after = new Map(storedRoots.map((record) => {
       const path = rebasePath(record.path, from, to);
       const next = record.rootId === updated?.rootId ? updated : path === record.path ? record
-        : { ...record, path, pendingPlacement: { ...record.pendingPlacement, intentId: newId(), path } };
+        : { ...record, path, pendingPlacement: { ...record.pendingPlacement, intentId: newId(), path,
+          cleanupId: !record.pendingPlacement || record.pendingPlacement.cleanupId === cleanupId ? cleanupId : undefined } };
       return [record.rootId, next];
     }));
     if (new Set([...after.values()].map(({ path }) => pathKey(path))).size !== after.size) {
@@ -1135,22 +1151,24 @@ function cleanupRecords(value: unknown): CleanupIntent[] {
       assertPlacementPath(root.path, root.kind === 'folder');
       if (root.pendingPlacement) assertPlacementPath(root.pendingPlacement.path, root.kind === 'folder');
     }
-    const sources = new Set<string>();
-    const destinations = new Set<string>();
+    const sources: string[] = [], destinations: string[] = [];
+    let targets = roots;
     return row.moves.every((move) => {
       if (!isObject(move) || !isId(move.rootId) || ids.has(move.rootId) ||
+        (move.phase !== undefined && !['renaming', 'renamed', 'restore'].includes(move.phase as string)) ||
         typeof move.from !== 'string' || typeof move.to !== 'string') return false;
       const { rootId, from, to } = move;
       assertPlacementPath(from);
       assertPlacementPath(to);
-      if (sources.has(pathKey(from)) || destinations.has(pathKey(to)) ||
+      if (overlaps(sources, from) || overlaps(destinations, to) ||
         relativePath(to, from) !== null || relativePath(from, to) !== null ||
-        !roots.some((root) => root.kind === 'folder' && !!relativePath(from, root.path)) ||
-        roots.some((root) => pathKey(root.path) === pathKey(from) ||
+        !targets.some((root) => root.kind === 'folder' && !!relativePath(from, root.path)) ||
+        [...roots, ...targets].some((root) => pathKey(root.path) === pathKey(from) ||
           relativePath(to, root.path) !== null || relativePath(root.path, to) !== null)) return false;
+      if (move.phase === 'renamed') targets = targets.map((root) => cleanupTarget(root, [{ rootId, from, to, phase: 'renamed' }]));
       ids.add(rootId);
-      sources.add(pathKey(from));
-      destinations.add(pathKey(to));
+      sources.push(from);
+      destinations.push(to);
       return true;
     });
   })) throw new Error('Invalid cleanup journal');
@@ -1176,6 +1194,7 @@ function isLocalItemRecord(value: unknown): value is LocalItemRecord {
 
 function isPendingPlacement(value: unknown): value is PendingPlacement {
   return isObject(value) && isId(value.intentId) && typeof value.path === 'string' &&
+    (value.cleanupId === undefined || isId(value.cleanupId)) &&
     (value.name === undefined || typeof value.name === 'string');
 }
 

@@ -2,6 +2,7 @@ import type { App } from 'obsidian';
 import { TFile, TFolder, Vault } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
+import { exactKind } from '../src/sync/accessCleanup';
 import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
 import { deferred, flush } from './helpers';
 import { MemoryVault } from './memoryVault';
@@ -316,6 +317,24 @@ describe('ObsidianVaultAdapter', () => {
     expect(raw.remove).not.toHaveBeenCalled();
     expect(raw.rmdir).not.toHaveBeenCalled();
     expect(vault.delete).not.toHaveBeenCalled();
+  });
+
+  it('sizes cleanup reads from the physical file even with a stale loaded stat', async () => {
+    const { adapter, vault } = makeAdapter();
+    await vault.create('Note.md', 'alpha');
+    const size = 25 * 1024 * 1024;
+    Object.assign(vault.adapter, { stat: async () => ({ type: 'file', mtime: 2, size }) });
+    expect((await adapter.stat('Note.md', true))?.size).toBe(size);
+    expect((await adapter.stat('Note.md'))?.size).toBe(5);
+  });
+
+  it('cleanup and permanent removal both reject a missing listing for a present intermediate component', async () => {
+    const { adapter, raw, hidden } = deletionFixture();
+    hidden.set('A', 'folder');
+    raw.list.mockResolvedValue({ folders: [], files: [] });
+    await expect(exactKind(adapter, 'A/Missing')).rejects.toThrow();
+    await expect(adapter.removePermanent('A/Missing', 'file')).rejects.toThrow();
+    expect(raw.remove).not.toHaveBeenCalled();
   });
 
   it('refuses aliases and unverified raw paths, even under a hidden folder', async () => {

@@ -571,10 +571,10 @@ describe('split adoption', () => {
     edit.destroy(); saved.destroy();
   });
 
-  it.each(['imported', 'copied'] as const)(
+  it.each(['imported', 'copied', 'published'] as const)(
     "loss during copying and copied adoption preserves the survivor's pending editor generation (%s)", async (step) => {
       const f = await fixture();
-      f.checkpoint = async (current) => { if (current === step) throw new Error('interrupted'); };
+      f.checkpoint = async (current) => { if (current === (step === 'published' ? 'copied' : step)) throw new Error('interrupted'); };
       await expect(f.split()).rejects.toThrow('interrupted');
       f.checkpoint = undefined;
       const nested = await f.nested();
@@ -593,6 +593,16 @@ describe('split adoption', () => {
       await f.registry.putCleanup(intent);
       // Inspect the checkpoint before a live relay can acknowledge the generation.
       const start = vi.spyOn(f.engine, 'startRoot').mockResolvedValue(undefined);
+      if (step === 'published') {
+        vi.spyOn(f.registry, 'completeAdoption').mockRejectedValueOnce(new Error('after publication'));
+        const paths = await f.engine.relocateSurvivors(intent, new Map([[N, survivor]]));
+        expect(f.engine.rootRecord(N)?.path).toBe('Shared with me/Owner · Shared');
+        expect(paths).toContain('A/Shared');
+        expect(await f.registry.pendingAdoptions()).toEqual([expect.objectContaining({ rootId: N, step: 'copied' })]);
+        // An interrupted caller may have lost the in-memory failure paths.
+        expect(await f.engine.sweepLostPlacement(intent, intent.roots[0]!, [], [])).toMatchObject({ gone: false });
+        expect(start).not.toHaveBeenCalled();
+      }
       await f.engine.relocateSurvivors(intent, new Map([[N, survivor]]));
       expect(start).toHaveBeenCalledWith(expect.objectContaining({ path: 'Shared with me/Owner · Shared' }));
       expect(f.engine.rootRecord(N)?.restorePending).toBe(step === 'imported' ? true : undefined);

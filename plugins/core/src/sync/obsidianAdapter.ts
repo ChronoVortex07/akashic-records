@@ -1,7 +1,7 @@
-import { nameKey, validateName } from '@akashic-records/sync-shared';
+import { validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
-import { removalSegments, type LocalChange, type LocalDirectoryListing, type LocalEntry, type RawVaultAdapter } from './adapter';
+import { physicalKind, removalSegments, type LocalChange, type LocalDirectoryListing, type LocalEntry, type RawVaultAdapter } from './adapter';
 
 function checkedSegments(path: string): string[] {
   if (path === '' || path.startsWith('/') || path.endsWith('/')) {
@@ -64,14 +64,14 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
 
   async pathExists(path: string): Promise<boolean> {
     if (path && path.split('/').some((part) => validateName(part) !== null)) {
-      return await this.physicalKind(path) !== null;
+      return await physicalKind(this.app.vault.adapter, path, removalSegments(path, this.configDir)) !== null;
     }
     return this.app.vault.adapter.exists(path);
   }
 
   async listPath(path: string): Promise<LocalDirectoryListing> {
     const parts = path ? removalSegments(path, this.configDir) : [];
-    if (parts.some((part) => validateName(part) !== null) && await this.physicalKind(path, parts) !== 'folder') {
+    if (parts.some((part) => validateName(part) !== null) && await physicalKind(this.app.vault.adapter, path, parts) !== 'folder') {
       throw new Error(`Expected a folder at vault path: ${path}`);
     }
     const listed = await this.app.vault.adapter.list(path);
@@ -152,25 +152,6 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     await this.write([path], () => deletePermanently(this.requireFile(path)));
   }
 
-  /** Prove every component against its physical parent, including names outside the sync grammar. */
-  private async physicalKind(path: string, parts = removalSegments(path, this.configDir)): Promise<LocalEntry['kind'] | null> {
-    const raw = this.app.vault.adapter;
-    let parent = '';
-    for (const part of parts) {
-      const child = parent ? `${parent}/${part}` : part;
-      const { files, folders } = await raw.list(parent);
-      const key = nameKey(child);
-      const matches = [...files, ...folders].filter((entry) => nameKey(entry) === key);
-      if (!matches.length && !await raw.exists(path)) return null;
-      if (matches.length !== 1 || matches[0] !== child || (child !== path && !folders.includes(child))) {
-        throw new Error(`Unverified vault path: ${child}`);
-      }
-      if (child === path) return folders.includes(child) ? 'folder' : 'file';
-      parent = child;
-    }
-    return null;
-  }
-
   async removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void> {
     const parts = removalSegments(path, this.configDir);
     const loaded = this.app.vault.getAbstractFileByPath(path);
@@ -197,7 +178,7 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
   ): Promise<void> {
     const vault = this.app.vault;
     const raw = vault.adapter;
-    const physical = await this.physicalKind(path, parts);
+    const physical = await physicalKind(raw, path, parts);
     if (physical === null && loaded === null && vault.getAbstractFileByPath(path) === null) {
       verifyPlacement?.();
       return;
@@ -303,8 +284,12 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     await this.write([path], () => trashLocally(this.requireEntry(path), false));
   }
 
-  async stat(path: string): Promise<{ mtime: number; size: number } | null> {
+  async stat(path: string, physical = false): Promise<{ mtime: number; size: number } | null> {
     checkedSegments(path);
+    if (physical) {
+      const stat = await this.app.vault.adapter.stat(path);
+      return stat?.type === 'file' ? stat : null;
+    }
     const file = this.app.vault.getAbstractFileByPath(path);
     if (file instanceof TFile) return { mtime: file.stat.mtime, size: file.stat.size };
     if (file instanceof TFolder) return { mtime: 0, size: 0 };

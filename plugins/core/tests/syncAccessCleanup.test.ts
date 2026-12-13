@@ -2,6 +2,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
 
 import { containedRoots, prunePlacementParents, sweepPlacement, type SweepInput } from '../src/sync/accessCleanup';
+import { ByteBudget } from '../src/sync/byteBudget';
 import { PluginDeleteReceipts } from '../src/sync/changeRouter';
 import { sha256Bytes } from '../src/sync/hash';
 import { openRegistry, type RootRecord } from '../src/sync/registry';
@@ -15,7 +16,8 @@ const note: LocalNode = { id: '2'.repeat(32), path: 'Note.md', name: 'Note.md', 
   kind: 'note', revision: 1, syncedSha256: null, mtime: 1, size: 4 };
 
 function input(vault: MemoryVault, record = lost): SweepInput {
-  return { adapter: vault, record, current: async () => ({ ...record }), tracked: [note], createdFolders: [],
+  return { adapter: vault, record, current: async () => ({ ...record }), tracked: [note],
+    createdFolders: async () => [], byteBudget: new ByteBudget(),
     protectedPaths: [], receipts: new PluginDeleteReceipts(), hostError: vi.fn() };
 }
 
@@ -80,6 +82,33 @@ describe('access cleanup', () => {
     } finally { registry.close(); }
   });
 
+  it('resumes pruning after a crash immediately after removing the group', async () => {
+    const vault = new MemoryVault(), idb = new IDBFactory();
+    const outer = 'Shared with me', group = `${outer}/Group`, file = `${group}/Note.md`;
+    const registry = await openRegistry('cleanup', idb);
+    registry.folderCreatedAt = vault.folderCreatedAt.bind(vault);
+    for (const folder of [outer, group]) {
+      await vault.createFolderExclusive(folder);
+      await registry.setCreatedFolder(folder, true);
+    }
+    const remove = vault.removePermanent.bind(vault);
+    vi.spyOn(vault, 'removePermanent').mockImplementationOnce(async (...args) => {
+      await remove(...args);
+      throw new Error('crash after rmdir');
+    });
+    await expect(prunePlacementParents(vault, registry, file, [], new PluginDeleteReceipts())).rejects.toThrow('crash');
+    expect(await vault.pathExists(group)).toBe(false);
+    expect(await vault.pathExists(outer)).toBe(true);
+    registry.close();
+    const reopened = await openRegistry('cleanup', idb);
+    reopened.folderCreatedAt = vault.folderCreatedAt.bind(vault);
+    try {
+      await prunePlacementParents(vault, reopened, file, [], new PluginDeleteReceipts());
+      expect(await vault.pathExists(outer)).toBe(false);
+      expect(await reopened.createdFolders()).toEqual([]);
+    } finally { reopened.close(); }
+  });
+
   it('retries a partial delete after a raw listing failure', async () => {
     const vault = new MemoryVault({ 'A/Note.md': 'note', 'A/Sub/Other': 'extra' });
     const list = vault.listPath.bind(vault);
@@ -124,7 +153,7 @@ describe('access cleanup', () => {
     const sweep = input(vault, { ...lost, path: '' });
     const tracked = [note, { ...note, kind: 'folder' as const, path: 'Existing' },
       ...['.trash/sentinel', '../Other', 'Keep/Note.md'].map((path) => ({ ...note, path }))];
-    expect(await sweepPlacement({ ...sweep, tracked, createdFolders: ['Made'], protectedPaths: ['keep'] }))
+    expect(await sweepPlacement({ ...sweep, tracked, createdFolders: async () => ['Made'], protectedPaths: ['keep'] }))
       .toMatchObject({ gone: false });
     expect(sweep.hostError).toHaveBeenCalledTimes(1);
     expect(vault.calls.flatMap((c) => c.method === 'removePermanent' ? [c.path] : []))
@@ -138,7 +167,7 @@ describe('access cleanup', () => {
     await vault.createFolder('A/Made');
     await vault.createFolder('AB/Made');
     const tracked = { ...note, syncedSha256: await sha256Bytes(new TextEncoder().encode('note')) };
-    const result = await sweepPlacement({ ...input(vault), current: async () => null, createdFolders: ['AB/Made', 'A/Made'],
+    const result = await sweepPlacement({ ...input(vault), current: async () => null, createdFolders: async () => ['AB/Made', 'A/Made'],
       tracked: [tracked, { ...tracked, path: 'Changed' }, { ...tracked, path: '../Extra' }] });
     expect(result.gone).toBe(false);
     expect(vault.calls).not.toContainEqual({ method: 'listPath', path: 'A' });
@@ -147,6 +176,24 @@ describe('access cleanup', () => {
     expect(await vault.pathExists('AB/Made')).toBe(true);
     expect(await vault.readText('A/Changed')).toBe('replacement');
     expect(await vault.readText('A/Extra')).toBe('private');
+  });
+
+  it('rechecks fallback creation provenance after the last empty listing', async () => {
+    const vault = new MemoryVault(), registry = await openRegistry('cleanup', new IDBFactory());
+    registry.folderCreatedAt = vault.folderCreatedAt.bind(vault);
+    try {
+      const folder = 'A/Made';
+      await vault.createFolderExclusive(folder);
+      await registry.setCreatedFolder(folder, true);
+      vi.spyOn(vault, 'listPath').mockImplementationOnce(async (path) => {
+        expect(path).toBe(folder);
+        await vault.removePermanent(folder, 'folder');
+        await vault.createFolder(folder);
+        return { files: [], folders: [] };
+      });
+      await sweepPlacement({ ...input(vault), current: async () => null, createdFolders: () => registry.createdFolders() });
+      expect(await vault.pathExists(folder)).toBe(true);
+    } finally { registry.close(); }
   });
 
   it('rechecks the placement and survivor boundaries after a suspended listing', async () => {

@@ -244,6 +244,28 @@ describe('sync registry', () => {
     a.close(); b.close();
   });
 
+  it('keeps verified rename evidence across stale writes and restricts later sources to carried lost roots', async () => {
+    const registry = await openRegistry(INSTALL_ID, new IDBFactory());
+    const outer = { rootId: FILE_ID, from: 'Projects/Keep', to: 'Shared with me/Keep' };
+    const inner = { rootId: NOTE_ID, from: `${outer.to}/Lost/Inner`, to: 'Shared with me/Inner' };
+    const roots = [...intent.roots, { ...root, rootId: INSTALL_ID.repeat(2), path: 'Projects/Keep/Lost' }];
+    const stale = { ...intent, roots, moves: [outer] };
+    try {
+      await registry.putCleanup(stale);
+      await expect(registry.putCleanup({ ...stale, moves: [outer, inner] })).rejects.toThrow();
+      const renamed = { ...outer, phase: 'renamed' as const };
+      await registry.putCleanup({ ...stale, moves: [renamed] });
+      await registry.putCleanup(stale);
+      expect((await registry.pendingCleanups())[0]!.moves).toEqual([renamed]);
+      await expect(registry.putCleanup({ ...stale, moves: [renamed, { ...inner, from: `${outer.to}/Private` }] }))
+        .rejects.toThrow();
+      await expect(registry.putCleanup({ ...stale, moves: [renamed, { ...inner, from: `${outer.from}/Lost/Inner` }] }))
+        .rejects.toThrow();
+      await registry.putCleanup({ ...stale, moves: [renamed, inner] });
+      expect((await registry.pendingCleanups())[0]!.moves).toEqual([renamed, inner]);
+    } finally { registry.close(); }
+  });
+
   it('rejects conflicting survivor checkpoints against the original moves and placements', async () => {
     const registry = await openRegistry(INSTALL_ID, new IDBFactory());
     await registry.putCleanup(intent);
@@ -270,7 +292,7 @@ describe('sync registry', () => {
       { id: 'bad' }, { reason: 'trash' }, { leadRootId: '' }, { count: -1 }, { count: 0.1 },
       { roots: [] }, { roots: [root, root] }, { roots: [{ ...root, path: 'a/../b' }] },
       { roots: [{ ...root, leadRootId: 'bad' }] }, { cleared: [FILE_ID] }, { noticeClaimed: 0 },
-      ...[{ from: '' }, { from: 'Elsewhere' }, { to: '/bad' }, { to: move.from }, { to: 'Projects/Other' },
+      ...[{ phase: 'unknown' }, { from: '' }, { from: 'Elsewhere' }, { to: '/bad' }, { to: move.from }, { to: 'Projects/Other' },
         { rootId: ROOT_ID }, { rootId: 'bad' }].map((patch) => ({ moves: [{ ...move, ...patch }] })),
       { moves: [move, move] }, { moves: [move, { ...move, rootId: NOTE_ID, to: 'Elsewhere.md' }] },
       { moves: [move, { ...move, rootId: NOTE_ID, from: 'Projects/Other.md' }] },

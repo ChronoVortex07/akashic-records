@@ -12,6 +12,7 @@ import { cleanupTarget, sweepPlacement } from '../src/sync/accessCleanup';
 import * as adoption from '../src/sync/adoption';
 import { PluginDeleteReceipts } from '../src/sync/changeRouter';
 import { SyncApiError } from '../src/sync/api';
+import { INTERLEAVED_READ_LIMIT } from '../src/sync/byteBudget';
 import type { FeedPage, NodeView, StorageInfo, TreeOp } from '../src/sync/contract';
 import { SyncEngine, type SyncEngineApi } from '../src/sync/engine';
 import { DocManager } from '../src/sync/docs';
@@ -159,6 +160,197 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.pathExists(`${target.path}/Secret`)).toBe(false);
     expect(await f.vault.readText('Shared with me/Me · Keep/Own.md')).toBe('own');
     expect(await f.sweep(f.lost, paths)).toMatchObject({ gone: true });
+  });
+
+  it('keeps a regranted child and its pending placement through relocation and an immediate sweep', async () => {
+    const f = await cleanupFixture(true);
+    const child = f.intent.roots[1]!, target = 'Shared with me/Me · Keep/Lost';
+    f.visible.set(child.rootId, { ...f.visible.get(ROOT_OTHER)!, id: child.rootId, name: 'Lost' });
+    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
+    const result = await f.engine.sweepLostPlacement(f.intent, child, [], paths);
+    expect(result.gone).toBe(false);
+    expect(paths).toEqual(expect.arrayContaining([child.path, target]));
+    expect(f.engine.rootRecord(child.rootId)?.pendingPlacement?.path).toBe(target);
+    expect(await f.vault.readText(`${target}/Secret`)).toBe('lost');
+    expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path.startsWith(target))).toBe(false);
+  });
+
+  it('checks visibility again if a carried child is regranted between relocation and sweep', async () => {
+    const f = await cleanupFixture(true);
+    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
+    f.visible.set(ROOT_W, { ...f.visible.get(ROOT_OTHER)!, id: ROOT_W });
+    expect(await f.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], paths)).toMatchObject({ gone: false });
+    expect(await f.vault.readText('Shared with me/Me · Keep/Lost/Secret')).toBe('lost');
+  });
+
+  it('never retires a preexisting pending placement from a different ancestor rebase', async () => {
+    const f = await cleanupFixture(true);
+    await f.engine.stop();
+    const child = f.intent.roots[1]!;
+    await f.registry.putRoot({ ...f.keep, path: 'A/Previous' });
+    await f.registry.putRoot({ ...child, path: 'A/Previous/Lost' });
+    await f.registry.rebasePaths('A/Previous', f.keep.path, f.keep);
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    const paths = await next.engine.relocateSurvivors(f.intent, f.visible);
+    const result = await next.engine.sweepLostPlacement(f.intent, child, [], paths);
+    expect(result.gone).toBe(false);
+    expect(next.engine.rootRecord(child.rootId)?.pendingPlacement?.path).toBe('Shared with me/Me · Keep/Lost');
+    expect(await f.vault.readText('Shared with me/Me · Keep/Lost/Secret')).toBe('lost');
+  });
+
+  it.each(['pending placement', 'second cleanup journal'])('rechecks a %s added during the raw walk', async (boundary) => {
+    const f = await cleanupFixture();
+    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
+    const list = f.vault.listPath.bind(f.vault);
+    let added = false;
+    vi.spyOn(f.vault, 'listPath').mockImplementation(async (path) => {
+      if (path === 'A' && !added) {
+        added = true;
+        if (boundary === 'pending placement') {
+          await f.registry.putRoot({ ...f.keep, path: 'Elsewhere', rootId: ROOT_W, storeName: 'elsewhere',
+            pendingPlacement: { intentId: OP_A, path: 'A/Note.md' } });
+        } else {
+          await f.registry.putCleanup({ ...f.intent, id: UPLOAD_A, roots: [{ ...f.lost, path: 'Other' }],
+            moves: [{ rootId: ROOT_W, from: 'Other/Note.md', to: 'A/Note.md' }] });
+        }
+      }
+      return list(path);
+    });
+    expect(await f.engine.sweepLostPlacement(f.intent, f.lost, [], paths)).toMatchObject({ gone: false });
+    expect(added).toBe(true);
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+  });
+
+  it('never adopts an unrelated destination racing a missing source, even on restart and carried-child sweep', async () => {
+    const f = await cleanupFixture(true);
+    const to = 'Shared with me/Me · Keep', file = `${to}/Lost/Secret`;
+    await f.vault.trash('A/Keep');
+    const available = f.engine.placementAvailable.bind(f.engine);
+    vi.spyOn(f.engine, 'placementAvailable').mockImplementation(async (path, id) => {
+      const free = await available(path, id);
+      if (path === to && free) await f.vault.writeText(file, 'unrelated');
+      return free;
+    });
+    expect(await f.engine.relocateSurvivors(f.intent, f.visible)).toEqual(expect.arrayContaining(['A/Keep', to]));
+    await f.engine.stop();
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    const [retry] = await f.registry.pendingCleanups();
+    const paths = await next.engine.relocateSurvivors(retry!, f.visible);
+    const result = await next.engine.sweepLostPlacement(retry!, retry!.roots[1]!, [], paths);
+    expect(result.gone).toBe(false);
+    expect(await f.vault.readText(file)).toBe('unrelated');
+    expect(paths).toEqual(expect.arrayContaining(['A/Keep', to]));
+    expect(next.engine.rootRecord(ROOT_OTHER)?.path).toBe('A/Keep');
+    expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path.startsWith(to))).toBe(false);
+  });
+
+  it('keeps an unproven restore destination protected if it appears during the checkpoint', async () => {
+    const f = await cleanupFixture(true);
+    await f.vault.trash('A/Keep');
+    const save = f.registry.putCleanup.bind(f.registry);
+    const to = 'Shared with me/Me · Keep';
+    vi.spyOn(f.registry, 'putCleanup').mockImplementation(async (intent) => {
+      await save(intent);
+      if (intent.moves.some((m) => m.phase === 'restore' && m.to === to)) {
+        await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
+      }
+    });
+    const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
+    expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe('A/Keep');
+    expect(paths).toEqual(expect.arrayContaining(['A/Keep', to]));
+    expect(await f.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], paths)).toMatchObject({ gone: false });
+    expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
+  });
+
+  it.each(['outer publication', 'inner rename'])(
+    'resumes alternating lost and surviving roots from the carried placement after restart at %s', async (crash) => {
+      const f = await cleanupFixture(true);
+      const inner = { ...f.keep, rootId: NOTE_OWN, name: 'Inner', path: 'A/Keep/Lost/Inner', storeName: 'inner' };
+      await f.registry.putRoot(inner);
+      f.visible.set(inner.rootId, { ...f.visible.get(ROOT_OTHER)!, id: inner.rootId, name: inner.name });
+      await f.vault.writeText(`${inner.path}/Mine`, 'private');
+      const carried = 'Shared with me/Me · Keep/Lost/Inner', to = 'Shared with me/Me · Inner';
+      const rebase = f.registry.rebasePaths.bind(f.registry), rename = f.vault.rename.bind(f.vault);
+      const failure = crash === 'outer publication'
+        ? vi.spyOn(f.registry, 'rebasePaths').mockImplementation(async (...args) => {
+          await rebase(...args);
+          if (args[0] === f.keep.path) throw new Error('interrupted after outer publication');
+        })
+        : vi.spyOn(f.vault, 'rename').mockImplementation(async (from, dest) => {
+          if (from === carried) throw new Error('interrupted inner move');
+          await rename(from, dest);
+        });
+      const paths = await f.engine.relocateSurvivors(f.intent, f.visible);
+      expect(await f.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], paths)).toMatchObject({ gone: false });
+      expect(await f.vault.readText(`${carried}/Mine`)).toBe('private');
+      expect((await f.registry.roots()).find((r) => r.rootId === inner.rootId)?.pendingPlacement?.path).toBe(carried);
+      const journal = (await f.registry.pendingCleanups())[0]!;
+      expect(journal.moves.some((m) => m.from === carried)).toBe(crash === 'inner rename');
+      failure.mockRestore();
+      await f.engine.stop();
+      const next = engineFixture(f);
+      await next.engine.startAll();
+      const [retry] = await f.registry.pendingCleanups();
+      const remaining = await next.engine.relocateSurvivors(retry!, f.visible);
+      for (const root of [retry!.roots[1]!, f.lost]) {
+        expect(await next.engine.sweepLostPlacement(retry!, root, [], remaining)).toMatchObject({ gone: true });
+      }
+      expect((await f.registry.pendingCleanups())[0]!.moves).toContainEqual(expect.objectContaining({ from: carried, to }));
+      expect(await f.vault.readText(`${to}/Mine`)).toBe('private');
+      expect(await f.vault.readText('Shared with me/Me · Keep/Own.md')).toBe('own');
+      expect(await f.vault.pathExists('Shared with me/Me · Keep/Lost')).toBe(false);
+    });
+
+  it('revalidates an empty created folder replaced while fallback hashing is suspended', async () => {
+    const f = await cleanupFixture();
+    await f.registry.deleteRoot(ROOT_A);
+    const folder = 'A/Made';
+    await f.engine.ensurePlacementParents(folder, true);
+    const entered = deferred<void>(), resume = deferred<void>();
+    const read = f.vault.readBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'readBinary').mockImplementationOnce(async (path) => {
+      entered.resolve();
+      await resume.promise;
+      return read(path);
+    });
+    const work = f.engine.sweepLostPlacement(f.intent, f.lost,
+      [localNode(NOTE_A, 'Note.md', 'note', await hash('alpha'), 5)], []);
+    await entered.promise;
+    await f.vault.removePermanent(folder, 'folder');
+    await f.vault.createFolder(folder);
+    resume.resolve();
+    expect(await work).toMatchObject({ gone: false });
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect(await f.vault.pathExists(folder)).toBe(true);
+    expect(await f.registry.createdFolders()).not.toContain(folder);
+  });
+
+  it('defers large replacement hashing during an active transfer and releases the shared lease on failure', async () => {
+    const f = await cleanupFixture();
+    await f.registry.deleteRoot(ROOT_A);
+    const budget = f.engine['byteBudget'];
+    const end = await budget.beginTransfer();
+    const tracked = localNode(NOTE_A, 'Note.md', 'note', await hash('alpha'), 5);
+    const sweep = (size: number) => f.engine.sweepLostPlacement(f.intent, f.lost, [{ ...tracked, size }], []);
+    const stat = vi.spyOn(f.vault, 'stat').mockResolvedValue({ size: COLD_SIZE, mtime: 5 });
+    const read = vi.spyOn(f.vault, 'readBinary');
+    try {
+      await sweep(tracked.size);
+      await sweep(COLD_SIZE);
+      expect(read).not.toHaveBeenCalled();
+      stat.mockRestore();
+      read.mockImplementationOnce(async () => {
+        expect(budget.canRead(INTERLEAVED_READ_LIMIT)).toBe(false);
+        throw new Error('read failed');
+      });
+      await expect(sweep(tracked.size)).rejects.toThrow('read failed');
+      expect(budget.canRead(INTERLEAVED_READ_LIMIT)).toBe(true);
+      await sweep(tracked.size);
+      expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+      expect(budget.canRead(INTERLEAVED_READ_LIMIT)).toBe(true);
+    } finally { end(); }
   });
 
   it('rechecks both locations if the survivor source returns before sweeping a carried lost child', async () => {
@@ -3782,7 +3974,8 @@ async function cleanupFixture(withLostChild = false, reason: CleanupIntent['reas
   const sweep = async (record: RootRecord, protectedPaths: string[]) => {
     return sweepPlacement({ record, adapter: f.vault, protectedPaths,
       current: async () => (await f.registry.roots()).find((r) => r.rootId === record.rootId) ?? null,
-      receipts: new PluginDeleteReceipts(), tracked: [], createdFolders: [], hostError: vi.fn() });
+      receipts: new PluginDeleteReceipts(), tracked: [], createdFolders: () => f.registry.createdFolders(),
+      byteBudget: f.engine['byteBudget'], hostError: vi.fn() });
   };
   return { ...f, visible, intent, lost, keep, sweep };
 }

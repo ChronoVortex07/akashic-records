@@ -1,6 +1,7 @@
 import { nameKey, validateName } from '@akashic-records/sync-shared';
 
-import { removalSegments, type RawVaultAdapter, type VaultAdapter } from './adapter';
+import { physicalKind, removalSegments, type RawVaultAdapter, type VaultAdapter } from './adapter';
+import type { ByteBudget } from './byteBudget';
 import type { PluginDeleteReceipts } from './changeRouter';
 import { sha256Bytes } from './hash';
 import { isAlwaysLocal } from './paths';
@@ -8,12 +9,13 @@ import type { Registry, RootRecord, SurvivorMove } from './registry';
 import type { LocalNode } from './store';
 
 export interface SweepInput {
-  adapter: VaultAdapter;
+  adapter: RawVaultAdapter;
   record: RootRecord;
   current: () => Promise<RootRecord | null>;
   protectedPaths: readonly string[];
   tracked: readonly LocalNode[];
-  createdFolders: readonly string[];
+  createdFolders: Registry['createdFolders'];
+  byteBudget: ByteBudget;
   receipts: PluginDeleteReceipts;
   hostError: (error: unknown) => void;
 }
@@ -30,16 +32,21 @@ export function containedRoots(lost: RootRecord, records: readonly RootRecord[])
 
 /** The journal keeps the original snapshot. Only an exact, verified move carries a lost child. */
 export function cleanupTarget(record: RootRecord, moves: readonly SurvivorMove[]): RootRecord {
-  const move = moves.find(({ from }) => record.path.startsWith(`${from}/`));
-  return move ? { ...record, path: move.to + record.path.slice(move.from.length) } : record;
+  for (const { from, to, phase } of moves) {
+    if (phase === 'renamed' && record.path.startsWith(`${from}/`)) {
+      record = { ...record, path: to + record.path.slice(from.length) };
+    }
+  }
+  return record;
 }
 
-export function samePlacement(record: RootRecord, current?: RootRecord | null): boolean {
+export function samePlacement(record: RootRecord, current?: RootRecord | null, pendingId?: string): boolean {
   return current?.rootId === record.rootId && current.storeName === record.storeName &&
-    current.kind === record.kind && current.path === record.path && !current.pendingPlacement && !record.pendingPlacement;
+    current.kind === record.kind && current.path === record.path && current.pendingPlacement?.intentId === pendingId &&
+    record.pendingPlacement?.intentId === pendingId;
 }
 
-function overlaps(paths: readonly string[], path: string): boolean {
+export function overlaps(paths: readonly string[], path: string): boolean {
   return paths.some((other) => containsPath(other, path) || containsPath(path, other));
 }
 
@@ -55,21 +62,9 @@ async function removeEntry(adapter: Pick<RawVaultAdapter, 'removePermanent'>, re
   }));
 }
 
-/** Check spelling and uniqueness component by component, including on case-insensitive disks. */
-export async function exactKind(adapter: VaultAdapter, path: string): Promise<RootRecord['kind'] | null> {
-  let parent = '';
-  for (const part of removalSegments(path, adapter.configDir)) {
-    const child = parent ? `${parent}/${part}` : part;
-    const { files, folders } = await adapter.listPath(parent);
-    const matches = [...files, ...folders].filter((entry) => nameKey(entry) === nameKey(child));
-    if (!matches.length && !await adapter.pathExists(path)) return null;
-    if (matches.length !== 1 || matches[0] !== child || (child !== path && !folders.includes(child))) {
-      throw new Error('Ambiguous placement');
-    }
-    if (child === path) return folders.includes(child) ? 'folder' : 'file';
-    parent = child;
-  }
-  throw new Error('Invalid placement');
+export function exactKind(adapter: VaultAdapter, path: string): Promise<RootRecord['kind'] | null> {
+  return physicalKind({ list: (p) => adapter.listPath(p), exists: (p) => adapter.pathExists(p) },
+    path, removalSegments(path, adapter.configDir));
 }
 
 /** The caller serializes this walk with placement publication. Re-read its proof after disk waits. */
@@ -78,6 +73,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   const record = { ...input.record }, top = record.path;
   const initial = await current();
   const missing = !initial && !record.pendingPlacement;
+  const fallback = !top || !samePlacement(record, initial);
   let invalid = false;
   const report = () => input.hostError(new Error(`Unverified cleanup placement: ${record.rootId}`));
   const verify = async (): Promise<boolean> => {
@@ -89,6 +85,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   const remove = async (path: string, kind: RootRecord['kind'], check?: () => boolean) => {
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (await verify() && !overlaps(protectedPaths, path)) {
+      if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
       await removeEntry(adapter, receipts, protectedPaths, path, kind, check);
     }
   };
@@ -113,7 +110,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   };
 
   let gone = false;
-  if (!top || !samePlacement(record, initial)) {
+  if (fallback) {
     report();
     // Conflicting identities or outstanding moves give no authority over either location.
     // Without a registry row require an independent content match at a tracked address.
@@ -124,14 +121,22 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
         const path = record.kind === 'file' ? top : top ? `${top}/${node.path}` : node.path;
         if (node.kind === 'folder' || node.mount || !safe(path)) continue;
         if (!missing) await remove(path, 'file');
-        else if (node.syncedSha256 && await adapter.pathExists(path)) {
+        else if (node.syncedSha256) {
           const revision = adapter.fileRevision(path);
-          if (revision !== null && await sha256Bytes(await adapter.readBinary(path)) === node.syncedSha256) {
-            await remove(path, 'file', () => adapter.fileRevision(path) === revision);
-          }
+          const stat = await adapter.stat(path, true);
+          if (revision === null || !stat || stat.size !== node.size || stat.size < 0 || !Number.isSafeInteger(stat.size) ||
+            adapter.fileRevision(path) !== revision) continue;
+          // Never wait for a transfer while holding the placement queue.
+          const release = input.byteBudget.tryRead(stat.size);
+          if (!release) continue;
+          try {
+            const data = await adapter.readBinary(path);
+            if (data.length !== stat.size || await sha256Bytes(data) !== node.syncedSha256) continue;
+          } finally { release(); }
+          await remove(path, 'file', () => adapter.fileRevision(path) === revision);
         }
       }
-      for (const path of [...input.createdFolders].sort((a, b) => b.length - a.length)) {
+      for (const path of (await input.createdFolders()).sort((a, b) => b.length - a.length)) {
         if (record.kind === 'folder' && (!top || path === top || path.startsWith(`${top}/`)) &&
           safe(path) && await adapter.pathExists(path)) await remove(path, 'folder');
       }
@@ -146,15 +151,18 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
 }
 
 export async function prunePlacementParents(adapter: VaultAdapter, registry: Registry, path: string,
-  protectedPaths: readonly string[], receipts: PluginDeleteReceipts): Promise<void> {
+  protectedPaths: readonly string[], receipts: PluginDeleteReceipts, verify?: () => Promise<boolean>): Promise<void> {
   if (!path) return;
   const parts = removalSegments(path, adapter.configDir);
   while (parts.length > 1) {
     parts.pop();
     const parent = parts.join('/');
-    if (overlaps(protectedPaths, parent) || !(await registry.createdFolders()).includes(parent) ||
-      !await empty(adapter, parent) || !(await registry.createdFolders()).includes(parent) ||
-      overlaps(protectedPaths, parent)) return;
+    if (overlaps(protectedPaths, parent)) return;
+    const kind = await exactKind(adapter, parent);
+    if (!kind) continue;
+    if (kind !== 'folder' || !(await registry.createdFolders()).includes(parent) ||
+      !await empty(adapter, parent) || await verify?.() === false ||
+      overlaps(protectedPaths, parent) || !(await registry.createdFolders()).includes(parent)) return;
     await removeEntry(adapter, receipts, protectedPaths, parent, 'folder');
     await registry.setCreatedFolder(parent, false);
   }

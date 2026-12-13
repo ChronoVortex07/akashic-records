@@ -54,11 +54,34 @@ export interface VaultAdapter {
 
 /** The physical adapter can recheck placement ownership after its asynchronous disk checks. */
 export interface RawVaultAdapter extends VaultAdapter {
+  /** Cleanup must size a source on disk even when the loaded index is stale. */
+  stat(path: string, physical?: boolean): Promise<{ mtime: number; size: number } | null>;
   /** Exact physical kind, including occupants absent from the loaded-file index. */
   placementKind(path: string): Promise<LocalEntry['kind'] | null>;
   /** For a new claim, require the exact object returned by exclusive creation. */
   folderCreatedAt?(path: string, claim?: boolean): Promise<number | null>;
   removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void>;
+}
+
+/** Prove each validated component against its parent, including non-syncable raw names. */
+export async function physicalKind(raw: {
+  list(path: string): Promise<LocalDirectoryListing>;
+  exists(path: string): Promise<boolean>;
+}, path: string, parts: string[]): Promise<LocalEntry['kind'] | null> {
+  let parent = '';
+  for (const part of parts) {
+    const child = parent ? `${parent}/${part}` : part;
+    const { files, folders } = await raw.list(parent);
+    const key = nameKey(child);
+    const matches = [...files, ...folders].filter((entry) => nameKey(entry) === key);
+    if (!matches.length && !await raw.exists(child) && (child === path || !await raw.exists(path))) return null;
+    if (matches.length !== 1 || matches[0] !== child || (child !== path && !folders.includes(child))) {
+      throw new Error(`Unverified vault path: ${child}`);
+    }
+    if (child === path) return folders.includes(child) ? 'folder' : 'file';
+    parent = child;
+  }
+  throw new Error('Invalid placement');
 }
 
 /** Raw entries can have non-syncable names. Never rewrite them or enter vault-private directories. */
