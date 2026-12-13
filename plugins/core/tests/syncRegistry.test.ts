@@ -3,6 +3,7 @@ import { type App, Vault } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
+import { PlacementIndex } from '../src/sync/placements';
 import {
   migrateLegacyBinding,
   accountScopeKey,
@@ -20,6 +21,7 @@ import {
   type QueuedOp,
   type Transfer,
 } from '../src/sync/store';
+import { MemoryVault } from './memoryVault';
 
 const INSTALL_ID = '1010101010101010';
 const ROOT_ID = '20202020202020202020202020202020';
@@ -235,6 +237,48 @@ describe('sync registry', () => {
     again.close();
   });
 
+  it('protects folded and ambiguous legacy destinations across placement and directory renames', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb, scope);
+    await registry.putRoot(root);
+    registry.close();
+    const store = await openLocalStore(root.storeName, idb);
+    const old = { ...binding, rescueFolder: 'Local', rescueRenames: [
+      { path: 'Straße/Private.md' }, { path: 'Mixed/Private.md' }, { path: 'Unused/Private.md' },
+    ] };
+    await store.setBinding(old);
+    store.close();
+    const vault = new MemoryVault({
+      'PROJECTS/LOCAL/a.md': 'first', 'PROJECTS/local/b.md': 'second',
+      'PROJECTS/MIXED/a.md': 'other', 'PROJECTS/mixed/PRIVATE.md': 'private',
+      'PROJECTS/Unused/other.md': 'public',
+    }, '.obsidian', { 'PROJECTS/STRASSE/PRIVATE.MD': 'hidden' });
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: FILE_ID }, vault);
+    const index = new PlacementIndex([root], new Map(), vault.configDir, await other.localPaths());
+    for (const path of ['PROJECTS/LOCAL/a.md', 'PROJECTS/local/b.md', 'PROJECTS/mixed/PRIVATE.md',
+      'PROJECTS/STRASSE/PRIVATE.MD']) expect(index.resolve(path)).toBeNull();
+    expect(index.resolve('PROJECTS/Unused/Private.md')?.rootId).toBe(ROOT_ID);
+    expect(index.resolve('PROJECTS/MIXED/a.md')?.rootId).toBe(ROOT_ID);
+    other.close();
+  });
+
+  it('rejects vault-top trash destinations before any migration adapter probe', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    const store = await openLocalStore(`akashic-records-sync:${INSTALL_ID}`, idb);
+    const old = { ...binding, rescueFolder: '.TRASH', rescueRenames: [{ path: '.trash/Private.md' }] };
+    await store.setBinding(old);
+    const vault = { configDir: '.obsidian', pathExists: vi.fn(async () => false),
+      listPath: vi.fn(async () => ({ files: [], folders: [] })) };
+    await migrateLegacyBinding(registry, store, INSTALL_ID, async () => undefined, vault);
+    expect(vault.pathExists).not.toHaveBeenCalled();
+    expect(vault.listPath).not.toHaveBeenCalled();
+    expect(await registry.localPaths()).toEqual([]);
+    expect(await store.getBinding()).toEqual(binding);
+    store.close();
+    registry.close();
+  });
+
   it('file bindings reserve only occupied vault-top locations, leaving unused choices available', async () => {
     const idb = new IDBFactory();
     const registry = await openRegistry(INSTALL_ID, idb);
@@ -244,7 +288,7 @@ describe('sync registry', () => {
     const old = { ...binding, rescueFolder: 'Unsynced changes', rescueFolderMove: { from: 'Unsynced changes', to: 'Moved' } };
     await store.setBinding(old);
     store.close();
-    const vault = { pathExists: async (path: string) => path === 'Moved' };
+    const vault = new MemoryVault({ 'Moved/Private.md': 'private' });
     const again = await openRegistry(INSTALL_ID, idb, undefined, vault);
     expect(await again.localPaths()).toEqual(['Moved']);
     again.close();

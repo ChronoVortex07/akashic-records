@@ -240,7 +240,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     try {
       const retiredKey = 'akashic-records-rescue-folders';
       if (this.app.loadLocalStorage(retiredKey) != null) this.app.saveLocalStorage(retiredKey, null);
-    } catch { /* The obsolete list is never consulted during setup. */ }
+    } catch {
+      // Storage errors can include the obsolete paths and nonces.
+      console.warn('akashic-records:preference-retirement-failed');
+    }
     this.syncRegistry = syncRegistry;
     const secrets: SecretStore = {
       get: (name) => this.app.secretStorage.getSecret(name),

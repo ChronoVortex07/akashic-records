@@ -80,6 +80,26 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it.each(['binding', 'pendingBinding'])('leaves a malformed legacy upgradeReset untouched in %s', async (key) => {
+    const idb = new IDBFactory();
+    const store = await openLocalStore('bad-reset', idb);
+    const raw = await new Promise<IDBDatabase>((resolve) => {
+      const request = idb.open('bad-reset');
+      request.onsuccess = () => resolve(request.result);
+    });
+    const original = { key, value: { ...binding, role: 'editor', upgradeReset: null, rescueFolder: 'Local' } };
+    const write = raw.transaction('meta', 'readwrite');
+    write.objectStore('meta').put(original);
+    await new Promise<void>((resolve) => { write.oncomplete = () => resolve(); });
+    await expect(store.migrateLocalPaths(async () => undefined)).rejects.toThrow(`invalid ${key}`);
+    const read = raw.transaction('meta');
+    const saved = read.objectStore('meta').get(key);
+    await new Promise<void>((resolve) => { read.oncomplete = () => resolve(); });
+    expect(saved.result).toEqual(original);
+    raw.close();
+    store.close();
+  });
+
   it('old pending and committed bindings migrate without losing a reset or access-loss claim', async () => {
     const idb = new IDBFactory();
     const name = 'old-bindings';

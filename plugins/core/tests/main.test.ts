@@ -24,6 +24,7 @@ import type { BindingPlan } from '../src/sync/binding';
 import { FileManager, type FilesApi } from '../src/sync/files';
 import { ByteBudget } from '../src/sync/byteBudget';
 import { sha256Bytes } from '../src/sync/hash';
+import { seedLegacyStore } from './legacyStore';
 import { MemoryVault } from './memoryVault';
 import { migrateLegacyBinding, type RootRecord } from '../src/sync/registry';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
@@ -1704,6 +1705,46 @@ describe('plugin account wiring', () => {
     expect(preview.sharedVaultEmpty).toBe(true);
     expect(preview.sharedVaultBlockers ?? []).toEqual([]);
     f.store.close();
+  });
+
+  it('refuses startup before upload when an editor has a malformed legacy upgradeReset', async () => {
+    const { plugin, secrets } = setup();
+    const old = { serviceUrl: BASE, userId: USER.id, vaultId: 'a'.repeat(32), vaultName: 'Team',
+      boundAt: 1, role: 'editor' as const, upgradeReset: 'true' };
+    await seedLegacyStore(indexedDB, `akashic-records-sync:${INSTALL_ID}`, old, [], 0);
+    secrets.set(sessionSecretName(INSTALL_ID), JSON.stringify({ v: 1, base_url: BASE,
+      refresh_token: 'refresh-token', device_session_id: '1'.repeat(32), user: USER, device_name: 'Linux desktop' }));
+    const vault = new MemoryVault({ 'viewer.bin': 'private' });
+    Object.assign(plugin, { vaultAdapter: vault });
+    const start = vi.spyOn(SyncEngine.prototype, 'startAll');
+    const upload = vi.spyOn(SyncApi.prototype, 'startUpload');
+    await expect(plugin.onload()).rejects.toThrow('invalid binding');
+    expect(start).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(vault.calls).toEqual([]);
+  });
+
+  it('reports only a diagnostic ID on failed preference removal and retries on the next load', async () => {
+    const key = 'akashic-records-rescue-folders';
+    const storage = new Window().localStorage;
+    const value = JSON.stringify([{ path: 'Private', nonce: 'a'.repeat(32) }]);
+    storage.setItem(key, value);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const fail of [true, false]) {
+      const { app, plugin } = setup();
+      app.loadLocalStorage.mockImplementation((name) => name === 'akashic-records-install-id' ? INSTALL_ID : storage.getItem(name));
+      app.saveLocalStorage.mockImplementation((name: string, next: string | null) => {
+        if (fail) throw new Error(value);
+        if (next === null) storage.removeItem(name);
+      });
+      await plugin.onload();
+      try {
+        expect(plugin.sessions.getState()).toEqual({ kind: 'signed_out' });
+        expect(app.saveLocalStorage).toHaveBeenCalledExactlyOnceWith(key, null);
+        expect(storage.getItem(key)).toBe(fail ? value : null);
+        expect(warn.mock.calls).toEqual([['akashic-records:preference-retirement-failed']]);
+      } finally { plugin.onunload(); }
+    }
   });
 
   it('an old rescue folder and marker are ordinary occupants and survive upgrade', async () => {

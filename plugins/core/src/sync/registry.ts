@@ -404,7 +404,7 @@ class IndexedDbRegistry implements Registry {
 
   private async reserveOldLocations(record: RootRecord): Promise<void> {
     for (const rel of legacyLocalPaths(record)) {
-      await reserveExisting(this, record.kind === 'file' ? rel : joinPath(record.path, rel), this.migrationVault);
+      await reserveLegacyPath(this, record.kind === 'file' ? rel : joinPath(record.path, rel), this.migrationVault);
     }
   }
 
@@ -913,13 +913,29 @@ class IndexedDbRegistry implements Registry {
   }
 }
 
-type MigrationVault = Pick<RawVaultAdapter, 'pathExists'>;
+type MigrationVault = Pick<RawVaultAdapter, 'pathExists' | 'listPath' | 'configDir'>;
 
-async function reserveExisting(registry: Registry, path: string, vault?: MigrationVault): Promise<void> {
+async function reserveLegacyPath(registry: Registry, path: string, vault?: MigrationVault, required = false): Promise<void> {
   // Older bindings selected a name even when no folder was ever created. Leave
   // unused names available. Invalid paths already fall outside the placement index.
-  if (!path || path.split('/').some((part) => validateName(part) !== null)) return;
-  if (!vault || await vault.pathExists(path)) await registry.reserveLocalPath(path);
+  const parts = path.split('/');
+  if (nameKey(parts[0]!) === '.trash' || parts.some((part) => validateName(part) !== null)) return;
+  if (vault?.configDir && relativePath(path, vault.configDir) !== null) return;
+  if (!required && vault && !await vault.pathExists(path)) {
+    // Follow the physical spelling through each parent, including unindexed
+    // entries. One folded reservation covers every spelling on ambiguity.
+    let parent = '';
+    for (const [index, part] of parts.entries()) {
+      const { files, folders } = await vault.listPath(parent);
+      const key = nameKey(joinPath(parent, part));
+      const matches = [...folders, ...files].filter((entry) => nameKey(entry) === key);
+      if (!matches.length) return;
+      if (matches.length > 1 || index === parts.length - 1) break;
+      parent = matches[0]!;
+      if (!folders.includes(parent)) return;
+    }
+  }
+  await registry.reserveLocalPath(path);
 }
 
 export async function openRegistry(
@@ -995,8 +1011,8 @@ async function migrateVaultReservations(
     if (!databases.has(storeName)) continue; // Never recreate a store retired by cleanup.
     const store = await openLocalStore(storeName, idb);
     try {
-      await store.migrateLocalPaths(async (rel) => {
-        for (const parent of parents) await reserveExisting(registry, joinPath(parent, rel), adapter);
+      await store.migrateLocalPaths(async (rel, required) => {
+        for (const parent of parents) await reserveLegacyPath(registry, joinPath(parent, rel), adapter, required);
       });
     } finally { store.close(); }
   }
@@ -1050,7 +1066,7 @@ export async function migrateLegacyBinding(
   adapter?: MigrationVault,
 ): Promise<RootRecord | null> {
   // A vault-top binding can predate the registry or have completed its earlier migration.
-  await legacyStore.migrateLocalPaths((path) => reserveExisting(registry, path, adapter));
+  await legacyStore.migrateLocalPaths((path, required) => reserveLegacyPath(registry, path, adapter, required));
   const legacyStoreName = `${LEGACY_STORE_PREFIX}${installId}`;
   const alreadyMigrated = (await registry.roots()).find((record) => record.storeName === legacyStoreName);
   const migrationRegistry = asMigrationRegistry(registry);

@@ -1952,6 +1952,30 @@ describe('SyncEngine lifecycle', () => {
     expect(await f.store.getBinding()).not.toHaveProperty('rescueFolder');
   });
 
+  it.each(['viewer', 'editor'] as const)('a case-only rename before migration keeps private bytes local (%s)', async (role) => {
+    const f = await makeFixture();
+    const operations = vi.spyOn(f.api, 'applyOps');
+    const old = { ...binding(f.server), role, rescueFolder: 'Unsynced changes' };
+    await f.vault.writeText('Unsynced changes/private.md', 'private note');
+    await f.vault.writeBinary('Unsynced changes/private.bin', new Uint8Array([1, 2, 3]));
+    await f.vault.rename(old.rescueFolder, 'UNSYNCED CHANGES');
+    f.vault.calls.length = 0;
+
+    await f.start(old);
+    await f.engine.rootsSettled();
+    f.vault.emit({ type: 'create', path: 'UNSYNCED CHANGES/private.bin', kind: 'file' });
+    await routingSettled(f.engine);
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent')).toEqual([]);
+    expect(f.engine.rootForPath('UNSYNCED CHANGES/private.md')?.rootId).toBeUndefined();
+    expect(f.engine.rootForPath('Unsynced changes/private.bin')?.rootId).toBeUndefined();
+    expect(await f.vault.readText('UNSYNCED CHANGES/private.md')).toBe('private note');
+    expect(await f.vault.readBinary('UNSYNCED CHANGES/private.bin')).toEqual(new Uint8Array([1, 2, 3]));
+    expect((await f.store.nodes()).map((node) => node.path)).toEqual(['Note.md']);
+    expect(await f.store.queued()).toEqual([]);
+    expect(operations).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
   it.each(['viewer', 'editor'] as const)('a saved local reservation protects old contents for a %s', async (role) => {
     const f = await makeFixture();
     const operations = vi.spyOn(f.api, 'applyOps');
@@ -4757,7 +4781,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     started = true;
     await durableStore.setBinding(selected);
     if (!migrationAttempted) {
-      await migrateLegacyBinding(registry, durableStore, installId, async () => undefined);
+      await migrateLegacyBinding(registry, durableStore, installId, async () => undefined, vault);
       migrationAttempted = true;
     }
     const existing = (await registry.roots()).find(({ rootId }) => rootId === selected.vaultId);

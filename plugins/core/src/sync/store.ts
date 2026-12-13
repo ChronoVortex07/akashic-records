@@ -262,6 +262,8 @@ export class LocalStoreError extends Error {
   }
 }
 
+type ReserveMigrationPath = (path: string, required?: boolean) => Promise<void>;
+
 export interface LocalStore {
   setAdmission(admission: Admission): void;
   exportSubtree(topNodeId: string, kind: RootKind): Promise<SubtreeExport>;
@@ -271,7 +273,7 @@ export interface LocalStore {
   relistRequired(): Promise<boolean>;
   setRelistRequired(required: boolean): Promise<void>;
   close(): void;
-  migrateLocalPaths(reserve: (path: string) => Promise<void>): Promise<void>;
+  migrateLocalPaths(reserve: ReserveMigrationPath): Promise<void>;
   getBinding(): Promise<Binding | null>;
   setBinding(binding: Binding | null): Promise<void>;
   getPendingBinding(): Promise<Binding | null>;
@@ -541,6 +543,7 @@ class IndexedDbLocalStore implements LocalStore {
   }
 
   private async bindingRecord(key: 'binding' | 'pendingBinding', next?: Binding | null): Promise<Binding | null> {
+    if (next && !isBinding(next)) throw invalidStoredValue(key);
     const transaction = this.database.transaction(META, 'readwrite');
     const meta = transaction.objectStore(META);
     let value = next;
@@ -567,19 +570,45 @@ class IndexedDbLocalStore implements LocalStore {
     return binding;
   }
 
-  /** Reserve both bindings' locations before rewriting either record. There is no
-   * transaction across databases, so a failed reservation must be safe to repeat. */
-  async migrateLocalPaths(reserve: (path: string) => Promise<void>): Promise<void> {
-    const [committed, pending, staged] = await Promise.all([
-      this.readMeta('binding'), this.readMeta('pendingBinding'), this.readMeta(PENDING_LOCAL_PATHS),
+  /** Reserve before rewriting either binding or letting replay/reset consume a
+   * journal. Cross-database writes can fail partway through and must be repeatable. */
+  async migrateLocalPaths(reserve: ReserveMigrationPath): Promise<void> {
+    const [committed, pending, staged, journals] = await Promise.all([
+      this.readMeta('binding'), this.readMeta('pendingBinding'), this.readMeta(PENDING_LOCAL_PATHS), this.bindingJournal(),
     ]);
+    if (committed && !isBinding(committed.value)) throw invalidStoredValue('binding');
+    if (pending && !isBinding(pending.value)) throw invalidStoredValue('pendingBinding');
     const paths = new Set([...legacyLocalPaths(committed?.value), ...legacyLocalPaths(pending?.value),
       ...pendingPaths(staged)]);
+    const copies = journals.filter((entry) =>
+      entry.action === 'remote' && 'reserveLocal' in entry && entry.reserveLocal === true);
+    for (const entry of copies) {
+      if (!entry.conflictPath) throw invalidStoredValue('binding journal');
+      // Unlike a folder choice, a journal records an explicit reservation obligation.
+      await reserve(entry.conflictPath, true);
+      if (entry.stage === 'planned') {
+        // The old rename may or may not have reached disk. Protect any remaining
+        // source in place instead of attempting a new preservation rename.
+        paths.add(entry.path);
+      }
+    }
     for (const path of paths) await reserve(path);
     if (committed) await this.getBinding();
     if (pending) await this.getPendingBinding();
-    if (!paths.size) return;
-    const transaction = this.database.transaction(META, 'readwrite');
+    if (!paths.size && !copies.length) return;
+    const transaction = this.database.transaction([META, BINDING_JOURNAL], 'readwrite');
+    const journal = transaction.objectStore(BINDING_JOURNAL);
+    for (const entry of copies) {
+      // Never resurrect a consumed journal or roll replay back to an older stage.
+      const current = await requestResult(journal.get(entry.id));
+      if (!isBindingJournalEntry(current) || !('reserveLocal' in current) || current.reserveLocal !== true ||
+        current.path !== entry.path || current.conflictPath !== entry.conflictPath) continue;
+      if (current.stage === 'planned') journal.delete(current.id);
+      else {
+        delete current.reserveLocal;
+        journal.put(current);
+      }
+    }
     const meta = transaction.objectStore(META);
     const remaining = pendingPaths(await requestResult(meta.get(PENDING_LOCAL_PATHS))).filter((path) => !paths.has(path));
     if (remaining.length) meta.put({ key: PENDING_LOCAL_PATHS, value: remaining });
@@ -1273,6 +1302,7 @@ function isBinding(value: unknown): value is Binding {
     (value.accessDiscardCount === undefined || typeof value.accessDiscardCount === 'number'
       && Number.isSafeInteger(value.accessDiscardCount) && value.accessDiscardCount >= 0) &&
     (value.accessReset === undefined || typeof value.accessReset === 'boolean') &&
+    (value.upgradeReset === undefined || typeof value.upgradeReset === 'boolean') &&
     (value.accessLost === undefined || value.accessLost === 'removed' || value.accessLost === 'left') &&
     (value.accessLossNotified === undefined || typeof value.accessLossNotified === 'boolean') &&
     (value.accessNoticeClaimed === undefined || typeof value.accessNoticeClaimed === 'boolean');
@@ -1467,7 +1497,8 @@ function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
       typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1) &&
     (value.deferredKey === undefined || typeof value.deferredKey === 'string') &&
     (value.pendingFileRename === undefined || typeof value.pendingFileRename === 'boolean') &&
-    (value.localOnly === undefined || typeof value.localOnly === 'boolean');
+    (value.localOnly === undefined || typeof value.localOnly === 'boolean') &&
+    (value.reserveLocal === undefined || typeof value.reserveLocal === 'boolean');
 }
 
 function isRetryCount(value: unknown): value is number {

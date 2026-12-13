@@ -1,9 +1,13 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import type { VaultAdapter } from '../src/sync/adapter';
 import type { FeedEvent, NodeView, OpResult, TreeOp, TreeSnapshot } from '../src/sync/contract';
 import type { FileHooks } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
+import { PlacedRootAdapter } from '../src/sync/placedAdapter';
+import { PlacementIndex } from '../src/sync/placements';
+import { migrateLegacyBinding, openRegistry, type RootRecord } from '../src/sync/registry';
 import { RoleGate } from '../src/sync/roleGate';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync, type DocHooks, type TreeApi } from '../src/sync/tree';
@@ -85,7 +89,7 @@ const makeStore = (() => {
 const makeTree = (
   api: TreeApi,
   store: LocalStore,
-  adapter: MemoryVault,
+  adapter: VaultAdapter,
   docs = new RecordingDocs(),
   files = new RecordingFiles(),
   maxFileBytes = () => 268_435_456,
@@ -2317,6 +2321,104 @@ describe('TreeSync file nodes', () => {
     expect(await store.queued()).toEqual([]);
     expect(await store.deferred()).toEqual([]);
     expect(await adapter.readText(path)).toBe('unsent');
+  });
+
+  const copyPath = 'scan (from Phone).pdf';
+  const interrupted = {
+    id: 'interrupted', vaultId: VAULT_ID, action: 'remote', stage: 'conflict-linked', kind: 'file',
+    path: 'scan.pdf', node: fileView(), conflictPath: copyPath, conflictNodeId: COLLISION_ID,
+    localOnly: true, reserveLocal: true,
+  } as const;
+
+  it.each(['replay', 'reset'] as const)('an interrupted preservation copy stays local across accounts after %s', async (recovery) => {
+    const idb = new IDBFactory();
+    const installId = 'interrupted-copy';
+    const scope = { serviceUrl: 'https://service.test', userId: CHILD_ID };
+    const root: RootRecord = { rootId: VAULT_ID, storeName: 'placed', path: 'Projects', name: 'Projects',
+      kind: 'folder', role: 'editor', ownerName: 'Alex', state: 'active' };
+    const original = await openRegistry(installId, idb, scope);
+    await original.putRoot(root);
+    original.close();
+    const store = await openLocalStore(root.storeName, idb);
+    const binding = { ...scope, vaultId: VAULT_ID, vaultName: root.name, role: 'editor', boundAt: 1 } as const;
+    await store.setBinding(binding);
+    await store.mutate({ putNodes: [fileNode()], putBindingJournal: [interrupted],
+      putUnsyncable: [{ path: copyPath, kind: 'file', nodeId: COLLISION_ID, reason: 'preserved-local' }] });
+    store.close();
+
+    const path = `Projects/${copyPath}`;
+    const vault = new MemoryVault({ [path]: 'private bytes' });
+    const registry = await openRegistry(installId, idb, scope, vault);
+    const reopened = await openLocalStore(root.storeName, idb);
+    if (recovery === 'reset') {
+      await reopened.resetRefusedWork({ ...binding, role: 'viewer' });
+    } else {
+      const index = new PlacementIndex([root], new Map(), vault.configDir, await registry.localPaths());
+      const { tree } = makeTree(fileApi([fileView()]), reopened, new PlacedRootAdapter(vault, root, index));
+      await tree.start();
+      tree.dispose();
+    }
+    expect(await reopened.bindingJournal()).toEqual([]);
+    reopened.close();
+    registry.close();
+
+    const other = await openRegistry(installId, idb, { ...scope, userId: FOLDER_ID }, vault);
+    expect(await other.roots()).toEqual([]);
+    expect(await other.localPaths()).toEqual([path]);
+    const top = { ...root, rootId: FOLDER_ID, path: '' };
+    const index = new PlacementIndex([top], new Map(), vault.configDir, await other.localPaths());
+    expect(index.resolve(path)).toBeNull();
+    expect(index.resolve('Projects/scan.pdf')?.rootId).toBe(top.rootId);
+    expect(await vault.readText(path)).toBe('private bytes');
+    other.close();
+  });
+
+  it.each(['before', 'after'])('keeps private bytes in place when interrupted %s a planned preservation rename', async (when) => {
+    const idb = new IDBFactory();
+    const installId = 'planned-copy';
+    const registry = await openRegistry(installId, idb);
+    const store = await openLocalStore(`akashic-records-sync:${installId}`, idb);
+    const path = when === 'before' ? interrupted.path : copyPath;
+    const vault = new MemoryVault({ [path]: 'private bytes' });
+    const plan = { ...interrupted, stage: 'planned' as const };
+    await store.mutate({ putBindingJournal: [plan] });
+    await migrateLegacyBinding(registry, store, installId, async () => undefined, vault);
+    const { tree } = makeTree(fileApi(), store, vault);
+    await tree.start();
+    tree.dispose();
+    expect(await registry.localPaths()).toContain(path);
+    expect(await vault.readText(path)).toBe('private bytes');
+    expect(vault.calls.filter((call) => call.method === 'rename')).toEqual([]);
+    store.close();
+    registry.close();
+  });
+
+  it('retries a failed legacy copy reservation before allowing journal recovery', async () => {
+    const idb = new IDBFactory();
+    const installId = 'retry-copy';
+    const name = `akashic-records-sync:${installId}`;
+    const registry = await openRegistry(installId, idb);
+    const store = await openLocalStore(name, idb);
+    const vault = new MemoryVault({ [copyPath]: 'private bytes' });
+    await store.mutate({ putBindingJournal: [interrupted] });
+    vi.spyOn(registry, 'reserveLocalPath').mockRejectedValueOnce(new Error('reservation failed'));
+    await expect(migrateLegacyBinding(registry, store, installId, async () => undefined, vault))
+      .rejects.toThrow('reservation failed');
+    expect(await store.bindingJournal()).toEqual([interrupted]);
+    expect(await registry.localPaths()).toEqual([]);
+    store.close();
+    registry.close();
+
+    const again = await openRegistry(installId, idb);
+    const reopened = await openLocalStore(name, idb);
+    await migrateLegacyBinding(again, reopened, installId, async () => undefined, vault);
+    expect(await again.localPaths()).toEqual([copyPath]);
+    const [replay] = await reopened.bindingJournal();
+    expect(replay).toMatchObject({ stage: 'conflict-linked', localOnly: true, conflictPath: copyPath });
+    expect(replay).not.toHaveProperty('reserveLocal');
+    expect(await vault.readText(copyPath)).toBe('private bytes');
+    reopened.close();
+    again.close();
   });
 
   it.each(['planned', 'local-renamed', 'conflict-linked'] as const)('recovers an occupied file split after a crash at %s', async (stage) => {
