@@ -3,6 +3,7 @@ import { TFile, TFolder, Vault } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
+import { deferred, flush } from './helpers';
 import { MemoryVault } from './memoryVault';
 
 const makeAdapter = (configDir = '.obsidian') => {
@@ -44,7 +45,7 @@ function deletionFixture() {
   Object.assign(vault.adapter, raw);
   vi.spyOn(vault, 'trash');
   vi.spyOn(vault, 'delete');
-  return { adapter, vault, hidden, raw };
+  return { adapter, vault, hidden, raw, unindex };
 }
 
 describe('ObsidianVaultAdapter', () => {
@@ -358,6 +359,96 @@ describe('ObsidianVaultAdapter', () => {
     adapter.onChange((change) => changes.push(change));
     await vault.delete(folder);
     expect(changes).toEqual([{ type: 'delete', path: 'A', kind: 'folder' }]);
+  });
+
+  it('keeps a late echo only for the physically removed folder while its index is stale', async () => {
+    const { adapter, vault, raw, unindex } = deletionFixture();
+    const folder = await vault.createFolder('A');
+    const changes: unknown[] = [];
+    adapter.onChange((change) => changes.push(change));
+    raw.rmdir.mockResolvedValueOnce(undefined);
+    raw.exists.mockResolvedValueOnce(false);
+    await expect(adapter.removePermanent(folder.path, 'folder')).rejects.toThrow('Vault path still indexed');
+    await unindex(folder);
+    expect(changes).toEqual([]);
+    await vault.delete(await vault.createFolder(folder.path));
+    expect(changes).toEqual([{ type: 'delete', path: 'A', kind: 'folder' }]);
+  });
+
+  it('joins overlapping file removals so a rejected duplicate cannot clear the first delete receipt', async () => {
+    const { adapter, vault, unindex } = deletionFixture();
+    const file = await vault.create('Note.md', 'shared');
+    const changes: unknown[] = [];
+    adapter.onChange((change) => changes.push(change));
+    const started = deferred<void>(), resume = deferred<void>();
+    vi.mocked(vault.delete).mockImplementationOnce(async (target) => {
+      started.resolve();
+      await resume.promise;
+      await unindex(target);
+    }).mockRejectedValueOnce(new Error('Duplicate delete'));
+
+    const first = adapter.removePermanent(file.path, 'file');
+    await started.promise;
+    const results = Promise.allSettled([first, adapter.removePermanent(file.path, 'file')]);
+    await flush(); // Let any duplicate mutation reject and run its cleanup before the original emits.
+    resume.resolve();
+    const settled = await results;
+    expect(changes).toEqual([{ type: 'delete', path: file.path, kind: 'file', permanentDeleteEcho: true }]);
+    expect(vault.delete).toHaveBeenCalledExactlyOnceWith(file);
+    expect(settled.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+  });
+
+  it('shares verification even when another removal starts inside the first listing', async () => {
+    const { adapter, vault, raw } = deletionFixture();
+    const file = await vault.create('Note.md', 'shared');
+    const list = raw.list.getMockImplementation()!;
+    const started = deferred<void>();
+    let joined!: Promise<void>;
+    raw.list.mockImplementationOnce(async (parent) => {
+      joined = adapter.removePermanent(file.path, 'file');
+      started.resolve();
+      return list(parent);
+    });
+    const original = adapter.removePermanent(file.path, 'file');
+    await started.promise;
+    await Promise.all([original, joined]);
+    expect(raw.list).toHaveBeenCalledOnce();
+    expect(vault.delete).toHaveBeenCalledExactlyOnceWith(file);
+  });
+
+  it('rejects a mismatched kind or placement without disturbing the pending folder deletion', async () => {
+    const { adapter, vault, raw, unindex } = deletionFixture();
+    const folder = await vault.createFolder('A');
+    const changes: unknown[] = [];
+    adapter.onChange((change) => changes.push(change));
+    raw.rmdir.mockImplementationOnce(async () => {
+      await expect(adapter.removePermanent(folder.path, 'file')).rejects.toThrow();
+      const verify = () => { throw new Error('Placement changed'); };
+      await expect(adapter.removePermanent(folder.path, 'folder', verify)).rejects.toThrow('Placement changed');
+      await unindex(folder);
+    });
+    await adapter.removePermanent(folder.path, 'folder');
+    expect(raw.rmdir).toHaveBeenCalledOnce();
+    expect(changes).toEqual([{ type: 'delete', path: 'A', kind: 'folder', permanentDeleteEcho: true }]);
+  });
+
+  it('shares a failed index check with joiners and releases the object for a retry', async () => {
+    const { adapter, vault, raw } = deletionFixture();
+    const folder = await vault.createFolder('A');
+    const checking = deferred<void>(), exists = deferred<boolean>();
+    raw.rmdir.mockResolvedValueOnce(undefined);
+    raw.exists.mockImplementationOnce(() => { checking.resolve(); return exists.promise; });
+    const first = adapter.removePermanent(folder.path, 'folder');
+    await checking.promise;
+    const results = Promise.allSettled([first, adapter.removePermanent(folder.path, 'folder')]);
+    await flush();
+    const failure = new Error('Index check failed');
+    exists.reject(failure);
+    expect(await results).toEqual(Array(2).fill({ status: 'rejected', reason: failure }));
+    expect(raw.rmdir).toHaveBeenCalledOnce();
+    await adapter.removePermanent(folder.path, 'folder');
+    expect(raw.rmdir).toHaveBeenCalledTimes(2);
+    expect(vault.getAbstractFileByPath(folder.path)).toBeNull();
   });
 
   it('rejects an indexed file replaced during its physical check', async () => {

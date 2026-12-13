@@ -110,6 +110,38 @@ describe('change router', () => {
     }
   });
 
+  it('consumes a delayed folder deletion while the plugin is waiting for the physical existence check', async () => {
+    const vault = new Vault();
+    const folder = await vault.createFolder('Akashic');
+    const checking = deferred<void>(), exists = deferred<boolean>();
+    const rmdir = vi.fn(async () => {}); // Physical removal finishes before the vault updates its index.
+    Object.assign(vault.adapter, {
+      list: async (path: string) => ({ files: [], folders: path ? [] : [folder.path] }),
+      stat: async () => ({ type: 'folder' }),
+      rmdir,
+      exists: () => { checking.resolve(); return exists.promise; },
+    });
+    const adapter = new ObsidianVaultAdapter({ vault } as App);
+    const deletes = new PluginDeleteReceipts(), moves = new MoveBackReceipts();
+    const index = placementIndex();
+    const routes: Routed[] = [];
+    adapter.onChange((change) => {
+      if (!deletes.consume(change)) routes.push(...routeChange(change, index, moves));
+    });
+
+    const removing = adapter.removePermanent(folder.path, 'folder');
+    await checking.promise;
+    expect(rmdir).toHaveBeenCalledExactlyOnceWith(folder.path, false);
+    await vault.delete(folder); // Obsidian catches up while exists() is pending.
+    expect(routes).toEqual([]);
+    exists.resolve(false);
+    await removing;
+    vault.trigger('delete', folder);
+    expect(routes).toEqual([]);
+    await vault.delete(await vault.createFolder(folder.path));
+    expect(routes).toEqual([{ type: 'topDeleted', rootId: FIRST, mounted: false }]);
+  });
+
   it('a permanent plugin delete is consumed before top-deletion routing', async () => {
     const record = { ...root(FIRST, 'Inbox/Placed.md'), kind: 'file' as const };
     const index = placementIndex([record]);
