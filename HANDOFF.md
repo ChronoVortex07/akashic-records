@@ -5,9 +5,10 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
-## NOW (2026-12-14) — read first: branch `no-trace-access` (piece 1 of the 2026-12-13 brainstorm)
+## NOW (2026-12-14) — read first: no-trace access (piece 1 of the 2026-12-13 brainstorm) is on local `main`
 
-- **Not merged, not pushed, not deployed.** Local branch `no-trace-access` at `5bb063b` = 78 commits over main `950df81`.
+- **Merged into local `main` (fast-forward, owner's choice 2026-12-14); NOT pushed, NOT deployed, no beta.** 79 commits over
+  `950df81` (= origin/main). Full gate green on the merged result. Branch `no-trace-access` deleted.
   Spec `docs/superpowers/specs/2026-12-13-no-trace-access-design.md` (owner-approved), plan
   `docs/superpowers/plans/2026-12-13-no-trace-access.md`, as-built ADR-020, draft notes `docs/release-notes/0.7.0-beta.4.md`.
 - Owner principle (2026-12-13): **access controls outweigh saving files** — no `Unsynced changes/`, access loss deletes the
