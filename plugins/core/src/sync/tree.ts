@@ -109,6 +109,7 @@ interface LocalCreateOptions {
 interface RemoteConflictOptions {
   localOnly?: boolean;
   admission?: Admission;
+  sha256?: string;
   tracked?: LocalNode;
   snapshot?: TreeSnapshot;
 }
@@ -654,7 +655,7 @@ export class TreeSync {
       if (stats === null) return null;
       if (stats.size > this.maxFileBytes()) {
         const status: UnsyncableRecord = {
-          path, kind, reason: 'too-large', disk: stats,
+          path, kind, reason: 'too-large', disk: await this.roleGate?.oversizedReceipt(path, stats) ?? stats,
           ...(admission && { admission }),
           nodeId: options?.nodeId ?? this.unsyncableByPath.get(path)?.nodeId ?? newId(),
         };
@@ -1652,11 +1653,11 @@ export class TreeSync {
         const id = this.index.byPath(desiredPath);
         const tracked = id === null ? undefined : this.localNodes.get(id);
         const row = tracked ?? this.unsyncableByPath.get(desiredPath);
-        const admission = row && this.roleGate.retainedFileAdmission(row,
-          tracked ? undefined : await this.adapter.stat(desiredPath));
-        if (admission) {
+        const retained = row && await this.roleGate.retainedFileAdmission(row,
+          await this.adapter.stat(desiredPath), this.maxFileBytes());
+        if (retained) {
           await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey,
-            { admission, tracked, snapshot: relist?.snapshot });
+            { ...retained, tracked, snapshot: relist?.snapshot });
           return;
         }
       }
@@ -1758,7 +1759,7 @@ export class TreeSync {
     node: NodeView,
     path: string,
     deferredKey?: string,
-    { localOnly, admission, tracked, snapshot }: RemoteConflictOptions = {},
+    { localOnly, admission, sha256, tracked, snapshot }: RemoteConflictOptions = {},
   ): Promise<string> {
     if (this.roleGate?.role() === 'viewer' && !admission) {
       await this.roleGate.discard(path);
@@ -1791,7 +1792,7 @@ export class TreeSync {
       node: { ...node },
       conflictPath,
       conflictNodeId: tracked?.id ?? newId(),
-      ...(admission && { admission }),
+      ...(admission && { admission, sha256 }),
       ...(localOnly ? { localOnly: true } : {}),
       deviceLabel: this.deviceName,
       reservedPaths,
@@ -1822,7 +1823,7 @@ export class TreeSync {
       if (target === null) {
         // A failed rename may have left the original path open to a viewer replacement.
         const row = this.unsyncableByPath.get(journal.path);
-        if (this.roleGate?.restoring && row?.disk && !this.roleGate.retainedFileAdmission(row, source)) {
+        if (this.roleGate?.restoring && row?.disk && !await this.roleGate.retainedFileAdmission(row, source)) {
           await this.store.mutate({ deleteBindingJournalIds: [journal.id] });
           await this.applyUpsert(journal.node, journal.deferredKey, true);
           return;
@@ -1837,8 +1838,17 @@ export class TreeSync {
       await this.updatePreservedPaths(journal.path, journal.conflictPath, { putBindingJournal: [journal] });
     }
 
+    const tracked = this.localNodes.get(journal.conflictNodeId);
+    const recovery = journal.admission && !journal.localOnly && this.roleGate?.restoring ? this.roleGate : undefined;
+    if (recovery && tracked) {
+      const target = await this.adapter.stat(journal.conflictPath);
+      if (!journal.sha256 || !target || target.size > this.maxFileBytes() ||
+          await recovery.admissionHash(journal.conflictPath, target) !== journal.sha256) {
+        throw new Error('Conflict-copy attachment changed during recovery');
+      }
+    }
     if (journal.stage === 'local-renamed') {
-      const tracked = this.localNodes.get(journal.conflictNodeId);
+      let moved: UnsyncableRecord | undefined;
       if (journal.localOnly) {
         const record: UnsyncableRecord = {
           path: journal.conflictPath, nodeId: journal.conflictNodeId, kind: 'file', reason: 'preserved-local',
@@ -1848,6 +1858,14 @@ export class TreeSync {
       } else if (tracked?.path === journal.path) {
         await this.renameLocal({ type: 'rename', kind: 'file', oldPath: journal.path, path: journal.conflictPath },
           journal.admission);
+      } else if (recovery && !tracked) {
+        // Move only the original receipt. Even if the limit rose, the viewer
+        // sweep must verify the destination before writable adoption can run.
+        const source = this.unsyncableByPath.get(journal.path);
+        if (source?.reason !== 'too-large' || !journal.sha256 || source.disk?.sha256 !== journal.sha256) {
+          throw new Error('Missing conflict-copy admission');
+        }
+        moved = { ...source, nodeId: journal.conflictNodeId, path: journal.conflictPath };
       } else if (!tracked) {
         const linked = await this.createLocal(journal.conflictPath, journal.kind, {
           nodeId: journal.conflictNodeId, admission: journal.admission,
@@ -1858,7 +1876,13 @@ export class TreeSync {
         }
       }
       journal = requireRemoteConflict({ ...journal, stage: 'conflict-linked' });
-      await this.store.mutate({ putBindingJournal: [journal] });
+      await this.store.mutate({ putBindingJournal: [journal],
+        ...(moved && { putUnsyncable: [moved], deleteUnsyncablePaths: [journal.path] }),
+      });
+      if (moved) {
+        this.unsyncableByPath.delete(journal.path);
+        this.unsyncableByPath.set(moved.path, moved);
+      }
     }
 
     if (journal.stage === 'conflict-linked') {

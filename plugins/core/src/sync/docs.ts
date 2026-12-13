@@ -27,6 +27,8 @@ const REMOTE_RELAY = Symbol('akashic-remote-relay');
  * put a provider frame there. On open, the state-vector exchange includes
  * edits already persisted to networkDocument and rebroadcasts awareness. */
 class DocumentProvider extends HocuspocusProvider {
+  refusal?: Promise<void>;
+
   override send(...args: Parameters<HocuspocusProvider['send']>): void {
     const socket = this.configuration.websocketProvider;
     if (socket.webSocket?.readyState !== WebSocket.OPEN
@@ -50,11 +52,17 @@ interface DurabilityWaiter extends SyncWaiter {
   target: number;
 }
 
+/** Passed through Yjs so only an effective local edit gets an upload generation. */
+class DiskIngestion {
+  constructor(readonly nodeId: string, readonly diskBaseline: Uint8Array, readonly fileBehind: string[] | undefined) {}
+}
+
 interface PendingUpdate {
   sequence: number;
   update: Uint8Array;
   /** Only locally authored updates need an acknowledgement. */
   uploadId?: string;
+  ingestion?: DiskIngestion;
 }
 
 export type NoteStateKind =
@@ -96,7 +104,7 @@ interface ManagedDoc {
   /** Texts the file may still hold while the disk baseline describes newer editor text (`fileBehind`). */
   fileBehindTexts: Set<string>;
   needsServerDiskBaseline: boolean;
-  provider: HocuspocusProvider | null;
+  provider: DocumentProvider | null;
   lifecycleTail: Promise<void>;
   lifecycleQueued: number;
   once: Promise<void> | null;
@@ -124,6 +132,7 @@ interface ManagedDoc {
 }
 
 export interface DocManagerDeps {
+  topDeleted?: () => boolean;
   byteBudget?: ByteBudget;
   onNoteDocument?: (path: string, nodeId: string, doc: Y.Doc) => void;
   checkAccess?: CheckAccess;
@@ -148,6 +157,7 @@ export interface DocManagerDeps {
 const FILE_BEHIND_LIMIT = 32;
 
 export class DocManager implements DocHooks {
+  private readonly topDeleted?: () => boolean;
   private readonly onNoteDocument: DocManagerDeps['onNoteDocument'];
   private readonly checkAccess?: CheckAccess;
   private readonly accessReady?: () => boolean;
@@ -190,7 +200,11 @@ export class DocManager implements DocHooks {
     this.sharedSocketSource = typeof deps.socket === 'function' ? deps.socket : null;
     this.socket = typeof deps.socket === 'function' ? null : deps.socket ?? null;
     this.ownsSocket = deps.socket === undefined;
-    this.passes = new PassCache(deps.api, deps.now);
+    this.topDeleted = deps.topDeleted;
+    // A read grant cannot settle writable work. Treat it like a missing
+    // grant on initial connection, reconnect, token refresh and renewal.
+    this.passes = new PassCache(deps.api, deps.now,
+      (grant) => grant.mode === 'edit' || this.roleGate?.role() === 'viewer');
     this.onStatusChange = deps.onStatusChange ?? (() => undefined);
     this.onAwarenessChange = deps.onAwarenessChange ?? (() => undefined);
     this.retryScheduler = deps.retryScheduler ?? defaultRetryScheduler();
@@ -299,13 +313,15 @@ export class DocManager implements DocHooks {
     const failures: DocumentFailure[] = [];
     for (const work of this.notes.values()) {
       if (work.inventoryError) failures.push({ nodeId: work.id, kind: 'persistence', error: work.inventoryError.message });
+      if (work.revoked && (work.disk || work.upload || this.states.has(work.id))) {
+        failures.push({ nodeId: work.id, kind: 'revoked', error: 'Document access was revoked' });
+      }
     }
     let pendingUpdates = 0;
     for (const state of this.states.values()) {
       pendingUpdates += state.pendingUpdates.length;
       const failureKind = state.status.kind === 'persistence_retry' ? 'persistence'
-        : state.status.kind === 'renewal_retry' ? 'renewal'
-          : state.status.kind === 'revoked' ? 'revoked' : null;
+        : state.status.kind === 'renewal_retry' ? 'renewal' : null;
       if (failureKind !== null) failures.push({
         nodeId: state.nodeId,
         kind: failureKind,
@@ -321,6 +337,14 @@ export class DocManager implements DocHooks {
     for (const work of this.notes.values()) if (work.upload || work.disk) ids.add(work.id);
     for (const [id, state] of this.states) {
       if (state.pendingUpdates.some((update) => update.uploadId !== undefined)) ids.add(id);
+    }
+    return ids;
+  }
+
+  blockedNoteIds(): ReadonlySet<string> {
+    const ids = new Set<string>();
+    for (const work of this.notes.values()) {
+      if (work.revoked || work.disk?.blocked && !work.upload) ids.add(work.id);
     }
     return ids;
   }
@@ -754,7 +778,7 @@ export class DocManager implements DocHooks {
       work.reconcileDisk = true;
       return;
     }
-    work.disk = { text, snapshot: false };
+    work.disk = { text, snapshot: false, baseline: node.diskBaseline };
     if (node.noteUploadsTracked || work.upload || !updates.length || cachedText(updates) !== text) return;
     // A legacy log already contains this edit. Append an empty Yjs update to
     // tag its existing identities before a matching save advances the baseline.
@@ -807,6 +831,15 @@ export class DocManager implements DocHooks {
     }
     if (work.failedCheckpoint) await this.checkpoint(work, work.failedCheckpoint);
     if (!this.canRetry(work) || !work.needsRetry || await this.queuedCreate(id)) return;
+    // An explicit retry can beat the persistence timer. Finish the same
+    // transaction before interpreting the disk against its new baseline.
+    const loaded = this.states.get(id);
+    if (loaded?.pendingUpdates[0]?.ingestion && loaded.persistenceRetryTimer !== null) {
+      this.retryScheduler.clear(loaded.persistenceRetryTimer);
+      loaded.persistenceRetryTimer = null;
+      this.startPersistence(loaded);
+      await this.awaitDurable(loaded);
+    }
     const node = await this.note(id);
     if (!node) return;
     const missing = await this.adapter.stat(node.path) === null;
@@ -816,11 +849,12 @@ export class DocManager implements DocHooks {
         await this.restoreSynced(id);
         return;
       }
-      if (work.disk?.snapshot || !missing && (work.disk || work.reconcileDisk)) {
+      const captured = work.disk && (work.disk.snapshot || missing && this.topDeleted?.()) ? work.disk : undefined;
+      if (captured || !missing && (work.disk || work.reconcileDisk)) {
         // Ingestion can hand off to a generation that settles before its
         // write-back. Keep the disk job until the whole operation succeeds.
         work.reconcileDisk = true;
-        await this.ingestDiskAfterStartup(id, work.disk?.snapshot ? work.disk.text : undefined);
+        await this.ingestDiskAfterStartup(id, captured?.text, missing);
         work.reconcileDisk = false;
       }
       if (!work.needsReplay || work.failedCheckpoint || !this.canRetry(work) || missing && !work.upload) return;
@@ -876,7 +910,7 @@ export class DocManager implements DocHooks {
     this.onStatusChange();
   }
 
-  private async ingestDiskAfterStartup(nodeId: string, snapshot?: string): Promise<void> {
+  private async ingestDiskAfterStartup(nodeId: string, snapshot?: string, missing = false): Promise<void> {
     const snapshotHash = snapshot === undefined ? undefined : await sha256(snapshot);
     const node = await this.note(nodeId);
     if (node === null) return;
@@ -884,7 +918,7 @@ export class DocManager implements DocHooks {
     // still needs the lifecycle: a file that caught up must clear its marker.
     const work = this.workFor(nodeId);
     const reconciling = work.reconcileDisk && !work.disk;
-    if (!reconciling && node.fileBehind === undefined
+    if (!missing && !reconciling && node.fileBehind === undefined
       && node.syncedSha256 === (snapshotHash ?? await sha256(await this.adapter.readText(node.path)))) {
       this.clearDiskChange(nodeId);
       return;
@@ -894,6 +928,18 @@ export class DocManager implements DocHooks {
       let recoveredRevocation = false;
       const currentNode = await this.note(nodeId);
       if (currentNode === null) return;
+      // Deleted placements cannot supply a fresh read. Validate the captured
+      // text and its merge base under the same lifecycle as the ingestion.
+      if (missing && !work.disk?.snapshot) {
+        const disk = work.disk;
+        if (!disk || disk.text !== snapshot) return;
+        const blocked = !this.topDeleted?.() || !currentNode.diskBaseline || !sameBytes(disk.baseline, currentNode.diskBaseline);
+        if (!!disk.blocked !== blocked) {
+          disk.blocked = blocked;
+          this.onStatusChange();
+        }
+        if (blocked) return;
+      }
       // Read and consume disk text under the same lifecycle as write-back and its baseline update.
       // A value captured before startup or queued work may describe the file before our own merged write.
       const text = snapshot ?? await this.adapter.readText(currentNode.path);
@@ -925,16 +971,24 @@ export class DocManager implements DocHooks {
         if (reconciling && text === previousBaseline) return this.performWriteBack(state);
       }
       if (!currentNode.noteUploadsTracked || text !== previousBaseline) {
-        state.work.disk = { text, snapshot: snapshot !== undefined };
+        if (!missing) state.work.disk = { text, snapshot: snapshot !== undefined, baseline: currentNode.diskBaseline };
         this.onStatusChange();
       }
       const ingest = async () => {
         await this.ingestHandover(state, text);
-        this.applyDiskText(state, text);
+        const node = await this.note(nodeId);
+        if (!node) return;
+        const fileBehind = await this.nextFileBehind(state, node, text, fileText, previousBaseline);
+        const update = this.diffDisk(state, text);
+        const ingestion = new DiskIngestion(nodeId, Y.encodeStateAsUpdate(state.diskDocument), fileBehind);
+        const sequence = state.nextUpdateSequence;
+        if (update) Y.applyUpdate(state.document, update, ingestion);
+        // A concurrent deletion may already have removed these identities.
+        // Advance just the baseline when Yjs emitted no local update.
+        if (sequence === state.nextUpdateSequence) await this.store.mutate({ putNoteReceipts: [ingestion] });
         // A new generation is now visible even if its append is still pending.
         this.clearDiskChange(nodeId);
         await this.awaitDurable(state);
-        await this.persistIngestBaseline(state, text, fileText, previousBaseline);
       };
       if (this.isRevoked(nodeId)) {
         if (!await this.refreshRevocation(nodeId)) return ingest();
@@ -952,7 +1006,7 @@ export class DocManager implements DocHooks {
         await ingest();
         if (!recoveredRevocation) await this.waitUntilSettled(state);
         if (this.disposed || this.networkPaused || state.work.retired) return;
-        await this.performWriteBack(state);
+        if (!missing) await this.performWriteBack(state);
         complete = true;
       } finally {
         state.onceActive = false;
@@ -1174,7 +1228,8 @@ export class DocManager implements DocHooks {
       diskDocument,
       handoverBaseline: node?.handoverBaseline,
       fileBehindTexts,
-      needsServerDiskBaseline: initialDiskText === undefined && storedUpdates.length === 0,
+      // A successful empty download has a disk receipt but emits no Yjs update.
+      needsServerDiskBaseline: node?.diskBaseline === undefined && initialDiskText === undefined && storedUpdates.length === 0,
       provider: null,
       lifecycleTail: Promise.resolve(),
       lifecycleQueued: 0,
@@ -1202,7 +1257,7 @@ export class DocManager implements DocHooks {
       onDocumentUpdate: (update, origin) => {
         state.initialized = true;
         if (origin === REMOTE_RELAY) return;
-        this.retainUpdate(state, update, 'local');
+        this.retainUpdate(state, update, 'local', origin instanceof DiskIngestion ? origin : undefined);
       },
       onNetworkUpdate: (update, origin) => {
         if (origin === LOCAL_RELAY) return;
@@ -1224,11 +1279,13 @@ export class DocManager implements DocHooks {
     state: ManagedDoc,
     update: Uint8Array,
     direction: 'local' | 'remote',
+    ingestion?: DiskIngestion,
   ): void {
     state.pendingUpdates.push({
       sequence: ++state.nextUpdateSequence,
       update: update.slice(),
       uploadId: direction === 'local' ? newId() : undefined,
+      ingestion,
     });
     this.onStatusChange();
     this.startPersistence(state);
@@ -1245,7 +1302,14 @@ export class DocManager implements DocHooks {
     while (state.pendingUpdates.length > 0) {
       const pending = state.pendingUpdates[0]!;
       try {
-        await this.store.appendUpdate(state.nodeId, pending.update, pending.uploadId);
+        if (pending.ingestion) {
+          // Replay retries this pair together. A tree rename can change the
+          // row in the meantime, so patch only the document-owned fields.
+          await this.store.mutate({
+            appendUpdates: [{ nodeId: state.nodeId, update: pending.update, uploadId: pending.uploadId }],
+            putNoteReceipts: [pending.ingestion],
+          });
+        } else await this.store.appendUpdate(state.nodeId, pending.update, pending.uploadId);
       } catch (error) {
         state.persistenceRunning = false;
         state.persistenceError = asError(error);
@@ -1379,13 +1443,17 @@ export class DocManager implements DocHooks {
     try {
       await synced;
     } catch (error) {
+      // A refusal resets transport immediately. Let its authenticated listing
+      // retire the root before the interrupted startup hook can tear it down.
+      if (provider.refusal) await provider.refusal;
       if (state.provider === provider) this.destroyProvider(state, provider);
       throw error;
     }
   }
 
-  private createProvider(state: ManagedDoc): HocuspocusProvider {
-    let provider!: HocuspocusProvider;
+  private createProvider(state: ManagedDoc): DocumentProvider {
+    let provider!: DocumentProvider;
+    const refuse = () => provider.refusal ??= this.revokeMissingGrants([state.nodeId]).catch(() => undefined);
     let exchanging = false;
     let submitted: string | undefined;
     provider = new DocumentProvider({
@@ -1401,8 +1469,16 @@ export class DocManager implements DocHooks {
         this.ensureTransport(state);
         if (state.provider !== provider) throw new Error('Document provider was retired');
         const grant = current.get(state.nodeId);
-        if (grant === undefined) throw new Error('No sync pass was issued for this note');
+        if (grant === undefined) {
+          await refuse();
+          throw new Error('No sync pass was issued for this note');
+        }
         return grant.pass;
+      },
+      onAuthenticated: ({ scope }) => {
+        if (state.provider === provider && scope === 'readonly' && this.roleGate?.role() !== 'viewer') {
+          void refuse();
+        }
       },
       onSynced: () => {
         if (state.provider !== provider) return;
@@ -1839,6 +1915,11 @@ export class DocManager implements DocHooks {
   }
 
   private applyDiskText(state: ManagedDoc, text: string): void {
+    const update = this.diffDisk(state, text);
+    if (update) Y.applyUpdate(state.document, update, 'disk');
+  }
+
+  private diffDisk(state: ManagedDoc, text: string): Uint8Array | undefined {
     const updates: Uint8Array[] = [];
     const capture = (update: Uint8Array) => updates.push(update);
     state.diskDocument.on('update', capture);
@@ -1847,9 +1928,7 @@ export class DocManager implements DocHooks {
     } finally {
       state.diskDocument.off('update', capture);
     }
-    if (updates.length > 0) {
-      Y.applyUpdate(state.document, Y.mergeUpdates(updates), 'disk');
-    }
+    return updates.length ? Y.mergeUpdates(updates) : undefined;
   }
 
   private async alignDiskBaseline(state: ManagedDoc): Promise<void> {
@@ -1864,27 +1943,6 @@ export class DocManager implements DocHooks {
     if (node !== null) await this.store.mutate({
       putNodes: [{ ...node, diskBaseline: baseline, handoverBaseline: undefined,
         noteUploadsTracked: state.work.exchange ? node.noteUploadsTracked : true }],
-    });
-  }
-
-  private async persistIngestBaseline(
-    state: ManagedDoc,
-    ingested: string,
-    fileText: string | null,
-    previousBaseline: string,
-  ): Promise<void> {
-    const node = await this.note(state.nodeId);
-    if (node === null) return;
-    const fileBehind = await this.nextFileBehind(state, node, ingested, fileText, previousBaseline);
-    // Keep the file metadata dirty until write-back succeeds, so a restart
-    // retries that write using the updated baseline without re-ingesting it.
-    await this.store.mutate({
-      putNodes: [{
-        ...node,
-        diskBaseline: Y.encodeStateAsUpdate(state.diskDocument),
-        handoverBaseline: undefined,
-        fileBehind,
-      }],
     });
   }
 

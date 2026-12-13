@@ -3307,6 +3307,44 @@ describe('FileManager', () => {
     expect(f.vault.binary('asset.bin')).toEqual(bytes('large content'));
   });
 
+  it('verifies a synced destination even when no read fits beside the download', async () => {
+    const f = await fixture({ local: 'old', remote: 'old' });
+    await f.baseline('old');
+    await f.remote('remote', '5'.repeat(32));
+    const release = await f.deps.byteBudget.read(20 * 1024 * 1024);
+    try {
+      await f.manager.fileContentChanged(FILE);
+      await idle(f.manager);
+      expect(f.vault.binary('asset.bin')).toEqual(bytes('remote'));
+    } finally { release(); }
+  });
+
+  it('keeps a same-stat modification reported while a download range is suspended', async () => {
+    const f = await fixture({ local: 'old', remote: 'old' });
+    await f.baseline('old');
+    const path = 'asset.bin';
+    const revision = f.vault.fileRevision(path);
+    const old = await sha256Bytes(bytes('old'));
+    Object.assign(f.deps, { knownDiskHash: () => f.vault.fileRevision(path) === revision ? old : undefined });
+    await f.remote('remote', '5'.repeat(32));
+    const hold = deferred<void>();
+    const range = f.api.downloadRange.getMockImplementation()!;
+    f.api.downloadRange.mockImplementationOnce(async (...args) => { await hold.promise; return range(...args); });
+    await f.manager.fileContentChanged(FILE);
+    try {
+      await waitFor(() => f.api.downloadRange.mock.calls.length === 1);
+      const before = await f.vault.stat(path);
+      f.vault.replacePreservingMtime(path, 'new');
+      expect(await f.vault.stat(path)).toEqual(before);
+      expect(f.vault.fileRevision(path)).not.toBe(revision);
+      await f.manager.localChanged(FILE);
+    } finally { hold.resolve(); }
+    await idle(f.manager);
+    expect(await f.vault.readBinary(path)).toEqual(bytes('new'));
+    expect(f.api.committed.map(({ data }) => data)).toEqual([bytes('new')]);
+    expect(f.vault.calls.some((call) => call.method === 'writeBinary')).toBe(false);
+  });
+
   it('an unsent local change is uploaded before a remote version overwrites it', async () => {
     const f = await fixture({ local: 'old', remote: 'remote version' });
     await f.baseline('old');
@@ -3395,6 +3433,24 @@ describe('FileManager', () => {
     expect(f.nodes.get(FILE)?.syncedSha256).toBe(await sha256Bytes(bytes('partial')));
     expect(await f.manager.contentCommitted(FILE)).toBe(true);
     expect(f.manager.committedVersion(FILE)).toBe(f.nodes.get(FILE)?.contentVersionId);
+  });
+
+  it('counts a held commit as progressing even when the disk check fails', async () => {
+    const f = await fixture({ local: 'send this' });
+    const hold = deferred<void>();
+    const commit = f.api.commitUpload.getMockImplementation()!;
+    f.api.commitUpload.mockImplementationOnce(async (id) => { await hold.promise; return commit(id); });
+    await f.manager.fileCreatedLocally(FILE);
+    try {
+      await waitFor(() => f.api.commitUpload.mock.calls.length === 1);
+      vi.spyOn(f.vault, 'readBinary').mockRejectedValue(new Error('disk unavailable'));
+      expect(await inventory(f)).toMatchObject({
+        entries: [{ state: 'blocked', error: 'disk unavailable' }], progressing: 1, blocked: 0, discardCount: 1,
+      });
+    } finally { hold.resolve(); }
+    await idle(f.manager);
+    expect(f.api.committed[0]?.data).toEqual(bytes('send this'));
+    expect(await inventory(f)).toMatchObject({ progressing: 0, blocked: 1, discardCount: 1 });
   });
 
   it('a sustained quota park blocks both queued uploads before and after restart', async () => {

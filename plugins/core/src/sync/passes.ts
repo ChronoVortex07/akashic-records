@@ -21,6 +21,7 @@ export class PassCache {
   constructor(
     private readonly api: PassApi,
     private readonly now: () => number,
+    private readonly accepts: (grant: PassGrant) => boolean = () => true,
   ) {}
 
   async get(nodeIds: string[]): Promise<Map<string, PassGrant>> {
@@ -53,7 +54,7 @@ export class PassCache {
     const result = new Map<string, PassGrant>();
     for (const nodeId of requested) {
       const entry = this.cached.get(nodeId);
-      if (entry !== undefined) result.set(nodeId, entry.grant);
+      if (entry !== undefined && this.accepts(entry.grant)) result.set(nodeId, entry.grant);
     }
     return result;
   }

@@ -129,7 +129,7 @@ export interface DeferredRemote {
 export interface UnsyncableRecord {
   admission?: Admission;
   /** Disk version of a local edit that has no tree node or transfer yet. */
-  disk?: { size: number; mtime: number };
+  disk?: { size: number; mtime: number; sha256?: string };
   placeholderArtifact?: boolean;
   path: string;
   reason: string;
@@ -231,9 +231,10 @@ export interface TreeMutation {
   /** Record a note baseline on the current row, even if its path changed during acknowledgement. */
   putNoteReceipts?: ReadonlyArray<{
     nodeId: string;
-    syncedSha256: string;
+    /** An ingestion advances the merge base without acknowledging a disk write. */
+    syncedSha256?: string;
     diskBaseline: Uint8Array;
-    noteUploadsTracked: true | undefined;
+    noteUploadsTracked?: true;
     fileBehind: string[] | undefined;
     file?: Pick<LocalNode, 'path' | 'revision' | 'mtime' | 'size'>;
   }>;
@@ -1372,7 +1373,8 @@ function isUnsyncableRecord(value: unknown): value is UnsyncableRecord {
   return isObject(value) &&
     (value.admission === undefined || isAdmission(value.admission)) &&
     (value.disk === undefined || isObject(value.disk) && isNonNegativeNumber(value.disk.size) &&
-      typeof value.disk.mtime === 'number' && Number.isFinite(value.disk.mtime)) &&
+      typeof value.disk.mtime === 'number' && Number.isFinite(value.disk.mtime) &&
+      (value.disk.sha256 === undefined || typeof value.disk.sha256 === 'string' && /^[a-f0-9]{64}$/.test(value.disk.sha256))) &&
     typeof value.path === 'string' &&
     typeof value.reason === 'string' &&
     typeof value.nodeId === 'string' &&

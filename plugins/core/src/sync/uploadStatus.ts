@@ -44,7 +44,7 @@ export interface UploadInventory {
   files: FilesStatus;
   changes: readonly LocalChange[];
   topDeleted?: boolean;
-  revokedNotes?: ReadonlySet<string>;
+  blockedNotes?: ReadonlySet<string>;
   adoptingMounts?: ReadonlySet<string>;
   isMount?: (path: string) => boolean;
   observedPaths?: ObservedPaths;
@@ -288,12 +288,22 @@ export async function collectUploads(
     else add(item, 'refused');
   }
   const unsyncableIds = new Set(unsyncable.filter((row) => row.reason !== 'too-large').map((row) => row.nodeId));
-  for (const record of unsyncable) if (record.reason === 'too-large') add(placed.get(record.nodeId), 'too-large');
+  // Size refusals belong to one disk version. Keep them for missing files, but
+  // let a verified replacement compete on its own merits with other work.
+  const oversized = new Map<string, { item: Placement; stat?: { size: number; mtime: number } }>();
+  const rememberSize = (item?: Placement, stat?: { size: number; mtime: number }) => {
+    // Only the attachment limit can establish that a file now fits.
+    if (item?.kind === 'file') oversized.set(item.nodeId ?? pathKey(item.path), { item, stat });
+    else add(item, 'too-large');
+  };
+  for (const path of files.tooLarge) rememberSize(atPath(path));
+  for (const record of unsyncable) if (record.reason === 'too-large') rememberSize(placed.get(record.nodeId), record.disk);
+  for (const state of states) if (state.status === 'too-large') rememberSize(placed.get(state.nodeId), state);
   for (const op of queued) if (!placed.has(op.node_id)) localWork(op.node_id, op.kind ?? 'file', op.name ?? op.node_id);
   for (const id of pending) add(placed.get(id), 'pending');
   for (const [key, item] of unadmitted) if (!byPath.has(key) && !placeholders.has(key)) add(item, 'pending');
   const pendingNotes = new Set([...input.pendingNotes, ...notes.map((note) => note.nodeId)]);
-  for (const id of pendingNotes) add(localWork(id, 'note'), input.revokedNotes?.has(id) ? 'blocked' : 'pending');
+  for (const id of pendingNotes) add(localWork(id, 'note'), input.blockedNotes?.has(id) ? 'blocked' : 'pending');
 
   const receipts = new Map(states.map((state) => [state.nodeId, state]));
   const acknowledged = new Map<string, Transfer>();
@@ -315,21 +325,23 @@ export async function collectUploads(
     if (hook.kind === 'noteChangedRemotely') incomingNotes.add(hook.nodeId);
     if (hook.kind === 'upload' || hook.kind === 'noteCreatedLocally') {
       const note = localWork(hook.nodeId, 'note');
-      if (input.revokedNotes?.has(hook.nodeId) || (input.topDeleted && note && hook.kind === 'noteCreatedLocally' &&
+      if (input.blockedNotes?.has(hook.nodeId) || (input.topDeleted && note && hook.kind === 'noteCreatedLocally' &&
           !present.has(pathKey(note.path)) && !pendingNotes.has(hook.nodeId))) add(note, 'blocked');
       else addContent(note);
     }
     if (hook.kind === 'fileCreatedLocally' && !acknowledged.has(hook.nodeId)) addContent(localWork(hook.nodeId, 'file'));
   }
-  for (const state of states) if (state.status === 'too-large') add(placed.get(state.nodeId), 'too-large');
-  for (const path of files.tooLarge) add(atPath(path), 'too-large');
   if (quota) {
     const parked = quota.nodeId ? placed.get(quota.nodeId) : atPath(quota.path);
     if (!parked?.nodeId || !acknowledged.has(parked.nodeId)) add(parked, 'quota');
   }
+  let sending: string | undefined;
   if (files.transfer?.direction === 'up') {
     const active = atPath(files.transfer.path);
-    if (active && (!active.nodeId || !acknowledged.has(active.nodeId))) add(active, quota ? 'quota' : 'uploading');
+    if (active && (!active.nodeId || !acknowledged.has(active.nodeId))) {
+      if (!quota) sending = active.nodeId ?? pathKey(active.path);
+      add(active, quota ? 'quota' : 'uploading');
+    }
   }
 
   if (input.hashes) {
@@ -351,7 +363,12 @@ export async function collectUploads(
       const node = id && byId.get(id);
       const limit = kind === 'file' ? input.maxFileBytes ?? 268_435_456 : Infinity;
       disk = await diskEvidence(input, file, limit, !!node);
-      if (disk.size > limit) { add(item, 'too-large'); continue; }
+      const prior = oversized.get(identity)?.stat;
+      oversized.delete(identity);
+      if (disk.size > limit || prior && prior.size === disk.size && prior.mtime === disk.mtime) {
+        add(item, 'too-large');
+        continue;
+      }
       if (disk.size === 0 && placeholders.has(key)) continue;
       if (!id || !node || disk.hash === undefined) { addContent(item); continue; }
       const receipt = receipts.get(id);
@@ -385,11 +402,11 @@ export async function collectUploads(
     }
   }
 
+  for (const { item } of oversized.values()) add(item, 'too-large');
   const entries = [...work.values()];
   const notUploaded = entries.filter((entry) => entry.state === 'pending').length;
-  // Parking content does not park a rename or other independent tree write.
-  // Keep the file's badge while counting that identity once during the drain.
-  const progressing = entries.filter((entry) => entry.state === 'pending' || entry.state === 'uploading' ||
+  // A blocked disk check cannot stop an already captured transfer or an independent tree write.
+  const progressing = entries.filter((entry) => entry.state === 'pending' || entry.key === sending ||
     (entry.kind !== 'folder' && placed.has(entry.key) && pending.has(entry.key))).length;
   // A refusal can require Leave consent after the write has already been undone.
   const discardCount = entries.filter((entry) => entry.kind !== 'folder' && entry.state !== 'refused').length;

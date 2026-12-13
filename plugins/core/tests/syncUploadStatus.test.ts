@@ -361,6 +361,21 @@ it('reuses only stable disk hashes and notices a same-length note edit before in
   expect(vault.calls.filter((call) => call.method === 'readBinary')).toHaveLength(2);
 });
 
+it('keeps a note refusal versioned when the attachment size limit would allow it', async () => {
+  const vault = new MemoryVault({ 'note.md': 'one' });
+  const input = await inventory(vault);
+  await input.store.mutate({
+    putNodes: [node('1', 'note.md', { syncedSha256: await hash('one') })],
+    putUnsyncable: [{ nodeId: id('1'), kind: 'note', path: 'note.md', reason: 'too-large' }],
+  });
+  const before = await collectUploads(input);
+  expect(before).toMatchObject({ blocked: 1, entries: [{ state: 'too-large', blockedVersion: expect.any(String) }] });
+  await vault.writeText('note.md', 'two');
+  const after = await collectUploads(input);
+  expect(after).toMatchObject({ blocked: 1, entries: [{ state: 'too-large', blockedVersion: expect.any(String) }] });
+  expect(after.entries[0]!.blockedVersion).not.toBe(before.entries[0]!.blockedVersion);
+});
+
 it('an oversized attachment is blocked without reading it', async () => {
   const vault = new MemoryVault({ 'big.bin': 'oversized' });
   const input = await inventory(vault);

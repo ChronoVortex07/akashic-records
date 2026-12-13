@@ -14,6 +14,7 @@ import { SyncEngine, fileNoticeText, type SyncEngineApi } from '../src/sync/engi
 import type { WebSocketLike } from '../src/sync/feed';
 import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
+import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
 import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
@@ -173,6 +174,40 @@ describe('SyncEngine lifecycle', () => {
     expect(settled).toHaveBeenCalledExactlyOnceWith({ state: 'blocked', count: 3 });
     expect(f.api.startUpload).toHaveBeenCalledTimes(attempts);
     expect((await runtimeOf(f.engine).uploadSnapshot()).discardCount).toBe(2);
+    await f.engine.finishLeave(VAULT_ID, false);
+  });
+
+  it.each([true, false])('Leave uploads a smaller replacement without a vault callback (tracked %s)', async (tracked) => {
+    const f = await makeFixture({
+      storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: 4,
+        piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 }),
+      getTree: async () => ({ seq: 0, nodes: tracked ? [nodeView(), fileNodeView()] : [nodeView()] }),
+      applyOps: async (_server, _root, ops) => ({ results: ops.map((op) => ({
+        op_id: op.op_id, status: 'ok' as const, node: { ...fileNodeView(), id: op.node_id },
+      })) }),
+      startUpload: vi.fn<SyncEngineApi['startUpload']>(async (_root, request) => ({
+        status: 'committed', upload_id: null, piece_bytes: 4_194_304, missing: [],
+        result: { version_id: THUMBNAIL_VERSION, replaced: null, node: { ...fileNodeView(), id: request.node_id,
+          content: { version_id: THUMBNAIL_VERSION, seq: 1, sha256: request.sha256, size: request.size } } },
+      })),
+    });
+    if (tracked) await putFile(f.store, f.vault);
+    await f.start({ ...binding(f.server), role: 'editor' });
+    const runtime = runtimeOf(f.engine);
+    await runtime.attachmentsReady();
+    if (!tracked) {
+      await f.vault.writeBinary('scan.pdf', new Uint8Array(16));
+      await routingSettled(f.engine);
+    }
+    expect((await runtime.uploadSnapshot()).entries).toMatchObject([{ state: 'too-large' }]);
+    await f.vault.writeText('scan.pdf', 'fits');
+    expect((await runtime.uploadSnapshot(true)).entries).toMatchObject([
+      { state: 'pending', diskGeneration: expect.any(String) },
+    ]);
+    await expect(f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal))
+      .resolves.toEqual({ state: 'ready', count: 0 });
+    expect(vi.mocked(f.api.startUpload).mock.calls[0]?.[1]).toMatchObject({ size: 4, sha256: await sha256('fits') });
+    expect(await f.store.unsyncable()).toEqual([]);
     await f.engine.finishLeave(VAULT_ID, false);
   });
 
@@ -1891,6 +1926,83 @@ describe('SyncEngine lifecycle', () => {
     expect(messages.slice(before)).toEqual([]);
   });
 
+  it.each(['pass', 'relay'])('rechecks a downgrade during startup with a persisted upload hook (%s)', async (at) => {
+    const f = await makeFixture();
+    const local = new Y.Doc();
+    Y.applyUpdate(local, f.server.kapi.documents.get(NOTE_ID)!);
+    local.getText('content').insert(5, ' refused');
+    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(local), 'a'.repeat(32));
+    local.destroy();
+    await f.store.mutate({ putPendingHooks: [{ nodeId: NOTE_ID, kind: 'upload' }] });
+    let role: 'editor' | 'viewer' = 'editor';
+    let validationsBeforeRecheck: number | undefined;
+    f.api.listVaults = vi.fn(async () => {
+      if (role === 'viewer') {
+        validationsBeforeRecheck ??= f.server.kapi.validations.length;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return { vaults: [{ id: VAULT_ID, name: 'Test vault', role, ownerName: 'Alex' }] };
+    });
+    f.api.issuePasses = vi.fn<SyncEngineApi['issuePasses']>(async (ids) => {
+      const mode = at === 'pass' || role === 'viewer' ? 'read' : 'edit';
+      role = 'viewer';
+      const now = Math.floor(Date.now() / 1_000);
+      return { passes: ids.map((id) => ({ node_id: id, mode, expires_in: 300, pass: f.server.keys.mintPass({
+        sub: USER_ID, sid: SESSION_ID, doc: id, mode, iat: now, exp: now + 300,
+      }) })) };
+    });
+    f.server.kapi.validatePassImpl = async () => 'read';
+    const starting = f.start({ ...binding(f.server), role: 'editor', ownerName: 'Alex' });
+    const finished = Promise.allSettled([starting]);
+    try {
+      await vi.waitFor(() => expect(f.engine.roleGate?.role()).toBe('viewer'));
+      await starting;
+      await f.engine.accessSettled;
+      expect(validationsBeforeRecheck).toBe(at === 'pass' ? 0 : 1);
+      expect(f.engine.isReadOnly('Note.md')).toBe(true);
+      expect(await f.store.noteUploads()).toEqual([]);
+      expect(await f.store.pendingHooks()).toEqual([]);
+      expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+      expect(await f.vault.readText('Note.md')).toBe('hello');
+      expect(f.server.kapi.validations.at(-1)?.mode).toBe('read');
+    } finally {
+      await f.engine.stop();
+      await finished;
+    }
+  });
+
+  it('blocks a refused closed upload after unload while the root stays visible', async () => {
+    const f = await makeFixture();
+    const note = new Y.Doc();
+    Y.applyUpdate(note, f.server.kapi.documents.get(NOTE_ID)!);
+    note.getText('content').insert(5, ' local');
+    await f.store.appendUpdate(NOTE_ID, Y.encodeStateAsUpdate(note), 'a'.repeat(32));
+    note.destroy();
+    const issue = f.api.issuePasses;
+    const passes = vi.spyOn(f.api, 'issuePasses').mockResolvedValue({ passes: [] });
+    const listings = vi.spyOn(f.api, 'listRoots');
+    await f.start({ ...binding(f.server), role: 'editor' });
+    await f.engine.rootsSettled();
+    const runtime = runtimeOf(f.engine);
+    const docs = (runtime as unknown as { docs: DocManager }).docs;
+    expect(passes).toHaveBeenCalled();
+    expect(listings.mock.calls.length).toBeGreaterThan(1);
+    expect(runtime.accessMonitor!.ready).toBe(true);
+    await waitFor(() => docs.ydoc(NOTE_ID) === null, 'refused document did not unload');
+    expect(await f.store.noteUploads()).toHaveLength(1);
+    expect(await runtime.uploadSnapshot()).toMatchObject({ progressing: 0, blocked: 1, entries: [{ state: 'blocked' }] });
+    await expect(f.engine.prepareLeave(VAULT_ID, vi.fn(), new AbortController().signal))
+      .resolves.toEqual({ state: 'blocked', count: 1 });
+    await f.engine.finishLeave(VAULT_ID, false);
+    passes.mockImplementation(issue);
+    await docs.resume([]);
+    await docs.noteChangedRemotely([NOTE_ID]);
+    await docs.retryPendingNotes();
+    expect((await runtime.uploadSnapshot()).entries).toEqual([]);
+    expect(docs.getStatusSummary().failures).toEqual([]);
+    expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello local');
+  });
+
   it('a startup tree refusal rechecks a removal that raced the initial listing', async () => {
     const f = await makeFixture();
     f.api.getTree = async () => {
@@ -2336,10 +2448,59 @@ describe('SyncEngine lifecycle', () => {
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
 
-  async function tooLargeRetry(remote: NodeView[] = [], viewer = false) {
+  it.each([true, false])('binds an oversized admission to its bytes across a limit increase (replaced %s)', async (replaced) => {
+    let limit = 2;
+    const f = await makeFixture({
+      storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: limit,
+        piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 }),
+      applyOps: async (_server, _root, ops) => ({ results: ops.map((op) => ({
+        op_id: op.op_id, status: 'ok' as const, node: { ...fileNodeView(), id: op.node_id, name: op.name! },
+      })) }),
+      startUpload: vi.fn<SyncEngineApi['startUpload']>(async (_root, request) => ({
+        status: 'committed', upload_id: null, piece_bytes: 4_194_304, missing: [],
+        result: { version_id: THUMBNAIL_VERSION, replaced: null, node: { ...fileNodeView(), id: request.node_id,
+          name: 'large.bin', content: { version_id: THUMBNAIL_VERSION, seq: 1, sha256: request.sha256, size: request.size } } },
+      })),
+    });
+    const path = 'large.bin';
+    const apply = vi.spyOn(f.api, 'applyOps');
+    const save = f.store.setBinding.bind(f.store);
+    const upgrade: Binding = { ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, accessReset: true };
+    const writes = vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+      if (next && !next.accessReset) {
+        await f.vault.writeBinary(path, new TextEncoder().encode('own'));
+        await routingSettled(f.engine);
+        throw new Error('interrupted handover');
+      }
+      await save(next);
+    });
+    await expect(f.start(upgrade)).rejects.toThrow('interrupted handover');
+    writes.mockRestore();
+    await f.engine.stop();
+    const stat = await f.vault.stat(path);
+    expect(await f.store.unsyncable()).toMatchObject([{ path, disk: stat, admission: { epoch: 2, role: 'editor' } }]);
+    if (replaced) f.vault.replacePreservingMtime(path, 'bad');
+    expect(await f.vault.stat(path)).toEqual(stat);
+    await f.start((await f.store.getBinding())!);
+    await runtimeOf(f.engine).attachmentsReady();
+    limit = 4;
+    await f.start((await f.store.getBinding())!);
+    await runtimeOf(f.engine).attachmentsReady();
+    if (replaced) {
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+      expect(await f.vault.pathExists(path)).toBe(false);
+    } else {
+      expect(vi.mocked(f.api.startUpload).mock.calls[0]?.[1]).toMatchObject({ sha256: await sha256('own') });
+      expect(await f.vault.readBinary(path)).toEqual(new TextEncoder().encode('own'));
+    }
+    expect(await f.store.unsyncable()).toEqual([]);
+  });
+
+  async function tooLargeRetry(remote: NodeView[] = [], viewer = false, limit = 2) {
     const path = 'large.bin';
     const f = await makeFixture({
-      storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: 2,
+      storage: async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: limit,
         piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 }),
       getTree: async () => ({ seq: 1, nodes: [nodeView(), ...remote] }),
       applyOps: async (_server, _root, ops) => ({ results: ops.map((op) => ({
@@ -2351,12 +2512,62 @@ describe('SyncEngine lifecycle', () => {
     await f.vault.writeBinary(path, original);
     f.store.setAdmission(viewer ? { epoch: 1, role: 'viewer' } : { epoch: 2, role: 'editor' });
     await f.store.mutate({ putUnsyncable: [{ path, reason: 'too-large', nodeId: FILE_ID, kind: 'file',
-      disk: (await f.vault.stat(path))! }] });
+      disk: { ...(await f.vault.stat(path))!, sha256: await sha256Bytes(original) } }] });
     const upgrade: Binding = { ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, accessReset: true };
     return { f, path, original, apply, upgrade };
   }
 
-  it.each(['viewer replacement', 'unchanged editor file', 'missing editor file', 'smaller before retry'] as const)(
+  it('leaves an interrupted oversized admission read-only if only metadata survived', async () => {
+    const { f, path, original, apply, upgrade } = await tooLargeRetry();
+    const [receipt] = await f.store.unsyncable();
+    await f.store.mutate({ putUnsyncable: [{ ...receipt!, disk: (await f.vault.stat(path))! }] });
+    await expect(f.start(upgrade)).rejects.toThrow('Cannot verify an oversized attachment');
+    expect((await f.store.getBinding())?.accessReset).toBe(true);
+    expect(f.vault.binary(path)).toEqual(original);
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it.each(['smaller', 'same stat', 'checkpoint'])('rejects a viewer replacement at an interrupted conflict-copy destination (%s)', async (how) => {
+    const server = { ...fileNodeView(), id: 'b'.repeat(32), name: 'large.bin',
+      content: { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('ok'), size: 2 } };
+    const { f, path, original, apply, upgrade } = await tooLargeRetry([server], false, how === 'checkpoint' ? 4 : 2);
+    const copy = 'large (from Laptop).bin';
+    const shared = new TextEncoder().encode('ok');
+    f.api.downloadRange = vi.fn(async () => shared);
+    const rename = f.vault.rename.bind(f.vault);
+    vi.spyOn(f.vault, 'rename').mockImplementationOnce(async (from, to) => {
+      await rename(from, to);
+      throw new Error('interrupted after moving the file');
+    });
+    await expect(f.start(upgrade)).rejects.toThrow('interrupted after moving the file');
+    expect(f.vault.binary(copy)).toEqual(original);
+    expect(await f.store.bindingJournal()).toContainEqual(expect.objectContaining({ path, conflictPath: copy, stage: 'planned' }));
+    let replaced = false;
+    if (how === 'checkpoint') {
+      const save = f.store.setBinding.bind(f.store);
+      vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+        if (next?.accessReset && f.vault.binary(path)) {
+          expect(f.engine.isReadOnly(copy)).toBe(true);
+          await f.vault.writeText(copy, 'x');
+          replaced = true;
+        }
+        await save(next);
+      });
+    } else if (how === 'smaller') await f.vault.writeText(copy, 'x');
+    else f.vault.replacePreservingMtime(copy, 'bad');
+    await f.start((await f.store.getBinding())!);
+    await runtimeOf(f.engine).attachmentsReady();
+    expect(replaced).toBe(how === 'checkpoint');
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    expect(await f.vault.pathExists(copy)).toBe(false);
+    expect(f.vault.binary(path)).toEqual(shared);
+    expect(await f.store.unsyncable()).toEqual([]);
+    expect((await f.store.getBinding())?.accessReset).toBeUndefined();
+  });
+
+  it.each(['viewer replacement', 'silent replacement', 'unchanged editor file', 'missing editor file', 'smaller before retry'] as const)(
     'reconciles a former too-large path during an upgrade retry (%s)', async (collision) => {
       const { f, path, original, apply, upgrade } = await tooLargeRetry();
       if (collision === 'missing editor file') await f.vault.deleteFile(path);
@@ -2365,9 +2576,10 @@ describe('SyncEngine lifecycle', () => {
       const relist = vi.spyOn(f.api, 'getTree');
       let replaced = false;
       vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
-        if (collision === 'viewer replacement' && next?.accessReset && relist.mock.calls.length) {
+        if (collision.endsWith('replacement') && next?.accessReset && relist.mock.calls.length) {
           expect(f.engine.isReadOnly(path)).toBe(true);
-          await f.vault.writeBinary(path, new Uint8Array([9]));
+          if (collision === 'silent replacement') await f.vault.writeText(path, 'x');
+          else await f.vault.writeBinary(path, new Uint8Array([9]));
           await routingSettled(f.engine);
           replaced = true;
         }
@@ -2375,9 +2587,10 @@ describe('SyncEngine lifecycle', () => {
       });
       await f.start(upgrade);
       await runtimeOf(f.engine).attachmentsReady();
-      expect(replaced).toBe(collision === 'viewer replacement');
+      expect(replaced).toBe(collision.endsWith('replacement'));
       expect(apply).not.toHaveBeenCalled();
       expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(await f.vault.pathExists(path)).toBe(collision === 'unchanged editor file');
       expect(f.vault.binary(path)).toEqual(collision === 'unchanged editor file' ? original : null);
       expect((await f.store.nodes()).filter((node) => node.path === path)).toEqual([]);
       if (collision === 'unchanged editor file') {
@@ -2460,7 +2673,7 @@ describe('SyncEngine lifecycle', () => {
     expect(f.engine.isReadOnly(path)).toBe(false);
   });
 
-  it.each(['node', 'transfer'])('keeps the editor file when a remote create reuses its path on upgrade retry (%s)', async (stamp) => {
+  it.each(['node', 'transfer', 'replaced copy'])('keeps the editor file when a remote create reuses its path on upgrade retry (%s)', async (stamp) => {
     const server = { ...fileNodeView(), id: 'b'.repeat(32),
       content: { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 } };
     const copy = 'scan (from Laptop).pdf';
@@ -2484,9 +2697,25 @@ describe('SyncEngine lifecycle', () => {
     }));
     await putFile(f.store, f.vault);
     f.store.setAdmission({ epoch: 2, role: 'editor' });
-    if (stamp === 'node') await f.store.mutate({ admitNode: { nodeId: FILE_ID } });
+    if (stamp !== 'transfer') await f.store.mutate({ admitNode: { nodeId: FILE_ID } });
     else await f.store.putTransfer({ nodeId: FILE_ID, sha256: content.sha256, uploadId: null, queuedAt: 1,
       size: editor.length, baseVersionId: null, intentId: '7'.repeat(32) });
+    if (stamp === 'replaced copy') {
+      const rename = f.vault.rename.bind(f.vault);
+      vi.spyOn(f.vault, 'rename').mockImplementationOnce(async (from, to) => {
+        await rename(from, to);
+        throw new Error('interrupted tracked rename');
+      });
+      await expect(f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, accessReset: true }))
+        .rejects.toThrow('interrupted tracked rename');
+      expect(f.vault.binary(copy)).toEqual(editor);
+      f.vault.replacePreservingMtime(copy, 'x'.repeat(editor.length));
+      await expect(f.start((await f.store.getBinding())!)).rejects.toThrow('Conflict-copy attachment changed');
+      expect((await f.store.getBinding())?.accessReset).toBe(true);
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      expect(created).toBeUndefined();
+      return;
+    }
     await f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, accessReset: true });
     await runtimeOf(f.engine).attachmentsReady();
     expect(f.vault.binary(server.name)).toEqual(shared);

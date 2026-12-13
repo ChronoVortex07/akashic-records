@@ -2,6 +2,7 @@ import { nameKey } from '@akashic-records/sync-shared';
 
 import { exactKind } from './accessCleanup';
 import type { LocalChange, VaultAdapter } from './adapter';
+import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { VaultRole } from './contract';
 import { sha256Bytes } from './hash';
 import { classify } from './paths';
@@ -11,6 +12,7 @@ interface RoleGateDeps {
   adapter: VaultAdapter;
   tree: { trackedNodes(): ReadonlyMap<string, LocalNode>; restore(node: LocalNode): Promise<void> };
   store: LocalStore;
+  byteBudget?: ByteBudget;
   owns?(path: string): boolean;
   notice(message: string): void;
   clock: { now(): number };
@@ -38,14 +40,17 @@ export class RoleGate {
   private readonly ownEvents = new WeakMap<LocalChange, Receipt | null>();
   private readonly ownText = new Map<string, string>();
   private readonly offVault: () => void;
+  private readonly byteBudget: ByteBudget;
   private frozen = false;
   restoring = false;
+  upgradePending = false;
   /** Writable admissions held aside during the read-only retry of an interrupted upgrade. */
   retainedNodeIds: ReadonlySet<string> = new Set();
   private readonly duringRestore: LocalChange[] = [];
   private lastNoticeAt: number | null = null;
 
   constructor(private readonly deps: RoleGateDeps) {
+    this.byteBudget = deps.byteBudget ?? new ByteBudget();
     const raw = deps.adapter;
     this.offVault = raw.onChange((change) => {
       const receipt: Receipt | undefined = change.type === 'delete' && change.permanentDeleteEcho
@@ -233,23 +238,62 @@ export class RoleGate {
     await this.removeEntries(entries);
   }
 
-  /** The reset retained only writable admissions from this upgrade. A later viewer edit invalidates the receipt. */
-  retainedFileAdmission(row: LocalNode | UnsyncableRecord, stat?: { size: number; mtime: number } | null): Admission | undefined {
+  /** Only a failed writable handover can carry an oversized creation through another viewer sweep.
+   * Never allocate an unbounded file for that possibility. An unprovable retry stays read-only. */
+  async oversizedReceipt(path: string, stat: { size: number; mtime: number }): Promise<UnsyncableRecord['disk']> {
+    if (!this.upgradePending || stat.size > INTERLEAVED_READ_LIMIT) return stat;
+    return { ...stat, sha256: await this.admissionHash(path, stat) };
+  }
+
+  async admissionHash(path: string, stat: { size: number; mtime: number }): Promise<string> {
+    const revision = this.adapter.fileRevision(path);
+    const stable = async () => {
+      const current = await this.adapter.stat(path, true);
+      if (revision === null || this.adapter.fileRevision(path) !== revision ||
+        current?.size !== stat.size || current.mtime !== stat.mtime) throw new Error('Attachment changed during verification');
+    };
+    const release = await this.byteBudget.read(stat.size);
+    try {
+      await stable();
+      const bytes = await this.adapter.readBinary(path);
+      if (bytes.length !== stat.size) throw new Error('Attachment changed during verification');
+      const hash = await sha256Bytes(bytes);
+      await stable();
+      return hash;
+    } finally { release(); }
+  }
+
+  /** A role stamp identifies who admitted the work. Only matching bytes can inherit it. */
+  async retainedFileAdmission(row: LocalNode | UnsyncableRecord, stat: { size: number; mtime: number } | null,
+    maxFileBytes = INTERLEAVED_READ_LIMIT):
+    Promise<{ admission: Admission; sha256: string } | undefined> {
     if (this.binding?.upgradeEpoch === undefined || row.admission?.role === 'viewer'
-      || this.duringRestore.some((change) => change.path === row.path)) return undefined;
-    if ('id' in row) return this.retainedNodeIds.has(row.id) ? row.admission : undefined;
-    return row.disk && stat && row.disk.size === stat.size && row.disk.mtime === stat.mtime ? row.admission : undefined;
+      || !row.admission || !stat || this.duringRestore.some((change) => change.path === row.path)) return undefined;
+    if ('id' in row) {
+      if (!this.retainedNodeIds.has(row.id)) return undefined;
+      if (stat.size > maxFileBytes) throw new Error('Cannot verify a tracked conflict copy');
+    } else {
+      if (!row.disk || row.disk.size !== stat.size) return undefined;
+      if (!row.disk.sha256 || stat.size > INTERLEAVED_READ_LIMIT) {
+        throw new Error('Cannot verify an oversized attachment during access recovery');
+      }
+    }
+    const sha256 = await this.admissionHash(row.path, stat);
+    if (!('id' in row) && sha256 !== row.disk?.sha256) return undefined;
+    return { admission: row.admission, sha256 };
   }
 
   async discardUntracked(): Promise<void> {
     const tracked = new Set([...this.deps.tree.trackedNodes().values()].map((node) => nameKey(node.path)));
     const receipts = new Map(this.binding?.upgradeEpoch !== undefined
       ? (await this.deps.store.unsyncable()).map((row) => [row.path, row]) : []);
-    const entries = (await this.adapter.list()).filter((entry) => {
-      if (tracked.has(nameKey(entry.path))) return false;
+    const entries = [];
+    for (const entry of await this.adapter.list()) {
+      if (tracked.has(nameKey(entry.path))) continue;
       const row = receipts.get(entry.path);
-      return !row || entry.kind !== 'file' || !this.retainedFileAdmission(row, entry);
-    });
+      if (row && entry.kind === 'file' && await this.retainedFileAdmission(row, entry)) continue;
+      entries.push(entry);
+    }
     await this.removeEntries(entries.sort((a, b) => b.path.length - a.path.length));
   }
 

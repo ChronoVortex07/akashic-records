@@ -629,7 +629,8 @@ export class RootRuntime {
         if (!diskGeneration || attempted.get(key) === diskGeneration || !await this.adapter.stat(path)) continue;
         if (nodeId && kind === 'note' && docs.pendingNoteIds().has(nodeId)) continue;
         attempted.set(key, diskGeneration);
-        if (!nodeId) await tree.onLocalChange({ type: 'create', path, kind: 'file' });
+        // An oversized local creation has a status identity but no tracked node yet.
+        if (!nodeId || !tree.trackedNodes().has(nodeId)) await tree.onLocalChange({ type: 'create', path, kind: 'file' });
         else if (kind === 'note') await docs.ingestDisk(nodeId);
         else if (kind === 'file') await files.retryUpload(nodeId);
       }
@@ -651,8 +652,7 @@ export class RootRuntime {
     return collectUploads({
       store: this.store, adapter: this.adapter, files, changes: [...deferred, ...arrivals],
       topDeleted: this.topDeleted(),
-      revokedNotes: new Set(this.docs?.getStatusSummary().failures.filter((failure) =>
-        failure.kind === 'revoked').map((failure) => failure.nodeId)),
+      blockedNotes: this.docs?.blockedNoteIds(),
       adoptingMounts, isMount: this.isMount, observedPaths: this.observedPaths,
       owns: this.owns,
       pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
@@ -1104,7 +1104,6 @@ export class RootRuntime {
     }
     if (generation !== this.generation) return;
     if (reset) await this.startupStep(this.files!.restoreSharedFiles());
-    await this.startupStep(gate.discardUntracked());
     await this.store.setRelistRequired(false);
     await this.store.setFilesReconciledAt(this.now());
   }
@@ -1184,7 +1183,7 @@ export class RootRuntime {
       let finishCreates: () => void = () => undefined;
       const nodes = () => treeReady ? tree.trackedNodes() : cachedNodes;
       const roleGate = new RoleGate({
-        adapter: this.adapter, store: this.store, clock: this.clock,
+        adapter: this.adapter, store: this.store, clock: this.clock, byteBudget: this.byteBudget,
         notice: (message) => { new Notice(message); },
         owns: this.owns,
         tree: { trackedNodes: nodes, restore: async (node) => {
@@ -1263,6 +1262,7 @@ export class RootRuntime {
       }
       if (generation !== this.generation) return { committed, connected: false };
       roleGate.restoring = roleGate.role() === 'viewer';
+      roleGate.upgradePending = binding.upgradeEpoch !== undefined;
       this.store.setAdmission({ role: roleGate.role(), epoch: binding.upgradeEpoch === undefined
         ? binding.roleEpoch ?? 0 : binding.upgradeEpoch - 1 });
       if (roleGate.restoring) {
@@ -1568,6 +1568,7 @@ export class RootRuntime {
       if (generation !== this.generation) return { committed, connected: false };
       this.lifecycleSignal?.throwIfAborted();
       const docs = new DocManager({
+        topDeleted: this.topDeleted,
         byteBudget,
         onNoteDocument: this.onNoteDocument,
         ...(monitor && { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => {
@@ -1668,6 +1669,10 @@ export class RootRuntime {
         // Checkpoint the restored binding with the retry obligation intact. Events
         // arriving during this write still belong to the viewer.
         if (binding.upgradeEpoch !== undefined) await this.saveAccess({ ...binding });
+        // Check the bytes that will inherit writable admission after the
+        // checkpoint, including replacements without a vault callback.
+        if (generation !== this.generation) return { committed, connected: false };
+        await this.startupStep(roleGate.discardUntracked());
         for (;;) {
           if (generation !== this.generation) return { committed, connected: false };
           for (const change of this.arrivingChanges(true)) this.adapter.emit(change);
@@ -1727,6 +1732,7 @@ export class RootRuntime {
           // Only retire the durable reset after the writable handler has taken over.
           retryReset = { accessReset, upgradeEpoch, accessNoticeClaimed, accessDiscardCount };
           await this.saveAccess(binding);
+          roleGate.upgradePending = false;
           retryReset = undefined;
           if (generation !== this.generation) return { committed, connected: false };
           if (roleGate.retainedNodeIds.size) {

@@ -24,7 +24,7 @@ export class NoteWork {
   retired = false;
   ingestedHandover?: Uint8Array;
   upload?: { uploadId: string; closedText?: string };
-  disk?: { text: string; snapshot: boolean };
+  disk?: { text: string; snapshot: boolean; baseline?: Uint8Array; blocked?: boolean };
   inventoryError?: Error;
   reconcileDisk = false;
   exchange = false;

@@ -2092,6 +2092,12 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     await step(() => this.flushOwnership());
     const pieceBytes = this.deps.pieceBytes();
     if (!Number.isSafeInteger(pieceBytes) || pieceBytes <= 0) throw invalidResponse();
+    // A large destination may never fit alongside the download. Use the
+    // primary lease first and carry only a revision-bound digest across ranges.
+    const state = this.stateFor(node);
+    const initialRevision = this.deps.adapter.fileRevision(node.path);
+    const prior = state?.status === 'synced' && !this.deps.byteBudget.canRead(state.size)
+      ? await step(() => this.readDisk(nodeId, this.maxBytes(), false, step)) : null;
     // Exactly one destination buffer: ranges are copied at their offsets, never concatenated.
     this.downloadBufferHeld = true;
     try {
@@ -2107,7 +2113,9 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         await step(() => this.serviceBetweenSteps({ nodeId, direction: 'down' }));
       }
       if (await step(() => sha256Bytes(data!)) !== content.sha256) throw invalidResponse();
-      const decision = await step(() => this.mayWrite(node, content, step));
+      const revision = this.deps.adapter.fileRevision(node.path);
+      const decision = await step(() => this.mayWrite(node, content, step, initialRevision === revision ? prior : null));
+      if (revision === null || revision !== this.deps.adapter.fileRevision(node.path)) throw new DownloadChanged();
       if (decision.kind === 'synced') {
         await finish(() => this.recordSynced(nodeId, content, decision.disk));
         return;
@@ -2178,14 +2186,18 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     } finally { this.downloadBufferHeld = false; }
   }
 
-  private async mayWrite(node: LocalNode, content: FileContent, step: DownloadStep): Promise<WriteDecision> {
+  private async mayWrite(
+    node: LocalNode, content: FileContent, step: DownloadStep, prior: DiskSnapshot | null,
+  ): Promise<WriteDecision> {
     const stat = await step(() => this.deps.adapter.stat(node.path));
     if (stat === null) return { kind: 'write' };
     const state = this.stateFor(node);
     if (state?.status === 'placeholder' && stat.size === 0) return { kind: 'write' };
-    if (state?.status === 'synced' && state.versionId !== null && sameStat(stat, state)) return { kind: 'write' };
+    if (state?.status === 'synced' && state.versionId !== null && sameStat(stat, state)
+      && this.deps.knownDiskHash?.(node.path, stat) === state.sha256) return { kind: 'write' };
     if (stat.size > this.maxBytes()) return { kind: 'split', stat };
-    const disk = await step(() => this.readDisk(node.id, this.maxBytes(), false, step));
+    const disk = prior && sameStat(stat, prior) ? prior
+      : await step(() => this.readDisk(node.id, this.maxBytes(), false, step));
     if (!disk) throw new DownloadChanged();
     if (state?.status === 'placeholder' && disk.size === 0) return { kind: 'write' };
     if (disk.sha256 === content.sha256) return { kind: 'synced', disk };
